@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
-                    List, Mapping, Optional, Tuple, Union)
+                    List, Mapping, Optional, Sequence, Tuple, Union)
 
 import numpy as np
 import torch
@@ -124,6 +124,41 @@ def _qwen_media_rescale(images: list, videos: list) -> Dict[str, bool]:
     return rescale
 
 
+_RESCALE_SCOPES = {"image": "images_kwargs", "video": "videos_kwargs"}
+
+
+def _scopes_setting_do_rescale(kwargs: Mapping[str, Any]) -> List[str]:
+    """The modality dictionaries of `kwargs` that set `do_rescale`."""
+    return [
+        name for name in _RESCALE_SCOPES.values()
+        if "do_rescale" in (kwargs.get(name) or {})
+    ]
+
+
+def _pin_item_do_rescale(kwargs: Dict[str, Any], modality: str,
+                         value: bool) -> Dict[str, Any]:
+    """The options of a one-item request with `do_rescale` set to `value`.
+
+    The caller's own `do_rescale` for the item's modality wins. HF reads the
+    modality's dictionary over the direct option, so the value goes there when
+    the caller gives that dictionary. Set directly, it removes the other
+    modality's `do_rescale`: HF refuses it next to a direct one, and a
+    one-item request has no media of that modality.
+    """
+    scope = _RESCALE_SCOPES[modality]
+    if "do_rescale" in kwargs or scope in _scopes_setting_do_rescale(kwargs):
+        return kwargs
+    if isinstance(kwargs.get(scope), Mapping):
+        return {**kwargs, scope: {**kwargs[scope], "do_rescale": value}}
+    pinned = {**kwargs, "do_rescale": value}
+    for other in _scopes_setting_do_rescale(kwargs):
+        pinned[other] = {
+            key: option
+            for key, option in kwargs[other].items() if key != "do_rescale"
+        }
+    return pinned
+
+
 def _qwen_processor_for_media(processor: ProcessorMixin, kwargs: Dict[str, Any],
                               images: list, videos: list) -> ProcessorMixin:
     """Set per-request rescaling while keeping HF's other options in their original scope."""
@@ -133,8 +168,7 @@ def _qwen_processor_for_media(processor: ProcessorMixin, kwargs: Dict[str, Any],
     rescale = _qwen_media_rescale(images, videos)
     # HF refuses a direct option that any modality dictionary also sets, even
     # one without media in the request.
-    scoped = any("do_rescale" in (kwargs.get(name) or {})
-                 for name in ("images_kwargs", "videos_kwargs"))
+    scoped = bool(_scopes_setting_do_rescale(kwargs))
     if (len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys()
             and not scoped):
         kwargs["do_rescale"] = next(iter(rescale.values()), True)
@@ -377,14 +411,31 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     # sampling off; the Qwen3-VL family and EXAONE 4.5 inherit this rule.
     video_frame_sampler = VideoFrameSampler()
 
-    vision_weight_prefixes = ("model.visual.", "visual.")
-
     # Carries each video's timing from `_package_processed_inputs` to
     # `get_mm_item_metadata`, which emits it next to the grid.
     _VIDEO_TIMING_STASH: ClassVar[str] = "_video_embedding_timing"
 
-    def media_rescale(self, multi_modal_data: Mapping[str,
-                                                      Any]) -> Dict[str, bool]:
+    def item_processor_kwargs(
+        self, multi_modal_data: Mapping[str, Sequence[Any]],
+        mm_processor_kwargs: Optional[Mapping[str, Any]]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Pin `do_rescale` on each item that alone rescales unlike all items together."""
+        per_item = super().item_processor_kwargs(multi_modal_data,
+                                                 mm_processor_kwargs)
+        together = self._media_rescale(multi_modal_data)
+        for modality, options in per_item.items():
+            if modality not in together:
+                continue
+            for index, item in enumerate(multi_modal_data[modality]):
+                alone = self._media_rescale({modality: [item]})
+                if alone.get(modality) != together[modality]:
+                    options[index] = _pin_item_do_rescale(
+                        options[index], modality, together[modality])
+        return per_item
+
+    def _media_rescale(self, multi_modal_data: Mapping[str,
+                                                       Any]) -> Dict[str, bool]:
+        """Per modality, the `do_rescale` one request with these items uses."""
         videos = [
             video.frames if isinstance(video, VideoData) else video
             for video in multi_modal_data.get("video") or []
@@ -1949,7 +2000,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 "video_grid_thw":
                 processed_inputs.get('video_grid_thw')
             }
-            if self.exports_embedding_metadata:
+            if self.exports_attachable_metadata:
                 multimodal_data[self._VIDEO_TIMING_STASH] = (
                     self._video_embedding_timing(processed_inputs))
 
@@ -3206,7 +3257,8 @@ class Qwen2VLModel(Qwen2VLModelBase):
 
 class Qwen2_5VLInputProcessorBase(Qwen2VLInputProcessorBase):
 
-    exports_embedding_metadata = True
+    exports_attachable_metadata = True
+    vision_weight_prefixes = ("model.visual.", "visual.")
 
     def build_disagg_prefill_multimodal_inputs(
         self,

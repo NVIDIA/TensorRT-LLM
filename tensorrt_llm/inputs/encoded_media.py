@@ -5,8 +5,8 @@
 When the checkpoint's vision weights are in local safetensors files,
 `MultimodalEncoder.encode_media` stamps every item it returns with
 `encoder_identity`. `attach_multimodal_embeddings` and the encoder-to-prefill
-handoff reject an item whose identity differs from the serving checkpoint's, so
-rows from another checkpoint's vision tower fail loudly instead of silently
+handoff reject an item whose identity differs from the serving checkpoint's.
+Rows from another checkpoint's vision tower then fail loudly instead of silently
 changing the output. An item without an identity is accepted unchecked.
 
 The identity is an unkeyed fingerprint that catches honest mistakes. It is not
@@ -26,8 +26,6 @@ _IDENTITY_VERSION = "v1"
 # Bytes hashed from each end of a tensor. Sampling every tensor, not only the
 # small ones, also tells apart fine-tunes that change only weight matrices.
 _SAMPLE_BYTES = 64 * 1024
-# The safetensors format caps its JSON header at 100 MB.
-_MAX_HEADER_BYTES = 100 * 1000 * 1000
 _INDEX_FILE = "model.safetensors.index.json"
 # Keys that name or version a checkpoint without changing the encoder's math.
 # Tensor dtypes are hashed with the tensors.
@@ -119,14 +117,25 @@ def check_encoder_identity(
         )
 
 
-def pop_encoder_identities(
+def check_and_strip_encoder_identities(
     items_by_modality: object, expected: Callable[[], Optional[str]]
 ) -> object:
     """Check each attached item's `encoder_identity` and drop it.
 
-    Returns the items without the key, so that model processors and the KV
-    cache key see the same items as before identities existed. The caller's
-    items are not modified.
+    Model processors and the KV cache key then see only the rows and their
+    placement metadata. The caller's items are not modified.
+
+    Args:
+        items_by_modality: The request's `multi_modal_embeddings`. Values that
+            are not a dict pass through unchanged.
+        expected: Returns this checkpoint's identity, or None when it has none.
+
+    Returns:
+        The items without `encoder_identity`.
+
+    Raises:
+        ValueError: For an identity that is not a string, or that differs
+            from this checkpoint's.
     """
     if not isinstance(items_by_modality, dict):
         return items_by_modality
@@ -226,25 +235,24 @@ def _vision_tensors(
             raise ValueError(f"{model_dir} lacks the weight shards {', '.join(missing)}")
     else:
         files = sorted(model_dir.glob("*.safetensors"))
+    if not files:
+        return {}
+    # Imported here: the catalog package pulls in the model definitions.
+    from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_catalog import (
+        build_safetensors_checkpoint_catalog,
+    )
+
+    paths = {path.name: path for path in files}
     tensors = {}
-    for path in files:
-        with open(path, "rb") as file:
-            header_size = int.from_bytes(file.read(8), "little")
-            if not 0 < header_size <= _MAX_HEADER_BYTES:
-                raise ValueError(f"{path} has an invalid safetensors header")
-            header = json.loads(file.read(header_size))
-        data_start = 8 + header_size
-        for name, info in header.items():
-            if name == "__metadata__" or not name.startswith(prefixes):
-                continue
-            if name in tensors:
-                raise ValueError(f"Tensor {name} is stored twice in {model_dir}")
-            begin, end = info["data_offsets"]
-            tensors[name] = (
-                path,
-                info["dtype"],
-                info["shape"],
-                data_start + begin,
-                data_start + end,
-            )
+    for tensor in build_safetensors_checkpoint_catalog([str(path) for path in files]).tensors:
+        if not tensor.name.startswith(prefixes):
+            continue
+        (extent,) = tensor.extents
+        tensors[tensor.name] = (
+            paths[extent.object_id],
+            tensor.dtype,
+            list(tensor.shape),
+            extent.offset_bytes,
+            extent.end_offset_bytes,
+        )
     return tensors

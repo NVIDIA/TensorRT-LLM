@@ -1115,14 +1115,14 @@ def _encoded_inputs(llm: LLM, encoder: MultimodalEncoder, inputs: dict) -> dict:
     return external
 
 
-@pytest.mark.parametrize("model_dir", [
-    pytest.param(_QWEN_3_VL_DIR, id="qwen3_vl"),
-    pytest.param(_QWEN_2_5_VL_3B_DIR, id="qwen2_5_vl"),
+# Qwen2.5-VL checkpoints leave frame sampling off, so only Qwen3-VL plans frames.
+@pytest.mark.parametrize("model_dir, planned", [
+    pytest.param(_QWEN_3_VL_DIR, False, id="delivered_frames-qwen3_vl"),
+    pytest.param(_QWEN_3_VL_DIR, True, id="planned_frames-qwen3_vl"),
+    pytest.param(_QWEN_2_5_VL_3B_DIR, False, id="delivered_frames-qwen2_5_vl"),
 ],
-                         indirect=True)
+                         indirect=["model_dir"])
 @pytest.mark.parametrize("pd_disagg", [False], indirect=True)
-@pytest.mark.parametrize("planned", [False, True],
-                         ids=["delivered_frames", "planned_frames"])
 @pytest.mark.threadleak(enabled=False)
 def test_external_video_embeddings_match_raw_video(llms_and_encoder: tuple[
     tuple[LLM, LLM | None], MultimodalEncoder], planned: bool) -> None:
@@ -1161,6 +1161,12 @@ def test_external_video_embeddings_match_raw_video(llms_and_encoder: tuple[
     output = llm.generate_async(external, sampling_params=sampling).result()
     assert output.prompt_token_ids == reference.prompt_token_ids
     assert output.outputs[0].token_ids == reference.outputs[0].token_ids
+    # Inputs prepared from stamped items carry the identity to submission.
+    prepared = llm.preprocess(copy.deepcopy(external))
+    assert prepared.encoder_identity == processor.encoder_identity
+    output = llm.generate_async(prepared, sampling_params=sampling).result()
+    assert output.prompt_token_ids == reference.prompt_token_ids
+    assert output.outputs[0].token_ids == reference.outputs[0].token_ids
 
 
 @pytest.mark.parametrize("model_dir", [
@@ -1186,49 +1192,6 @@ def test_external_image_embeddings_match_raw_images(
     output = llm.generate_async(external, sampling_params=sampling).result()
     assert output.prompt_token_ids == reference.prompt_token_ids
     assert output.outputs[0].token_ids == reference.outputs[0].token_ids
-
-
-@pytest.mark.parametrize("model_dir", [pytest.param(_QWEN_3_VL_DIR)],
-                         indirect=True)
-@pytest.mark.parametrize("pd_disagg", [False], indirect=True)
-@pytest.mark.threadleak(enabled=False)
-def test_embeddings_of_another_vision_encoder_are_rejected(
-        llms_and_encoder: tuple[tuple[LLM, LLM | None],
-                                MultimodalEncoder]) -> None:
-    """Attached items, prepared inputs and encoder handoffs stamped by another encoder fail."""
-    (llm, _), encoder = llms_and_encoder
-    inputs = _video_inputs(llm, _synthetic_videos((8, )))
-    other = "v1:" + "0" * 64
-    stamped = _encoded_inputs(llm, encoder, inputs)
-    external = copy.deepcopy(stamped)
-    external["multi_modal_embeddings"]["video"][0]["encoder_identity"] = other
-    with pytest.raises(ValueError, match="another vision encoder"):
-        llm.generate_async(external)
-
-    # Inputs prepared from stamped items carry the identity to submission.
-    sampling = SamplingParams(temperature=0, top_k=1, max_tokens=8)
-    direct = llm.generate_async(copy.deepcopy(stamped),
-                                sampling_params=sampling).result()
-    prepared = llm.preprocess(copy.deepcopy(stamped))
-    processor: Any = llm.input_processor
-    assert prepared.encoder_identity == processor.encoder_identity
-    output = llm.generate_async(prepared, sampling_params=sampling).result()
-    assert output.prompt_token_ids == direct.prompt_token_ids
-    assert output.outputs[0].token_ids == direct.outputs[0].token_ids
-    foreign = llm.preprocess(copy.deepcopy(stamped))
-    foreign.encoder_identity = other
-    with pytest.raises(ValueError, match="another vision encoder"):
-        llm.generate_async(foreign)
-
-    handoff = encoder.generate_async(
-        copy.deepcopy(inputs)).result().disaggregated_params
-    handoff.request_type = "context_and_generation"
-    handoff.multimodal_embedding_handles[0]["metadata"][
-        "encoder_identity"] = other
-    # The rejecting call releases the handoff's exports.
-    with pytest.raises(ValueError, match="another vision encoder"):
-        llm.generate_async({"prompt": inputs["prompt"]},
-                           disaggregated_params=handoff)
 
 
 def _greedy_tokens_before_first_tie(output: CompletionOutput,

@@ -15,6 +15,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Input processor registry and multimodal preprocessing helpers."""
 
+import copy
 import enum
 import functools
 import importlib
@@ -26,8 +27,8 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Iterator,
-                    List, Mapping, Optional, Protocol, Tuple, Type, TypeVar,
-                    Union)
+                    List, Mapping, Optional, Protocol, Sequence, Tuple, Type,
+                    TypeVar, Union)
 
 import numpy as np
 import torch
@@ -44,7 +45,8 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
-from .encoded_media import compute_encoder_identity, pop_encoder_identities
+from .encoded_media import (check_and_strip_encoder_identities,
+                            compute_encoder_identity)
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -277,17 +279,52 @@ class BaseMultimodalInputProcessor(ABC):
     # Whether `multimodal_embedding_metadata` holds, for every item, all
     # metadata that `attach_multimodal_embeddings` needs besides the rows, so
     # that `MultimodalEncoder.encode_media` returns attachable items.
-    exports_embedding_metadata: ClassVar[bool] = False
+    exports_attachable_metadata: ClassVar[bool] = False
 
-    def media_rescale(self, multi_modal_data: Mapping[str,
-                                                      Any]) -> Dict[str, bool]:
-        """Per modality, the `do_rescale` one request with all these items uses.
+    def item_processor_kwargs(
+        self, multi_modal_data: Mapping[str, Sequence[Any]],
+        mm_processor_kwargs: Optional[Mapping[str, Any]]
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """Per modality, the processor options of each item sent on its own.
 
-        Only for processors that decide it from the items together:
-        `MultimodalEncoder.encode_media` pins it on items it sends one by one.
+        `MultimodalEncoder.encode_media` sends every item as its own request.
+        A processor that decides an option from all items of a request
+        overrides this to give each item the value of one request with all
+        items.
+
+        Args:
+            multi_modal_data: Media per modality, in input order.
+            mm_processor_kwargs: The options for all items, as in a request.
+
+        Returns:
+            Per modality, one options dict per item. Every item gets the
+            options, except `video_metadata`, which holds one record per
+            video, directly or under `videos_kwargs`: each video gets its
+            record and other modalities none.
         """
-        del multi_modal_data
-        return {}
+        shared = dict(mm_processor_kwargs or {})
+        scopes: List[Dict[str, Any]] = [shared]
+        if isinstance(shared.get("videos_kwargs"), Mapping):
+            shared["videos_kwargs"] = dict(shared["videos_kwargs"])
+            scopes.append(shared["videos_kwargs"])
+        records = [scope.pop("video_metadata", None) for scope in scopes]
+        result = {}
+        for modality, items in multi_modal_data.items():
+            per_video = {
+                depth: video_metadata_records(metadata, len(items))
+                for depth, metadata in enumerate(records)
+                if metadata is not None and modality == "video"
+            }
+            result[modality] = []
+            for index in range(len(items)):
+                options = copy.deepcopy(shared)
+                option_scopes = [options, options.get("videos_kwargs")]
+                for depth, records_of_videos in per_video.items():
+                    option_scopes[depth]["video_metadata"] = [
+                        copy.deepcopy(records_of_videos[index])
+                    ]
+                result[modality].append(options)
+        return result
 
     @functools.cached_property
     def encoder_identity(self) -> Optional[str]:
@@ -457,7 +494,7 @@ class BaseMultimodalInputProcessor(ABC):
         """
         # Checked and dropped here, so neither the model hook nor the KV
         # cache key sees the identity.
-        multimodal_embedding = pop_encoder_identities(
+        multimodal_embedding = check_and_strip_encoder_identities(
             multimodal_embedding, lambda: self.encoder_identity)
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
@@ -1715,6 +1752,19 @@ class _InputProcessorCallable(Protocol):
 
 
 def validate_media_representations(modality: str, items: list | tuple) -> None:
+    """Refuse a request that mixes float and byte media of one modality.
+
+    Processors decide rescaling from all items of a modality together, so a
+    mix would leave some items on another scale.
+
+    Args:
+        modality: "image" or "video".
+        items: The modality's items. A video is a `VideoData`, an array, or a
+            list of frames, which are checked one by one.
+
+    Raises:
+        ValueError: For float values and bytes in one modality.
+    """
     from .multimodal_data import VideoData
 
     float_kind = None
@@ -1979,7 +2029,8 @@ def create_input_processor_with_hash(
         mm_data = inputs.get("multi_modal_data", {})
         for modality in ("image", "video"):
             items = mm_data.get(modality)
-            if isinstance(items, (list, tuple)) and len(items) > 1:
+            # One clip given as frames can mix them too.
+            if isinstance(items, (list, tuple)) and items:
                 validate_media_representations(modality, items)
         # Any subset of the supported modalities is eligible for hashing.
         # ``None`` and empty-container payloads are skipped so an empty bucket

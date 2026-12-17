@@ -314,7 +314,8 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
     # indices with the source frame rate.
     _VIDEO_TIMING_KEYS = frozenset({"video_timestamps", "fps", "frames_indices"})
 
-    exports_embedding_metadata = True
+    exports_attachable_metadata = True
+    vision_weight_prefixes = ("model.visual.", "visual.")
 
     def _video_embedding_timing(self, processed: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Per video, the frame rate and frame indices HF printed its timestamps from.
@@ -452,7 +453,7 @@ class Qwen3VLInputProcessorBase(Qwen2VLInputProcessorBase):
             processor_kwargs["input_ids"] = [input_ids]
         else:
             processor_kwargs["text"] = [text]
-        if videos and self.exports_embedding_metadata:
+        if videos and self.exports_attachable_metadata:
             # The video metadata HF printed the frame timestamps from, for
             # `_video_embedding_timing`. HF returns it only for the direct
             # option, and rejects an option given both directly and under

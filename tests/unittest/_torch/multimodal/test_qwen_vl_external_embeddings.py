@@ -435,10 +435,27 @@ def test_embeddings_without_a_local_encoder_or_handoff_are_rejected_at_admission
         model.validate_multimodal_request_data({"image": {}})
 
 
-@pytest.mark.parametrize("own", ["v1:own", None], ids=["checkpoint_identity", "no_identity"])
-@pytest.mark.parametrize("identity", ["v1:own", "v1:other", "", None, 7])
+@pytest.mark.parametrize(
+    "own, identity, error",
+    [
+        ("v1:own", "v1:own", None),
+        ("v1:own", "v1:other", "another vision encoder"),
+        ("v1:own", "", "another vision encoder"),
+        ("v1:own", 7, "must be a string"),
+        ("v1:own", None, "must be a string"),
+        (None, "v1:other", None),
+    ],
+    ids=[
+        "same_encoder",
+        "other_encoder",
+        "empty",
+        "not_a_string",
+        "null",
+        "checkpoint_without_identity",
+    ],
+)
 def test_encoder_identity_is_checked_and_left_out_of_the_cache_key(
-    identity: object, own: Optional[str]
+    own: Optional[str], identity: object, error: Optional[str]
 ) -> None:
     """An item from another vision encoder is rejected; a matching one attaches as if unstamped.
 
@@ -448,8 +465,8 @@ def test_encoder_identity_is_checked_and_left_out_of_the_cache_key(
     processor.encoder_identity = own
     video = _video(2, 4, 2, video_timestamps=[0.25, 1.25])
     stamped = {"video": [{**video, "encoder_identity": identity}]}
-    if not isinstance(identity, str) or own not in (None, identity):
-        with pytest.raises(ValueError, match="another vision encoder|must be a string"):
+    if error:
+        with pytest.raises(ValueError, match=error):
             _attach(processor, _FRAMED_VIDEO, stamped)
         return
     assert _hashes(processor, _FRAMED_VIDEO, stamped) == _hashes(

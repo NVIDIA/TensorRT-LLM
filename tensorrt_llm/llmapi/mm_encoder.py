@@ -4,8 +4,8 @@
 import collections
 import copy
 from pathlib import Path
-from typing import (Any, Deque, Dict, Iterator, List, Literal, Mapping,
-                    Optional, Sequence, Tuple, Union, cast)
+from typing import (Any, Deque, Dict, List, Literal, Mapping, Optional,
+                    Sequence, Tuple, Union, cast)
 
 from tqdm import tqdm
 
@@ -16,11 +16,11 @@ from tensorrt_llm.inputs.model_config import resolve_top_level_model_type
 from tensorrt_llm.inputs.registry import (MULTIMODAL_PLACEHOLDER_REGISTRY,
                                           BaseMultimodalInputProcessor,
                                           validate_media_representations)
-from tensorrt_llm.inputs.video import video_metadata_records
 from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import SamplingParams
 
-from .._torch.disaggregation.encoder_output import (release_encoder_result,
+from .._torch.disaggregation.encoder_output import (release_encoder_exports,
+                                                    release_encoder_result,
                                                     take_encoder_exports)
 from .._torch.shared_tensor import SharedTensorContainer
 from ..executor.mpi_session import external_mpi_comm_available
@@ -172,9 +172,9 @@ class MultimodalEncoder(_TorchLLM):
 
         Each item carries `encoder_identity` when the checkpoint's vision
         weights are in local safetensors files. The LLM then rejects an item
-        encoded by another checkpoint's vision encoder. The rows and metadata of an item
-        belong together: the LLM cannot tell when they come from different
-        items.
+        from another checkpoint's vision encoder. Keep the rows and metadata
+        of an item together: the LLM cannot tell when they come from
+        different items.
 
         Args:
             multi_modal_data (Mapping[str, Sequence[Any]]): Media per modality,
@@ -185,60 +185,60 @@ class MultimodalEncoder(_TorchLLM):
 
         Returns:
             Dict[str, List[Dict[str, Any]]]: Per modality, one dict per item in
-            input order: the encoder rows as a CPU tensor under
-            `mm_embeddings`, plus the metadata the LLM needs to place them,
-            such as `video_grid_thw` and the video timing, and
+            input order. It holds the encoder rows as a CPU tensor under
+            `mm_embeddings`, and the metadata the LLM places them by, such as
+            `video_grid_thw` and the video timing. It also holds
             `encoder_identity` when the checkpoint has one.
+
+        The encoder's worker must run in another process, as it does by
+        default: this process opens the rows the worker exports.
 
         Raises:
             ValueError: For a model whose processor does not export verified
-                item metadata (Qwen2.5-VL and the Qwen3-VL family do), with
-                `video_pruning_rate` set, or for mixed float and byte media
-                within one modality.
+                item metadata. Qwen2.5-VL, Qwen3-VL and Qwen3.5 export it.
+                Also with `video_pruning_rate` set, with the encoder worker in
+                this process, and for mixed float and byte media within one
+                modality.
         """
         # Only base multimodal processors set the flags checked below.
         processor = cast(BaseMultimodalInputProcessor, self.input_processor)
         if not (getattr(processor, "support_mm_disagg", False)
-                and getattr(processor, "exports_embedding_metadata", False)):
+                and getattr(processor, "exports_attachable_metadata", False)):
             raise ValueError(
                 f"encode_media does not support {type(processor).__name__}")
         if self.args.multimodal_config.video_pruning_rate is not None:
             # Pruned rows no longer follow the grid the LLM places them by.
             raise ValueError("encode_media does not support video_pruning_rate")
+        from ..executor.worker import GenerationExecutorWorker
+        if isinstance(self._executor, GenerationExecutorWorker):
+            # CUDA cannot open an IPC export in the process that made it.
+            raise ValueError(
+                "encode_media needs the encoder worker in another process; "
+                "unset TLLM_WORKER_USE_SINGLE_PROCESS")
         model_type = resolve_top_level_model_type(processor.config)
         media = {
             modality: list(items)
             for modality, items in multi_modal_data.items()
         }
-        # One request with every item would be checked, and decide its
-        # rescaling, over each modality's items together.
+        # One request with every item would check each modality's items together.
         for modality, items in media.items():
             validate_media_representations(modality, items)
-        rescale = processor.media_rescale(media)
-
-        def requests() -> Iterator[Tuple[str, Dict[str, Any]]]:
-            for modality, items in media.items():
-                placeholder = MULTIMODAL_PLACEHOLDER_REGISTRY.get_placeholder(
-                    model_type, modality)
-                options = _items_processor_kwargs(mm_processor_kwargs, modality,
-                                                  len(items))
-                for item, kwargs in zip(items, options):
-                    if (modality in rescale
-                            and not _sets_do_rescale(kwargs, modality)
-                            and processor.media_rescale({
-                                modality: [item]
-                            }).get(modality) != rescale[modality]):
-                        kwargs = _with_do_rescale(kwargs, modality,
-                                                  rescale[modality])
-                    inputs = {
-                        "prompt": placeholder,
-                        "multi_modal_data": {
-                            modality: [item]
-                        },
-                    }
-                    if kwargs:
-                        inputs["mm_processor_kwargs"] = kwargs
-                    yield modality, inputs
+        options = processor.item_processor_kwargs(media, mm_processor_kwargs)
+        # Built before any item is encoded, so bad options fail first.
+        queued: List[Tuple[str, Dict[str, Any]]] = []
+        for modality, items in media.items():
+            placeholder = MULTIMODAL_PLACEHOLDER_REGISTRY.get_placeholder(
+                model_type, modality)
+            for item, kwargs in zip(items, options[modality], strict=True):
+                inputs = {
+                    "prompt": placeholder,
+                    "multi_modal_data": {
+                        modality: [item]
+                    },
+                }
+                if kwargs:
+                    inputs["mm_processor_kwargs"] = kwargs
+                queued.append((modality, inputs))
 
         embeddings: Dict[str, List[Dict[str, Any]]] = {
             modality: []
@@ -257,7 +257,7 @@ class MultimodalEncoder(_TorchLLM):
             pending.popleft()
 
         try:
-            for modality, inputs in requests():
+            for modality, inputs in queued:
                 pending.append((modality, self.generate_async(inputs)))
                 if len(pending) >= window:
                     take_oldest()
@@ -265,13 +265,21 @@ class MultimodalEncoder(_TorchLLM):
                 take_oldest()
             return embeddings
         finally:
-            # Release the exports of items still in flight after a failure,
-            # also of a request that failed after its response attached them.
+            # After a failure, end the items still in flight and release their
+            # exports, also those of a request that failed after its response
+            # attached them.
+            for _, output in pending:
+                try:
+                    output.abort()
+                except Exception as error:
+                    logger.debug(
+                        f"Failed to abort an encode_media item: {error}")
             for _, output in pending:
                 try:
                     output.result()
-                except Exception:
-                    pass
+                except Exception as error:
+                    logger.debug(
+                        f"An aborted encode_media item ended with: {error}")
                 release_encoder_result(output)
 
     @nvtx_range_debug("MM_encoder.generate_async",
@@ -291,66 +299,6 @@ class MultimodalEncoder(_TorchLLM):
         result = super().generate_async(inputs, sampling_params)
         # TODO: possible postprocess the result for disaggregated serving
         return result
-
-
-def _items_processor_kwargs(kwargs: Optional[Mapping[str, Any]], modality: str,
-                            count: int) -> Iterator[Dict[str, Any]]:
-    """The processor options of each item of a modality, sent on its own.
-
-    Options apply to every item, except `video_metadata`, which holds one
-    record per video, directly or under `videos_kwargs`: each video gets its
-    record and other modalities none.
-    """
-    shared = dict(kwargs or {})
-    scopes: List[Dict[str, Any]] = [shared]
-    if isinstance(shared.get("videos_kwargs"), Mapping):
-        shared["videos_kwargs"] = dict(shared["videos_kwargs"])
-        scopes.append(shared["videos_kwargs"])
-    records: Dict[int, Sequence[Mapping[str, Any]]] = {}
-    for depth, scope in enumerate(scopes):
-        metadata = scope.pop("video_metadata", None)
-        if metadata is not None and modality == "video":
-            records[depth] = video_metadata_records(metadata, count)
-    for index in range(count):
-        item = copy.deepcopy(shared)
-        item_scopes = [item, item.get("videos_kwargs")]
-        for depth, per_video in records.items():
-            item_scopes[depth]["video_metadata"] = [
-                copy.deepcopy(per_video[index])
-            ]
-        yield item
-
-
-def _modality_scope(modality: str) -> str:
-    return "images_kwargs" if modality == "image" else "videos_kwargs"
-
-
-def _sets_do_rescale(kwargs: Mapping[str, Any], modality: str) -> bool:
-    scope = kwargs.get(_modality_scope(modality))
-    return "do_rescale" in kwargs or (isinstance(scope, Mapping)
-                                      and "do_rescale" in scope)
-
-
-def _with_do_rescale(kwargs: Dict[str, Any], modality: str,
-                     value: bool) -> Dict[str, Any]:
-    """Set `do_rescale` where the processor reads it.
-
-    That is the modality's options when they are given, since HF then ignores
-    the direct option. Set directly, it replaces the other modality's
-    `do_rescale`, which HF refuses next to a direct one and which has no media
-    in a request of one item.
-    """
-    scope = _modality_scope(modality)
-    if isinstance(kwargs.get(scope), Mapping):
-        return {**kwargs, scope: {**kwargs[scope], "do_rescale": value}}
-    pinned = {**kwargs, "do_rescale": value}
-    other = _modality_scope("video" if modality == "image" else "image")
-    if isinstance(kwargs.get(other), Mapping):
-        pinned[other] = {
-            key: option
-            for key, option in kwargs[other].items() if key != "do_rescale"
-        }
-    return pinned
 
 
 def _take_embedding_item(output: RequestOutput) -> Dict[str, Any]:
@@ -373,9 +321,5 @@ def _take_embedding_item(output: RequestOutput) -> Dict[str, Any]:
         unopened.pop(0)
         rows = view.to("cpu", copy=True)
     finally:
-        for handle in unopened:
-            try:
-                SharedTensorContainer.release_dict(handle)
-            except Exception as error:
-                logger.error(f"Failed to release an encoder export: {error}")
+        release_encoder_exports(unopened)
     return {"mm_embeddings": rows, **copy.deepcopy(metadata)}

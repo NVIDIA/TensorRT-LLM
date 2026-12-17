@@ -3,6 +3,7 @@
 """The vision-encoder fingerprint of a checkpoint (CPU)."""
 
 import json
+import os
 import shutil
 from pathlib import Path
 from typing import Callable
@@ -12,12 +13,11 @@ import pytest
 import torch
 from safetensors.torch import load_file, save_file
 
-from tensorrt_llm.inputs import encoded_media
 from tensorrt_llm.inputs import registry as encoded_media_registry
 from tensorrt_llm.inputs.encoded_media import (
+    check_and_strip_encoder_identities,
     check_encoder_identity,
     compute_encoder_identity,
-    pop_encoder_identities,
 )
 from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 
@@ -29,20 +29,24 @@ _PREFIXES = ("model.visual.",)
 # Float32 elements in one 64 KiB weight sample.
 _SAMPLE = 64 * 1024 // 4
 # The identity of `_checkpoint`.
-_EXPECTED_IDENTITY = "v1:d0e6d4874aaf089c3a742bac4fd5841e9188f778d61182740b0421311b994a96"
+_EXPECTED_IDENTITY = "v1:36aeb0f1b93bbfc7bc967503d22f141b9f3f202c5a64a1f5cce2e30706370009"
+
+
+def _values(*shape: int) -> torch.Tensor:
+    """Exact, non-zero values, written as the same bytes on every CPU (unlike torch.randn)."""
+    return torch.arange(1, torch.Size(shape).numel() + 1, dtype=torch.float32).reshape(shape)
 
 
 def _checkpoint(path: Path) -> Path:
     """A two-shard checkpoint: a small and a large vision tensor, one text tensor."""
     path.mkdir()
-    generator = torch.Generator().manual_seed(0)
     shards = {
         "model-1.safetensors": {
-            "model.visual.norm": torch.randn(16, generator=generator),
-            "model.language.embed": torch.randn(64, generator=generator),
+            "model.visual.norm": _values(16),
+            "model.language.embed": _values(64),
         },
         # 256 KiB, larger than the two 64 KiB samples.
-        "model-2.safetensors": {"model.visual.proj": torch.randn(256, 256, generator=generator)},
+        "model-2.safetensors": {"model.visual.proj": _values(256, 256)},
     }
     weight_map = {}
     for file_name, tensors in shards.items():
@@ -134,6 +138,8 @@ def _drop_vision_config(path: Path) -> None:
 
 
 def _edit_json(file_name: str, key: str, value: object) -> Callable[[Path], None]:
+    """Sets `key` in a processor file, or in the `vision_config` of config.json."""
+
     def apply(path: Path) -> None:
         config = json.loads((path / file_name).read_text())
         target = config["vision_config"] if file_name == "config.json" else config
@@ -228,7 +234,7 @@ def test_a_tensor_up_to_two_samples_is_read_whole(
             True,
         ),
         # The text weights and the settings the grid and timing record.
-        (_edit_tensor("model.language.embed", lambda t: t.__setitem__(0, 1.0)), False),
+        (_edit_tensor("model.language.embed", lambda t: t.__setitem__(0, 0.0)), False),
         (_edit_json("preprocessor_config.json", "size", 224), False),
         (_edit_json("config.json", "dtype", "float16"), False),
         (_edit_json("config.json", "torch_dtype", "float16"), False),
@@ -263,12 +269,22 @@ def test_identity_does_not_depend_on_sharding(tmp_path: Path) -> None:
         "oversized_header",
         "zero_header",
         "truncated",
+        "short_read",
         "config_not_an_object",
         "weight_map_not_an_object",
     ],
 )
-def test_damaged_checkpoint_is_rejected(tmp_path: Path, damage: str) -> None:
+def test_damaged_checkpoint_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, damage: str
+) -> None:
     path = _checkpoint(tmp_path / "ckpt")
+    if damage == "short_read":
+        # The shard shrinks after its header was read.
+        pread = os.pread
+        monkeypatch.setattr(os, "pread", lambda fd, n, offset: pread(fd, n, offset)[:-1])
+        with pytest.raises(ValueError, match="truncated at tensor"):
+            compute_encoder_identity(path, _PREFIXES)
+        return
     if damage == "config_not_an_object":
         (path / "preprocessor_config.json").write_text("[]")
         with pytest.raises(ValueError, match="does not hold a JSON object"):
@@ -288,7 +304,7 @@ def test_damaged_checkpoint_is_rejected(tmp_path: Path, damage: str) -> None:
     else:
         data = data[:-1]
     shard.write_bytes(data)
-    with pytest.raises(ValueError, match="invalid safetensors header|truncated"):
+    with pytest.raises(ValueError, match="SafeTensors|extends beyond"):
         compute_encoder_identity(path, _PREFIXES)
 
 
@@ -304,14 +320,16 @@ def test_video_normalization_falls_back_to_the_image_file(tmp_path: Path) -> Non
 
 
 def test_header_size_limit_is_inclusive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.models.checkpoints.hf import checkpoint_catalog
+
     path = _checkpoint(tmp_path / "ckpt")
     header_bytes = max(
         int.from_bytes(shard.read_bytes()[:8], "little") for shard in path.glob("*.safetensors")
     )
-    monkeypatch.setattr(encoded_media, "_MAX_HEADER_BYTES", header_bytes)
-    assert compute_encoder_identity(path, _PREFIXES) is not None
-    monkeypatch.setattr(encoded_media, "_MAX_HEADER_BYTES", header_bytes - 1)
-    with pytest.raises(ValueError, match="invalid safetensors header"):
+    monkeypatch.setattr(checkpoint_catalog, "_MAX_HEADER_BYTES", header_bytes)
+    assert compute_encoder_identity(path, _PREFIXES) == _EXPECTED_IDENTITY
+    monkeypatch.setattr(checkpoint_catalog, "_MAX_HEADER_BYTES", header_bytes - 1)
+    with pytest.raises(ValueError, match="header exceeds"):
         compute_encoder_identity(path, _PREFIXES)
 
 
@@ -323,7 +341,7 @@ def test_tensor_stored_twice_is_rejected(tmp_path: Path) -> None:
         str(path / "model-3.safetensors"),
         metadata={"format": "pt"},
     )
-    with pytest.raises(ValueError, match="stored twice"):
+    with pytest.raises(ValueError, match="names must be unique"):
         compute_encoder_identity(path, _PREFIXES)
 
 
@@ -347,13 +365,15 @@ def test_every_attached_item_is_checked_and_stripped(container: object) -> None:
     own = {"rows": 1, "encoder_identity": "v1:own"}
     items = own if single else container([own, {"rows": 2}])
     expected = {"rows": 1} if single else [{"rows": 1}, {"rows": 2}]
-    assert pop_encoder_identities({"image": items}, lambda: "v1:own") == {"image": expected}
+    assert check_and_strip_encoder_identities({"image": items}, lambda: "v1:own") == {
+        "image": expected
+    }
     assert own["encoder_identity"] == "v1:own"
 
     foreign = {"rows": 2, "encoder_identity": "v1:other"}
     items = foreign if single else container([own, foreign])
     with pytest.raises(ValueError, match=f"image embedding {0 if single else 1} was encoded"):
-        pop_encoder_identities({"image": items}, lambda: "v1:own")
+        check_and_strip_encoder_identities({"image": items}, lambda: "v1:own")
 
 
 class _Processor(BaseMultimodalInputProcessor):

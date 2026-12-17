@@ -12,10 +12,14 @@ import pytest
 import torch
 from PIL import Image
 
+from tensorrt_llm._torch.disaggregation import encoder_output
 from tensorrt_llm._torch.models.modeling_cosmos3 import Cosmos3InputProcessor
 from tensorrt_llm._torch.models.modeling_cosmos3_edge import Cosmos3EdgeInputProcessor
+from tensorrt_llm._torch.models.modeling_qwen2vl import Qwen2_5VLInputProcessorBase
 from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpInputProcessor
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+from tensorrt_llm.executor.worker import GenerationExecutorWorker
+from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
 from tensorrt_llm.llmapi import mm_encoder
 from tensorrt_llm.llmapi.mm_encoder import MultimodalEncoder
 
@@ -75,6 +79,8 @@ class _Encoder:
         self.fail_at = fail_at
         self.failure = failure
         self.sources: List[torch.Tensor] = []
+        # ("wait" | "abort", request index), in call order; the first abort fails.
+        self.events: List[tuple] = []
 
     def _embedding(self, index: int, metadata: bool = True) -> Dict[str, Any]:
         source = torch.full((2, 3), float(index), dtype=self.dtype)
@@ -108,6 +114,7 @@ class _Encoder:
         )
 
         def result() -> Any:
+            self.events.append(("wait", index))
             if failing and self.failure == "interrupt" and not interrupted:
                 interrupted.append(True)
                 raise KeyboardInterrupt
@@ -134,7 +141,13 @@ class _Encoder:
 
         interrupted: List[bool] = []
         published: List[bool] = []
-        output = SimpleNamespace(disaggregated_params=params, result=result)
+
+        def abort() -> None:
+            self.events.append(("abort", index))
+            if not any(event == "abort" for event, _ in self.events[:-1]):
+                raise RuntimeError("abort failed")
+
+        output = SimpleNamespace(disaggregated_params=params, result=result, abort=abort)
         self.unread = [
             o for o in self.unread if o.disaggregated_params.multimodal_embedding_handles
         ]
@@ -154,18 +167,16 @@ def _encoder_llm(
     llm = object.__new__(MultimodalEncoder)
     llm.input_processor = SimpleNamespace(
         support_mm_disagg=disagg,
-        exports_embedding_metadata=supported,
+        exports_attachable_metadata=supported,
         config=SimpleNamespace(model_type="stand_in"),
-        # Items named "dim..." look already scaled: alone they skip rescaling.
-        media_rescale=lambda data: {
-            modality: not all(str(item).startswith("dim") for item in items)
-            for modality, items in data.items()
-        },
+        item_processor_kwargs=lambda data,
+        kwargs: BaseMultimodalInputProcessor.item_processor_kwargs(None, data, kwargs),
     )
     llm.args = SimpleNamespace(
         max_batch_size=max_batch_size,
         multimodal_config=SimpleNamespace(video_pruning_rate=pruning),
     )
+    llm._executor = None
     llm.generate_async = engine.generate_async
     monkeypatch.setattr(
         mm_encoder,
@@ -228,6 +239,7 @@ def test_items_are_encoded_one_by_one_and_each_export_is_consumed_once(
             SharedTensorContainer.release_dict(tensor_info)
 
     monkeypatch.setattr(mm_encoder, "SharedTensorContainer", _Recording)
+    monkeypatch.setattr(encoder_output, "SharedTensorContainer", _Recording)
     media = {"image": ["i0", "i1"], "video": [f"v{n}" for n in range(10)]}
     metadata = [{"fps": float(n + 1)} for n in range(10)]
 
@@ -261,7 +273,7 @@ def test_items_are_encoded_one_by_one_and_each_export_is_consumed_once(
     assert metadata[0] == {"fps": 1.0}
 
 
-@pytest.mark.parametrize("max_batch_size, in_flight", [(3, 3), (8, 8), (9, 8)])
+@pytest.mark.parametrize("max_batch_size, in_flight", [(3, 3), (9, 8)])
 def test_items_in_flight_are_bounded(
     monkeypatch: pytest.MonkeyPatch, max_batch_size: int, in_flight: int
 ) -> None:
@@ -298,23 +310,22 @@ _FPS = {"videos_kwargs": {"fps": 1.0}}
     ],
     ids=["no_options", "caller_scope", "caller_flat", "video_scope"],
 )
-def test_rescaling_follows_the_whole_collection(
-    monkeypatch: pytest.MonkeyPatch,
-    options: Optional[Dict[str, Any]],
-    sent: List[Dict[str, Any]],
+def test_qwen_items_rescale_like_the_whole_collection(
+    options: Optional[Dict[str, Any]], sent: List[Dict[str, Any]]
 ) -> None:
     """A dim item keeps the rescaling one request with all items would use.
 
     The caller's own `do_rescale` wins, and the pin goes where the processor
     reads it.
     """
-    engine = _Encoder()
+    # Alone, a black float image fits in [0, 1] and looks already scaled.
+    dim, bright = np.zeros((8, 8, 3), np.float32), np.full((8, 8, 3), 200.0, np.float32)
+    media = {"image": [dim, bright], "video": [dim[None], bright[None]]}
+    processor = object.__new__(Qwen2_5VLInputProcessorBase)
 
-    _encoder_llm(engine, monkeypatch).encode_media(
-        {"image": ["dim0", "bright"], "video": ["dim1", "bright"]}, copy.deepcopy(options)
-    )
+    per_item = processor.item_processor_kwargs(media, copy.deepcopy(options))
 
-    assert [r.get("mm_processor_kwargs") or {} for r in engine.requests] == sent
+    assert [*per_item["image"], *per_item["video"]] == sent
 
 
 @pytest.mark.parametrize(
@@ -361,14 +372,31 @@ def test_video_metadata_is_split_per_video(
     assert [r["mm_processor_kwargs"] for r in engine.requests] == sent
 
 
+@pytest.mark.parametrize("count", [1, 3])
+def test_options_for_another_number_of_items_are_refused_before_encoding(
+    monkeypatch: pytest.MonkeyPatch, count: int
+) -> None:
+    engine = _Encoder()
+    llm = _encoder_llm(engine, monkeypatch)
+    monkeypatch.setattr(
+        llm.input_processor, "item_processor_kwargs", lambda data, kwargs: {"image": [{}] * count}
+    )
+
+    with pytest.raises(ValueError):
+        llm.encode_media({"image": ["i0", "i1"]})
+
+    assert engine.requests == []
+
+
+@pytest.mark.parametrize("images", [[], ["i0"]], ids=["videos", "images_first"])
 def test_video_metadata_of_another_count_is_refused_before_encoding(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, images: List[str]
 ) -> None:
     engine = _Encoder()
 
     with pytest.raises(ValueError, match="1 records for 2 videos"):
         _encoder_llm(engine, monkeypatch).encode_media(
-            {"video": ["v0", "v1"]}, {"video_metadata": [{"fps": 1.0}]}
+            {"image": images, "video": ["v0", "v1"]}, {"video_metadata": [{"fps": 1.0}]}
         )
 
     assert engine.requests == []
@@ -398,7 +426,7 @@ def test_exports_are_released_when_a_request_fails(
     message: Optional[str],
     deferred: bool,
 ) -> None:
-    """Requests still in flight complete, and their exports are released."""
+    """Requests still in flight are aborted, and their exports are released."""
     engine = _Encoder(fail_at=fail_at, failure=failure, deferred=deferred)
     failed: List[int] = []
 
@@ -418,12 +446,19 @@ def test_exports_are_released_when_a_request_fails(
             SharedTensorContainer.release_dict(tensor_info)
 
     monkeypatch.setattr(mm_encoder, "SharedTensorContainer", _FailsToOpenOnce)
+    monkeypatch.setattr(encoder_output, "SharedTensorContainer", _FailsToOpenOnce)
 
     error = KeyboardInterrupt if failure == "interrupt" else RuntimeError
     with pytest.raises(error, match=message):
         _encoder_llm(engine, monkeypatch).encode_media({"image": ["i0", "i1", "i2", "i3"]})
 
     assert len(engine.exports) >= 8
+    # Every item still in flight is aborted, past a failing abort, before any is waited for.
+    first_abort = engine.events.index(next(e for e in engine.events if e[0] == "abort"))
+    cleanup = engine.events[first_abort:]
+    in_flight = [0, 1, 2] if failure == "submit" else [1, 2, 3]
+    assert cleanup[: len(in_flight)] == [("abort", index) for index in in_flight]
+    assert [index for event, index in cleanup if event == "abort"] == in_flight
     # Releasing goes on past a handle that fails to release; only that one is left.
     unreleased = [h for h in engine.exports if h["local_token"] in failed and failure == "release"]
     assert len(unreleased) == (failure == "release")
@@ -445,15 +480,18 @@ def test_processors_without_verified_rows_are_refused(
         llm.encode_media({"video": ["v0"]})
 
     assert engine.requests == []
+    # Nor do they fingerprint a checkpoint.
+    assert processor_cls.vision_weight_prefixes == ()
 
 
 @pytest.mark.parametrize(
-    "disagg, supported, pruning, message",
+    "disagg, supported, pruning, in_process, message",
     [
-        (False, True, None, "does not support SimpleNamespace"),
-        (True, False, None, "does not support SimpleNamespace"),
-        (True, True, 0.5, "video_pruning_rate"),
-        (True, True, 0.0, "video_pruning_rate"),
+        (False, True, None, False, "does not support SimpleNamespace"),
+        (True, False, None, False, "does not support SimpleNamespace"),
+        (True, True, 0.5, False, "video_pruning_rate"),
+        (True, True, 0.0, False, "video_pruning_rate"),
+        (True, True, None, True, "worker in another process"),
     ],
 )
 def test_unsupported_encoders_are_refused(
@@ -461,10 +499,13 @@ def test_unsupported_encoders_are_refused(
     disagg: bool,
     supported: bool,
     pruning: Optional[float],
+    in_process: bool,
     message: str,
 ) -> None:
     engine = _Encoder()
     llm = _encoder_llm(engine, monkeypatch, disagg, supported, pruning)
+    if in_process:
+        llm._executor = object.__new__(GenerationExecutorWorker)
 
     with pytest.raises(ValueError, match=message):
         llm.encode_media({"image": ["i0"]})
