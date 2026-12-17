@@ -1652,15 +1652,22 @@ class StoreHostDonor:
                 + json.dumps({"rank": self.rank, "phase": reg.phase, **egm}, sort_keys=True)
             )
 
-    def adopt_store_segment(self, size: int) -> int:
+    def adopt_store_segment(self, size: int, master: str, metadata_server: str) -> int:
         """Provide this rank's KV connector segment as an EGM client on the rank's
         own NUMA node, in place of the connector mounting it. Returns the bytes.
 
         Over NVLink the connector's own segment would be plain host memory its
-        peers cannot reach.
+        peers cannot reach. ``master`` and ``metadata_server`` name the
+        connector's pool, which must be the donor's.
         """
         if not self.egm:
             raise RuntimeError(f"{EGM_TAG}: segment adoption needs {STORE_EGM_ENV}=1")
+        if (master, metadata_server) != (self.master, self.metadata_server):
+            raise RuntimeError(
+                f"{EGM_TAG}: the KV connector uses pool (master={master!r}, "
+                f"metadata={metadata_server!r}) but the store host donor serves "
+                f"(master={self.master!r}, metadata={self.metadata_server!r})"
+            )
         if not self.numa_nodes:
             raise RuntimeError(f"{EGM_TAG}: segment adoption needs the NUMA node list")
         # The inverse of `plan_shares`: ranks fill the sockets in order.
@@ -2539,10 +2546,11 @@ def active_donor() -> Optional[StoreHostDonor]:
     return None if donor is _RESERVED else donor
 
 
-def adopt_store_segment(size: int) -> int:
+def adopt_store_segment(size: int, master: str, metadata_server: str) -> int:
     """Have this process's donor provide the KV connector's segment over EGM.
 
-    Returns the bytes provided. The connector calls this under
+    ``master`` and ``metadata_server`` name the connector's pool. Returns the
+    bytes provided. The connector calls this under
     ``TLLM_MOONCAKE_STORE_EGM=1`` in place of mounting the segment itself.
     """
     donor = active_donor()
@@ -2551,7 +2559,7 @@ def adopt_store_segment(size: int) -> int:
             f"{EGM_TAG}: {STORE_EGM_ENV}=1 moves the KV connector's {size}-byte segment to "
             "the store host donor, but this server runs none; set store_host_donor"
         )
-    return donor.adopt_store_segment(size)
+    return donor.adopt_store_segment(size, master, metadata_server)
 
 
 def close_active_donor(expected: Optional["StoreHostDonor"] = None) -> bool:

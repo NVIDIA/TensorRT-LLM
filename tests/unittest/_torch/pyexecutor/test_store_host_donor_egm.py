@@ -32,6 +32,7 @@ pytestmark = pytest.mark.cpu_only
 GIB = 1 << 30
 MIB = 1 << 20
 MASTER = "10.0.0.1:8700"
+POOL = (MASTER, shd.METADATA_SERVER)
 
 
 class Node:
@@ -301,7 +302,7 @@ def test_client_cap_stops_late_lends(monkeypatch):
     monkeypatch.setattr(shd, "EGM_MAX_CLIENTS", 1)
     node = Node()
     donor = make_donor([], node)
-    donor.adopt_store_segment(4 * GIB)
+    donor.adopt_store_segment(4 * GIB, *POOL)
     summary = donor._lend_egm_locked("late", 0, 8 * GIB)
     assert summary["lent"] == 0 and donor._egm_stop == "egm_client_cap"
 
@@ -344,15 +345,17 @@ def test_adoption_lands_on_the_ranks_socket(logs):
     node = Node()
     driver = Driver(node, {0: 10**15, 1: 10**15})
     with pytest.raises(RuntimeError, match="runs none"):
-        shd.adopt_store_segment(GIB)
+        shd.adopt_store_segment(GIB, *POOL)
     donor = make_donor([], node, driver, local_rank=1, local_size=2)
     shd._ACTIVE = donor
-    assert shd.adopt_store_segment(210 * GIB + 3 * MIB) == 210 * GIB
+    assert shd.adopt_store_segment(210 * GIB + 3 * MIB, *POOL) == 210 * GIB
     assert driver.calls == [(1, 210 * GIB)]
     (registered,) = records(logs, f"{shd.LOG_TAG}_REGISTERED")
     assert registered["kind"] == "startup_adopted"
     with pytest.raises(RuntimeError, match="rounds to nothing"):
-        donor.adopt_store_segment(GIB - 1)
+        donor.adopt_store_segment(GIB - 1, *POOL)
+    with pytest.raises(RuntimeError, match="donor serves"):
+        donor.adopt_store_segment(GIB, "10.0.0.9:50051", POOL[1])
 
 
 def test_start_from_config_with_the_switch(logs):

@@ -881,7 +881,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         )
 
         if self._config.protocol == EGM_PROTOCOL and store_bytes > 0:
-            store_bytes = adopt_store_segment(store_bytes)
+            store_bytes = adopt_store_segment(
+                store_bytes, self._config.master_server_address, self._config.metadata_server
+            )
         self._store, self._segment_host = _open_store(self._config)
         try:
             record_segment(
@@ -2848,11 +2850,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # Filtered first, so a page already in the pool costs no encode.
         pending: List[Tuple[str, int, int]] = []
         for chunk in _batched(items, self._batch_size):
-            present = self._store.batch_is_exist([key for key, _, _ in chunk])
-            if len(present) != len(chunk):
-                # Unreadable as an answer per page: write them all.
-                pending.extend(chunk)
-                continue
+            present = _store_statuses(
+                len(chunk), self._store.batch_is_exist, [key for key, _, _ in chunk]
+            )
             pending.extend(
                 item
                 for item, status in zip(chunk, present)

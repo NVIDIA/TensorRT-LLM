@@ -1471,10 +1471,12 @@ def test_worker_retry_names_only_the_retried_pages_groups(store_config, fake_sto
     set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
     _fail_first_put(fake_store, monkeypatch, 0)
     with make_worker(fake_store, layout=make_layout()) as worker:
+        worker._egm_direct = True  # EGM placement must survive the retry
         hashes = [bytes([index]) * 16 for index in range(2)]
         _save_two_pages(worker)
         groups = [worker._namespaces[0].group(digest) for digest in hashes]
     assert [entry.group_ids for entry in built] == [["probe"], groups, groups[:1]]
+    assert [entry.same_node for entry in built[1:]] == [True, True]
 
 
 # ---- soft-pinned and grouped puts ----
@@ -1491,12 +1493,13 @@ def _record_put_configs(monkeypatch):
     """Replace the `ReplicateConfig` factory; each call returns a namespace of its arguments."""
     built = []
 
-    def fake_config(soft_pin_ttl_ms, group_ids=None):
-        if soft_pin_ttl_ms is None and group_ids is None:
+    def fake_config(soft_pin_ttl_ms, group_ids=None, same_node=False):
+        if soft_pin_ttl_ms is None and group_ids is None and not same_node:
             return None
         config = SimpleNamespace(
             soft_pin_ttl_ms=soft_pin_ttl_ms,
             group_ids=None if group_ids is None else list(group_ids),
+            same_node=same_node,
         )
         built.append(config)
         return config
@@ -5709,7 +5712,7 @@ def egm_env(monkeypatch):
     _fake_mooncake_store(
         monkeypatch, ReplicateConfig=_ReplicateConfig, SoftPinAction=_SoftPinAction
     )
-    monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size: size)
+    monkeypatch.setattr(worker_module, "adopt_store_segment", lambda size, *pool: size)
     monkeypatch.setattr(worker_module, "record_segment", lambda *_a, **_kw: None)
 
 
@@ -5744,7 +5747,9 @@ def test_worker_over_egm_moves_its_segment_to_the_donor(
         worker_module, "_open_store", lambda config: opened.append(config) or (fake_store, "h")
     )
     monkeypatch.setattr(
-        worker_module, "adopt_store_segment", lambda size: adopted.append(size) or size - (1 << 20)
+        worker_module,
+        "adopt_store_segment",
+        lambda size, *pool: adopted.append(size) or size - (1 << 20),
     )
     monkeypatch.setattr(
         worker_module, "validate_node_budget", lambda config, **_kw: budgets.append(config)
