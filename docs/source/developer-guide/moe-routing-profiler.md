@@ -14,11 +14,14 @@ limitations under the License. -->
 
 # MoE routing profiler
 
-Set `TLLM_PROFILE_CUSTOM_REGIONS=moe` before starting the process (or include
-`moe` in a comma-separated selection). This is opt-in and does not start a
-profiler. Use an active PyTorch profiler on the emitting thread, with an
-execution-trace observer and shape recording to retain the metadata string input.
-An observer alone is insufficient; Chrome exports omit the metadata fields.
+Set `TLLM_PROFILE_CUSTOM_REGIONS` before starting the process.
+The value `moe` replaces the default selection.
+Use `workflow,mpi,nccl,nanobind,moe` to keep the default regions and add MoE events.
+
+Selecting `moe` does not start a profiler. Start a PyTorch profiler on the
+thread that emits events. Attach an execution trace observer to retain the
+metadata fields. An observer alone cannot enable these scopes.
+Chrome traces omit the metadata fields.
 Selection, literal decoding, and observational error handling follow the
 [shared profiler metadata contract](profiler-metadata.md).
 
