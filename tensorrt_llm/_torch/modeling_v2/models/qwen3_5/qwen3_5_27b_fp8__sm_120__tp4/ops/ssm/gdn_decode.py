@@ -11,6 +11,8 @@ T, HV]`` raw (pre-gate)
 projections, ``A_log/dt_bias`` ``[HV]``, ``state_pool`` ``[slots, HV, V, K]`` (K innermost),
 ``state_indices`` int ``[N]``
 (a negative index skips the row). The state slots are updated in place; returns ``out [N, T, HV, V]``.
+With ``output`` (a contiguous ``[N * T, HV, V]`` or ``[N, T, HV, V]`` tensor) the kernel writes into it and the
+return value is a view of it.
 Per-rank TP4 shape: H = 4 key heads, HV = 12 value heads, K = V = 128.
 """
 
@@ -44,7 +46,18 @@ class GdnDecode(OpWrapper):
     """
 
     def __call__(
-        self, A_log, a, dt_bias, q, k, v, b, state_pool, state_indices, use_qk_l2norm: bool = True
+        self,
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        state_pool,
+        state_indices,
+        use_qk_l2norm: bool = True,
+        output=None,
     ):
         N, T = q.shape[:2]
         cu = torch.arange(0, (N + 1) * T, T, dtype=torch.int32, device=q.device)
@@ -62,11 +75,23 @@ class GdnDecode(OpWrapper):
             state_indices.to(torch.int32),
             use_qk_l2norm_in_kernel=use_qk_l2norm,
             cu_seqlens=cu,
+            output=None if output is None else output.reshape(1, N * T, *output.shape[-2:]),
         )
         return out.reshape(N, T, *out.shape[2:])
 
     def reference(
-        self, A_log, a, dt_bias, q, k, v, b, state_pool, state_indices, use_qk_l2norm: bool = True
+        self,
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        state_pool,
+        state_indices,
+        use_qk_l2norm: bool = True,
+        output=None,
     ):
         """`(out fp64 [N, T, HV, V], state_pool fp64 after)`; mutates nothing."""
         pool = state_pool.double().clone()
@@ -82,7 +107,18 @@ class GdnDecode(OpWrapper):
         return torch.stack(outs), pool
 
     def is_valid(
-        self, A_log, a, dt_bias, q, k, v, b, state_pool, state_indices, use_qk_l2norm: bool = True
+        self,
+        A_log,
+        a,
+        dt_bias,
+        q,
+        k,
+        v,
+        b,
+        state_pool,
+        state_indices,
+        use_qk_l2norm: bool = True,
+        output=None,
     ) -> None:
         assert q.shape[-1] == 128 and v.shape[-1] == 128, "certified for K = V = 128"
         live = [s for s in state_indices.tolist() if s >= 0]

@@ -11,6 +11,8 @@ The operands are the outputs of `gdn_post_conv`: ``q/k`` ``[1, T, H, K]`` alread
 ``[1, T, HV, V]``, ``alpha = exp(g)`` and ``beta`` ``[1, T, HV]`` fp32. ``state_pool`` ``[slots, HV, V, K]`` fp32,
 ``state_indices`` int32 or int64 ``[N]``, ``cu_seqlens`` ``[N+1]``. A sequence starting from nothing must have its slot
 zeroed by the caller; every sequence's final state is written back to its slot. Returns ``out [1, T, HV, V]``.
+With ``output`` (contiguous, ``[T, HV, V]`` or ``[1, T, HV, V]``) the kernel writes there and
+the result is a view of it.
 The call follows the Modeling V1 FlashInfer prefill adapter on SM120 (`modules/fla/flashinfer_chunk.py`):
 
 1. The slots named by `state_indices` are gathered into a packed fp32 buffer. `flashinfer.chunk_gated_delta_rule`
@@ -115,6 +117,7 @@ class GdnPrefillFlashinfer(OpWrapper):
         cu_seqlens,
         state_workspace=None,
         cu_seqlens_cpu=None,
+        output=None,
     ):
         import flashinfer
 
@@ -125,7 +128,12 @@ class GdnPrefillFlashinfer(OpWrapper):
         beta2 = beta.squeeze(0).to(torch.float32)
 
         total = q3.shape[0]
-        output = q3.new_empty(total, max(q3.shape[1], v3.shape[1]), q3.shape[2])
+        if output is None:
+            output = q3.new_empty(total, max(q3.shape[1], v3.shape[1]), q3.shape[2])
+        else:
+            output = output.view(
+                total, *output.shape[-2:]
+            )  # a view of the caller's rows, never a copy
         num_seqs = cu_seqlens.shape[0] - 1
         if state_workspace is None or num_seqs <= state_workspace[0].shape[0]:
             groups = [(0, num_seqs, 0, total)]
@@ -187,6 +195,7 @@ class GdnPrefillFlashinfer(OpWrapper):
         cu_seqlens,
         state_workspace=None,
         cu_seqlens_cpu=None,
+        output=None,
     ):
         """`(out fp64 [1, T, HV, V], state_pool fp64 after)`; mutates nothing. A token-by-token recurrence in fp64
         on the given (normalized) q and k, `scale = K ** -0.5`. The workspace changes where the states are staged,
@@ -224,6 +233,7 @@ class GdnPrefillFlashinfer(OpWrapper):
         cu_seqlens,
         state_workspace=None,
         cu_seqlens_cpu=None,
+        output=None,
     ) -> None:
         assert q.shape[0] == 1 and q.shape[-1] == 128 and v.shape[-1] == 128
         assert q.dtype == torch.bfloat16 and k.dtype == q.dtype and v.dtype == q.dtype

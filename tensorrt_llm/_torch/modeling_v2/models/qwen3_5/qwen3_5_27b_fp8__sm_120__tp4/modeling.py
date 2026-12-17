@@ -617,15 +617,17 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                 # A context carrying nothing starts from a zeroed slot.
                 keep = st.hi_p.view(-1, 1, 1, 1)
                 ssm[st.si_p.long()] = torch.where(keep, ssm[st.si_p.long()], 0.0)
-            o = self._gdn_context(mixed[:P], a[:P], b[:P], conv, conv_w, A_log, dt_bias, ssm, st)
-            out[:P] = o[0]
+            # The scan writes straight into the layer output rows, as the legacy build does.
+            self._gdn_context(
+                mixed[:P], a[:P], b[:P], conv, conv_w, A_log, dt_bias, ssm, st, out[:P]
+            )
         if st.num_gen_seqs > 0:
             n, t = st.num_gen_seqs, st.gen_rows_per_seq
             mq = mixed[P:]
             if t == 1:
                 causal_conv1d_update(mq, conv, conv_w, None, True, None, st.si_d, _PAD_SLOT_ID)
                 q, k, v = self._split_qkv(mq, n, 1)
-                o = gdn_decode(
+                gdn_decode(
                     A_log,
                     a[P:].reshape(n, 1, -1),
                     dt_bias,
@@ -635,12 +637,12 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                     b[P:].reshape(n, 1, -1),
                     ssm,
                     st.si_d,
+                    output=out[P:],
                 )
             else:
-                o = self._gdn_verify(i, mq, a[P:], b[P:], conv, ssm, conv_w, A_log, dt_bias, st)
-            out[P:] = o.reshape(n, t, self.num_v_heads, self.head_v_dim).reshape(
-                n * t, self.num_v_heads, self.head_v_dim
-            )
+                self._gdn_verify(
+                    i, mq, a[P:], b[P:], conv, ssm, conv_w, A_log, dt_bias, st, out[P:]
+                )
         y = rms_norm_gated(
             out.reshape(-1, self.head_v_dim),
             z,
@@ -649,8 +651,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         )
         return self._fp8(y.reshape(rows, self.value_dim), f"{p}.out_proj")
 
-    def _context_triton(self, mixed, a, b, conv, conv_w, A_log, dt_bias, ssm, st: _Step):
-        """The context rows on the Triton chunk kernels: conv, then the scan, which gates and normalizes itself."""
+    def _context_triton(self, mixed, a, b, conv, conv_w, A_log, dt_bias, ssm, st: _Step, out):
+        """The context rows on the Triton chunk kernels: conv, then the scan, which gates and normalizes itself.
+        The scan writes into `out` `[P, HV, V]`."""
         P = mixed.shape[0]
         conv_buf = torch.empty(P, self.conv_dim, dtype=mixed.dtype, device=mixed.device)
         causal_conv1d_fwd(
@@ -677,12 +680,14 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             ssm,
             st.si_p,
             st.qsl_long_p,
+            output=out.unsqueeze(0),
             **st.prefill_kwargs,
         )
 
-    def _context_flashinfer(self, mixed, a, b, conv, conv_w, A_log, dt_bias, ssm, st: _Step):
+    def _context_flashinfer(self, mixed, a, b, conv, conv_w, A_log, dt_bias, ssm, st: _Step, out):
         """The context rows on FlashInfer, as Modeling V1 runs them: the conv reads the strided projection and writes
-        token-major, one launch splits the output and prepares q, k, alpha and beta, then the scan."""
+        token-major, one launch splits the output and prepares q, k, alpha and beta, then the scan, which writes into
+        `out` `[P, HV, V]`."""
         conv_buf = torch.empty(
             mixed.shape[0], self.conv_dim, dtype=mixed.dtype, device=mixed.device
         )
@@ -710,15 +715,15 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             self.head_v_dim,
         )
         return gdn_prefill_flashinfer(
-            q, k, v, alpha, beta, ssm, st.si_p, st.qsl_long_p, **st.prefill_kwargs
+            q, k, v, alpha, beta, ssm, st.si_p, st.qsl_long_p, output=out, **st.prefill_kwargs
         )
 
-    def _gdn_verify(self, i: int, mq, a, b, conv, ssm, conv_w, A_log, dt_bias, st: _Step):
+    def _gdn_verify(self, i: int, mq, a, b, conv, ssm, conv_w, A_log, dt_bias, st: _Step, out):
         """MTP verify rows (`t = draft_len + 1` per request): the conv over all rows with the per-row
         windows saved, then the replay of the cached accepted history plus this step's rows.
 
         The cache manager's `update_mamba_states` runs after acceptance: it restores the conv window of the
-        last accepted row and advances the replay bookkeeping.
+        last accepted row and advances the replay bookkeeping. The replay writes into `out` `[n * t, HV, V]`.
         """
         n, t = st.num_gen_seqs, st.gen_rows_per_seq
         lc = self._layer_caches[i]
@@ -758,6 +763,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             use_qk_l2norm_in_kernel=True,
             packed_qkv=packed,
             replay_indices=st.replay_idx,
+            output=out.view(n, t, self.num_v_heads, self.head_v_dim),
         )
 
     def _split_qkv(self, mixed, n: int, t: int):

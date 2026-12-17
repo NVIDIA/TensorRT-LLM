@@ -65,6 +65,7 @@ def test_verify_launches_the_replay_with_pdl(monkeypatch):
         replay_idx=None,
     )
     rows = n * t
+    out = torch.zeros(rows, HV, V)
     result = modeling.Qwen3527BTp4ModelingV2._gdn_verify(
         stub,
         0,
@@ -77,8 +78,11 @@ def test_verify_launches_the_replay_with_pdl(monkeypatch):
         None,
         None,
         step,
+        out,
     )
     assert result == "out"
+    output = seen["output"]
+    assert output.shape == (n, t, HV, V) and output.data_ptr() == out.data_ptr()  # a view, no copy
     assert conv_seen == {"launch_dependent_kernels": True, "launch_with_pdl_wait": True}
     assert seen["launch_with_pdl"] is True
     assert seen["replay_value_tile"] == 32

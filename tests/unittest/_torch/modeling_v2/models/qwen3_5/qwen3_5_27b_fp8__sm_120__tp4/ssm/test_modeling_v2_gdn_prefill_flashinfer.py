@@ -156,8 +156,9 @@ def test_flashinfer_context_sequence_reads_the_strided_projection_and_fuses_the_
     monkeypatch,
 ):
     modeling, calls, stub, step, mixed, a, b = _context_stub(monkeypatch)
+    rows = torch.zeros(9, 12, 128)
     out = modeling.Qwen3527BTp4ModelingV2._context_flashinfer(
-        stub, mixed, a, b, "conv", "conv_w", "A_log", "dt_bias", "ssm", step
+        stub, mixed, a, b, "conv", "conv_w", "A_log", "dt_bias", "ssm", step, rows
     )
     assert out == "fi_out"
     assert [c[0] for c in calls] == ["conv", "post_conv", "fi_scan"]
@@ -168,16 +169,20 @@ def test_flashinfer_context_sequence_reads_the_strided_projection_and_fuses_the_
     assert tuple(conv_out_t.shape) == (stub.conv_dim, 9) and conv_out_t.stride(0) == 1
     assert calls[1][1][1] is a and calls[1][1][2] is b  # the raw gate inputs, no unsqueeze or copy
     assert calls[2][1][:5] == ("q", "k", "v", "alpha", "beta")
-    assert calls[2][2] == {"state_workspace": "ws"}
+    assert calls[2][2]["state_workspace"] == "ws"
+    assert calls[2][2]["output"] is rows  # the scan writes into the layer output rows
 
 
 @pytest.mark.cpu_only
 def test_triton_context_sequence_is_unchanged(monkeypatch):
     modeling, calls, stub, step, mixed, a, b = _context_stub(monkeypatch)
+    rows = torch.zeros(9, 12, 128)
     out = modeling.Qwen3527BTp4ModelingV2._context_triton(
-        stub, mixed, a, b, "conv", "conv_w", "A_log", "dt_bias", "ssm", step
+        stub, mixed, a, b, "conv", "conv_w", "A_log", "dt_bias", "ssm", step, rows
     )
     assert out == "tr_out"
+    out_arg = calls[1][2]["output"]
+    assert out_arg.shape == (1, 9, 12, 128) and out_arg.data_ptr() == rows.data_ptr()
     assert [c[0] for c in calls] == ["conv", "triton_scan"]
     assert calls[0][1][0].is_contiguous() is False  # the transpose of the contiguous copy
     assert calls[0][1][0].t().is_contiguous()
@@ -308,3 +313,38 @@ def test_groups_give_the_same_result_as_one_batch():
     o_whole = gdn_prefill_flashinfer(*args, whole, idx, cu)
     torch.testing.assert_close(o_grouped.float(), o_whole.float(), rtol=1e-2, atol=1e-2)
     torch.testing.assert_close(grouped, whole, rtol=1e-2, atol=1e-2)
+
+
+@gpu
+@pytest.mark.parametrize("cell", gdn_prefill_flashinfer.CELLS, ids=lambda c: c.why)
+@pytest.mark.parametrize("prefix", [0, 5])
+def test_flashinfer_prefill_writes_into_the_output_rows_bitwise(cell, prefix):
+    """With `output=` the op gives the bits it gives with its own buffer, and touches no other row."""
+    d, idx, cu, kwargs = _inputs(cell)
+    args = _prepared(d)
+    pool_a, pool_b = d["pool"].clone(), d["pool"].clone()
+    own = gdn_prefill_flashinfer(*args, pool_a, idx, cu, **kwargs)
+    total, hv, v = own.shape[1:]
+    buf = torch.full((prefix + total, hv, v), 7.0, dtype=torch.bfloat16, device=DEV)
+    got = gdn_prefill_flashinfer(*args, pool_b, idx, cu, output=buf[prefix:], **kwargs)
+    assert got.data_ptr() == buf[prefix:].data_ptr()
+    assert torch.equal(buf[prefix:], own[0])
+    assert bool((buf[:prefix] == 7.0).all())
+    assert torch.equal(pool_a, pool_b)
+
+
+@gpu
+@pytest.mark.parametrize("cell", gdn_prefill_flashinfer.CELLS, ids=lambda c: c.why)
+@pytest.mark.parametrize("prefix", [0, 5])
+def test_triton_prefill_writes_into_the_output_rows_bitwise(cell, prefix):
+    d, idx, cu, _ = _inputs(cell)
+    args = _raw(d)
+    pool_a, pool_b = d["pool"].clone(), d["pool"].clone()
+    own = gdn_prefill(*args, pool_a, idx, cu)
+    total, hv, v = own.shape[1:]
+    buf = torch.full((prefix + total, hv, v), 7.0, dtype=torch.bfloat16, device=DEV)
+    got = gdn_prefill(*args, pool_b, idx, cu, output=buf[prefix:].unsqueeze(0))
+    assert got.data_ptr() == buf[prefix:].data_ptr()
+    assert torch.equal(buf[prefix:], own[0])
+    assert bool((buf[:prefix] == 7.0).all())
+    assert torch.equal(pool_a, pool_b)

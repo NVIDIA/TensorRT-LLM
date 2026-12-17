@@ -11,7 +11,8 @@ Call signature::
 fp32 (K innermost), ``state_indices`` int32 ``[N]``, ``cu_seqlens`` int64 ``[N+1]``. A sequence
 starting from nothing must
 have its slot zeroed by the caller; every sequence's final state is written back to its slot in place. Returns
-``out [1, T, HV, V]`` in the input dtype. Chunk size 64 (the FLA chunked algorithm, Triton).
+``out [1, T, HV, V]`` in the input dtype. Chunk size 64 (the FLA chunked algorithm, Triton). With ``output`` (a
+contiguous ``[1, T, HV, V]`` tensor of the input dtype) the kernel writes into it and returns it.
 """
 
 from __future__ import annotations
@@ -64,6 +65,7 @@ class GdnPrefill(OpWrapper):
         state_indices,
         cu_seqlens,
         use_qk_l2norm: bool = True,
+        output=None,
     ):
         g = gdn_gating(A_log, a[0], dt_bias).unsqueeze(0)
         beta = torch.sigmoid(b.float())
@@ -80,6 +82,7 @@ class GdnPrefill(OpWrapper):
             output_final_state=False,
             cu_seqlens=cu_seqlens,
             use_qk_l2norm_in_kernel=use_qk_l2norm,
+            output=output,
         )
         return out
 
@@ -96,6 +99,7 @@ class GdnPrefill(OpWrapper):
         state_indices,
         cu_seqlens,
         use_qk_l2norm: bool = True,
+        output=None,
     ):
         """`(out fp64 [1, T, HV, V], state_pool fp64 after)`; mutates nothing."""
         pool = state_pool.double().clone()
@@ -131,6 +135,7 @@ class GdnPrefill(OpWrapper):
         state_indices,
         cu_seqlens,
         use_qk_l2norm: bool = True,
+        output=None,
     ) -> None:
         assert q.shape[0] == 1 and q.shape[-1] == 128 and v.shape[-1] == 128
         assert state_pool.dtype == torch.float32
