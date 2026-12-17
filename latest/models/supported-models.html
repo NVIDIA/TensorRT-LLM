@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -2294,7 +2294,7 @@ For full documentation, see the <a class="reference internal" href="visual-gener
 <aside class="footnote brackets" id="id56" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>11<span class="fn-bracket">]</span></span>
 <span class="backrefs">(<a role="doc-backlink" href="#id2">1</a>,<a role="doc-backlink" href="#id26">2</a>)</span>
-<p>DeepSeek-V4 is only supported on Blackwell GPUs (<code class="docutils literal notranslate"><span class="pre">SM100+</span></code>). See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example README</a> for setup and parallelism.</p>
+<p>DeepSeek-V4 is only supported on Blackwell GPUs (<code class="docutils literal notranslate"><span class="pre">SM100+</span></code>). See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/examples/models/core/deepseek_v4/README.md">DeepSeek-V4 example README</a> for setup and parallelism.</p>
 </aside>
 <aside class="footnote brackets" id="id57" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>12<span class="fn-bracket">]</span></span>
@@ -2304,7 +2304,7 @@ For full documentation, see the <a class="reference internal" href="visual-gener
 <aside class="footnote brackets" id="id58" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>13<span class="fn-bracket">]</span></span>
 <span class="backrefs">(<a role="doc-backlink" href="#id97">1</a>,<a role="doc-backlink" href="#id98">2</a>)</span>
-<p>Cosmos3-Nano and Cosmos3-Super Reasoner checkpoints use <code class="docutils literal notranslate"><span class="pre">Cosmos3ForConditionalGeneration</span></code>. Cosmos3-Edge Reasoner uses <code class="docutils literal notranslate"><span class="pre">Cosmos3EdgeForConditionalGeneration</span></code> (SigLIP2 vision encoder, 4608-11520-2048 projector, dense ReLU-squared decoder, interleaved mRoPE) and is BF16. For text, image, and video requests, see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881/examples/models/core/cosmos3/README.md">Reasoner serving examples</a>, including static-FP8 Nano and Super. The same Cosmos 3 checkpoints also support visual generation through the VisualGen API. See <a class="reference internal" href="#visual-generation-models">Visual Generation Models</a>.</p>
+<p>Cosmos3-Nano and Cosmos3-Super Reasoner checkpoints use <code class="docutils literal notranslate"><span class="pre">Cosmos3ForConditionalGeneration</span></code>. Cosmos3-Edge Reasoner uses <code class="docutils literal notranslate"><span class="pre">Cosmos3EdgeForConditionalGeneration</span></code> (SigLIP2 vision encoder, 4608-11520-2048 projector, dense ReLU-squared decoder, interleaved mRoPE) and is BF16. For text, image, and video requests, see the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/examples/models/core/cosmos3/README.md">Reasoner serving examples</a>, including static-FP8 Nano and Super. The same Cosmos 3 checkpoints also support visual generation through the VisualGen API. See <a class="reference internal" href="#visual-generation-models">Visual Generation Models</a>.</p>
 </aside>
 <aside class="footnote brackets" id="id59" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>14<span class="fn-bracket">]</span></span>
@@ -2415,7 +2415,7 @@ For full documentation, see the <a class="reference internal" href="visual-gener
 <aside class="footnote brackets" id="id80" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span>37<span class="fn-bracket">]</span></span>
 <span class="backrefs">(<a role="doc-backlink" href="#id16">1</a>,<a role="doc-backlink" href="#id38">2</a>,<a role="doc-backlink" href="#id92">3</a>)</span>
-<p>Nemotron Shortcut runs only through modeling_v2 (<code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">require</span></code>; no Modeling V1 fallback) on <code class="docutils literal notranslate"><span class="pre">SM100</span></code> and <code class="docutils literal notranslate"><span class="pre">SM103</span></code> (BF16 on 4× <code class="docutils literal notranslate"><span class="pre">SM103</span></code>, MXFP8/NVFP4 on <code class="docutils literal notranslate"><span class="pre">SM100</span></code>/<code class="docutils literal notranslate"><span class="pre">SM103</span></code>), supporting text, image, and video inputs, one-model MTP, LoRA, static and online EPLB, KV cache reuse, and disaggregated serving. Image and video inputs require <code class="docutils literal notranslate"><span class="pre">opencv-python-headless</span></code>.</p>
+<p>Nemotron Shortcut runs only through modeling_v2 (<code class="docutils literal notranslate"><span class="pre">modeling_v2:</span> <span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">require</span></code>; no Modeling V1 fallback) on <code class="docutils literal notranslate"><span class="pre">SM100</span></code>, <code class="docutils literal notranslate"><span class="pre">SM103</span></code>, and <code class="docutils literal notranslate"><span class="pre">SM107</span></code> (BF16 on 4× <code class="docutils literal notranslate"><span class="pre">SM103</span></code> or <code class="docutils literal notranslate"><span class="pre">SM107</span></code> with at least 256 GiB per GPU, 2×4 <code class="docutils literal notranslate"><span class="pre">SM100</span></code>/<code class="docutils literal notranslate"><span class="pre">SM103</span></code>, and 1×8 <code class="docutils literal notranslate"><span class="pre">SM103</span></code>; MXFP8/NVFP4 on <code class="docutils literal notranslate"><span class="pre">SM100</span></code>/<code class="docutils literal notranslate"><span class="pre">SM103</span></code>/<code class="docutils literal notranslate"><span class="pre">SM107</span></code>), supporting text, image, and video inputs, one-model MTP, LoRA, static EPLB (and online EPLB on <code class="docutils literal notranslate"><span class="pre">SM100</span></code>/<code class="docutils literal notranslate"><span class="pre">SM103</span></code>), KV cache reuse, and disaggregated serving. Image and video inputs require <code class="docutils literal notranslate"><span class="pre">opencv-python-headless</span></code>.</p>
 </aside>
 <aside class="footnote brackets" id="id81" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id19">38</a><span class="fn-bracket">]</span></span>
@@ -2590,9 +2590,9 @@ For full documentation, see the <a class="reference internal" href="visual-gener
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 16, 2026.</p>
+  <p>Last updated on December 17, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
   
 </div></div>
       

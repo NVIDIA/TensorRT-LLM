@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -1331,6 +1331,7 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># is permanently failed: result()/aresult()/_exception() re-raise it on</span>
         <span class="c1"># every subsequent call instead of looking successful.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_terminal_error</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="ne">BaseException</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_logprob_tail_id</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_aborted</span> <span class="o">=</span> <span class="kc">False</span>
         <span class="c1"># Per-output string stop reasons matched during detokenization.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_str_stopped_outputs</span><span class="p">:</span> <span class="n">Dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
@@ -1565,6 +1566,13 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># prompt logprobs handling</span>
         <span class="k">if</span> <span class="n">logprobs_result</span> <span class="ow">and</span> <span class="n">logprobs_result</span><span class="o">.</span><span class="n">prompt</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">output</span><span class="o">.</span><span class="n">prompt_logprobs</span> <span class="o">=</span> <span class="n">logprobs_result</span><span class="o">.</span><span class="n">prompt</span>
+        <span class="c1"># The last prompt row targets the first generated token, even when</span>
+        <span class="c1"># a stop sequence later hides it from the visible completion.</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">seq_idx</span> <span class="o">==</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">output</span><span class="o">.</span><span class="n">prompt_logprobs</span>
+                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_logprob_tail_id</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">):</span>
+            <span class="n">idx</span> <span class="o">=</span> <span class="n">output</span><span class="o">.</span><span class="n">_wire_prompt_len</span> <span class="o">+</span> <span class="nb">len</span><span class="p">(</span><span class="n">decoder_output_prefix</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">idx</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">output</span><span class="o">.</span><span class="n">token_ids</span><span class="p">):</span>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_logprob_tail_id</span> <span class="o">=</span> <span class="n">output</span><span class="o">.</span><span class="n">token_ids</span><span class="p">[</span><span class="n">idx</span><span class="p">]</span>
         <span class="c1"># Generation logprobs are computed by the sampler.</span>
         <span class="k">if</span> <span class="n">has_sampler_outputs</span> <span class="ow">and</span> <span class="p">(</span><span class="n">log_probs</span> <span class="o">:=</span>
                                     <span class="n">response_tensors</span><span class="o">.</span><span class="n">log_probs</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -2086,12 +2094,16 @@ window.runMermaid = runMermaid;</script>
             <span class="k">if</span> <span class="n">output</span><span class="o">.</span><span class="n">prompt_logprobs</span> <span class="ow">and</span> <span class="n">prompt_token_ids</span><span class="p">:</span>
                 <span class="k">try</span><span class="p">:</span>
                     <span class="n">prompt_lps</span> <span class="o">=</span> <span class="p">[]</span>
-                    <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">entry</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">output</span><span class="o">.</span><span class="n">prompt_logprobs</span><span class="p">):</span>
-                        <span class="k">if</span> <span class="n">i</span> <span class="o">&gt;=</span> <span class="nb">len</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">):</span>
+                    <span class="c1"># Each row predicts the next token. The last row</span>
+                    <span class="c1"># predicts the first token that the engine generates.</span>
+                    <span class="k">for</span> <span class="n">pos</span><span class="p">,</span> <span class="n">entry</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">output</span><span class="o">.</span><span class="n">prompt_logprobs</span><span class="p">,</span> <span class="mi">1</span><span class="p">):</span>
+                        <span class="k">if</span> <span class="n">pos</span> <span class="o">&gt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">):</span>
                             <span class="k">break</span>
-                        <span class="n">token_id</span> <span class="o">=</span> <span class="n">prompt_token_ids</span><span class="p">[</span><span class="n">i</span><span class="p">]</span>
                         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">entry</span><span class="p">,</span> <span class="nb">dict</span><span class="p">):</span>
-                            <span class="k">if</span> <span class="n">token_id</span> <span class="ow">in</span> <span class="n">entry</span><span class="p">:</span>
+                            <span class="n">token_id</span> <span class="o">=</span> <span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">[</span><span class="n">pos</span><span class="p">]</span>
+                                        <span class="k">if</span> <span class="n">pos</span> <span class="o">&lt;</span> <span class="nb">len</span><span class="p">(</span><span class="n">prompt_token_ids</span><span class="p">)</span> <span class="k">else</span>
+                                        <span class="bp">self</span><span class="o">.</span><span class="n">_prompt_logprob_tail_id</span><span class="p">)</span>
+                            <span class="k">if</span> <span class="n">token_id</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">token_id</span> <span class="ow">in</span> <span class="n">entry</span><span class="p">:</span>
                                 <span class="n">lp_obj</span> <span class="o">=</span> <span class="n">entry</span><span class="p">[</span><span class="n">token_id</span><span class="p">]</span>
                                 <span class="n">lp</span> <span class="o">=</span> <span class="n">lp_obj</span><span class="o">.</span><span class="n">logprob</span> <span class="k">if</span> <span class="nb">hasattr</span><span class="p">(</span>
                                     <span class="n">lp_obj</span><span class="p">,</span> <span class="s1">'logprob'</span><span class="p">)</span> <span class="k">else</span> <span class="nb">float</span><span class="p">(</span><span class="n">lp_obj</span><span class="p">)</span>
@@ -2103,7 +2115,7 @@ window.runMermaid = runMermaid;</script>
                         <span class="n">ppl</span> <span class="o">=</span> <span class="n">math</span><span class="o">.</span><span class="n">exp</span><span class="p">(</span><span class="o">-</span><span class="n">mean_lp</span><span class="p">)</span>
                         <span class="k">if</span> <span class="n">math</span><span class="o">.</span><span class="n">isfinite</span><span class="p">(</span><span class="n">ppl</span><span class="p">):</span>
                             <span class="n">metrics_stats</span><span class="p">[</span><span class="n">MetricNames</span><span class="o">.</span><span class="n">PREFILL_PERPLEXITY</span><span class="p">]</span> <span class="o">=</span> <span class="n">ppl</span>
-                <span class="k">except</span> <span class="p">(</span><span class="ne">ValueError</span><span class="p">,</span> <span class="ne">TypeError</span><span class="p">):</span>
+                <span class="k">except</span> <span class="p">(</span><span class="ne">ValueError</span><span class="p">,</span> <span class="ne">TypeError</span><span class="p">,</span> <span class="ne">OverflowError</span><span class="p">):</span>
                     <span class="n">logger</span><span class="o">.</span><span class="n">debug</span><span class="p">(</span><span class="s2">"Failed to compute prefill perplexity:</span><span class="se">\n</span><span class="s2">"</span>
                                  <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">traceback</span><span class="o">.</span><span class="n">format_exc</span><span class="p">()</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
 
@@ -2840,9 +2852,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 16, 2026.</p>
+  <p>Last updated on December 17, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
   
 </div></div>
       

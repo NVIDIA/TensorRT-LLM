@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -1135,6 +1135,7 @@ window.runMermaid = runMermaid;</script>
                                     <span class="n">build_prompt_embeds</span><span class="p">,</span> <span class="n">multimodal_item_spans</span><span class="p">,</span>
                                     <span class="n">multimodal_run_spans</span><span class="p">,</span> <span class="n">remap_prompt_embeds</span><span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..logger</span><span class="w"> </span><span class="kn">import</span> <span class="n">logger</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">..mapping</span><span class="w"> </span><span class="kn">import</span> <span class="n">CpType</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..sampling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">LogitsProcessor</span><span class="p">,</span> <span class="n">SamplingParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">..scheduling_params</span><span class="w"> </span><span class="kn">import</span> <span class="n">SchedulingParams</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">.engine_client.postprocessor_hook</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span><span class="n">PostProcessorHook</span><span class="p">,</span>
@@ -1549,6 +1550,7 @@ window.runMermaid = runMermaid;</script>
     <span class="n">_is_attached_frontend</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">_is_remote_engine_frontend</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">_tokenizer_dir</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">_unresolved_tokenizer</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">input_processor</span><span class="p">:</span> <span class="n">InputProcessor</span> <span class="o">|</span> <span class="n">BaseMultimodalInputProcessor</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span>
@@ -1578,6 +1580,13 @@ window.runMermaid = runMermaid;</script>
 
         <span class="k">try</span><span class="p">:</span>
             <span class="n">env_overrides</span> <span class="o">=</span> <span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"env_overrides"</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">env_overrides</span> <span class="ow">and</span> <span class="nb">any</span><span class="p">(</span>
+                    <span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"TLLM_ENGINE_"</span><span class="p">)</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">env_overrides</span><span class="p">):</span>
+                <span class="kn">from</span><span class="w"> </span><span class="nn">.engine_client._endpoint_config</span><span class="w"> </span><span class="kn">import</span> \
+                    <span class="n">validate_engine_env_overrides</span>
+                <span class="n">validate_engine_env_overrides</span><span class="p">(</span>
+                    <span class="n">env_overrides</span><span class="p">,</span>
+                    <span class="n">process_endpoint</span><span class="o">=</span><span class="n">os</span><span class="o">.</span><span class="n">getenv</span><span class="p">(</span><span class="s2">"TLLM_ENGINE_ENDPOINT"</span><span class="p">))</span>
             <span class="n">launch_queues</span> <span class="o">=</span> <span class="n">os</span><span class="o">.</span><span class="n">environ</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">LAUNCH_QUEUES_ENV</span><span class="p">)</span>
             <span class="c1"># Rebalance validation and launch-queue setup read process state.</span>
             <span class="c1"># Apply caller overrides before either one observes that state.</span>
@@ -1595,7 +1604,8 @@ window.runMermaid = runMermaid;</script>
             <span class="bp">self</span><span class="o">.</span><span class="n">_is_attached_frontend</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span>
                 <span class="n">attach_env</span><span class="p">)</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span><span class="p">:</span>
-                <span class="kn">from</span><span class="w"> </span><span class="nn">.engine_client.grpc_proxy</span><span class="w"> </span><span class="kn">import</span> <span class="n">validate_engine_endpoint</span>
+                <span class="kn">from</span><span class="w"> </span><span class="nn">.engine_client._endpoint_config</span><span class="w"> </span><span class="kn">import</span> \
+                    <span class="n">validate_engine_endpoint</span>
 
                 <span class="c1"># Validate remote settings before any tokenizer or model download.</span>
                 <span class="n">validate_engine_endpoint</span><span class="p">(</span><span class="n">endpoint_env</span><span class="p">)</span>
@@ -1658,61 +1668,27 @@ window.runMermaid = runMermaid;</script>
                         <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="vm">__class__</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2"> got invalid argument: </span><span class="si">{</span><span class="n">key</span><span class="si">}</span><span class="s2">"</span>
                     <span class="p">)</span>
 
-            <span class="n">resolved_tokenizer_dir</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
             <span class="n">effective_tokenizer</span> <span class="o">=</span> <span class="n">tokenizer</span>
             <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">skip_tokenizer_init</span><span class="p">:</span>
-                <span class="n">tok_raw</span> <span class="o">=</span> <span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">tokenizer</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span>
-                    <span class="n">tokenizer</span><span class="p">,</span> <span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">Path</span><span class="p">))</span> <span class="k">else</span> <span class="s2">""</span><span class="p">)</span>
-                <span class="n">model_raw</span> <span class="o">=</span> <span class="p">(</span><span class="nb">str</span><span class="p">(</span><span class="n">model</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span> <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span>
-                    <span class="n">model</span><span class="p">,</span> <span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">Path</span><span class="p">))</span> <span class="k">else</span> <span class="s2">""</span><span class="p">)</span>
-                <span class="n">resolved_tokenizer_dir</span> <span class="o">=</span> <span class="n">Path</span><span class="p">(</span><span class="n">tok_raw</span><span class="p">)</span> <span class="k">if</span> <span class="n">tok_raw</span> <span class="k">else</span> <span class="kc">None</span>
-                <span class="k">if</span> <span class="p">(</span><span class="n">resolved_tokenizer_dir</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
-                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">resolved_tokenizer_dir</span><span class="o">.</span><span class="n">is_dir</span><span class="p">()</span>
-                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">tok_raw</span><span class="o">.</span><span class="n">startswith</span><span class="p">((</span><span class="s2">"."</span><span class="p">,</span> <span class="s2">"/"</span><span class="p">,</span> <span class="s2">"~"</span><span class="p">))):</span>
-                    <span class="n">same_as_model</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">model_raw</span><span class="p">)</span> <span class="ow">and</span> <span class="n">tok_raw</span> <span class="o">==</span> <span class="n">model_raw</span>
-                    <span class="n">tok_rev</span> <span class="o">=</span> <span class="n">tokenizer_revision</span> <span class="ow">or</span> <span class="p">(</span><span class="n">revision</span>
-                                                     <span class="k">if</span> <span class="n">same_as_model</span> <span class="k">else</span> <span class="kc">None</span><span class="p">)</span>
-                    <span class="n">tok_spec</span> <span class="o">=</span> <span class="n">tok_raw</span>
-                <span class="k">elif</span> <span class="p">(</span><span class="n">tokenizer</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">model_raw</span>
-                      <span class="ow">and</span> <span class="ow">not</span> <span class="n">Path</span><span class="p">(</span><span class="n">model_raw</span><span class="p">)</span><span class="o">.</span><span class="n">is_dir</span><span class="p">()</span>
-                      <span class="ow">and</span> <span class="ow">not</span> <span class="n">model_raw</span><span class="o">.</span><span class="n">startswith</span><span class="p">((</span><span class="s2">"."</span><span class="p">,</span> <span class="s2">"/"</span><span class="p">,</span> <span class="s2">"~"</span><span class="p">))</span>
-                      <span class="ow">and</span> <span class="p">(</span><span class="n">tokenizer_revision</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span>
-                           <span class="p">(</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"custom_tokenizer"</span><span class="p">)</span>
-                            <span class="ow">and</span> <span class="n">revision</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">))):</span>
-                    <span class="n">tok_rev</span> <span class="o">=</span> <span class="n">tokenizer_revision</span> <span class="ow">or</span> <span class="n">revision</span>
-                    <span class="n">tok_spec</span> <span class="o">=</span> <span class="n">model_raw</span>
-                <span class="k">else</span><span class="p">:</span>
-                    <span class="n">tok_rev</span> <span class="o">=</span> <span class="kc">None</span>
-                    <span class="n">tok_spec</span> <span class="o">=</span> <span class="s2">""</span>
-                <span class="k">if</span> <span class="n">tok_spec</span><span class="p">:</span>
-                    <span class="kn">from</span><span class="w"> </span><span class="nn">.llm_utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">_REMOTE_METADATA_PATTERNS</span>
-                    <span class="kn">from</span><span class="w"> </span><span class="nn">.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">download_hf_partial</span>
-                    <span class="n">tok_patterns</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">_REMOTE_METADATA_PATTERNS</span><span class="p">)</span>
-                    <span class="k">if</span> <span class="n">trust_remote_code</span><span class="p">:</span>
-                        <span class="n">tok_patterns</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="s2">"*.py"</span><span class="p">)</span>
-                    <span class="k">try</span><span class="p">:</span>
-                        <span class="n">cached_tok_dir</span> <span class="o">=</span> <span class="n">download_hf_partial</span><span class="p">(</span>
-                            <span class="n">tok_spec</span><span class="p">,</span>
-                            <span class="n">allow_patterns</span><span class="o">=</span><span class="n">tok_patterns</span><span class="p">,</span>
-                            <span class="n">revision</span><span class="o">=</span><span class="n">tok_rev</span><span class="p">,</span>
-                        <span class="p">)</span>
-                    <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">exc</span><span class="p">:</span>
-                        <span class="k">if</span> <span class="n">tok_rev</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                                <span class="sa">f</span><span class="s2">"Failed to resolve tokenizer snapshot for </span><span class="si">{</span><span class="n">tok_spec</span><span class="si">!r}</span><span class="s2"> "</span>
-                                <span class="sa">f</span><span class="s2">"at revision </span><span class="si">{</span><span class="n">tok_rev</span><span class="si">!r}</span><span class="s2">: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span> <span class="kn">from</span><span class="w"> </span><span class="nn">exc</span>
-                        <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
-                            <span class="sa">f</span><span class="s2">"Failed to download tokenizer metadata for </span><span class="si">{</span><span class="n">tok_spec</span><span class="si">!r}</span><span class="s2">: </span><span class="si">{</span><span class="n">exc</span><span class="si">}</span><span class="s2">"</span>
-                        <span class="p">)</span>
+                <span class="kn">from</span><span class="w"> </span><span class="nn">.llm_utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">resolve_remote_tokenizer_dir</span>
+
+                <span class="n">source</span> <span class="o">=</span> <span class="n">tokenizer</span>
+                <span class="k">if</span> <span class="p">(</span><span class="n">source</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span>
+                    <span class="p">(</span><span class="n">tokenizer_revision</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">or</span>
+                     <span class="p">(</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"custom_tokenizer"</span><span class="p">)</span> <span class="ow">and</span> <span class="n">revision</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">))</span>
+                        <span class="ow">and</span> <span class="ow">not</span> <span class="n">Path</span><span class="p">(</span><span class="n">os</span><span class="o">.</span><span class="n">path</span><span class="o">.</span><span class="n">expanduser</span><span class="p">(</span><span class="n">model</span><span class="p">))</span><span class="o">.</span><span class="n">is_dir</span><span class="p">()):</span>
+                    <span class="n">source</span> <span class="o">=</span> <span class="n">model</span>
+                <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">source</span><span class="p">,</span> <span class="p">(</span><span class="nb">str</span><span class="p">,</span> <span class="n">Path</span><span class="p">))</span> <span class="ow">and</span> <span class="nb">str</span><span class="p">(</span><span class="n">source</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">():</span>
+                    <span class="bp">self</span><span class="o">.</span><span class="n">_tokenizer_dir</span> <span class="o">=</span> <span class="n">resolve_remote_tokenizer_dir</span><span class="p">(</span>
+                        <span class="n">source</span><span class="p">,</span>
+                        <span class="n">model_spec</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
+                        <span class="n">revision</span><span class="o">=</span><span class="n">revision</span><span class="p">,</span>
+                        <span class="n">tokenizer_revision</span><span class="o">=</span><span class="n">tokenizer_revision</span><span class="p">,</span>
+                        <span class="n">trust_remote_code</span><span class="o">=</span><span class="n">trust_remote_code</span><span class="p">)</span>
+                    <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_tokenizer_dir</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+                        <span class="n">effective_tokenizer</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_tokenizer_dir</span>
                     <span class="k">else</span><span class="p">:</span>
-                        <span class="k">if</span> <span class="n">cached_tok_dir</span><span class="o">.</span><span class="n">is_dir</span><span class="p">():</span>
-                            <span class="n">resolved_tokenizer_dir</span> <span class="o">=</span> <span class="n">cached_tok_dir</span>
-                            <span class="n">effective_tokenizer</span> <span class="o">=</span> <span class="n">cached_tok_dir</span>
-                        <span class="k">elif</span> <span class="n">tok_rev</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                                <span class="sa">f</span><span class="s2">"Tokenizer snapshot for </span><span class="si">{</span><span class="n">tok_spec</span><span class="si">!r}</span><span class="s2"> at revision "</span>
-                                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">tok_rev</span><span class="si">!r}</span><span class="s2"> did not resolve to a local directory: "</span>
-                                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">cached_tok_dir</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+                        <span class="bp">self</span><span class="o">.</span><span class="n">_unresolved_tokenizer</span> <span class="o">=</span> <span class="nb">str</span><span class="p">(</span><span class="n">source</span><span class="p">)</span><span class="o">.</span><span class="n">strip</span><span class="p">()</span>
 
             <span class="bp">self</span><span class="o">.</span><span class="n">args</span> <span class="o">=</span> <span class="n">llm_args_cls</span><span class="p">(</span><span class="n">model</span><span class="o">=</span><span class="n">model</span><span class="p">,</span>
                                      <span class="n">tokenizer</span><span class="o">=</span><span class="n">effective_tokenizer</span><span class="p">,</span>
@@ -1804,7 +1780,6 @@ window.runMermaid = runMermaid;</script>
             <span class="bp">self</span><span class="o">.</span><span class="n">_encoder_executor</span> <span class="o">=</span> <span class="kc">None</span>
 
             <span class="bp">self</span><span class="o">.</span><span class="n">_hf_model_dir</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="kc">None</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">_tokenizer_dir</span><span class="p">:</span> <span class="n">Optional</span><span class="p">[</span><span class="n">Path</span><span class="p">]</span> <span class="o">=</span> <span class="n">resolved_tokenizer_dir</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_hf_model_config</span> <span class="o">=</span> <span class="kc">None</span>
             <span class="c1"># The EOS token id or ids config.json names, for a tokenizer and</span>
             <span class="c1"># a generation_config.json that name none.</span>
@@ -3219,9 +3194,14 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># Skip check for gen-only requests.</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">enable_chunked_prefill</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">is_gen_only</span><span class="p">:</span>
             <span class="n">max_num_tokens</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">max_num_tokens</span>
-            <span class="k">if</span> <span class="n">max_num_tokens</span> <span class="ow">and</span> <span class="n">prompt_len</span> <span class="o">/</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">parallel_config</span><span class="o">.</span><span class="n">cp_size</span> <span class="o">&gt;</span> <span class="n">max_num_tokens</span><span class="p">:</span>
+            <span class="n">parallel</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">parallel_config</span>
+            <span class="n">cp_size</span> <span class="o">=</span> <span class="n">parallel</span><span class="o">.</span><span class="n">cp_size</span>
+            <span class="k">if</span> <span class="p">(</span><span class="n">cp_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">parallel</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+                    <span class="ow">and</span> <span class="n">parallel</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">==</span> <span class="n">CpType</span><span class="o">.</span><span class="n">ULYSSES</span><span class="p">):</span>
+                <span class="n">cp_size</span> <span class="o">=</span> <span class="mi">1</span>
+            <span class="k">if</span> <span class="n">max_num_tokens</span> <span class="ow">and</span> <span class="n">prompt_len</span> <span class="o">&gt;</span> <span class="n">max_num_tokens</span> <span class="o">*</span> <span class="n">cp_size</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="n">RequestError</span><span class="p">(</span>
-                    <span class="sa">f</span><span class="s2">"The prompt length (</span><span class="si">{</span><span class="n">prompt_len</span><span class="o">/</span><span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">parallel_config</span><span class="o">.</span><span class="n">cp_size</span><span class="si">}</span><span class="s2">) should not exceed "</span>
+                    <span class="sa">f</span><span class="s2">"The prompt length (</span><span class="si">{</span><span class="n">prompt_len</span><span class="w"> </span><span class="o">/</span><span class="w"> </span><span class="n">cp_size</span><span class="si">}</span><span class="s2">) should not exceed "</span>
                     <span class="sa">f</span><span class="s2">"max_num_tokens (</span><span class="si">{</span><span class="n">max_num_tokens</span><span class="si">}</span><span class="s2">)"</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_check_one_model_speculative_sampling</span><span class="p">(</span><span class="n">sampling_params</span><span class="p">)</span>
 
@@ -3869,7 +3849,9 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># Create the standard executor for generate()/generate_async()</span>
         <span class="c1"># TODO: revisit gather_context_logits</span>
         <span class="n">return_logits</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">args</span><span class="o">.</span><span class="n">gather_generation_logits</span>
-        <span class="n">remote_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="n">remote_kwargs</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">|</span> <span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_unresolved_tokenizer</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">remote_kwargs</span><span class="p">[</span><span class="s2">"unresolved_tokenizer"</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_unresolved_tokenizer</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_is_remote_engine_frontend</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">_generation_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="n">eos</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_generation_config</span><span class="o">.</span><span class="n">eos_token_id</span>
             <span class="k">if</span> <span class="n">eos</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -4054,9 +4036,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 16, 2026.</p>
+  <p>Last updated on December 17, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
   
 </div></div>
       

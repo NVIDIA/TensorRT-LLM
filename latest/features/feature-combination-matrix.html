@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -959,13 +959,13 @@ dtypes, replay environment variables, and accuracy-validation requirements.</p>
 <td><p></p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p>Speculative Decoding — Linear</p></td>
+<tr class="row-odd"><td><p>Speculative Decoding — Linear<a class="footnote-reference brackets" href="#qwen4-mtp" id="id1" role="doc-noteref"><span class="fn-bracket">[</span>1<span class="fn-bracket">]</span></a></p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>No</p></td>
 <td><p>Yes</p></td>
-<td><p>Yes<a class="footnote-reference brackets" href="#helix-spec" id="id1" role="doc-noteref"><span class="fn-bracket">[</span>1<span class="fn-bracket">]</span></a></p></td>
+<td><p>Yes<a class="footnote-reference brackets" href="#helix-spec" id="id2" role="doc-noteref"><span class="fn-bracket">[</span>2<span class="fn-bracket">]</span></a></p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
@@ -1049,7 +1049,7 @@ dtypes, replay environment variables, and accuracy-validation requirements.</p>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
-<td><p>Yes<a class="footnote-reference brackets" href="#helix-reuse" id="id2" role="doc-noteref"><span class="fn-bracket">[</span>2<span class="fn-bracket">]</span></a></p></td>
+<td><p>Yes<a class="footnote-reference brackets" href="#helix-reuse" id="id3" role="doc-noteref"><span class="fn-bracket">[</span>3<span class="fn-bracket">]</span></a></p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
@@ -1075,7 +1075,7 @@ dtypes, replay environment variables, and accuracy-validation requirements.</p>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
-<td><p>No (EAGLE 3); others untested<a class="footnote-reference brackets" href="#dynamic-tree-swa" id="id3" role="doc-noteref"><span class="fn-bracket">[</span>3<span class="fn-bracket">]</span></a></p></td>
+<td><p>No (EAGLE 3); others untested<a class="footnote-reference brackets" href="#dynamic-tree-swa" id="id4" role="doc-noteref"><span class="fn-bracket">[</span>4<span class="fn-bracket">]</span></a></p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
 <td><p>Yes</p></td>
@@ -1175,16 +1175,20 @@ dtypes, replay environment variables, and accuracy-validation requirements.</p>
 </section>
 <hr class="footnotes docutils" />
 <aside class="footnote-list brackets">
-<aside class="footnote brackets" id="helix-spec" role="doc-footnote">
+<aside class="footnote brackets" id="qwen4-mtp" role="doc-footnote">
 <span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id1">1</a><span class="fn-bracket">]</span></span>
+<p>For Qwen3.8-Flash-Next (Qwen4-Exp), use vanilla MTP or linear MTP-Eagle (<code class="docutils literal notranslate"><span class="pre">use_dynamic_tree=False</span></code>).</p>
+</aside>
+<aside class="footnote brackets" id="helix-spec" role="doc-footnote">
+<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id2">2</a><span class="fn-bracket">]</span></span>
 <p>DSpark with aggregated Helix. See <a class="reference internal" href="helix.html#speculative-decoding-with-dspark"><span class="std std-ref">Helix Parallelism</span></a>.</p>
 </aside>
 <aside class="footnote brackets" id="helix-reuse" role="doc-footnote">
-<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id2">2</a><span class="fn-bracket">]</span></span>
+<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id3">3</a><span class="fn-bracket">]</span></span>
 <p>Aggregated Helix only, in whole ledger blocks with partial-block reuse off and no retention <code class="docutils literal notranslate"><span class="pre">duration_ms</span></code>. See <a class="reference internal" href="helix.html#kv-cache-block-reuse"><span class="std std-ref">Helix Parallelism</span></a>.</p>
 </aside>
 <aside class="footnote brackets" id="dynamic-tree-swa" role="doc-footnote">
-<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id3">3</a><span class="fn-bracket">]</span></span>
+<span class="label"><span class="fn-bracket">[</span><a role="doc-backlink" href="#id4">4</a><span class="fn-bracket">]</span></span>
 <p>EAGLE 3 dynamic tree mode does not support sliding window attention. See <a class="reference internal" href="speculative-decoding.html#dynamic-tree-mode"><span class="std std-ref">Dynamic Tree Mode</span></a> for its attention restrictions. Other dynamic-tree implementations are untested with sliding window attention.</p>
 </aside>
 </aside>
@@ -1314,9 +1318,9 @@ dtypes, replay environment variables, and accuracy-validation requirements.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 16, 2026.</p>
+  <p>Last updated on December 17, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
   
 </div></div>
       

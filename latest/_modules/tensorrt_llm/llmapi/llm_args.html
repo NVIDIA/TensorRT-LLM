@@ -419,7 +419,7 @@ window.runMermaid = runMermaid;</script>
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -434,7 +434,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
   
     
     <script src="../../../_static/searchtools.js"></script>
@@ -5014,6 +5014,32 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"master to accept connections. Raise it when the wait spans a "</span>
         <span class="s2">"container start on another node. Expiring fails the server at "</span>
         <span class="s2">"startup."</span><span class="p">)</span>
+    <span class="n">host_tier_chain</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">False</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"Put the pool behind this server's host cache tier: "</span>
+        <span class="s2">"nothing is written to the pool on compute, and a page the host tier "</span>
+        <span class="s2">"drops is put to the pool instead. Covers prompt blocks only. Needs a "</span>
+        <span class="s2">"host tier with no tier below it, a role that writes to the pool, and "</span>
+        <span class="s2">"no cold-page codec. Multimodal requests are not put."</span><span class="p">)</span>
+    <span class="n">exclusive_pool</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="n">Field</span><span class="p">(</span>
+        <span class="kc">False</span><span class="p">,</span>
+        <span class="n">telemetry</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
+        <span class="n">description</span><span class="o">=</span><span class="s2">"With host_tier_chain, keep each block in one tier: a "</span>
+        <span class="s2">"pool hit loaded into GPU pages has its pool copy removed 12 s after "</span>
+        <span class="s2">"the load, retried until 16.5 s. A server that finds a block relies on "</span>
+        <span class="s2">"the read lease its lookup takes (the master's --default_kv_lease_ttl, "</span>
+        <span class="s2">"10 s by default) to keep the block until it loads, and a removal the "</span>
+        <span class="s2">"lease still refuses keeps the copy, so the lease must outlast that "</span>
+        <span class="s2">"lookup-to-load gap and stay below 16.5 s."</span><span class="p">)</span>
+
+    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">_check_host_tier_chain</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"MooncakeStoreConfig"</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""An exclusive pool removes the copies of what the chain puts back."""</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">exclusive_pool</span> <span class="ow">and</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">host_tier_chain</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="s2">"mooncake_store.exclusive_pool needs host_tier_chain: true"</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span>
 
     <span class="nd">@field_validator</span><span class="p">(</span><span class="s2">"segment_size"</span><span class="p">,</span> <span class="n">mode</span><span class="o">=</span><span class="s2">"after"</span><span class="p">)</span>
     <span class="nd">@classmethod</span>
@@ -6093,6 +6119,24 @@ window.runMermaid = runMermaid;</script>
             <span class="ow">and</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"transformer_layer_config"</span><span class="p">),</span> <span class="nb">dict</span><span class="p">))</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_resolve_speculators_dspark_layer_types</span><span class="p">(</span><span class="n">layer</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">num_layers</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+                                            <span class="n">causal_swa</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Derive per-layer attention types for a translated speculators DSpark config."""</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="n">causal_swa</span><span class="p">:</span>
+        <span class="k">return</span> <span class="p">[</span><span class="s2">"full_attention"</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_layers</span>
+    <span class="n">explicit</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"layer_types"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">list</span><span class="p">(</span><span class="n">explicit</span><span class="p">)</span>
+    <span class="n">max_window_layers</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_window_layers"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">max_window_layers</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">boundary</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">max_window_layers</span><span class="p">)</span>
+        <span class="k">return</span> <span class="p">[</span>
+            <span class="s2">"full_attention"</span> <span class="k">if</span> <span class="n">i</span> <span class="o">&lt;</span> <span class="n">boundary</span> <span class="k">else</span> <span class="s2">"sliding_attention"</span>
+            <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">num_layers</span><span class="p">)</span>
+        <span class="p">]</span>
+    <span class="k">return</span> <span class="p">[</span><span class="s2">"sliding_attention"</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_layers</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">translate_speculators_dspark_config</span><span class="p">(</span><span class="n">config_dict</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">:</span>
 <span class="w">    </span><span class="sd">"""Translate a speculators-format DSpark ``config.json`` for TRT-LLM.</span>
 
@@ -6103,9 +6147,12 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    - ``aux_hidden_state_layer_ids`` name the layer whose input is captured;</span>
 <span class="sd">      ``target_layer_ids`` name the 0-indexed layer whose output is, so each id</span>
 <span class="sd">      is one less.</span>
-<span class="sd">    - The sliding window is dropped, because the drafter attention backends</span>
-<span class="sd">      reject non-causal windows. That is exact while the context fits in the</span>
-<span class="sd">      trained window (2048 tokens for the Kimi K3 drafter).</span>
+<span class="sd">    - Non-causal sliding windows are dropped (the drafter attention backends</span>
+<span class="sd">      reject them); causal windows (explicit ``is_causal=True``, or</span>
+<span class="sd">      ``sliding_window_non_causal is False`` when ``is_causal`` is not set,</span>
+<span class="sd">      with ``use_sliding_window`` and ``sliding_window``) are preserved.</span>
+<span class="sd">      An explicit ``is_causal`` takes precedence over ``sliding_window_non_causal``</span>
+<span class="sd">      and is forwarded on the translated config.</span>
 <span class="sd">    - The checkpoint's ``block_size`` is not carried over: the runtime block</span>
 <span class="sd">      follows ``max_draft_len``.</span>
 
@@ -6139,18 +6186,36 @@ window.runMermaid = runMermaid;</script>
         <span class="n">key</span><span class="p">:</span> <span class="n">layer</span><span class="p">[</span><span class="n">key</span><span class="p">]</span>
         <span class="k">for</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">_SPECULATORS_BACKBONE_KEYS</span> <span class="k">if</span> <span class="n">key</span> <span class="ow">in</span> <span class="n">layer</span>
     <span class="p">}</span>
+    <span class="n">explicit_is_causal</span> <span class="o">=</span> <span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"is_causal"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit_is_causal</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">explicit_is_causal</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"is_causal"</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit_is_causal</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">declares_causal_window</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">explicit_is_causal</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">declares_causal_window</span> <span class="o">=</span> <span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"sliding_window_non_causal"</span><span class="p">)</span>
+                                  <span class="ow">is</span> <span class="kc">False</span><span class="p">)</span>
+    <span class="n">causal_swa</span> <span class="o">=</span> <span class="p">(</span><span class="n">declares_causal_window</span>
+                  <span class="ow">and</span> <span class="nb">bool</span><span class="p">(</span><span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"use_sliding_window"</span><span class="p">))</span>
+                  <span class="ow">and</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"sliding_window"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">)</span>
     <span class="n">translated</span><span class="o">.</span><span class="n">update</span><span class="p">(</span>
         <span class="n">architectures</span><span class="o">=</span><span class="p">[</span><span class="s2">"Qwen3ForCausalLM"</span><span class="p">],</span>
         <span class="n">model_type</span><span class="o">=</span><span class="s2">"qwen3"</span><span class="p">,</span>
         <span class="n">tie_word_embeddings</span><span class="o">=</span><span class="nb">bool</span><span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"tie_word_embeddings"</span><span class="p">,</span> <span class="kc">False</span><span class="p">)),</span>
         <span class="n">torch_dtype</span><span class="o">=</span><span class="p">(</span><span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"dtype"</span><span class="p">)</span> <span class="ow">or</span> <span class="n">config_dict</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"torch_dtype"</span><span class="p">)</span>
                      <span class="ow">or</span> <span class="s2">"bfloat16"</span><span class="p">),</span>
-        <span class="n">use_sliding_window</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
-        <span class="n">sliding_window</span><span class="o">=</span><span class="kc">None</span><span class="p">,</span>
-        <span class="n">max_window_layers</span><span class="o">=</span><span class="n">num_layers</span><span class="p">,</span>
-        <span class="n">layer_types</span><span class="o">=</span><span class="p">[</span><span class="s2">"full_attention"</span><span class="p">]</span> <span class="o">*</span> <span class="n">num_layers</span><span class="p">,</span>
+        <span class="n">use_sliding_window</span><span class="o">=</span><span class="n">causal_swa</span><span class="p">,</span>
+        <span class="n">sliding_window</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="n">layer</span><span class="p">[</span><span class="s2">"sliding_window"</span><span class="p">])</span> <span class="k">if</span> <span class="n">causal_swa</span> <span class="k">else</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">max_window_layers</span><span class="o">=</span><span class="p">(</span><span class="nb">int</span><span class="p">(</span><span class="n">layer</span><span class="p">[</span><span class="s2">"max_window_layers"</span><span class="p">])</span> <span class="k">if</span> <span class="n">causal_swa</span>
+                           <span class="ow">and</span> <span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"max_window_layers"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span>
+                           <span class="n">num_layers</span><span class="p">),</span>
+        <span class="n">layer_types</span><span class="o">=</span><span class="n">_resolve_speculators_dspark_layer_types</span><span class="p">(</span>
+            <span class="n">layer</span><span class="p">,</span> <span class="n">num_layers</span><span class="p">,</span> <span class="n">causal_swa</span><span class="p">),</span>
         <span class="n">dflash_config</span><span class="o">=</span><span class="n">dflash_config</span><span class="p">,</span>
     <span class="p">)</span>
+    <span class="k">if</span> <span class="n">explicit_is_causal</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">translated</span><span class="p">[</span><span class="s2">"is_causal"</span><span class="p">]</span> <span class="o">=</span> <span class="nb">bool</span><span class="p">(</span><span class="n">explicit_is_causal</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">causal_swa</span><span class="p">:</span>
+        <span class="n">translated</span><span class="p">[</span><span class="s2">"sliding_window_non_causal"</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="n">rope_theta</span> <span class="o">=</span> <span class="p">(</span><span class="n">layer</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"rope_parameters"</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"rope_theta"</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">rope_theta</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
         <span class="n">translated</span><span class="p">[</span><span class="s2">"rope_theta"</span><span class="p">]</span> <span class="o">=</span> <span class="n">rope_theta</span>
@@ -8292,8 +8357,7 @@ window.runMermaid = runMermaid;</script>
         <span class="s2">"'per_request' commits them only after the final context chunk; "</span>
         <span class="s2">"'per_conversation' uses 'per_request' commits and retains committed "</span>
         <span class="s2">"SWA-window blocks and Mamba stable-boundary state for up to "</span>
-        <span class="s2">"`max_num_turns` completed turns. Periodic Mamba state snapshots "</span>
-        <span class="s2">"are disabled with 'per_conversation'. All reusable blocks remain "</span>
+        <span class="s2">"`max_num_turns` completed turns. All reusable blocks remain "</span>
         <span class="s2">"subject to normal cache eviction. "</span>
         <span class="s2">"Requests without conversation params use 'per_request' behavior. When "</span>
         <span class="s2">"'all_reusable' and SWA scratch reuse are both enabled, only non-scratch "</span>
@@ -9216,25 +9280,6 @@ window.runMermaid = runMermaid;</script>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="s2">"block_reuse_config.enable_branch_snapshot requires "</span>
                     <span class="s2">"kv_cache_config.use_kv_cache_manager_v2=True."</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span></div>
-
-
-<div class="viewcode-block" id="KvCacheConfig.disable_periodic_mamba_snapshots_for_conversations">
-<a class="viewcode-back" href="../../../llm-api/reference/KvCacheConfig.html#tensorrt_llm.llmapi.KvCacheConfig.disable_periodic_mamba_snapshots_for_conversations">[docs]</a>
-    <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">disable_periodic_mamba_snapshots_for_conversations</span><span class="p">(</span>
-            <span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'KvCacheConfig'</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Use only explicit stable boundaries for conversation reuse."""</span>
-        <span class="k">if</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">block_reuse_config</span><span class="o">.</span><span class="n">policy</span> <span class="o">==</span> <span class="s2">"per_conversation"</span>
-                <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">periodic_snapshot_interval</span> <span class="o">!=</span> <span class="mi">0</span><span class="p">):</span>
-            <span class="n">interval</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">periodic_snapshot_interval</span>
-            <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"'kv_cache_config.mamba_state_config.periodic_snapshot_interval=</span><span class="si">{</span><span class="n">interval</span><span class="si">}</span><span class="s2">' "</span>
-                <span class="s2">"is ignored because "</span>
-                <span class="s2">"'kv_cache_config.block_reuse_config.policy=per_conversation' disables "</span>
-                <span class="s2">"periodic Mamba snapshots; setting it to 0."</span><span class="p">)</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">mamba_state_config</span><span class="o">.</span><span class="n">model_copy</span><span class="p">(</span>
-                <span class="n">update</span><span class="o">=</span><span class="p">{</span><span class="s2">"periodic_snapshot_interval"</span><span class="p">:</span> <span class="mi">0</span><span class="p">})</span>
         <span class="k">return</span> <span class="bp">self</span></div>
 
 
@@ -12152,7 +12197,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        Mirrors the config-time-knowable conditions of</span>
 <span class="sd">        ``KvCacheCreator.try_prepare_estimation``: the</span>
 <span class="sd">        ``TRTLLM_SKIP_KV_CACHE_ESTIMATION`` env var, a VANILLA target</span>
-<span class="sd">        attention backend, and context parallelism other than aggregated</span>
+<span class="sd">        attention backend, and context parallelism other than Ulysses or aggregated</span>
 <span class="sd">        Helix all skip estimation.</span>
 <span class="sd">        Encoder-decoder targets also skip it but are only known from the</span>
 <span class="sd">        model config at load time; they are treated as estimating here,</span>
@@ -12163,6 +12208,8 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">attn_backend</span> <span class="o">==</span> <span class="s2">"VANILLA"</span><span class="p">:</span>
             <span class="k">return</span> <span class="kc">False</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">==</span> <span class="n">CpType</span><span class="o">.</span><span class="n">ULYSSES</span><span class="p">:</span>
+                <span class="k">return</span> <span class="kc">True</span>
             <span class="c1"># Estimation profiles aggregated Helix only; disaggregated Helix</span>
             <span class="c1"># sizes the pool by fraction.</span>
             <span class="n">is_disagg</span> <span class="o">=</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">cache_transceiver_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
@@ -12942,24 +12989,15 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../llm-api/reference/TorchLlmArgs.html#tensorrt_llm.llmapi.TorchLlmArgs.validate_cp_type_with_context_parallelism">[docs]</a>
     <span class="nd">@model_validator</span><span class="p">(</span><span class="n">mode</span><span class="o">=</span><span class="s1">'after'</span><span class="p">)</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">validate_cp_type_with_context_parallelism</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s1">'TorchLlmArgs'</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Require a HELIX cp_config when context parallelism is on.</span>
-
-<span class="sd">        The PyTorch executor implements context parallelism only with HELIX:</span>
-<span class="sd">        with context_parallel_size &gt; 1, the attention modules and the request</span>
-<span class="sd">        path reject any other cp_type, and a missing cp_config.</span>
-<span class="sd">        """</span>
+<span class="w">        </span><span class="sd">"""Check the CP layout. Model selection determines which models implement Ulysses."""</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span> <span class="o">&lt;=</span> <span class="mi">1</span><span class="p">:</span>
             <span class="k">return</span> <span class="bp">self</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="n">got</span> <span class="o">=</span> <span class="s2">"no cp_config"</span>
-        <span class="k">elif</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="o">!=</span> <span class="n">CpType</span><span class="o">.</span><span class="n">HELIX</span><span class="p">:</span>
-            <span class="n">got</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"cp_config.cp_type </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span><span class="o">.</span><span class="n">name</span><span class="si">}</span><span class="s2">"</span>
-        <span class="k">else</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span>
-        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"context_parallel_size </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span><span class="si">}</span><span class="s2"> requires "</span>
-            <span class="sa">f</span><span class="s2">"cp_config.cp_type HELIX, got </span><span class="si">{</span><span class="n">got</span><span class="si">}</span><span class="s2">: the PyTorch backend "</span>
-            <span class="s2">"supports context parallelism only with cp_type HELIX."</span><span class="p">)</span></div>
+        <span class="n">cp_type</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span><span class="o">.</span><span class="n">cp_type</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">cp_config</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="kc">None</span>
+        <span class="k">if</span> <span class="n">cp_type</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="n">CpType</span><span class="o">.</span><span class="n">HELIX</span><span class="p">,</span> <span class="n">CpType</span><span class="o">.</span><span class="n">ULYSSES</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"context_parallel_size </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">context_parallel_size</span><span class="si">}</span><span class="s2"> requires "</span>
+                <span class="sa">f</span><span class="s2">"cp_config.cp_type HELIX or ULYSSES, got </span><span class="si">{</span><span class="n">cp_type</span><span class="si">!r}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="k">return</span> <span class="bp">self</span></div>
 
 
 <div class="viewcode-block" id="TorchLlmArgs.warn_on_unstable_feature_usage">
@@ -13343,9 +13381,9 @@ window.runMermaid = runMermaid;</script>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 16, 2026.</p>
+  <p>Last updated on December 17, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
   
 </div></div>
       

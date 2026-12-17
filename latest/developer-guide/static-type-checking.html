@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -750,7 +750,7 @@ and install the project’s development requirements in that environment:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>python3<span class="w"> </span>-m<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>-r<span class="w"> </span>requirements-dev.txt
 </pre></div>
 </div>
-<p>Use the Pyrefly version pinned in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881/requirements-dev.txt">requirements-dev.txt</a>.
+<p>Use the Pyrefly version pinned in <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/requirements-dev.txt">requirements-dev.txt</a>.
 An unresolved dependency may reflect the environment rather than a bad import.</p>
 </section>
 <section id="check-changed-files-before-committing">
@@ -858,7 +858,7 @@ invocation. Use <code class="docutils literal notranslate"><span class="pre">--f
 actual function signature, imports, and initialization paths before editing the
 caller. Preserve the behavior and assertions that the test is intended to cover.
 The configured diagnostic categories are in
-<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881/pyproject.toml">pyproject.toml</a>, under <code class="docutils literal notranslate"><span class="pre">[tool.pyrefly.errors]</span></code>.</p>
+<a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/pyproject.toml">pyproject.toml</a>, under <code class="docutils literal notranslate"><span class="pre">[tool.pyrefly.errors]</span></code>.</p>
 <section id="errors-to-fix-in-code">
 <h3>Errors to fix in code<a class="headerlink" href="#errors-to-fix-in-code" title="Link to this heading">#</a></h3>
 <div class="pst-scrollable-table-container"><table class="table">
@@ -992,6 +992,11 @@ they can shadow installed dependencies such as <code class="docutils literal not
 modules listed in <code class="docutils literal notranslate"><span class="pre">[tool.pyrefly].ignore-missing-imports</span></code>, such as <code class="docutils literal notranslate"><span class="pre">ray</span></code>.
 Only the test file-list check also suppresses missing imports for uninstalled
 dependencies declared in <code class="docutils literal notranslate"><span class="pre">requirements.txt</span></code> or <code class="docutils literal notranslate"><span class="pre">requirements-dev.txt</span></code>.</p>
+<p>The wrapper filters <code class="docutils literal notranslate"><span class="pre">unbound-name</span></code> inside Triton and CuTe JIT functions.
+Pyrefly cannot evaluate their compile-time guards. The JIT compiler checks
+each specialization when it compiles. Keep the guards in the kernel.
+The wrapper also filters known Triton launch options at grid calls to
+identified Triton kernels. It keeps unknown options and ordinary Python calls.</p>
 <p>To see diagnostics with the configured path, module, and symbol filters disabled,
 run the following command.</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>bash<span class="w"> </span>scripts/run_pyrefly.sh<span class="w"> </span>--no-path-module-filter<span class="w"> </span>--no-diff-filter<span class="w"> </span>tests/unittest/others/test_mapping.py
@@ -1022,7 +1027,7 @@ static analysis could not establish the required structure; it is not a successf
 are static and do not execute the registered classes/functions. Unregistered
 mocks are not automatically verified, and compiled <code class="docutils literal notranslate"><span class="pre">tensorrt_llm.bindings</span></code>
 interfaces remain excluded.</p>
-<p>See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881/tests/test_common/interface_checks.md">mock interface helper guide</a>
+<p>See the <a class="reference external" href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454/tests/test_common/interface_checks.md">mock interface helper guide</a>
 for registration examples, supported patterns, and analysis limits.</p>
 <p>After fixing an error, rerun the selected files with <code class="docutils literal notranslate"><span class="pre">--no-diff-filter</span></code>, inspect
 the report, and run pre-commit again. Type checking complements runtime tests;
@@ -1181,9 +1186,9 @@ it does not establish numerical correctness or behavioral equivalence.</p>
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 16, 2026.</p>
+  <p>Last updated on December 17, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
   
 </div></div>
       

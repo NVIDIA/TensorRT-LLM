@@ -8,4 +8,4 @@ AutoTunerNvMMHConfig
     :special-members: __init__
     :member-order: groupwise
     :inherited-members:
-    :exclude-members: model_validate,dict,model_post_init,parse_file,model_validate_json,model_validate_strings,parse_obj,json,model_computed_fields,validate,model_config,model_fields_set,Config,model_fields,update_forward_refs,from_orm,model_copy,model_dump,model_dump_json,schema,model_parametrized_name,parse_raw,schema_json,model_json_schema,model_construct,copy,model_extra,construct,model_rebuild
+    :exclude-members: model_construct,model_computed_fields,model_config,copy,schema_json,model_extra,model_dump_json,json,model_validate,construct,model_post_init,from_orm,model_validate_json,validate,parse_raw,Config,model_copy,update_forward_refs,parse_file,model_validate_strings,model_json_schema,model_fields_set,model_dump,dict,schema,parse_obj,model_parametrized_name,model_rebuild,model_fields

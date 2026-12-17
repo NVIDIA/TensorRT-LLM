@@ -62,7 +62,7 @@
     <script>
         DOCUMENTATION_OPTIONS.theme_version = '0.25.0';
         DOCUMENTATION_OPTIONS.theme_switcher_json_url = './_static/switcher.json';
-        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612160007';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = '1.4.0rc8.dev202612170007';
         DOCUMENTATION_OPTIONS.show_version_warning_banner =
             false;
         </script>
@@ -79,7 +79,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="color-scheme" content="light dark"/>
   <meta name="docsearch:language" content="en"/>
-  <meta name="docsearch:version" content="1.4.0rc8.dev202612160007" />
+  <meta name="docsearch:version" content="1.4.0rc8.dev202612170007" />
   
     
     <script src="../_static/searchtools.js"></script>
@@ -898,6 +898,20 @@
 </pre></div>
 </div>
 <p>The value must be one of the strategy names in the table above.</p>
+</section>
+<section id="opt-in-prefill-reducescatter-tuning">
+<h5>Opt-in prefill ReduceScatter tuning<a class="headerlink" href="#opt-in-prefill-reducescatter-tuning" title="Link to this heading">#</a></h5>
+<p>The MPI-based NCCL ReduceScatter operators can use a separate communicator with a minimum of 64 CTAs for equal-split BF16 outputs from 2 to 16 MiB on SM103 groups of exactly eight ranks with NVLS disabled. Selection depends on dtype and output size, not the prefill/decode phase: in-window decode messages can use it, and out-of-window prefill messages do not. This tuning is disabled by default. To enable it, set these variables consistently on every rank before starting the workers:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">export</span><span class="w"> </span><span class="nv">TRTLLM_ENABLE_PREFILL_REDUCESCATTER</span><span class="o">=</span><span class="m">1</span>
+<span class="nb">export</span><span class="w"> </span><span class="nv">NCCL_LAUNCH_ORDER_IMPLICIT</span><span class="o">=</span><span class="m">1</span>
+</pre></div>
+</div>
+<p>Only the value <code class="docutils literal notranslate"><span class="pre">1</span></code> enables <code class="docutils literal notranslate"><span class="pre">TRTLLM_ENABLE_PREFILL_REDUCESCATTER</span></code>; leaving it unset or setting it to <code class="docutils literal notranslate"><span class="pre">0</span></code> keeps the base communicator without the extra allocation or eligibility vote. The vote also requires implicit launch ordering (<code class="docutils literal notranslate"><span class="pre">NCCL_LAUNCH_ORDER_IMPLICIT=1</span></code>) and NCCL NVLS off on every rank. TRT-LLM sets <code class="docutils literal notranslate"><span class="pre">NCCL_NVLS_ENABLE=0</span></code> when the variable is unset and its NVLS fabric probe fails; otherwise, NVLS must already be off for another reason.</p>
+<p>Where TRT-LLM leaves NCCL NVLS on, for example on IMEX-provisioned GB300 NVL72, do not set <code class="docutils literal notranslate"><span class="pre">NCCL_NVLS_ENABLE=0</span></code> just to enable this tuning. It turns NVLS off for every NCCL collective in the process, and that configuration has not been measured against the NVLS-on default. The vote reads the environment, not NCCL’s active transport state; if another component initializes NCCL first, do not infer that NVLS is off from TRT-LLM’s later environment update.</p>
+<p><code class="docutils literal notranslate"><span class="pre">NCCL_LAUNCH_ORDER_IMPLICIT=1</span></code> orders launches across communicators, including the AllGather and ReduceScatter operations that chunked MoE schedules on different streams. It affects every NCCL user in the process, not just this operator. Unless every rank logs <code class="docutils literal notranslate"><span class="pre">ReduceScatter</span> <span class="pre">tuning</span> <span class="pre">enabled</span></code> (an INFO line, normally during warmup; set <code class="docutils literal notranslate"><span class="pre">TLLM_LOG_LEVEL=INFO</span></code> if your log level hides it), unset both variables in the recipe, because implicit ordering otherwise adds process-wide launch ordering without enabling the tuning. Benchmark the representative workload before opting in.</p>
+<p>The tuned communicator is created at the first eager ReduceScatter of each eligible group, regardless of that message’s dtype or size, and stays allocated when later messages bypass it. KV-cache sizing accounts for it only when that allocation occurs in the KV-cache estimation run. If estimation is skipped (<code class="docutils literal notranslate"><span class="pre">TRTLLM_SKIP_KV_CACHE_ESTIMATION=1</span></code>, or the startup log says KV-cache estimation is disabled), it instead consumes memory left free after the KV cache is sized. Leave room in whichever limit controls the cache (<code class="docutils literal notranslate"><span class="pre">free_gpu_memory_fraction</span></code>, <code class="docutils literal notranslate"><span class="pre">max_tokens</span></code>, or <code class="docutils literal notranslate"><span class="pre">max_gpu_total_bytes</span></code>); there is no separate serve/API warm-up step before final sizing. Compare the memory monitor’s <code class="docutils literal notranslate"><span class="pre">NCCL</span> <span class="pre">communicators</span></code> item with the option off and on (<code class="docutils literal notranslate"><span class="pre">TLLM_MEM_MONITOR=1</span></code>), using <code class="docutils literal notranslate"><span class="pre">TLLM_MEM_MONITOR_INTERVAL</span></code> for later reports if the first eager ReduceScatter happens after startup.</p>
+<p><code class="docutils literal notranslate"><span class="pre">NCCL_MIN_CTAS</span></code> and the deprecated <code class="docutils literal notranslate"><span class="pre">NCCL_MIN_NCHANNELS</span></code> override communicator-level CTA hints. With either set, this option cannot establish a higher channel floor than the base communicator and can add memory without that benefit. Avoid the extra communicator in that configuration. Reported latency and memory measurements use a single eight-B300 node with NVLS disabled; they do not establish results for NVLS-enabled, larger, or multi-node groups.</p>
+<p>Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound is the first unverified release, not a release known to fix the upstream regression. Ragged reductions, other dtypes, outputs outside the size window, and groups that fail eligibility retain the base path. The setting is ignored when MPI is disabled (<code class="docutils literal notranslate"><span class="pre">TLLM_DISABLE_MPI=1</span></code>, including the Ray executor), where the frontend uses process-group operators instead.</p>
 </section>
 <section id="nvlink-one-sided-how-arrival-is-detected">
 <span id="nvlink_one_sided-how-arrival-is-detected"></span><h5><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code>: how arrival is detected<a class="headerlink" href="#nvlink-one-sided-how-arrival-is-detected" title="Link to this heading">#</a></h5>
@@ -1833,6 +1847,7 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#parallelism">Parallelism</a></li>
 <li class="toc-h4 nav-item toc-entry"><a class="reference internal nav-link" href="#communication">Communication</a><ul class="nav section-nav flex-column">
 <li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#how-to-assign-a-communication-strategy">How to assign a communication strategy?</a></li>
+<li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#opt-in-prefill-reducescatter-tuning">Opt-in prefill ReduceScatter tuning</a></li>
 <li class="toc-h5 nav-item toc-entry"><a class="reference internal nav-link" href="#nvlink-one-sided-how-arrival-is-detected"><code class="docutils literal notranslate"><span class="pre">NVLINK_ONE_SIDED</span></code>: how arrival is detected</a></li>
 </ul>
 </li>
@@ -1972,9 +1987,9 @@ mpirun<span class="w"> </span>--allow-run-as-root<span class="w"> </span>--overs
         <div class="footer-item">
 <div class="extra_footer">
   
-  <p>Last updated on December 16, 2026.</p>
+  <p>Last updated on December 17, 2026.</p>
   
-  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/fbfe881">fbfe881</a>.</p>
+  <p>This page is generated by TensorRT-LLM commit <a href="https://github.com/NVIDIA/TensorRT-LLM/tree/7005454">7005454</a>.</p>
   
 </div></div>
       
