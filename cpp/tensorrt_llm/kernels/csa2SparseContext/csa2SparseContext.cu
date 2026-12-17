@@ -273,6 +273,10 @@ bool isSm103EngineSupportedImpl(int& device, uint64_t& ctxId)
         };
         supported
             = checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(
+                csa2Sm103Swa2EpiKernel<OutputMode::kFp8Block128, false, true>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, false>, sm103Detail::kSmemBytesSwaStat)
+            && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, false, true>, sm103Detail::kSmemBytesSwaStat)
             && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kBf16, true>, sm103Detail::kSmemBytesSwaStat)
             && checkVariant(csa2Sm103Swa2EpiKernel<OutputMode::kMxfp8, true>, sm103Detail::kSmemBytesSwaStat)
             && checkVariant(csa2Sm103HalfRingKernel<OutputMode::kBf16, false>, sm103Detail::kSmemBytesHalfRing)
@@ -354,6 +358,16 @@ void launchSm103(
 
     if (p.maxKeys <= detail::kBlockKeys)
     {
+        if constexpr (!kZeroOnEmpty)
+        {
+            constexpr int kMinRingTokens = 3072;
+            if (p.maxKeys == detail::kBlockKeys && p.numTokens >= kMinRingTokens)
+            {
+                launchSm103Variant<&csa2Sm103Swa2EpiKernel<kOutputMode, false, true>>(grid, 512,
+                    sm103Detail::kSmemBytesSwaStat, stream, p.enablePdl, device, ctxId, tmapBank, tmapQ, tmapTile, kp);
+                return;
+            }
+        }
         launchSm103Variant<&csa2Sm103Swa2EpiKernel<kOutputMode, kZeroOnEmpty>>(grid, 512,
             sm103Detail::kSmemBytesSwaStat, stream, p.enablePdl, device, ctxId, tmapBank, tmapQ, tmapTile, kp);
         return;
@@ -471,11 +485,10 @@ void run(Csa2SparseContextParams const& params, cudaStream_t stream)
     OutputMode const mode = resolveOutputMode(params);
     checkParams(params, mode);
 
-    // On SM103, route decode gen_fmha (BF16 / MXFP8, all key counts) and SWA-128 grouped-FP8 context
-    // (maxKeys <= 128) to the SM103 exact-softmax engine; larger or BF16 context tiles stay on the
-    // 512-thread TMA-store / overlapped-rescale kernel.
-    bool const useSm103Context
-        = !params.zeroOnEmpty && mode == OutputMode::kFp8Block128 && params.maxKeys <= detail::kBlockKeys;
+    // Preserve the projection format. Full grouped-FP8 and BF16 context keep the overlapped rescale kernel.
+    TLLM_CHECK_WITH_INFO(params.zeroOnEmpty || mode != OutputMode::kMxfp8 || params.maxKeys <= detail::kBlockKeys,
+        "CSA2 sparse context MXFP8 output requires at most 128 keys");
+    bool const useSm103Context = mode != OutputMode::kBf16 && params.maxKeys <= detail::kBlockKeys;
     int device = 0;
     uint64_t ctxId = 0;
     if (!params.qBf16 && (params.zeroOnEmpty || useSm103Context) && isSm103EngineSupportedImpl(device, ctxId))
@@ -492,6 +505,10 @@ void run(Csa2SparseContextParams const& params, cudaStream_t stream)
             case OutputMode::kFp8Block128:
                 TLLM_THROW("CSA2 sparse MLA decode zero-on-empty mode does not support FP8 block-128 output");
             }
+        }
+        else if (mode == OutputMode::kMxfp8)
+        {
+            launchSm103<OutputMode::kMxfp8, false>(params, tmapQ, stream, device, ctxId);
         }
         else
         {

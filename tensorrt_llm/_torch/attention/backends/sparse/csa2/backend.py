@@ -766,14 +766,17 @@ class CSA2TrtllmAttention(TrtllmAttention):
         Staging is the trtllm-gen path's; the kernel then attends each query to
         its bank rows, quantizing BF16 Q with the staging scale on load to the
         bytes the context FP8 quantizer writes. Returns BF16 [count, heads * 512],
-        or None after writing the module's FP8 projection input (``output_fp8``).
+        or None after writing the requested grouped FP8 or MXFP8 projection input.
         """
         self.sparse_attn_predict(q, None, metadata, forward_args)
         count = metadata.num_tokens
         quant_q = forward_args.quant_q_buffer
         state = getattr(forward_args.sparse_backend_args, "state", None)
-        if state is not None and state.output_fp8 is not None:
-            data, scale, positions, cos_sin = state.output_fp8
+        projection = None if state is None else state.output_fp8
+        if projection is None and state is not None:
+            projection = state.output_mxfp8
+        if projection is not None:
+            data, scale, positions, cos_sin = projection
             torch.ops.trtllm.csa2_sparse_context(
                 metadata.shared_pool,
                 (q if quant_q is None else quant_q).view(count, self.num_heads, _HEAD_DIM),
@@ -788,7 +791,10 @@ class CSA2TrtllmAttention(TrtllmAttention):
                 positions,
                 cos_sin,
             )
-            state.output_fp8_written = True
+            if state.output_fp8 is not None:
+                state.output_fp8_written = True
+            else:
+                state.output_mxfp8_written = True
             return None
         output = forward_args.output if forward_args.output is not None else torch.empty_like(q)
         torch.ops.trtllm.csa2_sparse_context(

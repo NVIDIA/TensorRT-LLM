@@ -20,20 +20,15 @@
 //   - csa2Sm103HalfRingKernel<kOutputMode, kWide12w>: 6x32 KiB half-slot SMEM ring for decode gen_fmha
 //     (maxKeys > 128; 12w PACE=1 @ 768t or 10w PACE=2 @ 640t; deterministic launch-local partitioning,
 //     zero mutable global state; BF16 / grouped MXFP8).
-//   - csa2Sm103Swa2EpiKernel<kOutputMode, kZeroOnEmpty>: static 2-epilogue-WG SWA-128 kernel (512t) for
-//     maxKeys <= 128 (context FP8-128 & decode BF16/MXFP8).
+//   - csa2Sm103Swa2EpiKernel<kOutputMode, kZeroOnEmpty, kRing>: two epilogue warp groups for SWA-128 (512t) for
+//     maxKeys <= 128 (context FP8-128/MXFP8 and decode BF16/MXFP8).
 // Launches are allocation-free, multi-stream safe, and CUDA-graph capture-safe.
 
 #pragma once
 
 #include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseContext.h"
 #include "tensorrt_llm/kernels/csa2SparseContext/csa2SparseContextKernel.cuh"
-
-#if defined(__CUDA_ARCH__)
-#if defined(__CUDA_ARCH_FEAT_SM103_ALL) || (defined(__CUDA_ARCH_SPECIFIC__) && __CUDA_ARCH_SPECIFIC__ == 1030)
-#define CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED 1
-#endif
-#endif
+#include "tensorrt_llm/kernels/mhcKernels/sm103Common.cuh"
 
 TRTLLM_NAMESPACE_BEGIN
 
@@ -65,10 +60,36 @@ struct SharedStorageHalfRing
     uint32_t tmemBase;
 };
 
-struct SharedStorageSwaStat
+// The csa2SwaRingV9Mx8 schedule shares the SWA kernel and epilogues. Its one Q and two KV windows
+// fit in the same 192 KiB as three independent tiles. Each window has room for 32 more rows.
+// Advance the descriptor with the window so the FP32 sum and PV keep the original key order.
+constexpr int kSwaChunk = 32;
+constexpr int kRingStride = (kBlockKeys + kSwaChunk) * 128;
+
+static_assert(4 * kQChunkBytes + 8 * kRingStride == kNumSlots * kSlotBytes);
+
+// Both producers and the two MMA warps must use the same slot and mbarrier phase for a given item.
+// Static SWA cycles Q and KV through three slots. The ring reuses Q every item and each KV every other item.
+struct SwaSlots
 {
-    uint8_t slot[kNumSlots][kSlotBytes]; // 192 KiB (3 x 64 KiB)
-    uint8_t p[2][kPBytes];               // 16 KiB
+    int q, kv, qParity, kvParity;
+};
+
+template <bool kRing>
+__device__ __forceinline__ SwaSlots swaSlots(int item)
+{
+    if constexpr (kRing)
+    {
+        return {0, 1 + (item & 1), item & 1, (item >> 1) & 1};
+    }
+    int const q = 2 * item, kv = q + 1;
+    return {q % kNumSlots, kv % kNumSlots, (q / kNumSlots) & 1, (kv / kNumSlots) & 1};
+}
+
+struct SharedStorageSwa
+{
+    uint8_t slot[kNumSlots * kSlotBytes];
+    uint8_t p[2][kPBytes]; // 16 KiB
     float rowMax[2][128], rowSum[2][128], rowMaxFinal[2][64];
     uint64_t slotFull[kNumSlots][4], slotEmpty[kNumSlots];
     uint64_t sFull[2], sEmpty[2], pFull[2], pEmpty[2];
@@ -77,7 +98,7 @@ struct SharedStorageSwaStat
 };
 
 constexpr size_t kSmemBytesHalfRing = sizeof(SharedStorageHalfRing) + 1024;
-constexpr size_t kSmemBytesSwaStat = sizeof(SharedStorageSwaStat) + 1024;
+constexpr size_t kSmemBytesSwaStat = sizeof(SharedStorageSwa) + 1024;
 
 #if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
 
@@ -104,35 +125,6 @@ __device__ __forceinline__ uint64_t l2EvictFirstPolicy()
     asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(policy));
     return policy;
 }
-
-#define CSA2_SM103_TMEM_LD_RED32(OP_SUFFIX, ADDR, V_PTR, OUT_MAX)                                                      \
-    do                                                                                                                 \
-    {                                                                                                                  \
-        uint32_t* r = reinterpret_cast<uint32_t*>(V_PTR);                                                              \
-        asm volatile("tcgen05.ld.red.sync.aligned.32x32b.x32." OP_SUFFIX                                               \
-                     " {%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15,"                                        \
-                     "%16,%17,%18,%19,%20,%21,%22,%23,%24,%25,%26,%27,%28,%29,%30,%31}, %32, [%33];"                   \
-                     : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]), "=r"(r[4]), "=r"(r[5]), "=r"(r[6]), "=r"(r[7]), \
-                     "=r"(r[8]), "=r"(r[9]), "=r"(r[10]), "=r"(r[11]), "=r"(r[12]), "=r"(r[13]), "=r"(r[14]),          \
-                     "=r"(r[15]), "=r"(r[16]), "=r"(r[17]), "=r"(r[18]), "=r"(r[19]), "=r"(r[20]), "=r"(r[21]),        \
-                     "=r"(r[22]), "=r"(r[23]), "=r"(r[24]), "=r"(r[25]), "=r"(r[26]), "=r"(r[27]), "=r"(r[28]),        \
-                     "=r"(r[29]), "=r"(r[30]), "=r"(r[31]), "=f"(OUT_MAX)                                              \
-                     : "r"(ADDR));                                                                                     \
-    } while (false)
-
-__device__ __forceinline__ float tmemLoadRed32Max(uint32_t address, float* v)
-{
-    float m;
-    CSA2_SM103_TMEM_LD_RED32("f32.max", address, v, m);
-    return m;
-}
-
-__device__ __forceinline__ void tmemLoadRed32MaxAbs(uint32_t address, float* v, float& maxAbs)
-{
-    CSA2_SM103_TMEM_LD_RED32("max.abs.f32", address, v, maxAbs);
-}
-
-#undef CSA2_SM103_TMEM_LD_RED32
 
 __device__ __forceinline__ void tmaLoad3dHint(
     CUtensorMap const* map, uint64_t* bar, void* dst, int c0, int c1, int c2, uint64_t hint)
@@ -223,14 +215,14 @@ __device__ __forceinline__ void issueQkBlock(uint32_t tmemBase, int sb, uint32_t
 }
 
 __device__ __forceinline__ void issuePvHalf(
-    uint32_t tmemBase, int h, uint32_t pAddress, uint32_t vAddress, bool firstBlock)
+    uint32_t tmemBase, int h, uint32_t pAddress, uint32_t vAddress, bool firstBlock, int stride = kKvChunkBytes)
 {
     constexpr uint32_t kPvDesc = mmaDescriptorF8(64, 256, 0, 1);
 #pragma unroll
     for (int j = 0; j < 4; ++j)
     {
         mmaWsSmemA(tmemBase + kTmemO + 128 * h, smemDescriptor(pAddress + j * 32, 16, 1024),
-            smemDescriptor(vAddress + j * 4096, kKvChunkBytes, 1024), kPvDesc, (firstBlock && j == 0) ? 0U : 1U);
+            smemDescriptor(vAddress + j * 4096, stride, 1024), kPvDesc, (firstBlock && j == 0) ? 0U : 1U);
     }
 }
 
@@ -280,8 +272,8 @@ __device__ __forceinline__ bool sanitizeAndCheckContiguous(int4& r, int bankRows
     r.z = (r.z < 0 || r.z >= bankRows) ? 0 : r.z;
     r.w = (r.w < 0 || r.w >= bankRows) ? 0 : r.w;
     base = __shfl_sync(0xFFFFFFFFU, r.x, 0);
-    bool const mine = rawOk && (r.x == base + 4 * lane) && (r.y == r.x + 1) && (r.z == r.x + 2) && (r.w == r.x + 3)
-        && (base + kBlockKeys - 1 < bankRows);
+    bool const mine = rawOk && base <= bankRows - kBlockKeys && r.x == base + 4 * lane && r.y == r.x + 1
+        && r.z == r.x + 2 && r.w == r.x + 3;
     return __all_sync(0xFFFFFFFFU, mine);
 }
 
@@ -389,8 +381,8 @@ __device__ __forceinline__ void storeFp8Half(
     storeFp8Block128<kHalf>(p, v, head, oHalf, token, cosSin);
 }
 
-//! Writes one O half (128 channels = 4 x 32-channel MXFP8 blocks), bit-exact to projection.inverse_rope_mxfp8.
-template <int kHalf>
+//! Write one O half (128 channels = 4 x 32-channel MXFP8 blocks) using the projection's quantizer.
+template <int kHalf, bool kContextMx>
 __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float const (&o)[128], float const (&oMax)[4],
     float oScale, int head, int oHalf, int token, float const* cosSin)
 {
@@ -399,6 +391,21 @@ __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float cons
     uint8_t* const dst = p.mxfp8Out + (static_cast<int64_t>(group) * p.numTokens + token) * (kHeadsPerGroup * kDim)
         + headInGroup * kDim + 256 * kHalf + 128 * oHalf;
     float2 const oScale2 = make_float2(oScale, oScale);
+    // At K=4096, mxfp8_quantize selects its flush-to-zero V256 kernel from 128 rows.
+    // Match its scale and data multiplies without changing attention arithmetic.
+    bool const flush = kContextMx && p.numTokens >= 128;
+    auto scalePair = [flush](float2 a, float2 b)
+    {
+        if (flush)
+        {
+            float2 c;
+            asm("mul.rn.ftz.f32x2 %0, %1, %2;"
+                : "=l"(reinterpret_cast<uint64_t&>(c))
+                : "l"(reinterpret_cast<uint64_t const&>(a)), "l"(reinterpret_cast<uint64_t const&>(b)));
+            return c;
+        }
+        return mulF32x2(a, b);
+    };
     uint32_t exponents = 0U;
 #pragma unroll
     for (int j = 0; j < 4; ++j)
@@ -429,13 +436,24 @@ __device__ __forceinline__ void storeMxfp8Half(KernelParams const& p, float cons
             }
         }
         float factor;
-        exponents |= mxfp8Exponent(amax, factor) << (8 * j);
+        uint32_t exponent;
+        if constexpr (kContextMx)
+        {
+            // Match mxfp8_quantize, including its unit multiplier for nonzero blocks with UE8M0 code zero.
+            float const scaleMax = flush && amax < 448.0F * 0x1p-126F ? 0.0F : amax;
+            factor = mhc::sm103::detail::mxfp8ScaleInv(scaleMax, exponent);
+        }
+        else
+        {
+            exponent = mxfp8Exponent(amax, factor);
+        }
+        exponents |= exponent << (8 * j);
         float2 const factor2 = make_float2(factor, factor);
         uint32_t q[8];
 #pragma unroll
         for (int i = 0; i < 8; ++i)
         {
-            float2 const a = mulF32x2(x[2 * i], factor2), b = mulF32x2(x[2 * i + 1], factor2);
+            float2 const a = scalePair(x[2 * i], factor2), b = scalePair(x[2 * i + 1], factor2);
             q[i] = toE4m3x2(a.x, a.y) | (toE4m3x2(b.x, b.y) << 16);
         }
         asm volatile("st.global.v8.b32 [%0], {%1, %2, %3, %4, %5, %6, %7, %8};" ::"l"(dst + 32 * j), "r"(q[0]),
@@ -508,7 +526,7 @@ __device__ __forceinline__ float const* prefetchCosSin(KernelParams const& p, in
     return nullptr;
 }
 
-template <OutputMode kOutputMode, int kHalf>
+template <OutputMode kOutputMode, int kHalf, bool kContextMx>
 __device__ __forceinline__ void loadAndStoreOutputHalf(KernelParams const& p, uint32_t oBase, uint64_t* oEmptyBar,
     float oScale, bool subnormalScale, int head, int oHalf, int token, float const* cosSin)
 {
@@ -562,11 +580,11 @@ __device__ __forceinline__ void loadAndStoreOutputHalf(KernelParams const& p, ui
     }
     else
     {
-        storeMxfp8Half<kHalf>(p, o, oMax, oScale, head, oHalf, token, cosSin);
+        storeMxfp8Half<kHalf, kContextMx>(p, o, oMax, oScale, head, oHalf, token, cosSin);
     }
 }
 
-template <OutputMode kOutputMode, typename SmemT>
+template <OutputMode kOutputMode, bool kContextMx = false, typename SmemT>
 __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams const& p, uint32_t oBase, int statsSlot,
     int statsPar, int pvSlot, int pvPar, uint64_t* oEmpty0, uint64_t* oEmpty1, float bmm1Nat, float bmm2, float sinkNat,
     int head, int oHalf, int token, int lane, bool prefetchEarly)
@@ -579,7 +597,13 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
 
     float oScale = 0.0F;
     bool subnormalScale = false;
-    if (p.attnSinks == nullptr)
+    if constexpr (kContextMx)
+    {
+        // Preserve the BF16 context path's separate FP32 rounding of scaled scores and sinks.
+        float const m = __fmul_rn(mRaw, __ldg(p.bmm1Scale + 1));
+        oScale = bmm2 / (l + kPScale * exp2Approx(__fmul_rn(sinkNat, kLog2e) - m));
+    }
+    else if (p.attnSinks == nullptr)
     {
         oScale = (l > 0.0F) ? (bmm2 / l) : (isnan(l) ? NAN : 0.0F);
     }
@@ -619,7 +643,8 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
 
     mbarWait(&sm.pvDone[pvSlot][0], pvPar);
     tcFenceAfter();
-    loadAndStoreOutputHalf<kOutputMode, 0>(p, oBase, oEmpty0, oScale, subnormalScale, head, oHalf, token, cosSin);
+    loadAndStoreOutputHalf<kOutputMode, 0, kContextMx>(
+        p, oBase, oEmpty0, oScale, subnormalScale, head, oHalf, token, cosSin);
 
     if (!prefetchEarly)
     {
@@ -627,7 +652,8 @@ __device__ __forceinline__ void finalizeAndStoreOutput(SmemT& sm, KernelParams c
     }
     mbarWait(&sm.pvDone[pvSlot][1], pvPar);
     tcFenceAfter();
-    loadAndStoreOutputHalf<kOutputMode, 1>(p, oBase, oEmpty1, oScale, subnormalScale, head, oHalf, token, cosSin);
+    loadAndStoreOutputHalf<kOutputMode, 1, kContextMx>(
+        p, oBase, oEmpty1, oScale, subnormalScale, head, oHalf, token, cosSin);
 }
 
 __device__ __forceinline__ bool pushNextToken(SharedStorageHalfRing& sm, KernelParams const& p, int pushItem)
@@ -844,6 +870,15 @@ __device__ __forceinline__ float loadSAndReduceMax(SmemT& sm, uint32_t tmemBase,
     namedBarrierSync(kSoftmaxBarrier + (warp & 1), 64);
     float const peer = sm.rowMax[sb][t ^ 64];
     return negScale ? fminf(mx, peer) : fmaxf(mx, peer);
+}
+
+//! Each producer warp verifies all 126 retained rows, including noncontiguous page transitions.
+__device__ __forceinline__ bool shiftedWindow(int4 prev, int4 rows, int lane)
+{
+    int const x = __shfl_down_sync(0xFFFFFFFFU, prev.x, 1);
+    int const y = __shfl_down_sync(0xFFFFFFFFU, prev.y, 1);
+    return __all_sync(
+        0xFFFFFFFFU, rows.x == prev.z && rows.y == prev.w && (lane == 31 || (rows.z == x && rows.w == y)));
 }
 
 #endif // CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED
@@ -1355,7 +1390,7 @@ __global__ void __launch_bounds__((kWide12w ? 768 : 640), 1)
 // ============================================================================================================
 // KERNEL 2: SM103 Exact-Softmax Static 2-Epilogue-WG SWA-128 Kernel (maxKeys <= 128, 512t)
 // ============================================================================================================
-template <OutputMode kOutputMode, bool kZeroOnEmpty>
+template <OutputMode kOutputMode, bool kZeroOnEmpty, bool kRing = false>
 __global__ void __launch_bounds__(512, 1)
     csa2Sm103Swa2EpiKernel(__grid_constant__ CUtensorMap const tmapBank, __grid_constant__ CUtensorMap const tmapQ,
         __grid_constant__ CUtensorMap const tmapTile, __grid_constant__ KernelParams const p)
@@ -1363,11 +1398,28 @@ __global__ void __launch_bounds__(512, 1)
 #if defined(CSA2_SPARSE_MLA_SM103_ARCH_SUPPORTED)
     using namespace sm103Detail;
     extern __shared__ __align__(1024) uint8_t smemRaw[];
-    SharedStorageSwaStat& sm
-        = *reinterpret_cast<SharedStorageSwaStat*>(smemRaw + ((1024U - (smemAddress(smemRaw) & 1023U)) & 1023U));
+    SharedStorageSwa& sm
+        = *reinterpret_cast<SharedStorageSwa*>(smemRaw + ((1024U - (smemAddress(smemRaw) & 1023U)) & 1023U));
     int const tid = threadIdx.x;
     int const warp = tid / 32;
     int const lane = tid % 32;
+
+    constexpr bool kContextMx = !kZeroOnEmpty && kOutputMode == OutputMode::kMxfp8;
+    constexpr int kStride = kRing ? kRingStride : kKvChunkBytes;
+    // Each CTA owns a disjoint interval. No work counter or graph-time reset is necessary.
+    int const first = kRing ? static_cast<int>(static_cast<int64_t>(p.numTokens) * blockIdx.x / gridDim.x)
+                            : static_cast<int>(blockIdx.x);
+    int const end
+        = kRing ? static_cast<int>(static_cast<int64_t>(p.numTokens) * (blockIdx.x + 1) / gridDim.x) : p.numTokens;
+    int const step = kRing ? 1 : static_cast<int>(gridDim.x);
+    auto kvWindow = [&](int slot, int item)
+    {
+        if constexpr (kRing)
+        {
+            return sm.slot + 4 * kQChunkBytes + (slot - 1) * 4 * kStride + (item % kSwaChunk / 2) * 256;
+        }
+        return sm.slot + slot * kSlotBytes;
+    };
 
     if (tid == 0)
     {
@@ -1399,7 +1451,7 @@ __global__ void __launch_bounds__(512, 1)
         bool const negScale = (scaleLog2 < 0.0F) || (scaleLog2 == 0.0F && bmm1Nat < 0.0F);
         int const pRowOff = (head >> 3) * 1024 + (head & 7) * 128, hSwiz = head & 7;
         int item = 0;
-        for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
+        for (int token = first; token < end; token += step)
         {
             int const keys = tokenKeyCount<kZeroOnEmpty>(p, token);
             if (keys == 0)
@@ -1416,8 +1468,12 @@ __global__ void __launch_bounds__(512, 1)
             {
                 mbarWait(&sm.pEmpty[sb], ((item >> 1) - 1) & 1);
             }
-            float const rowSum
-                = exactSoftmaxWriteP(s, bmm1Nat, scaleLog2, mxRaw, valid, negScale, sm.p[sb] + pRowOff, keyHalf, hSwiz);
+            // Match BF16 context before the fused MXFP8 projection. loadSAndReduceMax masked the tail.
+            // At zero scale use explicit probability masking to exclude the indeterminate product 0 * infinity.
+            float const rowSum = kContextMx && scaleLog2 != 0.0F
+                ? exactSoftmaxWritePImpl<false>(s, bmm1Nat, scaleLog2, mxRaw, __fmul_rn(mxRaw, scaleLog2), valid,
+                    sm.p[sb] + pRowOff, keyHalf, hSwiz)
+                : exactSoftmaxWriteP(s, bmm1Nat, scaleLog2, mxRaw, valid, negScale, sm.p[sb] + pRowOff, keyHalf, hSwiz);
             fenceProxyAsyncSmem();
             mbarArrive(&sm.pFull[sb]);
             publishRowStats(
@@ -1441,7 +1497,7 @@ __global__ void __launch_bounds__(512, 1)
         }
 
         int nzItem = 0;
-        for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
+        for (int token = first; token < end; token += step)
         {
             int const keys = tokenKeyCount<kZeroOnEmpty>(p, token);
             if constexpr (kZeroOnEmpty)
@@ -1458,8 +1514,9 @@ __global__ void __launch_bounds__(512, 1)
             if ((nzItem & 1) == epiGrp)
             {
                 int const par = (nzItem >> 1) & 1;
-                finalizeAndStoreOutput<kOutputMode>(sm, p, oBase, epiGrp, par, epiGrp, par, &sm.oEmpty[epiGrp][0],
-                    &sm.oEmpty[epiGrp][1], bmm1Nat, bmm2, sinkNat, head, oHalf, token, lane, true);
+                finalizeAndStoreOutput<kOutputMode, kContextMx>(sm, p, oBase, epiGrp, par, epiGrp, par,
+                    &sm.oEmpty[epiGrp][0], &sm.oEmpty[epiGrp][1], bmm1Nat, bmm2, sinkNat, head, oHalf, token, lane,
+                    true);
             }
             ++nzItem;
         }
@@ -1471,38 +1528,35 @@ __global__ void __launch_bounds__(512, 1)
         {
             if (electOne())
             {
-                int it = 0, item = 0;
-                for (int token = static_cast<int>(blockIdx.x); token < p.numTokens;
-                     token += static_cast<int>(gridDim.x))
+                int item = 0;
+                for (int token = first; token < end; token += step)
                 {
                     if (tokenKeyCount<kZeroOnEmpty>(p, token) == 0)
                     {
                         continue;
                     }
-                    int const qSlot = it % kNumSlots;
-                    uint32_t const qAddress = smemAddress(sm.slot[qSlot]);
+                    auto const slots = swaSlots<kRing>(item);
+                    uint32_t const qAddress = smemAddress(sm.slot + slots.q * kSlotBytes);
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
                     {
-                        mbarWait(&sm.slotFull[qSlot][c], (it / kNumSlots) & 1);
+                        mbarWait(&sm.slotFull[slots.q][c], slots.qParity);
                         tcFenceAfter();
                         copyQChunkToTmem(tmemBase, qAddress, c);
                     }
-                    tcCommit(&sm.slotEmpty[qSlot]);
-                    ++it;
+                    tcCommit(&sm.slotEmpty[slots.q]);
 
-                    int const kSlot = it % kNumSlots, sb = item & 1;
+                    int const sb = item & 1;
                     mbarWait(&sm.sEmpty[sb], ((item >> 1) & 1) ^ 1);
-                    uint32_t const kAddress = smemAddress(sm.slot[kSlot]);
+                    uint32_t const kAddress = smemAddress(kvWindow(slots.kv, item));
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
                     {
-                        mbarWait(&sm.slotFull[kSlot][c], (it / kNumSlots) & 1);
+                        mbarWait(&sm.slotFull[slots.kv][c], slots.kvParity);
                         tcFenceAfter();
-                        issueQkBlock(tmemBase, sb, static_cast<uint32_t>(32 * c), kAddress + c * kKvChunkBytes);
+                        issueQkBlock(tmemBase, sb, static_cast<uint32_t>(32 * c), kAddress + c * kStride);
                     }
                     tcCommit(&sm.sFull[sb]);
-                    ++it;
                     ++item;
                 }
             }
@@ -1511,18 +1565,16 @@ __global__ void __launch_bounds__(512, 1)
         {
             if (electOne())
             {
-                int it = 0, item = 0;
-                for (int token = static_cast<int>(blockIdx.x); token < p.numTokens;
-                     token += static_cast<int>(gridDim.x))
+                int item = 0;
+                for (int token = first; token < end; token += step)
                 {
                     if (tokenKeyCount<kZeroOnEmpty>(p, token) == 0)
                     {
                         continue;
                     }
-                    ++it;
-                    int const slot = it % kNumSlots, sb = item & 1, par = (item >> 1) & 1;
+                    int const sb = item & 1, par = (item >> 1) & 1, slot = swaSlots<kRing>(item).kv;
                     mbarWait(&sm.pFull[sb], par);
-                    uint32_t const pAddress = smemAddress(sm.p[sb]), vAddress = smemAddress(sm.slot[slot]);
+                    uint32_t const pAddress = smemAddress(sm.p[sb]), vAddress = smemAddress(kvWindow(slot, item));
 #pragma unroll
                     for (int h = 0; h < 2; ++h)
                     {
@@ -1531,12 +1583,11 @@ __global__ void __launch_bounds__(512, 1)
                             mbarWait(&sm.oEmpty[(item - 1) & 1][h], ((item - 1) >> 1) & 1);
                         }
                         tcFenceAfter();
-                        issuePvHalf(tmemBase, h, pAddress, vAddress + (2 * h) * kKvChunkBytes, true);
+                        issuePvHalf(tmemBase, h, pAddress, vAddress + (2 * h) * kStride, true, kStride);
                         tcCommit(&sm.pvDone[sb][h]);
                     }
                     tcCommit(&sm.slotEmpty[slot]);
                     tcCommit(&sm.pEmpty[sb]);
-                    ++it;
                     ++item;
                 }
             }
@@ -1544,20 +1595,21 @@ __global__ void __launch_bounds__(512, 1)
         else
         {
             int const pw = warp - 14, producerThread = pw * 32 + lane;
-            int it = 0;
-            for (int token = static_cast<int>(blockIdx.x); token < p.numTokens; token += static_cast<int>(gridDim.x))
+            int item = 0;
+            int4 older{}, newer{};
+            for (int token = first; token < end; token += step)
             {
                 int const keys = tokenKeyCount<kZeroOnEmpty>(p, token);
                 if (keys == 0)
                 {
                     continue;
                 }
-                int const qSlot = it % kNumSlots;
-                mbarWait(&sm.slotEmpty[qSlot], ((it / kNumSlots) & 1) ^ 1);
+                auto const slots = swaSlots<kRing>(item);
+                mbarWait(&sm.slotEmpty[slots.q], slots.qParity ^ 1);
                 __syncwarp();
                 if (pw == 1 && lane == 0)
                 {
-                    mbarArrive(&sm.slotFull[qSlot][3]);
+                    mbarArrive(&sm.slotFull[slots.q][3]);
                 }
                 if (producerThread == 0)
                 {
@@ -1565,37 +1617,50 @@ __global__ void __launch_bounds__(512, 1)
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
                     {
-                        mbarArriveExpectTx(&sm.slotFull[qSlot][c], kQChunkBytes);
-                        tmaLoad3dHint(&tmapQ, &sm.slotFull[qSlot][c], sm.slot[qSlot] + c * kQChunkBytes, 128 * c, 0,
-                            token, qPolicy);
+                        mbarArriveExpectTx(&sm.slotFull[slots.q][c], kQChunkBytes);
+                        tmaLoad3dHint(&tmapQ, &sm.slotFull[slots.q][c],
+                            sm.slot + slots.q * kSlotBytes + c * kQChunkBytes, 128 * c, 0, token, qPolicy);
                     }
                 }
-                ++it;
 
-                int const kSlot = it % kNumSlots;
                 int4 r = loadBankRows(p, token, 0, keys, lane);
                 int base = 0;
                 bool const contiguous = sanitizeAndCheckContiguous(r, p.bankRows, lane, base);
-                mbarWait(&sm.slotEmpty[kSlot], ((it / kNumSlots) & 1) ^ 1);
+                uint8_t* const dst = kvWindow(slots.kv, item);
+                bool const reuse
+                    = kRing && keys == kBlockKeys && (item % kSwaChunk) >= 2 && shiftedWindow(older, r, lane);
+                older = newer;
+                newer = keys == kBlockKeys ? r : make_int4(-1, -1, -1, -1);
+                mbarWait(&sm.slotEmpty[slots.kv], slots.kvParity ^ 1);
                 __syncwarp();
                 if (producerThread == 0)
                 {
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
                     {
-                        mbarArriveExpectTx(&sm.slotFull[kSlot][c], kKvChunkBytes);
+                        mbarArriveExpectTx(&sm.slotFull[slots.kv][c], reuse ? 4 * 128 : kKvChunkBytes);
                     }
                 }
                 if (pw == 1 && lane == 0)
                 {
-                    mbarArrive(&sm.slotFull[kSlot][3]);
+                    mbarArrive(&sm.slotFull[slots.kv][3]);
                 }
-                if (contiguous)
+                if (reuse)
+                {
+                    // Gather rounds up to four rows. Rewriting the last two retained rows is safe after PV.
+                    int4 const tail = make_int4(__shfl_sync(0xFFFFFFFFU, r.x, 31), __shfl_sync(0xFFFFFFFFU, r.y, 31),
+                        __shfl_sync(0xFFFFFFFFU, r.z, 31), __shfl_sync(0xFFFFFFFFU, r.w, 31));
+                    if (pw == 0 && lane < 4)
+                    {
+                        tmaGather4(&tmapBank, &sm.slotFull[slots.kv][lane],
+                            dst + lane * kStride + (kBlockKeys - 4) * 128, lane * 128, tail);
+                    }
+                }
+                else if (contiguous)
                 {
                     if (pw == 0 && lane < 4)
                     {
-                        tmaLoad2d(&tmapTile, &sm.slotFull[kSlot][lane], sm.slot[kSlot] + lane * kKvChunkBytes,
-                            lane * 128, base);
+                        tmaLoad2d(&tmapTile, &sm.slotFull[slots.kv][lane], dst + lane * kStride, lane * 128, base);
                     }
                 }
                 else
@@ -1606,11 +1671,10 @@ __global__ void __launch_bounds__(512, 1)
                         int const gi = g * 64 + producerThread, rg = gi & 31, ch = gi >> 5;
                         int4 const gr = make_int4(__shfl_sync(0xFFFFFFFFU, r.x, rg), __shfl_sync(0xFFFFFFFFU, r.y, rg),
                             __shfl_sync(0xFFFFFFFFU, r.z, rg), __shfl_sync(0xFFFFFFFFU, r.w, rg));
-                        tmaGather4(&tmapBank, &sm.slotFull[kSlot][ch], sm.slot[kSlot] + ch * kKvChunkBytes + rg * 512,
-                            ch * 128, gr);
+                        tmaGather4(&tmapBank, &sm.slotFull[slots.kv][ch], dst + ch * kStride + rg * 512, ch * 128, gr);
                     }
                 }
-                ++it;
+                ++item;
             }
         }
     }
