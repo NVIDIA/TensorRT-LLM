@@ -422,17 +422,8 @@ def _incoming_requests(
 _AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
 
 
-def _run_worker_prelude(
-    llm_args: Optional[BaseLlmArgs],
-    tracer_init_kwargs: Optional[dict[str, object]],
-    torch_external_model_modules: Optional[dict[str, str]],
-    *,
-    entry_name: str,
-) -> bool:
-    """Run process-level setup shared by ``worker_main`` and ``direct_worker_main``.
-
-    Returns whether this rank is rank 0 (the leader).
-    """
+def _run_worker_pre_barrier_prelude(llm_args: Optional[BaseLlmArgs]) -> None:
+    """Replay env overrides, configure MoE launch queues, and sync MPI ranks."""
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
     if llm_args is not None and llm_args.env_overrides:
         # MPI may have cached the parent's environment before this worker was
@@ -465,6 +456,15 @@ def _run_worker_prelude(
 
     mpi_comm().barrier()
 
+
+def _run_worker_post_barrier_prelude(
+    llm_args: Optional[BaseLlmArgs],
+    tracer_init_kwargs: Optional[dict[str, object]],
+    torch_external_model_modules: Optional[dict[str, str]],
+    *,
+    entry_name: str,
+) -> bool:
+    """Run post-barrier setup shared by ``worker_main`` and ``direct_worker_main``."""
     if llm_args is not None and llm_args.trust_remote_code:
         _init_hf_modules()
 
@@ -534,7 +534,39 @@ def worker_main(
     control_addr: Optional[str] = None,
 ) -> None:
 
-    is_leader = _run_worker_prelude(
+    launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
+    if llm_args is not None and llm_args.env_overrides:
+        # MPI may have cached the parent's environment before this worker was
+        # spawned, so replay overrides before any rebalance state is inspected.
+        os.environ.update(llm_args.env_overrides)
+
+    # Configure per-layer dynamic EPLB before MPI or CUDA state is created.
+    if llm_args is not None and llm_args.backend == "pytorch":
+        queue_overrides = configure_moe_launch_queues(
+            getattr(llm_args, "moe_config", None),
+            llm_args.env_overrides,
+            initial_setting=launch_queues)
+        if queue_overrides is not llm_args.env_overrides:
+            llm_args.env_overrides = queue_overrides
+
+    def _print_stacks():
+        counter = 0
+        while True:
+            time.sleep(print_stacks_period)
+            counter += 1
+            logger.error(f"Printing stacks {counter} times")
+            print_all_stacks()
+
+    print_stacks_period = int(
+        os.getenv("TRTLLM_WORKER_PRINT_STACKS_PERIOD", "-1"))
+    if print_stacks_period > 0:
+        print_stacks_thread = threading.Thread(target=_print_stacks,
+                                               daemon=True)
+        print_stacks_thread.start()
+
+    mpi_comm().barrier()
+
+    is_leader = _run_worker_post_barrier_prelude(
         llm_args=llm_args,
         tracer_init_kwargs=tracer_init_kwargs,
         torch_external_model_modules=_torch_external_model_modules,
@@ -1049,7 +1081,14 @@ def direct_worker_main(
         tokenizer: Optional tokenizer passed to ``worker_cls``.
         llm_args: Optional engine configuration passed to ``worker_cls``.
     """
-    is_leader = _run_worker_prelude(
+    _run_worker_pre_barrier_prelude(llm_args)
+    is_leader: bool = mpi_rank() == 0
+    err = ("Direct worker mode requires a callable leader_runner on rank 0."
+           if is_leader and not callable(leader_runner) else None)
+    if errs := [e for e in mpi_comm().allgather(err) if e]:
+        raise ValueError(errs[0])
+
+    _run_worker_post_barrier_prelude(
         llm_args=llm_args,
         tracer_init_kwargs=tracer_init_kwargs,
         torch_external_model_modules=_torch_external_model_modules,
@@ -1058,11 +1097,6 @@ def direct_worker_main(
     set_mpi_session_cpp(mpi_comm())
     if is_leader:
         logger.set_level(log_level)
-
-    err = ("Direct worker mode requires a callable leader_runner on rank 0."
-           if is_leader and not callable(leader_runner) else None)
-    if errs := [e for e in mpi_comm().allgather(err) if e]:
-        raise ValueError(errs[0])
 
     try:
         worker = worker_cls(
