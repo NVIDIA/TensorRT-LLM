@@ -1059,8 +1059,8 @@ def test_qsa_prims_ts_core_clear_and_unbounded_plans(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.cpu_only
-def test_dsa_mqa_logits_pools_register_and_release(monkeypatch: pytest.MonkeyPatch) -> None:
-    """_mqa_logits_pool registers MemPool with the memory monitor and release_mqa_logits_pools drops it."""
+def test_dsa_mqa_logits_pools_register_with_memory_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """_mqa_logits_pool creates one MemPool per device and registers it with the memory monitor."""
     import contextlib
     from collections.abc import Iterator
 
@@ -1103,8 +1103,3 @@ def test_dsa_mqa_logits_pools_register_and_release(monkeypatch: pytest.MonkeyPat
     assert len(created_pools) == 2
     assert registered == [((0, 700), "dsa_mqa_logits"), ((0, 701), "dsa_mqa_logits")]
     assert len(used_pools) == 3
-
-    dsa_indexer.release_mqa_logits_pools(device_index=0)
-    assert list(dsa_indexer._MQA_LOGITS_POOLS) == [1]
-    dsa_indexer.release_mqa_logits_pools()
-    assert dsa_indexer._MQA_LOGITS_POOLS == {}

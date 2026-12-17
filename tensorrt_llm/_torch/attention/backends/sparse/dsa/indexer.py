@@ -100,6 +100,11 @@ _INDEXER_MQA_LOGITS_ELEM_BUDGET = get_indexer_mqa_logits_elem_budget()
 _INDEXER_PACKED_LOGITS_ELEM_BUDGET = int(
     os.environ.get("TLLM_INDEXER_PACKED_LOGITS_ELEM_BUDGET", 1 << 28)
 )
+# Per-device allocator pool of the eager compressed MQA logits; see _run_mqa_logits.
+# Kept for the life of the process (except on explicit device OOM eviction): PyTorch's
+# CUDA ``MemPool`` destructor runs ``cudaFree`` with the GIL held, which can deadlock
+# with another in-process executor replaying a CUDA graph that runs Python host functions
+# on the same GPU.
 _MQA_LOGITS_POOLS: dict[int, torch.cuda.MemPool] = {}
 _MQA_LOGITS_POOLS_LOCK = Lock()
 
@@ -133,22 +138,6 @@ def _run_mqa_logits(
         key=("indexer_logits_pool_oom", device_index),
     )
     return run()
-
-
-def release_mqa_logits_pools(device_index: int | None = None) -> None:
-    """Drop cached private ``torch.cuda.MemPool`` instances for eager compressed MQA logits.
-
-    Drop the pool once no live logits tensor references it. PyTorch's caching
-    allocator can then return its reserved segments to the CUDA driver instead
-    of stranding them across warmup, sleep, or teardown.
-
-    Args:
-        device_index: CUDA device index to clear, or ``None`` to clear all devices.
-    """
-    if device_index is None:
-        _MQA_LOGITS_POOLS.clear()
-    else:
-        _MQA_LOGITS_POOLS.pop(device_index, None)
 
 
 if TYPE_CHECKING:

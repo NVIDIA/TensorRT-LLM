@@ -3869,9 +3869,7 @@ class PyExecutor:
                 engine.release_executor_resources(
                     release_model_owned_graphs=True)
             if torch.cuda.is_available():
-                PyExecutor._synchronize_device(getattr(self, "device_id", None))
-            PyExecutor._release_sparse_attention_caches(
-                device_index=getattr(self, "device_id", None))
+                torch.cuda.synchronize()
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
@@ -3907,17 +3905,6 @@ class PyExecutor:
         if getattr(self, "_shutdown_runtime_complete", False):
             # A donor whose earlier retirement failed is retried here.
             self._retire_store_host_donor()
-            if release_model_owned_graphs:
-                for engine in (getattr(self, "model_engine", None),
-                               getattr(self, "draft_model_engine", None)):
-                    if engine is not None:
-                        engine.release_executor_resources(
-                            release_model_owned_graphs=True)
-                if torch.cuda.is_available():
-                    PyExecutor._synchronize_device(
-                        getattr(self, "device_id", None))
-                PyExecutor._release_sparse_attention_caches(
-                    device_index=getattr(self, "device_id", None))
             # If an earlier release preserved KV cache managers and failed during
             # pool teardown, a subsequent non-preserved shutdown must still shut
             # down those preserved managers once before retrying pool cleanup.
@@ -4072,10 +4059,7 @@ class PyExecutor:
         # Ensure graph destruction has fully completed on device before
         # resource managers start freeing GPU-backed workspaces.
         if torch.cuda.is_available():
-            PyExecutor._synchronize_device(getattr(self, "device_id", None))
-        if release_model_owned_graphs:
-            PyExecutor._release_sparse_attention_caches(
-                device_index=getattr(self, "device_id", None))
+            torch.cuda.synchronize()
         # The guided decoders keep the native fill's threads until the process exits unless released here; captured
         # host functions would otherwise keep their factories alive.
         for guided in (getattr(self, "guided_decoder", None),
@@ -4109,36 +4093,6 @@ class PyExecutor:
             preserve_kv_cache_managers and self.resource_manager is not None)
         self._shutdown_runtime_complete = True
         return self._release_execution_pools()
-
-    @staticmethod
-    def _synchronize_device(device_id: Optional[int]) -> None:
-        """Synchronize the given CUDA device, falling back to current device."""
-        if device_id is None:
-            torch.cuda.synchronize()
-        else:
-            torch.cuda.synchronize(device_id)
-
-    @staticmethod
-    def _release_sparse_attention_caches(*,
-                                         device_index: Optional[int] = None
-                                         ) -> None:
-        """Release process-wide DSA MQA-logits MemPools for the target device.
-
-        Probes ``sys.modules`` without importing so executors that never use
-        DSA pay no import cost. Uses ``device_index`` when supplied (e.g.
-        ``self.device_id``) so cleanup targets the executor's GPU rather than
-        the calling thread's current device.
-        """
-        device_idx: Optional[int] = device_index
-        if device_idx is None and torch.cuda.is_available():
-            try:
-                device_idx = torch.cuda.current_device()
-            except RuntimeError:
-                device_idx = None
-        dsa_indexer = sys.modules.get(
-            "tensorrt_llm._torch.attention.backends.sparse.dsa.indexer")
-        if dsa_indexer is not None:
-            dsa_indexer.release_mqa_logits_pools(device_index=device_idx)
 
     def _shutdown_preserved_kv_cache_managers(self) -> None:
         """Shut down KV cache managers left alive by an earlier preserved release."""
@@ -4433,10 +4387,6 @@ class PyExecutor:
         for manager in self._kv_memory_resources():
             if manager.release_guard_page_for_sleep():
                 self._sleep_guard_managers.append(manager)
-        # Drop cached private MQA-logits MemPools on sleep so reserved segments
-        # are returned to the driver alongside released KV cache backing.
-        PyExecutor._release_sparse_attention_caches(
-            device_index=getattr(self, "device_id", None))
 
     def _restore_sleep_internal_caches(self) -> None:
         """Rebuild prior internal requests before the rank can acknowledge wake.

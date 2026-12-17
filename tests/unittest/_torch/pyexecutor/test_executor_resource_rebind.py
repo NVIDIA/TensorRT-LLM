@@ -103,9 +103,7 @@ def executor(monkeypatch):
     ex.waiting_queue = [object()]
     ex._pending_adp_dummy_request = object()
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(
-        torch.cuda, "synchronize", lambda _device=None: events.append("synchronize")
-    )
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("synchronize"))
     return ex, events
 
 
