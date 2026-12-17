@@ -730,9 +730,9 @@ class SpeculativeDecodingMode(IntEnum):
 # constant.
 DEFAULT_SAMPLING_SEED = 42
 
-# Key of the worker outputs flagging the requests whose target LM head input
-# rows held NaN or +-inf: bool ``[B]``, in output-row order.
-NONFINITE_REQUESTS_KEY = "nonfinite_requests"
+# Key of the worker outputs flagging the requests whose verify rows held NaN or
+# +-inf: bool ``[B]``, in output-row order.
+NONFINITE_REQUEST_FLAGS_KEY = "nonfinite_request_flags"
 
 # Key in ``SpecMetadata._rng_window_counter`` for the window counter shared by
 # all unseeded requests. A string so it cannot collide with a slot id.
@@ -2358,69 +2358,104 @@ def _fill_onehot_draft_prob_rows(draft_probs: torch.Tensor, slots: torch.Tensor,
     draft_probs[:, :draft_len, 0].index_fill_(0, slots, 1.0)
 
 
-def nonfinite_target_rows(
+def _skip_nonfinite_check(spec_metadata: object, reason: str) -> None:
+    """Say once per reason that a step's verify rows were not checked (warmup steps stay quiet)."""
+    if getattr(spec_metadata, "is_warmup", False):
+        return
+    logger.warning_once(
+        f"non-finite verify rows are not checked on this speculative step: {reason}",
+        key=("spec_nonfinite_check", reason))
+
+
+def _nonfinite_row_flags(
         hidden_states: object,
         attn_metadata: object,
         spec_metadata: object,
         mapping: Optional[Mapping] = None) -> Optional[torch.Tensor]:
-    """Flag the gathered rows of ``hidden_states`` holding NaN, +inf or -inf, without a host sync.
+    """Flag the verify rows holding NaN, +inf or -inf: bool ``[R]``, without a host sync.
 
-    The rows are ``hidden_states[spec_metadata.gather_ids]``, the worker's view of the
-    rows the target verifies. Returns None when the shapes do not show that every id
-    indexes ``hidden_states`` (gather ids are built below ``num_tokens``).
+    The verify rows are ``hidden_states[spec_metadata.gather_ids]``, one per
+    verified token, checked by ``_flag_nonfinite_rows``. Returns None when the
+    shapes do not show that every id indexes ``hidden_states`` (gather ids are
+    built below ``num_tokens``).
 
-    When every rank of ``mapping``'s TP group serves the same requests, each checks
-    its own copy of the rows. A row is then flagged when any rank flags it, so all
-    ranks fail the same requests.
+    The metadata fields are read with defaults: model shells and their tests
+    pass their own metadata types, and a step the check cannot read is
+    skipped, never failed.
     """
+    if not isinstance(hidden_states, torch.Tensor):
+        _skip_nonfinite_check(spec_metadata, "no hidden states")
+        return None
+    if hidden_states.dim() != 2:
+        _skip_nonfinite_check(spec_metadata,
+                              "hidden states are not one row per token")
+        return None
     gather_ids = getattr(spec_metadata, "gather_ids", None)
     num_tokens = getattr(attn_metadata, "num_tokens", None)
-    if (not isinstance(hidden_states, torch.Tensor) or hidden_states.dim() != 2
-            or not isinstance(gather_ids, torch.Tensor)
+    if (not isinstance(gather_ids, torch.Tensor)
             or not isinstance(num_tokens, int)
             or hidden_states.shape[0] < num_tokens
             or gather_ids.shape[0] > num_tokens):
+        _skip_nonfinite_check(
+            spec_metadata, "no gather ids or token count, or they do not fit")
         return None
     if (getattr(spec_metadata, "skip_verify_row_gather", False)
-            and attn_metadata.num_contexts == 0
+            and getattr(attn_metadata, "num_contexts", None) == 0
             and gather_ids.shape[0] == hidden_states.shape[0]):
         # A generation-only step gathers every row in order.
         rows = hidden_states
     else:
         rows = hidden_states[gather_ids]
-    lowest, highest = torch.aminmax(rows, dim=-1)
-    flags = ~(lowest.isfinite() & highest.isfinite())
+    return _flag_nonfinite_rows(rows, mapping)
+
+
+def _flag_nonfinite_rows(rows: torch.Tensor,
+                         mapping: Optional[Mapping] = None) -> torch.Tensor:
+    """Flag the rows of ``rows`` holding NaN, +inf or -inf: bool ``[R]``, without a host sync.
+
+    When every rank of ``mapping``'s TP group serves the same requests, each
+    rank checks its own copy of the rows. A row is flagged when any rank flags
+    it, so all ranks fail the same requests.
+    """
+    # x * 0 is 0 for finite x and NaN for NaN or +-inf, and a sum of zeros cannot overflow.
+    flags = (rows * 0).sum(dim=-1).isnan()
     if (mapping is None or mapping.tp_size <= 1
             or not mapping.tp_group_shares_requests):
         return flags
     from ..distributed.ops import allgather
-    return allgather(flags.int(), mapping, dim=0).view(mapping.tp_size,
-                                                       -1).any(dim=0)
+    gathered = allgather(flags, mapping, dim=0)
+    assert isinstance(gathered, torch.Tensor)
+    return gathered.view(mapping.tp_size, -1).any(dim=0)
 
 
-def publish_nonfinite_requests(outputs: object,
-                               row_flags: Optional[torch.Tensor],
-                               spec_metadata: object,
-                               num_contexts: Optional[int]) -> None:
-    """Flag each request owning a flagged row as ``outputs[NONFINITE_REQUESTS_KEY]``.
+def _publish_nonfinite_request_flags(outputs: dict,
+                                     row_flags: Optional[torch.Tensor],
+                                     spec_metadata: object,
+                                     num_contexts: Optional[int]) -> None:
+    """Flag each request owning a flagged verify row as ``outputs[NONFINITE_REQUEST_FLAGS_KEY]``.
 
-    Rows come one per context request, then per generation request: the
-    ``qo_indptr`` window of a ragged step, else a uniform count (verify width
-    or tree size). A step whose rows match neither publishes nothing.
+    ``row_flags`` is bool ``[R]`` from ``_nonfinite_row_flags``; the result is
+    bool ``[B]``, one per output row. Rows come one per context request, then
+    per generation request. A generation request owns its ``qo_indptr`` window
+    on a ragged step, else a uniform count (verify width or tree size). A step
+    whose rows match neither publishes nothing.
     """
-    if row_flags is None or num_contexts is None or not isinstance(
-            outputs, dict):
+    if row_flags is None or num_contexts is None:
         return
     batch = outputs["new_tokens_lens"].shape[0]
     gens = batch - num_contexts
     gen_rows = row_flags.shape[0] - num_contexts
     if gens < 0 or gen_rows < 0:
+        _skip_nonfinite_check(spec_metadata,
+                              "fewer verify rows than context requests")
         return
     gen_row_flags = row_flags[num_contexts:]
     qo_indptr = getattr(spec_metadata, "qo_indptr", None)
     if getattr(spec_metadata, "verify_lens", None) is not None:
         if not isinstance(qo_indptr,
                           torch.Tensor) or qo_indptr.shape[0] != gens + 1:
+            _skip_nonfinite_check(spec_metadata,
+                                  "ragged windows do not match the batch")
             return
         # Generation request r owns rows [qo_indptr[r], qo_indptr[r + 1]);
         # rows past the last window land in the dropped slot ``gens``.
@@ -2435,16 +2470,21 @@ def publish_nonfinite_requests(outputs: object,
                                     0, owner, gen_row_flags.int())[:gens] > 0
     elif gens == 0:
         if gen_rows:
+            _skip_nonfinite_check(spec_metadata,
+                                  "verify rows without generation requests")
             return
         gen_flags = gen_row_flags
     else:
         widths = (outputs["new_tokens"].shape[1],
                   getattr(spec_metadata, "runtime_tokens_per_gen_step", 0))
         if gen_rows not in [gens * w for w in widths if w > 0]:
+            _skip_nonfinite_check(spec_metadata,
+                                  "verify rows match no generation width")
             return
         gen_flags = gen_row_flags.view(gens, -1).any(dim=1)
-    outputs[NONFINITE_REQUESTS_KEY] = torch.cat(
-        (row_flags[:num_contexts], gen_flags))
+    outputs[NONFINITE_REQUEST_FLAGS_KEY] = (gen_flags if num_contexts == 0 else
+                                            torch.cat((row_flags[:num_contexts],
+                                                       gen_flags)))
 
 
 class SpecWorkerBase(nn.Module, ABC):
@@ -2675,6 +2715,17 @@ class SpecWorkerBase(nn.Module, ABC):
         the attn-metadata state saved by prepare_for_spec_dec: a stale save
         fails every subsequent forward at the pairing assert.
         https://nvbugs/6442074
+
+        Every step also checks the verify rows of ``hidden_states`` for NaN
+        and +-inf, and publishes per-request flags under
+        ``NONFINITE_REQUEST_FLAGS_KEY``. SpecSampler fails the flagged
+        requests. When the TP ranks serve the same requests, the check adds
+        one all-gather per step, so every rank fails the same requests.
+        The check runs on every step, even on dummy weights: a CUDA graph
+        captured then keeps serving after an RLHF refit turns failing on.
+        The rows are the worker's input, so a non-finite value that the LM
+        head creates from finite rows is missed. So is one from a further
+        norm or collapse before the head (DeepSeek-V4, Qwen4-Exp, Step3.7, ...).
         """
         attn_metadata = kwargs.get("attn_metadata")
         spec_metadata = kwargs.get("spec_metadata")
@@ -2690,12 +2741,12 @@ class SpecWorkerBase(nn.Module, ABC):
         # Workers take (input_ids, position_ids, hidden_states, ...) when called positionally.
         hidden_states = kwargs.get("hidden_states",
                                    args[2] if len(args) > 2 else None)
-        # The worker's own mapping is the group its collectives use (Helix repurposes CP as TP there); a
-        # worker without one runs on the engine's.
-        nonfinite = nonfinite_target_rows(
-            hidden_states, attn_metadata, spec_metadata,
-            getattr(self, "mapping", None)
-            or getattr(attn_metadata, "mapping", None))
+        # The worker's own mapping is the group its collectives use (Helix repurposes CP as TP there).
+        # Not every worker has one (SAWorker); those run on the engine's.
+        mapping = getattr(self, "mapping", None) or getattr(
+            attn_metadata, "mapping", None)
+        nonfinite = _nonfinite_row_flags(hidden_states, attn_metadata,
+                                         spec_metadata, mapping)
         try:
             outputs = self._forward_impl(*args, **kwargs)
         finally:
@@ -2716,8 +2767,8 @@ class SpecWorkerBase(nn.Module, ABC):
                 logits = gathered
             publish_target_logprobs(outputs, logits, spec_metadata,
                                     num_contexts)
-            publish_nonfinite_requests(outputs, nonfinite, spec_metadata,
-                                       num_contexts)
+            _publish_nonfinite_request_flags(outputs, nonfinite, spec_metadata,
+                                             num_contexts)
         return outputs
 
     @abstractmethod

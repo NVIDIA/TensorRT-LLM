@@ -29,6 +29,7 @@ from typing import TYPE_CHECKING, Optional
 import torch
 
 from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm.mapping import Mapping
 
 from ..pyexecutor.resource_manager import SpeculativeAcceptance
 from .interface import SpecMetadata, SpecWorkerBase
@@ -109,9 +110,13 @@ class SAWorker(SpecWorkerBase):
 
     verifies_on_target_shard = True
 
-    def __init__(self, spec_config: "SADecodingConfig", model_config=None):
+    def __init__(
+        self, spec_config: "SADecodingConfig", model_config=None, mapping: Optional[Mapping] = None
+    ):
         super().__init__()
         self.spec_config = spec_config
+        # The TP group SpecWorkerBase.forward agrees on non-finite verify rows over.
+        self.mapping = mapping
         self._max_draft_len = spec_config.max_draft_len
         self._max_matching_ngram_size = spec_config.max_matching_ngram_size
 

@@ -58,7 +58,7 @@ from ..pyexecutor.sampler.watermark import request_carries_watermark
 from ..pyexecutor.scheduler import ScheduledRequests
 from . import logit_edits, spec_host
 from .interface import (
-    NONFINITE_REQUESTS_KEY,
+    NONFINITE_REQUEST_FLAGS_KEY,
     OneModelSamplingParams,
     get_force_num_accepted_tokens_float,
 )
@@ -481,10 +481,10 @@ class SampleStateTensorsSpec(SampleStateTensors):
     # Ids of the requests that asked for logprobs in a step whose forward published no scores (the sampler
     # cannot score the step). It rides on the host tensors so every pipeline stage ends the same requests.
     unscored_request_ids: Optional[list[int]] = None
-    # One flag per sampling request whose target rows held NaN or +-inf (NONFINITE_REQUESTS_KEY), when
-    # the forward published them; they ride on the host tensors so every pipeline stage fails the same
-    # requests.
-    nonfinite: Optional[torch.Tensor] = None
+    # One flag per sampling request whose verify rows held NaN or +-inf (NONFINITE_REQUEST_FLAGS_KEY).
+    # None when the forward published no flags. The flags ride on the host tensors, so every pipeline
+    # stage fails the same requests.
+    nonfinite_request_flags: Optional[torch.Tensor] = None
 
 
 @dataclass(kw_only=True)
@@ -918,7 +918,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         assert isinstance(state, SampleStateSpec)
 
         state.sampler_event.synchronize()
-        nonfinite = self._nonfinite_requests(state)
+        nonfinite = self._record_nonfinite_requests(state)
         if not nonfinite and self._update_requests_native(state):
             return
         new_tokens = state.host.new_tokens.tolist()
@@ -932,7 +932,7 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
 
         if token_windows is not None:
             for request_index, request in enumerate(state.requests):
-                if request.state == LlmRequestState.GENERATION_COMPLETE:
+                if request.state == LlmRequestState.GENERATION_COMPLETE or request in nonfinite:
                     continue
                 token_window = token_windows[request_index]
                 num_new_tokens = new_tokens_lens_list[request.py_seq_slot]
@@ -1004,14 +1004,15 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
             req.py_draft_tokens = next_draft_tokens_list[seq_slot][:runtime_draft_len]
             req.py_decoding_iter += 1
 
-    def _nonfinite_requests(self, state: SampleStateSpec) -> list[LlmRequest]:
-        """List the requests whose target rows held NaN or +-inf in ``state.nonfinite_requests``.
+    def _record_nonfinite_requests(self, state: SampleStateSpec) -> list[LlmRequest]:
+        """Add the requests whose verify rows held NaN or +-inf to ``state.nonfinite_requests``.
 
-        Their tokens are not applied; the executor fails them. Dummy requests are padding with no
-        client and are left alone.
+        Returns that list. Their tokens are not applied; the executor fails them. Dummy requests are
+        padding with no client and are left alone.
         """
-        flags = state.host.nonfinite
-        if flags is None or not self.fail_nonfinite_logits or not bool(flags.any()):
+        flags = state.host.nonfinite_request_flags
+        # None when the check is off: sample_async copies no flags then.
+        if flags is None or not bool(flags.any()):
             return []
         state.nonfinite_requests.extend(
             request
@@ -1349,9 +1350,9 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         host_tensors.log_probs, host_tensors.unscored_request_ids = (
             self._copy_target_logprobs_to_host(outputs, sampling_requests, num_skip)
         )
-        nonfinite = outputs.get(NONFINITE_REQUESTS_KEY)
+        nonfinite = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
         if nonfinite is not None and self.fail_nonfinite_logits:
-            host_tensors.nonfinite = self._copy_to_host(
+            host_tensors.nonfinite_request_flags = self._copy_to_host(
                 nonfinite[num_skip : num_skip + num_sampling_requests]
             )
         sampler_event = self._record_sampler_event(side_stream_event=side_stream_event)

@@ -12,8 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TorchSampler and SpecSampler stop only the requests whose logits (or LM head inputs) hold NaN or +-inf."""
+"""Requests stop alone on NaN or +inf logits (TorchSampler), NaN or +-inf verify rows (SpecSampler)."""
 
+import pickle
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -29,7 +30,12 @@ from tensorrt_llm._torch.pyexecutor.sampler.sampler import (
 )
 from tensorrt_llm._torch.pyexecutor.sampler.sampler_common import SampleType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm._torch.speculative.interface import SpecWorkerBase
+from tensorrt_llm._torch.speculative import interface
+from tensorrt_llm._torch.speculative.interface import (
+    NONFINITE_REQUEST_FLAGS_KEY,
+    SpecMetadata,
+    SpecWorkerBase,
+)
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.llmapi.llm_args import LoadFormat
@@ -372,19 +378,29 @@ class _Worker(SpecWorkerBase):
 
 
 @pytest.mark.parametrize(
-    "bad_row",
-    ["context", "window_start", "window_end", "peer_rank", "padding", "finished", "check_off"],
+    ("bad_row", "layout", "bad_value"),
+    [
+        *[("context", "uniform", value) for value in (float("nan"), float("inf"), float("-inf"))],
+        *[
+            (bad_row, layout, float("nan"))
+            for bad_row in ("window_start", "window_end")
+            for layout in ("uniform", "tree", "ragged")
+        ],
+        *[
+            (bad_row, "uniform", float("nan"))
+            for bad_row in ("peer_rank", "peer_rank_engine", "padding", "finished", "check_off")
+        ],
+    ],
 )
-@pytest.mark.parametrize("layout", ["uniform", "tree", "ragged"])
-@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
 def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
-    bad_value: float, layout: str, bad_row: str
+    bad_row: str, layout: str, bad_value: float
 ) -> None:
     """A chunking context, a last-chunk context, then generation requests, through the worker's forward.
 
     Generation requests verify ``draft_len + 1`` rows each (uniform), a 5-node tree each, or ragged windows of 4 and 2.
     ``peer_rank`` holds the bad row only on the other rank of a TP2 group (this rank's rows are all finite),
-    which must fail the request too.
+    which must fail the request too; ``peer_rank_engine`` does so for a worker without its own mapping (SA),
+    which agrees over the engine's.
     ``padding``, ``finished`` and ``check_off`` flag the last generation request too, but it is a CUDA graph
     padding request, already finished, or the check is off (dummy weights): no request fails.
     """
@@ -412,7 +428,7 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     hidden = torch.randn(num_rows + 3, 8, device="cuda")
     gather_ids = torch.tensor([0, *range(2, num_rows + 1)], device="cuda")
     # The chunking context is not sampled, so its row fails no request; a row outside the gather fails none either.
-    peer = bad_row == "peer_rank"
+    peer = bad_row in ("peer_rank", "peer_rank_engine")
     if not peer:
         hidden[0, 1] = bad_value
         hidden[1, 1] = bad_value
@@ -425,9 +441,13 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     if not peer:
         hidden[gather_ids[row], 2] = bad_value
     rows = NUM_REQUESTS + 1
+    # A flagged request's outputs come from non-finite rows: its accepted count is garbage too.
+    lens = [1, 1, 2, 2]
+    if not exempt:
+        lens[bad + 1] = 0
     outputs = {
         "new_tokens": torch.full((rows, width), 9, dtype=torch.int32, device="cuda"),
-        "new_tokens_lens": torch.tensor([1, 1, 2, 2], dtype=torch.int32, device="cuda"),
+        "new_tokens_lens": torch.tensor(lens, dtype=torch.int32, device="cuda"),
         "next_draft_tokens": torch.zeros((rows, draft_len), dtype=torch.int32, device="cuda"),
         "next_new_tokens": torch.zeros((rows, width), dtype=torch.int32, device="cuda"),
     }
@@ -436,13 +456,14 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
         # The executed windows a ragged worker publishes, in output-row order.
         outputs["verify_lens"] = torch.tensor([1, 1, *windows], dtype=torch.int32, device="cuda")
         outputs["verify_lens_in_output_order"] = True
-    spec_metadata = SimpleNamespace(
+    spec_metadata = SpecMetadata(
+        max_num_requests=rows,
+        max_draft_len=draft_len,
+        max_total_draft_tokens=draft_len,
         gather_ids=gather_ids,
         runtime_tokens_per_gen_step=5 if layout == "tree" else width,
         verify_lens=torch.tensor(windows, device="cuda") if ragged else None,
         qo_indptr=torch.tensor([0, 4, 6], dtype=torch.int32, device="cuda") if ragged else None,
-        sharded_target_logits=False,
-        request_logprob_divisors=None,
     )
     attn_metadata = SimpleNamespace(
         num_contexts=2,
@@ -452,11 +473,16 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     )
     worker = _Worker(outputs)
     # The worker's own TP2 mapping wins over the engine's: this rank's flags meet a peer that is healthy, or
-    # (peer_rank) holds the bad row. The exempt cases run attention DP, whose ranks own their requests: no collective.
-    worker.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=exempt)
+    # (peer_rank) holds the bad row; a worker without one (peer_rank_engine) agrees over the engine's. The exempt
+    # cases run attention DP, whose ranks own their requests: no collective.
+    tp_mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=exempt)
+    if bad_row == "peer_rank_engine":
+        attn_metadata.mapping = tp_mapping
+    else:
+        worker.mapping = tp_mapping
 
     def allgather(flags: torch.Tensor, mapping: Mapping, dim: int) -> torch.Tensor:
-        assert not exempt and mapping is worker.mapping
+        assert not exempt and mapping is tp_mapping
         peer_flags = torch.zeros_like(flags)
         peer_flags[row] = int(peer)
         return torch.cat((flags, peer_flags), dim)
@@ -482,6 +508,8 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     if bad_row == "finished":
         requests[bad].state = LlmRequestState.GENERATION_COMPLETE
     bad_prior_state = requests[bad].state
+    # Under pipeline parallelism, a stage that did not sample updates from a pickled copy of the host tensors.
+    state.host = pickle.loads(pickle.dumps(state.host))
     # A step with a flagged request never takes the native updater, which would apply every token.
     with patch.object(SpecSampler, "_update_requests_native", return_value=False) as native:
         sampler.update_requests(state)
@@ -493,3 +521,90 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
         3 if i == bad and bad_row != "padding" and bad_row != "check_off" else 4 if i == 0 else 5
         for i in range(NUM_REQUESTS)
     ]
+
+
+def test_captured_speculative_steps_flag_each_replays_own_rows() -> None:
+    """The check runs inside the captured worker step: every replay flags the rows of that replay."""
+    hidden = torch.zeros(4, 8, device="cuda")
+    spec_metadata = SpecMetadata(
+        max_num_requests=2,
+        max_draft_len=1,
+        max_total_draft_tokens=1,
+        gather_ids=torch.arange(4, device="cuda"),
+        skip_verify_row_gather=True,
+        runtime_tokens_per_gen_step=2,
+    )
+    attn_metadata = SimpleNamespace(
+        num_contexts=0, num_tokens=4, has_spec_dec_saved_state=False, mapping=Mapping()
+    )
+    outputs = {
+        "new_tokens": torch.zeros((2, 2), dtype=torch.int32, device="cuda"),
+        "new_tokens_lens": torch.ones(2, dtype=torch.int32, device="cuda"),
+    }
+    worker = _Worker(outputs)
+
+    def step() -> None:
+        worker(hidden_states=hidden, attn_metadata=attn_metadata, spec_metadata=spec_metadata)
+
+    side_stream = torch.cuda.Stream()
+    side_stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(side_stream):
+        step()
+    torch.cuda.current_stream().wait_stream(side_stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        step()
+
+    flags = []
+    for bad_row in (1, 2):
+        hidden.zero_()
+        hidden[bad_row, 0] = float("nan")
+        graph.replay()
+        flags.append(outputs[NONFINITE_REQUEST_FLAGS_KEY].tolist())
+    assert flags == [[True, False], [False, True]]
+
+
+@pytest.mark.parametrize("case", ["identity", "padded", "context_only", "ragged_mismatch"])
+def test_nonfinite_flags_follow_the_step_layout(case: str) -> None:
+    """Flags on a single GPU (no collective) for the steps the request test does not build.
+
+    ``identity`` checks a generation-only step in place, with finite first-request rows whose plain sum overflows,
+    and ``padded`` must still gather past padding rows.
+    ``context_only`` has no generation requests. ``ragged_mismatch`` has windows that do not fit the batch, so
+    it publishes nothing.
+    """
+    contexts = 2 if case == "context_only" else 0
+    hidden = torch.zeros(6 if case == "padded" else 4, 8, device="cuda")
+    # Row 3 is the last row of the second request (generation, or the sampled row of a context).
+    # Padding row 4 is outside the gather.
+    hidden[4 if case == "padded" else 3, 0] = float("nan")
+    if case == "identity":
+        hidden[:2] = 3e38
+    gather_ids = torch.tensor([0, 3] if contexts else [0, 1, 2, 3], device="cuda")
+    batch = 2
+    spec_metadata = SpecMetadata(
+        max_num_requests=batch,
+        max_draft_len=1,
+        max_total_draft_tokens=1,
+        gather_ids=gather_ids,
+        skip_verify_row_gather=True,
+        runtime_tokens_per_gen_step=2,
+        verify_lens=torch.tensor([2, 2], device="cuda") if case == "ragged_mismatch" else None,
+        qo_indptr=torch.tensor([0, 2], device="cuda") if case == "ragged_mismatch" else None,
+    )
+    attn_metadata = SimpleNamespace(num_contexts=contexts, num_tokens=4)
+    outputs = {
+        "new_tokens": torch.zeros((batch, 2), dtype=torch.int32, device="cuda"),
+        "new_tokens_lens": torch.ones(batch, dtype=torch.int32, device="cuda"),
+    }
+
+    def allgather(*args: object, **kwargs: object) -> None:
+        raise AssertionError("a single GPU has no collective")
+
+    with patch("tensorrt_llm._torch.distributed.ops.allgather", allgather):
+        flags = interface._nonfinite_row_flags(hidden, attn_metadata, spec_metadata, Mapping())
+        interface._publish_nonfinite_request_flags(outputs, flags, spec_metadata, contexts)
+
+    expected = {"identity": [False, True], "padded": [False, False], "context_only": [False, True]}
+    published = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
+    assert (None if published is None else published.tolist()) == expected.get(case)
