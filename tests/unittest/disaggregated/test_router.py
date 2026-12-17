@@ -4923,6 +4923,62 @@ async def _place_kv(router, rid, pin, tokens, *, owner=None, exclude=None):
 
 
 @pytest.mark.asyncio
+async def test_active_kv_anonymous_coordinator_placement(monkeypatch):
+    from tensorrt_llm.serve import router as router_mod
+
+    now = 0
+    monkeypatch.setattr(router_mod, "time",
+                        SimpleNamespace(monotonic=lambda: now))
+    router = _active_router()
+
+    async def place(rid, tokens):
+        request = CompletionRequest(model="m", prompt=[1] * tokens)
+        key = router.routing_key(request)
+        assert key["conversation_id"] is None and key["active_kv_id"] is None
+        server, _, _ = await router.get_next_server_by_key(key, req_id=rid)
+        return server
+
+    a = await place(1, 20000)
+    await router.finish_request_by_id(1)
+    b = await place(2, 10)
+    await router.finish_request_by_id(2)
+    assert a != b and router._server_active_kv == {a: 20000, b: 10}
+    # With no requests in flight, the lighter cache wins before expiry.
+    now = 9
+    assert await place(3, 30) == b
+    assert router._server_active_kv[b] == 40
+    await router.finish_request_by_id(3, success=False)
+    assert router._server_active_kv[b] == 10
+    now = 11
+    server = await place(4, 5)
+    assert sum(router._server_active_kv.values()) == 5
+    assert router._server_active_kv[server] == 5
+    await router.finish_request_by_id(4, success=False)
+    assert not router._kv_turns and not router._active_kv_undo
+    assert not router._anonymous_kv
+    assert not any(router._server_inflight_reqs.values())
+
+
+@pytest.mark.asyncio
+async def test_active_kv_anonymous_coordinator_bound():
+    router = _active_router(max_sessions=2)
+    owner = await _place_kv(router, 1, "sticky", 100)
+    await router.finish_request_by_id(1)
+    for rid in range(2, 8):
+        await _place_kv(router, rid, None, rid)
+    # Anonymous traffic must neither create sticky sessions nor evict them.
+    assert list(router._session_table) == ["sticky"]
+    assert len(router._kv_turns) == 3
+    assert sum(router._server_active_kv.values()) == 100 + 6 + 7
+    for rid in range(2, 8):
+        await router.finish_request_by_id(rid, success=False)
+    assert router._server_active_kv[owner] == 100
+    assert not router._anonymous_kv
+    assert not router._active_kv_undo and not router._coord_pending
+    assert not any(router._server_inflight_reqs.values())
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("order", [(2, 3), (3, 2)])
 async def test_active_kv_failed_peak(order):
     router = _active_router()

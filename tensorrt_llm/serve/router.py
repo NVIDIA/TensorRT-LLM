@@ -17,6 +17,7 @@ import heapq
 import math
 import sys
 import time
+import uuid
 from abc import ABC, abstractmethod
 from array import array
 from collections import OrderedDict
@@ -1975,6 +1976,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         self._active_kv_undo: dict[object, str] = {}
         self._kv_by_pin: dict[str, set[str]] = {}
         self._kv_expiry: list[tuple[float, str]] = []
+        # Anonymous coordinator turns have no sticky session to bound their
+        # lifetime. Cap them separately so they cannot evict conversation pins.
+        self._anonymous_kv: OrderedDict[str, None] = OrderedDict()
         self._active_kv_placements = 0
         if self._active_kv_ttl_s > 0:
             logger.info(
@@ -2267,6 +2271,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if failed is not None:
             turns = [t for t in turns if t.req_key != failed]
         if not turns or now - turns[-1].ts > self._active_kv_ttl_s:
+            self._anonymous_kv.pop(key, None)
             for turn in turns:
                 self._active_kv_undo.pop(turn.req_key, None)
             return
@@ -2290,6 +2295,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if base.server is not None:
                 turns.insert(0, base)
         if not turns:
+            self._anonymous_kv.pop(key, None)
             return
         self._kv_turns[key] = turns
         for turn in turns:
@@ -2312,10 +2318,20 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                           req_key: Optional[object] = None,
                           now: Optional[float] = None,
                           pin: Optional[str] = None) -> None:
-        if self._active_kv_ttl_s <= 0 or not kv_key or not self._max_sessions:
+        if self._active_kv_ttl_s <= 0 or not self._max_sessions:
             return
         ts = time.monotonic() if now is None else now
         self._expire_active_kv(ts)
+        if not kv_key:
+            if tokens is None:
+                return
+            # The coordinator cannot match anonymous prefixes. Charge each
+            # placement independently, even when a request ID is reused.
+            if len(self._anonymous_kv) >= self._max_sessions:
+                oldest, _ = self._anonymous_kv.popitem(last=False)
+                self._settle_active_kv(oldest, ts, evicted=oldest)
+            kv_key = f"anonymous:{uuid.uuid4().hex}"
+            self._anonymous_kv[kv_key] = None
         turn = _KvTurn(pin or kv_key, server, max(int(tokens or 1), 1), ts,
                        req_key)
         self._kv_turns.setdefault(kv_key, []).append(turn)
@@ -3004,15 +3020,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 load = num_tokens
             if self._active_kv_ttl_s:
                 req_handle = ("req_id", req_id) if req_id is not None else None
-                kv_key = active_kv_id or conv_id
-                if kv_key:
-                    kv_toks = (active_kv_tokens
-                               if active_kv_tokens is not None else num_tokens)
-                    self._record_active_kv(kv_key,
-                                           server,
-                                           kv_toks,
-                                           req_key=req_handle,
-                                           pin=conv_id)
+                kv_toks = (active_kv_tokens
+                           if active_kv_tokens is not None else num_tokens)
+                self._record_active_kv(active_kv_id or conv_id,
+                                       server,
+                                       kv_toks,
+                                       req_key=req_handle,
+                                       pin=conv_id)
                 self._inc_inflight_req(req_handle, server)
             # The backlog when the key carries a token count, else 1
             # (request-count load: there is no request object at the
