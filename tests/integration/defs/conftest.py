@@ -1212,6 +1212,11 @@ def pytest_configure(config):
     if hasattr(config, "workerinput"):
         return
 
+    if os.environ.get("PERF_GUARD_REPORT_JSON"):
+        from .perf.function_guards.reporter import register_reporter
+
+        register_reporter(config)
+
     # Initialize PeriodicJUnitXML reporter if enabled
     output_dir = config.getoption("--output-dir", default=None)
     periodic_junit_xmlpath = config.getoption("--periodic-junit-xmlpath",
