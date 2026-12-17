@@ -1394,9 +1394,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         first: SampleStateSpec,
         rows: torch.Tensor,
         final_outputs: dict[str, torch.Tensor],
-        accepted_total: torch.Tensor | None,
+        accepted_total: torch.Tensor,
     ) -> list[SampleStateSpec]:
         """Snapshot each follow-up and stage the complete group for the next forward."""
+        from ..pyexecutor.multistep_decode_graph import DecodeGraphOutputs
+
         assert self.spec_step_fold is None
         width = first.runtime_draft_len + 1
         host_rows = self._copy_to_host(rows)
@@ -1404,8 +1406,6 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         # of the per-step host snapshots used for KV and token commit.
         counts = self.store.new_tokens_lens
         final_count = final_outputs["new_tokens_lens"]
-        if accepted_total is None:
-            accepted_total = rows[:, width].sum(dtype=counts.dtype).add_(counts[0])
         outputs = {**final_outputs, "new_tokens_lens": accepted_total.view_as(final_count)}
         if self._store_copies_done is not None:
             # Preserve the ordinary first step's host snapshot before replacing the stores.
@@ -1422,13 +1422,15 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 requests=first.requests,
                 device=device,
                 host=SampleStateTensorsSpec(
-                    new_tokens=row[:width].view(width, 1, 1),
-                    new_tokens_lens=row[width : width + 1],
-                    next_draft_tokens=row[width + 1 :].view(1, width - 1),
+                    new_tokens=tokens,
+                    new_tokens_lens=counts_row,
+                    next_draft_tokens=drafts,
                 ),
                 sampler_event=event,
                 runtime_draft_len=first.runtime_draft_len,
                 draft_lens=[first.runtime_draft_len],
             )
-            for row in host_rows.unbind()
+            for tokens, counts_row, drafts in (
+                DecodeGraphOutputs.unpack(row, width) for row in host_rows.unbind()
+            )
         ]

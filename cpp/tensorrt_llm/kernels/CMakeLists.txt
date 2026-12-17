@@ -104,6 +104,10 @@ set_cuda_architectures(minimax_m3_attn_src 100 103)
 add_library(dspark_stage0_src OBJECT dsparkStage0/dsparkStage0.cu)
 set_property(TARGET dspark_stage0_src PROPERTY POSITION_INDEPENDENT_CODE ON)
 set_cuda_architectures(dspark_stage0_src 103)
+# Preserve subnormal FP32 RoPE operands in the validated table gather.
+if(FAST_MATH)
+  target_compile_definitions(dspark_stage0_src PRIVATE PLACEHOLDER_KERNELS)
+endif()
 
 # MiniMax-M3 sm_107 decode kernels (minimaxM3Sm107Tp{2,4,8}/): written for
 # sm_107 only (PDL griddepcontrol, sm_10x-only PTX), so they are compiled for

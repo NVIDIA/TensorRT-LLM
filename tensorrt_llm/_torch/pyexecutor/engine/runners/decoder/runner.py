@@ -8,9 +8,12 @@ import inspect
 import os
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
+
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import MultistepDecodeGraph
 
 from tensorrt_llm._profiler import MetadataValue, record_workflow_scope
 from tensorrt_llm._torch.attention.backends.interface import (
@@ -667,7 +670,6 @@ class DecoderRunner(ScheduledModelRunner):
             private_metadata_buffers=self.runtime_hooks.skips_unchanged_metadata_uploads,
             prioritize_decode_graphs=self.runtime_hooks.prioritize_decode_graphs,
             stage_decode_inputs=self.runtime_hooks.stage_decode_inputs,
-            multistep_decode_graph=self.runtime_hooks.multistep_decode_graph,
             skip_adp_count_gather=self.runtime_hooks.skip_adp_count_gather,
             enable_in_graph_sampling=self._config.enable_in_graph_sampling,
             sampling_variants=None if sampling_variants is None else frozenset(sampling_variants),
@@ -801,7 +803,7 @@ class DecoderRunner(ScheduledModelRunner):
         is_dummy: bool,
     ) -> Any:
         scheduled_requests = forward_inputs.batch
-        if self.runtime_hooks.multistep_decode_graph and self.cuda_graph_runner is not None:
+        if self.cuda_graph_runner is not None and self.cuda_graph_runner.multistep_enabled:
             self.cuda_graph_runner.last_multistep_replay_key = None
         if (
             getattr(self._inputs, "_dspark_context_worker", False)
@@ -1671,9 +1673,9 @@ class DecoderRunner(ScheduledModelRunner):
 
     def prepare_multistep_decode(
         self, request: LlmRequest, outputs: dict[str, Any], followups: int
-    ):
+    ) -> "MultistepDecodeGraph | None":
         """Prepare a single-request CUDA graph chain from this iteration's replay."""
-        from tensorrt_llm._torch.speculative.dspark_decode_graph import (
+        from tensorrt_llm._torch.pyexecutor.multistep_decode_graph import (
             DecodeGraphInputs,
             DecodeGraphOutputs,
         )
@@ -1682,16 +1684,16 @@ class DecoderRunner(ScheduledModelRunner):
         key = graphs.last_multistep_replay_key if graphs is not None else None
         if key is None or outputs.get("verify_lens") is not None:
             logger.info_once(
-                "DSpark multi-step graph requires a full decode replay",
-                key="dspark_multistep_requires_full_replay",
+                "Multi-step graph requires a full decode replay",
+                key="multistep_requires_full_replay",
             )
             return None
         if tuple(graphs.graph_metadata[key]["attn_metadata"].request_ids) != (
             request.py_request_id,
         ):
             logger.info_once(
-                "DSpark multi-step graph requires metadata for the current request",
-                key="dspark_multistep_requires_current_request",
+                "Multi-step graph requires metadata for the current request",
+                key="multistep_requires_current_request",
             )
             return None
         width = key.draft_len + 1
@@ -1708,8 +1710,8 @@ class DecoderRunner(ScheduledModelRunner):
             or result.accepted.numel() != 1
         ):
             logger.info_once(
-                "DSpark multi-step graph requires fixed-width sampler outputs",
-                key="dspark_multistep_requires_uniform_outputs",
+                "Multi-step graph requires fixed-width sampler outputs",
+                key="multistep_requires_uniform_outputs",
             )
             return None
         bindings = DecodeGraphInputs(

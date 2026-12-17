@@ -24,10 +24,10 @@ and with one-model speculative decoding (DSpark) also
 from __future__ import annotations
 
 import dataclasses
-import os
 
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import env_switch, get_sm_version
+from tensorrt_llm.logger import logger
 
 STEP_HOOKS = RuntimeHooks(
     stage_decode_inputs=True,
@@ -44,13 +44,19 @@ SPEC_STEP_HOOKS = dataclasses.replace(
 
 def step_hooks(spec_config) -> RuntimeHooks:
     """The built-in model's hooks for a model whose speculative config is ``spec_config`` (None: no speculation)."""
+    # Multi-step replay trades scheduling flexibility for fewer host launches.
+    # Keep it off by default. Enable it for dedicated single-request decode.
     if (
         spec_config is not None
-        and os.environ.get("TRTLLM_DSPARK_MULTISTEP_GRAPH", "0") == "1"
+        and getattr(spec_config, "spec_dec_mode", None) is not None
         and spec_config.spec_dec_mode.is_dspark()
-        # Follow-up reservations cover only the target's KV manager.
-        and spec_config.draft_is_embedded_in_target
-        and get_sm_version() == 103
     ):
-        return dataclasses.replace(SPEC_STEP_HOOKS, multistep_decode_graph=True)
+        requested = env_switch("TRTLLM_DSPARK_MULTISTEP_GRAPH") is True
+        if requested and (not spec_config.draft_is_embedded_in_target or get_sm_version() != 103):
+            logger.warning_once(
+                "Multi-step decode requires embedded DSpark on SM103",
+                key="multistep_embedded_sm103",
+            )
+            requested = False
+        return dataclasses.replace(SPEC_STEP_HOOKS, multistep_decode_graph=requested)
     return SPEC_STEP_HOOKS if spec_config is not None else STEP_HOOKS

@@ -36,6 +36,11 @@ _TARGETS = {
 }
 
 
+@pytest.fixture(autouse=True)
+def _clear_multistep_env(monkeypatch):
+    monkeypatch.delenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", raising=False)
+
+
 def test_multistep_requires_opted_in_embedded_dspark(monkeypatch):
     module = importlib.import_module(f"{_PKG}.step_hooks")
     monkeypatch.setattr(module, "get_sm_version", lambda: 103)
@@ -43,12 +48,17 @@ def test_multistep_requires_opted_in_embedded_dspark(monkeypatch):
         spec_dec_mode=SimpleNamespace(is_dspark=lambda: True),
         draft_is_embedded_in_target=True,
     )
-    monkeypatch.delenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", raising=False)
-    assert step_hooks(config) is SPEC_STEP_HOOKS
-    monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "1")
+    assert step_hooks(config).multistep_decode_graph is False
+    monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "True")
     assert step_hooks(config).multistep_decode_graph
     config.draft_is_embedded_in_target = False
-    assert step_hooks(config) is SPEC_STEP_HOOKS
+    assert not step_hooks(config).multistep_decode_graph
+    config.draft_is_embedded_in_target = True
+    monkeypatch.setattr(module, "get_sm_version", lambda: 100)
+    assert not step_hooks(config).multistep_decode_graph
+    monkeypatch.setenv("TRTLLM_DSPARK_MULTISTEP_GRAPH", "invalid")
+    with pytest.raises(ValueError, match="TRTLLM_DSPARK_MULTISTEP_GRAPH"):
+        step_hooks(config)
 
 
 def test_hooks_are_the_builtin_models():

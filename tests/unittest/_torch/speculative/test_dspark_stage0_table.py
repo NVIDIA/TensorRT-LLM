@@ -236,6 +236,31 @@ def test_sm103_fused_stage0_replay_preserves_inputs(block):
     bonus = torch.zeros(1, dtype=torch.int64, device="cuda")
     start = torch.zeros_like(bonus)
 
+    if not torch.ops.trtllm.dspark_stage0_sm103_supported():
+        assert stage0_block_inputs(table, bonus, start, weights, freqs, noise, block, HC) is None
+        return
+
+    torch.library.opcheck(
+        torch.ops.trtllm.dspark_stage0_sm103.default,
+        (
+            bonus,
+            start,
+            weights,
+            torch.view_as_real(freqs).flatten(1),
+            table.q_nope,
+            table.q_rope,
+            table.kv_nope,
+            table.kv_rope,
+            table.coeff if table.coeff_ready else None,
+            block,
+            HC,
+            noise,
+            [2, 1, 0, 2],
+            False,
+        ),
+        test_utils=("test_faketensor",),
+    )
+
     def fused():
         result = stage0_block_inputs(table, bonus, start, weights, freqs, noise, block, HC)
         assert result is not None

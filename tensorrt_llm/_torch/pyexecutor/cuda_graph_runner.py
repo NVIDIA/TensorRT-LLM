@@ -51,6 +51,8 @@ if TYPE_CHECKING:
     from ..attention.backends.sparse.qsa.prims_ts_core import \
         PrimsTSGraphResources
     from ..modules.engram import EngramPreReplayHook
+    from .multistep_decode_graph import (DecodeGraphInputs, DecodeGraphOutputs,
+                                         MultistepDecodeGraph)
 
 
 # Opt-in: catches attn_metadata/spec_metadata tensors rebound between capture
@@ -365,7 +367,6 @@ class CUDAGraphRunnerConfig:
     # Write a replay's input ids and positions in one launch
     # (RuntimeHooks.stage_decode_inputs).
     stage_decode_inputs: bool = False
-    multistep_decode_graph: bool = False
     # Agree on a captured graph to replay in the attention-DP shape exchange
     # (RuntimeHooks.skip_adp_count_gather).
     skip_adp_count_gather: bool = False
@@ -406,6 +407,11 @@ class CUDAGraphRunner:
     # Set for a capture pass whose shapes were all warmed by the warmup-only
     # pass: capture() then starts without an eager forward.
     skip_capture_warmup: bool = False
+    multistep_enabled = False
+    last_multistep_replay_key: KeyType | None = None
+    _multistep_chain: "MultistepDecodeGraph | None" = None
+    _multistep_chain_signature: tuple | None = None
+    _multistep_capture_failure: tuple[tuple, int] | None = None
 
     def __init__(self, config: CUDAGraphRunnerConfig):
         self.config = config
@@ -445,11 +451,6 @@ class CUDAGraphRunner:
         self._mrope_dummy_rows: Optional[Tuple[int, int, int]] = None
 
         self.graphs: Dict[KeyType, torch.cuda.CUDAGraph] = {}
-        self.last_multistep_replay_key: KeyType | None = None
-        self._multistep_chain = None
-        self._multistep_chain_signature: tuple | None = None
-        self._multistep_chain_key: KeyType | None = None
-        self._multistep_capture_failure: tuple[tuple, int] | None = None
         # Graphs captured with a step-input pack's prologue, and that pack (step_inputs.capture_prologue).
         self._step_input_prologue_keys: Dict[KeyType, Any] = {}
         # Graphs captured with a copier's in-graph final flush prologue, and that copier
@@ -712,6 +713,15 @@ class CUDAGraphRunner:
             return self.sparse_config.seq_len_threshold
         return None
 
+    @property
+    def short_seq_len_limit(self) -> int | None:
+        """Last total length the short graph can serve, including speculative headroom."""
+        threshold = self.short_long_seq_len_threshold
+        if threshold is None:
+            return None
+        from ..speculative import get_num_extra_kv_tokens
+        return threshold - get_num_extra_kv_tokens(self.spec_config)
+
     def _get_seq_len_mode(
         self,
         batch: ScheduledRequests,
@@ -724,26 +734,9 @@ class CUDAGraphRunner:
         that the decoder runner temporarily placed in the generation list. It is
         empty for the existing generation-only path.
         """
-        if self.short_long_seq_len_threshold is not None:
-            # Some sparse attention algorithms need to use different forward paths for short and long sequences.
-            # For example, the DSA can skip the MQA and Top-K in the indexer for short sequences to reduce the
-            # computational overhead. To support this feature, we need to capture separate CUDA graphs for short
-            # and long sequences. We need to first collect the sequence length of the requests and then determine
-            # the sequence length mode. For long sequences, use the default maximum sequence length. For short
-            # sequences, use the sequence length threshold as the maximum sequence length.
-            # Determine the sequence length mode.
-            from ..speculative import get_num_extra_kv_tokens
-            num_extra_kv_tokens = get_num_extra_kv_tokens(self.spec_config)
-            max_seq_len = self._max_total_seq_len(batch, new_tensors_device,
-                                                  promoted_context_request_ids)
-            if max_seq_len <= self.short_long_seq_len_threshold - num_extra_kv_tokens:
-                short_seq_len_mode = True
-            else:
-                short_seq_len_mode = False
-        else:
-            # For non-sparse attention or sparse attention that does not need separate short and long CUDA graphs,
-            # use the default sequence length mode.
-            short_seq_len_mode = False
+        limit = self.short_seq_len_limit
+        short_seq_len_mode = limit is not None and self._max_total_seq_len(
+            batch, new_tensors_device, promoted_context_request_ids) <= limit
         return short_seq_len_mode
 
     def get_graph_key(
@@ -1792,22 +1785,24 @@ class CUDAGraphRunner:
         if key in self._hostfunc_graph_keys:
             record_hostfunc_graph_replay()
         output_ref = self.graph_outputs[key]
-        if self.config.multistep_decode_graph:
+        if self.multistep_enabled:
             self.last_multistep_replay_key = key if self._multistep_key_eligible(
                 key) else None
 
         return output_ref
 
     def _multistep_key_eligible(self, key: KeyType) -> bool:
-        return (self.config.multistep_decode_graph and not self.config.use_mrope
-                and not self.config.enable_attention_dp and key.batch_size == 1
+        return (self.multistep_enabled and key.batch_size == 1
                 and key.draft_len > 0 and key.num_contexts == 0
                 and key.is_all_greedy_sample and not key.temperature_only
                 and key.ragged_verify_bucket is None and not key.use_lora_graph)
 
-    def prepare_multistep_chain(self, inputs, outputs, tensors, followups: int):
+    def prepare_multistep_chain(
+            self, inputs: "DecodeGraphInputs", outputs: "DecodeGraphOutputs",
+            tensors: tuple[torch.Tensor, ...],
+            followups: int) -> "MultistepDecodeGraph | None":
         """Prepare a bounded chain for the last replay without launching additional work."""
-        from ..speculative.dspark_decode_graph import DSparkDecodeGraph
+        from .multistep_decode_graph import MultistepDecodeGraph
 
         key = self.last_multistep_replay_key
         if (key is None or key not in self.graphs or self._pre_replay_hooks
@@ -1815,8 +1810,8 @@ class CUDAGraphRunner:
                 or key in self._step_input_prologue_keys
                 or key in self._prologue_copiers):
             logger.info_once(
-                "DSpark multi-step graph requires a child without host callbacks or input copies",
-                key="dspark_multistep_requires_self_contained_child")
+                "Multi-step graph requires a child without host callbacks or input copies",
+                key="multistep_requires_self_contained_child")
             return None
         signature = (key, followups, *(tensor.data_ptr() for tensor in tensors))
         if signature != self._multistep_chain_signature:
@@ -1827,13 +1822,12 @@ class CUDAGraphRunner:
                 return None
             self._close_multistep_chain()
             try:
-                self._multistep_chain = DSparkDecodeGraph(
+                self._multistep_chain = MultistepDecodeGraph(
                     self.graphs[key], inputs, outputs, followups)
             except (AttributeError, RuntimeError, ValueError):
                 self._multistep_capture_failure = (signature, attempts + 1)
                 raise
             self._multistep_chain_signature = signature
-            self._multistep_chain_key = key
             self._multistep_capture_failure = None
         return self._multistep_chain
 
@@ -1842,7 +1836,6 @@ class CUDAGraphRunner:
             self._multistep_chain.close()
         self._multistep_chain = None
         self._multistep_chain_signature = None
-        self._multistep_chain_key = None
 
     def _max_padded_batch_size(self) -> int:
         """Largest padded batch size ``_get_padded_batch`` may choose.
@@ -2481,8 +2474,8 @@ class CUDAGraphRunner:
 
     def retire_graphs(self, matches: Callable[[KeyType], bool]) -> None:
         """Retire selected captures after their last replay has completed."""
-        if self._multistep_chain_key is not None and matches(
-                self._multistep_chain_key):
+        if self._multistep_chain_signature is not None and matches(
+                self._multistep_chain_signature[0]):
             self._close_multistep_chain()
         if (self._multistep_capture_failure is not None
                 and matches(self._multistep_capture_failure[0][0])):

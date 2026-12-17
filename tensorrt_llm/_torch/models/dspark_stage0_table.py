@@ -501,7 +501,7 @@ def stage0_block_inputs(
     block: int,
     hc: int,
 ) -> tuple | None:
-    """SM103 block inputs and validated stage-0 table gather in one launch."""
+    """Fuse only validated V4.1 model shapes. The native op checks broader memory safety limits."""
     from ..flashinfer_utils import get_env_enable_pdl
 
     modes = table.modes
@@ -545,7 +545,7 @@ def stage0_block_inputs(
         block,
         hc,
         noise_id,
-        [modes[key] for key in ("q_re", "q_im", "kv_re", "kv_im")],
+        [modes[key] for key in _RMODE_KEYS],
         get_env_enable_pdl(),
     )
     rope_metadata = (torch.view_as_complex(main_freqs), torch.view_as_complex(block_freqs))

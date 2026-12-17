@@ -1343,6 +1343,40 @@ def _register_fake():
             draft_token_ids.new_empty((batch_size, )),
         )
 
+    @torch.library.register_fake("trtllm::dspark_stage0_sm103")
+    def _fake_dspark_stage0_sm103(
+        bonus: torch.Tensor,
+        start: torch.Tensor,
+        embedding: torch.Tensor,
+        frequencies: torch.Tensor,
+        query_nope: torch.Tensor,
+        query_rope: torch.Tensor,
+        kv_nope: torch.Tensor,
+        kv_rope: torch.Tensor,
+        coefficients: torch.Tensor | None,
+        block: int,
+        hc: int,
+        noise: int,
+        modes: list[int],
+        pdl: bool,
+    ) -> list[torch.Tensor]:
+        heads, nope = query_nope.shape[1:]
+        rope = frequencies.shape[1]
+        rows = block if coefficients is not None else 0
+        return [
+            embedding.new_empty((1, block, hc, embedding.shape[1])),
+            bonus.new_empty((1, block)),
+            frequencies.new_empty((1, 1, rope // 2, 2)),
+            frequencies.new_empty((1, block, rope // 2, 2)),
+            frequencies.new_empty((1, block, hc, 1)),
+            embedding.new_empty((block, heads * (nope + rope))),
+            embedding.new_empty((1, 8, nope + rope)),
+            frequencies.new_empty((block, 2, rope // 2)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, 1)),
+            frequencies.new_empty((rows, hc, hc)),
+        ]
+
     if hasattr(torch.ops.trtllm, "dsv4_draft_moe_sm103"):
 
         @torch.library.register_fake("trtllm::dsv4_draft_moe_sm103")

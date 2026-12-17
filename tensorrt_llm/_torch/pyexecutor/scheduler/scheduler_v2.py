@@ -1176,6 +1176,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         *,
         pending_multistep_request_id: int | None = None,
     ) -> SchedulerOutput:
+        """Schedule the next batch. Only single-request decode can have a pending multi-step group."""
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
         self.kv_cache_manager.begin_completion_admission(active_requests)
         if not self._adp_prefill_hold:

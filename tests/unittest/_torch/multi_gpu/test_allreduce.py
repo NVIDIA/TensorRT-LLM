@@ -1250,6 +1250,10 @@ def run_mhc_allreduce_boundary_single_rank(tp_size: int, mnnvl: bool) -> bool:
             want = reference(*args)
             for g, w in zip(fused(*args), want):
                 torch.testing.assert_close(g, w, rtol=0, atol=0)
+            empty, norm_only = fused(*args, store_residual=False)
+            assert empty.shape == (0, *want[0].shape[1:])
+            assert torch.equal(norm_only.view(torch.int16),
+                               want[1].view(torch.int16))
 
         # CUDA graph replay, fused launches around a library all-reduce.
         args1, args2 = _mhc_inputs(6, 7, rank), _mhc_inputs(6, 8, rank)

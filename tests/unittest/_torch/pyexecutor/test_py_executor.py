@@ -1758,7 +1758,7 @@ def test_multistep_nonfinite_logits_fail_before_response(failed_step):
             state.nonfinite_requests.append(request)
 
     executor.sampler.update_requests.side_effect = report_failure
-    batch = Mock(multistep_prefix=states[:-1], multistep_reservation=42, sample_state=states[-1])
+    batch = Mock(multistep_prefix=states[:-1], sample_state=states[-1])
     executor._commit_overlap_samples(batch)
     executor._handle_nonfinite_logits(batch.sample_state)
 
@@ -7553,7 +7553,6 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
                     guided_batch_id=None,
                     guided_failures=None,
                     multistep_prefix=(),
-                    multistep_reservation=0,
                     microbatch_id=-1,
                     guided_decoder_failures=[],
                 ),
