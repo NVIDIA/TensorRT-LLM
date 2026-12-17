@@ -274,7 +274,8 @@ class ShortcutVisionFrontend(nn.Module, MultimodalEncoderMixin):
     multimodal_data_device_paths = ("image.patches", "video.patches")
     supported_encoder_attention_backends = frozenset()
     max_call_tokens = VISION_CALL_MAX_PATCHES
-    supports_encoder_cache = False
+    # ModelEngine initializes and reserves this cache on PP rank 0 only.
+    supports_encoder_cache = True
     supports_mm_encoder_item_scheduling = False
     supports_vision_gpu_normalize = True
 
