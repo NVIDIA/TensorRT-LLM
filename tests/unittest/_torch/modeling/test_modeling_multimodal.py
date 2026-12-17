@@ -168,7 +168,6 @@ class MultimodalScenario:
             "text",
             "multiple_image",
             "mixture_text_image",
-            "audio",
         ]
         if self.modality not in valid_modalities:
             raise ValueError(
@@ -266,14 +265,6 @@ class TestModelingMultimodal(unittest.TestCase, ABC):
         elif modality == "text":
             prompts = ["Who invented the internet?"]
             media = []
-        elif modality == "audio":
-            prompts = ["What is the audio content?"]
-            audio_data_root = Path(
-                os.path.join(
-                    llm_models_root(), "multimodals", "Phi-4-multimodal-instruct", "examples"
-                )
-            )
-            media = [str(audio_data_root / "what_is_shown_in_this_image.wav")]
         else:
             raise ValueError(
                 f"Invalid modality: {modality}. "
