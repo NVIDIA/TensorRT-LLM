@@ -41,25 +41,34 @@ def _turns(count: int):
     return messages
 
 
+_FINAL = {"role": "assistant", "content": "final"}
+
+
 @pytest.mark.asyncio
-async def test_store_response_trims_pre_stored_request_conversation():
+@pytest.mark.parametrize(
+    "history, output, expected",
+    [
+        (_turns(2), [], _turns(2)),
+        (_turns(2), [_FINAL], [*_turns(2)[2:], _FINAL]),
+        (_turns(4), [], _turns(4)[4:]),
+    ],
+    ids=[
+        "at-capacity",
+        "past-capacity",
+        "several-turns-past-capacity",
+    ],
+)
+async def test_store_response_trims_pre_stored_request_conversation(
+    history: list, output: list, expected: list
+) -> None:
+    """A conversation past capacity loses its oldest turns; one at capacity is kept whole."""
     store = ConversationHistoryStore(resp_capacity=1)
+    assert store.conversation_capacity == len(_turns(2))
 
-    await store.store_messages("resp_1", _turns(3), prev_resp_id=None)
-    await store.store_response(
-        SimpleNamespace(id="resp_1"),
-        [
-            {
-                "role": "assistant",
-                "content": "final",
-            }
-        ],
-        prev_resp_id=None,
-    )
+    await store.store_messages("resp_1", history, prev_resp_id=None)
+    await store.store_response(SimpleNamespace(id="resp_1"), output, prev_resp_id=None)
 
-    conversation = await store.get_conversation_history("resp_1")
-
-    assert len(conversation) <= store.conversation_capacity
+    assert await store.get_conversation_history("resp_1") == expected
 
 
 @pytest.mark.asyncio
@@ -84,9 +93,10 @@ async def test_store_response_trims_previous_response_conversation(monkeypatch):
         prev_resp_id="resp_prev",
     )
 
-    conversation = await store.get_conversation_history("resp_next")
-
-    assert len(conversation) <= store.conversation_capacity
+    assert await store.get_conversation_history("resp_next") == [
+        *_turns(2)[2:],
+        {"role": "assistant", "content": "next"},
+    ]
     assert await store.get_conversation_history("resp_prev") == _turns(2)
 
 
@@ -100,12 +110,15 @@ async def test_a_continuation_leaves_its_predecessor_whole(
     store = ConversationHistoryStore(resp_capacity=2)
     await store.store_messages("resp_a", _turns(1), prev_resp_id=None)
     await store.store_response(SimpleNamespace(id="resp_a"), [], prev_resp_id=None)
+    reply = _turns(2)[2:]
     if method == "store_response":
-        await store.store_response(SimpleNamespace(id="resp_b"), _turns(1), prev_resp_id="resp_a")
+        await store.store_response(SimpleNamespace(id="resp_b"), reply, prev_resp_id="resp_a")
     else:
         await store.store_messages("resp_b", _turns(2), prev_resp_id="resp_a")
         await store.store_response(SimpleNamespace(id="resp_b"), [], prev_resp_id="resp_a")
+    assert await store.get_conversation_history("resp_b") == _turns(2)
     removed = store.response_to_conversation["resp_b"]
+    assert store.conversation_to_response[removed] == "resp_b"
     if gone == "deleted":
         assert await store.pop_response("resp_b")
     else:
@@ -116,6 +129,8 @@ async def test_a_continuation_leaves_its_predecessor_whole(
     assert removed not in store.conversations
     assert removed not in store.conversation_to_response
     assert "resp_b" not in store.response_to_conversation
+    assert await store.get_conversation_history("resp_b") == []
+    assert not await store.pop_response("resp_b")
     assert await store.get_conversation_history("resp_a") == _turns(1)
     await store.store_response(SimpleNamespace(id="resp_d"), _turns(1), prev_resp_id="resp_a")
     assert await store.get_conversation_history("resp_d") == _turns(1) * 2
@@ -124,4 +139,4 @@ async def test_a_continuation_leaves_its_predecessor_whole(
     monkeypatch.setattr(responses_utils.logger, "warning", warnings.append)
     await store.store_response(SimpleNamespace(id="resp_e"), _turns(1), prev_resp_id="resp_b")
     assert await store.get_conversation_history("resp_e") == _turns(1)
-    assert len(warnings) == 1
+    assert len(warnings) == 1 and "resp_b" in warnings[0]

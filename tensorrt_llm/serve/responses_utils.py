@@ -275,9 +275,9 @@ class ConversationHistoryStore:
                              prev_resp_id: Optional[str] = None) -> None:
         """Store a response and its model-output messages.
 
-        Every response owns its conversation. The messages extend the
-        response's own conversation when it has one; otherwise a new one is
-        started from a copy of the previous response's history, if given.
+        Every response owns its conversation. If the response has a
+        conversation, the messages extend it. Otherwise the store starts one
+        from a copy of the previous response's history, if given.
 
         Args:
             resp: ResponsesResponse
@@ -324,6 +324,7 @@ class ConversationHistoryStore:
         # After the copy above: this may evict the previous response.
         async with self.responses_lock:
             self.responses[resp_id] = resp
+            self.responses.move_to_end(resp_id)
             if len(self.responses) > self.response_capacity:
                 self._pop_response()
 
@@ -354,9 +355,8 @@ class ConversationHistoryStore:
                 _responses_debug_log(f" -> {msg}")
 
         async with self.conversations_lock:
-            # Every response owns its conversation, and a reused response id
-            # replaces the history it named, so no stale conversation keeps
-            # the id and no earlier response's history is overwritten.
+            # A reused response id keeps its conversation id. The new history
+            # replaces the old one.
             conversation_id = self.response_to_conversation.get(resp_id)
             if conversation_id not in self.conversations:
                 conversation_id = _random_uuid()
@@ -1696,13 +1696,9 @@ async def request_preprocess(
     if pretokenized is not None:
         input_tokens = pretokenized
         if enable_store and request.store:
-            # The turn's history, built as the rendering paths build it.
-            request._messages_to_store = (_harmony_messages_to_store(
-                _construct_harmony_messages(
-                    request, prev_response, prev_msgs=prev_msgs))
-                                          if use_harmony else
-                                          chat_messages_from_responses_input(
-                                              request, prev_msgs))
+            # Nothing is rendered, so the turn keeps the stored history it
+            # continues, and its answer extends that.
+            request._messages_to_store = list(prev_msgs)
     elif use_harmony:
         input_tokens = await _create_input_tokens_harmony(
             request=request,
@@ -2499,9 +2495,9 @@ async def create_response(
     )
 
     if enable_store and request.store:
-        # The turn gets its own copy of the history, written only now: a
-        # request refused before generation stores nothing, and no turn ever
-        # changes the history of previous_response_id or of a sibling turn.
+        # Store the turn only after generation returns, so a refused request
+        # stores nothing. The turn gets its own copy of the history. Only a
+        # request that reuses a response id replaces that id's history.
         await conversation_store.store_messages(
             request.request_id, request._messages_to_store or [], None)
         await conversation_store.store_response(resp=response,
