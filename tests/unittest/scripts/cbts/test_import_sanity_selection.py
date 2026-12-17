@@ -21,6 +21,7 @@ from cbts.command.main import (
 from cbts.coverage.selection.python_change_analysis import (
     analyze_execution_phases,
     analyze_python_changes,
+    expanded_import_files,
     import_executed_qualnames,
     qualnames_for_lines,
 )
@@ -893,5 +894,169 @@ def test_external_caller_cannot_hide_a_test_reference(tmp_path: Path) -> None:
             name: refs[name] for name in names & refs.keys()
         },
     ).decide([path], {path: _diff(source.replace("2", "1"), source)})
+    assert not result.ok
+    assert "unbounded test reference" in result.reason
+
+
+_KERNEL = """import cutlass.cute as dsl
+class Tile:
+    @dsl.kernel
+    def launch(self):
+        return 1
+"""
+_PREFIX = "Tile.launch.set_name_prefix(Tile.__name__, remove_cutlass_symbol=True, keep_mangled_name=False)\n"
+
+
+def test_expanded_import_preserves_file_importer_and_test_hits(
+    setup_case: Case, tmp_path: Path
+) -> None:
+    path, source, index, stages = setup_case
+    after = _KERNEL.replace("return 1", "return 2") + _PREFIX
+    source.write_text(after)
+    (source.parent / "runner.py").write_text("from .helper import Tile\n")
+    test_dir = tmp_path / "tests/integration/defs"
+    test_dir.mkdir(parents=True)
+    (test_dir / "test_direct.py").write_text("import tensorrt_llm.helper\n")
+    (test_dir / "test_indirect.py").write_text("from tensorrt_llm.runner import run\n")
+    (test_dir / "_rank.py").write_text("from tensorrt_llm.runner import run\n")
+    (test_dir / "test_multi.py").write_text("launcher = path.with_name('_rank.py')\n")
+    entries = {
+        f"test_{name}.py::test_run"
+        for name in ("local", "runner", "direct", "indirect", "multi", "other")
+    }
+    index.blocks[1].tests = sorted(entries)
+
+    class FileDB(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {"A10-PyTorch": entries}
+
+        def tests_touching_file(self, file: str) -> set[str]:
+            name = {path: "local", "tensorrt_llm/runner.py": "runner"}[file]
+            return {f"A10-PyTorch-1/test_{name}.py::test_run"}
+
+    pr = PRInputs([path], {path: _diff(_KERNEL, after)})
+    tier, note = apply_coverage_tier(
+        pr, [], set(), stages, index, tmp_path, FileDB(), no_data_policy="ignore"
+    )
+    assert tier is not None, note
+    assert tier.detail["expanded_import_files"] == {path: "kernel prefix"}
+    assert tier.removed == {("l0_a10", 0): {"test_other.py::test_run"}}
+    indirect = test_dir / "test_indirect.py"
+    indirect.write_text("from tensorrt_llm.runner import run\ndef pytest_configure(config): pass\n")
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, FileDB())
+    assert tier is None
+    assert "pytest session/collection hook" in note
+    indirect.write_text("from tensorrt_llm.runner import run\n")
+    (tmp_path / "tests/conftest.py").write_text("from tensorrt_llm.helper import Tile\n")
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, FileDB())
+    assert tier is None
+    assert "unbounded test reference" in note
+
+
+@pytest.mark.parametrize(
+    "before, extra",
+    [
+        (_KERNEL, _PREFIX.replace("Tile.__name__", "Other.__name__")),
+        (_KERNEL, _PREFIX.replace("False", "True")),
+        (_KERNEL.replace("cutlass.cute", "other"), _PREFIX),
+        (_KERNEL.replace("@dsl.kernel", "@dsl.jit"), _PREFIX),
+        (_KERNEL, _PREFIX + "register(Tile)\n"),
+        (_KERNEL, _PREFIX + "from side_effects import registration\n"),
+        (_KERNEL, _PREFIX.replace("Tile.launch", "Tile.other")),
+        (_KERNEL + "Tile = proxy\n", _PREFIX),
+    ],
+)
+def test_kernel_prefix_requires_verified_call(before: str, extra: str) -> None:
+    after = before.replace("return 1", "return 2") + extra
+    assert not expanded_import_files({"pkg/ops.py": (before, after)})
+
+
+def test_expanded_dataclass_only_accepts_appended_constant_fields() -> None:
+    before = (
+        "from dataclasses import dataclass as record\n@record\nclass Options:\n    size: int = 1\n"
+    )
+    after = before + "    cache: bool = False\n"
+    assert expanded_import_files({"pkg/a.py": (before, after)}) == {"pkg/a.py": "dataclass fields"}
+    for invalid in (
+        after.replace("False", "factory()"),
+        after.replace("size: int = 1", "size: int = 2"),
+        after.replace("dataclasses", "custom"),
+        after + "    cache: int = 1\n",
+    ):
+        assert not expanded_import_files({"pkg/a.py": (before, invalid)})
+
+
+def test_verified_class_move_keeps_original_coverage(tmp_path: Path) -> None:
+    old, new = "tensorrt_llm/config.py", "tensorrt_llm/options.py"
+    original = "from lib import Base\nSIZE = 2 * 3\nclass Options(Base):\n    def size(self): return SIZE\n"
+    shim = "from tensorrt_llm.options import Options, SIZE\n__all__ = ['SIZE', 'Options']\n"
+    target = original + "def load(): return Options()\n"
+    (tmp_path / old).parent.mkdir()
+    (tmp_path / old).write_text(shim)
+    (tmp_path / new).write_text(target)
+
+    class MoveDB(_DB):
+        def file_has_touch_rows(self, file: str) -> bool:
+            return file == old
+
+        def tests_touching_file(self, file: str) -> set[str]:
+            return {"A10-PyTorch-1/test_x.py::test_caller"} if file == old else set()
+
+    selector = CoverageSelector(
+        MoveDB(), tmp_path, allow_import_sanity=True, no_data_policy="ignore"
+    )
+    diffs = {old: _diff(original, shim), new: _diff("", target)}
+    result = selector.decide([new, old], diffs)
+    assert result.ok, result.reason
+    assert result.expanded_import_files == dict.fromkeys([new, old], "re-exported declarations")
+    assert result.impacted == {"A10-PyTorch": {"test_x.py::test_caller"}}
+    relative = shim.replace("tensorrt_llm.options", ".options")
+    assert (
+        expanded_import_files({old: (original, relative), new: ("", target)})
+        == result.expanded_import_files
+    )
+    for changed in (
+        target.replace("return SIZE", "return 0"),
+        target.replace("from lib", "from other"),
+        target + "register(Options)\n",
+        "from side_effects import register\n" + target,
+        target.replace("def load()", "def load(x=factory())"),
+    ):
+        (tmp_path / new).write_text(changed)
+        result = selector.decide([old, new], {old: diffs[old], new: _diff("", changed)})
+        assert not result.ok, changed
+
+
+def test_expanded_import_requires_coverage_for_each_source(tmp_path: Path) -> None:
+    paths = ["tensorrt_llm/first.py", "tensorrt_llm/second.py"]
+    after = _KERNEL.replace("return 1", "return 2") + _PREFIX
+    (tmp_path / "tensorrt_llm").mkdir()
+    for path in paths:
+        (tmp_path / path).write_text(after)
+
+    class PartialDB(_DB):
+        def tests_touching_file(self, file: str) -> set[str]:
+            return super().tests_touching_file(file) if file == paths[0] else set()
+
+    selector = CoverageSelector(
+        PartialDB(), tmp_path, allow_import_sanity=True, no_data_policy="ignore"
+    )
+    result = selector.decide(paths, dict.fromkeys(paths, _diff(_KERNEL, after)))
+    assert not result.ok
+    assert paths[1] in result.reason
+
+
+def test_expanded_import_rejects_helper_cycle_without_tests(tmp_path: Path) -> None:
+    path = "tensorrt_llm/kernel.py"
+    after = _KERNEL.replace("return 1", "return 2") + _PREFIX
+    (tmp_path / path).parent.mkdir()
+    (tmp_path / path).write_text(after)
+    helpers = tmp_path / "tests/unittest"
+    helpers.mkdir(parents=True)
+    (helpers / "left.py").write_text("from tensorrt_llm.kernel import Tile\nimport right\n")
+    (helpers / "right.py").write_text("import left\n")
+    result = CoverageSelector(_DB(), tmp_path, allow_import_sanity=True).decide(
+        [path], {path: _diff(_KERNEL, after)}
+    )
     assert not result.ok
     assert "unbounded test reference" in result.reason
