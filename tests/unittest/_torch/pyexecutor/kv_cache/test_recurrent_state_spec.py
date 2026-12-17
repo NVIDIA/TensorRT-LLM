@@ -1155,7 +1155,12 @@ def test_resolve_mamba_base_geometry_and_layout_match_params(family, mapping):
     assert layout.ssm_bytes == geometry.ssm_bytes
     assert layout.base_state_bytes_per_layer == geometry.base_state_bytes_per_layer
     assert layout.global_n_groups == params.n_groups
-    expected_conv_layout = {"nemotron": "x_b_c", "gdn": "q_k_v", "qwen4": "q_k_v"}.get(family)
+    expected_conv_layout = {
+        "nemotron": "x_b_c",
+        "gdn": "q_k_v",
+        "qwen4": "q_k_v",
+        "lara": "q_k_v",
+    }.get(family)
     assert layout.conv_state_layout == expected_conv_layout
 
 
