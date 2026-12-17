@@ -318,13 +318,13 @@ __global__ __launch_bounds__(kBlockSize, 1) void dsv4FusedRouterKernel(FusedRout
     // per row.
     __threadfence();
     int const pairBase = rowBase * kTopK;
+    auto const warp = cg::tiled_partition<32>(cg::this_thread_block()); // made by every thread of the block
     if (warpId < rows)
     {
         using RedType = reduce_topk::TopKRedType<float>;
         constexpr float kSoftplusThreshold = 20.0F;
         constexpr float kWeightEpsilon = 1e-20F;
         constexpr float minValue = -1e30f;
-        auto warp = cg::tiled_partition<32>(cg::this_thread_block());
         int const row = rowBase + warpId;
 
         float raw[kExpertsPerLane];
@@ -396,7 +396,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void dsv4FusedRouterKernel(FusedRout
         if (lane < kTopK)
         {
             float const weight = (myTopkValue / (weightSum + kWeightEpsilon)) * p.routeScale;
-            p.outWeights[pairBase + warpId * kTopK + lane] = weight;
+            p.outputWeights[pairBase + warpId * kTopK + lane] = weight;
             p.outIndices[pairBase + warpId * kTopK + lane] = myTopkIndex;
             smIds[warpId * kTopK + lane] = myTopkIndex;
             smWts[warpId * kTopK + lane] = weight;
@@ -617,6 +617,7 @@ __global__ __launch_bounds__(kBlockSize, 1) void dsv4FusedRouterKernel(FusedRout
             p.counter[kExit] = 0;
         }
     }
+    __threadfence(); // the route, q0 and offsets are visible device-wide before the dependent launch is released
     __syncthreads();
     triggerDependents();
 }

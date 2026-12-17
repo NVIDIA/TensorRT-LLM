@@ -33,16 +33,15 @@ __extra_import_path__ = ["../../..", "../../../../.."]  # _v41_util; _validating
 from _v41_util import DEV, gen_for  # noqa: E402
 from _validating import assert_within_ulp, certifying  # noqa: E402,F401
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe.moe_decode import (  # noqa: E501
+if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
+    # before the target import, which loads the sm_120 native library
+    pytest.skip("the sm_120 target's native router and MoE decode kernels", allow_module_level=True)
+
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe.moe_decode import (  # noqa: E402,E501
     dsv4_fused_router_sm12x_moe,
     routed_scratch,
     shared_counters,
     shared_decode_fp8_1x128,
-)
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12,
-    reason="the sm_120 target's native router and MoE decode kernels",
 )
 
 _ROUTED = dsv4_fused_router_sm12x_moe

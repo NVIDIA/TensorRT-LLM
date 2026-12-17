@@ -70,6 +70,10 @@ std::tuple<th::Tensor, th::Tensor, th::Tensor> dsv4_fused_router_route(th::Tenso
     TORCH_CHECK(scale_out.scalar_type() == th::kInt32 && scale_out.is_contiguous() && scale_out.dim() == 2
             && scale_out.size(0) == tk::kHiddenDim / 512,
         "scale_out must be a contiguous [10, padded_rows] int32 tensor");
+    // Each local expert's scale rows start at a multiple of 4 (SF_M_ALIGN), so the pairs need up to 3 rows of padding
+    // per expert: FlashInfer's compute_padded_offset(pairs, num_local, 4).
+    TORCH_CHECK(scale_out.size(1) >= (pairs + num_local * 3) / 4 * 4,
+        "scale_out has fewer rows than the route's padded scale rows");
     TORCH_CHECK(zero_buf.is_contiguous() && (zero_buf.numel() * zero_buf.element_size()) % 8 == 0
             && reinterpret_cast<uintptr_t>(zero_buf.data_ptr()) % 8 == 0,
         "zero_buf must be contiguous, 8-byte aligned, a multiple of 8 bytes");
@@ -88,8 +92,12 @@ std::tuple<th::Tensor, th::Tensor, th::Tensor> dsv4_fused_router_route(th::Tenso
         "weight must be a contiguous [384,5120] bf16 tensor");
     TORCH_CHECK(bias.scalar_type() == th::kFloat32 && bias.numel() == tk::kNumExperts && bias.is_contiguous(),
         "bias must be a contiguous [384] fp32 tensor");
-    TORCH_CHECK(counter.scalar_type() == th::kInt32 && counter.numel() >= tk::kCounterWords,
-        "counter must be int32 [kCounterWords]");
+    TORCH_CHECK(counter.scalar_type() == th::kInt32 && counter.is_contiguous() && counter.numel() >= tk::kCounterWords,
+        "counter must be a contiguous int32 [kCounterWords]");
+    for (auto const& t : {weight, bias, counter})
+    {
+        TORCH_CHECK(t.device() == x.device(), "weight, bias and counter must be on x's device");
+    }
     for (auto const& t : {x, weight, bias})
     {
         TORCH_CHECK(reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0, "inputs must be 16-byte aligned");
@@ -106,7 +114,7 @@ std::tuple<th::Tensor, th::Tensor, th::Tensor> dsv4_fused_router_route(th::Tenso
     params.bias = bias.data_ptr<float>();
     params.logits = logits.data_ptr<float>();
     params.outIndices = indices.data_ptr<int32_t>();
-    params.outWeights = weights.data_ptr<float>();
+    params.outputWeights = weights.data_ptr<float>();
     params.counter = counter.data_ptr<int32_t>();
     params.routeScale = static_cast<float>(route_scale);
     params.numTokens = static_cast<int>(m);

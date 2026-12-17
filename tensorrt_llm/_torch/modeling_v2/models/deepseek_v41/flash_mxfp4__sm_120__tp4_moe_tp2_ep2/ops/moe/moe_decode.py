@@ -372,6 +372,8 @@ class SharedDecodeFp81x128(OpWrapper):
         assert x.stride(1) == 1 and w13.is_contiguous() and w2.is_contiguous()
         p = w2.shape[1]
         assert p % K_BLOCK == 0 and w13.shape == (2 * p, x.shape[1]) and w2.shape[0] == x.shape[1]
+        # Above 16 rows gate | up splits K four ways over whole 128-column blocks; a remainder would be dropped.
+        assert x.shape[1] % (4 * K_BLOCK) == 0, "the hidden width must be a multiple of 512"
         assert s13.dtype == s2.dtype == torch.float32, "per-row fp32 power-of-two scales"
         counters = shared_counters(x.device)
         assert (

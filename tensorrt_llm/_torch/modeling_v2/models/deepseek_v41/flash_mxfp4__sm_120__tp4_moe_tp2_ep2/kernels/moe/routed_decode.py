@@ -1708,10 +1708,13 @@ class CuteDslSm120MoeMxfp8Mxfp4Fc12Fused:
 
             if warp_idx == c1.sched_warp:
                 prod = FusedSchedProducer.create(c1.sched_stages)
-                # First claim before the tile counts: its round trip overlaps their loads.
+                # First claim before the tile counts: its round trip overlaps the wait and their loads.
                 old = i32(0)
                 if lane == i32(0):
                     old = atom_add_relaxed_i32(sync_base, i32(1))
+                # The route (offsets) is the router's output: read it only after the PDL wait.
+                if cutlass.const_expr(c1.enable_pdl):
+                    cute.arch.griddepcontrol_wait()
                 cl = count_loads(offsets, num_groups)
                 mb1 = count_m_blocks_lane(
                     cl[0],

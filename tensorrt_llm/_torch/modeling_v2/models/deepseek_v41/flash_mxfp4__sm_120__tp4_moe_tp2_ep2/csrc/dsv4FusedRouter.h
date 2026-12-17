@@ -52,7 +52,7 @@ struct FusedRouterParams
     float const* bias;           // [384] e_score_correction_bias
     float* logits;               // fp32 [kKSplit, M, 384]: the K-slice partials (scratch)
     int* outIndices;             // [M, 6] global expert ids
-    float* outWeights;           // [M, 6]
+    float* outputWeights;        // [M, 6]
     int* counter;                // [kCounterWords] arrival words, 0 between launches (reset in-kernel)
     float routeScale;
     int numTokens;

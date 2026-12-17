@@ -15,6 +15,7 @@ deployment that already has its target's layout.
 
 from __future__ import annotations
 
+import math
 import os
 from typing import TYPE_CHECKING, List, Optional
 
@@ -571,9 +572,14 @@ def sm120_tp4_refused(
         refused.append(
             f"n_hash_layers {text.n_hash_layers} (the sm120 target routes every layer by score)"
         )
-    if getattr(text, "swiglu_limit", None) is None:
+    limit = getattr(text, "swiglu_limit", None)
+    if limit is None:
         refused.append(
             "a config without swiglu_limit (the sm120 target's experts clamp their SwiGLU)"
+        )
+    elif not (math.isfinite(float(limit)) and float(limit) > 0):
+        refused.append(
+            f"swiglu_limit {limit} (the sm120 decode experts take a finite positive SwiGLU clamp)"
         )
     # The W4A8 MXFP4 x MXFP8 grouped GEMMs exist only in the open-source CUTLASS MoE build (the engine's own gate,
     # `cutlass.eligibility.check_oss_cutlass_build`, reads the same query).
