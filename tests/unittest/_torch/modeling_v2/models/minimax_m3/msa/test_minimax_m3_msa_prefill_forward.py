@@ -15,11 +15,11 @@
 """MiniMax-M3.1 sparse prefill attention (the patched MSA E4M3X forward, sm_107).
 
 * The persistent forward writes the per-item forward's output bytes (both stay served: short calls keep the per-item
-  launch), with and without the MXFP8 copy; the shape gate (perf4's: at least 512 query rows and a KV history of at
+  launch), with and without the MXFP8 copy; the shape gate (at least 512 query rows and a KV history of at
   least 6x the rows, 2x below 12288 rows) sends the other calls to the per-item launch.
 * FP8 split partials (a caller's opt-in) stay within the E4M3 error of the BF16 partials, repeat bitwise and keep the
   MXFP8 copy bitwise ``mxfp8_quantize`` of their output.
-* The split-free cold-chunk forward stays within the same bound of the split path on the calls it takes (perf4's
+* The split-free cold-chunk forward stays within the same bound of the split path on the calls it takes (the original
   selection: at most 2048 cached tokens and 4096 KV tokens per request).
 * The torch LPT order past the single-CTA rank sort leaves the rows of the in-place sort a capture still takes.
 """

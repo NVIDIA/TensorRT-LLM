@@ -1486,7 +1486,7 @@ class TrtllmCutedslMegaMoeLocalNvfp4Impl(MegaMoeForkNvfp4Impl):
             return "no symmetric provider for the bucket and top_k"
         return None
 
-    # The warmup expert placement's route counters are counted by the scheduler from the returned ids (perf4's
+    # The warmup expert placement's route counters are counted by the scheduler from the returned ids (the original
     # scheduler never handed this leaf its counters); the fork's stock-copied ``counts_routes = True`` would have the
     # scheduler pass them to ``try_fused_route_quant``.
     counts_routes = False
@@ -1767,7 +1767,7 @@ def register() -> bool:
 
     The leaf is the family fork (``MegaMoeForkNvfp4Impl``), not a subclass of the stock leaf, so it is registered as a
     virtual subclass of it (``abc`` registration: no stock method or state is inherited). ``create_moe_backend`` then
-    builds it through the stock MegaMoE constructor branch with the same arguments, as perf4's subclass was."""
+    builds it through the stock MegaMoE constructor branch with the same arguments, as the original subclass was."""
     from tensorrt_llm._torch.moe.fused_moe.impl_environment import register_optional_env_flag
     from tensorrt_llm._torch.moe.fused_moe.mega_moe import TrtllmCutedslMegaMoeNvfp4Impl
     from tensorrt_llm._torch.moe.fused_moe.moe_resolution import register_impl_ahead_of

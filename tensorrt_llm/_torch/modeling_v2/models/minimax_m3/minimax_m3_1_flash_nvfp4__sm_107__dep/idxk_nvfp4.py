@@ -28,8 +28,8 @@ family's MSA backend and KV cache manager, which carry the NVFP4 index-K pages a
   own index-K rows folded into the reader, bitwise) and the producer runs on a side stream beside the reader and the
   top-k; the layer's attention call (:func:`_msa_attention_core`) joins it before attention reads q and the caches.
 
-Numerics are perf4's: the same kernels, the same sink pack (``nvfp4_index_k.write_from_sink``) and the same direct
-recipe. An offloaded layer (main's sparse KV offload) with an NVFP4 index-K cache is refused: perf4 had no offload.
+Numerics are fixed: the same kernels, the same sink pack (``nvfp4_index_k.write_from_sink``) and the same direct
+recipe. An offloaded layer (main's sparse KV offload) with an NVFP4 index-K cache is refused: this path has no offload.
 """
 
 from __future__ import annotations
@@ -132,7 +132,7 @@ def _idxq_fold_stream(device: torch.device, rows: int) -> torch.cuda.Stream:
 
 def _validate_sparse_attention_runtime_config(model_config) -> None:
     """Main's ``_validate_sparse_attention_runtime_config`` with ``indexer_kv_dtype`` in ``("fp8", "nvfp4")`` for the
-    fused QKV/index projection (perf4's rule); every other check is main's."""
+    fused QKV/index projection (this target's rule); every other check is main's."""
     sparse_config = model_config.sparse_attention_config
     if (
         sparse_config is not None
@@ -263,7 +263,7 @@ def _refuse_offload(attn, attn_metadata) -> None:
 
 def _index_qk_norm_rope(self, idx_qk, position_ids, attn_metadata):
     """``_fused_fp8_index_qk_norm_rope`` for an NVFP4 index-K layer: E4M3 index-K rows into the FP8 sink, then the
-    layer's pages packed from it (perf4). An FP8 index-K layer runs main's."""
+    layer's pages packed from it. An FP8 index-K layer runs main's."""
     if not _nvfp4_index_layer(self):
         return self._dep_main_index_qk_norm_rope(idx_qk, position_ids, attn_metadata)
     _refuse_offload(self, attn_metadata)
@@ -313,7 +313,7 @@ def _index_qk_norm_rope(self, idx_qk, position_ids, attn_metadata):
 def _qkv_indexer_norm_rope_kv_insert(
     self, packed, position_ids, attn_metadata, *, cache_tensors=None
 ):
-    """``_fused_fp8_qkv_indexer_norm_rope_kv_insert`` for an NVFP4 index-K layer (perf4): the horizontal producer
+    """``_fused_fp8_qkv_indexer_norm_rope_kv_insert`` for an NVFP4 index-K layer: the horizontal producer
     with E4M3 index-K rows into the FP8 sink and the pages packed from it, or (DEP_IDXK_PRODUCER_NVFP4) the pages
     written by the producer itself (the sink and its pack when the pages fail the producer's layout checks). An FP8
     index-K layer runs main's."""
@@ -438,7 +438,7 @@ def _qkv_indexer_norm_rope_kv_insert(
 
 def _producer_plan(attn, kv_cache_manager, buffers, index_k_cache, scale_buffers, out_cache_loc):
     """The horizontal producer's per-layer-invariant inputs, resolved once per distinct set of cache views and
-    parameters (perf4's ``_fused_producer_plan``; its own cache, apart from main's plans)."""
+    parameters (its ``_fused_producer_plan``; its own cache, apart from main's plans)."""
     rotary_cos_sin = attn.rotary_emb.rotary_cos_sin if attn.rotary_emb is not None else None
     key = (
         id(kv_cache_manager),
