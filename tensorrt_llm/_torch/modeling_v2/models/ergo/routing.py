@@ -51,6 +51,15 @@ if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
 
+def _rope_is_unscaled(rope) -> bool:
+    """Whether a `rope_scaling` or `rope_parameters` value leaves the positions unscaled."""
+    if not isinstance(rope, dict):
+        return False
+    kind = rope.get("rope_type", rope.get("type", "default"))
+    factor = rope.get("factor")
+    return kind in (None, "default") and (factor is None or factor == 1)
+
+
 def _expert_quant_method(pretrained_config: PretrainedConfig) -> str | None:
     """The checkpoint's routed-expert format: ``quantization_config.quant_method`` in config.json."""
     quant = getattr(pretrained_config, "quantization_config", None)
@@ -228,7 +237,18 @@ def route(
     # The head widths `fused_qk_norm_rope` runs, on the local layers. Each is a power of two,
     # which the q/k norm kernel needs to load one head without a mask.
     head_dim = getattr(pretrained_config, "head_dim", None)
-    head_dim_served = head_dim in (64, 128, 256)
+    # A float of the same value passes a comparison and then fails where a tensor is sized.
+    head_dim_served = isinstance(head_dim, int) and head_dim in (64, 128, 256)
+    shape_served = all(isinstance(size, int) for size in shape) and shape == (64, 8192, 256)
+    experts_per_token_served = isinstance(experts_per_token, int) and experts_per_token == 8
+    # The ModelCore rotates the positions by `rope_theta` alone, so a scaling in either field
+    # would run unscaled.
+    ropes = {
+        name: rope
+        for name in ("rope_scaling", "rope_parameters")
+        if (rope := getattr(pretrained_config, name, None)) is not None
+    }
+    rope_unscaled = all(_rope_is_unscaled(rope) for rope in ropes.values())
     expert_quant = _expert_quant_method(pretrained_config)
     # The architecture options the ModelCore implements, at the values the checkpoint leaves
     # unset: no scale on the global-attention layers, experts routed the DeepSeek way, each
@@ -320,10 +340,15 @@ def route(
             (
                 f"config shape {shape}",
                 "64 layers, hidden 8192, 256 experts",
-                shape == (64, 8192, 256),
+                shape_served,
             ),
-            (f"num_experts_per_tok {experts_per_token}", "8 only", experts_per_token == 8),
+            (f"num_experts_per_tok {experts_per_token}", "8 only", experts_per_token_served),
             (f"head_dim {head_dim}", "64, 128 or 256", head_dim_served),
+            (
+                f"rope {ropes}",
+                "no scaling: the default rope type and a factor of 1",
+                rope_unscaled,
+            ),
             (
                 f"routed experts {expert_quant or 'unquantized'}",
                 "mxfp4 only",

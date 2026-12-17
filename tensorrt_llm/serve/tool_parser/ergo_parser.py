@@ -84,9 +84,12 @@ class ErgoToolParser(BaseToolParser):
     empty because its call did not parse. The text outside the payloads is
     content wherever it stands: before, between and after the calls.
 
-    A `<ctrl3>` that another `<ctrl3>` follows before any `<ctrl4>` opened
-    no payload: the payload starts at the last `<ctrl3>` before the
-    `<ctrl4>`, and the text before it is text outside the payloads.
+    A `<ctrl3>` inside a payload is part of a value, so a string argument
+    may quote it. The exception is a payload that is not a call while the
+    text after its last `<ctrl3>` is one: the model abandoned the call it
+    was writing and made that one. The text before it is then text outside
+    the payloads. A stream cannot tell the two apart before the `<ctrl4>`,
+    so it holds the payload from its first `<ctrl3>` on until then.
 
     A stream reports the name of a call before its payload is whole. When
     the whole payload then is not a call, or the stream ends inside it, the
@@ -114,6 +117,14 @@ class ErgoToolParser(BaseToolParser):
         # number that may still grow, the text after the call it is reading,
         # then a tail that may still grow into `eot_token`.
         self._held = ""
+        # The open payload from the first `bot_token` inside it on, when it holds one, as
+        # the increments it came in. It follows `_held` in the stream. It is a list, so an
+        # increment is searched for the `eot_token` once, however long the payload gets.
+        self._inner: Optional[List[str]] = None
+        # The end of `_inner`: the text that can form an `eot_token` with the next increment.
+        self._inner_end = ""
+        # Whether the base pass has reported all it can of the payload before `_inner`.
+        self._inner_reported = False
         # The open payload `_first_value_not_json` read last, how far it read, and whether
         # a string is open there.
         self._scanned, self._scan_at, self._scan_in_string = "", len(self.bot_token), False
@@ -141,6 +152,17 @@ class ErgoToolParser(BaseToolParser):
             return None
         return call
 
+    def _abandoned_before(self, payload: str) -> int:
+        """Where the call starts that the model made after it abandoned `payload`, or -1.
+
+        `payload` is not a call. The model abandoned it for another one when the text after
+        the last `bot_token` in it is a call. Any other `bot_token` is part of the payload.
+        """
+        start = payload.rfind(self.bot_token)
+        if start == -1 or self._load_call(payload[start + len(self.bot_token) :]) is None:
+            return -1
+        return start
+
     def _without_tokens(self, text: str) -> str:
         """The content that text from outside the payloads gives: the two tokens are dropped."""
         return text.replace(self.bot_token, "").replace(self.eot_token, "")
@@ -156,7 +178,7 @@ class ErgoToolParser(BaseToolParser):
         # Each `eot_token` is searched for once and each stretch of text is read once, so the
         # time is linear in the reply, whatever number of `bot_token` it holds.
         while (end := text.find(self.eot_token, position)) != -1:
-            start = text.rfind(self.bot_token, position, end)
+            start = text.find(self.bot_token, position, end)
             before = text[position : end if start == -1 else start]
             content.append(self._without_tokens(before))
             position = end + len(self.eot_token)
@@ -164,9 +186,14 @@ class ErgoToolParser(BaseToolParser):
                 continue
             payload = text[start + len(self.bot_token) : end]
             call = self._load_call(payload)
+            if call is None and (abandoned := self._abandoned_before(payload)) != -1:
+                content.append(self._without_tokens(payload[:abandoned]))
+                payload = payload[abandoned + len(self.bot_token) :]
+                call = self._load_call(payload)
             if call is None:
                 logger.warning_once(
-                    f"An Ergo tool call did not parse and is returned as content: {payload[:200]!r}",
+                    "An Ergo tool call did not parse and is returned as content "
+                    f"({len(payload)} characters)",
                     key="ergo_tool_call_as_content",
                 )
                 content.append(payload)
@@ -236,8 +263,11 @@ class ErgoToolParser(BaseToolParser):
         The text before that call is released as content, and so is a whole
         payload that is not a call. When the name of such a payload was
         reported, the call ends instead and the payload is dropped. The same
-        holds for the text from a `bot_token` to the `bot_token` that follows
-        it before any `eot_token`.
+        holds for the text of a call the model abandoned for another one
+        (`_abandoned_before`).
+
+        An open payload is returned up to the first `bot_token` inside it.
+        The rest waits in `_inner` for the `eot_token`.
         """
         pending, content = self._buffer + text, []
         self._buffer = ""
@@ -245,38 +275,36 @@ class ErgoToolParser(BaseToolParser):
             content.append(self._without_tokens(pending[:start]))
             pending = pending[start:]
             end = pending.find(self.eot_token)
-            reopened = pending.rfind(
-                self.bot_token, len(self.bot_token), len(pending) if end == -1 else end
-            )
-            if reopened != -1:
-                if self.current_tool_name_sent:
-                    logger.warning_once(
-                        "An Ergo tool call was opened again after its name was streamed and "
-                        f"ends with the arguments streamed so far: {pending[:200]!r}",
-                        key="ergo_tool_call_ended_early",
-                    )
-                    self._end_reported_call()
-                else:
-                    content.append(self._without_tokens(pending[:reopened]))
-                pending = pending[reopened:]
-                continue
             if end == -1:
+                inner = pending.find(self.bot_token, len(self.bot_token))
+                if inner != -1:
+                    pending, self._inner = pending[:inner], [pending[inner:] + self._held]
+                    self._inner_end, self._held = self._inner[0][-len(self.eot_token) :], ""
+                    self._inner_reported = False
                 break
             payload = pending[len(self.bot_token) : end]
             end += len(self.eot_token)
             if self._load_call(payload) is not None:
                 pending, self._held = pending[:end], pending[end:] + self._held
                 break
+            abandoned = self._abandoned_before(payload)
+            if abandoned != -1:
+                # The call that follows is read on the next pass of the loop.
+                end = len(self.bot_token) + abandoned
+                payload = pending[len(self.bot_token) : end]
             if self.current_tool_name_sent:
                 logger.warning_once(
                     "An Ergo tool call did not parse after its name was streamed and ends "
-                    f"with the arguments streamed so far: {payload[:200]!r}",
+                    f"with the arguments streamed so far ({len(payload)} characters)",
                     key="ergo_tool_call_ended_early",
                 )
                 self._end_reported_call()
+            elif abandoned != -1:
+                content.append(self._without_tokens(payload))
             else:
                 logger.warning_once(
-                    f"An Ergo tool call did not parse and is streamed as content: {payload[:200]!r}",
+                    "An Ergo tool call did not parse and is streamed as content "
+                    f"({len(payload)} characters)",
                     key="ergo_tool_call_as_content",
                 )
                 content.append(payload)
@@ -297,6 +325,20 @@ class ErgoToolParser(BaseToolParser):
         the payload is dropped, and the text after it is parsed as usual, so
         the calls that follow get the next indices.
         """
+        if self._inner is not None:
+            self._inner.append(new_text)
+            end = self._inner_end + new_text
+            if self.eot_token not in end:
+                self._inner_end = end[-len(self.eot_token) :]
+                if self._inner_reported:
+                    return StreamingParseResult()
+                # The base pass reports one step of a call an increment: the name, then the
+                # arguments. It goes on with the payload it has until a pass changes nothing.
+                before = self._streaming_state()
+                result = super().parse_streaming_increment("", tools)
+                self._inner_reported = self._streaming_state() == before
+                return result
+            new_text, self._inner = "".join(self._inner), None
         text = self._held + new_text
         # `<ctrl3` is the one part of `bot_token` that is no part of `eot_token`.
         held = max(
@@ -335,7 +377,8 @@ class ErgoToolParser(BaseToolParser):
         the arguments streamed so far.
         """
         result = super().finish(tools)
-        self._buffer, self._held = self._buffer + self._held, ""
+        self._buffer += self._held + "".join(self._inner or ())
+        self._held, self._inner = "", None
         if self._buffer and not self.current_tool_name_sent:
             result.normal_text += self._without_tokens(self._buffer)
             self._buffer = ""

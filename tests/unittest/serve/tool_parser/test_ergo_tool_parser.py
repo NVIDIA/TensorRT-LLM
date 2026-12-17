@@ -309,21 +309,38 @@ def test_text_outside_the_calls_is_content_in_both_modes(tools, text, content, c
         assert _streamed([text[:cut], text[cut:]], tools) == (content, calls), cut
 
 
+QUOTED = "What does <ctrl3> mean?"
+
 # Replies where a `<ctrl3>` follows a `<ctrl3>` before any `<ctrl4>`: (text, content, calls).
 OPENED_AGAIN = [
+    # A call follows the last `<ctrl3>`: the model abandoned what it wrote before it.
     (BOT + "oops" + WEATHER, "oops", [WEATHER_CALL]),
     ("A" + BOT + BOT + WEATHER + " done.", "A done.", [WEATHER_CALL]),
     (WEATHER + BOT + "x" + SEARCH, "x", [WEATHER_CALL, SEARCH_CALL]),
-    (BOT + "x" + BOT + "not json" + EOT + WEATHER, "xnot json", [WEATHER_CALL]),
     (BOT + "x" + BOT + "y", "xy", []),
+    # No call follows it: the payload is content as the model wrote it.
+    (BOT + "x" + BOT + "not json" + EOT + WEATHER, "x" + BOT + "not json", [WEATHER_CALL]),
+    # A string argument quotes `<ctrl3>`: the payload is a call as it stands.
+    (
+        "A" + _call("search_web", query=QUOTED) + WEATHER + " done.",
+        "A done.",
+        [("search_web", {"query": QUOTED}), WEATHER_CALL],
+    ),
+    (
+        _call("search_web", query=BOT + BOT + "x" + BOT),
+        "",
+        [("search_web", {"query": BOT * 2 + "x" + BOT})],
+    ),
+    # The abandoned text quotes one and a call follows the last.
+    (BOT + '{"a":"' + BOT + " b" + SEARCH, '{"a":" b', [SEARCH_CALL]),
 ]
 
 
 @pytest.mark.parametrize(("text", "content", "calls"), OPENED_AGAIN)
-def test_a_payload_starts_at_the_last_opening_token_before_its_close(
+def test_an_opening_token_inside_a_payload_restarts_it_only_before_a_call(
     tools, text, content, calls
 ) -> None:
-    """A `<ctrl3>` that another one follows before any `<ctrl4>` opened no payload."""
+    """Any other `<ctrl3>` inside a payload is part of it, so an argument may quote one."""
     assert _whole(text, tools) == (content, calls)
     for size in (1, 2, 3, 5, 8, len(text)):
         assert _streamed(_pieces(text, size), tools) == (content, calls), size
@@ -360,8 +377,11 @@ def test_parse_time_is_linear_in_the_opening_tokens(tools) -> None:
     named = BOT + '{"name":"get_weather","argu'
     _, content, calls = _stream([named] * 4000 + [SEARCH], tools)
     assert content == ""
-    assert calls[:-1] == [("get_weather", "")] * 4000
+    assert calls[:-1] == [("get_weather", "")]
     assert json.loads(calls[-1][1]) == {"query": "rain < 5 mm"}
+    # A stream holds the payload from its first `<ctrl3>` on, and searches each increment once.
+    quoted = [BOT + '{"name":"search_web","arguments":{"query":"'] + [BOT] * 20000 + ['"}}' + EOT]
+    assert _streamed(quoted, tools) == ("", [("search_web", {"query": BOT * 20000})])
     assert time.perf_counter() - start < 5
 
 
@@ -500,7 +520,7 @@ def test_a_stream_cut_off_inside_a_number_keeps_the_arguments_before_it(tools) -
 @pytest.mark.parametrize("streaming", [False, True])
 def test_a_reasoning_marker_in_an_argument_stays_in_the_call(tools, streaming) -> None:
     """The reasoning parser leaves the text between `<ctrl3>` and `<ctrl4>` as written."""
-    city = "a<ctrl1>b<ctrl2>c<eos>d"
+    city = "a<ctrl1>b<ctrl2>c<eos>d<ctrl3>e"
     turn = "plan<ctrl2>" + _call("get_weather", city=city) + SEARCH + "<ctrl100>"
     reasoning_parser = ReasoningParserFactory.create_reasoning_parser("ergo")
     if streaming:

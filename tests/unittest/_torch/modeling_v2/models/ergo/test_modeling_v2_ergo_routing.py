@@ -534,6 +534,21 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         (dict(head_dim=96), r"head_dim 96 \(64, 128 or 256\)"),
         # A power of two that `fused_qk_norm_rope` has no kernel for.
         (dict(head_dim=32), r"head_dim 32 \(64, 128 or 256\)"),
+        # A float of a served value fails later, where a tensor is sized by it.
+        (dict(num_experts_per_tok=8.0), r"num_experts_per_tok 8\.0 \(8 only\)"),
+        (dict(head_dim=128.0), r"head_dim 128\.0 \(64, 128 or 256\)"),
+        (dict(hidden_size=8192.0), r"config shape \(64, 8192\.0, 256\)"),
+        # The ModelCore rotates by `rope_theta` alone. The config mirrors either field into the
+        # other, so the refusal names both.
+        (
+            dict(rope_scaling=dict(rope_type="linear", factor=2.0)),
+            r"rope \{.*'linear'.*\(no scaling",
+        ),
+        (
+            dict(rope_parameters=dict(rope_type="linear", factor=2.0)),
+            r"rope \{.*'linear'.*\(no scaling",
+        ),
+        (dict(rope_parameters=dict(rope_type="default", factor=2.0)), r"rope \{.*'factor': 2\.0"),
     ],
     ids=[
         "other-depth",
@@ -546,10 +561,29 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         "pick-count-unset",
         "head-width-not-a-power-of-two",
         "head-width-without-a-rope-kernel",
+        "float-pick-count",
+        "float-head-width",
+        "float-width",
+        "linear-rope-scaling",
+        "linear-rope-parameters",
+        "default-rope-with-a-factor",
     ],
 )
 def test_another_shape_does_not_match(config_kwargs, missed):
     _assert_declined(_model_config(_ergo_config(**config_kwargs)), missed)
+
+
+@pytest.mark.parametrize(
+    "config_kwargs",
+    [
+        dict(rope_parameters=dict(rope_type="default", rope_theta=10000.0)),
+        dict(rope_scaling=dict(rope_type="default", factor=1.0)),
+    ],
+    ids=["default-rope-parameters", "rope-scaling-of-one"],
+)
+def test_a_rope_field_that_scales_nothing_matches(config_kwargs):
+    config = _model_config(_ergo_config(**config_kwargs))
+    assert _qualified(modeling_v2_resolve(config, _llm_args())) == _TARGET
 
 
 @pytest.mark.parametrize(
