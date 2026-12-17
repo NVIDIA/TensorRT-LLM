@@ -243,6 +243,8 @@ class FakeCommandPoller:
 
 def _make_executor(pipeline, session_config=None, *, rank=0, world_size=1, in_client_process=True):
     ex = StreamingDiffusionExecutor.__new__(StreamingDiffusionExecutor)
+    ex._sender_failure_callback = None
+    ex._sender_failure_event = threading.Event()
     ex.pipeline = pipeline
     ex.rank = rank
     ex.world_size = world_size
