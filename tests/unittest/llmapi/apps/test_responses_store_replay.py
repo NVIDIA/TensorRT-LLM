@@ -459,9 +459,12 @@ def test_a_stored_harmony_turn_keeps_its_history_without_reasoning(
 
     import tensorrt_llm.serve.responses_utils as ru
 
+    rendered: list[Message] = []
+
     def render(messages: list[Message]) -> list[int]:
         # A relayed turn never renders.
         assert not relayed, "a relayed turn rendered"
+        rendered.extend(messages)
         return [9, 9, 9]
 
     monkeypatch.setattr(ru, "_render_for_completion", render)
@@ -544,6 +547,9 @@ def test_a_stored_harmony_turn_keeps_its_history_without_reasoning(
     )
     history = [*opening, Message.from_role_and_content(Role.USER, "next turn")]
     assert request._messages_to_store == (history if stored else None)
+    # Storage drops analysis messages from the stored copy, never from the prompt.
+    if continues and not relayed:
+        assert earlier[1] in rendered
 
     # create_response stores the Harmony turn with its answer.
     answer = Message.from_role_and_content(Role.ASSISTANT, "answer").with_channel("final")
