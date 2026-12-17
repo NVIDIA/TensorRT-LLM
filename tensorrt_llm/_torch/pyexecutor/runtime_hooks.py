@@ -659,8 +659,9 @@ class RuntimeHooks:
     # admission is the executor's.
     lean_request_admission: bool = False
     # Every AllReduce with the AUTO strategy takes the native size and world-size heuristic instead of the autotuned
-    # tactic, so every rank and every start picks the same strategy for a shape. Armed process-wide by the executor
-    # (the AllReduce modules of shared layers do not know the model).
+    # tactic, so every rank and every start picks the same strategy for a shape. An AllReduce whose model excludes
+    # NCCL_SYMMETRIC keeps the tactic selection, which honours the exclusion. Set process-wide by every executor
+    # from its model's hooks (the AllReduce modules of shared layers do not know the model).
     # MV2-EXCEPTION(modelcore): engine communication - allreduce_size_heuristic: the AllReduce strategy choice of
     # shared layers; armed by the executor before warmup.
     allreduce_size_heuristic: bool = False
