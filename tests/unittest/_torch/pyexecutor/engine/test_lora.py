@@ -1014,19 +1014,15 @@ def test_mamba_lora_projection_dims_resolved_from_model_declaration() -> None:
     assert resolve_mamba_lora_projection_dims(non_mamba) is None
 
 
-@pytest.mark.parametrize(
-    ("architecture", "expect_mamba_dims"),
-    [("NemotronHForCausalLM", True), ("LlamaForCausalLM", False)],
-)
-def test_executor_shards_declared_mamba_lora_projection_dims(
+def _run_mamba_lora_executor_setup(
+    model: torch.nn.Module,
+    runner_model: torch.nn.Module,
     graph_lora_settings: tuple[LoraConfig, LoraModelConfig],
-    architecture: str,
-    expect_mamba_dims: bool,
-) -> None:
+    pretrained_config: SimpleNamespace,
+) -> list[Any]:
     class ResourcesInitialized(Exception):
         pass
 
-    model = _MultimodalLoraModel()
     binding_config = SimpleNamespace(
         hidden_size=48,
         mlp_hidden_size=192,
@@ -1034,22 +1030,15 @@ def test_executor_shards_declared_mamba_lora_projection_dims(
         num_kv_heads_per_layer=[1],
         head_size=48,
     )
-    model.model_config.pretrained_config = SimpleNamespace(
-        architectures=[architecture],
-        num_hidden_layers=4,
-        mamba_head_dim=64,
-        mamba_num_heads=8,
-        n_groups=4,
-        ssm_state_size=128,
-    )
-    model.model_config.get_bindings_model_config = lambda **kwargs: binding_config
+    runner_model.model_config.pretrained_config = pretrained_config
+    runner_model.model_config.get_bindings_model_config = lambda **kwargs: binding_config
     engine = ModelEngine.__new__(ModelEngine)
     engine._cleanup_done = True
     engine.model = model
     engine.input_processor = _MultimodalInputProcessor()
     engine.spec_config = None
     engine._lora_owner = engine._lora_model = None
-    engine._runner = _runner_for_lora(DecoderRunner, model, graph_lora_settings[1])
+    engine._runner = _runner_for_lora(DecoderRunner, runner_model, graph_lora_settings[1])
     engine._runner._graphs.enabled = False
     mapping = Mapping(world_size=2, tp_size=2)
     lora_config = LoraConfig(
@@ -1082,7 +1071,30 @@ def test_executor_shards_declared_mamba_lora_projection_dims(
                 execution_stream=SimpleNamespace(cuda_stream=0),
             )
 
-    in_proj, out_proj = binding_config.lora_modules
+    return binding_config.lora_modules
+
+
+@pytest.mark.parametrize(
+    ("architecture", "expect_mamba_dims"),
+    [("NemotronHForCausalLM", True), ("LlamaForCausalLM", False)],
+)
+def test_executor_shards_declared_mamba_lora_projection_dims(
+    graph_lora_settings: tuple[LoraConfig, LoraModelConfig],
+    architecture: str,
+    expect_mamba_dims: bool,
+) -> None:
+    model = _MultimodalLoraModel()
+    pretrained_config = SimpleNamespace(
+        architectures=[architecture],
+        num_hidden_layers=4,
+        mamba_head_dim=64,
+        mamba_num_heads=8,
+        n_groups=4,
+        ssm_state_size=128,
+    )
+    in_proj, out_proj = _run_mamba_lora_executor_setup(
+        model, model, graph_lora_settings, pretrained_config
+    )
     if expect_mamba_dims:
         expected_inner = 64 * 8
         expected_in_proj = 2 * expected_inner + 2 * 4 * 128 + 8
@@ -1090,3 +1102,38 @@ def test_executor_shards_declared_mamba_lora_projection_dims(
         assert (out_proj.in_dim, out_proj.out_dim) == (expected_inner, 96)
     else:
         assert (in_proj.out_dim, out_proj.in_dim) == (0, 0)
+
+
+def test_executor_unwraps_compiled_model_for_mamba_lora_dims(
+    graph_lora_settings: tuple[LoraConfig, LoraModelConfig],
+) -> None:
+    class _DeclaredMambaLoraModel(_MultimodalLoraModel):
+        @staticmethod
+        def get_mamba_lora_projection_dims(pretrained_config: Any) -> tuple[int, int]:
+            return (2056, 512)
+
+    class _CompiledModelWrapper(torch.nn.Module):
+        def __init__(self, orig_mod: torch.nn.Module) -> None:
+            super().__init__()
+            self._orig_mod = orig_mod
+
+        def __getattr__(self, name: str) -> Any:
+            try:
+                return super().__getattr__(name)
+            except AttributeError:
+                return getattr(super().__getattr__("_orig_mod"), name)
+
+        def get_submodule(self, target: str) -> torch.nn.Module:
+            return super().__getattr__("_orig_mod").get_submodule(target)
+
+    orig_model = _DeclaredMambaLoraModel()
+    compiled_model = _CompiledModelWrapper(orig_model)
+    pretrained_config = SimpleNamespace(
+        architectures=["UnregisteredArch"],
+        num_hidden_layers=4,
+    )
+    in_proj, out_proj = _run_mamba_lora_executor_setup(
+        compiled_model, orig_model, graph_lora_settings, pretrained_config
+    )
+    assert (in_proj.in_dim, in_proj.out_dim) == (96, 2056)
+    assert (out_proj.in_dim, out_proj.out_dim) == (512, 96)

@@ -536,7 +536,7 @@ def _build_spec_metadata(spec_config,
     return None
 
 
-def get_mtp_hidden_size(model_config, model_cls=None) -> int:
+def get_mtp_hidden_size(model_config, model_cls: Optional[type] = None) -> int:
     from ..models.modeling_utils import resolve_mtp_hidden_size
 
     pretrained_config = getattr(model_config, "pretrained_config", model_config)
@@ -558,7 +558,8 @@ def get_spec_resource_manager(model_engine):
     spec_config = model_engine.spec_config
     if spec_config is None:
         return None
-    model_cls = type(model_engine.model)
+    model_cls = type(
+        getattr(model_engine.model, "_orig_mod", model_engine.model))
     model_config = model_engine.model.config
     max_num_requests = model_engine.batch_size
     max_seq_len = model_engine.max_seq_len
@@ -1006,7 +1007,8 @@ def update_spec_config_from_model_config(spec_config,
 
 def update_spec_config_from_loaded_model(spec_config, model) -> None:
     """Populate spec config fields from loaded target and draft model configs."""
-    update_spec_config_from_model_config(spec_config, model.config, type(model))
+    update_spec_config_from_model_config(
+        spec_config, model.config, type(getattr(model, "_orig_mod", model)))
     draft_config = getattr(model, 'draft_config', None)
     if draft_config is not None:
         update_spec_config_from_draft_model_config(

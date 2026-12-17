@@ -6137,8 +6137,10 @@ def create_py_executor_resources(
 
         mamba_in_proj_size = 0
         mamba_inner_size = 0
+        unwrapped_model = getattr(model_engine.model, "_orig_mod",
+                                  model_engine.model)
         mamba_lora_dims = resolve_mamba_lora_projection_dims(
-            pretrained_config, model_cls=type(model_engine.model))
+            pretrained_config, model_cls=type(unwrapped_model))
         if mamba_lora_dims is not None:
             d_in_proj, d_inner = mamba_lora_dims
             mamba_in_proj_size = d_in_proj // mapping.tp_size

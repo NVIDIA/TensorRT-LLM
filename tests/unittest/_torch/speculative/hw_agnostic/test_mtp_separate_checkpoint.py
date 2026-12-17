@@ -463,6 +463,22 @@ def test_glm5_next_disallows_separate_draft_kv_cache_with_v2_target_cls(architec
 
 
 @pytest.mark.cpu_only
+def test_update_spec_config_from_loaded_model_unwraps_compiled_model() -> None:
+    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_loaded_model
+
+    config = PretrainedConfig(architectures=["TargetModel"], num_nextn_predict_layers=1)
+    spec_config = MTPDecodingConfig(max_draft_len=3, speculative_model="/path/to/assistant")
+    update_spec_config_from_model_config(spec_config, config, _ExternalDraftModelTarget)
+    assert spec_config.uses_external_draft_model
+
+    compiled_stub = SimpleNamespace(_orig_mod=_ExternalDraftModelTarget(), config=config)
+    update_spec_config_from_loaded_model(spec_config, compiled_stub)
+
+    assert spec_config.uses_external_draft_model
+    assert not spec_config.uses_replacement_heads
+
+
+@pytest.mark.cpu_only
 def test_mtp_two_draft_tokens_share_one_checkpoint_layer() -> None:
     # This checkpoint records draft depth even though it stores a single set of weights.
     text = NemotronShortcutTextConfig(num_nextn_predict_layers=2, mtp_use_repeated_layer=True)

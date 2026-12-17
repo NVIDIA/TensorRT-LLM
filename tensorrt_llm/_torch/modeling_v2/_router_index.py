@@ -206,7 +206,7 @@ def modeling_v2_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> Option
     return declare(pretrained_config) if declare is not None else None
 
 
-_NUM_MTP_LAYERS: Dict[str, Callable[[Any], Optional[int]]] = {}
+_NUM_MTP_LAYERS: dict[str, Callable[[Any], Optional[int]]] = {}
 
 
 def num_mtp_layers(

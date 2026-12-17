@@ -1031,7 +1031,7 @@ class DecoderModelForCausalLM(nn.Module,
 
     @staticmethod
     def get_mamba_lora_projection_dims(
-            pretrained_config: Any) -> Optional[Tuple[int, int]]:
+            pretrained_config: Any) -> Optional[tuple[int, int]]:
         """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules.
 
         Returns ``None`` for architectures without Mamba2 LoRA projections.
@@ -1711,7 +1711,7 @@ def resolve_mtp_hidden_size(
 def resolve_mamba_lora_projection_dims(
     pretrained_config: Any,
     model_cls: Optional[type] = None,
-) -> Optional[Tuple[int, int]]:
+) -> Optional[tuple[int, int]]:
     """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules, or ``None``."""
     for candidate in _iter_model_classes(pretrained_config, model_cls):
         get_dims = getattr(candidate, 'get_mamba_lora_projection_dims', None)

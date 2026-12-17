@@ -1667,6 +1667,55 @@ def test_dynamic_tree_resource_uses_full_qwen_hc_width(monkeypatch) -> None:
     assert captured["num_seq_slots"] is None
 
 
+@pytest.mark.cpu_only
+def test_get_spec_resource_manager_unwraps_compiled_model_cls(monkeypatch) -> None:
+    from tensorrt_llm._torch.speculative import utils
+
+    class _DeclaredMtpModel:
+        @staticmethod
+        def get_mtp_hidden_size(pretrained_config: SimpleNamespace) -> int:
+            return pretrained_config.hidden_size * 4
+
+    captured = {}
+
+    def make_manager(
+        config: object,
+        dtype: torch.dtype,
+        hidden_size: int,
+        max_num_requests: int,
+        sa_manager: object = None,
+        num_seq_slots: Optional[int] = None,
+    ) -> object:
+        captured["hidden_size"] = hidden_size
+        return captured
+
+    monkeypatch.setattr(utils, "MTPEagleDynamicTreeResourceManager", make_manager)
+    spec_mode = SimpleNamespace(is_mtp_eagle_one_model=lambda: True)
+    spec_config = SimpleNamespace(
+        spec_dec_mode=spec_mode,
+        use_dynamic_tree=True,
+        sa_config=None,
+    )
+    model_config = SimpleNamespace(
+        torch_dtype=torch.bfloat16,
+        pretrained_config=SimpleNamespace(
+            architectures=["UnregisteredArch"],
+            hidden_size=128,
+        ),
+    )
+    compiled_model = SimpleNamespace(_orig_mod=_DeclaredMtpModel(), config=model_config)
+    model_engine = SimpleNamespace(
+        spec_config=spec_config,
+        model=compiled_model,
+        batch_size=8,
+        max_seq_len=512,
+        max_num_tokens=128,
+    )
+
+    assert utils.get_spec_resource_manager(model_engine) is captured
+    assert captured["hidden_size"] == 512
+
+
 def test_logits_processor_borrows_target_mixer_but_mtp_head_owns_one() -> None:
     """The target head must not re-register the decoder's mixer as a child.
 
