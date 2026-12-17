@@ -623,3 +623,39 @@ def test_counts_track_progress_while_the_batch_runs():
     counts = asyncio.run(scenario())
     assert counts.succeeded == 1, "finished work must be visible before the batch ends"
     assert counts.processing == 2, "the rest must still read as in flight"
+
+
+def test_results_url_and_ended_log_wait_for_finalization(monkeypatch):
+    async def scenario():
+        second_started = asyncio.Event()
+        release = asyncio.Event()
+
+        async def runner(request):
+            if request.messages[0].content == "second":
+                second_started.set()
+                await release.wait()
+            return await _ok_runner()(request)
+
+        store = AnthropicBatchStore(runner=runner, concurrency=1)
+        batch = store.create([_item("a"), _item("b", text="second")])
+        logs = []
+        monkeypatch.setattr("tensorrt_llm.serve.anthropic_batches.logger.info", logs.append)
+        ended = f"Anthropic batch {batch.id} ended: "
+
+        await asyncio.wait_for(second_started.wait(), timeout=5)
+        current = store.get(batch.id)
+        assert current.processing_status == "in_progress"
+        assert current.request_counts.succeeded == 1
+        assert current.results_url is None
+        assert not any(message.startswith(ended) for message in logs)
+
+        release.set()
+        await _drain(store, batch.id)
+        final = store.get(batch.id)
+        assert final.processing_status == "ended"
+        assert final.results_url == f"/v1/messages/batches/{batch.id}/results"
+        assert [msg for msg in logs if msg.startswith(ended)] == [
+            f"{ended}{final.request_counts.model_dump()}"
+        ]
+
+    asyncio.run(scenario())
