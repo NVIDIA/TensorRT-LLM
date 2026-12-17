@@ -25,6 +25,7 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.utils.fp4_utils import nvfp4_scaling_vector_size
 
 pytestmark = pytest.mark.cpu_only
 
@@ -32,7 +33,8 @@ pytestmark = pytest.mark.cpu_only
 def test_explicit_dtype_overrides_recipe():
     config = ModelConfig(
         layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
-        quant_config_dict={"proj": QuantConfig(quant_algo="FP8")},
+        quant_config=QuantConfig(quant_algo="NVFP4"),
+        quant_config_dict={"proj": QuantConfig(quant_algo="NVFP4")},
     )
     assert not config.quant_config.quant_mode.has_fp8_kv_cache()
     assert not config.quant_config_dict["proj"].layer_quant_mode.has_fp8_kv_cache()
@@ -42,6 +44,8 @@ def test_explicit_dtype_overrides_recipe():
     assert not resolved.layerwise_kv_cache_quant_algos
     assert resolved.quant_config.quant_mode.has_fp8_kv_cache()
     assert resolved.quant_config_dict["proj"].layer_quant_mode.has_fp8_kv_cache()
+    assert nvfp4_scaling_vector_size(resolved.quant_config) == 16
+    assert nvfp4_scaling_vector_size(resolved.quant_config_dict["proj"]) == 16
     assert config.quant_config.kv_cache_quant_algo is None
 
 
@@ -87,7 +91,7 @@ def _attention(index, quant):
 
 
 def test_layerwise_kv_data_and_scales():
-    shared = QuantConfig(quant_algo="FP8")
+    shared = QuantConfig(quant_algo="NVFP4")
     assert not shared.layer_quant_mode.has_fp4_kv_cache()
     layers = {f"model.layers.{i}.self_attn": _attention(i, shared) for i in (2, 0, 1)}
     recipe = {"model.layers.0.self_attn": "FP8", "model.layers.1.self_attn.attn": "NVFP4"}
@@ -95,6 +99,7 @@ def test_layerwise_kv_data_and_scales():
     for layer in layers.values():
         assert layer.qkv_proj.quant_config == layer.quant_config
         assert layer.quant_config.quant_algo == shared.quant_algo
+        assert nvfp4_scaling_vector_size(layer.qkv_proj.quant_config) == 16
         layer.attn = SimpleNamespace(quant_mode=layer.quant_config.layer_quant_mode)
     assert shared.kv_cache_quant_algo is None
     config = ModelConfig(

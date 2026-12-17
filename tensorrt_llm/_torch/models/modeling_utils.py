@@ -559,7 +559,7 @@ def apply_layerwise_kv_cache_quant_config(
             quant_config = component.quant_config or QuantConfig()
             # A fresh QuantConfig recomputes the cached quantization modes.
             component.quant_config = QuantConfig.model_validate({
-                **quant_config.model_dump(),
+                **quant_config.model_dump(exclude_unset=True),
                 "kv_cache_quant_algo":
                 recipe[aliases[0]],
             })
