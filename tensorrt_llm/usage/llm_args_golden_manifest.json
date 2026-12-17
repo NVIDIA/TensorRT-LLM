@@ -105,6 +105,35 @@
     {
       "capture_policy": "int",
       "kind": "value",
+      "path": "attention_dp_config.prefill_balance_min_gen_requests"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "attention_dp_config.prefill_balance_min_tokens"
+    },
+    {
+      "allowed_values": [
+        "mean",
+        "median"
+      ],
+      "capture_policy": "literal|none",
+      "kind": "categorical",
+      "path": "attention_dp_config.prefill_balance_mode"
+    },
+    {
+      "capture_policy": "int|none",
+      "kind": "value",
+      "path": "attention_dp_config.prefill_cadence"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "attention_dp_config.prefill_cadence_min_gen_requests"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
       "path": "attention_dp_config.timeout_iters"
     },
     {
