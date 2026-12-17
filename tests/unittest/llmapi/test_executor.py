@@ -28,6 +28,7 @@ from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.inputs.multimodal import MultimodalInput, MultimodalParams
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
 from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+from tensorrt_llm.llmapi.llm import BaseLLM
 from tensorrt_llm.llmapi.tokenizer import TransformersTokenizer
 from tensorrt_llm.llmapi.utils import AsyncQueue
 from tensorrt_llm.metrics import MetricNames
@@ -286,8 +287,9 @@ def test_context_result_preserves_multimodal_spans() -> None:
     result = GenerationResult(request, disaggregated_params=original)
     llm = object.__new__(BaseLLM)
     llm.shutdown = Mock()
-    llm.args = SimpleNamespace(kv_cache_config=SimpleNamespace(
-        enable_block_reuse=True))
+    llm.args = SimpleNamespace(
+        kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+        disable_mm_encoder=False)
     llm._is_encoder_decoder_model = Mock(return_value=False)
     stale = MultimodalInputLayout(ids, [2, 1], [0, 5], [2, 1], [0, 2, 3],
                                   [0, 3, 5], [1, 1, 1])
@@ -335,17 +337,24 @@ def test_context_result_preserves_multimodal_spans() -> None:
         )._disaggregated_params.multimodal_input_layout
         assert layout.multimodal_embedding_lengths == [1, 1]
     handoff = replace(params, request_type="generation_only")
+    local = replace(mm_input,
+                    multimodal_hashes=[[0] * 8, [1] * 8],
+                    multimodal_run_positions=[1, 3, 5])
+    llm.input_processor = Mock(spec=[],
+                               return_value=(ids, {
+                                   "multimodal_input": local
+                               }))
     for inputs, text in ((ids, None), ({
             "prompt_token_ids": np.array(ids)
     }, None), ({
             "prompt": "<image>",
             "multi_modal_data": {
-                "image": ["expired.png"]
+                "image": ["image.png"]
             }
     }, "<image>")):
         _, prompt, restored, _ = llm._preprocess(inputs, sampling_params,
                                                  handoff)
-        # The context's token ids replace the caller's, but not its text.
+        # The context hashes apply to the matching prompt and item runs.
         assert prompt == text
         assert restored is not None and restored.multimodal_input is not None
         assert restored.multimodal_input.multimodal_hashes == [[0] * 8, [1] * 8]
@@ -362,9 +371,31 @@ def test_context_result_preserves_multimodal_spans() -> None:
         def __ne__(self, other):
             return False
 
-    # A list subclass is compared by its token ids, not by its own rules.
-    with pytest.raises(ValueError, match="processed prompt"):
-        llm._preprocess(Agreeable([9] * len(ids)), sampling_params, handoff)
+    # A list subclass cannot make a different prompt match the layout.
+    different = Agreeable([9] * len(ids))
+    tokens, _, restored, _ = llm._preprocess(different, sampling_params,
+                                             handoff)
+    assert list(tokens) == list(different)
+    assert restored is None or restored.multimodal_input is None
+    # Decode must also check the IDs it derives from text alone.
+    llm.input_processor = Mock(spec=[], return_value=([7], None))
+    with_mrope = replace(
+        handoff,
+        mrope_position_ids_handle={"tensor_size": [3, 1, len(ids)]},
+        mrope_position_deltas_handle={"tensor_size": [1, 1]})
+    for prompt in ("text", PreprocessedInputs([7])):
+        tokens, _, restored, _ = llm._preprocess(prompt, sampling_params,
+                                                 with_mrope)
+        assert tokens == [7] and restored is None
+    tokens, _, restored, _ = llm._preprocess([7], sampling_params, with_mrope)
+    assert tokens == [7] and restored is not None
+    assert restored.multimodal_input is None
+    assert restored.multimodal_data == {
+        "mrope_config": {
+            "mrope_position_ids": with_mrope.mrope_position_ids_handle,
+            "mrope_position_deltas": with_mrope.mrope_position_deltas_handle
+        }
+    }
     # A context identity without runs is bound too; the KV key reads each
     # item as one span.
     span_ids = [7, 20, 20, 7, 24]
@@ -379,8 +410,8 @@ def test_context_result_preserves_multimodal_spans() -> None:
     assert restored.multimodal_input.multimodal_lengths == [2, 1]
     assert restored.multimodal_input.multimodal_run_positions is None
     llm.args.kv_cache_config.enable_block_reuse = False
-    with pytest.raises(ValueError, match="processed prompt"):
-        llm._preprocess([9], sampling_params, handoff)
+    tokens, _, restored, _ = llm._preprocess([9], sampling_params, handoff)
+    assert tokens == [9] and restored is None
     _, _, restored, _ = llm._preprocess(ids, sampling_params, handoff)
     assert restored is None
     # A span past the prompt is rejected without runs and without reuse too.
@@ -403,6 +434,7 @@ def test_decode_checks_expanded_prompt_against_context_mrope(prompt):
 
     llm = object.__new__(BaseLLM)
     llm.shutdown = Mock()
+    llm.args = SimpleNamespace(disable_mm_encoder=False)
     llm._is_encoder_decoder_model = Mock(return_value=False)
     ids = [7, 7, 7]
     position_ids = {"tensor_size": [3, 1, len(ids)]}
@@ -430,12 +462,16 @@ def test_decode_checks_expanded_prompt_against_context_mrope(prompt):
             "mrope_config": context_mrope
         }
         llm.input_processor.assert_called_once()
+        # A processor that returns no identity can still serve the request.
         llm.input_processor.reset_mock()
-        tokens, _, _, _ = llm._preprocess({
+        tokens, _, media, _ = llm._preprocess({
             **raw, "prompt_token_ids": ids
         }, SamplingParams(), handoff)
         assert tokens == ids
-        llm.input_processor.assert_not_called()
+        llm.input_processor.assert_called_once()
+        assert media is not None and media.multimodal_input is None
+        assert media.multimodal_data is not None
+        assert media.multimodal_data["mrope_config"] == context_mrope
         assert llm._preprocess(ids, SamplingParams(), handoff)[0] == ids
         with pytest.raises(ValueError, match="mRoPE.*prompt"):
             llm._preprocess(ids[:-1], SamplingParams(), handoff)
@@ -444,18 +480,7 @@ def test_decode_checks_expanded_prompt_against_context_mrope(prompt):
             llm._preprocess(raw, SamplingParams(), handoff)
 
 
-def test_decode_keeps_its_identity_without_context_hashes():
-    from dataclasses import replace
-
-    import torch
-
-    from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
-                                                            LlmResult)
-    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
-    from tensorrt_llm.llmapi.llm import (BaseLLM, PreprocessedInputs,
-                                         RequestOutput)
-
+def _decode_llm() -> BaseLLM:
     llm = object.__new__(BaseLLM)
     llm.shutdown = Mock()
     llm._encode_only = False
@@ -467,8 +492,493 @@ def test_decode_keeps_its_identity_without_context_hashes():
     llm._post_processor_hook = None
     llm.args = SimpleNamespace(
         kv_cache_config=SimpleNamespace(enable_block_reuse=True),
+        disable_mm_encoder=False,
         mm_encoder_only=False,
         return_perf_metrics=False)
+    llm._prepare_sampling_params = Mock(return_value=SamplingParams(
+        max_tokens=1))
+    return llm
+
+
+@pytest.mark.parametrize("entry", ["direct", "prepared", "with_handoff"])
+@pytest.mark.parametrize("fields,supply,outcome", [
+    ("mrope", "ids_and_embeddings", "local"),
+    ("mrope", "tuple_ids", "local"),
+    ("mrope", "text_and_embeddings", "local"),
+    ("layout", "qwen", "local"),
+    ("layout", "llava", "local"),
+    ("spans", "llava", "local"),
+    ("spans", "llava_expanded", "Attached embeddings"),
+    ("full", "qwen", "context"),
+    ("hashes_spans", "qwen", "context"),
+    ("mrope", "ids", "tokens"),
+    ("mrope", "empty_data", "tokens"),
+    ("mrope", "text_ids_empty_data", "tokens"),
+    ("mrope", "text_ids_empty_list", "tokens"),
+    ("full", "empty_embeddings",
+     "At least one multimodal embedding is required"),
+    ("stale_layout", "empty_data", "tokens"),
+    ("encoder", "ids", "Generation-only"),
+    ("shifted_layout", "qwen", "local"),
+    ("shifted_spans", "qwen", "local"),
+    ("split_runs", "qwen", "local"),
+    ("split_runs", "ids", "tokens"),
+    ("wrong_type", "qwen", "local"),
+    ("overlap", "ids", "tokens"),
+    ("stale_layout", "qwen", "local"),
+    ("full", "stale_ids", "context"),
+    ("no_delta", "ids", "mRoPE position IDs require position deltas"),
+    ("float_span", "ids", "tokens"),
+    ("float_hash", "ids", "tokens"),
+    ("short_hash", "ids", "tokens"),
+    ("large_hash", "ids", "tokens"),
+    ("extra_hash", "ids", "tokens"),
+])
+def test_decode_multimodal_handoff(entry: str, fields: str, supply: str,
+                                   outcome: str) -> None:
+    from dataclasses import replace
+
+    import torch
+    from _torch.multimodal.test_external_embedding import (
+        _make_llava_next_processor, _make_qwen3_vl_config,
+        _make_qwen3_vl_processor, _PromptTokenizer, _qwen_items)
+
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    config = _make_qwen3_vl_config(hidden_size=4)
+    llava = supply in ("llava", "llava_expanded")
+    processor = (_make_llava_next_processor(8, config.image_token_id)
+                 if llava else _make_qwen3_vl_processor(
+                     config, _PromptTokenizer(config)))
+    llm = _decode_llm()
+    llm.input_processor = processor
+    # A single slot lets the processor recover the prompt from IDs alone.
+    slots = 1 if supply == "ids_and_embeddings" else 3
+    ids = [
+        5, config.vision_start_token_id, *([config.image_token_id] * slots),
+        config.vision_end_token_id, 5
+    ]
+    layout = MultimodalInputLayout(ids, [slots], [2], [slots], [0, 1], [2],
+                                   [slots])
+    if fields == "stale_layout":
+        layout = replace(layout, prompt_token_ids=[6, *ids[1:]])
+    elif fields == "shifted_layout":
+        layout = MultimodalInputLayout(ids, [3], [3], [3])
+    elif fields == "split_runs":
+        layout = MultimodalInputLayout(ids, [3], [2], [3], [0, 2], [2, 5],
+                                       [1, 2])
+    elif fields == "wrong_type":
+        layout = replace(layout, item_types=[1])
+    handoff = DisaggregatedParams(request_type="generation_only")
+    if fields in ("layout", "full", "stale_layout", "shifted_layout",
+                  "split_runs", "wrong_type", "float_hash", "short_hash",
+                  "large_hash", "extra_hash"):
+        handoff.multimodal_input_layout = layout
+    if fields in ("spans", "hashes_spans", "shifted_spans"):
+        handoff.multimodal_positions = [3] if fields == "shifted_spans" else [2]
+        handoff.multimodal_lengths = [3]
+    if fields == "overlap":
+        handoff.multimodal_positions = [2, 3]
+        handoff.multimodal_lengths = [2, 1]
+        handoff.multimodal_hashes = [[9] * 8, [8] * 8]
+    elif fields == "float_span":
+        handoff.multimodal_positions = [2.5]
+        handoff.multimodal_lengths = [3]
+        handoff.multimodal_hashes = [[9] * 8]
+    elif fields == "float_hash":
+        handoff.multimodal_hashes = [[0] * 7 + [1.5]]
+    elif fields == "short_hash":
+        handoff.multimodal_hashes = [[0] * 7]
+    elif fields == "large_hash":
+        handoff.multimodal_hashes = [[0] * 7 + [1 << 40]]
+    elif fields == "extra_hash":
+        handoff.multimodal_hashes = [[9] * 8, [8] * 8]
+    elif fields not in ("layout", "spans", "mrope", "encoder", "no_delta"):
+        handoff.multimodal_hashes = [[9] * 8]
+
+    def handle(*shape: int) -> dict:
+        return SharedTensorContainer.from_tensor(
+            torch.zeros(shape)).dump_to_dict()
+
+    def submit(inputs: dict) -> None:
+        prepared = inputs
+        if entry != "direct":
+            params = handoff if entry == "with_handoff" else None
+            prepared = llm.preprocess(inputs, disaggregated_params=params)
+        with patch.object(RequestOutput, "_from_generation_result") as output:
+            llm.generate_async(prepared, disaggregated_params=handoff)
+        if entry == "direct":
+            assert output.call_args.args[1] == inputs.get("prompt")
+
+    if fields == "encoder" and entry == "prepared":
+        # Only the unprepared paths consume the encoder handoff.
+        outcome = "tokens"
+    hashes = []
+    keyed = outcome in ("local", "context")
+    for value in ((1., 2.) if keyed else (1., )):
+        inputs: dict = {"prompt_token_ids": ids}
+        if fields == "encoder":
+            handoff = replace(handoff,
+                              multimodal_embedding_handles=[handle(3, 8)])
+        elif fields == "no_delta":
+            handoff.mrope_position_ids_handle = handle(3, 1, len(ids))
+        elif fields in ("mrope", "layout", "shifted_spans") and not llava:
+            handoff.mrope_position_ids_handle = handle(3, 1, len(ids))
+            handoff.mrope_position_deltas_handle = handle(1, 1)
+        embedding = torch.full((slots, 8), value)
+        if llava:
+            if supply == "llava":
+                inputs["prompt_token_ids"] = ids[:3] + ids[-2:]
+            inputs["multi_modal_embeddings"] = {"image": [embedding]}
+        elif supply in ("qwen", "stale_ids", "tuple_ids", "ids_and_embeddings",
+                        "text_and_embeddings"):
+            if supply != "ids_and_embeddings":
+                inputs[
+                    "prompt"] = "A<|vision_start|><|image_pad|><|vision_end|>B"
+            if supply == "stale_ids":
+                inputs["prompt_token_ids"] = [6, *ids[1:]]
+            elif supply == "tuple_ids":
+                inputs["prompt_token_ids"] = tuple(ids)
+            elif supply == "text_and_embeddings":
+                inputs.pop("prompt_token_ids")
+            inputs["multi_modal_embeddings"] = {
+                "image": _qwen_items(config, embedding)
+            }
+        elif supply in ("empty_data", "text_ids_empty_data",
+                        "text_ids_empty_list"):
+            inputs["multi_modal_data"] = {
+                "image": []
+            } if supply == "text_ids_empty_list" else {}
+            if supply != "empty_data":
+                inputs[
+                    "prompt"] = "A<|vision_start|><|image_pad|><|vision_end|>B"
+                inputs["prompt_token_ids"] = tuple(ids)
+        elif supply == "empty_embeddings":
+            inputs["multi_modal_embeddings"] = {"image": []}
+
+        if outcome not in ("local", "context", "tokens"):
+            with patch.object(SharedTensorContainer, "release_dict",
+                              wraps=SharedTensorContainer.release_dict) as release, \
+                    pytest.raises(ValueError, match=outcome):
+                submit(inputs)
+            llm._executor.generate_async.assert_not_called()
+            if fields == "encoder":
+                assert handoff.multimodal_embedding_handles is not None
+                release.assert_called_once_with(
+                    handoff.multimodal_embedding_handles[0])
+            elif fields == "no_delta":
+                release.assert_called_once_with(
+                    handoff.mrope_position_ids_handle)
+            return
+        expected = None
+        if keyed:
+            _, processed = processor.attach_multimodal_embeddings(
+                inputs, inputs["multi_modal_embeddings"], SamplingParams())
+            assert processed is not None
+            expected = processed["multimodal_input"]
+            assert expected is not None
+            # Matching hashes isolate the checks on the prompt and item runs.
+            if handoff.multimodal_hashes:
+                handoff.multimodal_hashes = expected.multimodal_hashes
+        if supply in ("text_ids_empty_data", "text_ids_empty_list"):
+            if entry == "prepared":
+                # Without a handoff the processor tokenizes the text.
+                with patch.object(processor, "call_with_text_prompt",
+                                  return_value=(ids[:3] + ids[-2:], None)), \
+                        pytest.raises(ValueError, match="mRoPE.*length 5"):
+                    submit(inputs)
+                llm._executor.generate_async.assert_not_called()
+                return
+            with patch.object(processor, "call_with_text_prompt") as process:
+                submit(inputs)
+                process.assert_not_called()
+        else:
+            submit(inputs)
+        call = llm._executor.generate_async.call_args
+        assert call.args[0] == ids
+        media = call.kwargs["multimodal_params"]
+        if fields == "encoder":
+            assert handoff.multimodal_embedding_handles is not None
+            SharedTensorContainer.release_dict(
+                handoff.multimodal_embedding_handles[0])
+        if media is None:
+            assert outcome == "tokens" and handoff.mrope_position_ids_handle is None
+            return
+        if handoff.mrope_position_ids_handle is not None:
+            assert media.multimodal_data["mrope_config"] == {
+                "mrope_position_ids": handoff.mrope_position_ids_handle,
+                "mrope_position_deltas": handoff.mrope_position_deltas_handle
+            }
+        media.to_tensor("multimodal_data")
+        data = media.multimodal_data
+        if outcome == "tokens":
+            assert media.multimodal_input is None
+            return
+        assert media.multimodal_input is not None
+        hashes.append(media.multimodal_input.multimodal_hashes)
+        if outcome == "context":
+            assert media.multimodal_input.multimodal_hashes == handoff.multimodal_hashes
+            assert media.multimodal_input.multimodal_run_positions == [2]
+            assert media.multimodal_input.multimodal_run_lengths == [3]
+            assert "multimodal_embedding" not in data
+        else:
+            assert media.multimodal_input == expected
+            actual = data["multimodal_embedding"]
+            torch.testing.assert_close(actual if llava else actual[0],
+                                       embedding)
+    assert hashes[0] != hashes[1]
+
+
+@pytest.mark.parametrize("reason", [
+    "disabled", "uuid", "wrapped_image", "empty_video", "order", "unused",
+    "unplaced", "hash", "stale", "invalid_media", "stale_uuid", "plain_error",
+    "no_layout", "mrope_length", "missing_modality", "invalid_url",
+    "oversized_uuid"
+])
+def test_decode_checks_layout_without_local_hashes(reason: str) -> None:
+    import torch
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.inputs.multimodal_data import ImageData
+
+    llm = _decode_llm()
+    processor = _KwargsHashFakeProcessor()
+    llm.input_processor = processor
+    ids = [10, 101, 102, 103, 20]
+    # Only the context can split the three adjacent slots between two images.
+    lengths = [1, 2] if reason == "unplaced" else [3]
+    positions = [1, 2] if reason == "unplaced" else [1]
+    layout = MultimodalInputLayout(ids, lengths, positions, lengths)
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  multimodal_input_layout=layout,
+                                  multimodal_hashes=[[n] * 8
+                                                     for n in positions])
+    inputs: dict = {
+        "prompt": "<image>" * len(lengths),
+        "multi_modal_data": {
+            "image": [torch.ones(n, 1, 3) for n in lengths]
+        }
+    }
+    if reason == "disabled":
+        processor.multimodal_hashing_supported = False
+    elif reason in ("hash", "stale"):
+        processor.multimodal_hashing_supported = True
+        processor.get_mm_item_hash_inputs = Mock(
+            side_effect=TypeError("invalid item settings"))
+    elif reason == "missing_modality":
+        inputs["mm_item_order"] = [{"index": 0}]
+    elif reason == "invalid_url":
+        inputs["multi_modal_data"]["image"] = ["https:///image.png"]
+    elif reason == "oversized_uuid":
+        processor.multimodal_hashing_supported = True
+        inputs["multi_modal_uuids"] = {"image": [1 << 2048]}
+    elif reason in ("uuid", "wrapped_image", "stale_uuid", "no_layout"):
+        inputs["multi_modal_uuids"] = {"image": ["one", "two"]}
+        if reason == "wrapped_image":
+            images = inputs["multi_modal_data"]["image"]
+            images[0] = ImageData(images[0], "ab" * 32)
+    elif reason == "mrope_length":
+        handoff.multimodal_hashes = None
+    elif reason == "empty_video":
+        inputs["prompt_token_ids"] = ids
+        inputs["multi_modal_data"] = {"video": ()}
+    elif reason == "order":
+        inputs["mm_item_order"] = [{"modality": "image", "index": 1}]
+    extra = None if reason == "unused" else {"multimodal_data": {"image": {}}}
+    if reason == "plain_error":
+        llm.input_processor = Mock(spec=[], side_effect=ValueError("bad input"))
+        with pytest.raises(ValueError, match="bad input"):
+            llm.preprocess(inputs, disaggregated_params=handoff)
+        llm.input_processor.assert_called_once()
+        return
+    if reason in ("no_layout", "mrope_length"):
+        inputs["prompt_token_ids"] = ids
+        handoff.multimodal_input_layout = None
+    if reason in ("stale", "no_layout", "mrope_length"):
+        handoff.mrope_position_ids_handle = {"tensor_size": [3, 1, len(ids)]}
+        handoff.mrope_position_deltas_handle = {"tensor_size": [1, 1]}
+    processed = ids[:-1] if reason in ("stale", "stale_uuid",
+                                       "mrope_length") else ids
+    with patch.object(processor,
+                      "call_with_text_prompt",
+                      return_value=(processed, extra)) as process:
+        if reason == "mrope_length":
+            from tensorrt_llm.llmapi.llm import RequestOutput
+
+            local = {
+                "mrope_position_ids": {
+                    "tensor_size": [3, 1, len(processed)]
+                },
+                "mrope_position_deltas": {
+                    "tensor_size": [1, 1]
+                }
+            }
+            process.side_effect = [(processed, {
+                "multimodal_data": {
+                    "image": {},
+                    "mrope_config": local
+                }
+            }) for _ in range(3)]
+            expected = llm.preprocess(inputs).multimodal_params
+            assert expected is not None and expected.multimodal_input is not None
+            with patch.object(RequestOutput, "_from_generation_result"):
+                llm.generate_async(inputs, disaggregated_params=handoff)
+                result = llm.preprocess(inputs, disaggregated_params=handoff)
+                llm.generate_async(result, disaggregated_params=handoff)
+            calls = llm._executor.generate_async.call_args_list
+            assert len(calls) == 2
+            for call in calls:
+                assert call.args[0] == processed
+                submitted = call.kwargs["multimodal_params"]
+                assert submitted.multimodal_input == expected.multimodal_input
+                assert submitted.multimodal_data["mrope_config"] == local
+            return
+        if reason == "invalid_media":
+            process.side_effect = ValueError("invalid media")
+            with pytest.raises(ValueError, match="invalid media"):
+                llm.preprocess(inputs, disaggregated_params=handoff)
+            process.assert_called_once()
+            return
+        if reason == "empty_video":
+            process.side_effect = IndexError("empty video")
+            with pytest.raises(IndexError, match="empty video"):
+                llm.preprocess(inputs, disaggregated_params=handoff)
+            process.assert_called_once()
+            return
+        if reason == "uuid":
+            handoff.request_type = "context_only"
+            with pytest.raises(ValueError, match="UUID list length"):
+                llm.preprocess(inputs, disaggregated_params=handoff)
+            handoff.request_type = "generation_only"
+        result = llm.preprocess(inputs, disaggregated_params=handoff)
+        if reason in ("uuid", "wrapped_image", "order", "stale_uuid",
+                      "no_layout", "missing_modality", "invalid_url"):
+            process.assert_not_called()
+        else:
+            process.assert_called_once()
+    if reason in ("hash", "stale"):
+        processor.get_mm_item_hash_inputs.assert_called_once()
+    assert result.prompt_token_ids == (processed if reason == "stale" else ids)
+    media = result.multimodal_params
+    if reason == "stale":
+        assert media is None or media.multimodal_input is None
+        assert media is None or "mrope_config" not in media.multimodal_data
+        return
+    if reason == "no_layout":
+        from tensorrt_llm.llmapi.llm import RequestOutput
+
+        assert media is not None and media.multimodal_input is None
+        with patch.object(RequestOutput, "_from_generation_result"):
+            llm.generate_async(result, disaggregated_params=handoff)
+        call = llm._executor.generate_async.call_args
+        assert call.args[0] == ids
+        submitted = call.kwargs["multimodal_params"]
+        assert submitted.multimodal_data["mrope_config"] == {
+            "mrope_position_ids": handoff.mrope_position_ids_handle,
+            "mrope_position_deltas": handoff.mrope_position_deltas_handle
+        }
+        return
+    assert media is not None and media.multimodal_input is not None
+    assert media.multimodal_input.multimodal_hashes == handoff.multimodal_hashes
+    assert media.multimodal_input.multimodal_positions == positions
+    assert media.multimodal_input.multimodal_lengths == lengths
+
+
+@pytest.mark.parametrize("reason", ["short_ids", "extra_image"])
+def test_decode_submits_layout_after_invalid_item_metadata(reason: str) -> None:
+    from _torch.modeling.test_nemotron_h_multimodal_preprocessing import \
+        _make_fast_path_processor
+    from PIL import Image
+
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.llmapi.llm import RequestOutput
+
+    llm = _decode_llm()
+    processor = _make_fast_path_processor()
+    llm.input_processor = processor
+    ids = [1, 500, processor.img_context_token_id, 501, 2]
+    handoff = DisaggregatedParams(
+        request_type="generation_only",
+        multimodal_input_layout=MultimodalInputLayout(ids, [3], [1], [1]),
+        multimodal_hashes=[[9] * 8],
+        mrope_position_ids_handle={"tensor_size": [3, 1, len(ids)]},
+        mrope_position_deltas_handle={"tensor_size": [1, 1]})
+    inputs: dict = {
+        "prompt": processor.img_context_token,
+        "multi_modal_data": {
+            "image": [Image.new("RGB", (32, 32))]
+        }
+    }
+    if reason == "short_ids":
+        inputs["prompt_token_ids"] = ids[:-1]
+        inputs["multi_modal_uuids"] = {"image": ["one", "two"]}
+    else:
+        inputs["mm_item_order"] = [{
+            "modality": "image",
+            "index": i
+        } for i in range(2)]
+    with patch.object(RequestOutput, "_from_generation_result"):
+        llm.generate_async(inputs, disaggregated_params=handoff)
+    call = llm._executor.generate_async.call_args
+    assert call.args[0] == ids
+    media = call.kwargs["multimodal_params"]
+    assert media.multimodal_input.multimodal_hashes == handoff.multimodal_hashes
+    assert media.multimodal_data["mrope_config"][
+        "mrope_position_ids"] == handoff.mrope_position_ids_handle
+
+
+def test_decode_checks_adjacent_images_against_local_lengths():
+    import torch
+    from inputs.test_multimodal import _KwargsHashFakeProcessor
+
+    from tensorrt_llm.inputs.multimodal import (MultimodalInputLayout,
+                                                MultimodalItemMetadata)
+
+    ids = [1, 101, 101, 101, 101, 101, 2]
+
+    class Processor(_KwargsHashFakeProcessor):
+
+        def __call__(self, inputs, sampling_params):
+            return ids, {"multimodal_data": {"image": {}}}
+
+        def get_mm_item_metadata(self,
+                                 prompt_token_ids,
+                                 multimodal_data,
+                                 mm_item_order=None):
+            return MultimodalItemMetadata([("image", 0), ("image", 1)],
+                                          output_embedding_lengths=[3, 2])
+
+    llm = _decode_llm()
+    llm.input_processor = Processor()
+    images = [torch.ones(3, 1, 3), torch.zeros(2, 1, 3)]
+    # Both layouts cover all image tokens. Only the local split matches the images.
+    handoff = DisaggregatedParams(request_type="generation_only",
+                                  multimodal_input_layout=MultimodalInputLayout(
+                                      ids, [2, 3], [1, 3], [2, 3]),
+                                  multimodal_hashes=[[7] * 8, [8] * 8])
+    inputs = {"prompt_token_ids": ids, "multi_modal_data": {"image": images}}
+    result = llm.preprocess(inputs, disaggregated_params=handoff)
+    media = result.multimodal_params
+    assert media is not None and media.multimodal_input is not None
+    assert media.multimodal_input.multimodal_lengths == [3, 2]
+    assert media.multimodal_input.multimodal_hashes != handoff.multimodal_hashes
+
+
+def test_decode_keeps_its_identity_without_context_hashes():
+    from dataclasses import replace
+
+    import torch
+
+    from tensorrt_llm._torch.pyexecutor.llm_request import (LlmResponse,
+                                                            LlmResult)
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.inputs.multimodal import MultimodalInputLayout
+    from tensorrt_llm.llmapi.llm import PreprocessedInputs, RequestOutput
+
+    llm = _decode_llm()
     context = GenerationResultBase(42, SamplingParams(max_tokens=1))
     context._disaggregated_params = DisaggregatedParams(
         request_type="context_only")
@@ -531,9 +1041,9 @@ def test_decode_keeps_its_identity_without_context_hashes():
         media.to_handle("multimodal_data")
         return media, media.multimodal_data
 
-    stale = replace(params,
-                    multimodal_input_layout=replace(layout,
-                                                    prompt_token_ids=[1, 7, 3]))
+    overrun = replace(layout,
+                      multimodal_positions=[3],
+                      multimodal_run_positions=[3])
     with patch.object(RequestOutput, "_from_generation_result"), \
             patch.object(SharedTensorContainer, "release_dict",
                          wraps=SharedTensorContainer.release_dict) as release:
@@ -551,7 +1061,8 @@ def test_decode_keeps_its_identity_without_context_hashes():
             ]
             release.reset_mock()
 
-        rejected(stale, "processed prompt")
+        rejected(replace(params, multimodal_input_layout=overrun),
+                 "within the prompt")
         llm._check_arguments.side_effect = ValueError("routed experts")
         rejected(params, "routed experts")
         llm._check_arguments.side_effect = None
@@ -591,6 +1102,7 @@ def test_generation_only_submits_no_context_identity_fields(decode_reuse):
     llm._post_processor_hook = None
     llm.args = SimpleNamespace(
         kv_cache_config=SimpleNamespace(enable_block_reuse=decode_reuse),
+        disable_mm_encoder=False,
         mm_encoder_only=False,
         return_perf_metrics=False)
     sampling = SamplingParams(max_tokens=1)
@@ -605,12 +1117,17 @@ def test_generation_only_submits_no_context_identity_fields(decode_reuse):
                                   multimodal_positions=[1],
                                   multimodal_lengths=[1],
                                   multimodal_input_layout=layout)
+    llm.input_processor = Mock(spec=[],
+                               return_value=(ids, {
+                                   "multimodal_input":
+                                   MultimodalInput([[1] * 8], [1], [1])
+                               }))
     with patch.object(RequestOutput, "_from_generation_result"):
         llm.generate_async(
             {
                 "prompt": "<image>",
                 "multi_modal_data": {
-                    "image": ["expired.png"]
+                    "image": ["image.png"]
                 }
             },
             sampling,
@@ -624,9 +1141,8 @@ def test_generation_only_submits_no_context_identity_fields(decode_reuse):
     assert handoff.multimodal_input_layout is layout
     media = call.kwargs["multimodal_params"]
     bound = media.multimodal_input if media is not None else None
-    assert (bound is not None) == decode_reuse
-    if bound is not None:
-        assert bound.multimodal_hashes == [[9] * 8]
+    assert bound is not None
+    assert bound.multimodal_hashes == [[1] * 8]
 
 
 def test_decode_binds_context_hashes_without_a_layout():
@@ -659,7 +1175,8 @@ def test_decode_binds_context_hashes_without_a_layout():
                  multimodal_item_run_cu_offsets=[0, 2, 3],
                  multimodal_run_positions=[1, 3, 5],
                  multimodal_run_lengths=[1, 1, 1])
-    local, context = [[9] * 8, [8] * 8], [[5] * 8, [6] * 8]
+    local = [[9] * 8, [8] * 8]
+    context = [digest.copy() for digest in local]
     # An earlier context worker returns hashes and item spans, and no layout.
     handoff = DisaggregatedParams(request_type="generation_only",
                                   ctx_request_id=1,
@@ -687,6 +1204,9 @@ def test_decode_binds_context_hashes_without_a_layout():
     bound = submit(handoff)
     assert bound is not None and bound.multimodal_hashes == context
     assert {name: getattr(bound, name) for name in spans} == spans
+    # Equal spans cannot prove the order of the two hashes.
+    swapped = replace(handoff, multimodal_hashes=context[::-1])
+    assert submit(swapped) == MultimodalInput(local, **spans)
     # Without context spans the order of its hashes is unknown, so a random
     # digest keeps the media out of shared KV reuse.
     unverified = replace(handoff,
@@ -708,6 +1228,14 @@ def test_decode_binds_context_hashes_without_a_layout():
     assert first.multimodal_run_positions is None
     assert first.multimodal_hashes != second.multimodal_hashes
     assert not any(digest in context for digest in first.multimodal_hashes)
+    integer_spans = replace(handoff,
+                            multimodal_positions=[np.int64(1),
+                                                  np.int64(5)],
+                            multimodal_lengths=(2, 1))
+    assert submit(integer_spans, prepared=False).multimodal_positions == [1, 5]
+    sent = llm._executor.generate_async.call_args.kwargs["disaggregated_params"]
+    assert sent.multimodal_lengths == [2, 1]
+    assert integer_spans.multimodal_lengths == (2, 1)
     # Prepared from token ids with the handoff, the items hold that digest on
     # spans copied from the handoff. Submitting the result does not compare
     # the copy with its source and bind the context hashes: two prompts that
@@ -729,14 +1257,14 @@ def test_decode_binds_context_hashes_without_a_layout():
     assert bound.multimodal_run_positions == [1, 3, 5]
     # Without spans on either side nothing can be keyed.
     assert submit(unverified, prepared=False) is None
-    # Spans that differ are rejected, with block reuse on or off.
+    # Stale context spans cannot move a locally verified item.
     differing = replace(handoff, multimodal_positions=[1, 4])
-    with pytest.raises(ValueError, match="processed prompt"):
-        submit(differing)
+    assert submit(differing) == MultimodalInput(local, **spans)
+    sent = llm._executor.generate_async.call_args.kwargs["disaggregated_params"]
+    assert sent.multimodal_positions in (None, [1, 5])
     llm.args.kv_cache_config.enable_block_reuse = False
-    assert submit(handoff) is None
-    with pytest.raises(ValueError, match="processed prompt"):
-        submit(differing)
+    assert submit(handoff).multimodal_hashes == local
+    assert submit(differing).multimodal_hashes == local
 
 
 @pytest.mark.parametrize("decode_reuse", [False, True])
@@ -759,6 +1287,7 @@ def test_decode_places_resent_prompt_embeds_by_the_context_layout(decode_reuse):
     llm._post_processor_hook = None
     llm.args = SimpleNamespace(
         kv_cache_config=SimpleNamespace(enable_block_reuse=decode_reuse),
+        disable_mm_encoder=False,
         mm_encoder_only=False,
         return_perf_metrics=False,
         backend="pytorch")
@@ -779,12 +1308,17 @@ def test_decode_places_resent_prompt_embeds_by_the_context_layout(decode_reuse):
                                   multimodal_lengths=[2],
                                   multimodal_input_layout=layout,
                                   prompt_embeds=identity)
+    llm.input_processor = Mock(spec=[],
+                               return_value=(expanded, {
+                                   "multimodal_input":
+                                   MultimodalInput([[1] * 8], [1], [2])
+                               }))
     with patch.object(RequestOutput, "_from_generation_result"):
         llm.generate_async(
             {
                 "prompt_token_ids": ids,
                 "multi_modal_data": {
-                    "image": ["expired.png"]
+                    "image": ["image.png"]
                 },
                 "prompt_embeds": embeds,
                 "prompt_embeds_mask": mask
