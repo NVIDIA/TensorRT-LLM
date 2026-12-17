@@ -24,6 +24,7 @@ if(BUILD_PYT)
     tllm::kv_cache
     tllm::kv_cache_legacy
     tllm::common_profiler_metadata
+    $<LINK_LIBRARY:WHOLE_ARCHIVE,tllm_kv_cache_test_support>
     LABELS
     "unit;batch-manager;gpu")
 endif()
