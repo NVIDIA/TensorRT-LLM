@@ -82,16 +82,25 @@ def eig_directions(rank: tuple[int, int]) -> int:
     return next((d for d in EIG_DIRECTIONS if d >= max(rank)), 0) if any(rank) else 0
 
 
+def gmax_addr(gmax, bh):
+    """Address of the call's scale maxima, or one (batch, KV head)'s maxima for grouped preparation."""
+    base = Int64(gmax.iterator.toint())
+    if len(gmax.shape) == 2:
+        return base + Int64(bh) * Int64(4 * GMAX_WORDS)
+    return base
+
+
 # ---------------------------------------------------------------- clear launch
 
 
 @cute.kernel
 def clear_kernel(gmax: cute.Tensor):
-    """Zero the per-call words of gmax, by one warp. The launch is the programmatic primary of the eigensolver launch,
+    """Zero each row of gmax by one warp. The launch is the programmatic primary of the eigensolver launch,
     which it releases at once: that launch waits for this grid."""
     tidx, _, _ = cute.arch.thread_idx()
     if tidx < GMAX_WORDS:
-        cute.arch.store(gptr(Uint32, Int64(gmax.iterator.toint()) + Int64(tidx * 4)), Uint32(0))
+        bh, _, _ = cute.arch.block_idx()
+        cute.arch.store(gptr(Uint32, gmax_addr(gmax, bh) + Int64(tidx * 4)), Uint32(0))
     cute.arch.griddepcontrol_launch_dependents()
 
 

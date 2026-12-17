@@ -41,6 +41,8 @@ def layout(
     rank: tuple[int, int],
     bases: str,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> Layout:
     """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch.
     img holds per key tile of the sk keys the image of K', V', their scales and v_mean; zero past the keys."""
@@ -48,9 +50,9 @@ def layout(
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
         "q_sf": (torch.uint8, (b, h, key_tiles(s), QK_SCALE_ATOMS, 512)),
         "img": (torch.uint8, (b * h * key_tiles(sk) * STAGE,)),
-        "score_scale": (torch.float32, (1,)),
-        "v4_scale": (torch.float32, (1,)),
-        **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
+        "score_scale": (torch.float32, (b, h) if grouped else (1,)),
+        "v4_scale": (torch.float32, (b, h) if grouped else (1,)),
+        **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing, grouped=grouped),
         **launch.scratch(b, s, sk, h, nsm),
     }
 
@@ -62,13 +64,15 @@ def prepare(
     buffers: dict[str, torch.Tensor],
     lens: Lens | None,
     comp: Compensation,
+    *,
+    page_table: torch.Tensor | None = None,
 ) -> None:
     """Run the preparation on the buffers of a call (layout): the operands from BF16 q, k, v. Every buffer may hold
     anything on entry; the counters of the basis launch and of the attention's split units, which must be zero when
     their launches start, are zeroed here. lens, comp: as in prep.run."""
     buffers["done"].zero_()
     launch.split_counters(buffers["split"]).zero_()
-    prep.run(q, k, v, buffers, lens, comp)
+    prep.run(q, k, v, buffers, lens, comp, page_table=page_table)
 
 
 def attention(

@@ -500,9 +500,10 @@ def attention(
         )
     device = next(iter(operands.buffers.values())).device
     _check((*operands.shape, HEAD_DIM), device, out=out)
+    dest = operands.buffers.get("folded_out", out)
     target.family().attention(
         operands.buffers,
-        out,
+        dest,
         operands.seq_len_kv,
         operands.pv,
         operands.rank,
@@ -510,4 +511,11 @@ def attention(
         float(rescale_threshold),
         operands.qk,
     )
+    if dest is not out:
+        b, s, h = operands.shape
+        kv_heads = dest.shape[2]
+        group = h // kv_heads
+        out.view(b, s, kv_heads, group, HEAD_DIM).copy_(
+            dest[:, : s * group].view(b, s, group, kv_heads, HEAD_DIM).transpose(2, 3)
+        )
     return out

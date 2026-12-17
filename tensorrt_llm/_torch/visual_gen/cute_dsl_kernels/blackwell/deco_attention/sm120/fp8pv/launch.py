@@ -74,6 +74,7 @@ def attn_launch(
     parts: Int32,
     stream: cuda.CUstream,
     rescale_threshold: cutlass.Constexpr,
+    grouped: cutlass.Constexpr,
 ):
     nT = (SK + KT - 1) // KT
     batch = Int64(SK) * H * 128
@@ -148,6 +149,7 @@ def attn_launch(
         parts,
         lens_ptr,
         rescale_threshold=rescale_threshold,
+        grouped=grouped,
     ).launch(
         grid=[n_full + n_tail * parts, 1, 1],
         block=[NTHR, 1, 1],
@@ -169,10 +171,11 @@ def merge_launch(
     n_tail: Int32,
     parts: Int32,
     stream: cuda.CUstream,
+    grouped: cutlass.Constexpr,
 ):
-    merge_partial_kernel(part_ptr, o_ptr, vs_ptr, SQ, H, parts, n_full, lens_ptr).launch(
-        grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream
-    )
+    merge_partial_kernel(
+        part_ptr, o_ptr, vs_ptr, SQ, H, parts, n_full, lens_ptr, grouped=grouped
+    ).launch(grid=[n_tail, 1, 1], block=[NTHR, 1, 1], smem=QT * EP, stream=stream)
 
 
 def scratch(B: int, SQ: int, SK: int, H: int, nsm: int) -> Layout:
@@ -196,6 +199,7 @@ def run(
     lengths of the preparation, read in place by the kernel variants with lengths; the launch plan
     follows the padded sequence. rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]."""
     q4 = buffers["q4"]
+    grouped = buffers["score_scale"].ndim == 2
     B, SQ, H, _ = q4.shape
     dev = q4.device
     stream = current_stream(dev)
@@ -213,7 +217,7 @@ def run(
     lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(cutlass.Int32, t, 4))
     ptrs = [gmem_ptr(dt, x, 16) for dt, x in ops]
 
-    def launch(fn: Callable, ptrs: list, sizes: tuple[int, ...], *consts: float) -> None:
+    def launch(fn: Callable, ptrs: list, sizes: tuple[int, ...], *consts: float | bool) -> None:
         key = (dev.index, fn, lens and lens.map(lambda t: True), *consts)
 
         def make() -> tuple:
@@ -224,6 +228,6 @@ def run(
     plan = split_plan(B, SQ, SK, H, num_sms(dev))
     partial = gmem_ptr(cutlass.Float32, buffers["partial"], 16)
     flags = gmem_ptr(cutlass.Int32, buffers["v_flags"], 16)
-    launch(attn_launch, [*ptrs, partial, flags], (SQ, SK, H, B, *plan), rescale_threshold)
+    launch(attn_launch, [*ptrs, partial, flags], (SQ, SK, H, B, *plan), rescale_threshold, grouped)
     if plan[1]:
-        launch(merge_launch, [partial, ptrs[8], ptrs[6]], (SQ, H, *plan))
+        launch(merge_launch, [partial, ptrs[8], ptrs[6]], (SQ, H, *plan), grouped)

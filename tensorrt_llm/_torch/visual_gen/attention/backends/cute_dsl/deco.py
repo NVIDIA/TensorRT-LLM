@@ -21,6 +21,9 @@ Other calls read the mask as one valid prefix per sample. A layer with
 grouped K/V heads passes its K/V heads as they are: the kernels read the K/V head of each
 Q head in place.
 
+Block-causal rollouts use full attention over each block's visible pages. The cache
+keeps BF16 K/V and DeCo prepares the operands for each block from its own page list.
+
 Tagged Q/K Grams weight the mean outer products of sampled visual rows by 0.7
 and those of all valid text/audio rows by the remaining weight. A single valid group gets
 full weight. Untagged inputs use uniform sampling. Warm up each kernel configuration before
@@ -35,7 +38,9 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import DeCoQuantAttentionConfig
 
 from .....attention.backends.interface import PredefinedAttentionMask
+from ....cache import ForwardPlan, PagedKVTables
 from ..interface import AttentionBackend, AttentionTensorLayout
+from ..paged_rollout import forward_over_paged_rollout, validate_paged_query
 from ..vanilla import VanillaAttention
 
 _deco_import_error: BaseException | None = None
@@ -158,10 +163,22 @@ class DeCoAttention(AttentionBackend):
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
+        *,
+        kv: ForwardPlan | None = None,
         **kwargs,
     ) -> torch.Tensor:
         """Return attention over Q [B, SQ, H, D] and K/V [B, SK, Hkv, D] in [B, SQ, H, D] layout."""
         key_padding_mask = kwargs.get("key_padding_mask")
+        attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
+        if kv is not None:
+            # The short-query fallback only sees the staged rows and would drop the history.
+            if key_padding_mask is not None:
+                raise NotImplementedError("Paged DeCo does not support key_padding_mask.")
+            if kwargs.get("token_tags") is not None or kwargs.get("kv_token_tags") is not None:
+                raise NotImplementedError(
+                    "Paged DeCo does not support token_tags or kv_token_tags."
+                )
+            return forward_over_paged_rollout(self, self.layer_idx, q, k, v, kv, attention_mask)
         if key_padding_mask is not None and key_padding_mask.shape != k.shape[:2]:
             raise ValueError(
                 f"key_padding_mask must have shape {tuple(k.shape[:2])}, got "
@@ -169,7 +186,6 @@ class DeCoAttention(AttentionBackend):
             )
 
         if self._has_kernel_geometry:
-            attention_mask = kwargs.get("attention_mask", PredefinedAttentionMask.FULL)
             reason = self._fallback_reason(q, k, v, attention_mask, key_padding_mask)
             if reason is None:
                 token_tags, kv_token_tags = kwargs.get("token_tags"), kwargs.get("kv_token_tags")
@@ -180,6 +196,70 @@ class DeCoAttention(AttentionBackend):
             assert deco_attention is not None
             deco_attention.capture_graph(q.device)
         return self._delegate(q, k, v, **kwargs)
+
+    def support_kv_cache(self) -> bool:
+        return self._has_kernel_geometry and self.dtype in (None, torch.bfloat16)
+
+    def support_kv_cache_page_size(
+        self, tokens_per_page: int, dtype: torch.dtype | None = None
+    ) -> bool:
+        return (
+            self.support_kv_cache()
+            and deco_attention is not None
+            and tokens_per_page in deco_attention.PAGE_SIZES
+            and dtype in (None, torch.bfloat16)
+        )
+
+    @torch.compiler.disable
+    def forward_paged_kv(
+        self, q: torch.Tensor, kv_pool: torch.Tensor, tables: PagedKVTables
+    ) -> torch.Tensor:
+        """Size the workspace from page capacity so lengths may change on graph replay."""
+        validate_paged_query(self, q, kv_pool)
+        if kv_pool.ndim != 5 or kv_pool.shape[2] != self.num_kv_heads:
+            raise ValueError(f"kv_pool must have shape [pages, 2, {self.num_kv_heads}, P, 128].")
+        if not self.support_kv_cache_page_size(kv_pool.shape[3], q.dtype):
+            raise NotImplementedError("Paged DeCo needs BF16 inputs and a supported page size.")
+        if tables.page_table.ndim != 2 or tables.page_table.shape[0] != q.shape[0]:
+            raise ValueError("page_table must have shape [batch, max_pages].")
+        kernels = deco_attention
+        assert kernels is not None
+        kernels.capture_graph(q.device)
+        q = _as_kernel_input(q)
+        batch_size, seq_len, num_heads, _ = q.shape
+        config = self.quant_attention_config
+        with torch.cuda.device(q.device):
+            num_bytes = kernels.paged_workspace_size(
+                batch_size,
+                seq_len,
+                num_heads,
+                kv_pool.shape[2],
+                tables.page_table.shape[1],
+                kv_pool.shape[3],
+                q.device,
+                config.v_dtype,
+                self._rank,
+                bases=config.basis,
+                qk=config.qk_dtype,
+                qk_smoothing=config.qk_smoothing,
+            )
+            workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
+            operands = kernels.prepare_paged(
+                q,
+                kv_pool,
+                tables.page_table,
+                tables.seq_lens_kv,
+                workspace,
+                config.v_dtype,
+                self._rank,
+                bases=config.basis,
+                qk=config.qk_dtype,
+                qk_smoothing=config.qk_smoothing,
+                q_rate=config.q_sample_rate,
+                k_rate=config.k_sample_rate,
+                min_rows=config.min_sample_rows,
+            )
+            return kernels.attention(operands, torch.empty_like(q))
 
     def _shares_qk_sequence(
         self, q: torch.Tensor, k: torch.Tensor, kv_token_tags: torch.Tensor | None

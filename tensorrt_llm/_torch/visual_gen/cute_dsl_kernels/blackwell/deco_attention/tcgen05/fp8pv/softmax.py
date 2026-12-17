@@ -40,7 +40,7 @@ from typing import Tuple
 import cutlass
 import cutlass.cute as cute
 from cutlass.cute.nvgpu import tcgen05
-from cutlass.cute.typing import Float32, Int32, Uint32
+from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 
 from ...common.dsl import Tcgen05Fence, tcgen05_fence
 from ...common.expmath import (
@@ -51,7 +51,7 @@ from ...common.expmath import (
     subnormal_scale,
     tree_sum,
 )
-from ...common.mem import sptr, store_vector
+from ...common.mem import load_invariant, sptr, store_vector
 from ...constants import SUBNORMAL_ULPS
 from ..tmem import ld_tmem_f32, st_tmem_f32
 
@@ -363,7 +363,7 @@ class SoftmaxRole:
         tStS, sVecWG, tOtOi, pv_thr_mma, o_done_ptr, p_tail_ptr = tensor_args
         p_tail_stage_ptr = p_tail_ptr + wg
         mma_si_consumer, si_epi_producer, pi_mma_producer = pipeline_args
-        seqlen_k, n_kv_tiles, score_scale = value_args
+        seqlen_k, n_kv_tiles, scale, num_heads = value_args
         tile_sched, work_tile = sched_args
 
         tidx, _, _ = cute.arch.thread_idx()
@@ -406,6 +406,7 @@ class SoftmaxRole:
         tTMEM_STOREtS_x4 = tiled_tmem_store.get_slice(copy_thread_idx).partition_D(tStS_P)
         o_phase = Int32(0)
         # skip-correction threshold in raw score units (T binades)
+        score_scale = Float32(1.0) if cutlass.const_expr(self.grouped) else scale
         thr_inc = Float32(self.rescale_threshold) / score_scale
         scale_sub = subnormal_scale(score_scale)
         # K slots 8..15 of the means A operand, which no batch writes, stay zero
@@ -414,6 +415,12 @@ class SoftmaxRole:
             store_vector(sptr(Int32, vs_row[half], 16), (z, z, z, z))
         while work_tile.is_valid_tile:
             curr_block_coord = work_tile.tile_idx
+            if cutlass.const_expr(self.grouped):
+                # Persistent CTAs can cross head and batch boundaries between query tiles.
+                head, batch = curr_block_coord[2]
+                score_scale = load_invariant(Float32, scale + Int64(batch * num_heads + head) * 4)
+                thr_inc = Float32(self.rescale_threshold) / score_scale
+                scale_sub = subnormal_scale(score_scale)
             logical_offset = (
                 curr_block_coord[0] * self.cta_tiler[0] + wg * self.qk_mma_tiler[0],
                 0,

@@ -109,7 +109,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         *,
         rescale_threshold: float,
         qk_dtype: str = "nvfp4",
+        grouped: bool = False,
     ):
+        self.grouped = grouped
         self.sm_count = sm_count
         self.is_mxfp8 = qk_dtype == "mxfp8"
         # T of the skip correction and the P pre-scale that goes with it (softmax.py)
@@ -804,6 +806,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             mV_dkl=mV_dkl,
             tma_atom_vm=tma_atom_vm,
             tma_tensor_vm=tma_tensor_vm,
+            num_heads=tile_sched_params.problem_shape_mhb[1],
             score_scale_addr=score_scale_addr,
             v_scale_addr=v_scale_addr,
             split_args=split_scratch,
@@ -1004,7 +1007,9 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         storage, pipes = self._role_storage(st), st.pipes
         # log2-domain softmax multiplier of the raw scores, a device scalar (the score scale from the
         # preparation); never read on the host
-        score_scale = load_invariant(Float32, st.score_scale_addr)
+        score_scale = st.score_scale_addr
+        if cutlass.const_expr(not self.grouped):
+            score_scale = load_invariant(Float32, st.score_scale_addr)
         wg = st.warp_idx // self.warps_per_wg
         tmem_ptr = st.tmem.retrieve_ptr(self.qk_acc_dtype)
         tStS = cute.make_tensor(tmem_ptr + self.tmem_s_offset, st.s_tmem_layout)
@@ -1045,7 +1050,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
             ),
             pipeline_args=(mma_si_consumer, si_epi_producer, pi_mma_producer),
             qk_thr_mma=st.qk_thr_mma,
-            value_args=(st.seqlen_k, st.n_kv_tiles, score_scale),
+            value_args=(st.seqlen_k, st.n_kv_tiles, score_scale, st.num_heads),
             sched_args=self._role_work("softmax", st.tile_sched, st.work_tile),
             vs_row=vs_row,
         )
@@ -1061,7 +1066,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
         """Return what the epilogue warpgroup reads for every work tile."""
         # the split epilogue reads both scales in each merge
         score_scale = scale_output = None
-        if cutlass.const_expr(not self.split):
+        if cutlass.const_expr(not self.split and not self.grouped):
             score_scale = ld_global_nc_f32(st.score_scale_addr)
             scale_output = load_invariant(Float32, st.v_scale_addr)
         tmem_ptr = st.tmem.retrieve_ptr(self.qk_acc_dtype)
@@ -1088,6 +1093,13 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
     def _epilogue_work_tile(self, st, epi, epi_pipes, work_tile):
         """Run the epilogue of both O tiles of a work tile (epilogue.py); return epi_pipes as they are after it."""
         s0_epi_consumer, s1_epi_consumer, mma_epi_consumer, epi_store_producer = epi_pipes
+        v_scale_addr = epi.v_scale_addr
+        score_scale_addr = st.score_scale_addr
+        if cutlass.const_expr(self.grouped):
+            head, batch = work_tile.tile_idx[2]
+            offset = Int64(batch * st.num_heads + head) * 4
+            v_scale_addr = v_scale_addr + offset
+            score_scale_addr = score_scale_addr + offset
         # with lengths: the rows of the work tile's 256 below the valid queries of its batch element; the epilogue
         # stores the rows after them as zeros
         live_rows = None
@@ -1108,10 +1120,10 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                         mma_epi_consumer,
                         epi_store_producer,
                     ),
-                    epi.v_scale_addr,
+                    v_scale_addr,
                     tuple(work_tile.tile_idx[i] for i in (PART, NPARTS, SLOT_BASE)),
                     st.split_args,
-                    st.score_scale_addr,
+                    score_scale_addr,
                     live_rows,
                 )
             )
@@ -1121,7 +1133,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 st.pv_thr_mma,
                 (epi.tOtO0, st.sO[None, None, 0]),
                 (s0_epi_consumer, mma_epi_consumer, epi_store_producer),
-                epi.v_scale_addr,
+                v_scale_addr,
                 0,
                 live_rows,
             )
@@ -1129,7 +1141,7 @@ class PingPongAttention(LoadRole, MmaRole, SoftmaxRole, EpilogueRole):
                 st.pv_thr_mma,
                 (epi.tOtO1, st.sO[None, None, 1 if self.epi_stage > 1 else 0]),
                 (s1_epi_consumer, mma_epi_consumer, epi_store_producer),
-                epi.v_scale_addr,
+                v_scale_addr,
                 1,
                 live_rows,
             )

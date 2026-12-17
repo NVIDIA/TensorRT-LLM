@@ -85,6 +85,7 @@ def _get_compiled(
     lens: Lens | None,
     rescale_threshold: float,
     qk_dtype: str = "nvfp4",
+    grouped: bool = False,
 ) -> Callable:
     """Return the kernel compiled for args, kept per key; lens: the lengths given (Lens of True), or None."""
     return compiled(
@@ -99,6 +100,7 @@ def _get_compiled(
             pdl,
             lens,
             rescale_threshold,
+            grouped,
         ),
         lambda: (
             PingPongAttention(
@@ -110,6 +112,7 @@ def _get_compiled(
                 lens=lens,
                 rescale_threshold=rescale_threshold,
                 qk_dtype=qk_dtype,
+                grouped=grouped,
             ),
             *args,
         ),
@@ -235,6 +238,7 @@ def run(
             lens=lens and lens.map(lambda t: True),
             rescale_threshold=rescale_threshold,
             qk_dtype=qk_dtype,
+            grouped=score_scale.ndim == 2,
         )(*args)
     if "split_flags" in buffers:
         # last partial wave: every remaining unit split into n_parts KV pieces (at most one piece per SM)
@@ -251,4 +255,5 @@ def run(
             lens=lens and lens.map(lambda t: True),
             rescale_threshold=rescale_threshold,
             qk_dtype=qk_dtype,
+            grouped=score_scale.ndim == 2,
         )(*args)

@@ -28,7 +28,7 @@ import triton
 import triton.language as tl
 
 from . import target
-from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
+from .constants import HEAD_DIM, MIN_SAMPLE_ROWS, PAGE_SIZES, QK_BLOCK, SAMPLE_FRAC, VISUAL_WEIGHT
 from .runtime import Basis, not_under_capture
 
 # Sort key of a position outside the order of a tagged sequence. The key exceeds every priority.
@@ -73,6 +73,19 @@ class Compensation(NamedTuple):
     grams: torch.Tensor | None = None
     qk_smoothing: bool = False
     k_mean: torch.Tensor | None = None
+
+    def check_paged(self, grouped: bool, page_size: int) -> None:
+        """The raw-row eigensolver expects contiguous K. Paged calls supply their statistics."""
+        if not grouped or page_size not in PAGE_SIZES:
+            raise ValueError(
+                f"Paged preparation requires grouped scales and page size in {PAGE_SIZES}"
+            )
+        if self.qk_smoothing and (
+            self.basis is not None or self.grams is None or self.k_mean is None
+        ):
+            raise ValueError("Paged QK smoothing requires Grams and K mean, without a caller basis")
+        if self.grams is None and self.basis is None and any(self.rank):
+            raise ValueError("Paged preparation requires caller Grams or a basis")
 
 
 def rank_pair(

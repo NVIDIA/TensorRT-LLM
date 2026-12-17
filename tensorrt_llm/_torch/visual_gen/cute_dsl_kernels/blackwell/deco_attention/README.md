@@ -22,7 +22,7 @@ Q and r_k for that of K. The kernels of a GPU family differ in the QK and PV for
 The family is fixed per process: that of CUDA device 0, or of `CUTE_DSL_ARCH` when it is set.
 
 TensorRT-LLM's `requirements.txt` installs PyTorch with CUDA, `nvidia-cutlass-dsl` (validated with 4.8.0 and 4.8.1),
-`apache-tvm-ffi`, `cuda-bindings` and Triton. The tagged Gram reduction uses Triton.
+`apache-tvm-ffi`, `cuda-bindings` and Triton. The tagged and paged Gram reductions use Triton.
 The package imports its own modules relatively and, of TensorRT-LLM, only its logger (`tensorrt_llm.logger`).
 
 ## Interface
@@ -207,6 +207,47 @@ attention(prepare(q, k, v, workspace, rows=rows, valid_seq_lens=lens), out)
 attends its first clamp(valid_q_lens[b], 0, SQ) queries over its first clamp(valid_kv_lens[b], 0, SK) keys. The rows
 past the valid queries are zero, and so is every row of a batch element without valid keys.
 
+## Paged block-causal attention
+
+The VisualGen rollout cache supplies one row of the page table for each causal block.
+The row lists the pinned prefix, the retained window and the current block. Every
+query in the block sees the same prefix. A denoising pass can use one row and a
+clean pass can submit several blocks together. In both cases the kernel uses full
+attention within each row. Token-by-token triangular masks are outside this interface.
+
+```python
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import (
+    attention, paged_workspace_size, prepare_paged,
+)
+
+# q is [B, SQ, Hq, 128]. The BF16 pool is [physical_pages, 2, Hkv, P, 128].
+size = paged_workspace_size(
+    *q.shape[:3], kv_pool.shape[2], page_table.shape[1], kv_pool.shape[3], q.device
+)
+workspace = torch.empty(size, dtype=torch.uint8, device=q.device)
+operands = prepare_paged(q, kv_pool, page_table, seq_lens_kv, workspace)
+out = attention(operands, torch.empty(q.shape, dtype=q.dtype, device=q.device))
+```
+
+- The pool uses combined HND layout. Token `t` of row `b` lives at
+  `kv_pool[page_table[b, t // P], :, :, t % P, :]` for page lengths 8, 16, 32, 64 or 128.
+  The page table `[B, max_pages]` and visible lengths `[B]` are contiguous, 16-byte
+  aligned int32 tensors on the device of Q. Live entries must name allocated pages.
+  Empty prefixes produce zero output. Inactive pages and unused slots in the last
+  page do not contribute to sampling, scaling or attention.
+- Each pair of a batch row and KV head owns its compensation bases and quantization
+  scales. For group size `G = Hq // Hkv`, the query at token `s` and head `h*G + r`
+  becomes row `s*G + r` of KV head `h`. The Q Gram averages all G heads of each
+  sampled token. The K Gram samples the visible prefix of that row. K and V are
+  packed once per pair. The output uses the original head order. The limit is
+  `B * Hkv <= 65535`.
+- Prepare reads the BF16 pages directly into the packed representation on every call.
+  The workspace includes the packed operands for the table capacity, plus space for
+  group statistics and folded queries. Query storage in the workspace serves as the
+  folded output after packing. The cache retains its BF16 format across steps.
+  A warmed CUDA graph can replay with different page IDs and lengths at fixed shapes.
+  The contiguous `prepare` entry point retains its existing per-query-head basis.
+
 ## Method
 
 For a score s = q k^T, quantizing q and k to NVFP4 or MXFP8 leaves the first-order error dq k^T + q dk^T. The
@@ -236,6 +277,7 @@ move together, so the exact result is unchanged.
 tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/blackwell/deco_attention/
   api.py          workspace_size, prepare, attention and the queries of the GPU: argument checks, defaults,
                   dispatch to the family
+  paged.py        paged_workspace_size, prepare_paged and group statistics from paged KV
   inputs.py       compensation ranks, sampled rows, weighted modality Grams and the Hadamard rotation
   constants.py    head dimension, QK channels and blocks, bases, rescale threshold, score prescale
   target.py       compile target and the hardware capabilities the kernels branch on

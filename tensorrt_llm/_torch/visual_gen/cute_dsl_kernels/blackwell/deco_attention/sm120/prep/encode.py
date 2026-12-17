@@ -49,6 +49,7 @@ def encode_kernel(
     *,
     tile_pitch: cutlass.Constexpr = None,
     rank: cutlass.Constexpr,
+    grouped: cutlass.Constexpr = False,
 ):
     tid, _, _ = cute.arch.thread_idx()
     cta, _, _ = cute.arch.block_idx()
@@ -57,6 +58,14 @@ def encode_kernel(
     smem = SmemAllocator()
     buf = smem.allocate_array(Uint32, 64, byte_alignment=16)
     red = Int32(buf.toint())
+    groups = B * H
+    if cutlass.const_expr(grouped):
+        ncta = ncta // groups
+        group = cta // ncta
+        cta = cta % ncta
+        nqk_cta = nqk_cta // groups
+        gmax_p = gmax_p + Int64(group * nqk_cta) * 32
+        score_scale_p = score_scale_p + Int64(group) * 4
     # group maxima over the Q/K pass CTAs: 6 values
     gmv = cute.make_rmem_tensor((6,), Float32)
     gmv.fill(0.0)
@@ -93,13 +102,19 @@ def encode_kernel(
     iq = [cute.math.rcp(x) for x in gq]
     ik = [x * cute.math.rcp(prod) for x in gq]
     # provisional BF16 scales -> UE4M3 bytes, 8 per thread-iteration (tile_pitch: the pitch of the K' tiles from ksf_p)
-    q_chunks = B * H * T * TILE_CHUNKS
-    nch = q_chunks + B * H * TK * TILE_CHUNKS
+    span = Int32(1) if cutlass.const_expr(grouped) else groups
+    q_chunks = span * T * TILE_CHUNKS
+    nch = q_chunks + span * TK * TILE_CHUNKS
     for i in cutlass.range(cta * ENCODE_THREADS + tid, nch, ncta * ENCODE_THREADS, unroll=1):
         side = Int32(i >= q_chunks)
         li = i - side * q_chunks
+        src = i
+        if cutlass.const_expr(grouped):
+            # Return from local Q/K chunks to the side-major [B, H, tiles] layouts.
+            li = li + group * Int32(cutlass.select_(side != 0, TK, T)) * TILE_CHUNKS
+            src = li + side * groups * T * TILE_CHUNKS
         atom = (li % TILE_CHUNKS) >> 6
-        w = load_vector(gptr(Uint32, prov_p + Int64(i) * 16, 16), 4)
+        w = load_vector(gptr(Uint32, prov_p + Int64(src) * 16, 16), 4)
         f = [Float32(0.0)] * 8
         for e in cutlass.range_constexpr(4):
             f[2 * e] = bf16_f32(w[e], 0)

@@ -60,12 +60,15 @@ def layout(
     nsm: int,
     qk: str = DEFAULT_QK,
     qk_smoothing: bool = False,
+    *,
+    grouped: bool = False,
 ) -> Layout:
     """Return the buffers of one call in workspace order, name -> (dtype, shape): the operands, then the scratch."""
     q_tiles, k_tiles = key_tiles(s), key_tiles(sk)
     ch = _channels(rank, qk)
     rbytes = qk_row_bytes(ch, qk)
     atoms = qk_scale_atoms(ch, qk)
+    scales = (b, h) if grouped else (1,)
     return {
         "q4": (torch.uint8, (b, s, h, rbytes)),
         "k4": (torch.uint8, (b, sk, h, rbytes)),
@@ -73,9 +76,9 @@ def layout(
         "k_sf": (torch.uint8, (b, h, k_tiles, atoms, 512)),
         "v8": (torch.float8_e4m3fn, (b, sk, h, HEAD_DIM)),
         "v_mean": (torch.bfloat16, (b, h, k_tiles, HEAD_DIM)),
-        "score_scale": (torch.float32, (1,)),
-        "v8_scale": (torch.float32, (1,)),
-        **prep.scratch(b, s, sk, h, rank, bases, qk, qk_smoothing),
+        "score_scale": (torch.float32, scales),
+        "v8_scale": (torch.float32, scales),
+        **prep.scratch(b, s, sk, h, rank, bases, qk, qk_smoothing, grouped=grouped),
         **launch.scratch(b, s, sk, h, nsm),
     }
 
@@ -88,12 +91,14 @@ def prepare(
     lens: Lens | None,
     comp: Compensation,
     qk: str = DEFAULT_QK,
+    *,
+    page_table: torch.Tensor | None = None,
 ) -> None:
     """Run the preparation of this kernel on the buffers of a call (layout); the arguments as in prep.run."""
     flags = buffers.get("split_flags")
     if flags is not None:
         flags.zero_()
-    prep.run(q, k, v, buffers, lens, comp, qk)
+    prep.run(q, k, v, buffers, lens, comp, qk, page_table=page_table)
 
 
 def attention(

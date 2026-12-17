@@ -36,7 +36,7 @@ from ...common.expmath import bf16x2, e4m3x4, f2u, pow2_ceil_448, u2f, warp_max
 from ...common.hot_tile import perm_pitch
 from ...common.mem import gptr, load_invariant, load_vector, sptr, store_vector
 from ...constants import KEY_TILE, V_MEAN_HEADROOM
-from ..prep.basis import GMAX_PIECE, GMAX_V
+from ..prep.basis import GMAX_PIECE, GMAX_V, gmax_addr
 from ..ptx import max_bf16x2, min_bf16x2
 from ..valid_len import valid_len
 
@@ -154,8 +154,50 @@ def _encode_row(w, mu, inv8, dst):
     store_vector(gptr(Uint32, dst, 8), (e4m3x4(*f[0:4]), e4m3x4(*f[4:8])))
 
 
+def _load_paged_v(v, b, sk, token, head, chunk, page_table, page_size):
+    """Read one 16-byte chunk. Only live tokens look up a page. Match K TMA's zero fill for invalid IDs."""
+    base = Int64(v.iterator.toint())
+    offset = Int64(chunk) * Int64(16)
+    logical = Int64(b) * Int64(sk // page_size) + Int64(token // page_size)
+    page = load_invariant(Int32, page_table + logical * Int64(4))
+    valid = (page >= 0) & (page < v.shape[0])
+    safe_page = Int32(cutlass.select_(valid, page, Int32(0)))
+    # v is the V plane of [num_pages, 2, Hkv, page_size, 128].
+    elem = Int64(safe_page) * Int64(v.stride[0]) + Int64(head) * Int64(v.stride[1])
+    addr = base + elem * Int64(2) + Int64((token % page_size) * 256) + offset
+    words = load_invariant(Uint32, addr, 4)
+    return tuple(Uint32(cutlass.select_(valid, words[i], Uint32(0))) for i in range(4))
+
+
 @cute.jit
-def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, hot_tile, HEAD_GROUPS):
+def _head_max(gmax, acc, b, h, chunk, nchunk):
+    """Reduce each complete half warp (16 chunks of a single head) into its own maximum."""
+    for offset in cutlass.range_constexpr(4):
+        acc = cute.arch.fmax(acc, cute.arch.shuffle_sync_bfly(acc, offset=Int32(1 << offset)))
+    if (chunk < nchunk) & ((chunk & 15) == 0):
+        word = gmax_addr(gmax, b * h + (chunk >> 4)) + Int64(4 * GMAX_V)
+        cute.arch.red(
+            gptr(Uint32, word), f2u(acc), op="max", dtype="u32", sem="relaxed", scope="gpu"
+        )
+
+
+@cute.jit
+def _v_scan_body(
+    v,
+    v_mean,
+    gmax,
+    SK,
+    H,
+    VP,
+    NBK,
+    nunits,
+    counted,
+    lens,
+    hot_tile,
+    HEAD_GROUPS,
+    page_table,
+    PAGE_SIZE,
+):
     """The scan: per chunk (8 channels of a head) of every block the sum, minimum and maximum over the block's valid
     keys, the BF16 mean mu into v_mean (row = block) and max(max - mu, mu - min) into the grid's maximum (_grid_max).
     VP: the bytes between consecutive tokens of v. HEAD_GROUPS: the Q heads per head of v (prep._make_host): head h
@@ -211,7 +253,11 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, hot_til
                 minw[e] = Uint32(0x7F807F80)
                 maxw[e] = Uint32(0xFF80FF80)
             hot = None if hot_tile is None else hot_tile.block(b, hh, j, s0)
-            if cutlass.const_expr(hot is None):
+            if cutlass.const_expr(PAGE_SIZE):
+                for r in cutlass.range(nvalid, unroll=8):
+                    w = _load_paged_v(v, b, SK, s0 + r, hh, cg, page_table, PAGE_SIZE)
+                    _scan_row(w, sums, minw, maxw)
+            elif cutlass.const_expr(hot is None):
                 for r in cutlass.range(nvalid, unroll=8):
                     _scan_row(
                         load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4),
@@ -268,16 +314,22 @@ def _v_scan_body(v, v_mean, gmax, SK, H, VP, NBK, nunits, counted, lens, hot_til
                 acc = cute.arch.fmax(acc, cute.arch.fmax(mhi, -mhi) * Float32(V_MEAN_HEADROOM))
             mrow = (Int64(b) * Int64(H) + Int64(hh)) * Int64(NBK) + Int64(j)
             store_vector(gptr(Uint32, mb + mrow * Int64(256) + Int64(cg) * Int64(16), 16), words)
+        if cutlass.const_expr(len(gmax.shape) == 2):
+            _head_max(gmax, acc, b, H, q, nchunk)
+            acc = Float32(0.0)
         taken = taken + 1
         piece = _take_piece(units, taken, gb, tidx, pieces, counted)
 
-    _grid_max(acc, maxima, gb, tidx, lane, warp)
+    if cutlass.const_expr(len(gmax.shape) == 1):
+        _grid_max(acc, maxima, gb, tidx, lane, warp)
     # every thread waits before the grid retires, so the next plain launch cannot race the eigensolver grid
     cute.arch.griddepcontrol_wait()
 
 
 @cute.jit
-def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, HEAD_GROUPS):
+def _v_encode_body(
+    v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, HEAD_GROUPS, page_table, PAGE_SIZE
+):
     """The encode: v8 = E4M3((V - mu) / s), s the power-of-two scale of the maximum of the scan (the encode launch's
     v8_scale), and v_mean = mu / s (exact). HEAD_GROUPS, lens: as for _v_scan_body; the keys from the length on get
     zero codes. hot_tile: as for _v_scan_body."""
@@ -291,7 +343,9 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, 
     nblk = (SK + Int32(V_BLOCK - 1)) // Int32(V_BLOCK)
     nchunk = H * Int32(16)
     row_bytes = Int64(VP)
-    inv8 = Float32(1.0) / pow2_ceil_448(load_invariant(Float32, gb + Int64(4 * GMAX_V)))
+    inv8 = Float32(1.0)
+    if cutlass.const_expr(len(gmax.shape) == 1):
+        inv8 = Float32(1.0) / pow2_ceil_448(load_invariant(Float32, gb + Int64(4 * GMAX_V)))
 
     # a piece is V_THREADS chunks of a unit, one per thread
     pieces = (nchunk + Int32(V_THREADS - 1)) // Int32(V_THREADS)
@@ -310,6 +364,9 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, 
             hh = q >> 4
             cg = q & 15
             mrow = (Int64(b) * Int64(H) + Int64(hh)) * Int64(NBK) + Int64(j)
+            if cutlass.const_expr(len(gmax.shape) == 2):
+                word = gmax_addr(gmax, b * H + hh) + Int64(4 * GMAX_V)
+                inv8 = Float32(1.0) / pow2_ceil_448(load_invariant(Float32, word))
             maddr = mb + mrow * Int64(256) + Int64(cg) * Int64(16)
             mw = load_vector(gptr(Uint32, maddr, 16), 4)
             mu = []
@@ -327,7 +384,11 @@ def _v_encode_body(v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, 
             ) + Int64(cg) * Int64(8)
             orow = Int64(H) * Int64(128)
             hot = None if hot_tile is None else hot_tile.block(b, hh, j, s0)
-            if cutlass.const_expr(hot is None):
+            if cutlass.const_expr(PAGE_SIZE):
+                for r in cutlass.range(nvalid, unroll=8):
+                    w = _load_paged_v(v, b, SK, s0 + r, hh, cg, page_table, PAGE_SIZE)
+                    _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
+            elif cutlass.const_expr(hot is None):
                 for r in cutlass.range(nvalid, unroll=8):
                     w = load_invariant(Uint32, vb + base + Int64(r) * row_bytes, 4)
                     _encode_row(w, mu, inv8, ob + obase + Int64(r) * orow)
@@ -378,6 +439,8 @@ def v_scan_kernel(
     LENS: cutlass.Constexpr,
     HOT: cutlass.Constexpr,
     HEAD_GROUPS: cutlass.Constexpr,
+    page_table: Int64,
+    PAGE_SIZE: cutlass.Constexpr,
 ):
     """The scan (_v_scan_body); counted: nonzero when its CTAs take their work from the counter of the call; with
     LENS the call has valid lengths at the addresses lens (constants.Lens); with HOT a hot tile (perm, moved);
@@ -395,6 +458,8 @@ def v_scan_kernel(
         lens.keys if LENS else None,
         _HotTile(perm, moved, SK, H, NBK, HEAD_GROUPS) if HOT else None,
         HEAD_GROUPS,
+        page_table,
+        PAGE_SIZE,
     )
 
 
@@ -415,6 +480,8 @@ def v_encode_kernel(
     LENS: cutlass.Constexpr,
     HOT: cutlass.Constexpr,
     HEAD_GROUPS: cutlass.Constexpr,
+    page_table: Int64,
+    PAGE_SIZE: cutlass.Constexpr,
 ):
     """The encode (_v_encode_body); LENS, HOT: as for v_scan_kernel; HEAD_GROUPS: as for _v_scan_body."""
     _v_encode_body(
@@ -430,4 +497,6 @@ def v_encode_kernel(
         lens.keys if LENS else None,
         _HotTile(perm, moved, SK, H, NBK, HEAD_GROUPS) if HOT else None,
         HEAD_GROUPS,
+        page_table,
+        PAGE_SIZE,
     )

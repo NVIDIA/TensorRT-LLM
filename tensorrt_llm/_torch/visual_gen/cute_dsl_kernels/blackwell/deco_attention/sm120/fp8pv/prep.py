@@ -59,7 +59,21 @@ def run(
     buffers: dict[str, torch.Tensor],
     lens: Lens | None,
     comp: Compensation,
+    *,
+    page_table: torch.Tensor | None = None,
 ) -> None:
     """Fill the operands of the attention from raw q, k, v: Q'/K', score_scale (>= 2^MIN_SCORE_LOG2), smoothed V.
     lens: None, or the valid lengths (constants.Lens). comp: the compensation of the call (inputs.Compensation)."""
-    chain.run(_host, _compiled, _HOST_BUFFERS, MIN_SCORE_LOG2, q, k, v, buffers, lens, comp)
+    chain.run(
+        _host,
+        _compiled,
+        _HOST_BUFFERS,
+        MIN_SCORE_LOG2,
+        q,
+        k,
+        v,
+        buffers,
+        lens,
+        comp,
+        page_table=page_table,
+    )
