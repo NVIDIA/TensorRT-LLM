@@ -4,14 +4,20 @@
 
 import difflib
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
 
 __extra_import_path__ = ["~/jenkins/scripts/cbts"]
-from cbts.blocks import Block, Stage, YAMLIndex, parse_stages_from_groovy
-from cbts.command.main import Selector, _Args, _load_pr_inputs, _run, build_rules
+from cbts.blocks import Block, Stage, YAMLIndex
+from cbts.command.main import (
+    Selector,
+    _Args,
+    _coverage_decline_category,
+    _load_pr_inputs,
+    _run,
+    build_rules,
+)
 from cbts.coverage.selection.python_change_analysis import (
     analyze_execution_phases,
     analyze_python_changes,
@@ -21,7 +27,6 @@ from cbts.coverage.selection.python_change_analysis import (
 from cbts.coverage.selection.selector import CoverageSelector
 from cbts.coverage.tier import apply_coverage_tier
 from cbts.rules.base import PRInputs
-from cbts.rules.import_sanity import ImportSanityRule
 from cbts.rules.test_list import TestListRule as _TestListRule
 
 pytestmark = pytest.mark.cpu_only
@@ -114,18 +119,33 @@ def setup_case(tmp_path: Path) -> Case:
     return path, source, index, stages
 
 
-def test_import_only_is_handled_without_coverage(setup_case: Case, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "before, after",
+    [
+        ("VALUE = 1\n", "VALUE = opaque_registration()\n"),
+        ("def caller(): return 1\n", "class caller: pass\n"),
+        ("@register('old')\nclass C: pass\n", "@register('new')\nclass C: pass\n"),
+        ("class Args:\n    size = Field(1)\n", "class Args:\n    size = Field(2)\n"),
+        ("if __name__ == '__main__': launch(1)\n", "if __name__ == '__main__': launch(2)\n"),
+    ],
+)
+@pytest.mark.parametrize("runtime_edit", [False, True])
+def test_unbounded_definition_keeps_full_run(
+    setup_case: Case, tmp_path: Path, before: str, after: str, runtime_edit: bool
+) -> None:
+    if runtime_edit:
+        before += "def caller(): return 1\n"
+        after += "def caller(): return 2\n"
     path, source, index, stages = setup_case
-    source.write_text("VALUE = opaque_registration()\n")
-    pr = PRInputs([path], {path: _diff("VALUE = 1\n", source.read_text())})
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(before, after)})
     selector = Selector(stages)
-    result = selector.run(pr, [ImportSanityRule(tmp_path)])
-    assert result.scope == "importsanityonly"
-    assert selector.handled == {path}
-    assert not result.affected_stages
-    assert not result.block_filters
-    assert result.sanity_required
-    assert not result.perfsanity_required
+    assert selector.run(pr, build_rules(index, stages, tmp_path)).scope is None
+    tier, note = apply_coverage_tier(
+        pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
+    )
+    assert tier is None
+    assert "import-executed change" in note
 
 
 @pytest.mark.parametrize(
@@ -145,7 +165,7 @@ def test_changed_default_keeps_sanity_and_runtime_hits(
     source.write_text(before.replace("False", "True"))
     pr = PRInputs([path], {path: _diff(before, source.read_text())})
     selector = Selector(stages)
-    assert selector.run(pr, [ImportSanityRule(tmp_path)]).scope is None
+    assert selector.run(pr, []).scope is None
 
     class DefaultDB(_DB):
         def tests_touching_func(self, _path: str, name: str) -> set[str]:
@@ -165,10 +185,10 @@ def test_mixed_edit_keeps_runtime_function_or_file_coverage(
 ) -> None:
     path, source, index, stages = setup_case
     before = "VALUE = 1\ndef caller():\n    return 1\n"
-    source.write_text("VALUE = external_factory()\ndef caller():\n    return 2\n")
+    source.write_text("VALUE = 2\ndef caller():\n    return 2\n")
     pr = PRInputs([path], {path: _diff(before, source.read_text())})
     selector = Selector(stages)
-    assert selector.run(pr, [ImportSanityRule(tmp_path)]).scope is None
+    assert selector.run(pr, []).scope is None
     assert not selector.handled
     tier, note = apply_coverage_tier(
         pr,
@@ -186,16 +206,15 @@ def test_mixed_edit_keeps_runtime_function_or_file_coverage(
         assert not tier.removed  # Default no-data policy remains whole-file.
 
 
-@pytest.mark.parametrize("value", ["2", "external_factory()"])
 def test_mixed_edit_without_file_coverage_keeps_sanity_only(
-    setup_case: Case, tmp_path: Path, value: str
+    setup_case: Case, tmp_path: Path
 ) -> None:
     path, source, index, stages = setup_case
-    before = "VALUE = 1\ndef caller(): return 1\n"
-    source.write_text(f"VALUE = {value}\ndef caller(): return 2\n")
+    before = "VALUE = 1\ndef caller():\n    return 1\n"
+    source.write_text("VALUE = 2\ndef caller():\n    return 2\n")
     pr = PRInputs([path], {path: _diff(before, source.read_text())})
     selector = Selector(stages)
-    selector.run(pr, [ImportSanityRule(tmp_path)])
+    selector.run(pr, [])
     tier, note = apply_coverage_tier(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB(file_rows=False)
     )
@@ -242,7 +261,6 @@ def test_shared_state_keeps_full_sanity_and_direct_hits_without_import_rule(
     after = f"def caller(self):\n    {mutation}\n"
     source.write_text(after)
     pr = PRInputs([path], {path: _diff(after.replace("2", "1"), after)})
-    assert ImportSanityRule(tmp_path).apply(pr) is None
     stages["Sanity-1"] = Stage("Sanity-1", "l0_sanity_check", "x86", 1, 1)
 
     class SanityDB(_DB):
@@ -258,14 +276,7 @@ def test_shared_state_keeps_full_sanity_and_direct_hits_without_import_rule(
     assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
 
 
-def test_body_only_does_not_request_package_sanity(setup_case: Case, tmp_path: Path) -> None:
-    path, source, index, stages = setup_case
-    source.write_text("def caller(): return 2\n")
-    pr = PRInputs([path], {path: _diff("def caller(): return 1\n", source.read_text())})
-    assert ImportSanityRule(tmp_path).apply(pr) is None
-
-
-def test_local_class_body_keeps_factory_hits(setup_case: Case, tmp_path: Path) -> None:
+def test_existing_local_class_requires_full_run(setup_case: Case, tmp_path: Path) -> None:
     path, source, index, stages = setup_case
     before = (
         "class Outer:\n    class Inner: pass\n"
@@ -279,10 +290,9 @@ def test_local_class_body_keeps_factory_hits(setup_case: Case, tmp_path: Path) -
     assert qualnames_for_lines(after, {5}) == ({"caller"}, True)
     assert qualnames_for_lines(after, {6}) == ({"caller.<locals>.Local.method"}, True)
     assert not analyze_python_changes(after, {5}, {}, pre_source=before).limitation
-    assert ImportSanityRule(tmp_path).apply(pr) is None
     tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, _DB())
-    assert tier is not None, note
-    assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
+    assert tier is None
+    assert _coverage_decline_category(note) == "local_class"
 
 
 def test_removed_definition_retains_old_runtime_rows(setup_case: Case, tmp_path: Path) -> None:
@@ -291,7 +301,7 @@ def test_removed_definition_retains_old_runtime_rows(setup_case: Case, tmp_path:
     source.write_text("def other(): return 2\n")
     pr = PRInputs([path], {path: _diff(before, source.read_text())})
     selector = Selector(stages)
-    selector.run(pr, [ImportSanityRule(tmp_path)])
+    selector.run(pr, [])
     tier, note = apply_coverage_tier(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
     )
@@ -299,40 +309,8 @@ def test_removed_definition_retains_old_runtime_rows(setup_case: Case, tmp_path:
     assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_unrelated"}
 
 
-def test_repository_import_edit_uses_existing_package_sanity(
-    tmp_path: Path, capfd: pytest.CaptureFixture[str]
-) -> None:
-    root = Path(__file__).resolve().parents[4]
-    path = "tensorrt_llm/__init__.py"
-    source = (root / path).read_text()
-    before = source + "\nCBTS_REMOVED_IMPORT_SENTINEL = opaque_registration()\n"
-    result = ImportSanityRule(root).apply(PRInputs([path], {path: _diff(before, source)}))
-    assert result is not None
-    assert result.scope == "importsanityonly", result.reason
-    assert result.handled_files == {path}
-    assert not result.affected_stages
-    assert not result.block_filters
-    assert result.sanity_relevant
-    # Execute the command boundary: an import-only edit needs neither coverage
-    # nor an independent sanity inventory to produce an actionable decision.
-    payload = tmp_path / "input.json"
-    payload.write_text(
-        json.dumps({"changed_files": [path], "diffs": {path: _diff(before, source)}})
-    )
-    assert _run(_Args(str(payload), False, str(root), None, None, None, None, "file")) == 0
-    decision = json.loads(capfd.readouterr().out)
-    assert decision["scope"] == "importsanityonly"
-    assert decision["sanity_required"]
-    assert not decision["perfsanity_required"]
-    assert not decision["test_db_dir_override"]
-    stages = parse_stages_from_groovy(root / "jenkins/L0_Test.groovy", include_post_merge=True)
-    cpu = {name for name, stage in stages.items() if stage.yaml_stem == "l0_cpu"}
-    assert {stages[name].cpu_arch for name in cpu} == {"x86", "sbsa"}
-    assert set(decision["affected_stages"]) == cpu
-
-
 @pytest.mark.parametrize("with_import", [False, True])
-def test_cpu_and_gpu_list_edits_keep_full_cpu_only_for_import_sanity(
+def test_cpu_and_gpu_list_edits_cannot_mask_unbounded_import(
     setup_case: Case, tmp_path: Path, capfd: pytest.CaptureFixture[str], with_import: bool
 ) -> None:
     path, source, _, _ = setup_case
@@ -358,39 +336,17 @@ def test_cpu_and_gpu_list_edits_keep_full_cpu_only_for_import_sanity(
     payload.write_text(json.dumps({"changed_files": list(diffs), "diffs": diffs}))
     assert _run(_Args(str(payload), False, str(tmp_path), None, None, None, None, "file")) == 0
     decision = json.loads(capfd.readouterr().out)
+    if with_import:
+        assert decision["scope"] is None
+        return
     cpu = {"CPU-Generic-x86-1", "CPU-Generic-x86-2"}
     assert set(decision["affected_stages"]) == cpu | {"A10-PyTorch-1"}
-    filtered = {"A10-PyTorch-1"} if with_import else set(decision["affected_stages"])
+    filtered = set(decision["affected_stages"])
     assert decision["affected_stage_test_counts"] == dict.fromkeys(filtered, 1)
     assert decision["affected_stage_split_counts"] == dict.fromkeys(filtered, 1)
     override = tmp_path / decision["test_db_dir_override"]
-    assert (override / "l0_cpu.yml").exists() == (not with_import)
+    assert (override / "l0_cpu.yml").exists()
     assert "test_original" not in (override / "l0_a10.yml").read_text()
-
-
-def test_import_and_sanity_list_edit_keep_full_shared_suite(
-    setup_case: Case, tmp_path: Path
-) -> None:
-    path, source, index, stages = setup_case
-    source.write_text("VALUE = external_factory()\n")
-    list_path = "tests/integration/test_lists/test-db/l0_sanity_check.yml"
-    suite = tmp_path / list_path
-    suite.parent.mkdir(parents=True)
-    entry = index.blocks[0].tests[0]
-    before = "l0_sanity_check:\n- tests:\n  - unittest/others/test_import_gpu_free.py\n"
-    after = before + f"  - {entry}\n"
-    suite.write_text(after)
-    index = YAMLIndex.load(suite.parent)
-    pr = PRInputs(
-        [path, list_path],
-        {path: _diff("VALUE = 1\n", source.read_text()), list_path: _diff(before, after)},
-    )
-    result = Selector(stages).run(
-        pr, [ImportSanityRule(tmp_path), _TestListRule(index, stages, repo_root=tmp_path)]
-    )
-    assert result.scope == "testsonly"
-    assert result.sanity_required
-    assert not result.block_filters
 
 
 @pytest.mark.parametrize("mixed", [False, True])
@@ -413,17 +369,14 @@ def test_bounded_import_keeps_consumers_and_runtime(
 
     pr = PRInputs([path], {path: _diff(before, after)})
     selector = Selector(stages)
-    result = selector.run(pr, [ImportSanityRule(tmp_path)])
+    result = selector.run(pr, [])
     assert result.scope is None  # The rule cannot replace a reliable bound with sanity.
     assert not selector.handled
-    rule = selector.pairs[0][1]
-    assert rule.import_coverage_files == {path}
-    assert not rule.import_sanity_files
     tier, note = apply_coverage_tier(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, ConsumerDB()
     )
     assert tier is not None, note
-    assert tier.detail["import_sanity_files"] == []
+    assert "import_sanity_files" not in tier.detail
     removed = tier.removed.get(("l0_a10", 0), set())
     assert "test_x.py::test_caller" not in removed
     assert ("test_x.py::test_unrelated" not in removed) == mixed
@@ -462,14 +415,13 @@ def test_bounded_and_unbounded_import_files_compose(setup_case: Case, tmp_path: 
         },
     )
     selector = Selector(stages)
-    selector.run(pr, [ImportSanityRule(tmp_path)])
-    assert selector.handled == {opaque_path}
+    selector.run(pr, [])
+    assert not selector.handled
     tier, note = apply_coverage_tier(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
     )
-    assert tier is not None, note
-    assert tier.detail["import_sanity_files"] == [opaque_path]
-    assert tier.removed[("l0_a10", 0)] == {"test_x.py::test_unrelated"}
+    assert tier is None
+    assert opaque_path in note
 
 
 def test_bounded_import_command_keeps_package_sanity(
@@ -501,7 +453,7 @@ def test_bounded_import_command_keeps_package_sanity(
 
     monkeypatch.setattr(command.YAMLIndex, "load", lambda _: index)
     monkeypatch.setattr(command, "parse_stages_from_groovy", lambda *a, **k: stages)
-    monkeypatch.setattr(command, "build_rules", lambda *a: [ImportSanityRule(tmp_path)])
+    monkeypatch.setattr(command, "build_rules", lambda *a: [])
     monkeypatch.setattr(command, "open_db", lambda _: CPUDB())
     assert _run(_Args(str(payload), False, str(tmp_path), None, None, "fake.db", None, "file")) == 0
     decision = json.loads(capfd.readouterr().out)
@@ -531,7 +483,7 @@ def test_reference_fallback_keeps_full_sanity_despite_test_list_filter(
         {path: _diff(before, source.read_text()), list_path: _diff(old_list, new_list)},
     )
     selector = Selector(stages)
-    selector.run(pr, [ImportSanityRule(tmp_path), _TestListRule(index, stages, repo_root=tmp_path)])
+    selector.run(pr, [_TestListRule(index, stages, repo_root=tmp_path)])
     tier, note = apply_coverage_tier(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, _DB()
     )
@@ -584,7 +536,7 @@ def test_moved_block_keeps_both_methods(setup_case: Case, tmp_path: Path) -> Non
     source.write_text(after)
     pr = PRInputs([path], {path: _diff(before, after)})
     selector = Selector(stages)
-    assert selector.run(pr, [ImportSanityRule(tmp_path)]).scope is None
+    assert selector.run(pr, []).scope is None
 
     class Methods(_DB):
         def tests_touching_func(self, _path: str, name: str) -> set[str]:
@@ -601,7 +553,9 @@ def test_moved_block_keeps_both_methods(setup_case: Case, tmp_path: Path) -> Non
     assert not tier.removed
 
 
-def test_cached_local_class_keeps_later_method_hits(setup_case: Case, tmp_path: Path) -> None:
+def test_cached_local_class_declines_even_with_method_hits(
+    setup_case: Case, tmp_path: Path
+) -> None:
     path, source, index, stages = setup_case
     before = (
         "@lru_cache(maxsize=1)\ndef caller():\n    class Local:\n"
@@ -618,12 +572,12 @@ def test_cached_local_class_keeps_later_method_hits(setup_case: Case, tmp_path: 
             return super().tests_touching_func(path, name)
 
     tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, Cached())
-    assert tier is not None, note
-    assert not tier.removed
+    assert tier is None
+    assert "function-local class" in note
 
 
 @pytest.mark.parametrize("rename", [False, True])
-def test_missing_module_keeps_old_hits_and_importers(
+def test_missing_module_declines_even_with_old_hits_and_importers(
     setup_case: Case, tmp_path: Path, rename: bool
 ) -> None:
     path, source, index, stages = setup_case
@@ -652,29 +606,28 @@ def test_missing_module_keeps_old_hits_and_importers(
     tier, note = apply_coverage_tier(
         pr, selector.pairs, selector.handled, stages, index, tmp_path, Moved()
     )
-    assert tier is not None, note
-    assert tier.detail["removed_or_renamed_modules"] == sorted(paths)
-    assert tier.detail["module_test_importers"] == ["tests/integration/defs/test_x.py"]
-    assert not tier.removed
+    assert tier is None, note
 
 
 @pytest.mark.parametrize(
     "path, line",
     [
         ("tests/integration/defs/conftest.py", "@pytest.fixture(scope='module', name='old')"),
-        ("cpp/kernels/python/generate_kernels.py", "TAG = 'old'"),
+        ("cpp/kernels/python/generate_kernels.py", "TAG = register('old')"),
         ("tests/unittest/test_math.py", "@pytest.mark.parametrize('x', ['old'])"),
-        ("tensorrt_llm/_torch/disaggregation/testing/helper.py", "TAG = 'old'"),
+        ("tensorrt_llm/_torch/disaggregation/testing/helper.py", "TAG = register('old')"),
         ("tensorrt_llm/helper.py", "import pytest as pt\n@pt.fixture(name='old')"),
     ],
 )
-def test_import_rule_excludes_test_and_build_code(tmp_path: Path, path: str, line: str) -> None:
+def test_sanity_excludes_test_and_build_code(tmp_path: Path, path: str, line: str) -> None:
     source = tmp_path / path
     source.parent.mkdir(parents=True)
     before = line + "\ndef f(): pass\n"
     source.write_text(before.replace("old", "new"))
-    pr = PRInputs([path], {path: _diff(before, source.read_text())})
-    assert ImportSanityRule(tmp_path).apply(pr) is None
+    result = CoverageSelector(_DB(), tmp_path, allow_import_sanity=True).decide(
+        [path], {path: _diff(before, source.read_text())}
+    )
+    assert not result.ok
 
 
 @pytest.mark.parametrize(
@@ -700,17 +653,7 @@ def test_rename_since_collection_keeps_old_rows(setup_case: Case, tmp_path: Path
     path, source, index, stages = setup_case
     old = "tensorrt_llm/previous.py"
     before = "def caller():\n    return 1\n"
-    (tmp_path / old).write_text(before)
-
-    def git(*args: str) -> str:
-        return subprocess.check_output(["git", *args], cwd=tmp_path, text=True).strip()
-
-    git("init", "-q")
-    git("add", old)
-    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-sqm", "Collect")
-    commit = git("rev-parse", "HEAD")
-    git("mv", old, path)
-    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-sqm", "Move")
+    metadata = {"renames": {path: old}, "include": ["tensorrt_llm/*.py"]}
     source.write_text(before.replace("1", "2"))
     pr = PRInputs([path], {path: _diff(before, source.read_text())})
 
@@ -722,7 +665,7 @@ def test_rename_since_collection_keeps_old_rows(setup_case: Case, tmp_path: Path
             return {"A10-PyTorch-1/test_x.py::test_caller"} if file == old else set()
 
     tier, note = apply_coverage_tier(
-        pr, [], set(), stages, index, tmp_path, History(), coverage_commit=commit
+        pr, [], set(), stages, index, tmp_path, History(), collection_paths=metadata
     )
     assert tier is not None, note
     assert tier.detail["coverage_previous_paths"] == {path: old}
@@ -741,7 +684,6 @@ def test_unbounded_helper_import_keeps_file_and_test_importers(
     consumer.parent.mkdir(parents=True)
     consumer.write_text("from test_common.helper import VALUE\n")
     pr = PRInputs([path], {path: _diff("VALUE = 1\n", source.read_text())})
-    assert ImportSanityRule(tmp_path).apply(pr) is None
 
     class Helper(_DB):
         def tests_touching_file(self, file: str) -> set[str]:
@@ -762,20 +704,10 @@ def test_unbounded_helper_import_keeps_file_and_test_importers(
     assert tier.removed == {("l0_a10", 0): {"test_extra.py::test_extra"}}
 
 
-@pytest.mark.parametrize(
-    "before, after",
-    [
-        ("def caller():\n    step()\n", "class caller:\n    pass\n"),
-        (
-            "def first():\n    begin()\ndef caller():\n    step()\n",
-            "def first():\n    begin()\n    step()\n",
-        ),
-    ],
-)
-def test_replaced_function_keeps_old_hits(
-    setup_case: Case, tmp_path: Path, before: str, after: str
-) -> None:
+def test_removed_function_keeps_old_hits_after_move(setup_case: Case, tmp_path: Path) -> None:
     path, source, _, _ = setup_case
+    before = "def first():\n    begin()\ndef caller():\n    step()\n"
+    after = "def first():\n    begin()\n    step()\n"
     source.write_text(after)
     result = CoverageSelector(
         _DB(), tmp_path, import_sanity_files={path}, no_data_policy="ignore"
@@ -788,6 +720,178 @@ def test_import_phase_failure_identifies_file(setup_case: Case, tmp_path: Path) 
     path, source, _, stages = setup_case
     source.write_text("VALUE = 3\n")
     pr = PRInputs([path], {path: _diff("VALUE = 1\n", "VALUE = 2\n")})
-    result = Selector(stages).run(pr, [ImportSanityRule(tmp_path)])
-    assert result.scope is None
-    assert result.reasons[0]["reason"] == f"import phase unknown: {path}: missing pre-image"
+    tier, note = apply_coverage_tier(pr, [], set(), stages, setup_case[2], tmp_path, _DB())
+    assert tier is None
+    assert f"import phase unknown: {path}: missing pre-image" in note
+
+
+@pytest.mark.parametrize("via_helper", [False, True])
+def test_unresolved_helper_reaching_collection_hook_declines(
+    tmp_path: Path, via_helper: bool
+) -> None:
+    path = "tests/test_common/magic_import.py"
+    module = tmp_path / path
+    module.parent.mkdir(parents=True)
+    before = "_SELF_FILE = realpath(__file__)\nclass MagicFinder: pass\n"
+    after = before.replace("__file__", "'different'")
+    module.write_text(after)
+    dependency = "from test_common.magic_import import MagicFinder\n"
+    if via_helper:
+        (module.parent / "relay.py").write_text(dependency)
+        dependency = "from test_common.relay import MagicFinder\n"
+    (module.parent / "hooks.py").write_text(
+        dependency + "def pytest_configure(config): MagicFinder.install()\n"
+    )
+    result = CoverageSelector(_DB(), tmp_path, allow_shared_state_sanity=True).decide(
+        [path], {path: _diff(before, after)}
+    )
+    assert not result.ok
+    assert "pytest session/collection hook" in result.reason
+
+
+@pytest.mark.parametrize("metadata", [None, {}, {"renames": {}, "include": ["examples/*.py"]}])
+def test_no_rows_require_historical_scope_in_ci(
+    setup_case: Case, tmp_path: Path, metadata: dict | None
+) -> None:
+    path, source, index, stages = setup_case
+    source.write_text("def caller(): return 2\n")
+    pr = PRInputs([path], {path: _diff("def caller(): return 1\n", source.read_text())})
+    tier, note = apply_coverage_tier(
+        pr,
+        [],
+        set(),
+        stages,
+        index,
+        tmp_path,
+        _DB(file_rows=False),
+        collection_paths=metadata,
+        require_collection_paths=True,
+    )
+    assert tier is None
+    assert _coverage_decline_category(note) in {"outside_collection", "collection_paths"}
+
+
+@pytest.mark.parametrize(
+    "before, after, decline",
+    [
+        (
+            "NUM_ACC = 2\ndef f():\n    class C: x = NUM_ACC\n",
+            "NUM_ACC = 3\ndef f():\n    class C: x = NUM_ACC\n",
+            True,
+        ),
+        ("def f():\n    class C: pass\n", "def f():\n    pass\n", True),
+        (
+            "def f():\n    class C:\n        'old'\n        x = 1\n",
+            "def f():\n    class C:\n        'new'\n        x = 1\n",
+            False,
+        ),
+        ("def f():\n    pass\n", "def f():\n    class C: pass\n", False),
+    ],
+)
+def test_local_class_boundaries(
+    setup_case: Case, tmp_path: Path, before: str, after: str, decline: bool
+) -> None:
+    path, source, index, stages = setup_case
+    source.write_text(after)
+    pr = PRInputs([path], {path: _diff(before, after)})
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, _DB())
+    assert (tier is None) == decline, note
+    if decline:
+        assert _coverage_decline_category(note) == "local_class"
+
+
+def test_integration_reference_keeps_registered_cases(setup_case: Case, tmp_path: Path) -> None:
+    path, source, index, stages = setup_case
+    source.write_text("BAD_PAGE_INDEX = -2\n")
+    consumer = tmp_path / "tests/integration/defs/llmapi/test_connector.py"
+    consumer.parent.mkdir(parents=True)
+    consumer.write_text("from tensorrt_llm.helper import BAD_PAGE_INDEX\n")
+    pr = PRInputs([path], {path: _diff("BAD_PAGE_INDEX = -1\n", source.read_text())})
+    entry = "llmapi/test_connector.py::test_connect[tp4]"
+
+    class Connector(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {"A10-PyTorch": {entry, "test_x.py::test_unrelated"}}
+
+    index.blocks[1].tests = sorted(Connector().known_by_family()["A10-PyTorch"])
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, Connector())
+    assert tier is not None, note
+    assert tier.removed == {("l0_a10", 0): {"test_x.py::test_unrelated"}}
+    consumer.rename(consumer.parent / "conftest.py")
+    tier, note = apply_coverage_tier(pr, [], set(), stages, index, tmp_path, Connector())
+    assert tier is None
+    assert _coverage_decline_category(note) == "test_reference"
+
+
+def test_zero_touch_keeps_collection_imports(setup_case: Case, tmp_path: Path) -> None:
+    _, _, index, stages = setup_case
+    path = "tests/test_common/helper.py"
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    source.write_text("def build(): return 2\n")
+    consumer = tmp_path / "tests/integration/defs/test_x.py"
+    consumer.parent.mkdir(parents=True)
+    consumer.write_text("from test_common.helper import build\nVALUE = build()\n")
+    pr = PRInputs([path], {path: _diff("def build(): return 1\n", source.read_text())})
+    index.blocks[1].tests.append("test_z.py::test_other")
+
+    class CollectionDB(_DB):
+        def known_by_family(self) -> dict[str, set[str]]:
+            return {"A10-PyTorch": set(index.blocks[1].tests)}
+
+    tier, note = apply_coverage_tier(
+        pr, [], set(), stages, index, tmp_path, CollectionDB(file_rows=False)
+    )
+    assert tier is not None, note
+    assert tier.removed == {("l0_a10", 0): {"test_z.py::test_other"}}
+
+
+def test_helper_in_fixture_without_collection_hook_keeps_coverage(tmp_path: Path) -> None:
+    path = "tests/test_common/helper.py"
+    source = tmp_path / path
+    source.parent.mkdir(parents=True)
+    source.write_text("VALUE = factory(2)\n")
+    consumer = tmp_path / "tests/unittest/serve/conftest.py"
+    consumer.parent.mkdir(parents=True)
+    consumer.write_text(
+        "import pytest\n@pytest.fixture\ndef env():\n    from test_common.helper import VALUE\n    return VALUE\n"
+    )
+    result = CoverageSelector(_DB(), tmp_path, allow_shared_state_sanity=True).decide(
+        [path], {path: _diff("VALUE = factory(1)\n", source.read_text())}
+    )
+    assert result.ok, result.reason
+
+
+@pytest.mark.parametrize(
+    "before, after, allowed",
+    [
+        ("__all__ = ['old']\n", "__all__ = ['old', 'caller']\n", True),
+        ("__all__ = ['old']\n", "__all__ = ['caller']\n", False),
+        ("class C:\n    x = 1\n", "class C:\n    x = 1\n    _new: factory() = False\n", False),
+        ("class C:\n    x = 1\n", "class C:\n    x = 1\n    _new: bool = False\n", True),
+        ("class C:\n    _x: bool = True\n", "class C:\n    _x: bool = False\n", False),
+    ],
+)
+def test_mixed_declaration_effects(before: str, after: str, allowed: bool) -> None:
+    phases = analyze_execution_phases(after + "def caller(): return 1\n", before)
+    assert phases.changed_import_effects is not allowed
+
+
+def test_external_caller_cannot_hide_a_test_reference(tmp_path: Path) -> None:
+    path = "tensorrt_llm/example.py"
+    source = (
+        "VALUE = 2\ndef helper(): return VALUE\n"
+        "def a_production(): return helper()\ndef z_test(): return helper()\n"
+    )
+    refs = {"a_production": {"tensorrt_llm/consumer.py"}, "z_test": {"tests/conftest.py"}}
+    result = CoverageSelector(
+        _DB(),
+        tmp_path,
+        read_source=lambda _: source,
+        allow_import_sanity=True,
+        external_reference_paths=lambda _, names: {
+            name: refs[name] for name in names & refs.keys()
+        },
+    ).decide([path], {path: _diff(source.replace("2", "1"), source)})
+    assert not result.ok
+    assert "unbounded test reference" in result.reason

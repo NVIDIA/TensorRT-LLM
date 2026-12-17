@@ -233,8 +233,36 @@ class PytestImpactIndex:
 
     def __init__(self, repo_root: Path) -> None:
         self.repo_root = repo_root
-        self.references = RepositoryReferenceIndex(repo_root)
+        self.references = RepositoryReferenceIndex(repo_root, module_prefixes=("tests",))
         self._sources: dict[str, str | None] = {}
+
+    def helper_test_importers(self, path: str) -> set[str]:
+        """Follow module imports when a changed helper has no reliable binding names."""
+        pending = [path]
+        visited: set[str] = set()
+        tests: set[str] = set()
+        while pending:
+            current = pending.pop()
+            if current in visited:
+                continue
+            visited.add(current)
+            for consumer in self.references.static_importer_paths(current):
+                if not consumer.startswith("tests/") or consumer in visited:
+                    continue
+                try:
+                    source = (self.repo_root / consumer).read_text(encoding="utf-8")
+                    _, shared = _facts(source)
+                except (OSError, UnicodeDecodeError, SyntaxError) as exc:
+                    raise PytestDependencyError(f"unreadable dependency: {consumer}") from exc
+                if _GLOBAL_HOOK in shared.values():
+                    raise PytestDependencyError(f"{consumer} ({_GLOBAL_HOOK})")
+                if consumer.startswith(("tests/unittest/", "tests/integration/defs/")) and Path(
+                    consumer
+                ).name.startswith(("test_", "_test_")):
+                    tests.add(consumer)
+                else:
+                    pending.append(consumer)
+        return tests
 
     def shared_state_reason(
         self, path: str, source: str, changed: set[str], *, pre_source: str | None = None

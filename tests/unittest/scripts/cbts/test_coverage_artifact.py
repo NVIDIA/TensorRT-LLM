@@ -638,7 +638,7 @@ def _check_compatibility_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         artifact,
         "_patch_apply_status",
-        lambda base, head, db_commit, relevant_paths=None: "clean",
+        lambda base, head, db_commit, relevant_paths=None, selection=None: "clean",
     )
 
 
@@ -1241,6 +1241,7 @@ def test_prepare_preserves_final_report_architectures(
         "pr-head",
         "coverage-commit",
         relevant_paths=["tensorrt_llm/source.py"],
+        selection=selection,
     )
     # Each archive is downloaded with the helper, by its legacy path, into a temporary directory
     # under the output directory.
@@ -1515,3 +1516,37 @@ def test_prepare_reads_the_archive_with_the_real_helper(
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_shallow_patch_check_exports_collection_paths(tmp_path: Path) -> None:
+    upstream = tmp_path / "upstream"
+    upstream.mkdir()
+    _git(upstream, "init")
+    _git(upstream, "config", "user.email", "cbts@example.com")
+    _git(upstream, "config", "user.name", "CBTS Test")
+    config = upstream / "jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template"
+    config.parent.mkdir(parents=True)
+    config.write_text("[run]\ninclude = tensorrt_llm/*.py\n")
+    (upstream / "old.py").write_text("def run(): return 1\n")
+    _git(upstream, "add", ".")
+    _git(upstream, "commit", "-sm", "Collect")
+    commit = _git(upstream, "rev-parse", "HEAD")
+    _git(upstream, "mv", "old.py", "new.py")
+    _git(upstream, "commit", "-sm", "Move")
+    base = _git(upstream, "rev-parse", "HEAD")
+    (upstream / "other.py").write_text("pass\n")
+    _git(upstream, "add", "other.py")
+    _git(upstream, "commit", "-sm", "Add source")
+    head = _git(upstream, "rev-parse", "HEAD")
+    checkout = tmp_path / "checkout"
+    _git(tmp_path, "clone", "--depth=1", upstream.as_uri(), str(checkout))
+    assert _git(checkout, "rev-list", "--count", "HEAD") == "1"
+    selection = {}
+    status = artifact._patch_apply_status(
+        base, head, commit, checkout, str(upstream), selection=selection
+    )
+    assert status == "clean"
+    assert selection["collection_paths"] == {
+        "renames": {"new.py": "old.py"},
+        "include": ["tensorrt_llm/*.py"],
+    }

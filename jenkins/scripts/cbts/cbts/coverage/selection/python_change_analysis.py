@@ -65,12 +65,14 @@ class PythonExecutionImpact:
     runtime_qualnames: set[str] = field(default_factory=set)
     limitation: str = ""
     changed_signature: bool = False
-    local_methods: set[str] = field(default_factory=set)
+    changed_import_effects: bool = False
+    changed_local_classes: set[str] = field(default_factory=set)
+    local_class_loads: dict[str, set[str]] = field(default_factory=dict)
 
 
 def _definitions(
     tree: ast.Module, scopes: list[_Scope]
-) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[str]]]:
+) -> tuple[dict[str, list[tuple[str, str]]], dict[str, list[str]], dict[str, set[str]]]:
     """Compare each declaration separately, including overloads and property setters."""
     nodes = {
         min([node.lineno, *(d.lineno for d in node.decorator_list)]): node
@@ -79,17 +81,105 @@ def _definitions(
     }
     functions: dict[str, list[tuple[str, str]]] = {}
     classes: dict[str, list[str]] = {}
+    loads: dict[str, set[str]] = {}
     # Process children first. An inner function body does not execute in its parent.
     for scope in reversed(scopes):
         node = nodes[scope.sig_start]
         if isinstance(node, ast.ClassDef):
             if ".<locals>." in scope.qualname:
+                if ast.get_docstring(node, clean=False) is not None:
+                    node.body = node.body[1:]
                 classes.setdefault(scope.qualname, []).append(ast.dump(node))
+                loads.setdefault(scope.qualname, set()).update(
+                    item.id
+                    for item in ast.walk(node)
+                    if isinstance(item, ast.Name) and isinstance(item.ctx, ast.Load)
+                )
             continue
         body = ast.dump(ast.Module(body=node.body, type_ignores=[]))
         node.body = []
         functions.setdefault(scope.qualname, []).append((ast.dump(node), body))
-    return functions, classes
+    return functions, classes, loads
+
+
+def _new_private_field(node: ast.stmt, old: ast.ClassDef, tree: ast.Module) -> bool:
+    """Check a new private field with a constant default and a simple annotation."""
+    if not (
+        isinstance(node, ast.AnnAssign)
+        and isinstance(node.target, ast.Name)
+        and node.target.id.startswith("_")
+        and not node.target.id.startswith("__")
+        and isinstance(node.value, ast.Constant)
+        and node.target.id not in _direct_scope_bindings(old.body)
+    ):
+        return False
+    loads, generics, modules = _trusted_annotation_bindings(tree, node.lineno)
+    loads.update(
+        n.name for n in tree.body if isinstance(n, ast.ClassDef) and n.end_lineno < node.lineno
+    )
+    return _safe_annotation(node.annotation, loads, generics, modules)
+
+
+def _import_effects(
+    tree: ast.Module, previous: ast.Module | None = None, *, added_exports: bool = False
+) -> list[str]:
+    """Compare effects outside functions. Exclude new literal fields and added exports."""
+    effects = []
+    old_classes = _recorded_classes(previous)
+    for node in tree.body:
+        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if isinstance(node, ast.If) and _trusted_type_checking_guard(node, tree.body):
+            continue
+        if (
+            added_exports
+            and isinstance(node, ast.Assign)
+            and _module_binding_names(node, False) == {"__all__"}
+        ):
+            continue
+        if isinstance(node, ast.ClassDef):
+            # Retain the class header and all pre-existing fields for comparison.
+            old = old_classes.get(node.name)
+            fields = []
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if old and not node.decorator_list and _new_private_field(child, old, tree):
+                    continue
+                fields.append(child)
+            node.body = fields
+        effects.append(ast.dump(node))
+    return effects
+
+
+def _added_exports(before: ast.Module, after: ast.Module) -> bool:
+    """Accept only an extension of a literal export list with new function names."""
+
+    def exports(tree: ast.Module) -> ast.List | ast.Tuple | None:
+        candidates = [
+            n.value
+            for n in tree.body
+            if isinstance(n, ast.Assign)
+            and len(n.targets) == 1
+            and isinstance(n.targets[0], ast.Name)
+            and n.targets[0].id == "__all__"
+            and isinstance(n.value, (ast.List, ast.Tuple))
+            and all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in n.value.elts)
+        ]
+        return candidates[0] if len(candidates) == 1 else None
+
+    old, new = exports(before), exports(after)
+    if old is None or new is None:
+        return False
+    funcs = {
+        node.name
+        for node in after.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+    added = funcs - _direct_scope_bindings(before.body)
+    return [item.value for item in new.elts if item.value not in added] == [
+        item.value for item in old.elts
+    ] and len(new.elts) > len(old.elts)
 
 
 def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecutionImpact:
@@ -127,7 +217,7 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
 
     # Diff alignment can match a block that moved between two methods.
     # Compare bodies independently of headers and line positions.
-    (old, old_classes), (new, new_classes) = [
+    (old, old_classes, old_loads), (new, new_classes, _) = [
         _definitions(tree, items) for tree, items in zip(trees, scopes)
     ]
     for name in old.keys() | new.keys():
@@ -147,12 +237,17 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
                         else result.runtime_qualnames
                     )
                     target.add(scope.sig_attr)
-    for name in old_classes.keys() | new_classes.keys():
-        if old_classes.get(name) != new_classes.get(name):
-            # A cached factory can return the class without executing its body again.
-            result.local_methods.update(
-                method for method in old.keys() | new.keys() if method.startswith(name + ".")
-            )
+    # Compiled classes can serve later tests without executing any recorded Python code.
+    result.changed_local_classes = {
+        name for name, definitions in old_classes.items() if new_classes.get(name) != definitions
+    }
+    result.local_class_loads = old_loads
+    if result.import_qualnames and result.runtime_qualnames:
+        added_exports = _added_exports(*trees)
+        after = _import_effects(trees[1], trees[0], added_exports=added_exports)
+        result.changed_import_effects = after != _import_effects(
+            trees[0], added_exports=added_exports
+        )
     return result
 
 

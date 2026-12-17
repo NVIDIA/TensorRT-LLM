@@ -3,6 +3,7 @@
 """Vendor metadata must preserve selection for managed source changes."""
 
 import difflib
+import runpy
 from pathlib import Path
 
 import pytest
@@ -15,7 +16,7 @@ from cbts.coverage.collection.compact_db import write_leaf_database
 from cbts.coverage.selection.touch_db import TouchDB, db_key
 from cbts.coverage.tier import CoverageTierResult, apply_coverage_tier, coverage_preflight
 from cbts.rules.base import PRInputs, RuleResult
-from cbts.rules.vendor import VendorRule
+from cbts.rules.vendor import VendorRule, VendorScope, _vendors
 
 pytestmark = pytest.mark.cpu_only
 
@@ -191,7 +192,8 @@ def test_metadata_alone_selects_import_and_runtime_tests(
 def test_vendor_unions_moved_sources_with_other_changes(tmp_path: Path, new_rows: bool) -> None:
     pr = _vendor_pr(tmp_path, destination="src/new")
     other = "src/consumer.py"
-    (tmp_path / "src").mkdir()
+    (tmp_path / _SOURCE).parent.mkdir(parents=True)
+    (tmp_path / _SOURCE).write_text("pass\n")
     (tmp_path / other).write_text("def run():\n    return 2\n")
     pr.changed_files.append(other)
     pr.diffs[other] = "@@ -1,2 +1,2 @@\n def run():\n-    return 1\n+    return 2\n"
@@ -251,6 +253,8 @@ def test_uncovered_vendor_cannot_borrow_another_tree(tmp_path: Path) -> None:
 
 def test_vendor_combines_old_and_new_include_patterns(tmp_path: Path) -> None:
     pr = _vendor_pr(tmp_path, old_include="*.py", include="nested/*.py")
+    (tmp_path / _SOURCE).parent.mkdir(parents=True)
+    (tmp_path / _SOURCE).write_text("pass\n")
     result, note = _select(
         tmp_path,
         pr,
@@ -298,3 +302,34 @@ def test_malformed_vendor_lock_leaves_patch_unclaimed(
         lock.write_text(changes[invalid])
     assert VendorRule(tmp_path).apply(PRInputs([_PATCH], {})) is None
     assert "Cannot resolve vendor lock" in caplog.text
+
+
+def test_missing_managed_module_declines_even_with_coverage(tmp_path: Path) -> None:
+    pr = _vendor_pr(tmp_path, commit="b" * 40)
+    result, note = _select(tmp_path, pr, {"test_old": (_SOURCE, "run")})
+    assert result is None
+    assert "no usable diff" in note
+
+
+def test_vendor_scope_matches_vendor_tool() -> None:
+    root = Path(__file__).resolve().parents[4]
+    tool = runpy.run_path(str(root / "scripts/vendor/manage.py"))
+    lock = root / _LOCK
+    entries = _vendors(lock.read_text(encoding="utf-8"))
+    vendors = tool["_load_lock"](lock).vendors
+    assert entries.keys() == vendors.keys()
+    for name, vendor in vendors.items():
+        assert VendorScope.from_entry(Path(), entries[name]) == VendorScope(
+            vendor.destination, vendor.include
+        )
+
+    for pattern in ("sub/**/*.py", "sub/**/kernels/*.py", "**/sub/**/op.py"):
+        scope = VendorScope("src", (pattern,))
+        for path in (
+            "sub/op.py",
+            "sub/kernels/op.py",
+            "sub/a/b/kernels/op.py",
+            "other/sub/op.py",
+            "sub/op.cpp",
+        ):
+            assert scope.matches("src/" + path) == tool["_matches"](path, scope.include)
