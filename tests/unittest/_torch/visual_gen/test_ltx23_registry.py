@@ -77,9 +77,15 @@ def test_ltx23_rejects_unknown_workflow() -> None:
 
 
 @pytest.mark.parametrize("cache_backend", ["teacache", "cache_dit"])
-def test_ltx23_cache_rejects_explicit_two_stage_paths(monkeypatch, cache_backend) -> None:
+@pytest.mark.parametrize("force", [False, True])
+def test_ltx23_cache_rejects_explicit_two_stage_paths(
+    monkeypatch: pytest.MonkeyPatch, cache_backend: str, force: bool
+) -> None:
     """Never silently ignore an explicit refinement request when caching is enabled."""
-    monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
+    if force:
+        monkeypatch.setenv(LTX2_FORCE_ONE_STAGE_ENV, "1")
+    else:
+        monkeypatch.delenv(LTX2_FORCE_ONE_STAGE_ENV, raising=False)
     config = SimpleNamespace(
         cache_backend=cache_backend,
         extra_attrs={"spatial_upsampler_path": "/upscaler", "distilled_lora_path": "/lora"},

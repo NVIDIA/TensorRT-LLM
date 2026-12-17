@@ -52,49 +52,51 @@ def ltx23_tiny_cache_model():
     from tensorrt_llm._torch.visual_gen.models.ltx23.transformer_ltx23 import LTX23Model
     from tensorrt_llm.visual_gen.args import AttentionConfig
 
-    torch.manual_seed(42)
-    config = DiffusionModelConfig(attention=AttentionConfig(backend="VANILLA"))
-    kwargs = dict(
-        num_attention_heads=1,
-        attention_head_dim=128,
-        audio_num_attention_heads=1,
-        audio_attention_head_dim=64,
-        in_channels=16,
-        out_channels=16,
-        audio_in_channels=16,
-        audio_out_channels=16,
-        cross_attention_dim=128,
-        audio_cross_attention_dim=64,
-        caption_channels=128,
-        num_layers=4,
-        positional_embedding_max_pos=[4, 32, 32],
-        audio_positional_embedding_max_pos=[4],
-    )
-    model = LTX23Model(model_config=config, **kwargs).to("cuda", torch.bfloat16).eval()
-    _init_all_weights(model)
-    video = LTX23Modality(
-        latent=torch.randn(1, 8, 16, device="cuda", dtype=torch.bfloat16),
-        timesteps=torch.tensor([0.8], device="cuda"),
-        sigma=torch.tensor([0.8], device="cuda"),
-        positions=_make_video_positions(1, 8, 2, 2, 2, torch.device("cuda")),
-        context=torch.randn(1, 8, 128, device="cuda", dtype=torch.bfloat16),
-    )
-    audio = LTX23Modality(
-        latent=torch.randn(1, 4, 16, device="cuda", dtype=torch.bfloat16),
-        timesteps=torch.tensor([0.6], device="cuda"),
-        sigma=torch.tensor([0.6], device="cuda"),
-        positions=_make_audio_positions(1, 4, torch.device("cuda")),
-        context=torch.randn(1, 8, 64, device="cuda", dtype=torch.bfloat16),
-    )
-    cache = model.prepare_text_cache(
-        video_context=video.context,
-        audio_context=audio.context,
-        video_positions=video.positions,
-        audio_positions=audio.positions,
-        video_context_mask=None,
-        audio_context_mask=None,
-        dtype=torch.bfloat16,
-    )
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+        torch.random.default_generator.manual_seed(42)
+        torch.cuda.manual_seed(42)
+        config = DiffusionModelConfig(attention=AttentionConfig(backend="VANILLA"))
+        kwargs = dict(
+            num_attention_heads=1,
+            attention_head_dim=128,
+            audio_num_attention_heads=1,
+            audio_attention_head_dim=64,
+            in_channels=16,
+            out_channels=16,
+            audio_in_channels=16,
+            audio_out_channels=16,
+            cross_attention_dim=128,
+            audio_cross_attention_dim=64,
+            caption_channels=128,
+            num_layers=4,
+            positional_embedding_max_pos=[4, 32, 32],
+            audio_positional_embedding_max_pos=[4],
+        )
+        model = LTX23Model(model_config=config, **kwargs).to("cuda", torch.bfloat16).eval()
+        _init_all_weights(model)
+        video = LTX23Modality(
+            latent=torch.randn(1, 8, 16, device="cuda", dtype=torch.bfloat16),
+            timesteps=torch.tensor([0.8], device="cuda"),
+            sigma=torch.tensor([0.8], device="cuda"),
+            positions=_make_video_positions(1, 8, 2, 2, 2, torch.device("cuda")),
+            context=torch.randn(1, 8, 128, device="cuda", dtype=torch.bfloat16),
+        )
+        audio = LTX23Modality(
+            latent=torch.randn(1, 4, 16, device="cuda", dtype=torch.bfloat16),
+            timesteps=torch.tensor([0.6], device="cuda"),
+            sigma=torch.tensor([0.6], device="cuda"),
+            positions=_make_audio_positions(1, 4, torch.device("cuda")),
+            context=torch.randn(1, 8, 64, device="cuda", dtype=torch.bfloat16),
+        )
+        cache = model.prepare_text_cache(
+            video_context=video.context,
+            audio_context=audio.context,
+            video_positions=video.positions,
+            audio_positions=audio.positions,
+            video_context_mask=None,
+            audio_context_mask=None,
+            dtype=torch.bfloat16,
+        )
     return model, kwargs, video, audio, cache
 
 
@@ -121,6 +123,15 @@ def test_ltx23_cache_dit_numerics_and_real_hits(ltx23_tiny_cache_model, full_com
             del parts[2]
         state[name] = original[".".join(parts)]
     cached.load_state_dict(state)
+    with (
+        torch.inference_mode(),
+        patch.object(
+            cached.transformer_blocks[0], "forward", side_effect=RuntimeError("block failed")
+        ),
+    ):
+        with pytest.raises(RuntimeError, match="block failed"):
+            cached(video, audio, text_cache=text_cache)
+        assert cached._cache_dit_video_args is cached._cache_dit_audio_args is None
     enabled = enable_cache_dit_for_ltx2(SimpleNamespace(transformer=cached), cfg)
     try:
         enabled.refresh(4)
@@ -128,6 +139,7 @@ def test_ltx23_cache_dit_numerics_and_real_hits(ltx23_tiny_cache_model, full_com
             expected = model(video, audio, text_cache=text_cache)
             for _ in range(4):
                 actual = cached(video, audio, text_cache=text_cache)
+                assert cached._cache_dit_video_args is cached._cache_dit_audio_args is None
                 for value, reference in zip(actual, expected):
                     assert value is not None and reference is not None
                     assert torch.isfinite(value).all() and value.shape == reference.shape
