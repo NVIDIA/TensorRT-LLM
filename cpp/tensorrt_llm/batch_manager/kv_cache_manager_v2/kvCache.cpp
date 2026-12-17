@@ -3075,13 +3075,15 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
             }
             bool isLocked = std::holds_alternative<SharedPageLock>(bp);
             auto const& storage = mManager->storage();
+            bool const upgradeEncoded = existingPage != nullptr && storage.usesExplicitRouting()
+                && storage.cacheFormat(existingPage->cacheLevel) != kNativeFormat;
             if (existingPage != nullptr && existingPage->cacheLevel != kHotLevel
-                && (storage.hasRemoteLevel()
+                && (storage.hasRemoteLevel() || upgradeEncoded
                     || (!storage.isReadInPlaceLevel(existingPage->cacheLevel)
                         && storage.lockLevel(*existingPage) != kHotLevel)))
             {
-                // Keep the recomputed page. Restoring the old copy could need a slot in a full read-in-place
-                // pool or trigger remote I/O. Other requests retain their references to the old copy.
+                // Keep the recomputed native page when the tree holds an encoded/remote/non-hot-lockable copy.
+                // Other active requests retain their SharedPtr references to the old copy.
                 if (auto* lock = std::get_if<SharedPageLock>(&bp))
                 {
                     auto up = dynamicPointerCast<UncommittedPage>(lock->page());

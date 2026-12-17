@@ -579,4 +579,78 @@ TEST(KvCacheManagerV2LevelTableTest, SharedPrefixUsesBeamZeroPageIndices)
     cudaStreamDestroy(stream);
 }
 
+TEST(KvCacheManagerV2LevelTableTest, RecomputedNativePageUpgradesEncodedGpuLevelOnCommit)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // Request A commits block 0 and demotes it to gpu.lo; Request B recomputes block 0 in native gpu.hi and commits
+    // while A is still active on gpu.lo. The radix tree must upgrade to native gpu.hi for future Request C while A
+    // safely keeps its gpu.lo reference.
+    auto cfg = makeExplicitTieredConfig(4,
+        {
+            GpuCacheTierConfig{.quota = 8 * kPageBytes, .transfer = {1}},
+            GpuCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0},
+        });
+    cfg.enablePartialCommit = false;
+    auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
+    auto& storage = manager->storage();
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+    auto const tokens = makeTokenVec(500, 4);
+    auto cacheA = manager->createKvCache({}, {}, RequestIdType{1});
+    auto cacheB = manager->createKvCache({}, {}, RequestIdType{2});
+    ASSERT_TRUE(cacheA->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheB->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheA->resize(4, 4));
+    ASSERT_TRUE(cacheB->resize(4, 4));
+
+    auto const hotPg = storage.getPoolGroupIndex(kHotLevel, LifeCycleId{0});
+    int const slotA = cacheA->getBasePageIndices(LayerGroupId{0})[0];
+    int const slotB = cacheB->getBasePageIndices(LayerGroupId{0})[0];
+    auto const addrA = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotPg, SlotId{slotA}, PoolIndex{0}));
+    auto const addrB = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotPg, SlotId{slotB}, PoolIndex{0}));
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(addrA), 0x11, kPageBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(addrB), 0xBB, kPageBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    // A commits block 0 and moves it to gpu.lo.
+    cacheA->commit(toSpan(tokens));
+    auto moved = KvCache::transferBlocks({cacheA.get()}, {{BlockOrdinal{0}}}, CacheLevel{1});
+    ASSERT_EQ(moved.size(), 1U);
+    ASSERT_EQ(moved[0].moved, std::vector<BlockOrdinal>{BlockOrdinal{0}});
+    ASSERT_EQ(cacheA->pageInfo(LayerGroupId{0})[0].level, 1);
+
+    // B commits its recomputed native gpu.hi block 0 while A still holds gpu.lo.
+    cacheB->commit(toSpan(tokens));
+    auto const infoA = cacheA->pageInfo(LayerGroupId{0});
+    auto const infoB = cacheB->pageInfo(LayerGroupId{0});
+    EXPECT_EQ(infoA[0].level, 1);
+    EXPECT_EQ(infoB[0].level, 0);
+
+    // A new Request C matching the same tokens must receive the upgraded native gpu.hi copy (0xBB).
+    auto cacheC = manager->createKvCache({}, toSpan(tokens), RequestIdType{3});
+    ASSERT_TRUE(cacheC->resume(reinterpret_cast<CUstream>(stream)));
+    auto const infoC = cacheC->pageInfo(LayerGroupId{0});
+    ASSERT_EQ(infoC.size(), 1U);
+    EXPECT_EQ(infoC[0].level, 0);
+    int const slotC = cacheC->getBasePageIndices(LayerGroupId{0})[0];
+    auto const addrC = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotPg, SlotId{slotC}, PoolIndex{0}));
+    std::vector<uint8_t> bytesC(kPageBytes, 0);
+    ASSERT_EQ(cudaMemcpy(bytesC.data(), reinterpret_cast<void const*>(addrC), kPageBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_TRUE(std::all_of(bytesC.begin(), bytesC.end(), [](uint8_t b) { return b == 0xBB; }));
+
+    cacheC->close();
+    cacheB->close();
+    cacheA->close();
+    auto const hotStats = manager->getStorageStatistics(kHotLevel);
+    auto const loStats = manager->getStorageStatistics(CacheLevel{1});
+    EXPECT_EQ(
+        hotStats[PoolGroupIndex{0}].free + hotStats[PoolGroupIndex{0}].evictable, hotStats[PoolGroupIndex{0}].total);
+    EXPECT_EQ(loStats[PoolGroupIndex{0}].free + loStats[PoolGroupIndex{0}].evictable, loStats[PoolGroupIndex{0}].total);
+
+    manager->shutdown();
+    cudaStreamDestroy(stream);
+}
+
 } // namespace
