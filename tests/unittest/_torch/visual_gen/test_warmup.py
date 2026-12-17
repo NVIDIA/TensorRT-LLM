@@ -127,7 +127,9 @@ def _mock_cuda_capture(monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
     monkeypatch.setattr(graph_runner_module.torch.cuda, "CUDAGraph", MagicMock)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "current_stream", MagicMock())
     monkeypatch.setattr(graph_runner_module.torch.cuda, "Stream", MagicMock())
-    monkeypatch.setattr(graph_runner_module.torch.cuda, "stream", lambda _stream: contextlib.nullcontext())
+    monkeypatch.setattr(
+        graph_runner_module.torch.cuda, "stream", lambda _stream: contextlib.nullcontext()
+    )
     monkeypatch.setattr(graph_runner_module.torch.cuda, "synchronize", lambda: None)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "empty_cache", lambda: None)
     monkeypatch.setattr(graph_runner_module.torch.cuda, "graph_pool_handle", lambda: (1, 2))
