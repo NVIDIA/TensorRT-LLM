@@ -1039,12 +1039,16 @@ def test_routed_v2_target_declares_multimodal_feature_gates() -> None:
         settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
         disable_mm_encoder=True,
     )
+    config = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+        multimodal_config=MultimodalConfig(vision_gpu_normalize=True),
+    )
+    _check_encoder_features(config, target)
     cases = [
         (
             MultimodalConfig(encoder_data_parallel_size=2),
             "does not support encoder_data_parallel_size",
         ),
-        (MultimodalConfig(vision_gpu_normalize=True), "vision_gpu_normalize"),
         (
             MultimodalConfig(encoder_attention_backend={"vision": "TRTLLM"}),
             "attention backend cannot be changed",
