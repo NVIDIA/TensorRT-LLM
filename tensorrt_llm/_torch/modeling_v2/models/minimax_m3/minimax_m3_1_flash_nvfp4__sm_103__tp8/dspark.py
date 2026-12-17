@@ -48,6 +48,22 @@ from .ops.spec_decode.dspark_ctx_store import (
 )
 from .ops.spec_decode.dspark_qk_norm_rope import qk_norm_rope, qk_norm_rope_append
 
+# The engine DSpark worker's optional drafter hooks that prebuild arms; without any of them prebuild arms nothing and the
+# in-tree DSpark paths run.
+_WORKER_HOOKS = (
+    "enable_lean_glue",
+    "enable_fused_ctx_store",
+    "enable_fused_ctx_advance",
+    "enable_fused_block_refresh",
+    "enable_fused_qk_norm_rope",
+    "enable_fused_qk_norm_rope_append",
+    "enable_attention_pdl",
+    "enable_fused_ar_norm",
+    "enable_fused_ar_norm_op",
+    "enable_draft_logits_gather_op",
+    "enable_fused_kv_rewind",
+)
+
 _CAPTURE_COPY_LOGGED = [False]
 
 
@@ -280,6 +296,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         return False
 
     _gather_ws = None
+    _draft_gather_cols = 0
 
     def prebuild(self, lm_head: nn.Module, draft_model) -> None:
         """The one-launch Markov chain's shards, buffers, exchange workspace and compiles, then the fused strict-accept
@@ -287,6 +304,13 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         every rank, in this order; no fused verify, no coded target head, no fused draft loop.
         """
         rank = getattr(getattr(self, "mapping", None), "tp_rank", None)
+        missing = [name for name in _WORKER_HOOKS if not hasattr(self, name)]
+        if missing:
+            logger.info(
+                f"M3.1 DSpark: prebuild skipped on rank {rank}: the DSpark worker has no {missing[0]} hook "
+                f"({len(missing)} of {len(_WORKER_HOOKS)} missing); the in-tree DSpark paths run"
+            )
+            return
         _enable_tail_pdl(rank)
         if lm_head is not None:
             _step_nodes.warm_up(lm_head.weight.device, int(lm_head.weight.shape[-1]), 1)
