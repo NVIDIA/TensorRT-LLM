@@ -266,8 +266,7 @@ def _worker_sender(monkeypatch):
 
 
 def _held_behind_a_report(sender, reports_before_sent: int):
-    """A slice held on a stream with no parked slice left, behind an IN_DOUBT report that goes out on the given
-    in-doubt poll."""
+    """Hold a slice behind an IN_DOUBT report that goes out on the given in-doubt poll, with nothing parked."""
     queued = SimpleNamespace(name="next")
     sender._parked_blocked[0][(5, 1)] = [queued]
     sender._pending_settlements[0][("task", 0)] = SimpleNamespace(initial_report=object())
