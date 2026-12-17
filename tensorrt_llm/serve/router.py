@@ -2828,9 +2828,13 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     "server_info": self._server_info.get(server, {})
                 }
 
-        # No conversation_id: content-based routing. Compute block hashes
-        # (outside the lock) for implicit prefix matching, else least-loaded.
-        block_hashes = self._request_to_block_hashes(request)
+        # Capture relayed IDs before hashing can tokenize stripped history.
+        if self._active_kv_ttl_s:
+            block_hashes, kv_toks = await asyncio.to_thread(
+                self._prepare_implicit_turn, request)
+        else:
+            block_hashes = self._request_to_block_hashes(request)
+            kv_toks = None
         weight = self._estimate_content_weight(request, block_hashes)
 
         async with self._lock:
@@ -2838,33 +2842,36 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                                                      exclude_server)
             if matched_id is not None:
                 server, _ = self._session_table[matched_id]
-                self._update_session(matched_id, server, block_hashes)
-                if self._active_kv_ttl_s:
-                    self._inc_inflight_req(id(request), server)
-                await self._register_request(server, request)
-                self._add_content_load(server, request, weight)
-                logger.debug(
-                    f"ConversationRouter: IMPLICIT match conv_id={matched_id} "
-                    f"-> server={server}, weight={weight}")
-                return server, {
-                    "server_info": self._server_info.get(server, {})
-                }
-
-            server = (self._select_active_kv_least_loaded(exclude_server)
-                      if self._active_kv_ttl_s > 0 else
-                      self._select_least_loaded(exclude_server))
-            if server is None:
-                raise ValueError(
-                    f"No available servers after excluding {exclude_server}")
-            if self._active_kv_ttl_s:
-                self._inc_inflight_req(id(request), server)
+                pin = matched_id
+            else:
+                server = (self._select_active_kv_least_loaded(exclude_server)
+                          if kv_toks is not None else
+                          self._select_least_loaded(exclude_server))
+                if server is None:
+                    raise ValueError(
+                        f"No available servers after excluding {exclude_server}"
+                    )
+                pin = self._generate_implicit_id()
             await self._register_request(server, request)
             self._add_content_load(server, request, weight)
-            implicit_id = self._generate_implicit_id()
-            self._update_session(implicit_id, server, block_hashes)
-            logger.debug(f"ConversationRouter: FALLBACK conv_id={implicit_id} "
-                         f"-> server={server}, weight={weight}")
+            self._update_session(pin, server, block_hashes)
+            if kv_toks is not None:
+                self._inc_inflight_req(id(request), server)
+                self._record_active_kv(pin,
+                                       server,
+                                       kv_toks,
+                                       req_key=id(request),
+                                       pin=pin)
+            logger.debug(
+                f"ConversationRouter: {'IMPLICIT match' if matched_id is not None else 'FALLBACK'} "
+                f"conv_id={pin} -> server={server}, weight={weight}")
             return server, {"server_info": self._server_info.get(server, {})}
+
+    def _prepare_implicit_turn(self,
+                               request: OpenAIRequest) -> tuple[list[int], int]:
+        relayed = self._relayed_token_count(request)
+        hashes = self._request_to_block_hashes(request)
+        return hashes, relayed or self._estimate_prompt_tokens_fast(request)
 
     async def finish_request(self,
                              request: OpenAIRequest,

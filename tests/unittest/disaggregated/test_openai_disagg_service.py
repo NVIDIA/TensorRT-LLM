@@ -207,6 +207,53 @@ async def test_remote_tail_cold_local_prefill_skips_context_worker(monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["success", "cancel", "before_send"])
+async def test_conditional_disagg_bypass_releases_generation_load(monkeypatch, outcome):
+    """A short local prefill is selected and finished by the same in-process router."""
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    service = _make_service("context_first")
+    service._config.conditional_disagg_config = ConditionalDisaggConfig(max_local_prefill_length=32)
+    server = "gen:8000"
+    router = KvCacheAwareRouter(
+        server_role=ServerRole.GENERATION, servers=[server], tokens_per_block=16
+    )
+    service._gen_router = router
+    service._ctx_client = AsyncMock()
+    monkeypatch.setattr("tensorrt_llm.serve.openai_client.ClientMetricsCollector", mock.Mock())
+    service._gen_client = OpenAIHttpClient(router, ServerRole.GENERATION, session=mock.Mock())
+    monkeypatch.setattr(router, "_poll_server_on_finish", mock.Mock())
+    # A previous successful request has already populated the prefix on GEN.
+    first = CompletionRequest(model="model", prompt=[1] * 64)
+    await router.get_next_server(first)
+    await router.finish_request(first)
+
+    async def generate(server, url, req, *args):
+        assert req.disaggregated_params is None
+        assert router._get_server_load(server) == 1
+        if outcome == "cancel":
+            raise asyncio.CancelledError()
+        yield _make_completion_response("ok", finish_reason="stop", context_only=False).model_dump()
+
+    monkeypatch.setattr(service._gen_client, "_post_with_retry", generate)
+    request = CompletionRequest(model="model", prompt=[1] * 80)
+    if outcome == "before_send":
+        monkeypatch.setattr(
+            service, "_stamp_orig_elapsed", mock.Mock(side_effect=RuntimeError("stamp"))
+        )
+        with pytest.raises(RuntimeError, match="stamp"):
+            await service._send_disagg_request_ctx_first(request)
+    elif outcome == "cancel":
+        with pytest.raises(asyncio.CancelledError):
+            await service._send_disagg_request_ctx_first(request)
+    else:
+        await service._send_disagg_request_ctx_first(request)
+    service._ctx_client.send_request.assert_not_awaited()
+    assert router._get_server_load(server) == 0
+    assert not router._req_routing_table
+    assert not router._pending_routed_blocks
+
+
+@pytest.mark.asyncio
 async def test_conditional_disagg_bypass_strips_client_disagg_params(monkeypatch):
     monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
     service = _make_service("context_first")

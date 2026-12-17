@@ -4850,6 +4850,66 @@ def _active_router(**kwargs):
                               **kwargs)
 
 
+@pytest.mark.asyncio
+async def test_active_kv_implicit_turns(monkeypatch):
+    from tensorrt_llm.serve import router as router_mod
+
+    now = 0
+    monkeypatch.setattr(router_mod, "time",
+                        SimpleNamespace(monotonic=lambda: now))
+    router = _active_router(tokens_per_block=16, max_sessions=2)
+
+    async def place(token, length):
+        req = CompletionRequest(model="m", prompt=[token] * length)
+        server, _ = await router.get_next_server(req)
+        return req, server
+
+    # Block keys exclude the final token. Leave four complete blocks to match.
+    first, a = await place(1, 65)
+    await router.finish_request(first)
+    assert router._server_active_kv[a] == 65
+    # A longer prompt matches the same four-block prefix. Roll it back on failure.
+    retry, owner = await place(1, 81)
+    assert owner == a and len(router._session_table) == 1
+    assert router._server_active_kv[a] == 81
+    await router.finish_request(retry, success=False)
+    assert router._server_active_kv[a] == 65
+
+    second, b = await place(2, 16)
+    await router.finish_request(second)
+    assert b != a and router._server_active_kv[b] == 16
+    # With no in-flight requests, residency breaks the tie in favor of b.
+    third, owner = await place(3, 32)
+    assert owner == b
+    assert router._server_active_kv == {a: 0, b: 48}
+    await router.finish_request(third)
+    now = 11
+    fourth, owner = await place(3, 32)
+    assert owner == b and router._server_active_kv == {a: 0, b: 32}
+    await router.finish_request(fourth, success=False)
+    assert not any(router._server_active_kv.values())
+    assert not router._active_kv_undo
+
+
+@pytest.mark.asyncio
+async def test_active_kv_implicit_relayed_tokens():
+    router = _active_router(tokens_per_block=16)
+    request = ChatCompletionRequest(
+        model="m",
+        messages=[{
+            "role": "user",
+            "content": "ok"
+        }],
+        disaggregated_params=DisaggregatedParams(request_type="generation_only",
+                                                 ctx_usage={"prompt_tokens":
+                                                            5}),
+        prompt_token_ids_b64=base64.b64encode(bytes(200 * 4)).decode())
+    server, _ = await router.get_next_server(request)
+    assert router._server_active_kv[server] == 200
+    await router.finish_request(request, success=False)
+    assert not any(router._server_active_kv.values())
+
+
 async def _place_kv(router, rid, pin, tokens, *, owner=None, exclude=None):
     server, _, _ = await router.get_next_server_by_key(
         {

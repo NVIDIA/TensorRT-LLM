@@ -350,6 +350,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         # so its coordinator-side load is released under the original key.
         gen_reservation_id = disagg_request_id if gen_server else None
         gen_reservation_owned = bool(gen_server)
+        gen_reservation_req = request
         gen_renew_task = (
             self._gen_client.start_reservation_renewal(
                 request, gen_reservation_id, started_at=gen_placement_started_at
@@ -401,7 +402,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                             )
                         finally:
                             await self._gen_router.finish_request(
-                                request, success=False, req_id=gen_reservation_id
+                                gen_reservation_req, success=False, req_id=gen_reservation_id
                             )
                         gen_renew_task = None
                     raise
@@ -410,7 +411,9 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # must not see client-supplied disaggregated handoff params. The
                 # benchmark-only path above is the only trusted source here.
                 if not benchmark_gen_only:
-                    gen_req = request.model_copy(update={"disaggregated_params": None})
+                    # Conditional routing already reserved this object. The
+                    # HTTP client finishes by its identity, including on cancellation.
+                    gen_req.disaggregated_params = None
                 if self._output_length_priority is not None:
                     # No context phase, so no prompt length to predict from; a priority the
                     # client sent must not go ahead of the predicted ones.
@@ -429,6 +432,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                             gen_req, exclude_server=ctx_server, req_id=disagg_request_id
                         )
                         gen_reservation_id = disagg_request_id
+                        gen_reservation_req = gen_req
                         gen_reservation_owned = True
                         if gen_req.stream:
                             gen_renew_task = self._gen_client.start_reservation_renewal(
@@ -463,7 +467,9 @@ class OpenAIDisaggregatedService(OpenAIService):
                             gen_reservation_id, gen_renew_task
                         )
                     finally:
-                        await self._gen_router.finish_request(request, req_id=gen_reservation_id)
+                        await self._gen_router.finish_request(
+                            gen_reservation_req, req_id=gen_reservation_id
+                        )
                     gen_renew_task = None
                 if hooks:
                     hooks.on_resp_done("", request, ctx_response)
@@ -484,7 +490,7 @@ class OpenAIDisaggregatedService(OpenAIService):
                     )
                 finally:
                     await self._gen_router.finish_request(
-                        request, success=False, req_id=gen_reservation_id
+                        gen_reservation_req, success=False, req_id=gen_reservation_id
                     )
             raise
 
