@@ -77,7 +77,18 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    NamedTuple,
+    Optional,
+    Tuple,
+    TypedDict,
+    Union,
+)
 
 import torch
 import torch.distributed as dist
@@ -372,6 +383,18 @@ def _replica_slots(table: torch.Tensor, expert_ids: torch.Tensor, num_experts: i
     meta = table[expert_ids.long()].long()
     copy = (((rows * 0x9E3779B1) & 0xFFFFFFFF) >> 16) % (meta >> 16)
     return table[num_experts + (meta & 0xFFFF) + copy].to(torch.int32)
+
+
+class _ProfilingScratchKwargs(TypedDict):
+    process_group: dist.ProcessGroup
+    world_size: int
+    rank: int
+    hidden_size: int
+    max_tokens_per_rank: int
+    num_topk: int
+    output_dtype: torch.dtype
+    combine_format: str
+    shared_workspace_bytes: int
 
 
 class _QuantizedRows(NamedTuple):
@@ -861,6 +884,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._padding_drop_buckets: set[int] = set()
         # Buckets whose kernel's dispatch router maps and counts an adaptive balancer's routes.
         self._adaptive_router_buckets: set[int] = set()
+        self._bucket_tactics: Dict[int, Tuple] = {}
         # Lockstep per-chunk cross-rank max for the NEXT run_moe (set via
         # ``set_adaptive_launch_tokens``); ``None`` -> full bucket.
         self._active_launch_max_tokens: Optional[int] = None
@@ -924,7 +948,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         # goes dead (no per-module teardown). Materialized lazily by the
         # deferred factory in ``_launch_megamoe_kernel``.
         self._profiling_scratch_provider_ref = None
-        self._profiling_scratch_kwargs = None
+        self._profiling_scratch_kwargs: _ProfilingScratchKwargs | None = None
         # Cute views of this module's weights, reused across launches.
         self._cute_weight_cache: Dict[tuple, Any] = {}
         self._weights_loaded = False
@@ -1354,7 +1378,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
 
     def _decode_tactic(self, tokens: int) -> Optional[Tuple]:
         """The tactic of a decode step of ``tokens`` tokens per GPU: the one its bucket's last
-        launch ran, else the default tables', found without a launch; None when the autotuner
+        launch ran, else the default resolved at workspace sizing; None when the autotuner
         picks it and no launch has resolved it yet."""
         from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
@@ -1373,6 +1397,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if launched is not None or self.tactic_autotune:
             self._decode_tactic_source = "a launch" if launched is not None else "no launch yet"
             return launched
+        if max_t in self._bucket_tactics:
+            self._decode_tactic_source = "workspace sizing"
+            return self._bucket_tactics[max_t]
         self._decode_tactic_source = "the default tables, no launch yet"
         return op._default_megamoe_tactic_for_problem(
             sm_version=get_sm_version(),
@@ -1936,11 +1963,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._genphase_direct_input_buckets.clear()
         self._padding_drop_buckets.clear()
         self._adaptive_router_buckets.clear()
+        self._bucket_tactics.clear()
         for max_T, bucket_properties in properties.items():
             self._record_bucket_kernel(max_T, bucket_properties)
 
     def _record_bucket_kernel(self, max_T: int, properties) -> None:
         """Keep what bucket ``max_T``'s kernel tells the launches (``MegaMoeKernelProperties``)."""
+        if properties.resolved_tactic is not None:
+            self._bucket_tactics[max_T] = properties.resolved_tactic
         if properties.supports_direct_inputs:
             self._genphase_direct_input_buckets.add(max_T)
         if properties.masks_invalid_routes:
@@ -2019,7 +2049,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                 )
         if self.tactic_autotune:
             # A single deferred scratch provider covers all tuned buckets.
-            self._profiling_scratch_kwargs = dict(
+            self._profiling_scratch_kwargs = _ProfilingScratchKwargs(
                 process_group=self._ep_pg,
                 world_size=self.ep_size,
                 rank=self.ep_rank,
@@ -2992,8 +3022,10 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
                     get_megamoe_profiling_scratch,
                 )
 
+                scratch_kwargs = self._profiling_scratch_kwargs
+
                 def _deferred_scratch_factory(_self=self, _get=get_megamoe_profiling_scratch):
-                    provider = _get(**_self._profiling_scratch_kwargs)
+                    provider = _get(**scratch_kwargs)
                     _self._profiling_scratch_provider_ref = weakref.ref(provider)
                     return provider.get_regions()
 

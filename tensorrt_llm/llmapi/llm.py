@@ -38,7 +38,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.inputs.multimodal import MultimodalParams
 from tensorrt_llm.inputs.multimodal_data import MEDIA_MODALITIES
 from tensorrt_llm.inputs.registry import (BaseMultimodalInputProcessor,
-                                          InputProcessor)
+                                          InputProcessor, _mm_data_to_counts)
 from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.llmapi import tracing
 from tensorrt_llm.metrics.enums import MetricNames
@@ -69,6 +69,7 @@ from ..inputs.prompt_embeds import (PrebuiltPromptEmbeds, PromptEmbeds,
                                     build_prompt_embeds, multimodal_item_spans,
                                     multimodal_run_spans, remap_prompt_embeds)
 from ..logger import logger
+from ..mapping import CpType
 from ..sampling_params import LogitsProcessor, SamplingParams
 from ..scheduling_params import SchedulingParams
 from .engine_client.postprocessor_hook import (PostProcessorHook,
@@ -477,6 +478,7 @@ class BaseLLM:
     _is_attached_frontend: bool = False
     _is_remote_engine_frontend: bool = False
     _tokenizer_dir: Optional[Path] = None
+    _unresolved_tokenizer: str | None = None
     input_processor: InputProcessor | BaseMultimodalInputProcessor
 
     def __init__(self,
@@ -506,6 +508,13 @@ class BaseLLM:
 
         try:
             env_overrides = kwargs.get("env_overrides", None)
+            if env_overrides and any(
+                    name.startswith("TLLM_ENGINE_") for name in env_overrides):
+                from .engine_client._endpoint_config import \
+                    validate_engine_env_overrides
+                validate_engine_env_overrides(
+                    env_overrides,
+                    process_endpoint=os.getenv("TLLM_ENGINE_ENDPOINT"))
             launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
             # Rebalance validation and launch-queue setup read process state.
             # Apply caller overrides before either one observes that state.
@@ -523,7 +532,8 @@ class BaseLLM:
             self._is_attached_frontend = bool(
                 attach_env) or self._is_remote_engine_frontend
             if self._is_remote_engine_frontend:
-                from .engine_client.grpc_proxy import validate_engine_endpoint
+                from .engine_client._endpoint_config import \
+                    validate_engine_endpoint
 
                 # Validate remote settings before any tokenizer or model download.
                 validate_engine_endpoint(endpoint_env)
@@ -586,61 +596,27 @@ class BaseLLM:
                         f"{self.__class__.__name__} got invalid argument: {key}"
                     )
 
-            resolved_tokenizer_dir: Optional[Path] = None
             effective_tokenizer = tokenizer
             if self._is_remote_engine_frontend and not skip_tokenizer_init:
-                tok_raw = (str(tokenizer).strip() if isinstance(
-                    tokenizer, (str, Path)) else "")
-                model_raw = (str(model).strip() if isinstance(
-                    model, (str, Path)) else "")
-                resolved_tokenizer_dir = Path(tok_raw) if tok_raw else None
-                if (resolved_tokenizer_dir is not None
-                        and not resolved_tokenizer_dir.is_dir()
-                        and not tok_raw.startswith((".", "/", "~"))):
-                    same_as_model = bool(model_raw) and tok_raw == model_raw
-                    tok_rev = tokenizer_revision or (revision
-                                                     if same_as_model else None)
-                    tok_spec = tok_raw
-                elif (tokenizer is None and model_raw
-                      and not Path(model_raw).is_dir()
-                      and not model_raw.startswith((".", "/", "~"))
-                      and (tokenizer_revision is not None or
-                           (kwargs.get("custom_tokenizer")
-                            and revision is not None))):
-                    tok_rev = tokenizer_revision or revision
-                    tok_spec = model_raw
-                else:
-                    tok_rev = None
-                    tok_spec = ""
-                if tok_spec:
-                    from .llm_utils import _REMOTE_METADATA_PATTERNS
-                    from .utils import download_hf_partial
-                    tok_patterns = list(_REMOTE_METADATA_PATTERNS)
-                    if trust_remote_code:
-                        tok_patterns.append("*.py")
-                    try:
-                        cached_tok_dir = download_hf_partial(
-                            tok_spec,
-                            allow_patterns=tok_patterns,
-                            revision=tok_rev,
-                        )
-                    except Exception as exc:
-                        if tok_rev is not None:
-                            raise ValueError(
-                                f"Failed to resolve tokenizer snapshot for {tok_spec!r} "
-                                f"at revision {tok_rev!r}: {exc}") from exc
-                        logger.warning(
-                            f"Failed to download tokenizer metadata for {tok_spec!r}: {exc}"
-                        )
+                from .llm_utils import resolve_remote_tokenizer_dir
+
+                source = tokenizer
+                if (source is None and
+                    (tokenizer_revision is not None or
+                     (kwargs.get("custom_tokenizer") and revision is not None))
+                        and not Path(os.path.expanduser(model)).is_dir()):
+                    source = model
+                if isinstance(source, (str, Path)) and str(source).strip():
+                    self._tokenizer_dir = resolve_remote_tokenizer_dir(
+                        source,
+                        model_spec=model,
+                        revision=revision,
+                        tokenizer_revision=tokenizer_revision,
+                        trust_remote_code=trust_remote_code)
+                    if self._tokenizer_dir is not None:
+                        effective_tokenizer = self._tokenizer_dir
                     else:
-                        if cached_tok_dir.is_dir():
-                            resolved_tokenizer_dir = cached_tok_dir
-                            effective_tokenizer = cached_tok_dir
-                        elif tok_rev is not None:
-                            raise ValueError(
-                                f"Tokenizer snapshot for {tok_spec!r} at revision "
-                                f"{tok_rev!r} did not resolve to a local directory: "
-                                f"{cached_tok_dir}")
+                        self._unresolved_tokenizer = str(source).strip()
 
             self.args = llm_args_cls(model=model,
                                      tokenizer=effective_tokenizer,
@@ -732,7 +708,6 @@ class BaseLLM:
             self._encoder_executor = None
 
             self._hf_model_dir: Optional[Path] = None
-            self._tokenizer_dir: Optional[Path] = resolved_tokenizer_dir
             self._hf_model_config = None
             # The EOS token id or ids config.json names, for a tokenizer and
             # a generation_config.json that name none.
@@ -1548,6 +1523,15 @@ class BaseLLM:
                                     (("multi_modal_data" in inputs
                                       or "multi_modal_embeddings" in inputs))):
             if 'multi_modal_data' in inputs:
+                # Before the input processor: some (VILA) encode media themselves.
+                if self.args.disable_mm_encoder and not is_gen_only:
+                    counts = _mm_data_to_counts(inputs['multi_modal_data']
+                                                or {})
+                    if any(counts.get(key) for key in MEDIA_MODALITIES):
+                        raise ValueError(
+                            "This worker runs no multimodal encoder "
+                            "(disable_mm_encoder=True). Send raw media to a "
+                            "worker that encodes it.")
                 # TODO: The current design uses a wrapper for existing input processor (input_processor_with_hash)
                 # to handle/add multimodal hashes, positions, and lengths. Now we only support image modality.
                 # In the future, we should refactor this to:
@@ -2147,9 +2131,14 @@ class BaseLLM:
         # Skip check for gen-only requests.
         if not self.args.enable_chunked_prefill and not is_gen_only:
             max_num_tokens = self.args.max_num_tokens
-            if max_num_tokens and prompt_len / self.args.parallel_config.cp_size > max_num_tokens:
+            parallel = self.args.parallel_config
+            cp_size = parallel.cp_size
+            if (cp_size > 1 and parallel.cp_config is not None
+                    and parallel.cp_config.cp_type == CpType.ULYSSES):
+                cp_size = 1
+            if max_num_tokens and prompt_len > max_num_tokens * cp_size:
                 raise RequestError(
-                    f"The prompt length ({prompt_len/self.args.parallel_config.cp_size}) should not exceed "
+                    f"The prompt length ({prompt_len / cp_size}) should not exceed "
                     f"max_num_tokens ({max_num_tokens})")
         self._check_one_model_speculative_sampling(sampling_params)
 
@@ -2257,33 +2246,48 @@ class BaseLLM:
                       output_dir: Optional[str] = None,
                       num_steps: Optional[int] = None,
                       start_step: int = 0,
-                      activities: Optional[List[str]] = None) -> None:
+                      activities: Optional[List[str]] = None,
+                      *,
+                      with_stack: bool = False,
+                      record_shapes: bool = True,
+                      profile_memory: bool = False,
+                      profile_prefix: Optional[str] = None) -> None:
         """Start iteration-scoped profiling of the backend engine.
 
         Mirrors the ``TLLM_PROFILE_START_STOP`` / ``TLLM_TORCH_PROFILE_TRACE``
         environment-variable behaviour but can be triggered at runtime (for
         example via the ``trtllm-serve`` ``/start_profile`` HTTP endpoint).
 
-        See ``PyExecutor.start_profile`` for full argument semantics.
-
         Args:
-            output_dir (str, optional): Directory where chrome traces are
-                written. If ``None``, falls back to the
+            output_dir (str, optional): Directory where chrome traces
+                are written on every rank (also accepts ``os.PathLike`` at
+                runtime). If ``None``, falls back to the
                 ``TLLM_TORCH_PROFILER_DIR`` environment variable and finally
-                to a temporary directory. Defaults to None.
+                to a temporary directory created by rank 0 (peers reuse it
+                when accessible and safe, or fall back to a local temporary
+                directory). For a multi-node job, pass a shared directory
+                visible to all ranks.
             num_steps (int, optional): Number of engine iterations to
                 capture. When set, the engine stops the window automatically
                 and ``stop_profile`` does not need to be called. When
                 ``None``, profiling runs until ``stop_profile`` is called.
                 Defaults to None.
-            start_step (int): Additional iterations to skip before profiling actually begins, relative to the current iteration counter. Defaults to 0.
-            activities (List[str], optional): Subset of
-                ``["CPU", "GPU", "CUDA_PROFILER"]`` selecting which profiler
-                activities to record. When ``CUDA_PROFILER`` is the only
-                entry, ``torch.profiler`` is not started so only
-                ``cudaProfilerStart``/``cudaProfilerStop`` brackets run,
-                which is suitable for nsys capture. Defaults to None, which
-                resolves to ``["CPU", "GPU"]``.
+            start_step (int): Iterations to skip before profiling. Defaults to 0.
+            activities (List[str], optional): Case-insensitive activity names
+                from CPU, GPU (alias CUDA), XPU, MEM, and CUDA_PROFILER.
+                Defaults to CPU and GPU. Mixed XPU/non-XPU rank groups are
+                unsupported. MEM enables memory profiling and selects CPU and
+                GPU if no torch activity is specified. CUDA_PROFILER by itself
+                uses only CUDA profiler start and stop markers for capture
+                tools such as Nsight Systems.
+            with_stack (bool): Record source stack traces. Defaults to False.
+            record_shapes (bool): Record operator input shapes. Defaults to True.
+            profile_memory (bool): Track tensor memory allocations. Defaults to False.
+                Requires a torch activity or MEM.
+            profile_prefix (str, optional): Prefix for each trace filename.
+                Must be non-empty and contain no path separators, ``..``, or NUL bytes.
+                The trace basename must fit within 240 UTF-8 bytes and the
+                target filesystem's ``NAME_MAX``.
         """
         if not hasattr(self, "_executor") or self._executor is None:
             raise RuntimeError(
@@ -2291,11 +2295,22 @@ class BaseLLM:
         return self._executor.start_profile(output_dir=output_dir,
                                             num_steps=num_steps,
                                             start_step=start_step,
-                                            activities=activities)
+                                            activities=activities,
+                                            with_stack=with_stack,
+                                            record_shapes=record_shapes,
+                                            profile_memory=profile_memory,
+                                            profile_prefix=profile_prefix)
 
     @set_api_status("prototype")
     def stop_profile(self) -> None:
-        """Stop any in-progress runtime profiling."""
+        """Cancel a scheduled profile or stop an active profile and flush its traces.
+
+        For runtime windows, waits for all ranks to finish flushing and raises
+        on timeout or export failure. For environment-var driven windows
+        (``TLLM_PROFILE_START_STOP``), broadcasts the stop to all ranks and
+        waits for rank 0's local window to finish (peer env windows stop at the
+        same iteration without being awaited).
+        """
         if not hasattr(self, "_executor") or self._executor is None:
             raise RuntimeError(
                 "LLM executor is not initialized; cannot stop profiling.")
@@ -2771,7 +2786,9 @@ class _TorchLLM(BaseLLM):
         # Create the standard executor for generate()/generate_async()
         # TODO: revisit gather_context_logits
         return_logits = self.args.gather_generation_logits
-        remote_kwargs: dict[str, tuple[int, ...]] = {}
+        remote_kwargs: dict[str, tuple[int, ...] | str] = {}
+        if self._unresolved_tokenizer is not None:
+            remote_kwargs["unresolved_tokenizer"] = self._unresolved_tokenizer
         if self._is_remote_engine_frontend and self._generation_config is not None:
             eos = self._generation_config.eos_token_id
             if eos is not None:

@@ -1172,6 +1172,66 @@ def test_forward_scratch_is_released_with_runner(monkeypatch: pytest.MonkeyPatch
     assert not runner.forward_scratch_buffers.buffers
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("runner_kind", ["decoder", "encoder"])
+def test_runner_clear_skips_release_lock_when_finalizing(
+    runner_kind: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import contextlib
+
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+
+    lock_events: list[str] = []
+    guard_held_during_clear: list[bool] = []
+
+    class _TrackingLock:
+        def __init__(self) -> None:
+            self.held = False
+
+        def __enter__(self) -> None:
+            self.held = True
+            lock_events.append("enter")
+
+        def __exit__(self, *args: object) -> None:
+            self.held = False
+            lock_events.append("exit")
+
+    class _ObservedDict(dict):
+        def clear(self) -> None:
+            guard_held_during_clear.append(tracker.held)
+            super().clear()
+
+    if runner_kind == "decoder":
+        runner = _empty_runner()
+        runner.reset_padding_dummies = lambda: None
+    else:
+        runner = _feature_encoder_runner([1])
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+
+    # Normal teardown: both runners must hold release_guard() while clearing graph_metadata.
+    tracker = _TrackingLock()
+    runner.graph_metadata = _ObservedDict({0: {"attn_metadata": object()}})
+    monkeypatch.setattr(
+        mbu.release_guard, "__defaults__", (lambda: False, contextlib.nullcontext())
+    )
+    monkeypatch.setattr(mbu, "_release_lock", tracker)
+    runner.clear(release_nccl_window_owners=False)
+    assert lock_events == ["enter", "exit"]
+    assert guard_held_during_clear == [True]
+
+    # Finalizing teardown: both runners must bypass _release_lock.
+    class _MustNotAcquire:
+        def __enter__(self) -> None:
+            raise AssertionError("_release_lock acquired while finalizing")
+
+        def __exit__(self, *args: object) -> None:
+            raise AssertionError("_release_lock released while finalizing")
+
+    monkeypatch.setattr(mbu.release_guard, "__defaults__", (lambda: True, contextlib.nullcontext()))
+    monkeypatch.setattr(mbu, "_release_lock", _MustNotAcquire())
+    runner.clear(release_nccl_window_owners=False)
+
+
 class KvRegimeGraphKeyTestCase(unittest.TestCase):
     """Decode graphs keyed by the KV regime of the step's longest live KV (FP4 MLA dispatcher)."""
 

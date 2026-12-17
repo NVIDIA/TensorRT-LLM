@@ -63,7 +63,7 @@ from tensorrt_llm.logger import logger
 
 from .capability import nvml_process_usage
 from .providers import collect_all
-from .schema import GIB, Group, Placement, signed_gib
+from .schema import GIB, Category, Group, Placement, signed_gib
 from .settings import OFF, full_mode, mode
 
 __all__ = [
@@ -80,6 +80,7 @@ __all__ = [
     "StartupReport",
     "advice_for_stage",
     "baseline",
+    "baseline_runtime_claimed",
     "baseline_sites",
     "clear",
     "failed_stage",
@@ -255,6 +256,10 @@ _baseline: dict[Group, int | None] | None = None
 #: Per-site untagged PyTorch bytes present when the warmup baseline was taken,
 #: so serving-time growth suggestions rank sites by post-warmup growth.
 _baseline_sites: dict[str, int] | None = None
+#: Bytes in runtime-claimed buffer/workspace categories at the warmup baseline,
+#: so post-warmup buffer regrowth moved out of unattributed is subtracted from
+#: the profiled forward-pass activation allowance.
+_baseline_runtime_claimed: dict[Category, int] | None = None
 
 
 #: Nesting depth of :func:`recording_paused`; writers are no-ops while positive.
@@ -443,11 +448,16 @@ def record_stage(
     return sample
 
 
-def record_baseline(sizes: dict[Group, int | None], sites: dict[str, int] | None = None) -> None:
-    """Keep the group totals and per-site untagged sizes when startup completed."""
-    global _baseline, _baseline_sites
+def record_baseline(
+    sizes: dict[Group, int | None],
+    sites: dict[str, int] | None = None,
+    runtime_claimed: dict[Category, int] | None = None,
+) -> None:
+    """Keep the group totals, per-site untagged sizes, and runtime-claimed sizes at startup end."""
+    global _baseline, _baseline_sites, _baseline_runtime_claimed
     _baseline = dict(sizes)
     _baseline_sites = dict(sites) if sites else {}
+    _baseline_runtime_claimed = dict(runtime_claimed) if runtime_claimed is not None else {}
 
 
 def baseline() -> dict[Group, int | None] | None:
@@ -458,6 +468,11 @@ def baseline() -> dict[Group, int | None] | None:
 def baseline_sites() -> dict[str, int] | None:
     """Per-site untagged bytes at the warmup baseline, or ``None`` before that."""
     return _baseline_sites
+
+
+def baseline_runtime_claimed() -> dict[Category, int] | None:
+    """Runtime-claimed buffer/workspace bytes at the warmup baseline, or ``None`` before that."""
+    return _baseline_runtime_claimed
 
 
 def record_memory_plan(
@@ -494,6 +509,7 @@ def advice_for_stage(stage: str) -> str | None:
 def clear() -> None:
     """Forget everything recorded, the baseline included; called as each executor's startup begins."""
     global _sizing, _failed, _plan, _first, _active_stage, _baseline, _baseline_sites
+    global _baseline_runtime_claimed
     _stages.clear()
     _regions.clear()
     _open_regions.clear()
@@ -505,6 +521,7 @@ def clear() -> None:
     _advice.clear()
     _baseline = None
     _baseline_sites = None
+    _baseline_runtime_claimed = None
     _sizing = False
 
 

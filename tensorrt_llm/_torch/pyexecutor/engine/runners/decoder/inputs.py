@@ -1040,10 +1040,6 @@ class DecoderInputPreparer:
             attn_metadata.num_chunked_ctx_requests = 0
             attn_metadata.kv_cache_params = kv_cache_params
             attn_metadata.kv_cache_manager = kv_cache_manager
-            if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-                attn_metadata.mamba_chunk_size = (
-                    self.model.model_config.pretrained_config.chunk_size
-                )
             with nvtx_range("steady_gen_metadata_prepare"):
                 attn_metadata.prepare()
 
@@ -1241,8 +1237,6 @@ class DecoderInputPreparer:
             use_full_generation_page_table=record.use_full_generation_page_table,
         )
         attn_metadata.kv_cache_manager = kv_cache_manager
-        if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-            attn_metadata.mamba_chunk_size = self.model.model_config.pretrained_config.chunk_size
         if steady_mtp.steady_decode_prepare:
             prepare_context_replay = getattr(attn_metadata, "prepare_context_replay", None)
             if prepare_context_replay is not None:
@@ -2184,7 +2178,11 @@ class DecoderInputPreparer:
                 # no need to copy the token ids.
                 if not (request.is_attention_dp_dummy or request.is_cuda_graph_dummy):
                     if is_promoted_context:
-                        input_ids.append(request.get_tokens(0)[request.context_current_position])
+                        input_ids.append(
+                            request.get_token(0, request.context_current_position)
+                            if isinstance(request, LlmRequest)
+                            else request.get_tokens(0)[request.context_current_position]
+                        )
                     else:
                         input_ids.append(request.get_last_tokens(0))
                     submitted_draft_tokens = (
@@ -2449,6 +2447,7 @@ class DecoderInputPreparer:
         _has_any_multimodal_request = any(
             r.py_multimodal_data is not None for r in generation_requests
         )
+        beam_width = 1
         if _n_gen > 0:
             # The whole batch is laid out with request 0's beam width: every
             # generation request contributes exactly this many rows to
@@ -2499,7 +2498,11 @@ class DecoderInputPreparer:
                 request_ids.append(request.py_request_id)
                 is_promoted_context = request.py_request_id in promoted_context_request_ids
                 if is_promoted_context:
-                    input_ids.append(request.get_tokens(0)[request.context_current_position])
+                    input_ids.append(
+                        request.get_token(0, request.context_current_position)
+                        if isinstance(request, LlmRequest)
+                        else request.get_tokens(0)[request.context_current_position]
+                    )
                     past_seen_token_num = request.context_current_position
                     request_has_previous_tensor = False
                 # The request has no previous tensor:
@@ -2587,6 +2590,7 @@ class DecoderInputPreparer:
                             and mrope_position_delta.device == mrope_position_buffer.device
                             and mrope_position_delta.dtype == mrope_position_buffer.dtype
                         )
+                        gen_mrope_position_ids = None
                         if not can_batch_mrope:
                             gen_mrope_position_ids = (
                                 past_seen_token_num + mrope_position_delta
@@ -2614,7 +2618,8 @@ class DecoderInputPreparer:
                         for beam in range(beam_width):
                             # Locate this beam's single token in the flat array.
                             token_start = len(position_ids) - beam_width + beam
-                            if can_batch_mrope and batched_mrope_generation_updates is not None:
+                            if gen_mrope_position_ids is None:
+                                assert batched_mrope_generation_updates is not None
                                 batched_mrope_generation_updates.append(
                                     (token_start, past_seen_token_num, mrope_position_delta)
                                 )
@@ -3268,8 +3273,6 @@ class DecoderInputPreparer:
                 host, scheduled_requests, kv_cache_manager, attn_metadata
             )
 
-        if hasattr(self.model.model_config.pretrained_config, "chunk_size"):
-            attn_metadata.mamba_chunk_size = self.model.model_config.pretrained_config.chunk_size
         # Some sparse backends (RocketKV) clamp
         # kv_cache_params.num_cached_tokens_per_seq in place during prepare(),
         # and KVCacheParams holds the list by reference. Snapshot the true

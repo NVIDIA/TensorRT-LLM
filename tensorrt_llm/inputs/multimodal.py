@@ -1414,17 +1414,34 @@ def select_multimodal_inputs(
     ]
 
 
-def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
-    """Check every modality before loading media or merging overrides."""
+def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
+                              *,
+                              from_server: bool = False) -> None:
+    """Check every modality before loading media or merging overrides.
+
+    Only the server's own configuration (`from_server`) can set
+    `video.enable_fast_seek`: the operator decides whether the inputs are
+    trusted enough to seek, not a request or a model's input processor.
+    """
     if not isinstance(media_io_kwargs, _Mapping):
         return
     for modality, options in media_io_kwargs.items():
         if isinstance(options, _Mapping):
-            for key in ("format", "device"):
+            for key in ("format", "device", "select_video_frames",
+                        "decoded_memory_reserver"):
                 if key in options:
                     raise ValueError(
                         f"media_io_kwargs.{modality}.{key} is unsupported. "
-                        "Remove this key to use the default media representation."
+                        "Remove this key.")
+            if modality == "video" and "enable_fast_seek" in options:
+                if not from_server:
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek can only be set "
+                        "by the server's --media_io_kwargs, not by a request or "
+                        "a model's input processor. Remove this key.")
+                if not isinstance(options["enable_fast_seek"], bool):
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek must be a boolean."
                     )
 
 
@@ -1433,7 +1450,7 @@ class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
 
     def __post_init__(self) -> None:
-        _validate_media_io_kwargs(self.media_io_kwargs)
+        _validate_media_io_kwargs(self.media_io_kwargs, from_server=True)
 
 
 def _update_hash(hasher, item: object) -> None:
@@ -1611,6 +1628,7 @@ def find_mm_token_lengths(
 
     mm_video_dict = (multimodal_data or {}).get("video") or {}
     video_grid_thw = mm_video_dict.get("video_grid_thw")
+    video_frame_counts = mm_video_dict.get("num_frames")
     if video_grid_thw is not None:
         video_grid_thw = torch.as_tensor(video_grid_thw)
         assert video_grid_thw.device.type == "cpu", (
@@ -1673,6 +1691,10 @@ def find_mm_token_lengths(
                     call_kwargs["video_grid_thw"] = (
                         video_grid_thw_for_items if len(items) == 1 else
                         video_grid_thw_for_items[idx:idx + 1])
+                elif isinstance(
+                        video_frame_counts,
+                    (list, tuple)) and len(video_frame_counts) == len(items):
+                    call_kwargs["num_frames"] = video_frame_counts[idx]
                 num_tokens = input_processor.get_num_tokens_per_video(
                     **call_kwargs)
                 modality_token_lengths.append(num_tokens)
