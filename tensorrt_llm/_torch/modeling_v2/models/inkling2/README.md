@@ -54,12 +54,13 @@ The released checkpoint on one GB300 tray: attention TP4 (12 query and 2 KV head
 (96 experts per rank), BF16 KV cache, text and images (the ViT replicated on every rank). Every step
 may run under the overlap scheduler, and prefill may be chunked. Decode steps run under CUDA graphs
 when those are on. So does a final one-token context (a one-token prompt or last chunk), which the
-engine runs as a decode row. Other steps that compute prompt tokens run eagerly. KV cache block
-reuse, beam search and speculative decoding are not supported, and `max_seq_len` is at most 262144.
-The target's model defaults turn block reuse off and set `max_seq_len` to 262144 where the
-deployment leaves them unset, and the target declares block reuse unsupported (`KvCacheBlockReuse`).
-Routing admits any `SM103` GPU, B300 too, though only GB300 was validated, and refuses any other
-deployment, saying which condition failed.
+engine runs as a decode row. Other steps that compute prompt tokens run eagerly. With KV cache block
+reuse, a request resumes from the convolution windows saved at the snapshot points of an earlier
+prompt (`kv_cache_config.mamba_state_config`). Beam search and speculative decoding are not
+supported, and `max_seq_len` is at most 262144. The target's model defaults turn block reuse off and
+set `max_seq_len` to 262144 where the deployment leaves them unset. Routing admits any `SM103` GPU,
+B300 too, though only GB300 was validated, and refuses any other deployment, saying which condition
+failed.
 
 ```python
 from tensorrt_llm import LLM, SamplingParams

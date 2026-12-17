@@ -26,14 +26,14 @@ the tokenizer's 200058 entries (the padded rows are set to -inf).
 
 The KV cache (`Inkling2KVCacheManager`, `cache.py`) is the engine's `MambaHybridCacheManagerV2`:
 BF16 attention pages (2 KV heads of 128 per rank, a 1024-token window on the 40 sliding layers),
-and each request's short-convolution windows as recurrent state. A context may arrive in chunks:
-a chunk's requests have cached tokens, so the step reads their convolution windows and the KV
-pages the previous chunk left, as a decode step does. A decode step plans on the device, from the
-engine's KV lengths and the manager's step buffers, so the engine may capture it in a CUDA graph.
-The engine runs a final one-token context (a one-token prompt or last chunk) as a decode row, which
-a graph may replay too. Any other step with context requests runs eagerly. Every step may run
-under the overlap scheduler. The target serves no KV cache block reuse
-(`KvCacheBlockReuse.unsupported`), and routing refuses speculative decoding.
+and each request's short-convolution windows as recurrent state. A context may arrive in chunks,
+or after a prefix the KV cache reuses: such a step's requests have cached tokens, so it reads
+their convolution windows and the KV pages before them, as a decode step does. A decode step
+plans on the device, from the engine's KV lengths and the manager's step buffers, so the engine
+may capture it in a CUDA graph. The engine runs a final one-token context (a one-token prompt or
+last chunk) as a decode row, which a graph may replay too. Any other step with context requests
+runs eagerly. Every step may run under the overlap scheduler. Routing refuses speculative
+decoding.
 
 Images: the shell runs the vision tower (`vision.py`) on a step's images before the decoder, and
 the core writes its rows over the normalized embeddings of their placeholder tokens, before the
@@ -50,7 +50,6 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._features import KvCacheBlockReuse
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
@@ -397,7 +396,6 @@ class Inkling2SmallCore(DecoderModel):
         return inkling2_residual_mix(blocks, partial, w.final_query, self._final_norms, self.eps)[0]
 
 
-@KvCacheBlockReuse.unsupported()
 class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
     DecoderModelForCausalLM[Inkling2SmallCore, PretrainedConfig]
 ):
@@ -433,8 +431,9 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
     @classmethod
     def get_model_defaults(cls, llm_args: TorchLlmArgs) -> dict:
         # For a deployment that leaves them unset:
-        # - no block reuse, which the target does not serve: a reused prefix would come without its
-        #   convolution windows;
+        # - block reuse off, since it is opt-in: with it on, the cache manager also keeps the
+        #   convolution windows at the snapshot points (`kv_cache_config.mamba_state_config`) and
+        #   their partial attention pages, a cost only workloads with shared prefixes pay back;
         # - a `max_seq_len` of `MAX_SEQ_LEN`, the longest context routing admits. An explicit
         #   `None` keeps this default out; `infer_max_seq_len` then caps the inferred length.
         return {"kv_cache_config": {"enable_block_reuse": False}, "max_seq_len": MAX_SEQ_LEN}

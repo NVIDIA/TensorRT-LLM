@@ -12,13 +12,13 @@ layers over the release's 40-pixel tiles, and its image placeholder is token `IM
 trained checkpoint has, so that a forward stays finite.
 
 `SmallModel` builds the target's shell at TP1/EP1 on the current GPU, loads such a checkpoint
-through the target's own `load_weights`, and keeps an `Inkling2KVCacheManager` beside it.
-`prefill` computes a prompt in the chunks given and `decode` one given token, each through an
-`LlmRequest`, the manager's context and generation calls and `TrtllmAttentionMetadata`, in the
-order the executor makes them without the overlap scheduler. A prompt with images comes with
-their tiles (`images`), which each chunk hands the shell as the executor would: the request's
-payload with its rows before and in the chunk, and the chunk's placeholder rows. Nothing is
-sampled: the caller gives the tokens.
+through the target's own `load_weights`, and keeps an `Inkling2KVCacheManager` beside it, with
+block reuse if asked. `prefill` computes a prompt in the chunks given and `decode` one given
+token, each through an `LlmRequest`, the manager's context and generation calls and
+`TrtllmAttentionMetadata`, in the order the executor makes them without the overlap scheduler. A
+prompt with images comes with their tiles (`images`), which each chunk hands the shell as the
+executor would: the request's payload with its rows before and in the chunk, and the chunk's
+placeholder rows. Nothing is sampled: the caller gives the tokens.
 
 `assert_logits_agree` compares the logits of the same tokens computed through steps of other
 sizes, which round differently, by statistics that rounding barely moves (`logit_statistics`).
@@ -57,13 +57,14 @@ from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_1
     cache,
     modeling,
 )
+from tensorrt_llm._torch.modeling_v2.models.inkling2.inputs import image_grid, image_tiles
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.bindings import DataType
 from tensorrt_llm.bindings.executor import SamplingConfig
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MambaStateConfig
 from tensorrt_llm.mapping import Mapping
 
 WINDOW = SMALL_TEXT["sliding_window_size"]
@@ -111,6 +112,33 @@ def assert_logits_agree(actual: torch.Tensor, expected: torch.Tensor) -> None:
     assert agreement >= MIN_AGREEMENT, f"most likely tokens agree for {agreement:.1%}"
 
 
+def random_images(sizes: Sequence[tuple[int, int]], seed: int) -> dict:
+    """Random images of the given (height, width) pixels, as the input processor's payload."""
+    g = torch.Generator().manual_seed(seed)
+    tiles, grids = [], []
+    for height, width in sizes:
+        rgb = torch.randint(0, 256, (3, height, width), generator=g, dtype=torch.uint8)
+        tiles.append(image_tiles(rgb))
+        grids.append([1, *image_grid(height, width)])
+    return {
+        "pixel_values": torch.cat(tiles).cuda(),
+        "image_grid_thw": torch.tensor(grids, dtype=torch.int64),
+    }
+
+
+def placeholder_runs(prompt: Sequence[int]) -> list[tuple[int, int]]:
+    """The `(start, length)` of each run of `IMAGE_ID` in the prompt: one run per image."""
+    runs: list[tuple[int, int]] = []
+    for position, token in enumerate(prompt):
+        if token != IMAGE_ID:
+            continue
+        if runs and sum(runs[-1]) == position:
+            runs[-1] = (runs[-1][0], runs[-1][1] + 1)
+        else:
+            runs.append((position, 1))
+    return runs
+
+
 def small_config(directory: str) -> Inkling2Config:
     """The small geometry's config, as loaded from a checkpoint in `directory`."""
     config = Inkling2Config(
@@ -124,20 +152,23 @@ def small_config(directory: str) -> Inkling2Config:
 def small_manager(
     config: Inkling2Config,
     mapping: Mapping,
+    block_reuse: bool = False,
     *,
     disable_overlap_scheduler: bool = True,
     is_disagg: bool = False,
 ) -> cache.Inkling2KVCacheManager:
     """The target's KV cache manager for the small geometry, built as the engine builds it: the
-    attention layers' geometry and their windows. The engine also tells it whether the overlap
-    scheduler runs and whether the server is disaggregated."""
+    attention layers' geometry and their windows. With `block_reuse`, a request's prompt is saved
+    for reuse up to its end, the convolution windows with it. The engine also tells the manager
+    whether the overlap scheduler runs and whether the server is disaggregated."""
     dims = InklingDims.from_config(config.text_config)
     windows = [MAX_SEQ_LEN if dims.is_global(layer) else WINDOW for layer in range(dims.num_layers)]
     return cache.Inkling2KVCacheManager(
         KvCacheConfig(
             max_tokens=MAX_BATCH_SIZE * MAX_SEQ_LEN,
             max_attention_window=windows,
-            enable_block_reuse=False,
+            enable_block_reuse=block_reuse,
+            mamba_state_config=MambaStateConfig(additional_snapshot_offsets_from_end=[0]),
             enable_swa_scratch_reuse=False,
             host_cache_size=0,
         ),
@@ -164,7 +195,7 @@ class SmallModel:
 
     _request_ids = itertools.count(1)
 
-    def __init__(self, seed: int = 0):
+    def __init__(self, seed: int = 0, block_reuse: bool = False):
         self._dir = tempfile.TemporaryDirectory(prefix="inkling2-small-")
         with open(os.path.join(self._dir.name, "hf_quant_config.json"), "w") as f:
             json.dump(small_quant_config(), f)
@@ -186,7 +217,7 @@ class SmallModel:
         )
         self.model.post_load_weights()
         self.model.eval()
-        self.manager = small_manager(config, self.mapping)
+        self.manager = small_manager(config, self.mapping, block_reuse)
 
     def __enter__(self) -> "SmallModel":
         return self
@@ -201,7 +232,24 @@ class SmallModel:
 
     # ------------------------------------------------------------------ requests
 
-    def new_request(self, prompt: Sequence[int], max_new_tokens: int = 16) -> LlmRequest:
+    def new_request(
+        self,
+        prompt: Sequence[int],
+        max_new_tokens: int = 16,
+        image_hashes: Optional[Sequence[Sequence[int]]] = None,
+    ) -> LlmRequest:
+        """A request for `prompt`. `image_hashes` holds the content hash of each image of the
+        prompt, in order, as the input processor gives it (8 int32). Block reuse keys an image's
+        placeholders by its hash."""
+        multimodal = {}
+        if image_hashes is not None:
+            runs = placeholder_runs(prompt)
+            assert len(runs) == len(image_hashes), (runs, len(image_hashes))
+            multimodal = dict(
+                multimodal_hashes=[list(image_hash) for image_hash in image_hashes],
+                multimodal_positions=[start for start, _ in runs],
+                multimodal_lengths=[length for _, length in runs],
+            )
         return LlmRequest(
             request_id=next(self._request_ids),
             max_new_tokens=max_new_tokens,
@@ -210,6 +258,7 @@ class SmallModel:
             is_streaming=False,
             end_id=None,
             exclude_input_from_output=True,
+            **multimodal,
         )
 
     def conv_slot(self, request: LlmRequest) -> int:
@@ -229,12 +278,21 @@ class SmallModel:
         between_chunks: Optional[Callable[[LlmRequest], None]] = None,
         images: Optional[dict] = None,
     ) -> torch.Tensor:
-        """Compute the request's prompt in chunks of the given sizes; every prompt token's logits
-        `[P, vocab]` fp32. `between_chunks` runs after every chunk but the last. `images` is the
-        input processor's payload for the prompt's `IMAGE_ID` placeholders (`pixel_values` on the
-        device, `image_grid_thw` on the host)."""
+        """Compute the request's prompt in chunks of the given sizes; the logits `[P, vocab]` fp32
+        of every prompt token it computes. With block reuse, the request starts after the prefix
+        the manager reuses (`request.context_current_position`), and the chunks cover the rest of
+        the prompt. `between_chunks` runs after every chunk but the last. `images` is the input
+        processor's payload for the prompt's `IMAGE_ID` placeholders (`pixel_values` on the device,
+        `image_grid_thw` on the host)."""
         prompt = request.get_tokens(0)
-        assert sum(chunks) == len(prompt), (chunks, len(prompt))
+        if request.context_current_position == 0:
+            # As the executor's scheduler pass, before the first chunk.
+            self.manager.prepare_expect_snapshot_points([request])
+            request.context_chunk_size = chunks[0]
+            admitted = self.manager.prepare_context(request)
+            assert admitted, "the manager refused the request"
+        reused = request.context_current_position
+        assert reused + sum(chunks) == len(prompt), (reused, chunks, len(prompt))
         placeholders = [i for i, token in enumerate(prompt) if token == IMAGE_ID]
         logits = []
         for n in chunks:
@@ -245,9 +303,6 @@ class SmallModel:
             else:
                 batch.context_requests_chunking = [request]
             request.context_chunk_size = n
-            if begin == 0:
-                admitted = self.manager.prepare_context(request)
-                assert admitted, "the manager refused the request"
             resized = self.manager.resize_context(request, n)
             assert resized, "no KV cache capacity for the chunk"
             self.manager.prepare_resources(batch)

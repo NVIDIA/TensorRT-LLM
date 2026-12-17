@@ -15,7 +15,9 @@ KV cache, and its slot is its row in every layer's windows. The slots are sized 
 the attention pages: one for every request the KV cache's index pool admits (`resident_requests`)
 and one for every reserved dummy.
 
-The windows are not part of the KV cache's prefix reuse, so block reuse must be off.
+Under block reuse the base manager saves a request's windows at its snapshot points
+(`kv_cache_config.mamba_state_config`), as any recurrent state: a reused prefix ends at one, and the
+request goes on from the windows saved there.
 
 The forward reads each step's rows from buffers at fixed addresses, which a captured CUDA graph
 keeps. `step_slots` holds each row's slot. `step_tables` holds each row's page table per window
@@ -39,6 +41,10 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import _max_adm
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaHybridCacheManagerV2,
     _get_num_cuda_graph_padding_dummy_slots,
+    _mamba_snapshot_rule_counts,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    _mamba_regular_snapshot_interval,
 )
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
@@ -115,8 +121,7 @@ class Inkling2KVCacheManager(MambaHybridCacheManagerV2):
     """The KV cache plus each request's short-convolution windows, for every rank-local layer.
 
     The engine builds it as it builds `KVCacheManagerV2`, from the attention layers' geometry;
-    the manager adds the layers' recurrent twins. Block reuse is refused: a reused prefix would
-    come without the convolution windows of the tokens it covers.
+    the manager adds the layers' recurrent twins.
     """
 
     #: A twin's slots are addressed through its keys' windows.
@@ -137,12 +142,6 @@ class Inkling2KVCacheManager(MambaHybridCacheManagerV2):
         layer_mask: Optional[Sequence[bool]] = None,
         **kwargs,
     ):
-        if kv_cache_config.enable_block_reuse:
-            raise ValueError(
-                "Inkling2KVCacheManager does not support KV cache block reuse: a reused prefix "
-                "comes without its short-convolution windows. Set "
-                "kv_cache_config.enable_block_reuse to false."
-            )
         dims = InklingDims.from_config(text_config_of(pretrained_config))
         if num_layers != dims.num_layers or layer_mask is not None:
             raise ValueError(
@@ -194,31 +193,52 @@ class Inkling2KVCacheManager(MambaHybridCacheManagerV2):
 
     @classmethod
     def get_cache_size_per_token(
-        cls, model_config, mapping, *, max_batch_size: int, kv_cache_config, **kwargs
+        cls,
+        model_config,
+        mapping,
+        *,
+        max_batch_size: int,
+        kv_cache_config,
+        tokens_per_block: int,
+        max_seq_len: Optional[int] = None,
+        **kwargs,
     ):
-        """The attention pages' (bytes per token, fixed bytes), plus every slot the manager
-        holds windows in as fixed bytes: one per resident request (`resident_requests`) and
-        reserved dummy."""
+        """The attention pages' (bytes per token, fixed bytes), plus the windows, costed as
+        `MambaHybridCacheManagerV2` costs recurrent state: a slot per resident request
+        (`resident_requests`) and reserved dummy and, under block reuse, a slot per snapshot the
+        policy places (`kv_cache_config.mamba_state_config`) and a partial attention page per
+        resident request."""
         slope, fixed = super(MambaHybridCacheManagerV2, cls).get_cache_size_per_token(
             model_config,
             mapping,
             max_batch_size=max_batch_size,
             kv_cache_config=kv_cache_config,
+            tokens_per_block=tokens_per_block,
+            max_seq_len=max_seq_len,
             **kwargs,
         )
         dims = InklingDims.from_config(text_config_of(model_config.pretrained_config))
-        slots = (
-            resident_requests(
-                max_batch_size,
-                mapping,
-                is_disagg=bool(kwargs.get("is_disagg", False)),
-                disable_overlap_scheduler=bool(kwargs.get("disable_overlap_scheduler", False)),
-                gen_preemption_headroom=int(kwargs.get("gen_preemption_headroom", 0)),
-            )
-            + _get_num_cuda_graph_padding_dummy_slots(kwargs.get("spec_config"), max_batch_size)
-            + int(mapping.enable_attention_dp)
+        per_slot = window_bytes_per_slot(dims, mapping.tp_size)
+        resident = resident_requests(
+            max_batch_size,
+            mapping,
+            is_disagg=bool(kwargs.get("is_disagg", False)),
+            disable_overlap_scheduler=bool(kwargs.get("disable_overlap_scheduler", False)),
+            gen_preemption_headroom=int(kwargs.get("gen_preemption_headroom", 0)),
         )
-        return slope, fixed + slots * window_bytes_per_slot(dims, mapping.tp_size)
+        reserved = _get_num_cuda_graph_padding_dummy_slots(
+            kwargs.get("spec_config"), max_batch_size
+        ) + int(mapping.enable_attention_dp)
+        # Snapshots at fixed points: per resident request, one slot for each.
+        fixed_rules, _ = _mamba_snapshot_rule_counts(kv_cache_config, max_seq_len, tokens_per_block)
+        # Periodic snapshots: one slot every `interval` tokens.
+        interval = _mamba_regular_snapshot_interval(kv_cache_config, max_seq_len)
+        fixed += (resident * (1 + fixed_rules) + reserved) * per_slot
+        if fixed_rules or interval is not None:
+            fixed += resident * slope * tokens_per_block
+        if interval is not None:
+            slope += -(-per_slot // interval)
+        return slope, fixed
 
     def _max_resident_sequences(self) -> int:
         """Every sequence the index pool admits holds a slot of windows (`resident_requests`).
