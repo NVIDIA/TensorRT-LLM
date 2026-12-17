@@ -978,6 +978,9 @@ def plp_prepare(
     straight into the slots the kernel reads (`packed_kv`, `kv_bound`), and `k4`, `k_sf` and
     `v4` are one-byte placeholders. Without `packed` they stay in key order instead (`k4`,
     `k_sf`, `v4` and `key_gap`, as from `plp_produce`), for `plp_repack`.
+
+    A batch of more than one entry needs S_q x H_q to be a multiple of 4; another batch raises
+    NotImplementedError.
     """
     _check_cute_runtime_available()
     view = _Views()
@@ -992,6 +995,13 @@ def plp_prepare(
     for name, tensor in (("q", q), ("k", k), ("v", v)):
         if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
             raise ValueError(f"{name} must be a contiguous BF16 tensor.")
+    # The kernels take the multipliers of one batch entry, one FP32 per query and head, at a
+    # 16-byte aligned address.
+    if batch > 1 and num_queries * heads_q % 4 != 0:
+        raise NotImplementedError(
+            f"NVFP4 PLP attention with a batch of {batch} needs queries x query heads to be a "
+            f"multiple of 4, got {num_queries} x {heads_q}."
+        )
     group = heads_q // heads_k
     device = q.device
     keys_padded = num_keys + -num_keys % TILE
@@ -1324,5 +1334,6 @@ def cute_dsl_fmha_plp_nvfp4_fwd(
 ) -> None:
     """Full attention of q [B, S_q, H, 128] over k, v [B, S_k, H_kv, 128] into out (the shape of
     q), all contiguous BF16 on one CUDA device, with Q and K stored as pairs of NVFP4 blocks and
-    V as E4M3; query head h reads K/V head h // (H / H_kv)."""
+    V as E4M3; query head h reads K/V head h // (H / H_kv). With B > 1, S_q x H is a multiple
+    of 4; another batch raises NotImplementedError."""
     cute_dsl_fmha_plp_fwd(plp_prepare(q, k, v), out)

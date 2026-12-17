@@ -122,8 +122,8 @@ ERROR_BOUNDS = {
 }
 
 
-# The GPU preparation takes the second and later batch entries only when queries x query heads
-# is a multiple of four: (3, 257, 129, 6, 2) runs here as one batch entry.
+# A batch of more than one entry needs queries x query heads to be a multiple of four:
+# (3, 257, 129, 6, 2) runs here as one batch entry.
 ACCURACY_SHAPES = [
     (1, *shape[1:]) if shape == (3, 257, 129, 6, 2) else shape for shape in KERNEL_SHAPES
 ]
@@ -139,6 +139,21 @@ def test_kernel_matches_fp32_shapes(shape) -> None:
 def test_kernel_matches_fp32_inputs(kind) -> None:
     _require_blackwell()
     assert _error(kind, (2, 300, 520, 4, 2)) <= ERROR_BOUNDS[kind]
+
+
+@pytest.mark.parametrize("shape", [(3, 257, 129, 6, 2), (2, 255, 129, 2, 1), (2, 130, 129, 3, 1)])
+def test_refuses_a_batch_of_rows_not_a_multiple_of_four(shape) -> None:
+    """A batch of more than one entry whose queries x query heads is not a multiple of 4 raises
+    and names the numbers; one batch entry of the same rows runs."""
+    _require_blackwell()
+    q, k, v = _inputs("gaussian", *shape, seed=5)
+    out = torch.empty_like(q)
+    message = f"batch of {shape[0]} needs .* multiple of 4, got {shape[1]} x {shape[3]}"
+    with pytest.raises(NotImplementedError, match=message):
+        cute_dsl_fmha_plp_nvfp4_fwd(q, k, v, out)
+    cute_dsl_fmha_plp_nvfp4_fwd(q[:1], k[:1], v[:1], out[:1])
+    torch.cuda.synchronize()
+    assert torch.isfinite(out[:1].float()).all()
 
 
 def _launch_twice(kind, shape, seed):
