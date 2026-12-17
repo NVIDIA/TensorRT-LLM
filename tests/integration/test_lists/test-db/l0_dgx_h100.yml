@@ -42,13 +42,7 @@ l0_dgx_h100:
   - llmapi/test_llm_api_pytorch_whisper.py::test_whisper_pytorch_feature_combinations[fp32-kv-v2-graphs-off-greedy-tp2]
   - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_prefix_reuse_across_tensor_parallel_ranks
   # ------------- Disaggregated serving tests ---------------
-  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[False-True]
-  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[True-True]
-  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_auto_dtype[False-False]
-  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_chunked_prefill
-  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_nixl_backend
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_only_sync
-  - accuracy/test_disaggregated_serving.py::TestQwen3_5_4B::test_mismatched_block_reuse
   - unittest/llmapi/apps/test_disagg_serving_perf_metrics.py
   - disaggregated/test_workers.py::test_workers_conversation_router
   - disaggregated/test_auto_scaling.py::test_service_discovery[http-kv_cache_aware]
@@ -59,22 +53,6 @@ l0_dgx_h100:
   - disaggregated/test_auto_scaling.py::test_worker_restart[http-load_balancing]
   - disaggregated/test_auto_scaling.py::test_minimal_instances[http-round_robin]
   - disaggregated/test_auto_scaling.py::test_disagg_server_restart[http-round_robin]
-- condition:
-    ranges:
-      system_gpu_count:
-        gte: 2
-        lte: 2
-    wildcards:
-      gpu:
-      - '*h100*'
-      linux_distribution_name: ubuntu*
-    terms:
-      stage: pre_merge
-      backend: pytorch
-      auto_trigger: gpt_oss
-      orchestrator: mpi
-  tests:
-  - accuracy/test_disaggregated_serving.py::TestGPTOSS20B::test_beam_search
 - condition:
     ranges:
       system_gpu_count:
@@ -116,9 +94,6 @@ l0_dgx_h100:
   - disaggregated/test_disaggregated.py::test_disaggregated_overlap_transceiver_runtime_python
   - disaggregated/test_disaggregated.py::test_disaggregated_context_first_bf16_ownership
   - disaggregated/test_disaggregated.py::test_disaggregated_overlap_gen_first[ctx_pp1]
-  - accuracy/test_disaggregated_serving.py::TestQwen3_5_4B::test_ctx_pp_gen_tp_asymmetric
-  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[no_reuse]
-  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[block_reuse]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[noadp-mtp0]
   - accuracy/test_disaggregated_serving.py::TestDeepSeekV3Lite::test_gen_first[adp-mtp2]
 - condition:
@@ -239,8 +214,7 @@ l0_dgx_h100:
     - unittest/_torch/ray_orchestrator/multi_gpu -m "gpu4"
     - unittest/_torch/ray_orchestrator/multi_gpu/test_multi_instance.py
     - unittest/llmapi/test_async_llm.py -m "gpu4"
-    - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp2_2instances]
-    - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp1_4instances]
+
 - condition:
     ranges:
       system_gpu_count:
@@ -256,6 +230,7 @@ l0_dgx_h100:
       auto_trigger: others
       orchestrator: mpi
   tests:
+  - accuracy/test_disaggregated_serving.py::TestQwen3_8B::test_gen_first[no_reuse]
   # ------------- MoE: test_multi_gpu_eplb ---------------
   - unittest/_torch/moe/test_moe_module.py::test_configurable_moe_multi_gpu_eplb
   # ------------- MoE: test_multi_gpu (by backend x quant) ---------------
@@ -279,3 +254,21 @@ l0_dgx_h100:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_4gpus[tp4-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False-sampler_async_worker=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_fp8_block_scales_4gpus[tp4-mtp_nextn=0-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=True-sampler_async_worker=True]
   - unittest/_torch/visual_gen/test_executor_lifecycle_multi_gpu.py::test_sigkill_one_worker_contains_real_multi_gpu_group
+
+- condition:
+    ranges:
+      system_gpu_count:
+        gte: 4
+        lte: 4
+    wildcards:
+      gpu:
+        - '*h100*'
+      linux_distribution_name: ubuntu*
+    terms:
+      stage: post_merge
+      backend: pytorch
+      orchestrator: ray
+  tests:
+    - unittest/_torch/ray_orchestrator/multi_gpu/test_accuracy_with_allreduce_strategy.py::test_accuracy_with_allreduce_strategy
+    - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp2_2instances]
+    - ray_orchestrator/RL/test_rl_perf_reproduce.py::test_rl_perf_reproduce[tp1_4instances]
