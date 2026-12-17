@@ -1378,8 +1378,9 @@ def dsv4_route_nvfp4_quant(
     ``mxfp8`` = (E4M3 rows [>= tokens, hidden], UE8M0 scales in 128x4 atoms) also gets each token as
     MXFP8, exactly as ``mxfp8_quantize_megamoe`` writes it.
 
-    ``native_sm103`` enables eligible table-less native launches, including high-M V4 at 1280–1536
-    rows with E=384, H=5120, top-k 6 and dense logits or two Split-K partials.
+    ``native_sm103`` enables eligible table-less native launches, including high-M V4 at 1281–1536
+    rows with E=384, H=5120 and top-k 6. Dense logits support optional MXFP8 output. Two Split-K
+    partials use V4 only for NVFP4 alone.
 
     ``router_logits`` may be ``RouterLogitPartials`` (the launch routes on their sum,
     s = 0 .. S-1, bitwise to ``routing.apply``) or ``DeferredRouterGemm`` (on SM103 for supported
@@ -1556,13 +1557,13 @@ def dsv4_route_nvfp4_quant(
     ):
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
-        # High-M V4 uses a separate quantization CTA. CuTe is faster for the combined
-        # M=1280 two-partial gate and RouteQuant when it also writes shared-expert MXFP8.
+        # CuTe's CTA-wide scoring wins at M=1280 for both dense and split logits.
+        # Use V4 above that boundary, where CuTe switches to one scoring warp per token.
         split_stride = logits.stride(0) if logits.ndim == 3 else 0
         row_stride = logits.stride(-2)
         high_sm103 = (
             native_sm103
-            and 1280 <= num_tokens <= 1536
+            and CTA_SCORING_MAX_TOKENS < num_tokens <= 1536
             and (num_experts, hidden_size, top_k) == (384, 5120, 6)
             and (splits == 1 or (splits == 2 and mxfp8 is None))
             and logits.stride(-1) == 1
