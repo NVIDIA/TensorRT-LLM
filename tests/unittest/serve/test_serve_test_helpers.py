@@ -21,6 +21,7 @@ import os
 import subprocess
 import threading
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 from fastapi import APIRouter, FastAPI
@@ -493,6 +494,11 @@ def test_raise_on_call_returns_400_and_records_the_call(
     serve_env, monkeypatch, error_type, config, path, body, message
 ):
     server = serve_env.build_openai_server(config)
+    if server.use_harmony:
+        # A stub adapter, so the case loads no Harmony vocab file.
+        server.harmony_adapter = Mock(spec=openai_server.HarmonyAdapter)
+        server.harmony_adapter.openai_to_harmony_tokens.return_value = [5]
+        server.harmony_adapter.get_stop_tokens.return_value = [1]
     server.generator.script(ScriptedOutput(raise_on_call=error_type(message)))
     logged = []
     for level in ("error", "warning"):
