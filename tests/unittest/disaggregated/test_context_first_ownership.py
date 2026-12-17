@@ -483,8 +483,7 @@ def test_context_first_rejection_cache_does_not_block_legacy_requests(
         assert rx.close()
 
 
-@pytest.mark.parametrize("peer_context_first", [False, True])
-def test_context_first_inactive_peer_never_submits_source(peer_context_first: bool) -> None:
+def test_context_first_inactive_peer_never_submits_source() -> None:
     """Peer scheduling metadata cannot bypass the local protected task's admission check."""
     worker = _worker()
     sender = worker._sender
@@ -506,7 +505,7 @@ def test_context_first_inactive_peer_never_submits_source(peer_context_first: bo
         block_ids_per_layer_groups=[],
         unique_rid=401,
         slice_id=0,
-        context_first=peer_context_first,
+        context_first=True,
     )
 
     with pytest.raises(ValueError, match="ownership-enabled peers"):

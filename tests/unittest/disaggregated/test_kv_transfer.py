@@ -2515,6 +2515,7 @@ def test_failed_write_build_reports_failure_to_the_receiver():
     sender._enforce_physical_ownership = False
     sender._instance_rank = 3
     sender._num_threads = 1
+    sender._sessions_lock, sender._sessions = threading.Lock(), {}
     sender._send_task_queues = [queue.Queue()]
     sender._registrar = SimpleNamespace(
         get_peer_rank_info=lambda name, rank: SimpleNamespace(self_endpoint="gen-endpoint")
@@ -2540,6 +2541,7 @@ def test_failed_write_build_reports_failure_to_the_receiver():
         instance_rank=5,
         unique_rid=42,
         slice_id=0,
+        context_first=True,
         kv_result_report_token=b"",
     )
 

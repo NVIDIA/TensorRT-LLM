@@ -17,7 +17,7 @@
 import queue
 import threading
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import msgpack
 import numpy as np
@@ -734,16 +734,25 @@ def test_receiver_sends_prompt_embeds_digest_only_for_generation_first(
 @pytest.mark.parametrize("ownership", [False, True])
 @pytest.mark.parametrize("request_data_first", [False, True])
 @pytest.mark.parametrize(
-    ("ctx_digest", "gen_digest", "context_first"),
+    ("ctx_digest", "gen_digest", "context_first", "sender_style"),
     [
-        (None, None, False),
-        (b"a" * 32, b"a" * 32, False),
-        (b"a" * 32, None, False),
-        (None, b"a" * 32, False),
-        (b"a" * 32, b"b" * 32, False),
+        (None, None, False, DisaggScheduleStyle.GENERATION_FIRST),
+        (b"a" * 32, b"a" * 32, False, DisaggScheduleStyle.GENERATION_FIRST),
+        (b"a" * 32, None, False, DisaggScheduleStyle.GENERATION_FIRST),
+        (None, b"a" * 32, False, DisaggScheduleStyle.GENERATION_FIRST),
+        (b"a" * 32, b"b" * 32, False, DisaggScheduleStyle.GENERATION_FIRST),
         # A context_first receiver never sends a digest.
-        (None, None, True),
-        (b"a" * 32, None, True),
+        (None, None, True, DisaggScheduleStyle.GENERATION_FIRST),
+        (b"a" * 32, None, True, DisaggScheduleStyle.GENERATION_FIRST),
+        # A context_first sender owes no auxiliary result, so only a
+        # context_first receiver can complete with it.
+        (None, None, True, DisaggScheduleStyle.CONTEXT_FIRST),
+        (None, None, False, DisaggScheduleStyle.CONTEXT_FIRST),
+        # A context_first sender compares no digests.
+        (b"a" * 32, None, True, DisaggScheduleStyle.CONTEXT_FIRST),
+        # An unset style schedules as context_first.
+        (None, None, False, None),
+        (None, None, True, None),
     ],
 )
 def test_sender_refuses_mismatched_prompt_embeds_before_writing(
@@ -753,19 +762,35 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
     ctx_digest: bytes | None,
     gen_digest: bytes | None,
     context_first: bool,
+    sender_style: DisaggScheduleStyle | None,
 ) -> None:
     # Both arrival orders reach the check before any write is dispatched; a
     # mismatch fails the peer's KV and auxiliary results and the TxSession.
     sender = _sender(ownership=ownership)
     dealer = Mock()
     sender._dealers = {"tcp://gen:1234": dealer}
-    sender._build_kv_write_meta = Mock(return_value="write")
     sender._enqueue = Mock()
+    accepted_context_first = sender_style != DisaggScheduleStyle.GENERATION_FIRST and context_first
+    duplicates = []
+
+    def publish_duplicate() -> None:
+        # A conflicting duplicate of an accepted context_first publication,
+        # arriving before that publication's write is admitted or built.
+        if accepted_context_first and not duplicates:
+            duplicates.append(1)
+            sender._respond_with_kv(
+                b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=False)
+            )
+
+    admit = sender._begin_task_operation
+    sender._begin_task_operation = lambda task, rank: publish_duplicate() or admit(task, rank)
+    sender._build_kv_write_meta = Mock(side_effect=lambda *_: publish_duplicate() or "write")
     if request_data_first:
         sender._respond_with_kv(
             b"gen", _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)
         )
-    session = transfer_mod.TxSession(401, _params(), sender, prompt_embeds_digest=ctx_digest)
+    params = DisaggregatedParams(disagg_request_id=401, schedule_style=sender_style)
+    session = transfer_mod.TxSession(401, params, sender, prompt_embeds_digest=ctx_digest)
     try:
         session.send(_piece())
         if not request_data_first:
@@ -776,10 +801,57 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
         # dispatch_task runs on the executor thread, so reports go through the
         # worker queue and never touch the listener's dealers.
         dealer.send.assert_not_called()
-        if ctx_digest == gen_digest:
-            sender._enqueue.assert_called_once_with("write")
+        schedule_mismatch = (
+            sender_style != DisaggScheduleStyle.GENERATION_FIRST and not context_first
+        )
+        digest_mismatch = (
+            sender_style == DisaggScheduleStyle.GENERATION_FIRST and ctx_digest != gen_digest
+        )
+        if not schedule_mismatch and not digest_mismatch:
+            # The duplicate takes the existing duplicate handling: no refusal
+            # and no second result; without ownership it is written again.
+            assert duplicates == ([1] if accepted_context_first else [])
+            writes = 2 if accepted_context_first and not ownership else 1
+            assert sender._enqueue.call_args_list == [call("write")] * writes
             assert not sent
             assert not session.has_failed()
+            if accepted_context_first:
+                # Another rank's mismatched publication is still refused, with
+                # results its receive accepts.
+                other = transfer_mod.RecvReqInfo.from_bytes(
+                    _digest_request_data(gen_digest, bounce=bounce, context_first=False)[1]
+                )
+                other.instance_rank = 1
+                sender._respond_with_kv(
+                    b"gen",
+                    [
+                        transfer_mod.MessageType.REQUEST_DATA,
+                        other.to_bytes(),
+                        _KV_RESULT_REPORT_TOKEN,
+                    ],
+                )
+                refused = [message for _endpoint, message in _drain(sender._send_task_queues[0])]
+                assert refused == [
+                    transfer_mod._make_kv_result_msg(
+                        7,
+                        401,
+                        0,
+                        True,
+                        transfer_mod.AgentResult.NOT_SUBMITTED
+                        if bounce
+                        else transfer_mod.AgentResult.FAILED,
+                        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+                    ),
+                    transfer_mod._make_aux_result_msg(
+                        7,
+                        401,
+                        transfer_mod.AgentResult.FAILED,
+                        kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+                    ),
+                ]
+                dealer.send.assert_not_called()
+                assert sender._enqueue.call_count == writes
+                assert session.has_failed()
             return
         sender._enqueue.assert_not_called()
         assert sent == [
@@ -801,8 +873,27 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
                 kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
             ),
         ]
+        # The refusal precedes physical admission, so no write waits to drain.
+        sender._build_kv_write_meta.assert_not_called()
+        assert not session.kv_tasks[0].has_started_physical_operation(0)
         assert session.status is SessionStatus.ERROR
-        assert "prompt_embeds mismatch for disagg_request_id=401" in str(session.exception)
+        if schedule_mismatch:
+            kind = "schedule_style"
+            detail = "context_first context request, generation_first generation request"
+        else:
+            kind = "prompt_embeds"
+            detail = (
+                "only the generation request carries prompt_embeds"
+                if ctx_digest is None
+                else "only the context request carries prompt_embeds"
+                if gen_digest is None
+                else "the two requests carry different prompt_embeds"
+            )
+        info = _request_info()
+        assert (
+            f"{kind} mismatch for disagg_request_id=401: {detail} "
+            f"(generation peer {info.instance_name} rank 0)"
+        ) in str(session.exception)
         # A bounce publication's peer is settled, so nothing waits on a write to it.
         assert (0 in session._kv_settled_peer_ranks) is bounce
         # A later dispatch to the refused peer neither writes nor reports again.
@@ -811,13 +902,34 @@ def test_sender_refuses_mismatched_prompt_embeds_before_writing(
             _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)[1]
         )
         # The refusal itself, not the failed session, stops a repeat.
-        assert sender._refuse_prompt_embeds_mismatch(session.kv_tasks[0], republished)
+        assert sender._refuse_mismatched_publication(session.kv_tasks[0], republished)
         sender._dispatch_task_to_peer(session.kv_tasks[0], republished)
         with pytest.raises(RuntimeError):
             session.send_aux()
         sender._enqueue.assert_not_called()
         assert sender._send_task_queues[0].empty()
         assert dealer.send.call_count == reports
+        late = transfer_mod.RecvReqInfo.from_bytes(
+            _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)[1]
+        )
+        late.instance_rank = 1
+
+        def publish_late() -> list[list[bytes]]:
+            calls = dealer.send.call_count
+            sender._respond_with_kv(
+                b"gen",
+                [transfer_mod.MessageType.REQUEST_DATA, late.to_bytes(), _KV_RESULT_REPORT_TOKEN],
+            )
+            late_sent = [call.args[0] for call in dealer.send.call_args_list[calls:]]
+            # With ownership, listener reports share the worker's queue.
+            return late_sent + [
+                message for _endpoint, message in _drain(sender._send_task_queues[0])
+            ]
+
+        # Another receiver rank publishing after the refusal gets the same
+        # terminal results, and its auxiliary failure only once.
+        assert publish_late() == sent
+        assert publish_late() == sent[:1]
     finally:
         session._closed = True
         sender._sessions.clear()

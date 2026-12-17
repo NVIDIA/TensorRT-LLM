@@ -758,7 +758,7 @@ measured zero overhead. Diagnostics do not change admission or timeout policy.
 
 *Q. What are the limitations of disaggregated serving in TRT-LLM?*
 
-A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ, and TRT-LLM will handle the heterogeneity of KV cache.
+A. Currently, only decoder-only models are supported. Also the KV cache at each layer of the model is required to be homogeneous, with the same data type and the same number of attention heads. The context and generation instances may use different parallelism, that is, TP and PP can differ, and TRT-LLM will handle the heterogeneity of KV cache. Both phases of a request must use the same `schedule_style`. The Python transceiver refuses a `context_first` context request paired with a `generation_first` generation request. It refuses before writing any KV, and fails the transfer and the generation request. This schedule check skips a repeated publication from a generation peer that the context request already accepted. The reverse pairing has no schedule-style check. A `context_first` generation request sends no `prompt_embeds` digest, so a `generation_first` context request with `prompt_embeds` is refused against it.
 
 *Q. Can a TRT-LLM server instance handle both context-only requests and generation-only requests?*
 
