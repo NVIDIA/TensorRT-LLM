@@ -3555,18 +3555,37 @@ def test_KvCacheConfig_disk_offload_options(tmp_path):
 @pytest.mark.cpu_only
 def test_KvCacheConfig_disk_write_behind(tmp_path):
     assert KvCacheConfig().disk_write_behind_mib == 0
-    disk = {"disk_cache_size": 2048, "disk_cache_path": str(tmp_path)}
+    disk = {
+        "disk_cache_size": 2048,
+        "disk_cache_path": str(tmp_path),
+        "host_cache_size": 4096,
+    }
     config = KvCacheConfig(**disk,
                            disk_io_threads=16,
                            disk_write_behind_mib=4096)
     assert config.disk_write_behind_mib == 4096
+    # Explicit host_cache_size=0 disables the host tier while allowing write-behind.
+    assert KvCacheConfig(disk_cache_size=2048,
+                         disk_cache_path=str(tmp_path),
+                         host_cache_size=0,
+                         disk_io_threads=4,
+                         disk_write_behind_mib=64).disk_write_behind_mib == 64
     # Staged pages are written by the I/O pool, so write-behind needs it.
     with pytest.raises(ValidationError,
                        match="disk_write_behind_mib requires disk_io_threads"):
         KvCacheConfig(**disk, disk_write_behind_mib=4096)
+    with pytest.raises(
+            ValidationError,
+            match="disk_write_behind_mib requires an explicit host_cache_size"):
+        KvCacheConfig(disk_cache_size=2048,
+                      disk_cache_path=str(tmp_path),
+                      disk_io_threads=4,
+                      disk_write_behind_mib=4096)
     with pytest.raises(ValidationError,
                        match="disk_write_behind_mib requires disk_cache_size"):
-        KvCacheConfig(disk_io_threads=4, disk_write_behind_mib=4096)
+        KvCacheConfig(host_cache_size=4096,
+                      disk_io_threads=4,
+                      disk_write_behind_mib=4096)
     with pytest.raises(ValidationError):
         KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=-1)
     KvCacheConfig(**disk, disk_io_threads=4, disk_write_behind_mib=1 << 20)

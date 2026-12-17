@@ -12508,11 +12508,16 @@ class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
         _introspection.set_disk_write_behind_for_testing(0)
         super().tearDown()
 
-    def _push_first_request_to_disk(self) -> tuple["TestNoBatching.Request", itertools.count]:
+    def _push_first_request_to_disk(
+        self, *, delay_flushes_s: float = 0.0
+    ) -> tuple["TestNoBatching.Request", itertools.count]:
         # Disable write-through here so host -> disk evictions issue required writes that enter write-behind staging.
         self.disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": _WRITE_BEHIND_BYTES}
         self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
         self.assertTrue(_introspection.async_disk_io_enabled())
+        if delay_flushes_s > 0.0:
+            # Arm the flush delay after prepare() has started the async disk I/O pool.
+            _introspection.delay_disk_write_behind_flushes_for_testing(delay_flushes_s)
         seq_len = 32 * 22
         req_ids = itertools.count()
         first = self.new_request(next(req_ids), None, 256, seq_len - 256)
@@ -12536,9 +12541,8 @@ class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
             time.sleep(0.01)
 
     def test_restores_are_served_from_staging_before_the_flush(self) -> None:
-        # No flush runs, so every page written to disk is still in staging when the prefix is restored from disk.
-        _introspection.delay_disk_write_behind_flushes_for_testing(3600)
-        first, req_ids = self._push_first_request_to_disk()
+        # Hold flushes once the pool is up, restore before releasing, then flush and restore again.
+        first, req_ids = self._push_first_request_to_disk(delay_flushes_s=3600.0)
         self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
         self._restore_prefix(first, req_ids)
         # Flush, then restore the same prefix from the file.
@@ -12651,7 +12655,7 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
         # With the cap removed (TLLM_KV_DISK_IO_MAX_WRITE_THREADS=0): every worker holds a flush, so the fillers'
         # own stage pieces wait for the deadline and the restore queues behind the backlog left after it while every
         # worker is held; refcheck still passes once the deadline releases the writes.
-        stats = self._restore_while_writes_are_held(half_cap=False, hold_s=20.0)
+        stats = self._restore_while_writes_are_held(half_cap=False, hold_s=60.0)
         self.assertGreater(stats["expired_write_holds"], 0, stats)
         self.assertEqual(stats["max_writers"], 0, stats)
         self.assertEqual(stats["peak_writers"], stats["threads"], stats)
@@ -12700,7 +12704,11 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
                 manager.shutdown()
                 """
             )
-            env = dict(os.environ, TLLM_LOG_LEVEL="WARNING")
+            env = dict(
+                os.environ,
+                TLLM_LOG_LEVEL="WARNING",
+                TLLM_LOG_LEVEL_BY_MODULE="warning:batchmgr",
+            )
             env["TLLM_KV_DISK_IO_MAX_WRITE_THREADS"] = value
             result = subprocess.run(
                 [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=900

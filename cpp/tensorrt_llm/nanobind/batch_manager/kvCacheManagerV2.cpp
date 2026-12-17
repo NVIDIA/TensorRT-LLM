@@ -3794,17 +3794,25 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def("refresh_retention", &kv::KvCacheManager::refreshRetention, nb::call_guard<nb::gil_scoped_release>())
         .def(
             "prefetch_reuse",
-            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target)
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens, int target,
+                std::optional<int> localityDomainId)
             {
                 auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                std::optional<kv::LocalityDomainId> domainId;
+                if (localityDomainId.has_value())
+                {
+                    domainId = kv::LocalityDomainId{*localityDomainId};
+                }
                 return withTokens(inputTokens,
                     [&](kv::TokenSpan view, bool knownNoDigest)
                     {
                         nb::gil_scoped_release release;
-                        return self->prefetchReuse(std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest);
+                        return self->prefetchReuse(
+                            std::move(reuseScope), view, kv::CacheLevel{target}, knownNoDigest, domainId);
                     });
             },
-            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"))
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"),
+            nb::arg("locality_domain_id").none() = std::nullopt)
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,

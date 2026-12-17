@@ -1454,6 +1454,7 @@ class KvCacheCreator:
         used_fields = {
             "remote_cache_config": kv_cache_config.remote_cache_config
             is not None,
+            "disk_write_behind_mib": kv_cache_config.disk_write_behind_mib > 0,
         }
         for field in _KV_CACHE_HOST_HELPER_FIELDS:
             used_fields[field] = getattr(kv_cache_config, field)
@@ -6331,22 +6332,26 @@ def create_py_executor_resources(
     gen_handoff_seat = (scheduler_config is not None
                         and scheduler_config.gen_handoff_seat)
     if gen_handoff_seat and not (isinstance(kv_cache_manager, KVCacheManagerV2)
-                                 and is_disagg
+                                 and is_disagg and not mapping.has_pp()
                                  and not mapping.enable_attention_dp):
         logger.warning(
             "scheduler_config.gen_handoff_seat is ignored: it needs a "
-            "disaggregated server, the KV cache manager V2 scheduler and no "
-            "attention DP")
+            "disaggregated server, the KV cache manager V2 scheduler, no "
+            "pipeline parallelism and no attention DP")
         gen_handoff_seat = False
     gen_init_pause_after_release = (
         scheduler_config is not None
         and scheduler_config.gen_init_pause_after_release)
+    lockstep_ranks = (mapping.has_pp() or mapping.has_cp() or
+                      (mapping.has_tp() and mapping.tp_group_shares_requests))
     if gen_init_pause_after_release and not (isinstance(
-            kv_cache_manager, KVCacheManagerV2) and is_disagg):
+            kv_cache_manager, KVCacheManagerV2) and is_disagg
+                                             and not lockstep_ranks):
         logger.warning(
             "scheduler_config.gen_init_pause_after_release is ignored: it "
-            "needs a disaggregated server and the KV cache manager V2 scheduler"
-        )
+            "needs a disaggregated server, the KV cache manager V2 scheduler "
+            "and independently scheduled ranks (no PP, CP, or TP without "
+            "attention DP)")
         gen_init_pause_after_release = False
     context_prefetch_hold = (scheduler_config is not None
                              and scheduler_config.context_prefetch_hold)

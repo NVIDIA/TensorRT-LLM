@@ -188,3 +188,14 @@ class ConversationPromptRecords:
             ):
                 break
             self._records.popitem(last=False)
+
+    def prune_proofs(self, live_ids: set[int]) -> None:
+        """Drop cached proof handles for requests that have left the active set."""
+        if self._proofs:
+            for rid in [rid for rid in self._proofs if rid not in live_ids]:
+                del self._proofs[rid]
+
+    def clear(self) -> None:
+        """Drop all stored conversation prompt records and pending proofs."""
+        self._records.clear()
+        self._proofs.clear()

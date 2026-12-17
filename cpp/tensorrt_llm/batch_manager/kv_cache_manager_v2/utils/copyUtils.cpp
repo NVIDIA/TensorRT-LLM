@@ -835,8 +835,8 @@ public:
         mIdleCv.wait(lock, [this] { return mInFlight == 0; });
     }
 
-    // Called from a stream callback: must not call CUDA APIs or block on I/O.
-    void submit(std::shared_ptr<DiskTransfer> const& transfer)
+    // Called from a stream callback: must not call CUDA APIs, throw, or block on I/O.
+    void submit(std::shared_ptr<DiskTransfer> const& transfer) noexcept
     {
         if (transfer->staged)
         {
@@ -848,16 +848,41 @@ public:
                 transfer->finish();
                 return;
             }
+            size_t pushed = 0;
             {
                 std::lock_guard<std::mutex> lock(mMutex);
-                mInFlight += numPages;
                 auto const queued = std::chrono::steady_clock::now();
-                for (size_t task = 0; task < numPages; ++task)
+                try
                 {
-                    mStage.push_back(Piece{transfer, task, 0, transfer->numBytes, queued});
+                    for (size_t task = 0; task < numPages; ++task)
+                    {
+                        mStage.push_back(Piece{transfer, task, 0, transfer->numBytes, queued});
+                        ++pushed;
+                    }
+                }
+                catch (std::exception const&)
+                {
+                    transfer->ok.store(false);
+                }
+                mInFlight += pushed;
+            }
+            if (pushed < numPages)
+            {
+                for (size_t task = pushed; task < numPages; ++task)
+                {
+                    recordFailedDiskWrite(transfer->writes[task].dst.fd, transfer->writes[task].dst.pos);
+                }
+                size_t const dropped = numPages - pushed;
+                if (transfer->remaining.fetch_sub(dropped) == dropped)
+                {
+                    transfer->finish();
+                    transfer->remaining.notify_all();
                 }
             }
-            mCv.notify_all();
+            if (pushed > 0)
+            {
+                mCv.notify_all();
+            }
             return;
         }
         auto const chunk = kDiskIoChunkBytes;
@@ -872,9 +897,9 @@ public:
             transfer->finish();
             return;
         }
+        size_t pushed = 0;
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            mInFlight += numPieces;
             auto& queue = transfer->isRead
                 ? mReads
                 : (transfer->backgroundBytes != 0 && !transfer->promoted ? mBackground : mWrites);
@@ -883,16 +908,44 @@ public:
                 ++mReadsQueuedBehindWrites; // testing only: every worker is in a write piece
             }
             auto const queued = std::chrono::steady_clock::now();
-            for (size_t task = 0; task < transfer->numTasks(); ++task)
+            try
             {
-                for (ssize_t offset = 0; offset < transfer->numBytes; offset += chunk)
+                for (size_t task = 0; task < transfer->numTasks(); ++task)
                 {
-                    queue.push_back(
-                        Piece{transfer, task, offset, std::min(chunk, transfer->numBytes - offset), queued});
+                    for (ssize_t offset = 0; offset < transfer->numBytes; offset += chunk)
+                    {
+                        queue.push_back(
+                            Piece{transfer, task, offset, std::min(chunk, transfer->numBytes - offset), queued});
+                        ++pushed;
+                    }
                 }
             }
+            catch (std::exception const&)
+            {
+                transfer->ok.store(false);
+            }
+            mInFlight += pushed;
         }
-        mCv.notify_all();
+        if (pushed < numPieces)
+        {
+            if (!transfer->isRead)
+            {
+                for (size_t task = 0; task < transfer->numTasks(); ++task)
+                {
+                    recordFailedDiskWrite(transfer->writes[task].dst.fd, transfer->writes[task].dst.pos);
+                }
+            }
+            size_t const dropped = numPieces - pushed;
+            if (transfer->remaining.fetch_sub(dropped) == dropped)
+            {
+                transfer->finish();
+                transfer->remaining.notify_all();
+            }
+        }
+        if (pushed > 0)
+        {
+            mCv.notify_all();
+        }
     }
 
     //! Serves the queued pieces of a background write as required writes, and the rest of them once submitted.
@@ -1032,11 +1085,11 @@ private:
         bool const writesHasWork = &writes == &mFlush ? hasReadyFlush : !mWrites.empty();
         if (!readsWaiting || !mServedAgedPiece)
         {
-            auto const overdueAt = [now](std::chrono::steady_clock::time_point queued, auto maxWait)
-            { return now - queued >= maxWait; };
+            auto const overdueAt
+                = [now](std::chrono::steady_clock::time_point queued, auto maxWait) { return now - queued >= maxWait; };
             if (writesHasWork
-                && overdueAt((&writes == &mFlush ? mFlush[readyFlushIdx] : mWrites.front()).queued,
-                    kRequiredWriteMaxWait))
+                && overdueAt(
+                    (&writes == &mFlush ? mFlush[readyFlushIdx] : mWrites.front()).queued, kRequiredWriteMaxWait))
             {
                 mServedAgedPiece = readsWaiting;
                 return writes;

@@ -3507,17 +3507,19 @@ def test_host_helper_rules_match_runtime(
 
 
 @pytest.mark.parametrize(
-    ("write_behind_mib", "disk_io_threads", "disk", "v2", "valid"),
+    ("write_behind_mib", "disk_io_threads", "host_cache_size", "disk", "v2", "valid"),
     [
-        # disk_write_behind_mib > 0 needs positive disk_io_threads and a disk tier on V2.
-        (64, None, False, None, False),
-        (64, 0, True, True, False),
-        (64, 4, False, True, False),
-        (64, 4, True, False, False),
-        (64, 4, True, True, True),
-        (64, 4, True, None, True),
-        (0, None, False, None, True),
-        (0, None, False, False, True),
+        # disk_write_behind_mib > 0 needs positive disk_io_threads, explicit host_cache_size >= 0,
+        # and a disk tier on V2.
+        (64, None, None, False, None, False),
+        (64, 0, 4096, True, True, False),
+        (64, 4, None, True, True, False),
+        (64, 4, 4096, False, True, False),
+        (64, 4, 4096, True, False, False),
+        (64, 4, 4096, True, True, True),
+        (64, 4, 0, True, None, True),
+        (0, None, None, False, None, True),
+        (0, None, None, False, False, True),
     ],
 )
 def test_disk_write_behind_rule_matches_runtime(
@@ -3525,13 +3527,15 @@ def test_disk_write_behind_rule_matches_runtime(
     tmp_path,
     write_behind_mib: int,
     disk_io_threads,
+    host_cache_size,
     disk: bool,
     v2,
     valid: bool,
 ) -> None:
     """Both schemas refuse disk_write_behind_mib > 0 where KvCacheConfig does.
 
-    That is without positive disk_io_threads, without a disk tier, or with an explicit KVCacheManager V1.
+    That is without positive disk_io_threads, without an explicit host_cache_size, without a disk
+    tier, or with an explicit KVCacheManager V1.
     """
     from pydantic import ValidationError
 
@@ -3540,6 +3544,8 @@ def test_disk_write_behind_rule_matches_runtime(
     kv_cache_config: dict = {"disk_write_behind_mib": write_behind_mib}
     if disk_io_threads is not None:
         kv_cache_config["disk_io_threads"] = disk_io_threads
+    if host_cache_size is not None:
+        kv_cache_config["host_cache_size"] = host_cache_size
     if v2 is not None:
         kv_cache_config["use_kv_cache_manager_v2"] = v2
     if disk:

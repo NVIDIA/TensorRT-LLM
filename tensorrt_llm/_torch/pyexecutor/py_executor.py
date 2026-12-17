@@ -1600,10 +1600,10 @@ class PyExecutor:
         self._defer_generation_only_release = self._is_kv_manager_v2 and (
             execution_config.defer_generation_only_release
             or execution_config.defer_context_only_release)
+        v2_scheduler = self._inner_v2_scheduler()
         self._note_generation_release = (
-            self.scheduler.note_generation_release
-            if isinstance(self.scheduler, KVCacheV2Scheduler)
-            and self.scheduler._gen_init_pause_after_release else None)
+            v2_scheduler.note_generation_release if v2_scheduler is not None
+            and v2_scheduler._gen_init_pause_after_release else None)
         # The KV cache manager takes Mamba snapshots inside the forward and
         # finishes them on the execution stream right after it (_forward_step).
         self._finish_inforward_snapshots = (
@@ -4289,11 +4289,15 @@ class PyExecutor:
             released = []
             route_capture = getattr(getattr(self, "model_engine", None),
                                     "route_capture", None)
+            on_target_cleared = self._build_v2_reuse_clear_callback(
+                route_capture)
             try:
                 for manager in self._kv_memory_resources():
-                    if route_capture is not None and manager is self.kv_cache_manager:
-                        manager.release_memory(
-                            mode, on_cleared=route_capture.clear_shared)
+                    if (on_target_cleared is not None
+                            and manager is self.kv_cache_manager
+                            and isinstance(manager, KVCacheManagerV2)):
+                        manager.release_memory(mode,
+                                               on_cleared=on_target_cleared)
                     else:
                         manager.release_memory(mode)
                     released.append(manager)
@@ -7304,6 +7308,10 @@ class PyExecutor:
     def _update_v2_context_resources(self, scheduled_batch) -> None:
         """Update self, draft, and cross caches after a context forward."""
         self.kv_cache_manager.update_context_resources(scheduled_batch)
+        v2_scheduler = self._inner_v2_scheduler()
+        if v2_scheduler is not None:
+            v2_scheduler.record_completed_prefills(
+                scheduled_batch.context_requests)
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.update_context_resources(
                 scheduled_batch)
@@ -7491,8 +7499,11 @@ class PyExecutor:
                 and all(batch is None for batch in self.micro_batches))
 
     def _sync_gen_only_benchmark_has_insufficient_kv(
-            self, scheduler_fitting_disagg_gen_init_requests: List[LlmRequest],
-            wait_for_disagg_gen_transfer_progress: bool) -> bool:
+            self,
+            scheduler_fitting_disagg_gen_init_requests: List[LlmRequest],
+            wait_for_disagg_gen_transfer_progress: bool,
+            *,
+            gen_init_release_paused: bool = False) -> bool:
         """Return whether benchmark fill has terminal KV exhaustion.
 
         Model-parallel ranks can make different local scheduling decisions.
@@ -7527,7 +7538,8 @@ class PyExecutor:
                              >= self.benchmark_req_queues_size)
         local_no_fit = (local_has_stuck
                         and not scheduler_fitting_disagg_gen_init_requests
-                        and not wait_for_disagg_gen_transfer_progress)
+                        and not wait_for_disagg_gen_transfer_progress
+                        and not gen_init_release_paused)
         # A terminal vote exits every rank. Allow a rank's receive to settle
         # first, even if only a peer is short of KV: error cleanup otherwise
         # parks the request and the loop exits before its response or release.
@@ -7665,6 +7677,11 @@ class PyExecutor:
                     request.py_draft_tokens = [0] * self.max_total_draft_tokens
                 request.draft_tokens = [0] * self.max_total_draft_tokens
 
+        v2_scheduler = self._inner_v2_scheduler()
+        gen_init_release_paused = bool(
+            v2_scheduler is not None
+            and v2_scheduler._gen_init_pause_after_release
+            and v2_scheduler._gen_release_pending)
         scheduled_batch, scheduler_fitting_disagg_gen_init_requests, _ = self._schedule(
         )
         if getattr(self, "_check_helix_schedule", False):
@@ -7713,7 +7730,8 @@ class PyExecutor:
             # temporarily consuming the transfer budget.
             has_insufficient_kv = self._sync_gen_only_benchmark_has_insufficient_kv(
                 scheduler_fitting_disagg_gen_init_requests,
-                wait_for_disagg_gen_transfer_progress)
+                wait_for_disagg_gen_transfer_progress,
+                gen_init_release_paused=gen_init_release_paused)
             if has_insufficient_kv:
                 error_msg = (
                     f"Insufficient KV cache for gen-only benchmark mode: "
@@ -14555,8 +14573,37 @@ class PyExecutor:
         finally:
             helper.end_forward()
 
-    def _context_prefetch_candidates(self,
-                                     scheduled_requests: ScheduledRequests):
+    def _inner_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:
+        """Unwrap any multimodal scheduler wrapper to reach KVCacheV2Scheduler, or None."""
+        sched = getattr(self, "scheduler", None)
+        while sched is not None and not isinstance(sched, KVCacheV2Scheduler):
+            inner = getattr(sched, "scheduler", None)
+            if inner is None or inner is sched:
+                return None
+            sched = inner
+        return sched if isinstance(sched, KVCacheV2Scheduler) else None
+
+    def _build_v2_reuse_clear_callback(self, route_capture):
+        """Return an ``on_cleared`` callback for V2 prefix-cache resets, or None when unneeded."""
+        v2_scheduler = self._inner_v2_scheduler()
+        clear_records = (v2_scheduler.clear_demote_prompt_records
+                         if v2_scheduler is not None and
+                         (v2_scheduler._ctx_prompt_records is not None
+                          or v2_scheduler._ctx_demote_probe) else None)
+        if clear_records is None:
+            return (route_capture.clear_shared
+                    if route_capture is not None else None)
+        if route_capture is None:
+            return clear_records
+
+        def _on_cleared() -> None:
+            clear_records()
+            route_capture.clear_shared()
+
+        return _on_cleared
+
+    def _context_prefetch_candidates(
+            self, scheduled_requests: ScheduledRequests) -> List[LlmRequest]:
         """Waiting first context chunks outside this batch: the ones the scheduler picked
         (scheduler_config.context_prefetch_hold), else all of them in arrival order."""
         scheduled = {
@@ -14566,9 +14613,11 @@ class PyExecutor:
         context_init = LlmRequestState.CONTEXT_INIT
         picked = getattr(self.scheduler, "context_prefetch_candidates", None)
         requests = picked if isinstance(picked, list) else self.active_requests
-        return (req for req in requests
-                if req.state == context_init and req.is_first_context_chunk and
-                not req.is_dummy_request and req.py_request_id not in scheduled)
+        return [
+            req for req in requests
+            if req.state == context_init and req.is_first_context_chunk
+            and not req.is_dummy_request and req.py_request_id not in scheduled
+        ]
 
     def _start_kv_host_helper(self):
         """Start the KV cache manager's host helper for the overlap loop, or None."""
@@ -14580,7 +14629,10 @@ class PyExecutor:
             return None
         releases = (config.deferred_release_thread
                     and self._defer_generation_only_release)
-        prefetch_blocks = config.context_prefetch_blocks
+        # torch.compile forwards never open a prefetch window (may_capture=True),
+        # so keep effective prefetch capacity at 0 while preserving deferred releases.
+        prefetch_blocks = (0 if self._uses_torch_compile else
+                           config.context_prefetch_blocks)
         if not (releases or prefetch_blocks):
             self._kv_host_helper = None
             return None
@@ -16784,20 +16836,21 @@ class PyExecutor:
         scheduled_requests.added_inflight_req_ids = []
 
     def reset_prefix_cache(self):
-        # Invalidate routes after the native V2 clear returns, even when a
-        # later reset step fails. A precondition rejection keeps them intact.
+        # Invalidate routes and scheduler prompt records after the native V2
+        # clear returns, even when a later reset step fails. A precondition
+        # rejection keeps them intact.
         route_capture = getattr(getattr(self, "model_engine", None),
                                 "route_capture", None)
-        clear_routes_in_manager = (route_capture is not None and isinstance(
-            self.kv_cache_manager, KVCacheManagerV2))
-        if clear_routes_in_manager:
-            self.kv_cache_manager.reset_reuse_state(
-                on_cleared=route_capture.clear_shared)
+        is_v2 = isinstance(self.kv_cache_manager, KVCacheManagerV2)
+        on_cleared = (self._build_v2_reuse_clear_callback(route_capture)
+                      if is_v2 else None)
+        if on_cleared is not None:
+            self.kv_cache_manager.reset_reuse_state(on_cleared=on_cleared)
         else:
             self.kv_cache_manager.reset_reuse_state()
         if self.enable_joint_kv_cache_reuse:
             self.draft_kv_cache_manager.reset_reuse_state()
-        if route_capture is not None and not clear_routes_in_manager:
+        if route_capture is not None and on_cleared is None:
             route_capture.clear_shared()
 
     def invalidate_v1_prefix_cache_for_sleep(

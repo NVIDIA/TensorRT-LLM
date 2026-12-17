@@ -316,14 +316,15 @@ def _cross_field_rules(definitions: dict) -> None:
                 {"properties": {"enable_block_reuse": {"not": {"const": False}}}},
             ),
             # validate_disk_cache_config(): disk_write_behind_mib > 0 needs positive
-            # disk_io_threads and a disk tier on KVCacheManagerV2.
+            # disk_io_threads, an explicit nonnegative host_cache_size, and a disk tier on V2.
             when(
                 _is_set_to("disk_write_behind_mib", {"type": "integer", "minimum": 1}),
                 {
-                    "required": ["disk_cache_size", "disk_io_threads"],
+                    "required": ["disk_cache_size", "disk_io_threads", "host_cache_size"],
                     "properties": {
                         "disk_cache_size": {"type": "integer", "exclusiveMinimum": 0},
                         "disk_io_threads": {"type": "integer", "minimum": 1},
+                        "host_cache_size": {"type": "integer", "minimum": 0},
                         "use_kv_cache_manager_v2": {"not": {"const": False}},
                     },
                 },

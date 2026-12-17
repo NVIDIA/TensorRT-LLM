@@ -90,7 +90,11 @@ def _manager_for_release(request_id: int, is_draft: bool = False) -> tuple[KVCac
 
 def _finished_request(request_id: int, generation_only: bool = True) -> Mock:
     return Mock(
-        py_request_id=request_id, is_generation_only_request=generation_only, is_dummy=False
+        py_request_id=request_id,
+        is_generation_only_request=generation_only,
+        is_dummy=False,
+        py_request_termination_requested=True,
+        py_request_terminated=False,
     )
 
 
@@ -310,6 +314,8 @@ def make_ctx_request(
     req.py_encoder_output_ready_event = None
     req.py_skip_cross_kv_projection = False
     req.py_ctx_sched_since_iter = None
+    req.py_prompt_embeds = None
+    req.prompt_embedding_table = None
     return req
 
 
@@ -6798,6 +6804,9 @@ class TestLongContextDemotionExact:
         newer.is_dummy_request = False
         newer.multimodal_hashes = None
         newer.cache_salt = None
+        newer.lora_task_id = None
+        newer.py_prompt_embeds = None
+        newer.prompt_embedding_table = None
         newer.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
         newer.get_tokens_view.return_value = list(range(8_000))
         for req in (older, newer):
@@ -6808,6 +6817,10 @@ class TestLongContextDemotionExact:
             # which has since aged out of the live reuse tree (reused_live[1] == 0).
             prior = self._req(99, 8_000, None)
             prior.is_dummy_request = False
+            prior.cache_salt = None
+            prior.lora_task_id = None
+            prior.py_prompt_embeds = None
+            prior.prompt_embedding_table = None
             prior.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
             sched._ctx_prompt_records.record(prior, list(range(8_000)), 7_800)
 
@@ -6846,6 +6859,8 @@ class TestLongContextDemotionExact:
         else:
             order = [run_iteration() for _ in range(64) if active]
         assert not active, f"both prefills should finish serially; order {order}"
+        if mode == "no_walk":
+            assert sched._ctx_prompt_records.stats["no_walk"] == 1
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
@@ -7809,7 +7824,7 @@ class TestDemoteNoWalk:
 
     def _make(self, no_walk=True, probe=True, reused=None):
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
-        mgr.committed_prompt_depth.side_effect = lambda prompt_len: prompt_len - 2
+        mgr.committed_prompt_depth.side_effect = lambda prompt_len: prompt_len // 64 * 64
         reused = reused or {}
         mgr.probe_context_reuse.side_effect = lambda req: reused.get(req.py_request_id)
         sched = make_scheduler(
@@ -7830,6 +7845,8 @@ class TestDemoteNoWalk:
         req.is_dummy_request = False
         req.multimodal_hashes = None
         req.cache_salt = None
+        req.py_prompt_embeds = None
+        req.prompt_embedding_table = None
         req.get_tokens_view.return_value = list(tokens)
         req.py_conversation_params = (
             None if conversation is None else SimpleNamespace(conversation_id=conversation)
@@ -7843,8 +7860,7 @@ class TestDemoteNoWalk:
 
     @staticmethod
     def _prefill(sched, req, max_passes=10):
-        """Schedule *req* chunk by chunk, as the executor would run it, until its prefill is
-        complete."""
+        """Schedule *req* chunk by chunk and record it once its final chunk finishes execution."""
         for _ in range(max_passes):
             out = sched.schedule_request([req], set())
             assert ids(out.context_requests) == [req.py_request_id]
@@ -7853,6 +7869,7 @@ class TestDemoteNoWalk:
             req.context_remaining_length -= chunk
             req.is_first_context_chunk = False
             if req.context_remaining_length == 0:
+                sched.record_completed_prefills([req])
                 return
         raise AssertionError("prefill did not complete")
 
@@ -7870,9 +7887,47 @@ class TestDemoteNoWalk:
         turn2_req = self._req(1, turn2)
         sched.schedule_request([turn2_req], set())
         assert self._walks(mgr, 1) == 0
-        # 3500 tokens, 2998 proved reusable: 502 left, short.
-        assert turn2_req.py_uncached_prefill_tokens == 502
+        # 3500 tokens, 2944 complete dense blocks proved reusable: 556 left, short.
+        assert turn2_req.py_uncached_prefill_tokens == 556
         assert sched._ctx_prompt_records.stats["no_walk"] == 1
+
+    def test_last_token_of_block_fork_and_prompt_embeds_walk(self):
+        """A fork differing at the last token of a 64-token block, or a turn with prompt
+        embeddings, must walk instead of trusting a raw-ID conversation record."""
+        sched, mgr = self._make(reused={1: 64, 2: 0})
+        turn1 = list(range(128))
+        self._prefill(sched, self._req(0, turn1))
+        # Differs at token 127 (final token of block 1): does not match the 128-token record.
+        fork = turn1[:127] + [9999, 10000]
+        sched.schedule_request([self._req(1, fork)], set())
+        assert self._walks(mgr, 1) == 1
+        # Prompt embeddings bypass raw-ID lookup even when token IDs match.
+        embedded = self._req(2, turn1 + [200, 201])
+        embedded.py_prompt_embeds = object()
+        sched.schedule_request([embedded], set())
+        assert self._walks(mgr, 2) == 1
+
+    def test_recompute_resets_probed_estimate_for_longer_prompt(self):
+        """A request probed at 32 tokens and later replayed at 128 tokens must re-probe once
+        py_uncached_prefill_probed is cleared by recompute."""
+        reused = {0: 0}
+        sched, mgr = self._make(reused=reused)
+        sched._ctx_demote_uncached_tokens = 64
+        req = self._req(0, list(range(32)))
+        sched.schedule_request([req], set())
+        assert req.py_uncached_prefill_tokens == 32
+        assert req.py_uncached_prefill_probed is True
+        # Simulate recompute pause resetting the request with a longer prompt.
+        req.prompt_len = 128
+        req.context_remaining_length = 128
+        req.context_current_position = 0
+        req.is_first_context_chunk = True
+        req.py_uncached_prefill_probed = False
+        req.get_tokens_view.return_value = list(range(128))
+        short = self._req(1, list(range(16)))
+        out = sched.schedule_request([req, short], set())
+        assert req.py_uncached_prefill_tokens == 128
+        assert ids(out.context_requests)[0] == 1
 
     @pytest.mark.parametrize("tail_start", [1000, 0])
     def test_a_remote_tail_source_records_only_its_local_prefix(self, tail_start):

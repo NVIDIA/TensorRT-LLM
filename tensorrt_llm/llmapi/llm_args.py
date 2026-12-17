@@ -6412,26 +6412,28 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
         default=False,
         description=(
             "On a disaggregated generation server (KV cache manager V2, no "
-            "attention DP, max_batch_size >= 2): a forward runs at most "
-            "max_batch_size - 1 requests, so the last seat only takes the next "
-            "request's KV transfer, which then runs beside the decoding "
-            "requests instead of holding one of their places. Decoding "
-            "requests are scheduled ahead of received ones. Set it on "
-            "generation servers only: a context server would lose a forward "
-            "place. Changes batch composition only."),
+            "pipeline parallelism, no attention DP, max_batch_size >= 2): a "
+            "forward runs at most max_batch_size - 1 requests, so the last "
+            "seat only takes the next request's KV transfer, which then runs "
+            "beside the decoding requests instead of holding one of their "
+            "places. Decoding requests are scheduled ahead of received ones. "
+            "Set it on generation servers only: a context server would lose a "
+            "forward place. Changes batch composition only."),
         status="prototype")
 
     gen_init_pause_after_release: bool = Field(
         default=False,
         description=(
             "On a disaggregated generation server with the KV cache manager V2 "
-            "scheduler: a scheduling pass right after this rank released a "
-            "finished generation request admits no generation-init request "
-            "(each admission allocates the request's KV cache). With "
+            "scheduler and independently scheduled ranks (no PP, CP, or TP "
+            "without attention DP): a scheduling pass right after this rank "
+            "released a finished generation request admits no generation-init "
+            "request (each admission allocates the request's KV cache). With "
             "max_gen_init_admissions_per_pass=1, a step then makes at most one "
             "KV allocation or release of a whole request, which every "
-            "attention-DP rank waits for. Delays the start of a KV transfer by "
-            "one pass at most; outputs are unchanged."),
+            "attention-DP rank waits for. Consecutive releases can delay one "
+            "handoff repeatedly; the option does not cap releases per step. "
+            "Outputs are unchanged."),
         status="prototype")
 
     context_prefetch_hold: bool = Field(
@@ -7445,7 +7447,8 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "1048576 MiB). A block's write completes once its bytes are copied there, so the host memory it came from can "
         "be reused without waiting for the disk; a disk I/O thread writes the file afterwards, and reads of the block "
         "are served from that memory until then. Writes that do not fit, and background write-through copies, bypass "
-        "staging and write directly. Requires `disk_io_threads` > 0. Process-wide, like the disk I/O pool: the first "
+        "staging and write directly. Requires `disk_io_threads` > 0 and an explicit `host_cache_size` (0 disables the "
+        "host tier). Process-wide, like the disk I/O pool: the first "
         "nonzero value sets it for the life of the process. Only used by KV cache manager v2 with a disk cache."
     )
     cross_kv_cache_fraction: Optional[float] = Field(
@@ -7961,6 +7964,10 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_behind_mib requires disk_io_threads > 0"
             )
+        if self.disk_write_behind_mib > 0 and self.host_cache_size is None:
+            raise ValueError(
+                "kv_cache_config.disk_write_behind_mib requires an explicit host_cache_size "
+                "(0 disables the host tier)")
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),

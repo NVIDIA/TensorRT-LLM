@@ -149,6 +149,16 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, DirectWriteRetiresAnOlderStagedCopy)
     ASSERT_EQ(writePage(a), CUDA_SUCCESS);
     ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
     ASSERT_EQ(diskWriteBehindPagesForTesting(), stagedBefore + 1) << "A was not staged";
+    // Prove the read of A is served from staging while the backing file still holds zeros.
+    std::vector<Task<MemAddress, DiskAddress>> readA{
+        {reinterpret_cast<MemAddress>(back.data()), DiskAddress{file.fd(), 0}}};
+    ASSERT_EQ(copyDiskToHost(std::move(readA), kPageBytes, mStream), CUDA_SUCCESS);
+    ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+    EXPECT_EQ(std::memcmp(back.data(), a.data(), back.size()), 0) << "staged read of A failed";
+    std::vector<std::byte> fileBytes(kPageBytes, std::byte{0xFF});
+    ASSERT_EQ(::pread(file.fd(), fileBytes.data(), kPageBytes, 0), kPageBytes);
+    std::vector<std::byte> zeros(kPageBytes, std::byte{0});
+    EXPECT_EQ(std::memcmp(fileBytes.data(), zeros.data(), zeros.size()), 0) << "file was already written";
     ASSERT_EQ(writePage(b), CUDA_SUCCESS); // no staging left: B goes to the file
     std::vector<Task<MemAddress, DiskAddress>> reads{
         {reinterpret_cast<MemAddress>(back.data()), DiskAddress{file.fd(), 0}}};

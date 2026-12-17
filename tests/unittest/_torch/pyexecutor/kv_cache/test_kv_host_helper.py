@@ -258,12 +258,14 @@ def _manager(request_ids=(), is_draft=False, cls=KVCacheManagerV2):
     return manager, caches
 
 
-def _finished(request_id, *, generation_only=False, context_only=False):
+def _finished(request_id, *, generation_only=False, context_only=False, termination_requested=True):
     return Mock(
         py_request_id=request_id,
         is_generation_only_request=generation_only,
         is_context_only_request=context_only,
         is_dummy=False,
+        py_request_termination_requested=termination_requested,
+        py_request_terminated=False,
     )
 
 
@@ -445,8 +447,7 @@ def test_committed_prompt_depth() -> None:
 
 
 def test_the_hybrid_mamba_manager_commits_at_its_from_end_snapshot() -> None:
-    """A later prompt reuses a hybrid model's prefill up to the snapshot its from-end offset places
-    (context_demote_no_walk's record depth); without one, nothing is taken as committed."""
+    """Recurrent hybrid managers disable inferred no-walk depth and rely on the live probe."""
     mamba = pytest.importorskip(
         "tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2"
     )
@@ -455,7 +456,7 @@ def test_the_hybrid_mamba_manager_commits_at_its_from_end_snapshot() -> None:
     manager = object.__new__(mamba.MambaHybridCacheManagerV2)
     state = SimpleNamespace(additional_snapshot_offsets_from_end=[2, 5])
     manager.kv_cache_config = SimpleNamespace(enable_block_reuse=True, mamba_state_config=state)
-    assert manager.committed_prompt_depth(3000) == 2998
+    assert manager.committed_prompt_depth(3000) == 0
     state.additional_snapshot_offsets_from_end = []
     assert manager.committed_prompt_depth(3000) == 0
 
@@ -467,7 +468,12 @@ def test_the_hybrid_mamba_manager_commits_at_its_from_end_snapshot() -> None:
 
 def _prefetch_manager(limit):
     manager, _ = _manager()
-    manager._context_reuse_tokens = lambda req, limit=None: req.tokens
+    manager._context_reuse_tokens = lambda req, reuse_limit=None: req.tokens
+    manager.context_reuse_claim_limit = lambda req: None
+    manager.reuse_match_backoff = 0
+    manager.reuse_match_alignment = 1
+    manager.impl.num_locality_domains = 1
+    manager.kv_cache_manager_py_config = None
     manager._derive_reuse_salt = lambda salt: None
     manager._can_evict = True  # a host or disk tier below the GPU
     helper = manager.enable_host_helper(None, prefetch_blocks=limit, start_thread=False)
@@ -640,7 +646,12 @@ def test_a_reuse_reset_withdraws_queued_prefetches_first() -> None:
 
 def test_stopping_the_helper_finishes_after_a_failing_release() -> None:
     manager, caches = _manager([7, 8])
-    manager._context_reuse_tokens = lambda req, limit=None: req.tokens
+    manager._context_reuse_tokens = lambda req, reuse_limit=None: req.tokens
+    manager.context_reuse_claim_limit = lambda req: None
+    manager.reuse_match_backoff = 0
+    manager.reuse_match_alignment = 1
+    manager.impl.num_locality_domains = 1
+    manager.kv_cache_manager_py_config = None
     manager._derive_reuse_salt = lambda salt: None
     manager._can_evict = True
     manager.enable_deferred_close(True)
@@ -681,7 +692,7 @@ def test_stopping_the_helper_surfaces_pending_error_without_releases() -> None:
     assert manager._host_helper is None and helper._stopped
 
 
-def test_committed_prompt_depth_aligns_to_helix_ledger_block() -> None:
+def test_committed_prompt_depth_returns_zero_for_recurrent_caches() -> None:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
@@ -696,7 +707,7 @@ def test_committed_prompt_depth_aligns_to_helix_ledger_block() -> None:
     mgr._has_cp_helix = True
     mgr._ledger_tokens_per_block = 128
     mgr._attention_cache_layout_policy = None
-    assert mgr.committed_prompt_depth(258) == 256
+    assert mgr.committed_prompt_depth(258) == 0
     assert mgr.committed_prompt_depth(129) == 0
 
 
@@ -798,3 +809,61 @@ def test_drain_host_helper_work_waits_for_running_prefetch_without_release_threa
         if worker.is_alive():
             worker.join(timeout=5.0)
         manager.stop_host_helper()
+
+
+def test_nonterminal_context_release_closes_synchronously() -> None:
+    """Admission rollback and preemption (py_request_termination_requested=False) close
+    synchronously even when defer_context_only_release is enabled."""
+    manager, caches = _manager([7, 8])
+    manager.enable_deferred_close(True, context_only=True, generation_only=False)
+
+    manager.free_resources(_finished(7, context_only=True, termination_requested=False))
+    caches[7].close.assert_called_once_with()
+    assert not manager._deferred_closes
+
+    manager.free_resources(_finished(8, context_only=True, termination_requested=True))
+    caches[8].close.assert_not_called()
+    assert len(manager._deferred_closes) == 1
+    manager.flush_deferred_closes()
+    caches[8].close.assert_called_once_with()
+
+
+def test_prefetch_snapshots_borrowed_token_array_and_passes_locality_domain() -> None:
+    """Queued prefetches own a copy of borrowed text token arrays and forward locality_domain_id."""
+    import numpy as np
+
+    manager, helper = _prefetch_manager(limit=8)
+    manager.impl.num_locality_domains = 2
+    source = np.arange(16, dtype=np.int32)
+    req = _context_request(5, num_tokens=16)
+    req.tokens = source
+    req.py_locality_domain_id = 1
+    assert manager.offer_context_prefetch([req]) == 1
+    # Mutating the caller's token array must not alter the queued prefetch's snapshot.
+    source[:] = 999
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one() is True
+    (scope, seen_tokens, level, domain_id), _ = manager.impl.prefetch_reuse.call_args
+    assert isinstance(seen_tokens, np.ndarray)
+    assert not np.shares_memory(seen_tokens, source)
+    assert seen_tokens.tolist() == list(range(16))
+    assert level == GPU_LEVEL and domain_id == 1
+
+
+def test_shutdown_caches_finishes_teardown_after_deferred_close_error() -> None:
+    """A failing deferred close during shutdown does not skip closing live caches or impl.shutdown."""
+    manager, caches = _manager([7, 8])
+    manager._sharing = None
+    manager.conversation_manager = None
+    manager._waiter_snapshot_points = None
+    manager._disagg_completion_limits = {}
+    manager._reserves_completion = False
+    manager.enable_deferred_close(True)
+    caches[7].close.side_effect = RuntimeError("deferred close failed")
+    manager.free_resources(_finished(7, generation_only=True))
+
+    manager._shutdown_caches()
+
+    caches[8].close.assert_called_once_with()
+    manager.impl.shutdown.assert_called_once_with()
+    assert manager.kv_cache_map == {}
