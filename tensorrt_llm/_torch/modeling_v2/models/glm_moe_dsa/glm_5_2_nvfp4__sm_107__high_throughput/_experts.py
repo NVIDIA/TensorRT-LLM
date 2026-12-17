@@ -417,12 +417,17 @@ class Glm52CutlassBf16Experts(nn.Module):
         if isinstance(comm, NcclEP):
             # The first draft step can use every context row. Decide before any
             # dispatch creates a handle that a decode graph can reference.
-            counts = [self._max_num_tokens] * self.mapping.moe_ep_size
+            ep_size = self.mapping.moe_ep_size
+            counts = [self._max_num_tokens] * ep_size
             chunks = ceil_div(self._max_num_tokens, self._capacity)
             if not comm.is_workload_feasible(counts, chunks):
+                forced = os.environ.get("TRTLLM_FORCE_COMM_METHOD")
+                override = f"Overriding TRTLLM_FORCE_COMM_METHOD={forced}. " if forced else ""
+                required = ep_size * self._max_num_tokens
                 logger.warning(
-                    f"NcclEP cannot serve the GLM BF16 MTP limit of {self._max_num_tokens} "
-                    f"tokens per rank in one chunk (capacity {self._capacity}). "
+                    f"{override}GLM BF16 MTP needs moe_config.max_num_tokens >= {required} "
+                    f"(moe_ep_size={ep_size} * max_num_tokens={self._max_num_tokens}) "
+                    f"to use NCCL EP in one chunk, got {self.moe_max_num_tokens}. "
                     "Using AllGatherReduceScatter for all draft batches."
                 )
                 comm.destroy()

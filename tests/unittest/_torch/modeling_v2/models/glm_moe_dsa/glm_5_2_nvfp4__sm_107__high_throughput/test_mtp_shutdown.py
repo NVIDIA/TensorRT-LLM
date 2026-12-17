@@ -92,9 +92,19 @@ def _experts(glm, limit: int | None):
 def test_comm_selected_once_before_dispatch(glm, bootstrap, monkeypatch, limit, strategy, chunks):
     pending = bootstrap.return_value.comm
     experts = _experts(glm, limit)
+    logger = Mock()
+    monkeypatch.setattr(glm, "logger", logger)
     experts.create_weights()
     selected = experts.comm
     assert isinstance(selected, strategy)
+    if chunks > 1:
+        logger.warning.assert_called_once()
+        message = logger.warning.call_args.args[0]
+        assert "Overriding TRTLLM_FORCE_COMM_METHOD=NCCL_EP" in message
+        assert "moe_config.max_num_tokens >= 32" in message
+        assert "AllGatherReduceScatter for all draft batches" in message
+    else:
+        logger.warning.assert_not_called()
     expected = [call.finalize(), call.destroy()] if chunks > 1 else []
     assert pending.method_calls == expected
     experts.cache_derived_state()

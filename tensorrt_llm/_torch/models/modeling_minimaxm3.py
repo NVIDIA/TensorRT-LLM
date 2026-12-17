@@ -699,6 +699,15 @@ class MiniMaxM3Gate(nn.Module):
         )
 
 
+def _build_gate(config: PretrainedConfig) -> MiniMaxM3Gate:
+    return MiniMaxM3Gate(
+        hidden_size=config.hidden_size,
+        num_experts=config.num_local_experts,
+        top_k=config.num_experts_per_tok,
+        routed_scaling_factor=float(getattr(config, "routed_scaling_factor", 1.0)),
+    )
+
+
 def _build_shared_expert(model_config: ModelConfig, layer_idx: int | None) -> GatedMLP | None:
     config = model_config.pretrained_config
     count = int(getattr(config, "n_shared_experts", 0) or 0)
@@ -781,11 +790,7 @@ class MiniMaxM3MoE(nn.Module):
     ):
         super().__init__()
         config = model_config.pretrained_config
-        self.hidden_dim = config.hidden_size
         self.ffn_dim = config.intermediate_size
-        self.num_experts = config.num_local_experts
-        self.top_k = config.num_experts_per_tok
-        self.routed_scaling_factor = float(getattr(config, "routed_scaling_factor", 1.0))
         self.enable_attention_dp = model_config.mapping.enable_attention_dp
         self.use_dp = self.enable_attention_dp
         self.mapping = model_config.mapping
@@ -807,12 +812,11 @@ class MiniMaxM3MoE(nn.Module):
         # ``e_score_correction_bias``, and the ``routing_method`` it
         # exposes to ``create_moe`` — same convention as DeepSeekV3 /
         # Laguna / Qwen3.
-        self.gate = MiniMaxM3Gate(
-            hidden_size=self.hidden_dim,
-            num_experts=self.num_experts,
-            top_k=self.top_k,
-            routed_scaling_factor=self.routed_scaling_factor,
-        )
+        self.gate = _build_gate(config)
+        self.hidden_dim = self.gate.hidden_size
+        self.num_experts = self.gate.num_experts
+        self.top_k = self.gate.top_k
+        self.routed_scaling_factor = self.gate.routed_scaling_factor
 
         # Routed branch produces local partial outputs; the external
         # AllReduce below combines routed + shared in a single round
@@ -2719,12 +2723,7 @@ class MiniMaxM3DecoderLayer(DecoderLayer):
                     model_config,
                     layer_idx,
                     aux_stream_dict[AuxStreamType["MoeShared"]],
-                    MiniMaxM3Gate(
-                        config.hidden_size,
-                        config.num_local_experts,
-                        config.num_experts_per_tok,
-                        float(getattr(config, "routed_scaling_factor", 1.0)),
-                    ),
+                    _build_gate(config),
                     _build_shared_expert(model_config, layer_idx),
                 )
             self.mlp = None
