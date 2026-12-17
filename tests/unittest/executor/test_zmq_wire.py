@@ -4712,6 +4712,9 @@ def test_worker_decode_malformed_shm_name_isolates_error() -> None:
         worker_decode_raw_frame,
     )
 
+    with pytest.raises(ValueError, match="invalid shared memory segment name"):
+        wc._shm_path_for_name("trtllm_se_valid\n")
+
     key = os.urandom(32)
     live_loc = wc.write_shm_bytes(b"\x00" * 16)
     live_path = wc._shm_path_for_name(live_loc.name)
@@ -9169,6 +9172,58 @@ def test_empty_multidim_and_scalar_bf16_tensors_and_cuda_ipc_refcounter_release(
         monkeypatch.setattr(torch.cuda, "device", _FakeCudaDeviceCtx)
         monkeypatch.setattr(wc, "_CUDA_IPC", _FailingIpcBackend())
         assert wc.make_cuda_ipc_ref(_FakeCudaTensor()) is None
+
+        # Fail after the runtime records the event, while it exports the handle.
+        from unittest.mock import Mock, call
+
+        event = object()
+        runtime = Mock()
+        runtime.cudaError_t.cudaSuccess = 0
+        runtime.cudaEventCreateWithFlags.return_value = (0, event)
+        runtime.cudaEventRecord.return_value = (0,)
+        runtime.cudaIpcGetEventHandle.return_value = (1, None)
+        backend = wc._CudaIpcBackend()
+        backend._mode = "cuda_bindings"
+        backend._cudart = runtime
+        monkeypatch.setattr(backend, "get_address_range", lambda ptr: (ptr, 16))
+        monkeypatch.setattr(backend, "get_mem_handle", lambda _ptr: bytes(64))
+        monkeypatch.setattr(wc, "_CUDA_IPC", backend)
+        stream = types.SimpleNamespace(cuda_stream=7)
+        monkeypatch.setattr(torch.cuda, "current_stream", lambda _idx: stream)
+
+        assert wc.make_cuda_ipc_ref(_FakeCudaTensor()) is None
+        flags = wc._CUDA_EVENT_DISABLE_TIMING | wc._CUDA_EVENT_INTERPROCESS
+        assert runtime.mock_calls == [
+            call.cudaEventCreateWithFlags(flags),
+            call.cudaEventRecord(event, 7),
+            call.cudaIpcGetEventHandle(event),
+            call.cudaEventDestroy(event),
+        ]
+
+
+def test_open_cuda_ipc_ref_zero_byte_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A zero-byte budget permits only an empty tensor."""
+    from unittest.mock import Mock
+
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 1)
+    ref = pb.common_pb2.TensorRef(
+        dtype=pb.common_pb2.DTYPE_F32,
+        shape=[1],
+        cuda_ipc=pb.common_pb2.CudaIpcLocation(mem_handle=bytes(64), size=4),
+    )
+    with pytest.raises(ValueError, match="CUDA IPC size 4 exceeds max_bytes=0"):
+        wc.open_cuda_ipc_ref(ref, max_bytes=0)
+
+    ref.shape[0] = 0
+    ref.cuda_ipc.size = 0
+    with pytest.raises(ValueError, match="max_bytes=-1"):
+        wc.open_cuda_ipc_ref(ref, max_bytes=-1)
+    empty = Mock(return_value=torch.empty(0, dtype=torch.float32))
+    monkeypatch.setattr(torch, "empty", empty)
+    assert wc.open_cuda_ipc_ref(ref, max_bytes=0) is empty.return_value
+    empty.assert_called_once_with((0,), dtype=torch.float32, device="cuda:0")
 
 
 def test_worker_publish_responses_isolates_unexpected_per_response_encode_failure(

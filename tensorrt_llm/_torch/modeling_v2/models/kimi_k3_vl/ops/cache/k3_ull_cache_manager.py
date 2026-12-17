@@ -105,6 +105,7 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaRole,
     MambaStateLayout,
+    _host_slots_to_device,
     _stack_state_views,
 )
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
@@ -138,15 +139,6 @@ ReplayLayout = dict[DataRole, tuple[torch.dtype, list[int]]]
 
 # The runtime's per-slot accepted-draft count role (``KDAReplayState.prev_num_accepted_tokens``).
 _COUNT_ROLE = "prev_num_accepted_tokens"
-
-
-def _host_slots_to_device(slots: list[int], device: torch.device) -> torch.Tensor:
-    """int64 slot ids on ``device``; a non-blocking copy from fresh pinned memory on CUDA."""
-    from tensorrt_llm._utils import prefer_pinned
-
-    return torch.tensor(
-        slots, dtype=torch.long, pin_memory=device.type == "cuda" and prefer_pinned()
-    ).to(device, non_blocking=True)
 
 
 def _stack_layers(views: list[torch.Tensor]) -> torch.Tensor | None:

@@ -143,6 +143,74 @@ def _is_megamoe(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs]) -> 
     return str(resolved or "").upper() == _MEGAMOE_BACKEND
 
 
+def require_peer_memory(model_config: ModelConfig) -> None:
+    """Check the actual TP placement collectively at construction, before creating workspaces."""
+    import torch
+    from cuda.bindings import driver as cuda
+
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+    from tensorrt_llm._torch.distributed.peer_buffers import (
+        device_supports_fabric,
+        peer_host_ids,
+        peer_host_info,
+    )
+    from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+
+    mapping = model_config.mapping
+    # Routing agrees on *_refused across all ranks. Direct construction has no such
+    # agreement, so its rank-local MNNVL check belongs in this exchange.
+    multi_node = mapping.is_multi_node()
+    no_mnnvl = False
+    reason = ipc_error = error = None
+    if not multi_node:
+        # A host can expose eight GPUs but run only four of the eight ranks.
+        mismatch = (
+            f"ranks span hosts but gpus_per_node={mapping.gpus_per_node} describes a single host. "
+            "Set gpus_per_node to the number of ranks per host. CUDA IPC is host-local"
+        )
+        # The built-in attention-TP path would open the same invalid IPC handles under auto.
+        if mapping.enable_attention_dp:
+            reason = mismatch
+        else:
+            ipc_error = mismatch
+    try:
+        if mapping.enable_attention_dp or multi_node:
+            no_mnnvl = _no_mnnvl()
+        if multi_node and not no_mnnvl:
+            device = torch.cuda.current_device()
+            if not device_supports_fabric(device):
+                reason = "the GPU does not support CUDA fabric handles"
+            elif not _is_megamoe(model_config, None):
+                handles = MnnvlMemory.get_allocation_prop(device).requestedHandleTypes
+                if (
+                    handles
+                    == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+                ):
+                    reason = "MNNVL uses host-local POSIX file descriptors"
+    except Exception as exc:  # noqa: BLE001 -- report after every peer has joined
+        error = f"{type(exc).__name__}: {exc}"
+
+    peers = Distributed.get(mapping).tp_allgather(
+        (peer_host_info(), no_mnnvl, reason, ipc_error, error), small_payload=True
+    )
+    hosts = peer_host_ids([host for host, *_ in peers])
+    cross_host = len(set(hosts)) > 1
+    for rank, (_, _, _, ipc_error, error) in enumerate(peers):
+        if cross_host and ipc_error:
+            error = ipc_error
+        if error is not None:
+            raise RuntimeError(f"Peer memory check failed on rank {rank}: {error}")
+    for rank, (_, no_mnnvl, reason, _, _) in enumerate(peers):
+        if no_mnnvl:
+            raise NoTarget(f"Rank {rank}: the selected DeepSeek-V4.1 layout requires MNNVL")
+        if cross_host and reason:
+            raise NoTarget(
+                f"DeepSeek-V4.1 requires all ranks on one host or in one NVLink domain with CUDA "
+                f"fabric handles. Rank {rank}: {reason}"
+            )
+
+
 def _split_desc(model_config: ModelConfig) -> str:
     m = getattr(model_config, "mapping", None)
     if m is None:
@@ -344,7 +412,7 @@ def dep2_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = N
     refused += _env_refused(_ONE_SIDED_A2A_ENV, "dep2's all-to-all")
     # The experts exchange their rows only over the NVLink one-sided all-to-all, which needs MNNVL (the engine's
     # strategy selection, `NVLinkOneSided.is_platform_supported`, asks the same; GB300 NVL72 always has it).
-    if _no_mnnvl():
+    if llm_args is not None and _no_mnnvl():
         refused.append(
             "a platform without MNNVL (dep2's experts run over the NVLink one-sided all-to-all)"
         )
@@ -378,7 +446,7 @@ def dep_refused(model_config: ModelConfig, llm_args: Optional[TorchLlmArgs] = No
     # Every dep world spans GB300 nodes: the TRTLLM-runner experts exchange their rows only over the NVLink one-sided
     # all-to-all and the Engram exchange maps its peer buffers over MNNVL (the engine's strategy selection,
     # `NVLinkOneSided.is_platform_supported`, asks the same; GB300 NVL72 always has it).
-    if _no_mnnvl():
+    if llm_args is not None and _no_mnnvl():
         refused.append(
             "a platform without MNNVL (dep's experts and Engram exchange run over NVLink peer memory)"
         )
@@ -475,7 +543,7 @@ def _tep8_allreduce_refused(
     if multi_node:
         # Across trays the Lamport workspace and the Engram all-gather map their peer buffers over MNNVL (GB300 NVL72
         # always has it; the dep targets ask the same).
-        if _no_mnnvl():
+        if llm_args is not None and _no_mnnvl():
             refused.append(
                 "a platform without MNNVL (tep8's split boundaries and Engram gathers span trays over NVLink peer "
                 "memory)"
@@ -686,7 +754,7 @@ def default_refused(
                     "moe_config.use_low_precision_moe_combine (default's TRTLLM-runner MoE combines in bf16)"
                 )
             refused += _env_refused(_ONE_SIDED_A2A_ENV, "default's all-to-all")
-        if _no_mnnvl():
+        if llm_args is not None and _no_mnnvl():
             refused.append(
                 "a platform without MNNVL (default's attention-DP experts and Engram exchange run over NVLink peer "
                 "memory)"

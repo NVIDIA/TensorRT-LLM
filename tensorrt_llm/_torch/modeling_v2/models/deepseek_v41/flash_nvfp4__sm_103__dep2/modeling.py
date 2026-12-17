@@ -175,7 +175,7 @@ from tensorrt_llm.logger import logger
 
 from ..common import Fp8Rows, KvPools, text_model_config
 from ..engram_hash import ENGRAM_RING, EngramHash, engram_buckets
-from ..limits import checkpoint_dir, dep2_refused
+from ..limits import checkpoint_dir, dep2_refused, require_peer_memory
 from ..loaders import dequant_block32, load_head
 from ..shared_expert import SharedExpertFp8
 from ..swa_tables import engine_swa_tables
@@ -1515,6 +1515,7 @@ class ModelingV2DeepseekV41FlashNvfp4Sm103Dep2(
         refused = dep2_refused(model_config)
         if refused:
             raise NoTarget(f"the deepseek_v41 dep2 target does not implement: {'; '.join(refused)}")
+        require_peer_memory(model_config)
         model_config = text_model_config(model_config)
         cfg = model_config.pretrained_config
         super().__init__(
