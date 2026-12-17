@@ -1633,6 +1633,13 @@ class KvCacheCreator:
                     raise ValueError(
                         f"Layer {layer.layer_idx} has no NVFP4 KV scales. "
                         "Use a QKV projection that supports NVFP4 KV cache.")
+                if (not layer._use_quantize_output()
+                        and (model_config.torch_dtype != torch.bfloat16
+                             or self._tokens_per_block != 32)):
+                    raise ValueError(
+                        f"Layer {layer.layer_idx} needs BF16 output and 32 tokens "
+                        "per block for NVFP4 KV decode without output quantization."
+                    )
                 dtype = tensorrt_llm.bindings.DataType.NVFP4
             elif quant_mode.has_fp8_kv_cache():
                 dtype = tensorrt_llm.bindings.DataType.FP8

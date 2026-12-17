@@ -74,6 +74,8 @@ The following example shows the quantization fields for two Qwen3 layers.
 Each layer uses the same format for keys and values. Other layers keep the model dtype.
 KV cache manager V2 allocates each layer's data and NVFP4 block scales at their native sizes.
 The recipe leaves weight quantization unchanged. Each NVFP4 layer needs a QKV projection that supplies KV scales.
+For NVFP4 KV with an unquantized attention output, use BF16 and the default 32 tokens per block.
+The PyTorch backend uses unit FP8 KV scales.
 
 Use dense Qwen3 with the TRTLLM attention backend, head dimension 128 and 32 or 64 tokens per block.
 NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding, cache transfer or offload.
