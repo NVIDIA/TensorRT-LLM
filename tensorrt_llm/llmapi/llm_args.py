@@ -5339,6 +5339,22 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         "decode pass over context and block, on SM100/SM103/SM107. Which "
         "kernel each name selects: MLADSparkForCausalLM.")
 
+    context_kv_only: bool = Field(
+        default=False,
+        status="prototype",
+        description=
+        "On a disaggregated context server, fold the standalone DSpark "
+        "drafter's projection into target hidden-state capture during prefill. "
+        "Requires a target that declares support for projected capture and "
+        "draft KV transfer. Leave disabled on generation servers.")
+
+    context_kv_dtype: Literal["auto"] = Field(
+        default="auto",
+        status="prototype",
+        description=
+        "Use the standalone DSpark drafter's native context KV storage dtype. "
+        "Only 'auto' is supported.")
+
     # Checkpoint adapters own the model-specific draft metadata. These runtime
     # attributes travel with the resolved config but are not public arguments.
     _draft_model_config: Optional[dict] = PrivateAttr(default=None)
@@ -5467,6 +5483,9 @@ class DSparkDecodingConfig(DecodingBaseConfig):
         """
         if self.speculative_model is None:
             return
+        if self.context_kv_only and self.draft_is_embedded_in_target:
+            raise ValueError(
+                "context_kv_only requires a standalone DSpark drafter.")
         # Several checkpoint spellings are in the wild for the same knobs
         # and all are accepted here, because a key the reader misses is
         # not an error -- it silently falls back to a default and the
@@ -10658,25 +10677,48 @@ class TorchLlmArgs(BaseLlmArgs):
     def _validate_dflash_target(self, config: "ModelConfig") -> None:
         """Check sampling and the drafter's context budget after the target is resolved."""
         spec = config.spec_config
-        if not isinstance(spec, DFlashDecodingConfig):
+        if not isinstance(spec, (DFlashDecodingConfig, DSparkDecodingConfig)):
             return
 
         from tensorrt_llm._torch.pyexecutor.runtime_hooks import \
-            runtime_hooks_of
+            class_runtime_hooks
 
-        mla = _is_mla_dflash_drafter(
-            _draft_checkpoint_config(spec.speculative_model))
-        standalone_mla = mla and not spec._use_shared_kv_cache
-        dflash_policy = runtime_hooks_of(
-            config.modeling_v2_target).dflash_policy
+        target = config.modeling_v2_target
+        dflash_policy = class_runtime_hooks(target).dflash_policy
+        if isinstance(spec, DSparkDecodingConfig):
+            if spec.context_kv_only:
+                from tensorrt_llm._torch.pyexecutor._util import _disagg_role
 
-        if (self.context_parallel_size > 1 and spec.use_rejection_sampling and
-                not (standalone_mla and self._dflash_helix_sampling_layout()
-                     and dflash_policy.supports_helix_rejection_sampling)):
+                if not dflash_policy.supports_context_kv_only:
+                    name = target.__name__ if target is not None else "the default target"
+                    raise ValueError(
+                        f"DSpark context_kv_only is not supported by {name}. "
+                        "Unset speculative_config.context_kv_only.")
+                if _disagg_role(self) != "context":
+                    raise ValueError(
+                        "DSpark context_kv_only requires a disaggregated context server. "
+                        "Unset speculative_config.context_kv_only on generation servers."
+                    )
+            if self.context_parallel_size <= 1 or not spec.use_rejection_sampling:
+                return
+            mla = standalone_mla = False
+            sampled_helix = (self.cp_config is not None
+                             and self.cp_config.cp_type == CpType.HELIX
+                             and not spec.draft_is_embedded_in_target)
+        else:
+            mla = _is_mla_dflash_drafter(
+                _draft_checkpoint_config(spec.speculative_model))
+            standalone_mla = mla and not spec._use_shared_kv_cache
+            sampled_helix = standalone_mla and self._dflash_helix_sampling_layout(
+            )
+
+        if (self.context_parallel_size > 1 and spec.use_rejection_sampling
+                and not (sampled_helix
+                         and dflash_policy.supports_helix_rejection_sampling)):
             if "use_rejection_sampling" in spec.model_fields_set:
                 raise ValueError(
                     "use_rejection_sampling=True is not supported for this configuration: "
-                    "context parallelism is active and the target does not support sampled DFlash."
+                    f"context parallelism is active and the target does not support sampled {spec.decoding_type}."
                 )
             spec.use_rejection_sampling = False
 
@@ -10836,6 +10878,26 @@ class TorchLlmArgs(BaseLlmArgs):
                     exclude={"decoding_type"})
                 self.speculative_config = Eagle3DecodingConfig(**eagle_data)
 
+            if isinstance(self.speculative_config, DSparkDecodingConfig):
+                spec_cfg = self.speculative_config
+                if not spec_cfg.max_draft_len:
+                    raise ValueError("DSpark max_draft_len must be > 0; got "
+                                     f"{spec_cfg.max_draft_len}")
+                from .._torch.models.checkpoints.dspark_config import \
+                    resolve_dspark_checkpoint
+                resolve_dspark_checkpoint(spec_cfg, self.model)
+                # Helix needs the resolved checkpoint before it reads the
+                # cached draft type. An implicit draft uses the target's mtp.* weights.
+                if spec_cfg.speculative_model is None:
+                    spec_cfg.speculative_model = self.model
+                    if not spec_cfg.draft_is_embedded_in_target:
+                        raise ValueError(
+                            "speculative_config.speculative_model is unset, "
+                            "which means 'load the draft from the target "
+                            "checkpoint', but the target has no mtp.* draft "
+                            "weights. Point speculative_model at a standalone "
+                            "DSpark drafter checkpoint directory.")
+
             if self.speculative_config.use_rejection_sampling:
                 # Supported paths: Eagle3 one-model, MTP-Eagle one-model,
                 # vanilla MTP, PARD, DFlash, DraftTarget one-model. Classify by
@@ -10879,15 +10941,20 @@ class TorchLlmArgs(BaseLlmArgs):
                 # group-synchronized so the LM-head-TP group's collectives stay
                 # uniform -- see SpecMetadata.group_all_greedy_sample). Only
                 # context parallelism remains gated.
-                # For DFlash on Helix, the resolved target decides whether its
-                # worker can sample over the full vocabulary. A hub checkpoint
-                # may still be unresolved here.
+                # The resolved Helix target decides whether its standalone DFlash/DSpark
+                # worker can verify vocabulary shards. A hub drafter may still be unresolved.
                 defer_helix = False
                 if spec_mode.is_dflash() and self._dflash_helix_sampling_layout(
                 ):
                     draft = _draft_checkpoint_config(
                         self.speculative_config.speculative_model)
                     defer_helix = draft is None or _is_mla_dflash_drafter(draft)
+                elif (isinstance(self.speculative_config, DSparkDecodingConfig)
+                      and self.modeling_v2 != "off"
+                      and self.context_parallel_size > 1
+                      and self.cp_config is not None
+                      and self.cp_config.cp_type == CpType.HELIX):
+                    defer_helix = not self.speculative_config.draft_is_embedded_in_target
                 rs_parallel_active = self.context_parallel_size > 1 and not defer_helix
                 # Guided decoding is allowed with rejection sampling for DSpark
                 # only. Its verification runs against the grammar-masked target,
@@ -11005,28 +11072,6 @@ class TorchLlmArgs(BaseLlmArgs):
 
             if isinstance(self.speculative_config, DSparkDecodingConfig):
                 spec_cfg = self.speculative_config
-                if not spec_cfg.max_draft_len:
-                    raise ValueError("DSpark max_draft_len must be > 0; got "
-                                     f"{spec_cfg.max_draft_len}")
-                from .._torch.models.checkpoints.dspark_config import \
-                    resolve_dspark_checkpoint
-                resolve_dspark_checkpoint(spec_cfg, self.model)
-                # Same convention as MTP (see resolve_mtp_checkpoint_source):
-                # an unset speculative_model means "the draft lives in the
-                # target checkpoint". For DSpark that is the embedded
-                # DeepSeek-V4-Pro flavour, whose draft is the target's mtp.*
-                # namespace. Defaulting rather than rejecting keeps the
-                # spec-dec API consistent across algorithms; pointing
-                # speculative_model at the target explicitly is equivalent.
-                if spec_cfg.speculative_model is None:
-                    spec_cfg.speculative_model = self.model
-                    if not spec_cfg.draft_is_embedded_in_target:
-                        raise ValueError(
-                            "speculative_config.speculative_model is unset, "
-                            "which means 'load the draft from the target "
-                            "checkpoint', but the target has no mtp.* draft "
-                            "weights. Point speculative_model at a standalone "
-                            "DSpark drafter checkpoint directory.")
                 # Warm the embedded-vs-standalone probe here, while we are in
                 # the main process and the checkpoint path is known local. The
                 # flag then travels with the config, so no rank repeats the

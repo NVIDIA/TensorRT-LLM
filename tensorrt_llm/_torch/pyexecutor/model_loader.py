@@ -71,7 +71,7 @@ from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
                            resolve_auto_ssm_cache_dtype,
                            resolve_mamba_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
-from .runtime_hooks import RuntimeHooks
+from .runtime_hooks import class_runtime_hooks
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -376,12 +376,8 @@ def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
     if (not isinstance(spec_config, DSparkDecodingConfig)
             or spec_config.draft_is_embedded_in_target):
         return
-    # The routed target is a class here. Hooks a target declares as a property
-    # of its instances read as the property object, so only a RuntimeHooks the
-    # class itself holds counts.
-    hooks = getattr(model_config.modeling_v2_target, "runtime_hooks", None)
-    if (isinstance(hooks, RuntimeHooks)
-            and hooks.dflash_policy.standalone_dspark_owns_context):
+    hooks = class_runtime_hooks(model_config.modeling_v2_target)
+    if hooks.dflash_policy.standalone_dspark_owns_context:
         # Set before the model and the KV cache creator consult the shared predicate.
         spec_config._allow_separate_draft_kv_cache = False
 
@@ -1183,7 +1179,8 @@ def load_model_from_auto_load_format(
             checkpoint_loader)
 
     # load separate draft weights
-    if spec_config is not None and spec_config.needs_separate_draft_weights:
+    if (spec_config is not None and spec_config.needs_separate_draft_weights
+            and not getattr(model, "loads_draft_weights_internally", False)):
         draft_weight_mapper = checkpoint_loader.get_initialized_draft_weight_mapper(
             model, weight_mapper)
         draft_load_kwargs = model_hooks.draft_checkpoint_load_kwargs(model)

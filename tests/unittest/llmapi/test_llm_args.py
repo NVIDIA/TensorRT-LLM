@@ -33,6 +33,8 @@ from tensorrt_llm._torch.models.modeling_gemma3 import Gemma3ForCausalLM
 from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForCausalLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import (DFlashRuntimePolicy,
+                                                          RuntimeHooks)
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.commands.serve import get_llm_args, is_non_default_or_required
@@ -1702,6 +1704,119 @@ def test_dflash_spec_dec_variant_unknown_until_checkpoint_read():
     spec_cfg.resolve_from_checkpoint()
 
     assert spec_cfg.spec_dec_variant is None
+
+
+@pytest.mark.cpu_only
+def test_dspark_context_kv_only_requires_standalone_checkpoint(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "deepseek_v41"}')
+    spec_cfg = DSparkDecodingConfig(max_draft_len=3,
+                                    speculative_model=tmp_path,
+                                    context_kv_only=True)
+    with pytest.raises(ValueError,
+                       match="context_kv_only requires a standalone DSpark"):
+        spec_cfg.resolve_from_checkpoint()
+
+
+class _InstanceHooksTarget:
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks:
+        return RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True,
+            supports_helix_rejection_sampling=True))
+
+
+@pytest.mark.cpu_only
+def test_dspark_context_projection_requires_target_and_server_support(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+    class SupportedTarget:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True))
+
+    class UnsupportedTarget:
+        pass
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3, speculative_model=tmp_path)
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        speculative_config=spec)
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=_InstanceHooksTarget)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    args._validate_dflash_target(config)
+    config.spec_config.context_kv_only = True
+    for target in (UnsupportedTarget, _InstanceHooksTarget):
+        config.modeling_v2_target = target
+        with pytest.raises(ValueError, match=f"{target.__name__}.*Unset"):
+            args._validate_dflash_target(config)
+    config.modeling_v2_target = SupportedTarget
+    args._validate_dflash_target(config)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with pytest.raises(ValueError, match="requires a disaggregated context"):
+        args._validate_dflash_target(config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("explicit", [False, True],
+                         ids=["inherited", "explicit"])
+def test_dspark_helix_uses_implicit_embedded_checkpoint(tmp_path: Path,
+                                                        explicit: bool) -> None:
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text('{"weight_map": {"mtp.0.weight": "model.safetensors"}}')
+    spec = DSparkDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    kwargs = dict(model=str(tmp_path),
+                  skip_tokenizer_init=True,
+                  context_parallel_size=2,
+                  cp_config=CpConfig(cp_type="HELIX"),
+                  speculative_config=spec)
+    if explicit:
+        with pytest.raises(ValueError, match="context parallelism is active"):
+            TorchLlmArgs(**kwargs)
+    else:
+        args = TorchLlmArgs(**kwargs)
+        resolved = args.speculative_config
+        assert isinstance(resolved, DSparkDecodingConfig)
+        assert resolved.speculative_model == args.model
+        assert resolved.draft_is_embedded_in_target
+        assert not resolved.use_rejection_sampling
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("supported,explicit", [(True, True), (False, True),
+                                                (False, False)])
+def test_dspark_helix_sampling_follows_resolved_target(tmp_path: Path,
+                                                       supported: bool,
+                                                       explicit: bool) -> None:
+
+    class SupportedTarget:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_helix_rejection_sampling=True))
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3,
+                                speculative_model=tmp_path,
+                                use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="HELIX"),
+                        speculative_config=spec)
+    target = SupportedTarget if supported else _InstanceHooksTarget
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=target)
+    assert config.spec_config.use_rejection_sampling
+    if explicit and not supported:
+        with pytest.raises(ValueError, match="sampled DSpark"):
+            args._validate_dflash_target(config)
+    else:
+        args._validate_dflash_target(config)
+        assert config.spec_config.use_rejection_sampling is supported
 
 
 @pytest.mark.cpu_only
