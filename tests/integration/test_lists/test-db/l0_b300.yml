@@ -148,6 +148,7 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/inkling2/ops TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_chunked_prefill.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_decode_graph.py TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_vision.py TIMEOUT (30)
   # Keep Shortcut QSA coverage on its family-owned implementations.
   - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py TIMEOUT (30)
   - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_sparse_gqa_nvfp4.py TIMEOUT (30)

@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Inkling 2 checkpoint's text-decoder tensors for a geometry, and a small geometry.
+"""The Inkling 2 checkpoint's tensors for a geometry, and a small geometry.
 
-`checkpoint_layout` restates the released checkpoint's tensors (names, shapes, dtypes) for any
-geometry, as its safetensors headers declare them for the release's. `SMALL_TEXT` and
-`small_quant_config` are a six-layer geometry that keeps every kind of layer the release has, and
-`random_checkpoint` fills a layout with values of the magnitudes a trained checkpoint has, so that
-a forward on it stays finite.
+`checkpoint_layout` restates the released checkpoint's text-decoder tensors (names, shapes,
+dtypes) for any geometry, as its safetensors headers declare them for the release's, and
+`vision_layout` its vision tower's. `SMALL_TEXT` and `small_quant_config` are a six-layer geometry
+that keeps every kind of layer the release has, and `SMALL_VISION` a two-layer tower that keeps
+the release's tiles; `random_checkpoint` and `random_vision_checkpoint` fill a layout with values
+of the magnitudes a trained checkpoint has, so that a forward on it stays finite.
 """
 
 from __future__ import annotations
@@ -15,7 +16,11 @@ import math
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.inkling2.config import ExpertFormat, InklingDims
+from tensorrt_llm._torch.modeling_v2.models.inkling2.config import (
+    ExpertFormat,
+    InklingDims,
+    InklingVisionDims,
+)
 
 BF16, F32, U8, F8 = torch.bfloat16, torch.float32, torch.uint8, torch.float8_e4m3fn
 
@@ -50,6 +55,22 @@ SMALL_TEXT = dict(
     log_scaling_alpha=0.1,
     log_scaling_n_floor=32,
     rms_norm_eps=1e-6,
+)
+
+
+#: Two encoder layers of width 64 (4 heads of 16) over the release's 20-pixel patches, merged 2x2
+#: into 40-pixel tiles, an 8 x 8 position grid, projected to `SMALL_TEXT`'s hidden width.
+SMALL_VISION = dict(
+    hidden_size=64,
+    num_hidden_layers=2,
+    num_attention_heads=4,
+    mlp_ratio=2.0,
+    native_patch_size=20,
+    adapter_merge_size=2,
+    posemb_grid_size=8,
+    projection_hidden_dim=128,
+    projector_bias=False,
+    layer_norm_eps=1e-5,
 )
 
 
@@ -192,5 +213,63 @@ def random_checkpoint(d: InklingDims, seed: int = 0) -> dict:
                 continue
         else:
             value = normal(shape, 1.0 / math.sqrt(fan_in))
+        out[name] = value.to(dtype)
+    return out
+
+
+def vision_layout(v: InklingVisionDims) -> dict:
+    """The vision tower's checkpoint tensors (`model.visual.*`) for geometry `v`, all BF16:
+    name -> (shape, dtype)."""
+    h, i = v.hidden_size, v.intermediate_size
+    b, e = "model.visual.backbone", "model.visual.backbone.embeddings"
+    out = {
+        f"{e}.class_embedding": (h,),
+        f"{e}.cls_position_embedding": (h,),
+        f"{e}.patch_embedding.weight": (h, v.patch_width),
+        f"{e}.position_embedding": (v.posemb_grid_size**2, h),
+        f"{b}.ln_pre.weight": (h,),
+        f"{b}.ln_pre.bias": (h,),
+        "model.visual.proj_in.weight": (v.projection_hidden_size, v.merged_width),
+        "model.visual.proj_out.weight": (v.text_hidden_size, v.projection_hidden_size),
+    }
+    for layer in range(v.num_layers):
+        p = f"{b}.layers.{layer}"
+        for norm in ("ln_1", "ln_2"):
+            out[f"{p}.{norm}.weight"] = (h,)
+            out[f"{p}.{norm}.bias"] = (h,)
+        out[f"{p}.ls_1.gamma"] = (h,)
+        out[f"{p}.ls_2.gamma"] = (h,)
+        for proj in ("q_proj", "k_proj", "v_proj", "out_proj"):
+            out[f"{p}.self_attn.{proj}.weight"] = (h, h)
+            out[f"{p}.self_attn.{proj}.bias"] = (h,)
+        out[f"{p}.mlp.c_fc.weight"] = (i, h)
+        out[f"{p}.mlp.c_fc.bias"] = (i,)
+        out[f"{p}.mlp.c_proj.weight"] = (h, i)
+        out[f"{p}.mlp.c_proj.bias"] = (h,)
+    return {name: (shape, BF16) for name, shape in out.items()}
+
+
+def random_vision_checkpoint(v: InklingVisionDims, seed: int = 0) -> dict:
+    """Vision tensors for geometry `v` (`vision_layout`), CPU, BF16, with trained magnitudes:
+    norm gains near 1, layer scales near 0.1, projections of RMS 1/sqrt(fan-in), small biases and
+    embeddings. Drawn from their own generator, so adding them leaves `random_checkpoint`'s
+    values as they were."""
+    g = torch.Generator().manual_seed(seed + 1_000_003)
+
+    def normal(shape, std, mean=0.0):
+        return torch.randn(shape, generator=g) * std + mean
+
+    out = {}
+    for name, (shape, dtype) in vision_layout(v).items():
+        if name.endswith(("ln_1.weight", "ln_2.weight", "ln_pre.weight")):
+            value = normal(shape, 0.1, 1.0)
+        elif name.endswith("gamma"):
+            value = normal(shape, 0.02, 0.1)
+        elif name.endswith(".position_embedding"):
+            value = normal(shape, 0.2)
+        elif name.endswith(("bias", "_embedding")):
+            value = normal(shape, 0.02)
+        else:
+            value = normal(shape, 1.0 / math.sqrt(shape[-1]))
         out[name] = value.to(dtype)
     return out

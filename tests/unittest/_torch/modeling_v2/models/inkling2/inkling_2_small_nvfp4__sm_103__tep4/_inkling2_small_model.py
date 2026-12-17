@@ -5,16 +5,20 @@ request and KV cache objects.
 
 The geometry (`SMALL_TEXT`) keeps every kind of layer the release has, at small sizes: five
 sliding layers with a 64-token window and a global one (layer 5), NVFP4 experts in layers 0-3
-and MXFP8 in 4-5, one 6-layer attention-residual block. `checkpoint_layout` names the checkpoint
-tensors of a geometry; `random_checkpoint` fills them with values of the magnitudes a trained
-checkpoint has, so that a forward stays finite.
+and MXFP8 in 4-5, one 6-layer attention-residual block; its vision tower (`SMALL_VISION`) has two
+layers over the release's 40-pixel tiles, and its image placeholder is token `IMAGE_ID`.
+`checkpoint_layout` and `vision_layout` name the checkpoint tensors of a geometry;
+`random_checkpoint` and `random_vision_checkpoint` fill them with values of the magnitudes a
+trained checkpoint has, so that a forward stays finite.
 
 `SmallModel` builds the target's shell at TP1/EP1 on the current GPU, loads such a checkpoint
 through the target's own `load_weights`, and keeps an `Inkling2KVCacheManager` beside it.
 `prefill` computes a prompt in the chunks given and `decode` one given token, each through an
 `LlmRequest`, the manager's context and generation calls and `TrtllmAttentionMetadata`, in the
-order the executor makes them without the overlap scheduler. Nothing is sampled: the caller
-gives the tokens.
+order the executor makes them without the overlap scheduler. A prompt with images comes with
+their tiles (`images`), which each chunk hands the shell as the executor would: the request's
+payload with its rows before and in the chunk, and the chunk's placeholder rows. Nothing is
+sampled: the caller gives the tokens.
 
 `assert_logits_agree` compares the logits of the same tokens computed through steps of other
 sizes, which round differently, by statistics that rounding barely moves (`logit_statistics`).
@@ -29,11 +33,19 @@ import itertools
 import json
 import os
 import tempfile
+from types import SimpleNamespace
 from typing import Callable, Iterator, Optional, Sequence
 
 import pytest
 import torch
-from _inkling2_checkpoint import BF16, SMALL_TEXT, random_checkpoint, small_quant_config
+from _inkling2_checkpoint import (
+    BF16,
+    SMALL_TEXT,
+    SMALL_VISION,
+    random_checkpoint,
+    random_vision_checkpoint,
+    small_quant_config,
+)
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionRuntimeFeatures
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
@@ -58,6 +70,8 @@ TOKENS_PER_BLOCK = 32
 MAX_SEQ_LEN = 1024
 MAX_BATCH_SIZE = 4
 MAX_NUM_TOKENS = 2048
+#: The small vocabulary's image placeholder (the release's is 200054).
+IMAGE_ID = 989
 #: Bounds on `logit_statistics` for the same tokens computed through steps of other sizes. Measured
 #: over three random models, chunked prefills give a mean difference of at most 0.73 and an
 #: agreement of at least 0.89; chunked prefills that lose their convolution windows or KV pages
@@ -107,7 +121,9 @@ class SmallModel:
         self._dir = tempfile.TemporaryDirectory(prefix="inkling2-small-")
         with open(os.path.join(self._dir.name, "hf_quant_config.json"), "w") as f:
             json.dump(small_quant_config(), f)
-        config = Inkling2Config(text_config=dict(SMALL_TEXT))
+        config = Inkling2Config(
+            text_config=dict(SMALL_TEXT), vision_config=dict(SMALL_VISION), image_token_id=IMAGE_ID
+        )
         config._name_or_path = self._dir.name
         config.torch_dtype = BF16
         self.config = config
@@ -118,7 +134,13 @@ class SmallModel:
         with torch.device("cuda"):
             self.model = modeling.ModelingV2Inkling2SmallNvfp4Sm103Tep4(self.model_config)
         self.dims = self.model.model.dims
-        self.model.load_weights(random_checkpoint(self.dims, seed))
+        self.vision_dims = self.model.model.vision_dims
+        self.model.load_weights(
+            {
+                **random_checkpoint(self.dims, seed),
+                **random_vision_checkpoint(self.vision_dims, seed),
+            }
+        )
         self.model.post_load_weights()
         self.model.eval()
         windows = [
@@ -185,11 +207,15 @@ class SmallModel:
         request: LlmRequest,
         chunks: Sequence[int],
         between_chunks: Optional[Callable[[LlmRequest], None]] = None,
+        images: Optional[dict] = None,
     ) -> torch.Tensor:
         """Compute the request's prompt in chunks of the given sizes; every prompt token's logits
-        `[P, vocab]` fp32. `between_chunks` runs after every chunk but the last."""
+        `[P, vocab]` fp32. `between_chunks` runs after every chunk but the last. `images` is the
+        input processor's payload for the prompt's `IMAGE_ID` placeholders (`pixel_values` on the
+        device, `image_grid_thw` on the host)."""
         prompt = request.get_tokens(0)
         assert sum(chunks) == len(prompt), (chunks, len(prompt))
+        placeholders = [i for i, token in enumerate(prompt) if token == IMAGE_ID]
         logits = []
         for n in chunks:
             begin = request.context_current_position
@@ -205,7 +231,10 @@ class SmallModel:
             resized = self.manager.resize_context(request, n)
             assert resized, "no KV cache capacity for the chunk"
             self.manager.prepare_resources(batch)
-            logits.append(self._forward([request], [prompt[begin : begin + n]], [begin], True))
+            mm = self._multimodal_kwargs(images, placeholders, begin, n)
+            logits.append(
+                self._forward([request], [prompt[begin : begin + n]], [begin], True, **mm)
+            )
             request.move_to_next_context_chunk()
             if request.context_remaining_length == 0:
                 request.state = LlmRequestState.GENERATION_IN_PROGRESS
@@ -287,16 +316,39 @@ class SmallModel:
         return ids, positions
 
     @staticmethod
+    def _multimodal_kwargs(images, placeholders, begin: int, n: int) -> dict:
+        """What the executor hands the shell for one request's chunk `[begin, begin + n)`."""
+        if images is None:
+            return {}
+        rows = [p - begin for p in placeholders if begin <= p < begin + n]
+        if not rows:
+            return {}
+        runtime = SimpleNamespace(
+            num_cached_mm_tokens=sum(p < begin for p in placeholders),
+            num_mm_tokens_in_chunk=len(rows),
+            total_embeds_in_request=len(placeholders),
+        )
+        params = SimpleNamespace(multimodal_data={"image": images}, multimodal_runtime=runtime)
+        return dict(
+            multimodal_params=[params],
+            mm_token_indices=torch.tensor(rows, dtype=torch.int64, device="cuda"),
+        )
+
+    @staticmethod
     def _generation_batch(requests: Sequence[LlmRequest]) -> ScheduledRequests:
         batch = ScheduledRequests()
         batch.generation_requests = list(requests)
         return batch
 
-    def _forward(self, requests, tokens, past, is_context: bool) -> torch.Tensor:
+    def _forward(self, requests, tokens, past, is_context: bool, **multimodal) -> torch.Tensor:
         md = self.metadata(requests, [len(t) for t in tokens], past, is_context)
         ids, positions = self.inputs(tokens, past)
         logits = self.model.forward(
-            md, input_ids=ids, position_ids=positions, return_context_logits=is_context
+            md,
+            input_ids=ids,
+            position_ids=positions,
+            return_context_logits=is_context,
+            **multimodal,
         )
         return logits.float()
 

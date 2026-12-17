@@ -29,15 +29,16 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 
 ## Feature Support Notes
 
-* **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), text input only, with a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs, and every step runs under the overlap scheduler. Steps that compute prompt tokens run eagerly. The exception is a final one-token context (a one-token prompt or last chunk), which runs as a decode row.
+* **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), with text and image input and a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs, and every step runs under the overlap scheduler. Steps that compute prompt tokens run eagerly. The exception is a final one-token context (a one-token prompt or last chunk), which runs as a decode row.
 * **TensorRT LLM builds the model only for that deployment.** Unless the configuration sets them, the model turns KV cache block reuse off and sets `max_seq_len` to 262,144. So `trtllm-serve` and the LLM API need no setting beyond the parallelism; `trtllm-eval` needs one more (see [Troubleshooting Tips](#troubleshooting-tips)). The model refuses `kv_cache_config.enable_block_reuse: true`, a `max_seq_len` above 262,144, and these changes to the defaults:
   * in `kv_cache_config`: `use_kv_cache_manager_v2: false`, a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, and a `pool_ratio` without one entry per window (two);
-  * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
+  * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), a vision-encoder-only engine (`mm_encoder_only`), the `multimodal_config` options `encoder_data_parallel_size`, `encoder_cuda_graph`, `encoder_attention_backend`, `vision_gpu_normalize`, `encoder_side_stream_max_ahead` and `video_pruning_rate`, the encoder limits `encoder_max_batch_size` and `encoder_max_num_tokens`, speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
 
   Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
-* **Not supported yet:** KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, image input, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
+* **Not supported yet:** KV-cache block reuse, beam search, speculative decoding (DSpark), disaggregated serving, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
 * **Chunked prefill is supported.** With `enable_chunked_prefill: true`, as in the configuration below, a prompt longer than `max_num_tokens` is computed over several steps.
 * **Reasoning and tool calling are supported** with the `inkling` reasoning and tool parsers.
+* **Image input is supported**, one or more images per request; see [Image Input](#image-input). Each image costs one prompt token per 40x40-pixel tile, since images are never resized.
 * **Performance:** decode steps run under CUDA graphs with the overlap scheduler; the attention and MoE kernels are functional, not yet tuned.
 
 ## Deployment Steps
@@ -289,6 +290,45 @@ The model then answers from the result; in our run: `Paris is currently sunny an
 
 Without `tools` in the request, Chat Completions does not run the tool parser. If the model writes a tool invocation anyway, `content` returns each complete one with its framing (`<|message_model|>`, `<|content_invoke_tool_json|>` and `<|end_message|>` around the JSON payload). Send `tools` to get the calls in `tool_calls`; the Responses API removes the framing either way.
 
+### Image Input
+
+Send images as `image_url` content parts, as URLs or base64 data URLs; the chat template places each one where it appears in the message. A request may carry several images.
+
+```shell
+curl http://localhost:8000/v1/chat/completions -H "Content-Type: application/json" -d '{
+    "model": "thinkingmachines/Inkling-2-Small",
+    "messages": [{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": "https://huggingface.co/datasets/huggingface/documentation-images/resolve/main/pipeline-cat-chonk.jpeg"}},
+        {"type": "text", "text": "What animal is in this image?"}
+    ]}],
+    "max_tokens": 1024,
+    "chat_template_kwargs": {"reasoning_effort": "none"}
+}' -w "\n"
+```
+
+The image is not resized: it is padded to whole tiles of 40x40 pixels, and each tile becomes one prompt token, so a 1920x1080 image costs 1,296 tokens and a 4K image about 5,200. Budget `max_seq_len` for them, and downscale large images on the client when the detail is not needed. The vision tower runs on every GPU of the tray, in BF16; it takes about 0.6 GiB of each GPU's memory. A deployment that never receives images can set `disable_mm_encoder: true` in the YAML file to skip it, and then refuses requests with images.
+
+The server pastes an image with transparency (for example a PNG with an alpha channel) onto a white background before the model reads it. The LLM API does not: it composites a PIL image that has an alpha channel onto a gray checkerboard, as the model's transformers processor does. Remove the transparency on the client if both paths must read the same pixels.
+
+Through the LLM API, put one `<|unused_200054|>` placeholder in the prompt per image, in the order of `multi_modal_data["image"]`, or render the prompt with the chat template, which writes the placeholders itself. With the `llm` of the [LLM API](#llm-api) example:
+
+```python
+from PIL import Image
+
+from tensorrt_llm import SamplingParams
+
+prompt = llm.tokenizer.apply_chat_template(
+    [{"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Describe this image."}]}],
+    tokenize=False,
+    add_generation_prompt=True,
+    reasoning_effort="none",
+)
+output = llm.generate(
+    {"prompt": prompt, "multi_modal_data": {"image": [Image.open("photo.jpg")]}},
+    SamplingParams(max_tokens=256),
+)
+```
+
 ## Accuracy
 
 Measured on one GB300 tray with this target (TP4/EP4, eager), against the model's SGLang implementation (`lmsysorg/sglang:dev-inkling-2-small`, TP4/EP4) with the same client:
@@ -308,13 +348,15 @@ GSM8K under the InferenceX protocol scores 97.80 through the LLM API with decode
 * **Startup fails with `'Inkling2ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target matches this deployment`:** the deployment differs from the validated one, so the Modeling V2 target declined it, and TensorRT LLM has no other implementation of this model. The rest of the message names the unmet conditions; with `attn_backend: FLASHINFER`, for example:
 
   ```text
-  the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 and MoE EP4, text only; this deployment lacks: the TRTLLM attention backend (attn_backend TRTLLM) (...)
+  the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 and MoE EP4; this deployment lacks: the TRTLLM attention backend (attn_backend TRTLLM) (...)
   ```
 
   With `modeling_v2: require` in the YAML file, the error reads `modeling_v2='require', but no target fits 'Inkling2ForConditionalGeneration': ...`, with the same conditions.
 * **Startup fails with `ModelingV2Inkling2SmallNvfp4Sm103Tep4 does not support kv_cache_config.enable_block_reuse`:** the configuration turns KV cache block reuse on, which the model does not support. Remove the setting, or set `kv_cache_config.enable_block_reuse: false`. `trtllm-eval` turns block reuse on itself: pass `--disable_kv_cache_reuse`, or a YAML file that turns it off, such as the one above.
 * **A request fails with `The prompt length (...) should not exceed max_num_tokens (...)`:** set `enable_chunked_prefill: true`, or raise `max_num_tokens`.
 * **`content` is empty and `finish_reason` is `length`:** the reasoning used up `max_tokens`. Raise `max_tokens` or lower the reasoning effort.
-* **A request with an image fails with `Unknown modality: image` (HTTP 400):** this deployment takes text input only. The LLM API does not reject images: it drops a prompt's `multi_modal_data` and runs the request on its text alone.
+* **A request with images fails with `the prompt holds N image placeholders (<|unused_200054|>) for M images`:** through the LLM API, the prompt needs one placeholder per image in `multi_modal_data`; the chat template writes them for chat requests.
+* **A request with images fails with `are an image as [H, W, C] and as [C, H, W]`:** through the LLM API, uint8 pixels of that shape can be read in two layouts. Send the image as a PIL image.
+* **A request with images fails with `This worker runs no multimodal encoder (disable_mm_encoder=True)`:** the server runs with `disable_mm_encoder: true`, so the model has no vision tower.
 * **Tool calls or reasoning content not parsed:** pass `--tool_parser inkling` and `--reasoning_parser inkling` on the `trtllm-serve` command line; `auto` resolves to `inkling` only for a local checkpoint directory.
 * **CUDA out-of-memory errors:** reduce `kv_cache_config.free_gpu_memory_fraction`, `max_batch_size`, or `max_seq_len`, or capture fewer `cuda_graph_config.batch_sizes`.

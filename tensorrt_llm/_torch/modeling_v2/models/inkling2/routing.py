@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Optional, Tuple
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, input_processor_for, routes
 from .config import (
     ExpertFormat,
     InklingDims,
@@ -104,6 +104,35 @@ def _expert_formats(pretrained_config: Any, text: Any) -> Tuple[bool, Optional[s
     return formats == _SMALL_EXPERT_FORMATS, None
 
 
+#: The `multimodal_config` options the target's vision tower does not implement, each with the
+#: value that leaves it off: the tower runs inline, eagerly, replicated on every rank, on its own
+#: attention, and the target takes no video.
+_ENCODER_OPTIONS_OFF = {
+    "encoder_data_parallel_size": None,
+    "encoder_cuda_graph": None,
+    "encoder_attention_backend": None,
+    "vision_gpu_normalize": False,
+    "encoder_side_stream_max_ahead": 0,
+    "video_pruning_rate": None,
+}
+
+
+#: The limits on the encoder's work in one iteration. The tower runs inside the step, on the
+#: images that the step computes, so no scheduler holds its work to a limit.
+_ENCODER_LIMITS = ("encoder_max_batch_size", "encoder_max_num_tokens")
+
+
+def _encoder_options_set(multimodal_config: Any) -> list[str]:
+    """The options of `_ENCODER_OPTIONS_OFF` that `multimodal_config` turns on."""
+    if multimodal_config is None:
+        return []
+    return [
+        name
+        for name, off in _ENCODER_OPTIONS_OFF.items()
+        if getattr(multimodal_config, name, off) != off
+    ]
+
+
 @routes("Inkling2ForConditionalGeneration", has_builtin=False)
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
@@ -134,6 +163,14 @@ def route(
         formats_fact += f" (reading them failed: {formats_error})"
     pool_ratio = kv_cache_config.pool_ratio
     window_kinds = len(set(cache_windows if cache_windows is not None else _SMALL_WINDOWS))
+    encoder_options = _encoder_options_set(llm_args.multimodal_config)
+    encoder_fact = f"no multimodal_config option of {', '.join(_ENCODER_OPTIONS_OFF)}"
+    if encoder_options:
+        encoder_fact += f" (set: {', '.join(encoder_options)})"
+    encoder_limits = [name for name in _ENCODER_LIMITS if getattr(llm_args, name, None) is not None]
+    limits_fact = f"no encoder limit ({' and '.join(_ENCODER_LIMITS)} unset)"
+    if encoder_limits:
+        limits_fact += f" (set: {', '.join(encoder_limits)})"
     facts = {
         "an sm_103 GPU (GB300, B300)": compute_capability in _SMS,
         "Inkling-2-Small's shape (48 layers, hidden 4608, 384 experts)": shape == _SMALL,
@@ -162,6 +199,10 @@ def route(
         ),
         # A connector would load KV pages for a prefix whose convolution windows were never run.
         "no KV cache connector (kv_connector_config unset)": llm_args.kv_connector_config is None,
+        # The vision tower runs in the same engine as the decoder.
+        "not a vision-encoder-only engine (mm_encoder_only off)": not llm_args.mm_encoder_only,
+        encoder_fact: not encoder_options,
+        limits_fact: not encoder_limits,
         # Decode steps read the TRTLLM backend's device KV lengths and may be captured; a step
         # with context requests plans its tiles on the host, so it must run eagerly.
         "the TRTLLM attention backend (attn_backend TRTLLM)": (
@@ -196,7 +237,22 @@ def route(
         return ModelingV2Inkling2SmallNvfp4Sm103Tep4
     raise NoTarget(
         "the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 "
-        f"and MoE EP4, text only; this deployment lacks: {'; '.join(unmet)} (compute "
-        f"capability {compute_capability}, shape {shape}, world {mapping.world_size} tp "
-        f"{mapping.tp_size} moe_ep {mapping.moe_ep_size} moe_tp {mapping.moe_tp_size})"
+        f"and MoE EP4; this deployment lacks: {'; '.join(unmet)} (compute capability "
+        f"{compute_capability}, shape {shape}, world {mapping.world_size} tp {mapping.tp_size} "
+        f"moe_ep {mapping.moe_ep_size} moe_tp {mapping.moe_tp_size})"
     )
+
+
+@input_processor_for("Inkling2ForConditionalGeneration")
+def input_processor_class(config: Any) -> type:
+    """The family's image input processor, with the prompt placeholders of model_type `inkling2`.
+    The driver process builds it without building the model."""
+    from tensorrt_llm.inputs.registry import MULTIMODAL_PLACEHOLDER_REGISTRY
+
+    from .inputs import MODEL_TYPE, PLACEHOLDERS, Inkling2InputProcessor
+
+    MULTIMODAL_PLACEHOLDER_REGISTRY.set_placeholder_metadata(
+        MODEL_TYPE, PLACEHOLDERS, registrant_module=__name__
+    )
+    Inkling2InputProcessor._registered_model_type = MODEL_TYPE
+    return Inkling2InputProcessor

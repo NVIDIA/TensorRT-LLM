@@ -32,7 +32,13 @@ and the transform on the way. `declare` allocates them (the engine materializes 
   weight, fp32 logits; fp32 bias). `lm_head` is the shell's vocab-parallel module; `load` fills
   its rows of `unembed`.
 
-Only the text decoder's tensors (`model.llm.*`) are loaded: the target is text only and drafts nothing.
+* **The vision tower** (`model.visual.*`, BF16) is replicated whole. Each layer's q, k and v
+  projections are stacked into one weight and one bias; the class token is stored with its
+  position embedding added. With the engine's `disable_mm_encoder` the tower is neither declared
+  nor read.
+
+The text decoder's tensors (`model.llm.*`) and the vision tower's are loaded; the DSpark drafter
+(`mtp.safetensors`) is not: the target drafts nothing.
 """
 
 from __future__ import annotations
@@ -44,12 +50,13 @@ from typing import Any, Callable, Optional
 import torch
 import torch.nn as nn
 
-from ..config import ExpertFormat, InklingDims
+from ..config import ExpertFormat, InklingDims, InklingVisionDims
 from ..ops.moe.inkling2_nvfp4_experts import fc1_row_order, swizzle_block_scales
 
-#: Prefix of the text decoder's tensors in the checkpoint. The target loads every one of them and
-#: nothing else: not the vision tower (`model.visual.*`) nor the DSpark drafter (`mtp.safetensors`).
+#: Prefix of the text decoder's tensors in the checkpoint; the target loads every one of them.
 LLM = "model.llm"
+#: Prefix of the vision tower's tensors; loaded whole, unless the engine disables the encoder.
+VISUAL = "model.visual"
 
 
 @dataclass(frozen=True)
@@ -61,6 +68,8 @@ class Shares:
     tp_rank: int
     ep_size: int
     ep_rank: int
+    #: The vision tower's geometry, or None for a model built without it.
+    vision: Optional[InklingVisionDims] = None
 
     @property
     def heads(self) -> int:
@@ -99,12 +108,14 @@ class Shares:
         return slice(self.expert_offset, self.expert_offset + self.local_experts)
 
 
-def shares_of(model: InklingDims, mapping) -> Shares:
+def shares_of(model: InklingDims, mapping, vision: Optional[InklingVisionDims] = None) -> Shares:
     assert mapping.pp_size == 1 and mapping.cp_size == 1, "no pipeline or context parallelism"
     assert not mapping.enable_attention_dp, "attention DP is not implemented"
     assert mapping.moe_tp_size == 1, "the experts are split by EP only"
     assert mapping.moe_ep_size == mapping.tp_size, "EP must span the TP group"
-    s = Shares(model, mapping.tp_size, mapping.tp_rank, mapping.moe_ep_size, mapping.moe_ep_rank)
+    s = Shares(
+        model, mapping.tp_size, mapping.tp_rank, mapping.moe_ep_size, mapping.moe_ep_rank, vision
+    )
     assert model.num_heads % s.tp_size == 0 and model.num_kv_heads % s.tp_size == 0
     assert model.num_experts % s.ep_size == 0
     return s
@@ -189,6 +200,17 @@ def _nvfp4_alpha(srcs, s: Shares) -> torch.Tensor:
 def _raw_u8(srcs, s: Shares) -> torch.Tensor:
     (t,) = srcs
     return t.view(torch.uint8).contiguous()
+
+
+def _stacked(srcs, s: Shares) -> torch.Tensor:
+    """The sources whole, stacked along their first axis (a replicated q/k/v projection)."""
+    return torch.cat(srcs, dim=0).contiguous()
+
+
+def _summed(srcs, s: Shares) -> torch.Tensor:
+    """The sources added in their dtype (the class token and its position embedding, in bf16)."""
+    a, b = srcs
+    return (a + b).contiguous()
 
 
 @dataclass(frozen=True)
@@ -355,6 +377,64 @@ def model_entries(s: Shares) -> list[Entry]:
     ]
 
 
+def vision_entries(v: InklingVisionDims) -> list[Entry]:
+    """The vision tower, replicated: `vis_*` for the embedding, pre-norm and merger,
+    `vis<layer>_*` for each encoder layer."""
+    bf16 = torch.bfloat16
+    h, i = v.hidden_size, v.intermediate_size
+    b = f"{VISUAL}.backbone"
+    e = f"{b}.embeddings"
+    entries = [
+        Entry("vis_patch", (h, v.patch_width), bf16, (f"{e}.patch_embedding.weight",), _as_is),
+        Entry("vis_pos", (v.posemb_grid_size**2, h), bf16, (f"{e}.position_embedding",), _as_is),
+        Entry(
+            "vis_cls",
+            (h,),
+            bf16,
+            (f"{e}.class_embedding", f"{e}.cls_position_embedding"),
+            _summed,
+        ),
+        Entry("vis_pre_norm_w", (h,), bf16, (f"{b}.ln_pre.weight",), _as_is),
+        Entry("vis_pre_norm_b", (h,), bf16, (f"{b}.ln_pre.bias",), _as_is),
+        Entry(
+            "vis_proj_in",
+            (v.projection_hidden_size, v.merged_width),
+            bf16,
+            (f"{VISUAL}.proj_in.weight",),
+            _as_is,
+        ),
+        Entry(
+            "vis_proj_out",
+            (v.text_hidden_size, v.projection_hidden_size),
+            bf16,
+            (f"{VISUAL}.proj_out.weight",),
+            _as_is,
+        ),
+    ]
+    for layer in range(v.num_layers):
+        p = f"{b}.layers.{layer}"
+        a = f"{p}.self_attn"
+        name = f"vis{layer}_"
+        qkv = tuple(f"{a}.{x}_proj" for x in "qkv")
+        entries += [
+            Entry(name + "ln1_w", (h,), bf16, (f"{p}.ln_1.weight",), _as_is),
+            Entry(name + "ln1_b", (h,), bf16, (f"{p}.ln_1.bias",), _as_is),
+            Entry(name + "qkv", (3 * h, h), bf16, tuple(f"{x}.weight" for x in qkv), _stacked),
+            Entry(name + "qkv_b", (3 * h,), bf16, tuple(f"{x}.bias" for x in qkv), _stacked),
+            Entry(name + "out", (h, h), bf16, (f"{a}.out_proj.weight",), _as_is),
+            Entry(name + "out_b", (h,), bf16, (f"{a}.out_proj.bias",), _as_is),
+            Entry(name + "ls1", (h,), bf16, (f"{p}.ls_1.gamma",), _as_is),
+            Entry(name + "ln2_w", (h,), bf16, (f"{p}.ln_2.weight",), _as_is),
+            Entry(name + "ln2_b", (h,), bf16, (f"{p}.ln_2.bias",), _as_is),
+            Entry(name + "fc1", (i, h), bf16, (f"{p}.mlp.c_fc.weight",), _as_is),
+            Entry(name + "fc1_b", (i,), bf16, (f"{p}.mlp.c_fc.bias",), _as_is),
+            Entry(name + "fc2", (h, i), bf16, (f"{p}.mlp.c_proj.weight",), _as_is),
+            Entry(name + "fc2_b", (h,), bf16, (f"{p}.mlp.c_proj.bias",), _as_is),
+            Entry(name + "ls2", (h,), bf16, (f"{p}.ls_2.gamma",), _as_is),
+        ]
+    return entries
+
+
 def _key(layer: Optional[int], name: str) -> str:
     return name if layer is None else f"l{layer}_{name}"
 
@@ -363,6 +443,8 @@ def all_entries(s: Shares) -> list[tuple[Optional[int], Entry]]:
     rows = [(None, entry) for entry in model_entries(s)]
     for layer in range(s.model.num_layers):
         rows += [(layer, entry) for entry in layer_entries(s, layer)]
+    if s.vision is not None:
+        rows += [(None, entry) for entry in vision_entries(s.vision)]
     return rows
 
 
@@ -386,7 +468,8 @@ def load(model, weights, s: Shares) -> None:
     """Fill every declared weight and the shell's lm_head rows from the checkpoint.
 
     `weights` is the engine's lazy view (`weights[name][a:b]` reads only those rows). Every
-    text-decoder tensor of the checkpoint must be consumed; other tensors are not read.
+    text-decoder tensor of the checkpoint must be consumed, and so must every vision tensor when
+    the tower is declared; other tensors are not read.
     """
     core = model.model
     consumed: set[str] = set()
@@ -424,7 +507,8 @@ def load(model, weights, s: Shares) -> None:
     lm_head.data[: unembed.shape[0]].copy_(unembed)
     torch.cuda.synchronize()
 
+    prefixes = (f"{LLM}.",) + ((f"{VISUAL}.",) if s.vision is not None else ())
     leftover = [
-        name for name in weights.keys() if name.startswith(f"{LLM}.") and name not in consumed
+        name for name in weights.keys() if name.startswith(prefixes) and name not in consumed
     ]
-    assert not leftover, f"text-decoder tensors the table does not name: {sorted(leftover)[:8]}"
+    assert not leftover, f"checkpoint tensors the table does not name: {sorted(leftover)[:8]}"
