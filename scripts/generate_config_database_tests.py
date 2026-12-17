@@ -24,6 +24,7 @@ This script:
 import copy
 import sys
 from collections import defaultdict
+from collections.abc import Iterable
 from pathlib import Path
 
 import yaml
@@ -149,7 +150,7 @@ def recipe_to_server_config(recipe: Recipe, llm_api_config: dict) -> dict:
     return server_config
 
 
-def group_recipes_by_scenario(recipes: RecipeList) -> dict:
+def group_recipes_by_scenario(recipes: Iterable[Recipe]) -> dict:
     """Group recipes by scenario key (model, gpu, isl, osl, num_gpus)."""
     groups = defaultdict(list)
     for recipe in recipes:
@@ -188,6 +189,18 @@ def group_recipes_by_num_gpus(recipes: list[Recipe]) -> dict[int, list[Recipe]]:
     for recipe in recipes:
         groups[recipe.num_gpus].append(recipe)
     return groups
+
+
+def scheduled_server_names(recipes: list[Recipe]) -> list[str]:
+    """Keep all server configs available, but schedule one GPT-OSS run per scenario."""
+    names = []
+    for group in group_recipes_by_scenario(recipes).values():
+        if group[0].model == "openai/gpt-oss-120b":
+            # Key recipes are in concurrency order. Prefer balanced, then minimum latency.
+            names.append(generate_server_name(group[(len(group) - 1) // 2]))
+        else:
+            names.extend(generate_server_name(recipe) for recipe in group)
+    return names
 
 
 def generate_aggr_config(recipes: list[Recipe]) -> dict[str, list[dict]]:
@@ -249,7 +262,7 @@ def generate_tests(test_list_path: Path = TEST_LIST_PATH, test_config_dir: Path 
         # Generate condition entries grouped by num_gpus
         num_gpus_groups = group_recipes_by_num_gpus(gpu_recipes)
         for num_gpus in sorted(num_gpus_groups.keys()):
-            server_names = [generate_server_name(r) for r in num_gpus_groups[num_gpus]]
+            server_names = scheduled_server_names(num_gpus_groups[num_gpus])
             entry = generate_condition_entry(gpu_name, num_gpus, config_name, server_names)
             condition_entries.append(entry)
 
