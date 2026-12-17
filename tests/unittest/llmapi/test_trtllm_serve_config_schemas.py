@@ -3816,3 +3816,36 @@ def test_disagg_dwdp_accepts_inherited_ulysses_cp_layout(schemas: dict[str, dict
             },
         }
     )
+
+
+@pytest.mark.parametrize("filename", [generator.SERVE_SCHEMA, generator.DISAGG_SCHEMA])
+def test_engram_fabric_config(schemas: dict[str, dict], filename: str) -> None:
+    from pydantic import ValidationError
+
+    from tensorrt_llm.llmapi.llm_args import EngramFabricConfig, TorchLlmArgs
+
+    assert TorchLlmArgs.model_fields["engram_fabric_config"].default is None
+    validator = Draft202012Validator(schemas[filename])
+    base = {"directory": "/shared/run", "role": "ctx_import"}
+    for overrides, valid in [
+        ({"role": "gen_export"}, True),
+        ({"timeout_s": 0, "replicas": 2}, True),
+        ({"role": "both"}, False),
+        ({"directory": "relative"}, False),
+        ({"timeout_s": -1}, False),
+        ({"timeout_s": float("inf")}, False),
+        ({"replicas": 0}, False),
+        ({"export_tp": False}, False),
+        ({"export_tp": 0}, False),
+        ({"typo": True}, False),
+    ]:
+        value = {**base, **overrides}
+        config = {"engram_fabric_config": value}
+        if filename == generator.DISAGG_SCHEMA:
+            config = {"context_servers": config}
+        assert validator.is_valid(config) == valid, value
+        if valid:
+            EngramFabricConfig.model_validate(value)
+        else:
+            with pytest.raises(ValidationError):
+                EngramFabricConfig.model_validate(value)
