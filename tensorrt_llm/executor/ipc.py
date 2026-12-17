@@ -81,6 +81,7 @@ class ZeroMqQueue:
     _staged_message: Optional[tuple[bytes, Optional[bytes]]] = None
     _recv_timeout_ms: Optional[int] = None
     parse_gate: Optional[Callable[[], None]] = None
+    authenticated_parse_gate: Optional[Callable[[], None]] = None
     is_async: bool = False
     is_server: bool = False
     name: Optional[str] = None
@@ -650,6 +651,9 @@ class ZeroMqQueue:
                     from .zmq_wire.transport import FrameAuthError
                     raise FrameAuthError("HMAC verification failed")
                 raise HmacVerificationError("HMAC verification failed")
+            # Bound listeners and connected peers both finish authentication here.
+            if self.authenticated_parse_gate is not None and not self.is_async:
+                self.authenticated_parse_gate()
             if self._serve_engine_wire_enabled:
                 raw = self._parse_serve_engine_frame(data)
                 if raw is not None:
