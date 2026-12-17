@@ -15,8 +15,9 @@ reference (the reference keeps the fc1 output and activation in fp32, and fc2 ad
 atomics). The workspace's counters are back at 0 after the launches.
 
 Tail rows: an fc2 tile reads 32 q1 rows from its expert's first row on; the rows past the expert's last row must never
-reach the output, whatever they hold (the reviewer's case: four tokens on local experts 0 and 1, expert 1's q1 and
-expert 0's down weights large enough that their product overflows to Inf in bf16; the exact output is 0).
+reach the output, whatever they hold: q1 is filled with NaN before each launch, so those rows give non-finite
+accumulators (the reviewer's case: four tokens on local experts 0 and 1, expert 1's q1 and expert 0's down weights
+large enough to overflow if they met; the exact output is 0).
 
 Input checks: inputs the kernels would compute wrongly are refused before a launch (a strided counter of the router,
 a hidden width the split gate | up launch does not cover with whole unrolled steps, strided scales).
@@ -44,6 +45,9 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
     # before the target import, which loads the sm_120 native library
     pytest.skip("the sm_120 target's native router and MoE decode kernels", allow_module_level=True)
 
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.kernels.moe import (  # noqa: E402,E501
+    routed_decode,
+)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe import (  # noqa: E402,E501
     moe_decode,
 )
@@ -231,7 +235,7 @@ def _mxfp4(rows, k, e, set_ones, exps_of):
     return packed.view(torch.int64), swz
 
 
-def test_routed_tail_rows_never_reach_the_output():
+def test_routed_tail_rows_never_reach_the_output(monkeypatch):
     s = _ROUTED.CELLS[0].spec
     h, inter, local = s["hidden"], s["inter"], s["local"]
     gw = torch.zeros(s["experts"], h, dtype=torch.bfloat16, device=DEV)
@@ -252,8 +256,17 @@ def test_routed_tail_rows_never_reach_the_output():
     x = torch.zeros(4, h, dtype=torch.bfloat16, device=DEV)
     x[:, :2] = 8.0
     args = (x, gw, gb, s["scale"], w31, w31_sf, w2, w2_sf, s["limit"], 0)
-    # the tail rows' contents depend on timing and on what the buffer held before
-    for _ in range(20):
+    # q1 starts as NaN, so every row fc1 does not write (each expert's gap) is non-finite: the tail rows of a tile
+    # give non-finite accumulators, which must not reach the output
+    real_out_buffers = routed_decode.out_buffers
+
+    def nan_q1(*a, **k):
+        zeroed, q1, sf1, out = real_out_buffers(*a, **k)
+        q1.view(torch.uint8).fill_(0x7F)  # E4M3 NaN
+        return zeroed, q1, sf1, out
+
+    monkeypatch.setattr(routed_decode, "out_buffers", nan_q1)
+    for _ in range(3):
         _, _, y = _ROUTED(*args)
         torch.cuda.synchronize()
         assert bool(torch.isfinite(y).all()) and not bool(y.any()), "a tail row reached the output"
