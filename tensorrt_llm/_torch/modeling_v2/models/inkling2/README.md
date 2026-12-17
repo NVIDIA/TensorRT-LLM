@@ -42,9 +42,9 @@ inkling2/
 
 The released checkpoint on one GB300 tray: attention TP4 (12 query and 2 KV heads per rank), MoE
 EP4 (96 experts per rank), BF16 KV cache. The baseline runs eagerly, without CUDA graphs, the
-overlap scheduler, chunked prefill, KV cache block reuse, beam search or speculative decoding, at an
-explicit `max_seq_len` of at most 262144. Routing admits any `SM103` GPU, B300 too, though only GB300
-was validated, and refuses any other deployment, saying which condition failed.
+overlap scheduler, KV cache block reuse, beam search or speculative decoding, at an explicit
+`max_seq_len` of at most 262144; prefill may be chunked. Routing admits any `SM103` GPU, B300 too,
+though only GB300 was validated, and refuses any other deployment, saying which condition failed.
 
 ```python
 from tensorrt_llm import LLM, SamplingParams
