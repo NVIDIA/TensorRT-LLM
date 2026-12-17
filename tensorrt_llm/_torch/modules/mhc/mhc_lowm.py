@@ -255,6 +255,14 @@ def _compiled_streamk_boundary(
         quant,
         vectors=_vectors(layout.rows, 5120),
         residual_after_wait=residual_after_wait,
+        moe_rows=0,
+        fold_mode=None,
+        fold_topk=0,
+        fold_scores=False,
+        fold_num_experts=0,
+        fold_idx_i32=False,
+        fold_shared_live_rows=False,
+        l2_residual=True,
         streamk_layout=layout,
     )
 
@@ -1146,26 +1154,23 @@ def mhc_post_collapse_norm(
             return res_out.view(m, mult, hidden), out, quantized
         return res_out.view(m, mult, hidden), out
 
-    fn = (
-        _compiled_streamk_boundary(streamk_layout, norm_eps, residual_after_wait, quant)
-        if streamk_layout
-        else _compiled_post_collapse_norm(
-            hidden,
-            float(norm_eps),
-            post_update,
-            get_env_enable_pdl(),
-            quant,
-            vectors=_vectors(m, hidden),
-            residual_after_wait=residual_after_wait,
-            moe_rows=moe_rows,
-            fold_mode=fold_mode,
-            fold_topk=fold_topk,
-            fold_scores=fold_scores,
-            fold_num_experts=fold_num_experts,
-            fold_idx_i32=fold_idx_i32,
-            fold_shared_live_rows=fold_shared_live_rows,
-            l2_residual=True,
-        )
+    fn = _compiled_post_collapse_norm(
+        hidden,
+        float(norm_eps),
+        post_update,
+        get_env_enable_pdl(),
+        quant,
+        vectors=_vectors(m, hidden),
+        residual_after_wait=residual_after_wait,
+        moe_rows=moe_rows,
+        fold_mode=fold_mode,
+        fold_topk=fold_topk,
+        fold_scores=fold_scores,
+        fold_num_experts=fold_num_experts,
+        fold_idx_i32=fold_idx_i32,
+        fold_shared_live_rows=fold_shared_live_rows,
+        l2_residual=True,
+        streamk_layout=streamk_layout,
     )
     fn(
         x,

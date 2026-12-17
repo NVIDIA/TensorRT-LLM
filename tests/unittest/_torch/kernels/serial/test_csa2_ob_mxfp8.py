@@ -46,14 +46,16 @@ def _fill_scales_after_pdl(scales, count: tl.constexpr):
 
 def test_high_ob_tactics_bitwise_and_graph(ob_inputs, monkeypatch):
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
-    runner = MXFP8GemmUnifiedRunner(torch.bfloat16, ("trtllm_cutlass", "cutedsl_sm103_ob"))
+    backends = ("cutedsl_swap_ab", "trtllm_cutlass", "cutedsl_sm103_ob")
+    runner = MXFP8GemmUnifiedRunner(torch.bfloat16, backends)
+    native = runner.runners["trtllm_cutlass"]
     ob_runner = runner.runners["cutedsl_sm103_ob"]
     available = (cached_max_active_clusters(ob_inputs[0].device.index, 8) or 0) >= 15
     assert ob_runner.get_valid_tactics(ob_inputs, None) == ([0] if available else [])
     if not available:
         pytest.skip("Requires 15 eight-CTA clusters")
     tactic = ("cutedsl_sm103_ob", 0)
-    runner(ob_inputs, tactic=tactic)
+    assert torch.equal(runner(ob_inputs, tactic=tactic), native(ob_inputs))
     scale_bytes = ob_inputs[-1].view(torch.uint8)
 
     def write_scales():
@@ -69,7 +71,7 @@ def test_high_ob_tactics_bitwise_and_graph(ob_inputs, monkeypatch):
         captured = runner(ob_inputs, tactic=tactic)
     act = ob_inputs[0]
     act.copy_(act[:1].clone().expand_as(act))
-    expected = runner(ob_inputs)
+    expected = native(ob_inputs)
     if TRTLLM_ENABLE_PDL:
         scale_bytes.fill_(126)
     graph.replay()
@@ -158,7 +160,9 @@ def test_csa2_ob_split_mhc_replay(ob_inputs, nvfp4, residual_after_wait, monkeyp
         quant_method=SimpleNamespace(uses_mxfp8_backend_autotune=True),
     )
     attn = SimpleNamespace(
-        o_b_proj=linear, mapping=SimpleNamespace(tp_size=1), _reduce_o_b=lambda x: x
+        o_b_proj=linear,
+        mapping=SimpleNamespace(tp_size=1, enable_attention_dp=False),
+        _reduce_o_b=lambda x: x,
     )
     boundary = SimpleNamespace(mult=4, hidden_size=5120, lagged_coefficients=lambda _: (None,) * 3)
     residual = torch.randn((64, 4, 5120), dtype=torch.bfloat16, device=act.device)

@@ -339,6 +339,25 @@ def _gemm_cache_key(
     return key
 
 
+def _ready_tactics(
+    act: torch.Tensor, configs: tuple[_CuTeGemmConfig, ...], tactics: list[int], cache: dict
+) -> list[int]:
+    if not torch.cuda.is_current_stream_capturing():
+        return tactics
+    store = _resolve_cache(cache)
+    ready = []
+    for tactic in tactics:
+        cfg = configs[tactic]
+        clusters = cached_max_active_clusters(act.device.index, cfg.cluster[0] * cfg.cluster[1])
+        # These configurations have shape-independent cache keys.
+        if (
+            clusters is not None
+            and _gemm_cache_key(cfg, act.device.index, clusters, 0, 0, 0, False) in store
+        ):
+            ready.append(tactic)
+    return ready
+
+
 def csa2_streamk_ready(
     inputs: list[torch.Tensor], *, defer: bool = False, cache: dict | None = None
 ) -> bool:
@@ -540,6 +559,12 @@ def _run_cutedsl_mxfp8_gemm(
     return out[:m] if m_exec != m else out
 
 
+_SWAP_AB_CONFIGS = tuple(
+    _CuTeGemmConfig(tiler, cluster, swap_ab=True, a_evict_first=True)
+    for tiler, cluster in _TILE_CONFIGS
+)
+
+
 class MXFP8SwapABGemmRunner(TunableRunner):
     """Profile the supported Swap-AB tiles as an independent MXFP8 backend."""
 
@@ -559,23 +584,27 @@ class MXFP8SwapABGemmRunner(TunableRunner):
         if not _valid_mxfp8_inputs(self.output_dtype, inputs):
             return []
         # Distinct tile IDs also let the autotuner prime every cached JIT variant.
-        return list(range(len(_TILE_CONFIGS)))
+        return _ready_tactics(
+            inputs[0], _SWAP_AB_CONFIGS, list(range(len(_TILE_CONFIGS))), self.kernel_cache
+        )
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         if not _valid_mxfp8_inputs(self.output_dtype, inputs):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
         if tactic == -1:
-            tactic = 0
+            valid = self.get_valid_tactics(inputs, None)
+            if not valid:
+                raise RuntimeError("Compile the CuTe DSL MXFP8 GEMM before CUDA graph capture")
+            tactic = valid[0]
         elif not (0 <= tactic < len(_TILE_CONFIGS)):
             raise ValueError("Unsupported inputs or tactic for the MXFP8 Swap-AB GEMM")
         act, act_scale, weight, weight_scale = inputs
-        tiler, cluster = _TILE_CONFIGS[tactic]
         return _run_cutedsl_mxfp8_gemm(
             act,
             act_scale.view(torch.uint8),
             weight,
             weight_scale.view(torch.uint8),
-            _CuTeGemmConfig(tiler, cluster, swap_ab=True, a_evict_first=True),
+            _SWAP_AB_CONFIGS[tactic],
             cache=self.kernel_cache,
         )
 
@@ -652,7 +681,7 @@ class MXFP8DenseCuTeDSLRunner(TunableRunner):
                     if cfg.swizzle_size > 1 and m < 1024:
                         continue
             valid.append(idx)
-        return valid
+        return _ready_tactics(act, _DENSE_CONFIGS, valid, self.kernel_cache)
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         if not is_blackwell_datacenter() or not _valid_mxfp8_inputs(self.output_dtype, inputs):
@@ -774,7 +803,7 @@ class MXFP8SplitKCuTeDSLRunner(TunableRunner):
             if base_tiles >= sms:
                 continue
             valid.append(idx)
-        return valid
+        return _ready_tactics(act, _SPLITK_CONFIGS, valid, self.kernel_cache)
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: int = -1) -> torch.Tensor:
         if is_force_deterministic():
