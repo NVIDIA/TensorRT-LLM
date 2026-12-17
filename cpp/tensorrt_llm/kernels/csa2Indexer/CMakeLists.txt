@@ -16,9 +16,9 @@
 #
 
 add_library(
-  csa2_indexer_sm103_src OBJECT csa2IndexerBlockSelect.cu csa2IndexerKernels.cu
-  csa2IndexerReindexSelect.cu csa2IndexerStage.cu gb3CandBucketedTopk.cu
-  fp4PagedSparseMqaLogits.cu)
+  csa2_indexer_sm103_src OBJECT
+  csa2IndexerBlockSelect.cu csa2IndexerKernels.cu csa2IndexerReindexSelect.cu
+  csa2IndexerStage.cu gb3CandBucketedTopk.cu fp4PagedSparseMqaLogits.cu)
 
 # These kernels use SM100-family PTX (tcgen05 block-scaled MXFP4 MMA, cluster
 # DSMEM histograms, TMA bulk copy with L2::evict_first, and 256-bit v8.u32
