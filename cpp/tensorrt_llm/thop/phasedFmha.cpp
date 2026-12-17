@@ -3093,6 +3093,11 @@ bool fallbackIsSupported(FmhaParams& p, bool isGen)
     {
         return MLA::checkParams(p, isGen) && getOp<MLA>(p).selectFmha(p, isGen) != nullptr;
     }
+    // The fallback interface accepts read-only self-attention only for paged context batches.
+    if (!p.fwd.update_kv_cache && !p.is_cross && (isGen || p.num_gen_tokens != 0 || !p.meta.use_paged_context_fmha))
+    {
+        return false;
+    }
     return MHA::checkParams(p, isGen) && getOp<MHA>(p).selectFmha(p, isGen) != nullptr;
 }
 

@@ -210,6 +210,8 @@ whole registry. `CUTLASS` has no further fallback; `VANILLA` has neither a
 fallback nor a tactic. A substitution logs a warning with the reason in
 `MoEResolutionReport.degraded_from`. `allow_degradation=False` makes it an error.
 
+The V1 MoE group (MoE TP × EP × cluster size) must fit within the model's TP group. The resolver rejects wider groups for every candidate, including fallbacks. Ulysses splits the TP communicators by CP rank, so the communication factory and direct strategy constructors reject Ulysses before allocating workspaces. Helix layers use `Mapping.repurpose_helix_cp_to_tp()` to fold CP into TP before selection.
+
 [`MoESelection`](../../model_config.py) carries one choice. Pass only the
 tactic or the resolved family to [`moe_impl_request`](moe_resolution.py),
 the single place that turns a selection into candidates.
@@ -571,7 +573,7 @@ Native source paths in this table are relative to `cpp/tensorrt_llm/`.
 
 `kernels/cutlass_kernels/CMakeLists.txt` defines the CUTLASS MoE targets.
 Shared headers and mixed kernel directories remain outside `moe/` because other components also use them.
-Read the [kernel build guide](../../../../cpp/tensorrt_llm/kernels/README.md) for source ownership and archive rules.
+Read the [custom kernel guide](../../../../docs/source/torch/adding_custom_kernels.md#31-kernel-source) and [C++ test README](../../../../cpp/tests/README.md#kernel-components-and-torch-operator-families) for source ownership and archive rules.
 
 ### Identity, inheritance, and naming rules
 

@@ -90,9 +90,6 @@ from transformers import PretrainedConfig
 from tensorrt_llm._torch.attention.backends import AttentionMetadata
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
 from tensorrt_llm._torch.attention.backends.interface import PositionalEmbeddingParams, RopeParams
-from tensorrt_llm._torch.attention.backends.prims_ts import (
-    _worktile_scope as _prims_ts_worktile_scope,
-)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import MiniMaxM3MsaSparseAttention
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.kernels.msa_utils import (
     MSA_REQUIRED_TOPK,
@@ -6814,13 +6811,6 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp8(
             f"this target is built for sm_{_SM[0]}{_SM[1]}, the device is sm_"
             f"{''.join(map(str, torch.cuda.get_device_capability()))}"
         )
-        # PrimTS (the full-context decode) and FA4 trace in one process: scope task scheduling's WorkTileInfo rebind to
-        # the PrimTS traces (attention/backends/prims_ts/_worktile_scope.py; kill switch
-        # TRTLLM_PRIMS_TS_SCOPED_WORKTILE=0), before any kernel of this model traces.
-        # MV2-EXCEPTION(kernel): arm the PrimTS WorkTileInfo scope at load; a CUTLASS task-scheduling import rebinds
-        # WorkTileInfo process-wide, and only this scope keeps FA4 tracing in the same process (no generated-code
-        # change).
-        _prims_ts_worktile_scope.arm()
         # Under modeling_v2='require' a covered decode shape that cannot take its fast path raises.
         set_require(resolved_mode(type(self)) is ModelingV2Mode.REQUIRE)
         # The CuTe DSL kernels' exported objects (TRTLLM_M31_CUTE_AOT_DIR) serve this process from here on.

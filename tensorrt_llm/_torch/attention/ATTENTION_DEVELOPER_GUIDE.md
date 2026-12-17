@@ -643,9 +643,17 @@ accepts separate Q/K/V only for cross attention or SageAttention, and `MLA`
 declines custom masks. Both then call `TrtllmAttention::checkFeatureParams()`,
 which declines raw FP8 E4M3 query input and runs the static `checkParams()`
 every `AttentionFeature` declares: `CustomMaskFeature` declines custom masks,
-`PagedKVCacheFeature` requires self-attention to update the KV cache, `SpecDecodingFeature` declines a helix
-verify group whose KV straddles CP ranks, and `SparseMlaFeature` declines DSA
+`PagedKVCacheFeature` requires self-attention to update the KV cache unless
+a Q-only call reads existing K/V. `SpecDecodingFeature` declines a helix
+verify group whose KV straddles CP ranks. `SparseMlaFeature` declines DSA
 and DeepSeek-V4 sparse MLA with an `fp8_ds_mla` KV cache or on SM120f.
+
+A Q-only MHA call supplies a two-dimensional Q tensor of width
+`num_heads * head_dim` and a complete paged cache. It supplies no K/V
+inputs and disables fused QKV and cache updates.
+`FallbackFmha` requires a context-only batch with paged-context FMHA.
+The `trtllm_gen` library also supports Q-only generation and mixed batches
+for layers that share cached K/V. The remaining feature and kernel checks still apply.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
@@ -807,10 +815,10 @@ every tensor reference so cached parameters never pin a layer's activations.
 Streams are not part of the key so CUDA graph capture reuses runners
 initialized during warmup.
 
-`FallbackFmha._is_supported()` accepts separate Q/K/V only for MLA, cross
-attention, or SageAttention; self-attention requires KV-cache updates. It rejects
-raw FP8 E4M3 query input and custom masks. Keep this admission contract aligned
-with the native `AttentionOp` input requirements.
+`FallbackFmha._is_supported()` follows the native input checks described above,
+including read-only Q-only MHA context calls over an existing paged cache.
+Separate Q/K/V remain limited to MLA, cross attention, or SageAttention.
+Raw FP8 E4M3 query input and custom masks are rejected.
 
 ##### 3.2.2.6 Package layout
 

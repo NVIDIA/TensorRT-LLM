@@ -463,6 +463,8 @@ void MHA::enqueueFusedContext(
     bool const qOnlyInput = p.isQOnlyCachedKv();
     TLLM_CHECK_WITH_INFO(!qOnlyInput || enablePagedKVContextFMHA,
         "Q-only context attention reads its K/V from the paged cache, which requires paged-context FMHA.");
+    TLLM_CHECK_WITH_INFO(!qOnlyInput || (p.getSparseKvIndices() == nullptr && p.getSparseKvOffsets() == nullptr),
+        "Q-only self-attention does not support sparse KV compaction metadata.");
     int const attentionInputHiddenUnits
         = qOnlyInput ? local_hidden_units_qo : local_hidden_units_qo + 2 * local_hidden_units_kv;
     TLLM_CHECK_WITH_INFO(!(quant_mode.hasInt8KvCache() && enablePagedKVContextFMHA),

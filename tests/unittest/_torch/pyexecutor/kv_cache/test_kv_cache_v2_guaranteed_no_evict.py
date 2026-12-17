@@ -212,19 +212,17 @@ def test_generation_limit_counts_pool_variants_and_speculative_padding(
     manager.enable_block_reuse = enable_block_reuse
     request = _first_chunk(prompt_len=24, max_new_tokens=20, is_context_only_request=False)
 
-    # Clamp to the engine's sequence limit, then add one generation step of lead: 32 + 7 tokens.
-    limit = manager._completion_limit(request)
-    assert limit == expected_blocks + int(enable_block_reuse)
-
-    manager._completion_limits = {}
-    manager._completion_dummy_limits = {}
+    # The engine limit plus one generation step covers 32 + 7 tokens.
+    # A resumed cache already owns the private copy of its partial block.
+    resident = 1 if enable_block_reuse else 0
+    manager.kv_cache_map[7] = Mock(num_blocks=resident)
     manager._completion_pool_counts = {0: 2}
-    manager.kv_cache_map = {1: Mock(capacity=0, num_blocks=0)}
-    stats = SimpleNamespace(available=2 * limit - 1)
-    manager._get_storage_statistics = Mock(return_value=[stats])
-    assert not manager._can_reserve_completion(1, limit)
-    stats.available = 2 * limit
-    assert manager._can_reserve_completion(1, limit)
+    stats = _storage(manager).return_value[0]
+    stats.available = 2 * (expected_blocks - resident) - 1
+    assert not manager.reserve_context_completion(request)
+    stats.available += 1
+    assert manager.reserve_context_completion(request)
+    assert manager._completion_limits == {7: expected_blocks}
 
 
 @pytest.mark.cpu_only
@@ -309,14 +307,14 @@ def _first_chunk(**overrides: object) -> SimpleNamespace:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "is_context_only_request, expected_limit", [(True, 5), (False, 6)], ids=["context_only", "full"]
+    "is_context_only_request, expected_limit", [(True, 4), (False, 6)], ids=["context_only", "full"]
 )
 def test_context_reservation_records_a_bound_once_it_fits(
     is_context_only_request: bool, expected_limit: int
 ) -> None:
-    # 16 prompt tokens + 1 base token in 4-token blocks: 5 blocks; a full request
-    # also reserves its 4 output tokens: 6 blocks.
+    # The 16-token prompt fills four blocks. Decoding adds four output tokens and one step.
     manager = _context_reservation_manager(available=expected_limit)
+    manager._completion_capacity = expected_limit
     request = _first_chunk(is_context_only_request=is_context_only_request)
 
     assert manager.reserve_context_completion(request)
@@ -327,9 +325,10 @@ def test_context_reservation_records_a_bound_once_it_fits(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("is_context_only_request", [True, False])
+@pytest.mark.parametrize("is_context_only_request, expected_limit", [(True, 2), (False, 3)])
 def test_helix_context_reservation_sizes_off_the_full_prompt(
     is_context_only_request: bool,
+    expected_limit: int,
 ) -> None:
     """Under helix CP `prompt_len` is this rank's slice; the CP-scaled ledger needs the full prompt."""
     manager = _context_reservation_manager(available=100)
@@ -342,9 +341,8 @@ def test_helix_context_reservation_sizes_off_the_full_prompt(
     )
 
     assert manager.reserve_context_completion(request)
-    # Sizing off the 8-token slice would reserve only 2 ledger blocks.
-    assert manager._completion_limits == {7: 3}
-    assert manager._completion_blocks_required(request) == 3
+    # Sizing off the 8-token slice would reserve one block too few.
+    assert manager._completion_limits == {7: expected_limit}
 
 
 @pytest.mark.cpu_only
@@ -432,8 +430,6 @@ def test_speculative_lead_covers_what_the_allocator_reaches(
     )
 
     assert manager._completion_lead(request) == expected_lead
-    # A context-only request never decodes, so it keeps one step of lead.
-    assert manager._completion_lead(_first_chunk()) == 7
 
 
 @pytest.mark.cpu_only
@@ -453,7 +449,7 @@ def test_a_request_whose_speculative_headroom_cannot_fit_is_rejected() -> None:
 
 @pytest.mark.cpu_only
 def test_a_waiting_request_holds_back_only_later_arrivals() -> None:
-    manager = _context_reservation_manager(available=4)
+    manager = _context_reservation_manager(available=3)
     waiting = _first_chunk(py_request_id=7)
     later = _first_chunk(py_request_id=8, prompt_len=4)
     assert not manager.reserve_context_completion(waiting)
@@ -473,7 +469,7 @@ def test_a_waiting_request_holds_back_only_later_arrivals() -> None:
 @pytest.mark.cpu_only
 def test_an_older_request_skipped_once_is_admitted_before_a_newer_waiter() -> None:
     """The gate follows arrival order, so a pass that skipped an older request cannot starve it."""
-    manager = _context_reservation_manager(available=4)
+    manager = _context_reservation_manager(available=3)
     older = _first_chunk(py_request_id=1)
     newer = _first_chunk(py_request_id=2)
     manager.kv_cache_map = {1: Mock(num_blocks=0), 2: Mock(num_blocks=0)}
@@ -483,9 +479,9 @@ def test_an_older_request_skipped_once_is_admitted_before_a_newer_waiter() -> No
     # The older request takes over the gate once it fails as well.
     assert not manager.reserve_context_completion(older)
     assert manager.completion_admission_blocked(newer)
-    _storage(manager).return_value = [SimpleNamespace(available=5)]
+    _storage(manager).return_value = [SimpleNamespace(available=4)]
     assert manager.reserve_context_completion(older)
-    assert manager._completion_limits == {1: 5}
+    assert manager._completion_limits == {1: 4}
 
 
 @pytest.mark.cpu_only
@@ -507,11 +503,11 @@ def test_a_held_back_generation_request_gives_back_its_cache() -> None:
 
 @pytest.mark.cpu_only
 def test_context_only_reservation_bound_covers_speculative_padding() -> None:
-    manager = _context_reservation_manager(available=100)
-    manager._completion_capacity = 40
+    manager = _context_reservation_manager(available=5)
+    manager._generation_kv_capacity_headroom = 7
     manager.num_extra_kv_tokens = 2
-    # 14 + 2 padding + 1 headroom = 17 tokens: five 4-token blocks, not four.
-    assert manager.reserve_context_completion(_first_chunk(prompt_len=14))
+    # Two padding tokens take the 15-token prompt into the fifth block.
+    assert manager.reserve_context_completion(_first_chunk(prompt_len=15))
     assert manager._completion_limits == {7: 5}
 
 
@@ -544,7 +540,7 @@ def test_admission_rejects_a_request_whose_capacity_shrank_after_arrival() -> No
 def test_attention_dp_keeps_room_for_its_pad_dummy(
     headroom: int, extra_tokens: int, helix: bool, expected_blocks: int
 ) -> None:
-    manager = _context_reservation_manager(available=6)
+    manager = _context_reservation_manager(available=5)
     manager._generation_kv_capacity_headroom = headroom
     manager.num_extra_kv_tokens = extra_tokens
     manager._has_cp_helix = helix
@@ -557,7 +553,7 @@ def test_attention_dp_keeps_room_for_its_pad_dummy(
     manager._completion_capacity = 10
     manager._completion_adp_dummy_blocks = 2
     assert manager.completion_capacity() == 8
-    # A 5-block bound leaves no room for a dummy not yet built.
+    # A four-block prompt leaves only one block for the two-block dummy.
     assert not manager.reserve_context_completion(_first_chunk(prompt_len=16))
     # A live dummy's pages are already taken and counted once.
     manager._completion_waiter = None
@@ -569,13 +565,13 @@ def test_attention_dp_keeps_room_for_its_pad_dummy(
 
 
 @pytest.mark.cpu_only
-def test_a_request_that_can_never_fit_is_rejected_through_the_budget_hook() -> None:
+def test_context_only_budget_at_the_pool_boundary() -> None:
     manager = _context_reservation_manager(available=100)
     manager._host_history_capacity_blocks = None
     manager._completion_capacity = 4
     assert manager.kv_block_budget_applies()
-    # 16 prompt tokens + 1 base token need five 4-token blocks; four are idle.
-    assert manager.get_request_kv_block_budget(_first_chunk(prompt_len=16)) == (5, 4)
+    assert manager.get_request_kv_block_budget(_first_chunk(prompt_len=16)) == (4, 4)
+    assert manager.get_request_kv_block_budget(_first_chunk(prompt_len=17)) == (5, 4)
 
 
 @pytest.mark.cpu_only
@@ -753,6 +749,7 @@ def test_generation_server_progress_under_real_gpu_page_pressure(
         short = _request(3, 4, 1, init)
 
         assert manager.prepare_disagg_gen_init(first)
+        assert manager._completion_limits == {1: 2 * (prompt_len // manager.tokens_per_block) + 1}
         assert not manager.prepare_disagg_gen_init(second)
         assert 2 not in manager.kv_cache_map
         assert not manager.prepare_disagg_gen_init(short)

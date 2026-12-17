@@ -993,6 +993,7 @@ def forward_generation_sparse_attn(
         and fused_q_fp8_scale is not None
         and (fused_q_fp8_pe is not None or fused_q_rope_applied)
     )
+    gen_offset = 0
     if use_fused_q_fp8:
         # Suffix slice: the Q branch ran over the whole batch.
         gen_offset = fused_q_fp8_buf.shape[0] - num_tokens

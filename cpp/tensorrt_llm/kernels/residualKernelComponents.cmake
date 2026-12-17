@@ -14,13 +14,8 @@
 # the License.
 
 add_tllm_kernel_library(
-  tllm_kernel_tensor_operations
-  ON_DEMAND
-  SOURCES
-  convertReqIndexToGlobal.cu
-  cumsumLastDim.cu
-  lookupKernels.cu
-  rotateRows.cu)
+  tllm_kernel_tensor_operations ON_DEMAND SOURCES convertReqIndexToGlobal.cu
+  cumsumLastDim.cu lookupKernels.cu)
 
 add_tllm_kernel_library(
   tllm_kernel_cache_indexing
@@ -29,8 +24,7 @@ add_tllm_kernel_library(
   deepseekV4BlockTable.cu
   indexerKCacheGather.cu
   indexerKCacheScatter.cu
-  nvfp4MlaKvCacheGather.cu
-  scatterKvSlots.cu)
+  nvfp4MlaKvCacheGather.cu)
 
 add_tllm_kernel_library(
   tllm_kernel_indexer
@@ -91,7 +85,6 @@ add_tllm_kernel_library(
   tllm_kernel_attention_utilities
   ON_DEMAND
   SOURCES
-  blockCausalLayout.cu
   buildRelativeAttentionBiasKernel.cu
   fusedQKNormRopeKernel.cu
   inverseRopeFp8QuantKernel.cu

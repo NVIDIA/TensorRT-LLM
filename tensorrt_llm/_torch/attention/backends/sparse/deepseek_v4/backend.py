@@ -456,6 +456,7 @@ class DeepseekV4TrtllmAttention(TrtllmAttention):
             num_compressed_indices = metadata.max_compressed_indices[self.compress_ratio]
             compressed_indices = global_indices[:, -num_compressed_indices:].contiguous()
             if sparse_state is not None:
+                descriptor = sparse_state.layers[layer_idx]
                 if descriptor.scale_buffer_index is None or sparse_state.nvfp4_scratch is None:
                     raise RuntimeError(
                         "Sparse NVFP4 attention requires block scales and gather scratch"
