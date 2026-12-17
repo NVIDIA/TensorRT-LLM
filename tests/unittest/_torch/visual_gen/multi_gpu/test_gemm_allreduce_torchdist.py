@@ -9,6 +9,7 @@ NCCL.
 """
 
 import os
+import threading
 from collections.abc import Callable
 from contextlib import ExitStack
 from unittest.mock import patch
@@ -51,6 +52,37 @@ def _assert_close(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual, expected, rtol=2e-2, atol=6.25e-2)
 
 
+def _gemm_allreduce_reference(
+    expected: torch.Tensor,
+    absolute_products: torch.Tensor,
+    output_dtype: torch.dtype,
+    fp32_steps: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    # Bound FP32 accumulation against the FP64 reference before local output rounding.
+    u32 = torch.finfo(torch.float32).eps / 2
+    u64 = torch.finfo(torch.float64).eps / 2
+    output_info = torch.finfo(output_dtype)
+    u_output = output_info.eps / 2
+    gamma32 = fp32_steps * u32 / (1 - fp32_steps * u32)
+    gamma64 = fp32_steps * u64 / (1 - fp32_steps * u64)
+    gemm_error = (gamma32 + gamma64) / (1 - gamma64) * absolute_products
+    # Each rank rounds once after GEMM; include half a subnormal spacing.
+    underflow_error = output_info.tiny * u_output
+    local_error = u_output * expected.abs() + (1 + u_output) * gemm_error + underflow_error
+    statistics = torch.stack((expected, expected.abs(), local_error))
+    dist.all_reduce(statistics)
+
+    # Sum magnitudes before rank cancellation. Account for both reduction precisions.
+    additions = dist.get_world_size() - 1
+    gamma_reduce64 = additions * u64 / (1 - additions * u64)
+    gamma_reduce_output = additions * u_output / (1 - additions * u_output)
+    magnitude = statistics[1] / (1 - gamma_reduce64)
+    error = statistics[2] / (1 - gamma_reduce64)
+    error += gamma_reduce_output * (magnitude + error) + gamma_reduce64 * magnitude
+    error += additions * underflow_error / (1 - additions * u_output)
+    return statistics[0], error
+
+
 def _check_random_fp16_generations(
     run_gemm: Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor], rank: int
 ) -> None:
@@ -58,15 +90,19 @@ def _check_random_fp16_generations(
     input = torch.randn(257, 1024, device="cuda", dtype=torch.float16)
     weight = torch.randn(512, 1024, device="cuda", dtype=torch.float16)
     expected = input.double() @ weight.double().t()
-    dist.all_reduce(expected)
+    absolute_products = input.double().abs() @ weight.double().abs().t()
+    expected, error = _gemm_allreduce_reference(
+        expected, absolute_products, torch.float16, input.shape[1]
+    )
 
     inputs = [input, -input, input * 2, -input * 2]
     outputs = [run_gemm(value, weight, -1) for value in inputs]
     for output, factor in zip(outputs, (1, -1, 2, -2)):
-        # Power-of-two input scaling scales rounding error by the same factor.
-        # Keep the original accuracy criterion in baseline-input units.
+        # Power-of-two input scaling scales the magnitude bound by the same factor.
+        difference = (output.double() - expected * factor).abs()
+        scaled_error = error * abs(factor)
         torch.testing.assert_close(
-            output.double(), expected * factor, rtol=2e-2, atol=6.25e-2 * abs(factor)
+            torch.maximum(difference, scaled_error), scaled_error, rtol=0, atol=0
         )
         torch.testing.assert_close(output, outputs[0] * factor, rtol=0, atol=0)
 
@@ -83,6 +119,10 @@ def _run_raw_runner(rank: int, world_size: int, cleanup: ExitStack) -> None:
     with pytest.raises(RuntimeError, match="supports at most eight ranks"):
         torch.classes.trtllm.GemmAllreduceRunner(
             torch.float16, torch.float16, oversized_group.boxed()
+        )
+    with pytest.raises(RuntimeError, match="supports at most eight ranks"):
+        torch.classes.trtllm.Fp8BlockScaleGemmAllreduceRunner(
+            torch.bfloat16, oversized_group.boxed()
         )
     for dtype in (torch.float16, torch.bfloat16):
         torch.manual_seed(1234 + rank)
@@ -237,16 +277,23 @@ def _check_random_fp8_blockscale_generations(
         # Use the actual quantized operands and this generation's FP32 scales.
         # Scaling an already BF16-rounded result is not a reference for factor 3.
         expected = torch.zeros(m, n, device="cuda", dtype=torch.float64)
+        absolute_products = torch.zeros_like(expected)
         for k_block in range(k // 128):
-            partial = (
-                input_fp8[:, k_block * 128 : (k_block + 1) * 128].double()
-                @ weight_fp8[:, k_block * 128 : (k_block + 1) * 128].double().t()
-            )
+            block_input = input_fp8[:, k_block * 128 : (k_block + 1) * 128].double()
+            block_weight = weight_fp8[:, k_block * 128 : (k_block + 1) * 128].double()
             row_scale = scale[k_block, :m, None].double()
-            column_scale = weight_scale[:, k_block].double().repeat_interleave(128)[:n]
-            expected += partial * row_scale * column_scale[None, :]
-        dist.all_reduce(expected)
-        torch.testing.assert_close(output.double(), expected, rtol=5e-2, atol=1.0)
+            column_scale = weight_scale[:, k_block].double().repeat_interleave(128)[None, :n]
+            expected += (block_input @ block_weight.t()) * row_scale * column_scale
+            absolute_products += (
+                (block_input.abs() @ block_weight.abs().t()) * row_scale * column_scale
+            )
+        # Each block has two scale products and one FP32 accumulation.
+        # BF16 conversion occurs only after all K blocks have accumulated.
+        expected, error = _gemm_allreduce_reference(
+            expected, absolute_products, torch.bfloat16, k + 3 * (k // 128)
+        )
+        difference = (output.double() - expected).abs()
+        torch.testing.assert_close(torch.maximum(difference, error), error, rtol=0, atol=0)
 
 
 def _run_fp8_blockscale_runner(rank: int, cleanup: ExitStack) -> None:
@@ -438,6 +485,7 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
 
     assert not hasattr(linear, "_torch_dist_gemm_allreduce_runner")
     linear.prepare_fused_gemm_allreduce(input.device)
+    assert linear.use_fused_gemm_allreduce
     assert linear._torch_dist_gemm_allreduce_runner._prepared_token is not None
     from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
         CUDAGraphRunner,
@@ -448,11 +496,18 @@ def _run_visual_gen_linear(rank: int, world_size: int, cleanup: ExitStack) -> No
     graph_runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
     cleanup.callback(graph_runner.clear)
     key = graph_runner.get_graph_key(input)
-    with patch.object(
-        linear, "apply_linear_allreduce", wraps=linear.apply_linear_allreduce
-    ) as fused_call:
+    fused_capture_states = []
+    apply_linear_allreduce = linear.apply_linear_allreduce
+
+    def record_fused_call(
+        value: torch.Tensor, bias: torch.Tensor | None, layer_idx: int | None = None
+    ) -> torch.Tensor:
+        fused_capture_states.append(torch.cuda.is_current_stream_capturing())
+        return apply_linear_allreduce(value, bias, layer_idx)
+
+    with patch.object(linear, "apply_linear_allreduce", side_effect=record_fused_call):
         graph_runner.capture(key, linear, (input,), {})
-    assert fused_call.called
+    assert any(fused_capture_states), "capture must dispatch fused GEMM+allreduce"
     for factor in (1, -1, 2):
         output = graph_runner.replay(key, (input * factor,), {})
         _assert_close(output, expected * factor + linear.bias)
@@ -521,23 +576,28 @@ def _run_linear_fallbacks(rank: int, world_size: int) -> None:
         linear(input), torch.full((3, 64), 128 * world_size + 1, device="cuda", dtype=torch.float16)
     )
 
-    linear = Linear(
-        128 * world_size,
-        64,
-        bias=False,
-        dtype=torch.float16,
-        mapping=mapping,
-        tensor_parallel_mode=TensorParallelMode.ROW,
-        allreduce_strategy=AllReduceStrategy.NCCL,
-    )
     # Probe eligibility at the boundary without creating an oversized GPU group.
-    for tp_size in (8, 9):
-        with (
-            patch.object(linear, "tp_size", tp_size),
-            patch.object(linear, "_gemm_allreduce_global_in_features", 128 * tp_size),
-        ):
-            linear._refresh_fused_gemm_allreduce()
-            assert linear.use_fused_gemm_allreduce == (tp_size == 8)
+    for dtype, quant_config in (
+        (torch.float16, None),
+        (torch.bfloat16, QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES)),
+    ):
+        linear = Linear(
+            128 * world_size,
+            128,
+            bias=False,
+            dtype=dtype,
+            mapping=mapping,
+            tensor_parallel_mode=TensorParallelMode.ROW,
+            quant_config=quant_config,
+            allreduce_strategy=AllReduceStrategy.NCCL,
+        )
+        for tp_size in (8, 9):
+            with (
+                patch.object(linear, "tp_size", tp_size),
+                patch.object(linear, "_gemm_allreduce_global_in_features", 128 * tp_size),
+            ):
+                linear._refresh_fused_gemm_allreduce()
+                assert linear.use_fused_gemm_allreduce == (tp_size == 8)
 
     # Model an OSS_CUTLASS_ALLREDUCE_GEMM=OFF installation at class lookup.
 
@@ -678,6 +738,7 @@ def _run_visual_gen_fp8_blockscale_linear(
 
     assert not hasattr(linear, "_torch_dist_fp8_blockscale_gemm_allreduce_runner")
     linear.prepare_fused_gemm_allreduce(input.device)
+    assert linear.use_fused_gemm_allreduce == (not expect_fallback)
     with patch.object(
         linear, "apply_linear_allreduce", wraps=linear.apply_linear_allreduce
     ) as fused_call:
@@ -757,8 +818,8 @@ def _workspace_limit_worker(rank: int, port: int) -> None:
         linear.bias.data.fill_(0.5)
         assert linear.use_fused_gemm_allreduce
         linear.prepare_fused_gemm_allreduce(input.device)
-        torch.testing.assert_close(linear(input), torch.full_like(captured, 256.5), rtol=0, atol=0)
         assert not linear.use_fused_gemm_allreduce
+        torch.testing.assert_close(linear(input), torch.full_like(captured, 256.5), rtol=0, atol=0)
         from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
             CUDAGraphRunner,
             CUDAGraphRunnerConfig,
@@ -781,6 +842,86 @@ def _workspace_limit_worker(rank: int, port: int) -> None:
             dist.destroy_process_group()
 
 
+def _run_visual_gen_fp8_large_m_fallback(rank: int, world_size: int) -> None:
+    linear = Linear(
+        in_features=12288,
+        out_features=3072,
+        bias=False,
+        dtype=torch.bfloat16,
+        mapping=VisualGenMapping(world_size=world_size, rank=rank, tp_size=world_size),
+        tensor_parallel_mode=TensorParallelMode.ROW,
+        quant_config=QuantConfig(quant_algo=QuantAlgo.FP8_BLOCK_SCALES),
+        allreduce_strategy=AllReduceStrategy.NCCL,
+    ).cuda()
+    linear.weight.data.fill_(1)
+    linear.weight_scale.data.fill_(1 / 128)
+    input = torch.full(
+        (4096, linear.weight.shape[1]), rank + 1, device="cuda", dtype=torch.bfloat16
+    )
+    linear.prepare_fused_gemm_allreduce(input.device)
+    assert linear.use_fused_gemm_allreduce
+    prepared_runner = linear._torch_dist_fp8_blockscale_gemm_allreduce_runner
+    token = prepared_runner._prepared_token
+    assert token is not None
+    output_bytes = input.shape[0] * linear.weight.shape[0] * input.element_size()
+    assert output_bytes < linear._fused_gemm_allreduce_workspace_size
+
+    # Use the ordinary native path as the reference for the same quantized operands.
+    with patch.object(linear, "use_fused_gemm_allreduce", False):
+        expected = linear(input)
+    assert expected.shape == (input.shape[0], linear.weight.shape[0])
+    assert linear.all_reduce is not None
+    with (
+        patch.object(linear.quant_method, "apply", wraps=linear.quant_method.apply) as gemm_call,
+        patch.object(linear.all_reduce, "forward", wraps=linear.all_reduce.forward) as reduce_call,
+        patch.object(
+            linear, "apply_linear_allreduce", wraps=linear.apply_linear_allreduce
+        ) as fused_call,
+    ):
+        for index, value in enumerate((input, input[:1])):
+            output = linear(value)
+            assert gemm_call.call_count == reduce_call.call_count == 1
+            assert fused_call.call_count == index
+            torch.testing.assert_close(output, expected[: value.shape[0]], rtol=0, atol=0)
+            assert linear.use_fused_gemm_allreduce
+            assert linear._torch_dist_fp8_blockscale_gemm_allreduce_runner is prepared_runner
+            assert prepared_runner._prepared_token == token
+
+
+class _StreamGate:
+    """Hold a CUDA stream on a pinned host flag until release or timeout."""
+
+    def __init__(self, stream: torch.cuda.Stream) -> None:
+        from cuda.bindings import driver
+
+        self._flag = torch.zeros(1, dtype=torch.int32, pin_memory=True)
+        self._expired = False
+        (error,) = driver.cuStreamWaitValue32(
+            driver.CUstream(stream.cuda_stream),
+            driver.CUdeviceptr(self._flag.data_ptr()),
+            1,
+            driver.CUstreamWaitValue_flags.CU_STREAM_WAIT_VALUE_GEQ,
+        )
+        assert error == driver.CUresult.CUDA_SUCCESS, error
+        self._watchdog = threading.Timer(30.0, self._on_timeout)
+        self._watchdog.start()
+
+    def _on_timeout(self) -> None:
+        self._expired = True
+        self._flag.numpy()[0] = 1
+
+    def release(self) -> None:
+        self._flag.numpy()[0] = 1
+        self._watchdog.cancel()
+
+    def close(self) -> None:
+        self.release()
+        self._watchdog.join()
+        # Keep the flag alive until the GPU has passed its wait.
+        torch.cuda.synchronize()
+        assert not self._expired, "stream gate timed out before the next submission"
+
+
 def _prepared_worker(rank: int, world_size: int, port: int) -> None:
     cleanup = ExitStack()
     try:
@@ -799,17 +940,35 @@ def _prepared_worker(rank: int, world_size: int, port: int) -> None:
         # More streams than the workspace limit proves prepared execution does
         # not allocate a new binding per stream. Ranks use different streams.
         streams = [torch.cuda.Stream() for _ in range(18)]
-        outputs = []
+        # Warm each stream's output allocation and kernel before holding GPU progress.
         for index in range(len(streams)):
             stream = streams[(index + rank) % len(streams)]
             stream.wait_stream(torch.cuda.current_stream())
             with torch.cuda.stream(stream):
-                if index % world_size == rank:
-                    torch.cuda._sleep(100_000)
-                value = inputs[index % len(inputs)]
-                outputs.append(runner.run_prepared(value, weight, -1, token))
+                runner.run_prepared(inputs[index % len(inputs)], weight, -1, token)
+        torch.cuda.synchronize()
+        outputs = []
+        first_complete = torch.cuda.Event()
+        gate = None
+        with ExitStack() as gate_cleanup:
+            for index in range(len(streams)):
+                stream = streams[(index + rank) % len(streams)]
+                with torch.cuda.stream(stream):
+                    if rank == 0 and index == 0:
+                        gate = _StreamGate(stream)
+                        gate_cleanup.callback(gate.close)
+                    value = inputs[index % len(inputs)]
+                    outputs.append(runner.run_prepared(value, weight, -1, token))
+                    if rank == 0 and index == 0:
+                        first_complete.record(stream)
+                if rank == 0 and index == 1:
+                    assert gate is not None
+                    assert not first_complete.query(), "the first generation must remain pending"
+                    gate.release()
         torch.cuda.synchronize()
         for index, output in enumerate(outputs):
+            value = inputs[index % len(inputs)]
+            assert output.shape == (value.shape[0], weight.shape[0])
             factor = (1, -1, 2)[index % 3]
             torch.testing.assert_close(
                 output, torch.full_like(output, 128 * world_size * factor), rtol=0, atol=0
@@ -837,6 +996,7 @@ def _prepared_worker(rank: int, world_size: int, port: int) -> None:
         # A later binding must not invalidate addresses embedded in this graph.
         runner.prepare_gemm(64, rank, -1)
         graph.replay()
+        assert captured.shape == (inputs[1].shape[0], weight.shape[0])
         torch.testing.assert_close(
             captured, torch.full_like(captured, -128 * world_size), rtol=0, atol=0
         )
@@ -878,6 +1038,7 @@ def _prepared_worker(rank: int, world_size: int, port: int) -> None:
                     )
                     assert ordinary_call.call_count == 1
                     assert linear.use_fused_gemm_allreduce
+        _run_visual_gen_fp8_large_m_fallback(rank, world_size)
     finally:
         cleanup.close()
         if dist.is_initialized():

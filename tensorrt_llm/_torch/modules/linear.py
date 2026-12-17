@@ -5398,6 +5398,14 @@ class Linear(nn.Module):
         if workspace_size > 0 and (rows * self.weight.shape[0] *
                                    self.dtype.itemsize > workspace_size):
             return False
+        # H100 eager measurements favor native GEMM + all-reduce for these
+        # FP8 block-scaled shapes. Keep the binding for smaller calls.
+        if (self.quant_config is not None
+                and self.quant_config.quant_algo == QuantAlgo.FP8_BLOCK_SCALES
+                and rows == 4096 and self.out_features == 3072
+                and (self.tp_size, self._gemm_allreduce_global_in_features)
+                in ((2, 3072), (2, 12288), (4, 12288))):
+            return False
         return not (isinstance(self.quant_method, FP8RowwiseLinearMethod)
                     and rows < _FP8_ROWWISE_GEMM_ALLREDUCE_MIN_ROWS)
 
@@ -5705,7 +5713,7 @@ class Linear(nn.Module):
             unquantized = self.quant_config is None or self.quant_config.quant_algo is None
             fp8_rowwise = (self.quant_config is not None and
                            self.quant_config.layer_quant_mode.has_fp8_rowwise())
-            if (unquantized or fp8_rowwise) and self.tp_size > 8:
+            if self.tp_size > 8:
                 return
             fp8_block_scaled = (self.quant_config is not None
                                 and self.quant_config.quant_algo
