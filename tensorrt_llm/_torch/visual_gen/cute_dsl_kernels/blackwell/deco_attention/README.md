@@ -248,6 +248,23 @@ out = attention(operands, torch.empty(q.shape, dtype=q.dtype, device=q.device))
   `torch.cuda.CUDAGraph`.
 - The contiguous `prepare` entry point retains its existing per-query-head basis.
 
+### Reusing a basis within a denoising chunk
+
+In Cosmos3 Sim with paged DeCo attention, set `"deco_reuse_basis": True` in
+`pipeline_config` to estimate the compensation directions once per chunk. The
+first denoising step saves a basis for each layer, batch row and KV head. Later
+steps skip the Gram matrices and eigensolve, but still pack the current Q and
+visible KV and recompute the active compensation terms. Clean passes and the
+first step of the next chunk compute fresh bases. The option defaults to
+`False` because reusing directions can change the output. It requires nonzero
+compensation rank and `qk_smoothing=False`.
+
+With the kernel API, pass `basis=operands.basis` to `prepare_paged` on subsequent
+steps with the same layer, batch order, KV heads, rank and basis mode. Each FP32
+tensor has shape `[B, Hkv, directions, 128]`. Clone each tensor before recycling
+its workspace. For CUDA graphs, keep the saved tensors at fixed addresses and
+capture refresh and reuse separately.
+
 ## Method
 
 For a score s = q k^T, quantizing q and k to NVFP4 or MXFP8 leaves the first-order error dq k^T + q dk^T. The
