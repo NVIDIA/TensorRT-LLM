@@ -406,6 +406,8 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
     # Text-watermark state; set by __init__ when the engine configures a watermark.
     _watermark: WatermarkHandler | None = None
+    # Created by _process_requests on the first biased request.
+    _embedding_bias_cache: EmbeddingBiasCache | None = None
 
     @override
     def get_cache_indirection(self) -> torch.Tensor | None:
@@ -2782,16 +2784,14 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         seq_slots_cuda = seq_slots_host.to(device="cuda", dtype=torch.int64, non_blocking=True)
         seq_lens_cuda = seq_lens_host.to(device="cuda", non_blocking=True)
 
-        # Handle embedding bias (only instantiate the cache on first biased request;
-        # sparse buffers are small and allocated per biased request).
+        # Handle embedding bias (instantiated lazily on the first biased request;
+        # each distinct active bias tuple allocates count * 8 bytes outside the KV budget).
         if self._embedding_bias_cache is not None or any(
             req.py_embedding_bias for req in sampling_requests
         ):
             if self._embedding_bias_cache is None:
                 self._embedding_bias_cache = EmbeddingBiasCache(
-                    logit_dtype=logits_cuda.dtype,
                     vocab_size=logits_cuda.size(-1),
-                    max_seq_slots=self.max_num_sequences,
                     device=logits_cuda.device,
                 )
             self._embedding_bias_cache.apply_bias(

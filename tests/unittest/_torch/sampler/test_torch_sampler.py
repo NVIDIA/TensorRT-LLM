@@ -3602,9 +3602,7 @@ def test_embedding_bias():
     )
 
     cache = EmbeddingBiasCache(
-        logit_dtype=logits_cuda.dtype,
         vocab_size=vocab_size,
-        max_seq_slots=128,
         device=logits_cuda.device,
     )
 
@@ -3699,14 +3697,28 @@ def test_embedding_bias():
     expected_bf16[2:3, 1] += -1.27
     torch.testing.assert_close(bf16_logits, expected_bf16.to(torch.bfloat16))
 
+    # Out-of-range bias entries (including a request whose entries are all OOB, yielding count=0)
+    # are skipped without failing the batch or corrupting logits.
+    oob_only_req = _mock_request(seq_slot=10, bias=((vocab_size, 5.0), (-1, 2.0)), request_id=200)
+    oob_mixed_req = _mock_request(
+        seq_slot=11, bias=((-1, 2.0), (vocab_size, 5.0), (7, 1.5)), request_id=201
+    )
+    oob_logits = torch.zeros((2, vocab_size), dtype=torch.float32, device="cuda")
+    cache.apply_bias(
+        oob_logits, [oob_only_req, oob_mixed_req], torch.tensor([1, 1], dtype=torch.int32)
+    )
+    assert cache._slot_allocations[10].count == 0
+    assert cache._slot_allocations[11].count == 1
+    expected_oob = torch.zeros_like(oob_logits)
+    expected_oob[1, 7] = 1.5
+    torch.testing.assert_close(oob_logits, expected_oob)
+
 
 @pytest.mark.cpu_only
-def test_embedding_bias_cpu_lifecycle_and_validation():
+def test_embedding_bias_cpu_lifecycle_and_validation() -> None:
     vocab_size = 64
     cache = EmbeddingBiasCache(
-        logit_dtype=torch.float32,
         vocab_size=vocab_size,
-        max_seq_slots=8,
         device=torch.device("cpu"),
     )
     shared_bias: EmbeddingBias = ((3, 2.0), (10, -1.5), (3, 0.5))
@@ -3714,57 +3726,50 @@ def test_embedding_bias_cpu_lifecycle_and_validation():
     req_b = SimpleNamespace(py_seq_slot=2, py_embedding_bias=shared_bias, py_request_id=11)
     req_empty = SimpleNamespace(py_seq_slot=3, py_embedding_bias=(), py_request_id=12)
 
-    # Beam search / speculative decoding: each request owns steps * beam_width rows.
-    logits = torch.arange(5 * vocab_size, dtype=torch.float32).view(5, vocab_size)
-    expected = logits.clone()
-    expected[0:2, 3] += 0.5  # duplicate token 3 uses last-write-wins
-    expected[0:2, 10] += -1.5
-    expected[2:4, 3] += 0.5
-    expected[2:4, 10] += -1.5
-
-    cache.apply_bias(logits, [req_a, req_b, req_empty], torch.tensor([2, 2, 1], dtype=torch.int32))
-    torch.testing.assert_close(logits, expected)
-    # Identical bias tuples admitted together share one packed allocation.
-    assert cache._slot_allocations[1].tensor is cache._slot_allocations[2].tensor
+    cache._update([req_a, req_b, req_empty])
+    # Duplicate token 3 uses last-write-wins and identical tuples share one packed allocation.
+    alloc_1 = cache._slot_allocations[1]
+    assert alloc_1.count == 2
+    assert alloc_1.tensor[:2].tolist() == [3, 10]
+    assert alloc_1.tensor[2:].view(torch.float32).tolist() == pytest.approx([0.5, -1.5])
+    assert alloc_1.tensor is cache._slot_allocations[2].tensor
     assert 3 not in cache._slot_allocations
+    del alloc_1
 
-    # Out-of-range token ID fails explicitly without corrupting existing cached state,
-    # even when preceded by a valid replacement request in the same batch.
-    orig_slot1_alloc = cache._slot_allocations[1]
-    orig_slot1_req_id = cache._slot_to_request_id[1]
-    valid_replacement = SimpleNamespace(
-        py_seq_slot=1, py_embedding_bias=((7, 3.0),), py_request_id=14
+    # An equal but distinct tuple admitted in a later _update call aliases the same buffer.
+    equal_bias = tuple(list(shared_bias))
+    assert equal_bias is not shared_bias
+    req_c = SimpleNamespace(py_seq_slot=6, py_embedding_bias=equal_bias, py_request_id=15)
+    cache._update([req_c])
+    assert cache._slot_allocations[6].tensor is cache._slot_allocations[2].tensor
+
+    # Out-of-range token IDs are skipped (count=0 when none are in range; mixed keeps valid IDs).
+    oob_only_req = SimpleNamespace(
+        py_seq_slot=4, py_embedding_bias=((-1, 1.0), (vocab_size, 2.0)), py_request_id=13
     )
-    bad_req = SimpleNamespace(
-        py_seq_slot=4, py_embedding_bias=((vocab_size, 1.0),), py_request_id=13
+    oob_mixed_req = SimpleNamespace(
+        py_seq_slot=5, py_embedding_bias=((-1, 1.0), (vocab_size, 2.0), (7, 3.0)), py_request_id=14
     )
-    mixed_logits = torch.zeros((2, vocab_size), dtype=torch.float32)
-    with pytest.raises(ValueError, match="out of vocabulary range"):
-        cache.apply_bias(
-            mixed_logits, [valid_replacement, bad_req], torch.tensor([1, 1], dtype=torch.int32)
-        )
-    assert cache._slot_allocations[1] is orig_slot1_alloc
-    assert cache._slot_to_request_id[1] == orig_slot1_req_id
-    assert 4 not in cache._slot_allocations
-    assert 4 not in cache._slot_to_request_id
-    torch.testing.assert_close(mixed_logits, torch.zeros_like(mixed_logits))
+    cache._update([oob_only_req, oob_mixed_req])
+    assert cache._slot_allocations[4].count == 0
+    assert cache._slot_allocations[5].count == 1
+    assert cache._slot_allocations[5].tensor[:1].tolist() == [7]
+    assert cache._slot_allocations[5].tensor[1:].view(torch.float32).tolist() == pytest.approx(
+        [3.0]
+    )
 
-    # Retrying the valid replacement alone commits and applies its bias.
-    retry_logits = torch.zeros((1, vocab_size), dtype=torch.float32)
-    cache.apply_bias(retry_logits, [valid_replacement], torch.tensor([1], dtype=torch.int32))
-    assert cache._slot_to_request_id[1] == 14
-    assert retry_logits[0, 7].item() == pytest.approx(3.0)
-
-    # release_request drops only the matching request_id.
+    # release_request drops only the matching request_id; once all slots release, the
+    # cache-wide weak deduplication map becomes empty.
     cache.release_request(SimpleNamespace(py_seq_slot=1, py_request_id=999))
     assert 1 in cache._slot_allocations
-    cache.release_request(valid_replacement)
-    assert 1 not in cache._slot_allocations
-    assert 2 in cache._slot_allocations
+    for req in (req_a, req_b, req_c, oob_only_req, oob_mixed_req):
+        cache.release_request(req)
+    assert cache._slot_allocations == {}
+    assert len(cache._bias_allocations) == 0
 
 
 @force_ampere
-def test_embedding_bias_beam_search_applies_to_all_beam_rows():
+def test_embedding_bias_beam_search_applies_to_all_beam_rows() -> None:
     """Embedding bias must cover all ``steps * beam_width`` rows under beam search."""
     vocab_size = 64
     beam_width = 3

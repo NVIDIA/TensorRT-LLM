@@ -33,6 +33,7 @@ and top-p decay already have.
 
 import enum
 import sys
+import weakref
 from abc import ABC, abstractmethod
 from concurrent import futures
 from contextlib import contextmanager
@@ -50,6 +51,7 @@ from tensorrt_llm._utils import (
     wait_event,
 )
 from tensorrt_llm.bindings.executor import FinishReason
+from tensorrt_llm.logger import logger
 from tensorrt_llm.sampling_params import EmbeddingBias
 
 from ..llm_request import LlmRequest
@@ -531,12 +533,12 @@ def nonfinite_logit_rows(logits_cuda: torch.Tensor) -> torch.Tensor:
     return nonfinite_row_max(logits_cuda.amax(dim=-1))
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, weakref_slot=True)
 class _SparseBiasAllocation:
-    """Packed device buffer for one request's sparse embedding bias.
+    """Packed device buffer for one distinct sparse embedding bias.
 
-    ``tensor`` is a 1-D int32 CUDA allocation of length ``2 * count``: the
-    first ``count`` elements hold token IDs (int32) and the trailing ``count``
+    ``tensor`` is a 1-D int32 allocation of length ``2 * count``: the first
+    ``count`` elements hold token IDs (int32) and the trailing ``count``
     elements hold bias values reinterpreted as float32.
     """
 
@@ -548,25 +550,27 @@ class _SparseBiasAllocation:
 class EmbeddingBiasCache:
     """Per-slot packed sparse cache for ``py_embedding_bias``.
 
-    Stores each active biased request's ``(token_id, bias)`` pairs in a compact
-    per-slot device buffer instead of materializing a dense
-    ``[max_seq_slots, vocab_size]`` table. Multiple slots whose requests share
-    the same ``EmbeddingBias`` tuple (e.g. a shared system bias or ``n > 1``
-    children) alias one device allocation.
+    Stores each distinct active ``EmbeddingBias`` tuple in a packed device
+    buffer of ``count * 8`` bytes allocated outside the KV-cache budget.
+    Multiple slots whose requests share an equal ``EmbeddingBias`` tuple
+    (even when admitted in different steps, such as a shared system bias or
+    ``n > 1`` children) alias one device allocation through a cache-wide
+    ``WeakValueDictionary``; distinct dense biases still allocate separately.
     """
 
-    def __init__(
-        self, *, logit_dtype: torch.dtype, vocab_size: int, max_seq_slots: int, device: torch.device
-    ):
+    def __init__(self, *, vocab_size: int, device: torch.device):
         self._device = device
-        self._logit_dtype = logit_dtype
         self._vocab_size = vocab_size
-        self._max_seq_slots = max_seq_slots
 
         # Slots can be reused, but request_id is quasi unique (cf. MIN_GLOBAL_ID).
         # Tracking which request_id is cached in each slot.
         self._slot_to_request_id: dict[int, int] = {}
         self._slot_allocations: dict[int, _SparseBiasAllocation] = {}
+        # Cache-wide deduplication across admission steps; entries disappear
+        # automatically once the last active slot referencing them is released.
+        self._bias_allocations: weakref.WeakValueDictionary[
+            EmbeddingBias, _SparseBiasAllocation
+        ] = weakref.WeakValueDictionary()
         # Generation counter for indirect device pointers passed to Triton so
         # record_stream runs once per (stream, generation).
         self._allocation_generation: int = 0
@@ -625,48 +629,46 @@ class EmbeddingBiasCache:
         if not reqs_needing_update:
             return
 
-        # Deduplicate identical bias tuples within this admission batch so
-        # shared biases (e.g. n>1 children or system-wide bias) share one
-        # device buffer and one H2D copy.
-        # Validate and build all allocations before mutating cache state so an
-        # out-of-range token ID leaves the cache unmodified.
-        unique_allocs: dict[EmbeddingBias, _SparseBiasAllocation] = {}
-        pending_updates: list[tuple[int, _SparseBiasAllocation, LlmRequest]] = []
+        # Deduplicate equal bias tuples across the whole cache so shared biases
+        # (e.g. n > 1 children or system-wide bias admitted across steps) share
+        # one device buffer and one H2D copy.
         pin = prefer_pinned() and self._device.type == "cuda"
         for req in reqs_needing_update:
             req_bias = req.py_embedding_bias
             assert req_bias is not None
-            alloc = unique_allocs.get(req_bias)
+            alloc = self._bias_allocations.get(req_bias)
             if alloc is None:
-                # Fold duplicate token IDs with last-write-wins semantics (matching
-                # scatter_ into a dense table) and validate bounds before passing
-                # raw indices to the Triton kernel.
+                # Fold duplicate token IDs (the last entry for a token ID wins)
+                # and skip IDs outside [0, vocab_size) so an unchecked admission
+                # on wrapper models never crashes the executor loop or writes OOB.
                 deduped: dict[int, float] = {}
+                skipped_oob = False
                 for idx, val in req_bias:
                     if not 0 <= idx < self._vocab_size:
-                        raise ValueError(
-                            f"Embedding bias token ID {idx} is out of vocabulary range "
-                            f"[0, {self._vocab_size})"
-                        )
+                        skipped_oob = True
+                        continue
                     deduped[idx] = val
+                if skipped_oob:
+                    logger.warning_once(
+                        f"Skipping out-of-range embedding_bias token IDs outside [0, {self._vocab_size}).",
+                        key="embedding_bias_oob_token_id",
+                    )
                 count = len(deduped)
                 host = torch.empty(count * 2, dtype=torch.int32, device="cpu", pin_memory=pin)
-                host[:count] = torch.tensor(list(deduped.keys()), dtype=torch.int32)
-                host[count:].view(torch.float32)[:] = torch.tensor(
-                    list(deduped.values()), dtype=torch.float32
-                )
+                if count > 0:
+                    host[:count] = torch.tensor(list(deduped.keys()), dtype=torch.int32)
+                    host[count:].view(torch.float32)[:] = torch.tensor(
+                        list(deduped.values()), dtype=torch.float32
+                    )
                 tensor = host.to(self._device, non_blocking=True)
                 alloc = _SparseBiasAllocation(
                     tensor=tensor,
                     data_ptr=tensor.data_ptr(),
                     count=count,
                 )
-                unique_allocs[req_bias] = alloc
+                self._bias_allocations[req_bias] = alloc
             seq_slot = req.py_seq_slot
             assert seq_slot is not None
-            pending_updates.append((seq_slot, alloc, req))
-
-        for seq_slot, alloc, req in pending_updates:
             self._slot_allocations[seq_slot] = alloc
             self._mark_cached(req)
 
@@ -678,49 +680,35 @@ class EmbeddingBiasCache:
         self,
         logits: torch.Tensor,
         requests: list[LlmRequest],
-        request_steps: torch.Tensor,
+        rows_per_request: torch.Tensor,
     ) -> None:
         """Apply embedding bias (aka logit bias) to logits in place.
 
         Arguments:
-        request_steps: Number of logits rows per request (steps * beam_width).
+        rows_per_request: Number of logits rows per request (steps * beam_width).
 
         Modifies logits in-place without host-device synchronization.
         """
-        if all(not req.py_embedding_bias for req in requests):
-            return
-
-        request_steps_list = request_steps.tolist()
+        rows_per_request_list = rows_per_request.tolist()
         reqs_using_bias: list[LlmRequest] = []
         row_spans: list[tuple[int, int, int, int]] = []
         row_offset = 0
-        for req, steps in zip(requests, request_steps_list):
-            if req.py_embedding_bias and steps > 0:
+        for req, rows in zip(requests, rows_per_request_list):
+            if req.py_embedding_bias and rows > 0:
                 seq_slot = req.py_seq_slot
                 assert seq_slot is not None
                 reqs_using_bias.append(req)
-                row_spans.append((row_offset, steps, seq_slot, req.py_request_id))
-            row_offset += steps
+                row_spans.append((row_offset, rows, seq_slot, req.py_request_id))
+            row_offset += rows
 
         if not row_spans:
             return
 
         self._update(reqs_using_bias)
 
-        if logits.device.type != "cuda":
-            # CPU fallback for cpu_only unit tests.
-            for start_row, steps, seq_slot, _ in row_spans:
-                alloc = self._slot_allocations[seq_slot]
-                count = alloc.count
-                tids = alloc.tensor[:count].long()
-                vals = alloc.tensor[count:].view(torch.float32)
-                for row in range(start_row, start_row + steps):
-                    logits[row, tids] = (logits[row, tids].float() + vals).to(logits.dtype)
-            return
-
         # Record stream use for the pointed-to sparse buffers so the caching
-        # allocator holds them until this launch completes even if a slot is
-        # later released on a different stream.
+        # allocator holds them until this launch completes even if the kernel
+        # runs on a stream other than the one that allocated the buffer.
         stream = torch.cuda.current_stream(logits.device)
         self._record_stream(stream)
         batch_key = (self._allocation_generation, tuple(row_spans))
