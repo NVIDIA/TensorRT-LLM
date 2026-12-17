@@ -119,15 +119,67 @@ def reuse_fit_cut(
     return best_cut_block * per_block
 
 
-def reuse_cut(manager: "KVCacheManagerV2", kv_cache: object) -> Optional[int]:
+def _strict_window_cut(
+    manager: "KVCacheManagerV2",
+    kv_cache: object,
+    reused: int,
+    per_block: int,
+    prompt_tokens: Optional[int],
+) -> Optional[int]:
+    """Under ``mixed_precision_reuse='strict'``, truncate before any matched ``hi``-window block in an encoded level."""
+    choice = getattr(manager, "_cache_levels_choice", None)
+    kv_cfg = getattr(manager, "_cache_levels_kv_cache_config", None)
+    if (
+        choice is None
+        or getattr(choice, "window", None) is None
+        or getattr(kv_cfg, "mixed_precision_reuse", "default") != "strict"
+    ):
+        return None
+    native = manager.impl
+    cfg_levels = native_levels(native)
+    in_place = read_in_place_layer_groups(native)
+    if not cfg_levels or not in_place:
+        return None
+    first_blocks = -(-int(choice.window[0]) // per_block)
+    rewind = int(manager.max_draft_len or 0) + int(manager.num_extra_kv_tokens or 0)
+    keep_last = max(1, int(choice.window[1]) + rewind)
+    total_tokens = int(prompt_tokens) if prompt_tokens is not None else reused
+    tail_start_block = max(0, total_tokens - keep_last) // per_block
+    num_reused_blocks = -(-reused // per_block)
+    earliest_cut: Optional[int] = None
+    for group in in_place:
+        levels = kv_cache.get_page_info(group)["level"]
+        limit = min(num_reused_blocks, len(levels))
+        for block_idx in range(limit):
+            if block_idx >= first_blocks and block_idx < tail_start_block:
+                continue
+            level = int(levels[block_idx])
+            if level > 0 and level < len(cfg_levels) and cfg_levels[level].codec_index is not None:
+                cut_tokens = block_idx * per_block
+                if earliest_cut is None or cut_tokens < earliest_cut:
+                    earliest_cut = cut_tokens
+                break
+    return earliest_cut
+
+
+def reuse_cut(
+    manager: "KVCacheManagerV2", kv_cache: object, prompt_tokens: Optional[int] = None
+) -> Optional[int]:
     native = manager.impl
     if not has_explicit_levels(native):
         return None
     reused, per_block = int(kv_cache.num_committed_tokens), int(manager.tokens_per_block)
     if reused > 0:
-        cut = _gpu_lo_cut(manager, kv_cache, reused, per_block)
-        if cut is not None:
-            return cut
+        cuts = [
+            c
+            for c in (
+                _gpu_lo_cut(manager, kv_cache, reused, per_block),
+                _strict_window_cut(manager, kv_cache, reused, per_block, prompt_tokens),
+            )
+            if c is not None
+        ]
+        if cuts:
+            return min(cuts)
     if reused <= 0 or reused % per_block == 0:
         return None
     from tensorrt_llm.runtime.kv_cache_manager_v2 import CacheLevel

@@ -158,7 +158,7 @@ def choose_levels(
         builds_gpu_lo, has_window = True, False
         if getattr(kv, "pool_ratio", None) is not None:
             reasons.append("kv_cache_config.pool_ratio is set")
-        if getattr(kv, "mixed_precision_reuse", "default") != "default":
+        if getattr(kv, "mixed_precision_reuse", "default") not in ("default", "strict"):
             reasons.append(f"mixed_precision_reuse={kv.mixed_precision_reuse!r}")
         if _sparse_algorithm(llm_args, model_config) in SPARSE_FAMILIES and mixed.high != "fp8":
             reasons.append(f"sparse record formats require FP8 native KV, got {mixed.high}")

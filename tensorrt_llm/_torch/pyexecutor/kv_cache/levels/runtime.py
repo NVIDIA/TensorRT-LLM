@@ -183,6 +183,16 @@ class CacheLevelsRuntime:
             if matched.size:
                 if other_id in held:
                     busy.update(matched.tolist())
+                elif self.window is not None and level == GPU_LO:
+                    other_end = (
+                        int(other.num_committed_tokens) - self.keep_last
+                    ) // self.tokens_per_block
+                    other_protected = (matched < self.first_block) | (matched >= other_end)
+                    if other_protected.any():
+                        busy.update(matched[other_protected].tolist())
+                    other_movable = matched[~other_protected]
+                    if other_movable.size:
+                        others[int(other_id)] = other_movable.tolist()
                 else:
                     others[int(other_id)] = matched.tolist()
         movable_blocks = [b for b in blocks if b not in busy]

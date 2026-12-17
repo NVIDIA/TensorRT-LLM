@@ -8401,7 +8401,7 @@ class KVCacheManagerV2(BaseResourceManager):
             if kv_cache is not None and pending and req.py_request_id in pending:
                 from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_cut
 
-                if reuse_cut(self, kv_cache) is not None:
+                if reuse_cut(self, kv_cache, len(req.get_tokens(0))) is not None:
                     self._remove_kv_cache(req.py_request_id)
                     kv_cache = None
             self._place_on_allocation_stream(req, kv_cache)
@@ -8465,7 +8465,9 @@ class KVCacheManagerV2(BaseResourceManager):
                     # block arrives whole, in the level it has on the context server).
                     from tensorrt_llm._torch.pyexecutor.kv_cache.levels.reuse import reuse_cut
 
-                    while (level_cut := reuse_cut(self, kv_cache)) is not None:
+                    while (
+                        level_cut := reuse_cut(self, kv_cache, len(req.get_tokens(0)))
+                    ) is not None:
                         self._remove_kv_cache(req.py_request_id)
                         tokens = self._context_reuse_tokens(req, level_cut)
                         num_lookup_tokens = len(tokens)

@@ -380,7 +380,7 @@ def test_dsv4_groups_never_read_in_gpu_lo_keep_mains_level0_slots(feature, max_t
         compression = ColdPageQuantizationCompressionConfig(cold_page_v2=True)
     references = [kv_config("dsv4", **sizes)]
     if feature == "mixed":
-        references.append(_mixed("dsv4", mixed_precision_reuse="strict", **sizes))
+        references.append(_mixed("dsv4", mixed_precision_reuse="recompute", **sizes))
     mains = []
     for reference in references:
         with built("dsv4", reference) as b:
@@ -482,3 +482,58 @@ def test_a_gpu_lo_page_of_the_dsa_family_holds_the_records_and_the_indexer_keys_
                     written[idx, layer][0],
                 )
         finish(b, one)
+
+
+def test_shared_prefix_precision_convergence_active_reuse_first_and_strict():
+    # Eop's exact First-2 / Last-2 scenario:
+    # Request A (10 blocks): H H L L L L L L H H
+    # Request B (5 blocks, sharing blocks 0..4): H H L H H
+    shared_prefix = prompt("dsa", 5, seed=7000)
+    prompt_a = shared_prefix + prompt("dsa", 5, seed=8000)
+
+    # 1. Active sharing: while B is active and keeps blocks 3, 4 in its Last-2 window, A's window demotion
+    #    must NOT demote blocks 3, 4 to gpu.lo (highest precision wins; A reads hi).
+    with built("dsa", _mixed("dsa")) as b:
+        manager = b.manager
+        req_b = request(1, shared_prefix)
+        prefill(b, req_b)
+        assert block_levels(manager, 1)[:5] == [0, 0, 1, 0, 0]
+        req_a = request(2, prompt_a)
+        prefill(b, req_a)
+        # Blocks 3, 4 are shared with active B (which needs them in hi) -> must stay at level 0!
+        # Blocks 2, 5, 6, 7 are outside B's hi window -> demoted to gpu.lo (level 1).
+        assert block_levels(manager, 1)[:5] == [0, 0, 1, 0, 0]
+        assert block_levels(manager, 2)[:10] == [0, 0, 1, 0, 0, 1, 1, 1, 0, 0]
+        finish(b, req_b)
+        finish(b, req_a)
+
+    # 2. Reuse-first (default): A finishes and leaves blocks 2..7 in gpu.lo; B (sharing blocks 0..4 plus
+    #    1 query token so all 5 blocks are eligible for reuse) reuses blocks 0..4 directly including lo.
+    prompt_b = shared_prefix + [99999]
+    with built("dsa", _mixed("dsa", mixed_precision_reuse="default")) as b:
+        manager = b.manager
+        req_a = request(1, prompt_a)
+        prefill(b, req_a)
+        assert block_levels(manager, 1)[:10] == [0, 0, 1, 1, 1, 1, 1, 1, 0, 0]
+        finish(b, req_a)
+        req_b = request(2, prompt_b)
+        prefill(b, req_b)
+        assert block_levels(manager, 2)[:5] == [0, 0, 1, 1, 1]
+        finish(b, req_b)
+
+    # 3. Strict reuse: A leaves blocks 2..7 in gpu.lo; B truncates before block 3, reuses block 2 in gpu.lo,
+    #    recomputes blocks 3, 4 in native gpu.hi, and commits -> upgrades tree so future Request C sees gpu.hi!
+    with built("dsa", _mixed("dsa", mixed_precision_reuse="strict")) as b:
+        manager = b.manager
+        req_a = request(1, prompt_a)
+        prefill(b, req_a)
+        assert block_levels(manager, 1)[:10] == [0, 0, 1, 1, 1, 1, 1, 1, 0, 0]
+        finish(b, req_a)
+        req_b = request(2, prompt_b)
+        prefill(b, req_b)
+        assert block_levels(manager, 2)[:5] == [0, 0, 1, 0, 0]
+        finish(b, req_b)
+        req_c = request(3, prompt_b)
+        prefill(b, req_c)
+        assert block_levels(manager, 3)[:5] == [0, 0, 1, 0, 0]
+        finish(b, req_c)
