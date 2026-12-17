@@ -508,6 +508,9 @@ class GenAdmissionWaitingQueue(WaitingQueue):
             self.prepend_request(request)
 
     def remove_by_ids(self, request_ids: set[int]) -> None:
+        request_ids = self.queued_load.queued(request_ids)
+        if not request_ids:
+            return
         self._compact()
         self._order = None
         self._entries = [e for e in self._entries if e[4].id not in request_ids]
