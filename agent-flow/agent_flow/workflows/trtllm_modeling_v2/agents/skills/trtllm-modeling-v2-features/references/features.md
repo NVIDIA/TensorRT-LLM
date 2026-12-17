@@ -571,9 +571,23 @@ with `@MoeLoadBalancer.supported(when=...)`.
     call, which records the router's expert ids without the padding rows, and
     `release()` after its last expert kernel. A draft layer goes back when
     the outer scope ends, also when the worker drafts nothing.
+  - A target whose ranks route their own tokens and exchange them with
+    `comm/moe_alltoall` registers with `view=TokenView.ALLTOALL`: each rank
+    counts its own tokens, the forward's last dispatch carries
+    `local_statistic()`, and `gathered()` hands the balancer every rank's
+    histogram. Its expert calls pass `offset_by_ep_rank=True`, which spreads
+    the ranks' tokens over an expert's replicas. A layer registered with
+    `repeat_count` (a draft layer) passes `last=True` on the last round of
+    each pass, not only of the forward's last pass: the dispatch of the pass
+    that completes `repeat_count` carries the histogram, and a forward that
+    stops early carries none, so `release` completes an empty one on every
+    rank. A forward that raised between that dispatch and `gathered()` is
+    refused rather than handed back.
 
 **Grep.** `MoeLoadBalancer.supported`, `moe_eplb_mode`, `eplb_slots`, `EplbLayer`,
-`EplbLayers`, `forward_scope`, `eplb_call`, `eplb_route`, `share_experts`, `bind_slots`,
+`EplbLayers`, `forward_scope`, `eplb_call`, `TokenView`, `eplb_route`,
+`share_experts`, `bind_slots`, `local_statistic`, `gathered`,
+`moe_alltoall_dispatch`,
 `moe_load_balancer_mode`, `maybe_create_moe_load_balancer`,
 `MoeLoadBalancerConfig`, `initial_global_assignments`, `num_slots`,
 `layer_updates_per_iter`.
@@ -616,6 +630,10 @@ not report the registered layers, so the target's own tests carry that.
   Under online EPLB, `eplb_call(..., rows=...)` names the rows that are tokens;
   the statistic leaves the other rows out, and they are still routed and
   computed. Passing the padding ranges instead counts only the padding.
+- Under an alltoall, a rank that counts only its own tokens but hands the
+  balancer its own histogram instead of the gathered one places experts by a
+  different statistic on every rank. Nothing fails; the ranks' placements
+  drift apart, and the route sends tokens to slots that hold other experts.
 - A layer that is registered but never runs, for example after the loader
   builds the model twice, changes nothing under static EPLB. Under online
   EPLB the balancer waits for it, and so does every later forward: a step
