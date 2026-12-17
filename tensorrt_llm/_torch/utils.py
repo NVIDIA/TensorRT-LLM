@@ -911,6 +911,16 @@ def helix_agg_schedule_check_requested() -> bool:
     return os.environ.get("TLLM_HELIX_AGG_CHECK_SCHEDULE", "0") == "1"
 
 
+def helix_agg_dsa_whole_prompts(mapping: Mapping, sparse_attention_config) -> bool:
+    """Whether aggregated Helix runs DSA under TLLM_HELIX_AGG_ENABLE_DSA. Its prefill cannot continue a prompt that
+    has cached tokens, so each prompt must run in one context chunk."""
+    return (
+        mapping.has_cp_helix()
+        and getattr(sparse_attention_config, "algorithm", None) == "dsa"
+        and os.environ.get("TLLM_HELIX_AGG_ENABLE_DSA", "0") == "1"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Helix CP round-robin ledger
 # ---------------------------------------------------------------------------

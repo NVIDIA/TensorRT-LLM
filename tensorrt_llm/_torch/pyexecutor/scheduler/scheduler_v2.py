@@ -316,6 +316,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
         native_generation_admission: bool = False,
+        whole_prompt_context: bool = False,
     ) -> None:
         """``recover_lost_kv_per_rank`` False is for ranks that schedule in lock step (TP without attention DP, CP,
         PP): a failed remote cache level then raises RemoteMemError out of ``schedule_request`` instead of re-matching,
@@ -599,6 +600,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
             context_demotion_probe
         )
+        # A first chunk waits for a pass whose budget holds its whole prompt (see _first_chunk_waits_for_budget).
+        self.whole_prompt_context = whole_prompt_context
         if self._ctx_demote_uncached_tokens:
             logger.info(
                 f"KVCacheV2Scheduler: demoting context requests with more than "
@@ -2710,8 +2713,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         shortest-uncached-first the uncached remainder from the reuse probe
         (_uncached_tokens) must fit instead, and a first chunk that already
         holds a cache does not wait here: only preparation releases that claim.
+        Under whole_prompt_context a first chunk waits unless its whole remaining
+        prompt fits, whatever the chunking policy.
         """
         remaining = budget.remaining_tokens
+        if (
+            self.whole_prompt_context
+            and req.state_value == self._context_init_state_value
+            and req.is_first_context_chunk
+        ):
+            return remaining is not None and req.context_remaining_length > remaining
         if not (
             self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
             and req.state_value == self._context_init_state_value
