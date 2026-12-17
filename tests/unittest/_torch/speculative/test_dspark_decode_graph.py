@@ -45,7 +45,7 @@ def _engine():
     return SimpleNamespace(
         model_engine=SimpleNamespace(cuda_graph_runner=graphs, spec_config=None),
         dist=SimpleNamespace(rank=0, tp_size=1, world_size=1),
-        max_batch_size=1,
+        _execution_config=SimpleNamespace(max_batch_size=1),
         disable_overlap_scheduler=False,
         enable_attention_dp=False,
         scheduler=Mock(spec=KVCacheV2Scheduler),
@@ -75,7 +75,7 @@ def test_multistep_resolves_capture_and_execution_together(gate):
     elif gate == "draft":
         engine.draft_kv_cache_manager = object()
     else:
-        engine.max_batch_size = 2
+        engine._execution_config.max_batch_size = 2
     assert MultistepDecode.configure(cast(PyExecutor, engine), True) is None
     assert not graphs.multistep_enabled
 
