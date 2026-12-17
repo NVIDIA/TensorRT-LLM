@@ -1277,6 +1277,7 @@ def test_failed_enqueue_preserves_media_ownership(
         worker._enqueue_request(request)
     assert (raised.value is error) == request_error
     if request_error:
+        assert isinstance(raised.value, _RequestErrorWithField)
         assert raised.value.field == "prompt"
     assert request.multimodal_params is original_params
     assert torch.equal(

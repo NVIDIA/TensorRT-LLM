@@ -535,11 +535,15 @@ def test_raise_on_call_returns_400_and_records_the_call(
     # A message with an opaque-state marker is redacted in the reply and logs.
     shown = "[REDACTED]" if message == _SECRET else message
     assert response.json()["message"] == shown
+    # Harmony types any other error as internal, as on main.
+    harmony_other = server.use_harmony and error_type is not RequestRejectedError
+    err_type = "internal_error" if harmony_other else "BadRequestError"
+    assert (response.json()["type"], response.json()["code"]) == (err_type, 400)
     if error_type is RequestRejectedError:
         # A rejected request is a client error: one warning line, no traceback.
         assert logged == [("warning", f"Request rejected: {shown}")]
     elif message == _SECRET:
-        assert ("error", "[REDACTED]") in logged
+        assert logged == [("error", "[REDACTED]")]
     elif server.use_harmony:
         # Harmony logs any other error as one line, its traceback at debug.
         assert logged == [("error", f"Error in harmony chat completion: {message}")]
