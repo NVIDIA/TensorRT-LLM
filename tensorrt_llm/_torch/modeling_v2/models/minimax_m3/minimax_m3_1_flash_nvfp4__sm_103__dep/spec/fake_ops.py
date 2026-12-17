@@ -5,9 +5,7 @@ when the loader finds the ModelCore in the family library. The ops write caller-
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2._native import namespace_of
-
-_NS = namespace_of(__name__)
+from .._native_namespace import NATIVE_NAMESPACE as _NS
 
 
 def _returns_none(*args, **kwargs):
