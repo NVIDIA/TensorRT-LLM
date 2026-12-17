@@ -76,6 +76,7 @@ class TrtllmCutedslGroupedGemmNvfp4PlusImpl(CuteDslFusedMoEBase):
         # migrated experts take the same E8M0 -> UE5M3 load hooks and the same
         # gate16/up16 + swizzle preparation as the device weights.
         capabilities=MoEStaticCapability(
+            supports_graph_padding_trim=True,
             supports_eplb=True,
             supports_apply_router_weight_on_input=True,
         ),

@@ -17,7 +17,8 @@ from typing import Optional, Union
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.mamba.causal_conv1d_triton import (
     causal_conv1d_update as _causal_conv1d_triton_update,
 )
@@ -112,7 +113,7 @@ class CausalConv1dTritonUpdate(OpWrapper):
     in place and not returned.
     """
 
-    ARCHS = frozenset({Arch.SM_103})
+    ARCHS = SERVED_ARCHS
 
     # spec keys: dim, x_row_stride (default 16480), batch, seqlen, pool_slots,
     # pool_layers (the pool the last layer's view of a page this many layers
@@ -208,7 +209,7 @@ class CausalConv1dTritonUpdate(OpWrapper):
     is written.
 
     The kernel is Triton, JIT-compiled at the first call; the cells ran that
-    path on sm_103. The x strides, the seqlen and the snapshot strides are
+    path on sm_103 and sm_107. The x strides, the seqlen and the snapshot strides are
     `tl.constexpr`, so each (p, row stride) the target sends is its own
     compile.
 
@@ -219,8 +220,8 @@ class CausalConv1dTritonUpdate(OpWrapper):
     addresses a slot by its index alone, so the pool's size does not change
     the path.
 
-    Raise loudly, so not guarded: width 1 (triton CompilationError); a missing
-    `intermediate_state_indices` with snapshots and slot indices given.
+    The host rejects widths outside 2 through 4 with `ValueError`.
+    Snapshots with slot indices also require `intermediate_state_indices`.
 
     Not guarded (content): duplicate slots or duplicate snapshot rows race;
     `num_accepted_tokens[b]` must lie in `[1, seqlen]` (the accepted-token

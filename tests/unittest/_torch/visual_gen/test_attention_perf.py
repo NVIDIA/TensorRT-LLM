@@ -58,7 +58,9 @@ from tensorrt_llm._torch.visual_gen.config import (
 )
 from tensorrt_llm.visual_gen.args import (
     AttentionConfig,
+    BaseQuantAttentionConfig,
     QuantAttentionConfig,
+    SageQuantAttentionConfig,
     VideoSparseAttentionConfig,
 )
 
@@ -90,15 +92,18 @@ def _require_attention_backend(backend: str) -> None:
 try:
     import nvtx
 
+    range_start = getattr(nvtx, "range_start", None)
+    range_end = getattr(nvtx, "range_end", None)
     NVTX_AVAILABLE = True
     if hasattr(nvtx, "annotate"):
         NVTX_METHOD = "annotate"
-    elif hasattr(nvtx, "range_start") and hasattr(nvtx, "range_end"):
+    elif callable(range_start) and callable(range_end):
         NVTX_METHOD = "range"
     else:
         NVTX_METHOD = None
         NVTX_AVAILABLE = False
 except ImportError:
+    range_start = range_end = None
     NVTX_AVAILABLE = False
     NVTX_METHOD = None
 
@@ -157,12 +162,12 @@ def nvtx_range(name: str):
         if NVTX_METHOD == "annotate":
             with nvtx.annotate(name):
                 yield
-        elif NVTX_METHOD == "range":
-            range_id = nvtx.range_start(name)
+        elif range_start is not None and range_end is not None:
+            range_id = range_start(name)
             try:
                 yield
             finally:
-                nvtx.range_end(range_id)
+                range_end(range_id)
         else:
             yield
     else:
@@ -190,7 +195,7 @@ def create_model_config(
     head_dim: int,
     eps: float = 1e-6,
     attn_backend: str = "VANILLA",
-    quant_attention_config: "QuantAttentionConfig | None" = None,
+    quant_attention_config: "BaseQuantAttentionConfig | None" = None,
     vsa_sparsity: "float | None" = None,
 ) -> DiffusionModelConfig:
     """Create a mock DiffusionModelConfig for testing."""
@@ -326,7 +331,7 @@ class WanAttentionPerformanceBenchmark:
         num_heads: int,
         head_dim: int,
         backend: str,
-        quant_attention_config: "QuantAttentionConfig | None" = None,
+        quant_attention_config: "BaseQuantAttentionConfig | None" = None,
         vsa_sparsity: "float | None" = None,
         init_std: "float | None" = None,
     ) -> Attention:
@@ -353,7 +358,7 @@ class WanAttentionPerformanceBenchmark:
         num_heads: int,
         head_dim: int,
         backend: str,
-        quant_attention_config: "QuantAttentionConfig | None" = None,
+        quant_attention_config: "BaseQuantAttentionConfig | None" = None,
     ) -> Attention:
         """Create a WAN cross-attention model with specified backend."""
         config = create_model_config(
@@ -400,7 +405,7 @@ class WanAttentionPerformanceBenchmark:
         seq_len_kv: int,
         head_dim: int,
         backend: str,
-        quant_attention_config: "QuantAttentionConfig | None" = None,
+        quant_attention_config: "BaseQuantAttentionConfig | None" = None,
         verbose: bool = True,
     ) -> Optional[Dict]:
         """Benchmark a single cross-attention configuration.
@@ -479,7 +484,7 @@ class WanAttentionPerformanceBenchmark:
         head_dim: int,
         backend: str,
         verbose: bool = True,
-        quant_attention_config: "QuantAttentionConfig | None" = None,
+        quant_attention_config: "BaseQuantAttentionConfig | None" = None,
         vsa_sparsity: "float | None" = None,
         latent_shape: "Tuple[int, int, int] | None" = None,
         init_std: "float | None" = None,
@@ -613,7 +618,7 @@ class WanAttentionPerformanceBenchmark:
         seq_len: int,
         head_dim: int,
         description: str = "",
-        quant_attention_config: "QuantAttentionConfig | None" = None,
+        quant_attention_config: "BaseQuantAttentionConfig | None" = None,
         verbose: bool = True,
     ) -> Dict[str, Optional[Dict]]:
         """Benchmark and compare all backends for a given configuration."""
@@ -805,7 +810,7 @@ class TestWanAttentionPerformance:
         self,
         head_dim: int,
         backend: str,
-        quant_attention_config: "QuantAttentionConfig | None",
+        quant_attention_config: "BaseQuantAttentionConfig | None",
     ):
         """Test that attention backend runs without errors."""
         _require_attention_backend(backend)
@@ -1268,13 +1273,13 @@ _sm100_only = pytest.mark.skipif(
     reason="SageAttention cubins require SM100 (Blackwell).",
 )
 
-# All five supported (qk_dtype, v_dtype, (q_block_size, k_block_size, v_block_size)) recipes.
+# All five supported SageAttention (qk_dtype, v_dtype, (q_block_size, k_block_size)) recipes.
 _QUANT_CONFIGS = [
-    QuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1, v_block_size=1),
-    QuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4, v_block_size=1),
-    QuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=1, v_block_size=1),
-    QuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=4, v_block_size=1),
-    QuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=16, v_block_size=1),
+    SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1),
+    SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=4),
+    SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=1),
+    SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=4),
+    SageQuantAttentionConfig(qk_dtype="int8", q_block_size=1, k_block_size=16),
 ]
 
 # Human-readable labels for the five configs.

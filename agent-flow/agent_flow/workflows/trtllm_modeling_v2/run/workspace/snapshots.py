@@ -12,7 +12,7 @@ past its commit, a snapshot no lease holds is removed.
 
 What a check imported is read from what its commands print
 (:class:`CheckTree`): the spool's resolve hook names the file each process
-imported the package from, and the engine driver names it once per engine. A
+imported the package from (a pytest check runs uncaptured for it to reach the output). A
 file inside a snapshot names that snapshot's commit; any other names a tree no
 commit pins. A check whose commands imported more than one tree, or a tree no
 commit pins, is void. What each process imported of the tree is read too (the
@@ -39,7 +39,7 @@ import uuid
 from dataclasses import dataclass, field
 from functools import cached_property
 from pathlib import Path
-from typing import Any, Callable, Collection, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from ...checks import check_runtime
 from ...checks import verdict as check_result
@@ -56,7 +56,7 @@ LEASE_TTL_S = 24 * 3600.0
 #: How many times a void check is measured again on the same snapshot.
 VOID_RERUNS = 1
 #: The spec's blocks whose words may name a file of the checkout by its absolute path.
-SPEC_BLOCKS: tuple[str, ...] = ("accuracy", "runtime", "variants", "environment")
+SPEC_BLOCKS: tuple[str, ...] = ("accuracy", "runtime", "variants", "verification")
 
 _LEASES, _LOCKS = ".leases", ".locks"
 _COMMIT = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -91,7 +91,6 @@ class Snapshots:
         #: the whole tree.
         self.dirs = cone(cone_paths)
         self.log = log or (lambda message: None)
-        self._tracked: tuple[str, frozenset[str]] | None = None
 
     def tree(self, commit: str) -> Path:
         return self.root / commit
@@ -155,13 +154,6 @@ class Snapshots:
                 if _COMMIT.match(tree.name) and os.path.samefile(tree, path):
                     return tree.name
         return None
-
-    def tracked(self, commit: str) -> frozenset[str]:
-        """Every path ``commit``'s tree holds; empty when git cannot list it."""
-        if self._tracked is None or self._tracked[0] != commit:
-            listing = git_output(self.repo, "ls-tree", "-r", "-z", "--name-only", commit) or ""
-            self._tracked = (commit, frozenset(p for p in listing.split("\0") if p))
-        return self._tracked[1]
 
     # ------------------------------------------------------------- internals
 
@@ -270,35 +262,34 @@ class CheckTree:
 
     # --------------------------------------------------------------- the spec
 
-    def spec(self, task_data: Mapping[str, Any], tracked: Collection[str]) -> dict[str, Any]:
+    def spec(self, task_data: Mapping[str, Any]) -> dict[str, Any]:
         """``task_data`` with the target in the snapshot.
 
         ``trtllm_repo_path`` names the snapshot, so whatever a gate resolves
         under it (the quickstart, a prompt's image, a relative anchor table) is
-        the commit's. So does every word of :data:`SPEC_BLOCKS` naming a path
-        of the checkout by its absolute path that the commit tracks (in
-        ``tracked``); one it does not track, a virtualenv built in the
-        checkout say, stays where it is.
+        the commit's. Repository inputs under the checkout point into the snapshot
+        even when absent at this commit. The checkpoint and launch environment
+        belong to the host, including a virtualenv installed inside the checkout.
         """
         repo = str(task_data.get("trtllm_repo_path") or "").rstrip("/")
         moved = {**task_data, "trtllm_repo_path": str(self.tree)}
         if not repo:
             return moved
-        inside = re.compile(re.escape(repo + "/") + r"([^\s'\":;,=]+)")
 
-        def held(rel: str) -> bool:
-            rel = rel.rstrip("/")
-            return rel in tracked or any(path.startswith(rel + "/") for path in tracked)
+        # A spec can embed paths in flags, shell commands and search-path lists.
+        roots = "|".join(
+            re.escape(path)
+            for path in sorted({repo, os.path.realpath(repo)}, key=len, reverse=True)
+        )
+        prefix = re.compile(rf"""(?<![^\s=:'"])(?:{roots})(?=/|$|[\s:'"])""")
 
         def move(value: Any) -> Any:
             if isinstance(value, Mapping):
                 return {key: move(item) for key, item in value.items()}
             if isinstance(value, list):
                 return [move(item) for item in value]
-            if isinstance(value, str) and repo + "/" in value:
-                return inside.sub(
-                    lambda m: f"{self.tree}/{m.group(1)}" if held(m.group(1)) else m.group(0), value
-                )
+            if isinstance(value, str):
+                return prefix.sub(lambda _: str(self.tree), value)
             return value
 
         for block in SPEC_BLOCKS:
@@ -408,6 +399,7 @@ class CheckTree:
         return check_result.measured_on(
             result,
             tree_state=self.description,
+            requested_commit=self.commit,
             marker=self.marker,
             imported=self.imported(),
             void=self.void(),

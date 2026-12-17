@@ -320,9 +320,8 @@ def _k3_with(mapping_kwargs=_TP16_MOETP4EP4, quant_algo=QuantAlgo.W4A16_MXFP4, *
         (_k3_with(allreduce_strategy=AllReduceStrategy.NCCL), {}, "allreduce_strategy NCCL"),
         # an attention backend other than TRTLLM
         (_k3_with(attn_backend="FLASHINFER"), {}, "attn_backend FLASHINFER"),
-        # the KV cache block size and reuse the deployment did not set
+        # the KV cache block size the deployment did not set
         (_k3_with(), dict(tokens_per_block=32), "tokens_per_block 32"),
-        (_k3_with(), dict(enable_block_reuse=True), "enable_block_reuse true"),
         (_k3_with(), dict(use_kv_cache_manager_v2=False), "use_kv_cache_manager_v2 False"),
         (_k3_with(), dict(mamba_ssm_cache_dtype="bfloat16"), "mamba_ssm_cache_dtype bfloat16"),
         # a routed-expert backend the targets' MoE runtime does not run
@@ -342,7 +341,6 @@ def _k3_with(mapping_kwargs=_TP16_MOETP4EP4, quant_algo=QuantAlgo.W4A16_MXFP4, *
         "nccl-allreduce",
         "flashinfer-attention",
         "tokens-per-block-32",
-        "block-reuse",
         "kv-manager-v1",
         "bf16-state",
         "deepgemm-moe",
@@ -927,11 +925,23 @@ def test_kimi_k3_sparse_attention_does_not_match():
 
 
 def test_kimi_k3_default_kv_cache_settings_do_not_match():
-    """Without the K3 settings the KV cache config defaults to 32-token blocks with reuse on: no target."""
+    """Without the K3 settings the KV cache config defaults to 32-token blocks: no target."""
     config = _k3_model_config(_k3_config(), **_TP16_MOETP4EP4)
     assert modeling_v2_resolve(config, _llm_args("auto")) is None
-    with pytest.raises(ValueError, match="tokens_per_block 32.*enable_block_reuse true"):
+    with pytest.raises(ValueError, match="tokens_per_block 32"):
         modeling_v2_resolve(config, _llm_args("require"))
+
+
+@pytest.mark.parametrize(
+    "mapping_kwargs", [_TP16_MOETP4EP4, _TP16_MOETP16EP1], ids=["moetp4ep4", "moetp16ep1"]
+)
+@pytest.mark.parametrize("mode", ["auto", "require"])
+def test_kimi_k3_block_reuse_is_an_error(mapping_kwargs, mode):
+    """The SM100 targets declare KV cache block reuse unsupported, a basic feature: a deployment that turns it
+    on is an error in every mode."""
+    config = _k3_with(mapping_kwargs)
+    with pytest.raises(ValueError, match="does not support kv_cache_config.enable_block_reuse"):
+        modeling_v2_resolve(config, _k3_llm_args(mode, enable_block_reuse=True))
 
 
 @pytest.mark.parametrize(

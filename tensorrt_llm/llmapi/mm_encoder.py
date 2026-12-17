@@ -11,9 +11,9 @@ from tensorrt_llm.inputs import create_input_processor, prompt_inputs
 from tensorrt_llm.inputs.data import PromptInputs
 from tensorrt_llm.sampling_params import SamplingParams
 
+from ..executor.mpi_session import external_mpi_comm_available
 from .llm import BaseLLM, RequestOutput, _TorchLLM
 from .llm_args import TorchLlmArgs
-from .mpi_session import external_mpi_comm_available
 
 
 class MultimodalEncoder(_TorchLLM):
@@ -32,6 +32,9 @@ class MultimodalEncoder(_TorchLLM):
         # TODO: Make this adaptive based on model-specific max_mm_token_length (see _test_llm_multimodal_general)
         if 'max_num_tokens' not in kwargs or kwargs['max_num_tokens'] is None:
             kwargs['max_num_tokens'] = 16384
+        # Set before argument validation, which maps TLLM_MULTIMODAL_DISAGGREGATED
+        # onto disable_mm_encoder for every other worker.
+        kwargs['mm_encoder_only'] = True
 
         super().__init__(model,
                          trust_remote_code=trust_remote_code,
@@ -40,6 +43,9 @@ class MultimodalEncoder(_TorchLLM):
                          **kwargs)
 
     def _build_model(self):
+        if self._is_remote_engine_frontend:
+            raise ValueError(
+                "MultimodalEncoder is not supported with TLLM_ENGINE_ENDPOINT.")
         BaseLLM._build_model(self)
         # Tokenizer loading should be after calling model_loader(), since model_loader() may download the model from HF hub.
         # It should also be before bindings ExecutorConfig, which may depend on tokenizer info.

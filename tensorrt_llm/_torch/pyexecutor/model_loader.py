@@ -27,8 +27,9 @@ from tensorrt_llm._utils import (ENABLE_MULTI_DEVICE, get_sm_version,
                                  str_dtype_to_torch)
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
+                                          DSparkDecodingConfig,
                                           ExecutorMemoryType,
-                                          ModelExpressConfig, MultimodalConfig,
+                                          ModelExpressConfig,
                                           PrefillCudaGraphBackend,
                                           SparseAttentionConfig, TorchLlmArgs)
 from tensorrt_llm.llmapi.llm_utils import (_resolve_kv_cache_manager_v2_auto,
@@ -40,13 +41,17 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 from tensorrt_llm.quantization.utils.fp4_utils import float4_e2m1x2
 
 from ...llmapi.llm_args import CheckpointIOPolicy, LoadFormat
+from ..attention.mla_rope_hadamard import reject_mla_rope_hadamard
 from ..locality_domain.policy import LocalityDomainPolicy
 from ..memory.monitor import claims as monitor_claims
 from ..memory.monitor import names as monitor_names
 from ..mmap_utils import (page_cache_bytes, release_file_page_cache,
                           wait_for_page_migration_to_settle)
-from ..model_config import ModelConfig
-from ..modeling_v2 import modeling_v2_resolve_on_all_ranks
+from ..model_config import (ModelConfig,
+                            _validate_encoder_attention_backend_support)
+from ..modeling_v2 import modeling_v2_resolve, modeling_v2_resolve_on_all_ranks
+from ..modeling_v2._router_index import (registered_routes,
+                                         without_feature_checks)
 from ..models import AutoModelForCausalLM
 from ..models.checkpoints import memory_init, model_hooks
 from ..models.checkpoints.base_weight_mapper import BaseWeightMapper
@@ -64,8 +69,9 @@ from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
 from ..virtual_memory import RestoreMode
 from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
                            resolve_auto_ssm_cache_dtype,
-                           supports_fp4_mla_attention, uses_fp4_mla_attention,
-                           validate_kimi_kda_state_dtype)
+                           resolve_mamba_ssm_cache_dtype,
+                           supports_fp4_mla_attention, uses_fp4_mla_attention)
+from .runtime_hooks import RuntimeHooks
 
 _KV_CACHE_MAP = {
     "fp8": QuantAlgo.FP8.value,
@@ -99,64 +105,53 @@ def _reject_unsupported_model_llm_args(llm_args: TorchLlmArgs,
             raise ValueError(f"{name} is not supported by {model_cls.__name__}")
 
 
-def _validate_encoder_attention_backend_support(
-        model_cls: type | None, mm_config: MultimodalConfig | None) -> None:
-    """Reject unsupported encoder selections before allocating model weights."""
-    if mm_config is None or not mm_config.encoder_attention_backend:
+def _validate_multimodal_encoder_parallelism(config: ModelConfig) -> None:
+    mm_config = getattr(config, "multimodal_config", None)
+    if mm_config is None or mm_config.encoder_data_parallel_size is None:
         return
-    supported = getattr(model_cls, "supported_encoder_attention_backends", {})
-    model_name = model_cls.__name__ if model_cls is not None else "The model"
-    for encoder, backend in mm_config.encoder_attention_backend.items():
-        if not supported or encoder in supported and not supported[encoder]:
-            raise ValueError(
-                f"The {encoder} encoder's attention backend cannot be changed "
-                f"for {model_name}")
-        if encoder not in supported:
-            raise ValueError(f"Unknown encoder {encoder!r} for {model_name}; "
-                             f"available encoders: {sorted(supported)}")
-        if backend not in supported[encoder]:
-            raise ValueError(
-                f"The {encoder} encoder does not support attention backend {backend!r}; "
-                f"supported backends: {sorted(supported[encoder])}")
-        if backend == "FLASHINFER":
-            from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
-
-            if not IS_FLASHINFER_AVAILABLE:
-                raise ValueError(
-                    f"The {encoder} encoder requested FLASHINFER, but FlashInfer is unavailable"
-                )
+    if config.mm_encoder_only:
+        # The standalone tower uses the composite model's capability.
+        model_cls = get_registered_model_class(
+            config.pretrained_config.architectures[0])
+    else:
+        model_cls = AutoModelForCausalLM._resolve_class(config)
+    if model_cls is None:
+        return  # Model construction reports an unsupported architecture.
+    if not getattr(model_cls, "supports_mm_encoder_data_parallel", False):
+        raise NotImplementedError(
+            f"{model_cls.__name__} does not support multimodal encoder data parallelism."
+        )
 
 
-def _validate_encoder_attention_backend_enabled(
-        mm_config: MultimodalConfig | None,
-        pretrained_config: object,
-        *,
-        disable_mm_encoder: bool = False) -> None:
-    """Reject selections for encoders that the effective model config omits."""
-    if mm_config is None or not mm_config.encoder_attention_backend:
-        return
-    if disable_mm_encoder:
-        # Text-only runs, such as trtllm-bench without --modality, reuse
-        # serving configs. A skipped encoder never applies the selection, and
-        # models that ignore disable_mm_encoder still build it with the setting.
-        logger.info(
-            "multimodal_config.encoder_attention_backend is not applied "
-            "to encoders skipped by disable_mm_encoder=True")
-        return
-    for encoder in mm_config.encoder_attention_backend:
-        if getattr(pretrained_config, f"{encoder}_config", None) is None:
-            raise ValueError(
-                f"The {encoder} encoder is not enabled in the model config")
-
-
-def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
-                                               llm_args: TorchLlmArgs) -> None:
+def _validate_and_adjust_mamba_snapshot_config(
+        config: ModelConfig,
+        llm_args: TorchLlmArgs,
+        model_cls: Optional[type] = None) -> None:
     """Validate snapshot reuse after the model and V2 setting are resolved."""
     if not is_hybrid_linear(config.pretrained_config):
         return
 
     kv_cache_config = llm_args.kv_cache_config
     state_config = kv_cache_config.mamba_state_config
+    target = (model_cls if model_cls is not None else getattr(
+        config, "modeling_v2_target", None))
+    # Models that opt into `supports_periodic_conversation_snapshots = True` can
+    # capture interior periodic checkpoints in-forward without forcing extra
+    # chunk boundaries; all other models keep explicit stable-boundary-only
+    # conversation reuse.
+    if (kv_cache_config.block_reuse_config.policy == "per_conversation"
+            and state_config.periodic_snapshot_interval != 0
+            and getattr(target, "supports_periodic_conversation_snapshots",
+                        False) is not True):
+        interval = state_config.periodic_snapshot_interval
+        logger.warning(
+            f"'kv_cache_config.mamba_state_config.periodic_snapshot_interval={interval}' "
+            "is ignored because "
+            "'kv_cache_config.block_reuse_config.policy=per_conversation' disables "
+            "periodic Mamba snapshots; setting it to 0.")
+        state_config = state_config.model_copy(
+            update={"periodic_snapshot_interval": 0})
+        kv_cache_config.mamba_state_config = state_config
     has_additional_snapshots = bool(
         state_config.additional_snapshot_offsets_from_start
         or state_config.additional_snapshot_offsets_from_end)
@@ -181,7 +176,7 @@ def _validate_and_adjust_mamba_snapshot_config(config: ModelConfig,
 
 def effective_mamba_ssm_cache_dtype(config: ModelConfig,
                                     mamba_ssm_cache_dtype: str) -> torch.dtype:
-    """The recurrent-state cache dtype the engine runs with."""
+    """Resolve auto for routing. Explicit requests are validated and coerced at load time."""
     if mamba_ssm_cache_dtype == "auto":
         return resolve_auto_ssm_cache_dtype(config.pretrained_config,
                                             config.torch_dtype)
@@ -193,11 +188,41 @@ def validate_and_set_mamba_ssm_cache_dtype(
         mamba_ssm_cache_dtype: str,
         mamba_ssm_stochastic_rounding: bool = False,
         mamba_ssm_philox_rounds: int = 10) -> None:
-    mamba_ssm_cache_dtype = effective_mamba_ssm_cache_dtype(
-        config, mamba_ssm_cache_dtype)
-    validate_kimi_kda_state_dtype(config.pretrained_config,
-                                  mamba_ssm_cache_dtype,
-                                  mamba_ssm_stochastic_rounding)
+    requested_dtype = (None if mamba_ssm_cache_dtype == "auto" else
+                       str_dtype_to_torch(mamba_ssm_cache_dtype))
+    mamba_ssm_cache_dtype = resolve_mamba_ssm_cache_dtype(
+        config.pretrained_config, requested_dtype,
+        mamba_ssm_stochastic_rounding) or config.torch_dtype
+
+    from ..models.modeling_utils import get_model_config_recurrent_state_spec
+    from .kv_cache.mamba_cache_manager.common import MambaRole
+
+    quant_config = config.quant_config
+    if hasattr(quant_config, "model_copy"):
+        candidate_quant = quant_config.model_copy(
+            update={
+                "mamba_ssm_cache_dtype": mamba_ssm_cache_dtype,
+                "mamba_ssm_stochastic_rounding": mamba_ssm_stochastic_rounding,
+            })
+    else:
+        import copy
+        candidate_quant = copy.copy(quant_config)
+        candidate_quant.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
+        candidate_quant.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
+
+    spec = get_model_config_recurrent_state_spec(config,
+                                                 quant_config=candidate_quant)
+    ssm_planes = (spec.planes_for_role(MambaRole.SSM_STATE)
+                  if spec is not None else ())
+    if any(plane.dtype != mamba_ssm_cache_dtype for plane in ssm_planes):
+        raise ValueError(
+            "SSM state plane dtype differs from the requested cache dtype")
+    if mamba_ssm_cache_dtype == torch.int8 and (not ssm_planes or any(
+            plane.encoding is None for plane in ssm_planes)):
+        raise ValueError(
+            "mamba_ssm_cache_dtype='int8' requires the model class to "
+            "declare an encoded recurrent-state plane via "
+            "get_recurrent_state_spec or transform_recurrent_state_spec")
 
     config.quant_config.mamba_ssm_cache_dtype = mamba_ssm_cache_dtype
     config.quant_config.mamba_ssm_stochastic_rounding = mamba_ssm_stochastic_rounding
@@ -223,6 +248,10 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
         # format; a drafter inherits this KV dtype from the model, as for every KV dtype.
         # TODO: keep drafters that are not MTP in the mixed-precision high dtype on every backend.
         mapped_pyt_quant = _KV_CACHE_MAP[pyt_kv_cache_dtype.split("_")[1]]
+        # Their high pool takes the generation tokens' k_pe rotated without the RoPE mixing.
+        reject_mla_rope_hadamard(
+            f"the high pool of a {pyt_kv_cache_dtype} KV cache with "
+            f"{sparse_attention_config.algorithm} sparse attention")
 
     effective_kv_cache_quant = (kv_cache_quant if pyt_kv_cache_dtype == "auto"
                                 else mapped_pyt_quant)
@@ -340,6 +369,23 @@ def validate_fp4_mla_config(model_config: ModelConfig,
             spec_config._allow_separate_draft_kv_cache = False
 
 
+def disable_unused_separate_draft_kv_cache(model_config: ModelConfig) -> None:
+    """Build no separate draft KV cache manager for a standalone DSpark drafter
+    whose resolved target keeps the drafter's context itself."""
+    spec_config = model_config.spec_config
+    if (not isinstance(spec_config, DSparkDecodingConfig)
+            or spec_config.draft_is_embedded_in_target):
+        return
+    # The routed target is a class here. Hooks a target declares as a property
+    # of its instances read as the property object, so only a RuntimeHooks the
+    # class itself holds counts.
+    hooks = getattr(model_config.modeling_v2_target, "runtime_hooks", None)
+    if (isinstance(hooks, RuntimeHooks)
+            and hooks.dflash_policy.standalone_dspark_owns_context):
+        # Set before the model and the KV cache creator consult the shared predicate.
+        spec_config._allow_separate_draft_kv_cache = False
+
+
 def validate_encoder_decoder_kv_cache_config(model_config: ModelConfig,
                                              kv_cache_config) -> None:
     """Validate encoder-decoder KV-cache requirements for the PyTorch runtime.
@@ -397,6 +443,45 @@ def validate_encoder_decoder_tp_scope(model_config: ModelConfig) -> None:
             "Encoder-decoder tensor parallelism currently supports "
             f"attn_backend='TRTLLM' only, but got "
             f"attn_backend='{model_config.attn_backend}'.")
+
+
+def validate_confidence_scheduling_support(
+        model: torch.nn.Module,
+        spec_config: Optional[DecodingBaseConfig]) -> None:
+    """Reject DSpark confidence scheduling for a constructed target that does
+    not declare ragged verification, before its weights are allocated."""
+    if not getattr(spec_config, "enable_confidence_scheduling", False):
+        return
+    # Declaring it is optional for every model class, so absence means it is
+    # not validated.
+    declared = getattr(model, "supports_ragged_verification", None)
+    if declared is None or not declared(model.model_config):
+        raise ValueError(
+            "DSpark confidence scheduling is not validated for "
+            f"{type(model).__name__} with this speculative configuration; set "
+            "speculative_config.enable_confidence_scheduling=False")
+
+
+def release_localized_moe_weights(model: torch.nn.Module) -> None:
+    """Unmap every die-local MoE weight bank (MEGAMOE_UGPU_LAYOUT) under ``model``.
+
+    The banks are driver mappings outside PyTorch's allocator, so dropping the
+    model does not free them. Call only once no CUDA graph can replay them.
+    """
+    errors = []
+    for module in model.modules():
+        release = getattr(module, "release_ugpu_localized_weights", None)
+        if release is not None:
+            # Keep going: a module that fails must not strand the banks after it.
+            try:
+                release()
+            except Exception as error:  # noqa: BLE001 - re-raised below
+                errors.append(error)
+    for error in errors[1:]:
+        logger.error(
+            f"Releasing a localized MoE weight bank also failed: {error!r}")
+    if errors:
+        raise errors[0]
 
 
 def validate_lm_head_output_dtype(model: torch.nn.Module,
@@ -809,6 +894,38 @@ def _reject_dense_dwdp_update(model: torch.nn.Module, action: str) -> None:
             "dwdp_config.enable_dense to update weights.")
 
 
+def _reject_megamoe_deepgemm_update(model: torch.nn.Module,
+                                    action: str) -> None:
+    """Refuse in-place refit on W4A8MXFP4MXFP8MegaMoEDeepGemmMethod experts."""
+    from ..moe.fused_moe.quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
+
+    for module in model.modules():
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, W4A8MXFP4MXFP8MegaMoEDeepGemmMethod):
+            raise RuntimeError(
+                f"Cannot {action}: W4A8MXFP4MXFP8MegaMoEDeepGemmMethod rebuilds "
+                "expert storage on reload and does not support in-place weight "
+                "updates under captured CUDA graphs.")
+
+
+def _reject_node_shared_engram_update(model: torch.nn.Module,
+                                      action: str) -> None:
+    """Refuse in-place refit on node-shared host-NUMA Engram tables."""
+    from ..modules.engram.engram import ShardedFp8MultiHeadEmbedding
+
+    for name, module in model.named_modules():
+        if (isinstance(module, ShardedFp8MultiHeadEmbedding)
+                and getattr(module, "_share_name", None) is not None):
+            raise RuntimeError(
+                f"Cannot {action}: node-shared Engram table {name!r} cannot be "
+                "refit in place because importers map the host-NUMA table "
+                "read-only and every process on the node shares it (reloading "
+                "would remap its UVA pointer under captured CUDA graphs). "
+                "Launch with TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1 to allocate "
+                "private refittable tables (adds one pinned host copy per "
+                "process, ~98 GB per FP8 table).")
+
+
 _CheckpointStartupMetadata = dict[str,
                                   str | dict[str, str | bool | None] | None]
 
@@ -943,12 +1060,10 @@ def _load_checkpoint_into_model(
         with timing_metric(preparation_metric.value, metrics):
             weights = checkpoint_loader.load_weights(checkpoint_dir,
                                                      **load_weights_kwargs)
-        # When using MX, it may have already loaded the weights in
-        # ``load_weights()``. So it can skip the weight copy below.
-        # MX indicate weights to be preloaded successfully by returning
-        # `weights` as empty. It does not yet support draft model.
-        if (weights or is_draft_model
-                or not checkpoint_loader.is_weights_preloaded()):
+        # A target loader can populate the model directly and return no tensors.
+        # Separate draft checkpoints still go through the model's draft loader.
+        if weights or is_draft_model or not checkpoint_loader.is_weights_preloaded(
+        ):
             _copy_weights_into_model(
                 model_load_weights,
                 model_hooks.select_draft_weights(weights, key_prefixes),
@@ -960,7 +1075,9 @@ def _load_checkpoint_into_model(
     # Take the policy after the weight session finished, which can turn
     # read-ahead into native I/O, and before a draft read with the same loader
     # resets it.
-    return checkpoint_io_policy_metadata(checkpoint_loader)
+    return checkpoint_io_policy_metadata(
+        checkpoint_loader,
+        weights_preloaded=mx_loading.is_mx_weights_preloaded(checkpoint_loader))
 
 
 def _copy_weights_into_model(model_load_weights: Callable[..., None],
@@ -976,6 +1093,13 @@ def _copy_weights_into_model(model_load_weights: Callable[..., None],
             torch.cuda.synchronize()
 
 
+def _model_reads_own_checkpoint(model: Any) -> bool:
+    """Whether the model defines `load_checkpoint(checkpoint_dir)` and reads its
+    checkpoint's files itself, so the checkpoint loader opens nothing and no
+    weight mapper applies."""
+    return getattr(type(model), "load_checkpoint", None) is not None
+
+
 def load_model_from_auto_load_format(
     checkpoint_loader: BaseCheckpointLoader,
     checkpoint_dir: str,
@@ -989,7 +1113,7 @@ def load_model_from_auto_load_format(
     qualification: PostTransformQualificationDecision,
     metrics: dict[str, float],
     startup_metadata: _CheckpointStartupMetadata,
-) -> tuple[BaseWeightMapper, bool]:
+) -> tuple[Optional[BaseWeightMapper], bool]:
     """Load the target and any separate draft checkpoint for ``LoadFormat.AUTO``.
 
     The model is already built and has CUDA memory; post-load hooks run
@@ -997,6 +1121,8 @@ def load_model_from_auto_load_format(
 
     Built-in and custom checkpoint loaders, including custom weight loaders,
     read the checkpoint here.
+    A model that defines ``load_checkpoint(checkpoint_dir)`` reads its target
+    checkpoint itself; the checkpoint loader opens none of its files.
 
     Args:
         checkpoint_loader: checkpoint loader of this load
@@ -1013,8 +1139,9 @@ def load_model_from_auto_load_format(
             policy of the target and draft reads is recorded in place
 
     Returns:
-        The target weight mapper, and whether the checkpoint loader wrote
-        the target weights into the model directly (MX P2P).
+        The target weight mapper (None for a model that reads its checkpoint
+        itself), and whether the checkpoint loader wrote the target weights
+        into the model directly (MX P2P).
     """
     # load target weights
     weights_checkpoint_dir = (model.llm_checkpoint_dir if hasattr(
@@ -1028,20 +1155,32 @@ def load_model_from_auto_load_format(
             mx_loading.get_mx_load_weights_kwargs(model_config=model_config,
                                                   llm_args=llm_args,
                                                   qualification=qualification))
-    weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
-        model, model_config)
-    startup_metadata["checkpoint_io_policy"] = _load_checkpoint_into_model(
-        checkpoint_loader,
-        weights_checkpoint_dir,
-        model=model,
-        is_draft_model=False,
-        mapping=mapping,
-        weight_mapper=weight_mapper,
-        extra_load_weights_kwargs=target_load_weights_kwargs,
-        metrics=metrics)
-    # Read before the draft load: an MX draft read without MX state resets
-    # this flag.
-    weights_preloaded = checkpoint_loader.is_weights_preloaded()
+    if _model_reads_own_checkpoint(model):
+        weight_mapper = None
+        startup_metadata["checkpoint_io_policy"] = None
+        with timing_metric(
+                ModelLoaderMetricNames.WEIGHT_POPULATION_SECONDS.value,
+                metrics):
+            model.load_checkpoint(weights_checkpoint_dir)
+            if torch.cuda.is_available():  # CPU guard
+                torch.cuda.synchronize()
+        weights_preloaded = False
+    else:
+        weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
+            model, model_config)
+        startup_metadata["checkpoint_io_policy"] = _load_checkpoint_into_model(
+            checkpoint_loader,
+            weights_checkpoint_dir,
+            model=model,
+            is_draft_model=False,
+            mapping=mapping,
+            weight_mapper=weight_mapper,
+            extra_load_weights_kwargs=target_load_weights_kwargs,
+            metrics=metrics)
+        # Read before the draft load: an MX draft read without MX state
+        # resets this flag.
+        weights_preloaded = mx_loading.is_mx_weights_preloaded(
+            checkpoint_loader)
 
     # load separate draft weights
     if spec_config is not None and spec_config.needs_separate_draft_weights:
@@ -1302,9 +1441,24 @@ class ModelLoader:
         if architectures:
             preference_cls = get_registered_model_class(
                 architectures[0]) or model_cls
+        if preference_cls is None:
+            # An architecture served only by modeling_v2 targets: the target
+            # supplies the model defaults and engine preferences. Defer _features
+            # validation until load_config after those defaults (and Mamba
+            # snapshot adjustments) have updated llm_args.
+            with without_feature_checks():
+                preference_cls = model_cls = modeling_v2_resolve(
+                    config, llm_args)
+            if model_cls is not None:
+                _reject_unsupported_model_llm_args(llm_args, model_cls)
 
-        _validate_encoder_attention_backend_support(preference_cls,
-                                                    llm_args.multimodal_config)
+        # A routed tower can support a different backend from the architecture's
+        # built-in tower. Validate that selection once the worker knows its target.
+        if (llm_args.multimodal_config.encoder_attention_backend
+                and (llm_args.modeling_v2 == "off" or not architectures
+                     or architectures[0] not in registered_routes())):
+            _validate_encoder_attention_backend_support(
+                preference_cls, llm_args.multimodal_config)
 
         # model_cls is None when the architecture is unknown/unsupported.
         model_defaults = {}
@@ -1356,7 +1510,8 @@ class ModelLoader:
                     llm_args.kv_cache_config.use_kv_cache_manager_v2 = True
         _resolve_kv_cache_manager_v2_auto(llm_args, preference_cls,
                                           config.pretrained_config)
-        _validate_and_adjust_mamba_snapshot_config(config, llm_args)
+        _validate_and_adjust_mamba_snapshot_config(config, llm_args,
+                                                   preference_cls)
         if original_kv_cache_manager_setting == "auto":
             logger.info(
                 "Resolved use_kv_cache_manager_v2='auto' to %s for %s",
@@ -1443,25 +1598,42 @@ class ModelLoader:
         self._metrics = {}
         # Directories _timed_load read checkpoint files from.
         self._checkpoint_dirs_read: list[str] = []
-        with timing_metric(
-                ModelLoaderMetricNames.TOTAL_MODEL_LOADING_SECONDS.value,
-                self._metrics):
-            model, moe_load_balancer = self._timed_load(checkpoint_dir,
-                                                        checkpoint_loader)
+        # Track the model until it is returned: localized MoE banks are driver
+        # mappings that outlive it, so any failure before then must release them.
+        self._model_in_load = None
+        try:
+            with timing_metric(
+                    ModelLoaderMetricNames.TOTAL_MODEL_LOADING_SECONDS.value,
+                    self._metrics):
+                model, moe_load_balancer = self._timed_load(
+                    checkpoint_dir, checkpoint_loader)
 
-        release_seconds = _release_checkpoint_page_cache(
-            self._checkpoint_dirs_read)
-        if release_seconds is not None:
-            self._metrics[
-                _CHECKPOINT_PAGE_CACHE_RELEASE_SECONDS] = release_seconds
+            release_seconds = _release_checkpoint_page_cache(
+                self._checkpoint_dirs_read)
+            if release_seconds is not None:
+                self._metrics[
+                    _CHECKPOINT_PAGE_CACHE_RELEASE_SECONDS] = release_seconds
 
-        metrics = ", ".join(f"{name}={value:.4f}"
-                            for name, value in self._metrics.items())
-        logger.info(
-            f"Model loading metrics for rank {self.mapping.rank}: {metrics}")
-        # Attribute the parameters the model ended up with, whichever load
-        # path produced them. Only a weak reference; read when reporting.
-        monitor_claims.claim_module_memory(model, monitor_names.WEIGHTS)
+            metrics = ", ".join(f"{name}={value:.4f}"
+                                for name, value in self._metrics.items())
+            logger.info(
+                f"Model loading metrics for rank {self.mapping.rank}: {metrics}"
+            )
+            # Attribute the parameters the model ended up with, whichever load
+            # path produced them. Only a weak reference; read when reporting.
+            monitor_claims.claim_module_memory(model, monitor_names.WEIGHTS)
+        except BaseException:
+            if self._model_in_load is not None:
+                # The load error stays the one callers see.
+                try:
+                    release_localized_moe_weights(self._model_in_load)
+                except Exception as release_error:  # noqa: BLE001 - logged
+                    logger.error(
+                        "Releasing localized MoE weights after a failed "
+                        f"load also failed: {release_error!r}")
+            raise
+        finally:
+            self._model_in_load = None
         return model, moe_load_balancer
 
     def _timed_load(
@@ -1473,8 +1645,20 @@ class ModelLoader:
         self._checkpoint_loader = checkpoint_loader
         config: ModelConfig = self._load_and_validate_config(
             checkpoint_dir, checkpoint_loader)
+        _validate_multimodal_encoder_parallelism(config)
         load_format = self.llm_args.load_format
         gms_loading.check_gms_locality_domain_compat(load_format, config)
+        if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
+            if load_format == LoadFormat.GMS:
+                raise ConfigInputError(
+                    "LoadFormat.GMS is incompatible with MEGAMOE_UGPU_LAYOUT. GMS "
+                    "moves parameters into its own mappings after loading, which "
+                    "would undo the die-local MegaMoE weight placement.")
+            if self.model_weights_memory_tag is not None:
+                raise ConfigInputError(
+                    "MEGAMOE_UGPU_LAYOUT is incompatible with sleep_config. The "
+                    "localized MegaMoE expert weights are mapped outside the model "
+                    "weights memory tag, so sleep would not release them.")
         self._startup_metadata = _checkpoint_startup_metadata(
             checkpoint_loader, load_format)
 
@@ -1491,8 +1675,11 @@ class ModelLoader:
             # model's config gets its own name.
             model, model_config, is_meta_init = memory_init.create_model_with_meta_tensors(
                 config)
+        # load() unmaps the model's localized MoE banks if loading fails after this.
+        self._model_in_load = model
 
         validate_lm_head_output_dtype(model, self.llm_args.lm_head_output_dtype)
+        validate_confidence_scheduling_support(model, self.spec_config)
 
         # raise error when the built model cannot load the checkpoint as is
         _check_post_init_model_compat(model, load_format, checkpoint_loader)
@@ -1595,11 +1782,8 @@ class ModelLoader:
                     self.spec_config.speculative_model)
 
         elif load_format == LoadFormat.DUMMY:
-            self.weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
-                model, model_config)
-            initialize_dummy_weights(model)
-            if loads_draft_weights:
-                model.draft_model.load_weights_from_target_model(model)
+            self._initialize_dummy_weights(checkpoint_loader, model,
+                                           model_config, loads_draft_weights)
 
         elif load_format == LoadFormat.VISION_ONLY:
             # Vision weights are already loaded within the model.
@@ -1614,19 +1798,19 @@ class ModelLoader:
         with timing_metric(
                 ModelLoaderMetricNames.POST_LOAD_PROCESSING_SECONDS.value,
                 self._metrics):
-            # GMS RW and RO have already run the post_load_* hooks
-            # themselves. RW handles them inside `mem_pool_scope` so the
-            # committed pool reflects the post-post_load layout; RO runs
+            # GMS RW and RO have already run the post-load hooks and the MX
+            # publish themselves. RW handles them inside `mem_pool_scope` so
+            # the committed pool reflects the post-post_load layout; RO runs
             # `setup_aliases()` before `materialize_module` to wire aliases
             # prior to zero-copy mapping, then refreshes derived state after
             # real GMS tensors are bound.
             if load_format != LoadFormat.GMS:
-                checkpoint_loader.post_load_apply(
-                    model, weights_preloaded=weights_preloaded)
+                # Release unused checkpoint buffers before post-load tensors
+                # can pin their cached segments.
+                torch.cuda.empty_cache()
                 mx_loading.run_post_load_walks_and_publish(
                     checkpoint_loader,
                     model,
-                    checkpoint_dir=checkpoint_dir,
                     weights_preloaded=weights_preloaded,
                     qualification=post_transform_qualification,
                     source_identity=source_identity)
@@ -1656,8 +1840,8 @@ class ModelLoader:
             # allocator otherwise holds onto). Returning them to the driver
             # gives downstream stages (KV cache estimation, attention workspace
             # alloc, autotuner warmup symmetric-fabric setup) full visibility
-            # of free HBM. Single one-shot call after all modules are
-            # finalized; per-layer empty_cache here is unsafe because it can
+            # of free HBM. Release once after all modules are finalized;
+            # per-layer empty_cache here is unsafe because it can
             # perturb NVLink barrier synchronization in multi-rank DG init.
             torch.cuda.empty_cache()
 
@@ -1711,6 +1895,9 @@ class ModelLoader:
                 weight mapper was not initialized.
         """
         _reject_dense_dwdp_update(model, "reload weights")
+        _reject_node_shared_engram_update(model, "reload weights")
+        if allow_partial_loading:
+            _reject_megamoe_deepgemm_update(model, "reload weights")
         if self.weight_mapper is None:
             raise RuntimeError(
                 "Cannot reload weights: weight_mapper was not initialized. "
@@ -1739,6 +1926,10 @@ class ModelLoader:
             raise RuntimeError(
                 "Cannot update weights: weight_mapper was not initialized")
         _reject_dense_dwdp_update(self.weight_mapper.model, "update weights")
+        _reject_node_shared_engram_update(self.weight_mapper.model,
+                                          "update weights")
+        _reject_megamoe_deepgemm_update(self.weight_mapper.model,
+                                        "update weights")
         self.weight_mapper.begin_update_weights()
 
     def finalize_update_weights(self) -> None:
@@ -1749,9 +1940,14 @@ class ModelLoader:
         self.weight_mapper.finalize_update_weights()
 
     def abort_update_weights(self) -> None:
-        """Discard persistent mapper state after a failed update session."""
+        """Discard persistent mapper and model staging state after a failed update session."""
         if self.weight_mapper is not None:
             self.weight_mapper.abort_update_weights()
+            model = getattr(self.weight_mapper, "model", None)
+            if model is not None:
+                for module in model.modules():
+                    if hasattr(module, "abort_update_weights"):
+                        module.abort_update_weights()
 
     def cleanup(self) -> None:
         """Release backend resources acquired during :meth:`load`.
@@ -1778,6 +1974,16 @@ class ModelLoader:
                                f"{self._checkpoint_loader!r}: {exc!r}")
             finally:
                 self._checkpoint_loader = None
+
+    def _initialize_dummy_weights(self, checkpoint_loader, model, config,
+                                  loads_draft_weights: bool) -> None:
+        """Fill the model with dummy weights instead of reading a checkpoint."""
+        if not _model_reads_own_checkpoint(model):
+            self.weight_mapper = checkpoint_loader.get_initialized_weight_mapper(
+                model, config)
+        initialize_dummy_weights(model)
+        if loads_draft_weights:
+            model.draft_model.load_weights_from_target_model(model)
 
     def _load_and_validate_config(
             self, checkpoint_dir: str,
@@ -1854,19 +2060,24 @@ class ModelLoader:
             load_config_kwargs['model_kwargs'] = self.llm_args.model_kwargs
 
         config = checkpoint_loader.load_config(**load_config_kwargs)
-        # Check after model_kwargs, which can remove an encoder.
-        _validate_encoder_attention_backend_enabled(
-            self.llm_args.multimodal_config,
-            config.pretrained_config,
-            disable_mm_encoder=self.llm_args.disable_mm_encoder)
-
         # Decided here, after `load_config_and_apply_defaults` resolved the
         # built-in class and applied its model defaults to `llm_args`: a
         # modeling_v2 target reads the arguments as the engine will run with
         # them and never overrides those defaults.
-        config = replace(config,
-                         modeling_v2_target=modeling_v2_resolve_on_all_ranks(
-                             config, self.llm_args))
+        loaded = copy.copy(config)
+        modeling_v2_target = modeling_v2_resolve_on_all_ranks(
+            config, self.llm_args)
+        resolved_config = replace(config if modeling_v2_target
+                                  and not loaded.mm_encoder_only else loaded,
+                                  modeling_v2_target=modeling_v2_target)
+        if modeling_v2_target is not None:
+            # The target may need metadata from routing; replace skips init=False fields.
+            resolved_config.extra_attrs.update(config.extra_attrs)
+        config = resolved_config
+        AutoModelForCausalLM._validate_encoder_attention_backend(config)
+
+        self.llm_args._validate_dflash_target(config)
+        disable_unused_separate_draft_kv_cache(config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a
@@ -1881,11 +2092,20 @@ class ModelLoader:
             'nvfp4_gemm_allowed_backends'] = config.nvfp4_gemm_allowed_backends
         config.extra_attrs[
             'kv_cache_dtype'] = self.llm_args.kv_cache_config.dtype
+        config.extra_attrs["trust_remote_code"] = bool(
+            self.llm_args.trust_remote_code)
+        if self.spec_config is not None:
+            object.__setattr__(self.spec_config, "_k31_trust_remote_code",
+                               bool(self.llm_args.trust_remote_code))
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
         config.extra_attrs["breakable_prefill_cuda_graph"] = (
             self.llm_args.prefill_cuda_graph_backend ==
             PrefillCudaGraphBackend.BREAKABLE)
+        # The model engine applies torch.compile only after the model is built,
+        # so a model that must know at build time reads it here.
+        config.extra_attrs["torch_compile_enabled"] = (
+            self.llm_args.torch_compile_config is not None)
         # Store allreduce pre-allocation config for AllReduce module access.
         # Use get_text_config() so VLM wrapper configs (e.g. KimiK2VLConfig,
         # KimiK25Config) that store the text config under .text_config are
@@ -1906,17 +2126,6 @@ class ModelLoader:
                 f"{type(config.pretrained_config).__name__}: {e}. "
                 f"AllReduce pre-allocation will be skipped.")
 
-        validate_encoder_decoder_tp_scope(config)
-        validate_encoder_decoder_kv_cache_config(config,
-                                                 self.llm_args.kv_cache_config)
-        validate_and_set_kv_cache_quant(config,
-                                        self.llm_args.kv_cache_config.dtype)
-        validate_fp4_mla_config(config, self.llm_args)
-        validate_and_set_mamba_ssm_cache_dtype(
-            config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
-            self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
-            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
-
         # Allow overriding the number of layers via environment variable
         # Note: This is kept for backward compatibility, but model_kwargs is preferred
         num_layers_override = int(os.environ.get("TLLM_OVERRIDE_LAYER_NUM",
@@ -1930,6 +2139,17 @@ class ModelLoader:
                 if hasattr(config.pretrained_config, sub_config):
                     getattr(config.pretrained_config,
                             sub_config).num_hidden_layers = num_layers_override
+
+        validate_encoder_decoder_tp_scope(config)
+        validate_encoder_decoder_kv_cache_config(config,
+                                                 self.llm_args.kv_cache_config)
+        validate_and_set_kv_cache_quant(config,
+                                        self.llm_args.kv_cache_config.dtype)
+        validate_fp4_mla_config(config, self.llm_args)
+        validate_and_set_mamba_ssm_cache_dtype(
+            config, self.llm_args.kv_cache_config.mamba_ssm_cache_dtype,
+            self.llm_args.kv_cache_config.mamba_ssm_stochastic_rounding,
+            self.llm_args.kv_cache_config.mamba_ssm_philox_rounds)
 
         # Shared-weights vanilla MTP: build extra MTP layer instances beyond
         # what the checkpoint provides (one ckpt MTP layer, multiple draft

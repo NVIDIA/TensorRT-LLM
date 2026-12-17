@@ -9,6 +9,7 @@ import torch
 from tensorrt_llm._torch.attention.backends.fmha import (
     flashinfer_trtllm_gen as flashinfer_trtllm_gen_module,
 )
+from tensorrt_llm._torch.attention.backends.fmha import phased
 from tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla import CuteDslMlaFmha
 from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
     FlashInferTrtllmGenFmha,
@@ -25,7 +26,20 @@ from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BAD_PAGE_INDEX
 
 
-def test_flashinfer_uses_v2_page_index_upper_bound_directly() -> None:
+@pytest.fixture(autouse=True)
+def _no_kv_pool_growth_bound(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin the V2 page extent to the current page bound, without a CUDA device.
+
+    ``_get_total_num_blocks`` takes the larger of the current bound and a growth bound
+    no pool can outgrow; test_phased_fmha_kv_extent.py covers the growth bound.
+    """
+    monkeypatch.setattr(phased, "get_current_kv_pool_growth_bound_bytes", lambda: 0)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("per_layer", [False, True])
+@pytest.mark.parametrize("expansion", [1, 2])
+def test_flashinfer_uses_v2_page_index_upper_bound(per_layer: bool, expansion: int) -> None:
     calls: list[tuple[int, object]] = []
     bounds = iter((97, 101))
 
@@ -34,7 +48,12 @@ def test_flashinfer_uses_v2_page_index_upper_bound_directly() -> None:
         return next(bounds)
 
     manager = object.__new__(KVCacheManagerV2)
-    manager.impl = SimpleNamespace(get_page_index_upper_bound=get_page_index_upper_bound)
+    manager._use_per_layer_page_tables = per_layer
+    manager.impl = SimpleNamespace(
+        get_page_index_upper_bound=get_page_index_upper_bound,
+        get_page_stride=lambda *args: 1,
+        get_page_index_converter=lambda *_: SimpleNamespace(layer_offset=4, expansion=expansion),
+    )
     fmha = object.__new__(FlashInferTrtllmGenFmha)
     fmha.kv_factor = 2
     fmha._v1_total_num_blocks_cache = None
@@ -45,8 +64,9 @@ def test_flashinfer_uses_v2_page_index_upper_bound_directly() -> None:
         host_kv_cache_pool_mapping=None,
     )
 
-    assert fmha._get_total_num_blocks(metadata) == 97
-    assert fmha._get_total_num_blocks(metadata) == 101
+    offset = 4 * expansion if per_layer else 0
+    assert fmha._get_total_num_blocks(metadata) == 97 + offset
+    assert fmha._get_total_num_blocks(metadata) == 101 + offset
     assert calls == [(7, Role.KEY), (7, Role.KEY)]
 
 

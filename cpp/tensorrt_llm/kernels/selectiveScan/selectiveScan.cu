@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2020-2023, NVIDIA CORPORATION.  All rights reserved.
+ * Copyright (c) 2020-2026, NVIDIA CORPORATION.  All rights reserved.
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -385,6 +385,9 @@ void invokeChunkScan(SSMParamsBase& params, cudaStream_t stream, tensorrt_llm::c
         B, L, H, P, G, N, Q, numTokens, hopper, driver, &bds[3], &tds[3], &shms[3], &useTmas[3], &descs_host[2], tp);
     ChunkScanKernelFunc chunk_scan = getChunkScanKernel(B, L, H, P, G, N, Q, numTokens, hopper, driver, &bds[4],
         &tds[4], &shms[4], &useTmas[4], &descs_host[4], tp, wt);
+
+    TLLM_CHECK_WITH_INFO(chunk_cumsum && chunk_state && state_passing && bmm_chunk && chunk_scan,
+        "No Mamba2 chunk-scan kernel for H=%d P=%d G=%d N=%d Q=%d", H, P, G, N, Q);
 
     void* mxY = params.out_ptr;
     void* mxOs = params.Os_ptr;

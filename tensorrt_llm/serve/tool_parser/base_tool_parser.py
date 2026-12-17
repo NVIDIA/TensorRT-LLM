@@ -288,6 +288,16 @@ class BaseToolParser(ABC):
                 # Might be partial bot_token, keep buffering
                 return StreamingParseResult()
 
+        # Text before the first tool call is content, as in detect_and_parse.
+        # A delta can carry it together with bot_token, so it is released here
+        # and the call is parsed from a buffer that starts at bot_token.
+        first_call_pos = current_text.find(self.bot_token)
+        if first_call_pos > 0 and self.current_tool_id == -1:
+            self._buffer = current_text[first_call_pos:]
+            result = BaseToolParser.parse_streaming_increment(self, "", tools)
+            result.normal_text = current_text[:first_call_pos] + result.normal_text
+            return result
+
         # Build tool indices if not already built
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
@@ -389,12 +399,9 @@ class BaseToolParser(ABC):
                     argument_diff = None
 
                     # If the current tool's JSON is complete, send all remaining arguments
+                    tool_index_to_use = self.current_tool_id
                     if is_current_complete:
                         argument_diff = cur_args_json[sent:]
-                        completing_tool_id = (
-                            self.current_tool_id
-                        )  # Save the ID of the tool that's completing
-
                         # Only remove the processed portion, keep unprocessed content
                         self._buffer = current_text[start_idx + end_idx:]
 
@@ -415,10 +422,6 @@ class BaseToolParser(ABC):
 
                     # Send the argument diff if there's something new
                     if argument_diff is not None:
-                        # Use the correct tool_index: completing_tool_id for completed tools, current_tool_id for ongoing
-                        tool_index_to_use = (completing_tool_id
-                                             if is_current_complete else
-                                             self.current_tool_id)
                         res = StreamingParseResult(calls=[
                             ToolCallItem(
                                 tool_index=tool_index_to_use,
@@ -449,6 +452,20 @@ class BaseToolParser(ABC):
         Check if the given text contains function call markers specific to this format.
         """
         raise NotImplementedError()
+
+    @property
+    def single_call_stops(self) -> tuple[str, ...]:
+        """Texts that end one complete tool call, to stop generation on.
+
+        A request for at most one tool call per turn
+        (``parallel_tool_calls=false``) stops generating on the first of these
+        texts and keeps it in the output, so the parser reads that call as
+        complete and the output stays a prefix of what the model generated.
+        Stops match on token ids, so a text is listed in each form the model
+        tokenizes it in. Empty when the format has no such text; requests
+        then get every call the model writes.
+        """
+        return ()
 
     def supports_structural_tag(self) -> bool:
         """Return True if this detector supports structural tag format."""

@@ -51,7 +51,9 @@ class TrtllmCutedslGroupedGemmBf16Impl(CuteDslFusedMoEBase):
         identity=grouped_gemm_identity("none"),
         scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
         capabilities=MoEStaticCapability(
-            supports_eplb=True, supports_apply_router_weight_on_input=True
+            supports_graph_padding_trim=True,
+            supports_eplb=True,
+            supports_apply_router_weight_on_input=True,
         ),
         input_requirement=MoEInputRequirement(routing_scales_dtype=torch.float32),
         doc="CuTe DSL BF16 grouped GEMM on Rubin (SM107): gather + FC1 + "

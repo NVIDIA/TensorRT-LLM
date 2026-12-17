@@ -43,7 +43,7 @@ def _load_cpp_module():
     trtllm_root = str(Path(spec.origin).parent.parent.parent)
     sys.path.insert(0, trtllm_root)
     try:
-        from bindings.internal.batch_manager import kv_cache_manager_v2
+        import bindings.internal.batch_manager.kv_cache_manager_v2 as kv_cache_manager_v2
 
         return kv_cache_manager_v2
     finally:
@@ -144,6 +144,7 @@ class _KVCacheManagerConfigFieldSpec:
     regions: object = None
     host_mem_backing: object = None
     cold_typical_step: object = None
+    reuse_match_alignment: int = 1
 
 
 KVCacheManagerConfig.__dataclass_fields__ = _KVCacheManagerConfigFieldSpec.__dataclass_fields__
@@ -161,6 +162,7 @@ RemoteMemError = _cpp.RemoteMemError
 RemoteCacheTierConfig = _cpp.RemoteCacheTierConfig
 RemoteTransferConfig = _cpp.RemoteTransferConfig
 RemoteTransport = _cpp.RemoteTransport
+ResourceBusyError = _cpp.ResourceBusyError
 PageIndexConverter = _cpp.PageIndexConverter
 PageIndexMode = _cpp.PageIndexMode
 PageStatus = _cpp.PageStatus
@@ -285,6 +287,7 @@ __all__ = [
     "RemoteCacheTierConfig",
     "RemoteTransferConfig",
     "RemoteTransport",
+    "ResourceBusyError",
     "PageIndexConverter",
     "PlannedDropHandle",
     "PoolGroupPeakBlockStats",

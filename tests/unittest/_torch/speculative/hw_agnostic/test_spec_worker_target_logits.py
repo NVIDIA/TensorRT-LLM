@@ -295,7 +295,9 @@ def test_mtp_eagle_skipped_drafting_keeps_the_shard_marker(sharded):
     gathers on before a logits post-processor sees them (set by SpecWorkerBase.forward for every worker)."""
     worker = object.__new__(Eagle3OneModelWorker)
     worker.skip_drafting = lambda *args: {"logits": "shard"}
-    metadata = SimpleNamespace(runtime_draft_len=0, sharded_target_logits=sharded)
+    metadata = SimpleNamespace(
+        runtime_draft_len=0, sharded_target_logits=sharded, request_logprob_divisors=None
+    )
 
     out = Eagle3OneModelWorker.forward(
         worker,
