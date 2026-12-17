@@ -2389,6 +2389,9 @@ class PyExecutor:
                 "Cannot rebind an executor after an execution failure")
         self._resources_released = False
         self._perf_metrics.reset()
+        # The early-fetch decision reads the bound resources (a KV cache
+        # connector refuses it), so the new ones decide it again.
+        self._adp_early_fetch = None
         try:
             # The step counter restarts at 0, and so does the placement schedule.
             moe_warmup_placement_restart()
