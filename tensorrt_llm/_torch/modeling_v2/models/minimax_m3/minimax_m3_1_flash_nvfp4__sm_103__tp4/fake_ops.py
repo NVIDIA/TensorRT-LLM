@@ -8,9 +8,9 @@ library does not define fails the load.
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2._native import namespace_of
-
-_NS = namespace_of(__name__)
+# The target's own torch namespace, where its csrc/ registers its ops (TRTLLM_MV2_TORCH_NS); named here so the fakes
+# do not depend on the family's routing.
+_NS = "mv2_minimax_m3_minimax_m3_1_flash_nvfp4_sm_103_tp4"
 
 
 @torch.library.register_fake(f"{_NS}::minimax_m31_tp4_router_tc_rows")
