@@ -1,0 +1,162 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+"""Merged FP8 projection GEMM with per-segment weight scales and two-way output split."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+import torch
+
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+
+from ...kernels.gemm.fp8_merged import (
+    CUBLAS_RESCALE_MAX_ROWS,
+    MAX_ROWS,
+    MergedFp8Weights,
+    make_merged_fp8_scales,
+    pack_merged_fp8_weights,
+    run_merged_fp8,
+)
+
+__all__ = [
+    "CUBLAS_RESCALE_MAX_ROWS",
+    "MAX_ROWS",
+    "Fp8MergedGemm",
+    "MergedFp8Weights",
+    "fp8_merged_gemm",
+    "make_merged_fp8_scales",
+    "pack_merged_fp8_weights",
+]
+
+
+def _fp8_merged_ref(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scales: torch.Tensor,
+    input_scale: torch.Tensor,
+    split_out: int,
+    segment_rows: tuple[int, ...],
+    x_fp8: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    if x.shape[0] == 0:
+        return (
+            torch.empty((0, split_out), dtype=x.dtype, device=x.device),
+            torch.empty((0, weight.shape[0] - split_out), dtype=x.dtype, device=x.device),
+        )
+    if x_fp8 is None:
+        x_q, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, input_scale)
+    else:
+        x_q = x_fp8
+    x_f = x_q.float() * input_scale.float()
+    parts = []
+    offset = 0
+    with true_fp32_matmul():
+        for i, sr in enumerate(segment_rows):
+            w_f = weight[offset : offset + sr].float() * weight_scales[i].float()
+            parts.append((x_f @ w_f.t()).to(x.dtype))
+            offset += sr
+    full = torch.cat(parts, dim=-1)
+    return full[:, :split_out].contiguous(), full[:, split_out:].contiguous()
+
+
+class Fp8MergedGemm(OpWrapper):
+    """Run concatenated FP8 projections with per-segment weight scales and split at ``split_out``."""
+
+    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    CELLS: tuple[Cell, ...] = (
+        Cell(
+            why="decode batch M=1 through low-M warp-MMA merged FP8 kernel",
+            spec=dict(rows=1, k=512, segment_rows=(256, 128, 128), split_out=384, preq=False),
+        ),
+        Cell(
+            why="decode batch M=8 through low-M warp-MMA merged FP8 kernel",
+            spec=dict(rows=8, k=512, segment_rows=(256, 128, 128), split_out=384, preq=False),
+        ),
+        Cell(
+            why="medium batch M=64 through single-GEMM cuBLAS + fused segment rescale-split",
+            spec=dict(rows=64, k=512, segment_rows=(256, 128, 128), split_out=384, preq=True),
+        ),
+        Cell(
+            why="zero rows returns empty split tensors",
+            spec=dict(rows=0, k=512, segment_rows=(256, 128, 128), split_out=384, preq=False),
+        ),
+    )
+
+    def __call__(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+        input_scale: torch.Tensor,
+        ws0: torch.Tensor,
+        scales_rel: torch.Tensor,
+        split_out: int,
+        segment_rows: tuple[int, ...],
+        x_fp8: Optional[torch.Tensor] = None,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor]]:
+        return run_merged_fp8(
+            x,
+            weight,
+            weight_scales,
+            input_scale,
+            ws0,
+            scales_rel,
+            split_out,
+            segment_rows,
+            x_fp8=x_fp8,
+        )
+
+    def reference(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+        input_scale: torch.Tensor,
+        ws0: torch.Tensor,
+        scales_rel: torch.Tensor,
+        split_out: int,
+        segment_rows: tuple[int, ...],
+        x_fp8: Optional[torch.Tensor] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute reference per-segment scaled FP8 matmul in true FP32; ignores ws0 and scales_rel."""
+        return _fp8_merged_ref(
+            x, weight, weight_scales, input_scale, split_out, segment_rows, x_fp8=x_fp8
+        )
+
+    def is_valid(
+        self,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        weight_scales: torch.Tensor,
+        input_scale: torch.Tensor,
+        ws0: torch.Tensor,
+        scales_rel: torch.Tensor,
+        split_out: int,
+        segment_rows: tuple[int, ...],
+        x_fp8: Optional[torch.Tensor] = None,
+    ) -> None:
+        assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_contiguous(), (
+            "x must be a contiguous 2-D BF16 tensor"
+        )
+        assert not x.requires_grad, "x must not require gradients for inference FP8 merged GEMM"
+        assert weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn, (
+            "weight must be a 2-D FP8 E4M3 tensor"
+        )
+        assert weight.shape[1] == x.shape[1], "weight K must match x.shape[1]"
+        assert sum(segment_rows) == weight.shape[0], "segment_rows must sum to weight.shape[0]"
+        assert 0 < split_out < weight.shape[0], "split_out must lie inside (0, weight.shape[0])"
+        assert weight_scales.numel() == len(segment_rows), (
+            "weight_scales length must match segment_rows"
+        )
+        assert input_scale.numel() == 1 and ws0.numel() == 1, "input_scale and ws0 must be scalars"
+        assert scales_rel.shape == (weight.shape[0],), (
+            "scales_rel length must match weight.shape[0]"
+        )
+        if x_fp8 is not None:
+            assert x_fp8.shape == x.shape and x_fp8.dtype == torch.float8_e4m3fn, (
+                "x_fp8 must match x shape with FP8 E4M3 dtype"
+            )
+
+
+fp8_merged_gemm = Fp8MergedGemm()
