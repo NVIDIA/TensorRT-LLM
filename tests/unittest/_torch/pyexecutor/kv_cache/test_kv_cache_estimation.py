@@ -3730,6 +3730,15 @@ def test_kvcm2_in_place_expansion_reuses_single_manager() -> None:
         assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
         creator._llm_args.scheduler_config = SchedulerConfig()
         assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
+        # A probe built without a host tier (RuntimeHooks.kv_estimation_without_host_tier)
+        # cannot gain the automatic one that a None or negative host_cache_size gives.
+        creator._kv_estimation_without_host_tier = True
+        for automatic in (None, -1):
+            creator._kv_cache_config = base_cfg.model_copy(update={"host_cache_size": automatic})
+            assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is False
+        creator._kv_estimation_without_host_tier = False
+        creator._kv_cache_config = base_cfg
+        assert creator.can_reuse_kv_cache_manager_after_estimation(resources, 1024) is True
 
     # Pool generation bump invalidates cached FMHA pool views on the same manager object.
     from tensorrt_llm._torch.attention.backends.fmha.beam_shared_prefix import BeamSharedPrefixFmha
