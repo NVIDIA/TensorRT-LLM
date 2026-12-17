@@ -1474,12 +1474,7 @@ class LTX2CacheDiTPattern0BlockWrapper(nn.Module):
         # so looking up per-block text_kv via inner.idx is required — passing
         # text_kv via the outer loop would feed every block block-0's KV.
         idx = inner_mod.idx
-        v_kv_list = getattr(p, "_cache_dit_v_kv", None)
-        a_kv_list = getattr(p, "_cache_dit_a_kv", None)
-        kwargs.setdefault("text_kv_video", v_kv_list[idx] if v_kv_list else None)
-        kwargs.setdefault("text_kv_audio", a_kv_list[idx] if a_kv_list else None)
-        kwargs["perturbations"] = perturbations
-        kwargs = {key: value for key, value in kwargs.items() if value is not None}
+        kwargs = p._cache_dit_block_kwargs(idx, perturbations=perturbations, **kwargs)
         out_v, out_a = inner_mod(video=va, audio=aa, **kwargs)
         return (
             out_v.x if out_v is not None else None,
@@ -1522,6 +1517,17 @@ class LTXModel(BaseDiffusionModel):
 
     _transformer_block_class = BasicAVTransformerBlock
     _cache_text_kv = True
+
+    def _cache_dit_block_kwargs(
+        self, index: int, *, perturbations: BatchedPerturbationConfig | None = None, **kwargs: Any
+    ) -> dict[str, Any]:
+        """Adapt Cache-DiT arguments to the LTX-2 block's explicit interface."""
+        video_kv = self._cache_dit_v_kv
+        audio_kv = self._cache_dit_a_kv
+        kwargs.setdefault("text_kv_video", video_kv[index] if video_kv else None)
+        kwargs.setdefault("text_kv_audio", audio_kv[index] if audio_kv else None)
+        kwargs["perturbations"] = perturbations
+        return kwargs
 
     def __init__(
         self,
@@ -1732,9 +1738,23 @@ class LTXModel(BaseDiffusionModel):
         else:
             all_patterns = list(quant_config.exclude_modules)
 
+        wrapped_prefixes = {
+            f"{name}.inner.": f"{name}."
+            for name, module in self.named_modules()
+            if isinstance(module, LTX2CacheDiTPattern0BlockWrapper)
+        }
         for name, module in self.named_modules():
             if isinstance(module, Linear):
-                is_excluded = any(fnmatch.fnmatchcase(name, pat) for pat in all_patterns)
+                logical_name = name
+                for actual_prefix, logical_prefix in wrapped_prefixes.items():
+                    if name.startswith(actual_prefix):
+                        logical_name = logical_prefix + name[len(actual_prefix) :]
+                        break
+                is_excluded = any(
+                    fnmatch.fnmatchcase(candidate, pattern)
+                    for candidate in (name, logical_name)
+                    for pattern in all_patterns
+                )
                 if is_excluded and getattr(module, "quant_config", None) is not None:
                     module.quant_config = no_quant_config
 

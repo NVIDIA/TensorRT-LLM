@@ -18,6 +18,7 @@ import torch.nn as nn
 from tensorrt_llm._torch.visual_gen.utils import SequenceSharder
 
 from ..ltx2.ltx2_core.adaln import AdaLayerNormSingle
+from ..ltx2.ltx2_core.perturbations import BatchedPerturbationConfig
 from ..ltx2.ltx2_core.utils_ltx2 import (
     apply_fused_gate_resid,
     apply_fused_gate_resid_rmsnorm_shift_scale,
@@ -113,7 +114,7 @@ class LTX23TransformerBlock(nn.Module):
                 video.dim,
                 audio,
                 audio.apply_gated_attention,
-                parallel=True,
+                parallel=False,
             )
             self.scale_shift_table_a2v_ca_audio = nn.Parameter(torch.empty(5, audio.dim))
             self.scale_shift_table_a2v_ca_video = nn.Parameter(torch.empty(5, video.dim))
@@ -255,17 +256,16 @@ class LTX23TransformerBlock(nn.Module):
         query_pe = query_stream.cross_positional_embeddings
         query_timestep = query_stream.timesteps
         if not is_a2v and self._sharder.is_active:
-            # Audio stays replicated, as in LTX-2's conditional audio path.
-            # Only the v2a query is sharded to match the video K/V Ulysses layout.
-            query_length = q_norm.shape[1]
-            q_norm = self._sharder.shard(q_norm, dim=1)
-            query_timestep = self._sharder.shard(
-                query_timestep, dim=1, expected_seq_len=query_length
-            )
-            if query_pe is not None:
-                pe_dim = 0 if query_pe[0].ndim == 2 else 1
-                query_pe = tuple(self._sharder.shard(pe, dim=pe_dim) for pe in query_pe)
-            if not attn.is_ulysses:
+            if attn.is_ulysses:
+                query_length = q_norm.shape[1]
+                q_norm = self._sharder.shard(q_norm, dim=1)
+                query_timestep = self._sharder.shard(
+                    query_timestep, dim=1, expected_seq_len=query_length
+                )
+                if query_pe is not None:
+                    pe_dim = 0 if query_pe[0].ndim == 2 else 1
+                    query_pe = tuple(self._sharder.shard(pe, dim=pe_dim) for pe in query_pe)
+            else:
                 k = self._sharder.gather(k, dim=1)
                 v = self._sharder.gather(v, dim=1)
         out = attn(
@@ -275,7 +275,7 @@ class LTX23TransformerBlock(nn.Module):
             timestep=query_timestep,
             key_padding_mask=kv_stream.audio_padding_mask if is_a2v else None,
         )
-        if not is_a2v and self._sharder.is_active:
+        if not is_a2v and self._sharder.is_active and attn.is_ulysses:
             out = self._sharder.gather(out, dim=1)
         return apply_fused_gate_resid(query_x, out, gate[0], gate[1], self._fuse_adaln)
 
@@ -358,9 +358,32 @@ class LTX23Model(LTXModel):
     _transformer_block_class = LTX23TransformerBlock
     _cache_text_kv = False
 
+    def configure_audio_ulysses(self, audio_seq_len: int) -> None:
+        """Keep fully replicated audio unpadded when v2a queries are not sharded."""
+        if self._audio_shard_mode == AudioShardMode.CONDITIONAL:
+            self._audio_pad = 0
+        else:
+            super().configure_audio_ulysses(audio_seq_len)
+
+    def _cache_dit_block_kwargs(
+        self,
+        index: int,
+        *,
+        perturbations: BatchedPerturbationConfig | None = None,
+        video_prompt_timestep: torch.Tensor | None = None,
+        audio_prompt_timestep: torch.Tensor | None = None,
+    ) -> dict[str, torch.Tensor | None]:
+        """Forward only LTX-2.3's step-dependent prompt modulation to its blocks."""
+        if perturbations is not None:
+            raise NotImplementedError("LTX-2.3 Cache-DiT does not support perturbations.")
+        return {
+            "video_prompt_timestep": video_prompt_timestep,
+            "audio_prompt_timestep": audio_prompt_timestep,
+        }
+
     @property
     def _audio_shard_mode(self) -> AudioShardMode:
-        """Replicate the short audio stream and shard its v2a attention queries."""
+        """Keep the short audio stream replicated across sequence-parallel ranks."""
         return AudioShardMode.CONDITIONAL if self._active_sharder.is_active else AudioShardMode.NONE
 
     def _init_stream(self, dim, in_channels, out_channels, norm_eps, prefix=""):
@@ -467,6 +490,7 @@ class LTX23Model(LTXModel):
             )
         video_args, video_prompt_ts = self._prepare_stream(video, text_cache, is_audio=False)
         audio_args, audio_prompt_ts = self._prepare_stream(audio, text_cache, is_audio=True)
+        video_output_timestep = video_args.embedded_timestep if video_args is not None else None
         if video_args is not None and self._active_sharder.is_active:
             video_args = self._shard_transformer_args(video_args)
         if audio_args is not None and audio_padding_mask is not None:
@@ -497,10 +521,14 @@ class LTX23Model(LTXModel):
                     audio_prompt_timestep=audio_prompt_ts,
                 )
 
+        if video_args is not None and self._active_sharder.is_active:
+            video_args = replace(
+                video_args,
+                x=self._gather_sequence(video_args.x),
+                embedded_timestep=video_output_timestep,
+            )
         video_output = self._stream_output(video_args, is_audio=False)
         audio_output = self._stream_output(audio_args, is_audio=True)
-        if video_output is not None and self._active_sharder.is_active:
-            video_output = self._gather_sequence(video_output)
         if audio_output is not None and audio_length is not None:
             audio_output = audio_output[:, :audio_length]
         return video_output, audio_output

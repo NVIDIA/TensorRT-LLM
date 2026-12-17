@@ -26,6 +26,42 @@ from tensorrt_llm.visual_gen.args import VisualGenArgs
 pytestmark = pytest.mark.cpu_only
 
 
+def test_ltx23_rejects_runtime_lora_with_cache_dit(ltx23_checkpoint: str, tmp_path: Path) -> None:
+    adapter = tmp_path / "adapter.safetensors"
+    save_file({}, str(adapter))
+    args = VisualGenArgs(
+        model=ltx23_checkpoint,
+        cache_config={"cache_backend": "cache_dit"},
+        runtime_lora_config={"path": str(adapter)},
+    )
+    config = DiffusionPipelineConfig.from_pretrained(ltx23_checkpoint, args=args, device="cpu")
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        with pytest.raises(NotImplementedError, match="Cache-DiT does not support runtime LoRA"):
+            LTX23Pipeline(config)
+        initialize.assert_not_called()
+
+
+@pytest.mark.parametrize("key", ["spatial_upsampler_path", "distilled_lora_path"])
+@pytest.mark.parametrize("reason", ["missing", "empty_directory"])
+def test_ltx23_auxiliary_paths_fail_before_model_initialization(
+    tmp_path: Path, key: str, reason: str
+) -> None:
+    auxiliary = {}
+    for name in ("spatial_upsampler_path", "distilled_lora_path"):
+        path = tmp_path / f"{name}.safetensors"
+        save_file({}, str(path))
+        auxiliary[name] = str(path)
+    invalid = tmp_path / reason
+    if reason == "empty_directory":
+        invalid.mkdir()
+    auxiliary[key] = str(invalid)
+    config = DiffusionPipelineConfig(extra_attrs=auxiliary)
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        with pytest.raises((FileNotFoundError, ValueError), match=key):
+            LTX23TwoStagesPipeline(config)
+        initialize.assert_not_called()
+
+
 @pytest.fixture
 def ltx23_checkpoint(tmp_path: Path) -> str:
     """Write only the native metadata needed for detection and configuration."""
@@ -70,6 +106,32 @@ def test_ltx23_pipeline_config_user_overrides(ltx23_checkpoint: str) -> None:
         "spatial_upsampler_path": None,
         "distilled_lora_path": None,
     }
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_ltx23_explicit_auxiliary_config_selects_two_stage(
+    ltx23_checkpoint: str, tmp_path: Path, sharded: bool
+) -> None:
+    auxiliary = {}
+    for key in ("spatial_upsampler_path", "distilled_lora_path"):
+        path = tmp_path / key
+        if sharded:
+            path.mkdir()
+            save_file({}, str(path / "weights-00001-of-00001.safetensors"))
+        else:
+            path = path.with_suffix(".safetensors")
+            save_file({}, str(path))
+        auxiliary[key] = str(path)
+    args = VisualGenArgs(model=ltx23_checkpoint, pipeline_config=auxiliary)
+    resolved = PipelineLoader(args, device="cpu")._resolve_pipeline_config(ltx23_checkpoint)
+    config = DiffusionPipelineConfig.from_pretrained(
+        ltx23_checkpoint, args=args, pipeline_config=resolved, device="cpu"
+    )
+    assert LTX23Pipeline.resolve_variant(config) is LTX23TwoStagesPipeline
+    with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
+        LTX23TwoStagesPipeline(config)
+        initialize.assert_called_once_with(config)
+    assert args.pipeline_config == auxiliary
 
 
 @pytest.mark.parametrize(
@@ -140,10 +202,10 @@ def test_ltx23_config_requires_cfg_size_one(
 
 
 @pytest.mark.parametrize("enable_cuda_graph", [False, True])
-def test_ltx23_cache_dit_requires_cuda_graph_disabled(
+def test_ltx23_cache_dit_uses_base_graph_policy(
     ltx23_checkpoint: str, enable_cuda_graph: bool
 ) -> None:
-    """Reject full-transformer graph replay before initializing a Cache-DiT pipeline."""
+    """Leave graph compatibility to BasePipeline's accelerator capability policy."""
     args = VisualGenArgs(
         model=ltx23_checkpoint,
         cache_config={"cache_backend": "cache_dit"},
@@ -151,25 +213,27 @@ def test_ltx23_cache_dit_requires_cuda_graph_disabled(
     )
     config = DiffusionPipelineConfig.from_pretrained(ltx23_checkpoint, args=args, device="cpu")
     with patch.object(BasePipeline, "__init__", return_value=None) as initialize:
-        if enable_cuda_graph:
-            with pytest.raises(
-                NotImplementedError, match="requires cuda_graph_config.enable=False"
-            ):
-                LTX23Pipeline(config)
-            initialize.assert_not_called()
-        else:
-            LTX23Pipeline(config)
-            initialize.assert_called_once_with(config)
+        LTX23Pipeline(config)
+        initialize.assert_called_once_with(config)
 
 
 @pytest.mark.parametrize(
     "quant_algo", [None, "FP8", "FP8_BLOCK_SCALES", "FP8_PER_CHANNEL_PER_TOKEN", "NVFP4"]
 )
-def test_ltx23_two_stage_accepts_weight_quantization(ltx23_checkpoint: str, quant_algo) -> None:
+def test_ltx23_two_stage_accepts_weight_quantization(
+    ltx23_checkpoint: str, quant_algo, tmp_path: Path
+) -> None:
     """Supported weight quantization keeps BF16 activations and the two-stage class."""
+    upsampler, lora = tmp_path / "upscaler.safetensors", tmp_path / "lora.safetensors"
+    save_file({}, str(upsampler))
+    save_file({}, str(lora))
     args = VisualGenArgs(
         model=ltx23_checkpoint,
         quant_config={"quant_algo": quant_algo, "dynamic": True},
+        pipeline_config={
+            "spatial_upsampler_path": str(upsampler),
+            "distilled_lora_path": str(lora),
+        },
     )
     config = DiffusionPipelineConfig.from_pretrained(ltx23_checkpoint, args=args, device="cpu")
     with patch.object(BasePipeline, "__init__", return_value=None) as initialize:

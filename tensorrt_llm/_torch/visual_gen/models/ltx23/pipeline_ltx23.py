@@ -8,7 +8,6 @@ import math
 import os
 import weakref
 from dataclasses import fields, replace
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
 
 import torch
@@ -22,13 +21,8 @@ from tensorrt_llm._torch.visual_gen.utils import postprocess_video_tensor
 from tensorrt_llm.logger import logger
 
 from ..ltx2.ltx2_core.audio_vae import AudioDecoderConfigurator, decode_audio
-from ..ltx2.ltx2_core.patchifier import VideoLatentPatchifier, get_pixel_coords
-from ..ltx2.ltx2_core.types import (
-    VIDEO_SCALE_FACTORS,
-    AudioLatentShape,
-    VideoLatentShape,
-    VideoPixelShape,
-)
+from ..ltx2.ltx2_core.patchifier import VideoLatentPatchifier
+from ..ltx2.ltx2_core.types import AudioLatentShape, VideoLatentShape, VideoPixelShape
 from ..ltx2.ltx2_core.video_vae import TilingConfig
 from ..ltx2.parallel_vae import tile_parallel_decode
 from ..ltx2.pipeline_ltx2 import (
@@ -37,9 +31,9 @@ from ..ltx2.pipeline_ltx2 import (
     _load_component_weights,
     _LTX2CUDAGraphRunner,
     ltx2_force_one_stage_enabled,
-    resolve_ltx2_pipeline_extra_attrs,
 )
 from ..ltx2.text_cache import TextCache
+from ..ltx_common import prepare_video_positions
 from .ltx23_core.audio_vae import LTX23VocoderConfigurator
 from .ltx23_core.connector import (
     LTX23AudioConnectorConfigurator,
@@ -197,25 +191,26 @@ class LTX23Pipeline(BasePipeline):
     _TRANSFORMER_EXCLUDE_PREFIXES = LTX2Pipeline._TRANSFORMER_EXCLUDE_PREFIXES
 
     def __init__(self, pipeline_config: "DiffusionPipelineConfig") -> None:
-        """Validate CFG/cache compatibility before initializing model components.
+        """Validate CFG and runtime-LoRA compatibility before loading components.
 
         Args:
-            pipeline_config: Resolved generation configuration. Cache-DiT requires
-                full-transformer CUDA Graph replay to be disabled.
+            pipeline_config: Resolved generation configuration.
         """
         if pipeline_config.parallel.cfg_size != 1:
             raise NotImplementedError("LTX-2.3 generation requires parallel.cfg_size=1.")
-        if pipeline_config.cache_backend == "cache_dit" and pipeline_config.cuda_graph.enable:
-            raise NotImplementedError(
-                "LTX-2.3 Cache-DiT requires cuda_graph_config.enable=False; "
-                "per-step block-cache decisions cannot replay a full-transformer CUDA graph."
-            )
+        if (
+            pipeline_config.cache_backend == "cache_dit"
+            and pipeline_config.runtime_lora is not None
+        ):
+            raise NotImplementedError("LTX-2.3 Cache-DiT does not support runtime LoRA adapters.")
         super().__init__(pipeline_config)
 
     @classmethod
-    def resolve_variant(cls, config):
-        """Select Retake, cached single-stage or auxiliary-backed two-stage generation."""
+    def resolve_variant(cls, config: "DiffusionPipelineConfig") -> type["LTX23Pipeline"]:
+        """Select two-stage only when both auxiliary paths are explicitly supplied."""
         workflow = config.extra_attrs.get("workflow", "generation")
+        upsampler = config.extra_attrs.get("spatial_upsampler_path")
+        lora = config.extra_attrs.get("distilled_lora_path")
         if workflow == "retake":
             if any(
                 config.extra_attrs.get(key)
@@ -227,19 +222,24 @@ class LTX23Pipeline(BasePipeline):
             return LTX23RetakePipeline
         if workflow != "generation":
             raise ValueError(f"Unsupported LTX-2.3 workflow: {workflow!r}")
-        if (
-            getattr(config, "cache_backend", None) in ("teacache", "cache_dit")
-            or ltx2_force_one_stage_enabled()
-        ):
-            return cls
-        checkpoint_path = getattr(config.primary_pretrained_config, "_name_or_path", "")
-        if checkpoint_path:
-            config.extra_attrs.update(
-                resolve_ltx2_pipeline_extra_attrs(Path(checkpoint_path), config.extra_attrs)
+        if bool(upsampler) != bool(lora):
+            raise ValueError(
+                "LTX-2.3 two-stage requires both pipeline_config.spatial_upsampler_path "
+                "and pipeline_config.distilled_lora_path."
             )
-        if config.extra_attrs.get("spatial_upsampler_path") and config.extra_attrs.get(
-            "distilled_lora_path"
-        ):
+        if upsampler and config.cache_backend in ("teacache", "cache_dit"):
+            raise ValueError(
+                "LTX-2.3 explicit two-stage paths cannot be combined with "
+                f"cache_backend={config.cache_backend!r}."
+            )
+        if ltx2_force_one_stage_enabled():
+            if upsampler:
+                logger.warning(
+                    "LTX-2.3 forced single-stage mode ignores the explicitly configured "
+                    "spatial_upsampler_path and distilled_lora_path."
+                )
+            return cls
+        if upsampler:
             from .pipeline_ltx23_two_stages import LTX23TwoStagesPipeline
 
             return LTX23TwoStagesPipeline
@@ -334,6 +334,10 @@ class LTX23Pipeline(BasePipeline):
             if model_config.attention_metadata_state is None:
                 model_config.attention_metadata_state = {}
             model_config.attention_metadata_state["_ltx23_static_global_scale"] = 1.0
+            if quant_attention.ignore_steps:
+                model_config.attention_metadata_state.setdefault(
+                    "bf16_attention_metadata_state", {}
+                )["_ltx23_static_global_scale"] = 1.0
         LTX2Pipeline._init_transformer(self)
         self.transformer_in_channels = self.transformer._transformer_config.get("in_channels", 128)
 
@@ -532,6 +536,8 @@ class LTX23Pipeline(BasePipeline):
             neg_video_embeds, video_embeds = video_embeds_combined.chunk(2, dim=0)
             neg_audio_embeds, audio_embeds = audio_embeds_combined.chunk(2, dim=0)
             neg_connector_mask, connector_mask = connector_mask_combined.chunk(2, dim=0)
+            del combined_embeds, combined_mask, video_embeds_combined, audio_embeds_combined
+            del connector_mask_combined
         else:
             video_embeds, audio_embeds, connector_mask = self._process_connectors(
                 prompt_embeds, prompt_attention_mask
@@ -574,13 +580,9 @@ class LTX23Pipeline(BasePipeline):
             dtype=self.dtype,
         )
 
-        video_positions = self.video_patchifier.get_patch_grid_bounds(
-            video_shape, device=self.device
+        video_positions = prepare_video_positions(
+            self.video_patchifier, video_shape, frame_rate, self.device
         )
-        video_positions = get_pixel_coords(
-            video_positions.float(), VIDEO_SCALE_FACTORS, causal_fix=True
-        )
-        video_positions[:, 0, ...] = video_positions[:, 0, ...] / frame_rate
         audio_positions = self.audio_patchifier.get_patch_grid_bounds(
             audio_shape, device=self.device
         )
@@ -691,6 +693,20 @@ class LTX23Pipeline(BasePipeline):
         )
         latents, extra_stream_latents = result
         audio_latents = extra_stream_latents["audio"]
+        del result, extra_stream_latents
+
+        # The closure will not run again; release model-local K/V tensors before
+        # preparing the refinement caches, while retaining its text conditions.
+        text_cache = None
+        del prompt_embeds, prompt_attention_mask, neg_prompt_embeds, neg_prompt_attention_mask
+        del neg_video_embeds, neg_audio_embeds, neg_connector_mask, v_ctx, a_ctx, v_mask
+        if do_cfg:
+            # chunk() views would otherwise keep the negative branch's storage
+            # alive throughout refinement and VAE decode.
+            video_embeds = video_embeds.clone()
+            audio_embeds = audio_embeds.clone()
+            if connector_mask is not None:
+                connector_mask = connector_mask.clone()
 
         timer.mark_post_start()
         return self._decode_denoise_output(
