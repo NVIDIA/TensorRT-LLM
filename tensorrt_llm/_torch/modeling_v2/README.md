@@ -403,6 +403,16 @@ family's recurrent KV cache manager class.
 When a checkpoint encodes its physical MTP layer count differently from the
 standard config fields, a function decorated with `@num_mtp_layers(...)`
 declares that count as `get_num_mtp_layers` does for a Modeling V1 model class.
+
+Use `@recurrent_state_dtypes(...)` in `routing.py` to declare an SSM cache
+dtype policy by checkpoint `model_type`. A model class that overrides
+`get_recurrent_state_dtype` takes precedence. The registry also serves
+Modeling V1 classes that inherit the base hook and checkpoints with no
+architecture name. A family can register architecture aliases with the
+`architectures` argument for configs that omit `model_type`. A nonempty
+`model_type` always takes precedence.
+Routing can query the automatic dtype before it selects a target. The loader
+validates explicit requests and checks the resulting state planes.
 [Nemotron Shortcut routing](models/nemotron_shortcut/routing.py) is an example.
 
 `route` reads no MoE tactic (`moe_config.tactic`, `speculative_config.moe_tactic`),

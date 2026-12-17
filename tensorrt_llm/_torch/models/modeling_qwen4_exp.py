@@ -24,6 +24,7 @@ from transformers import PretrainedConfig
 if TYPE_CHECKING:
     from ...models.modeling_utils import QuantConfig
 
+from ..._errors import UnsupportedError
 from ...inputs import (
     ContentFormat,
     ExtraProcessedInputs,
@@ -80,6 +81,7 @@ from .modeling_utils import (
     register_auto_model,
     register_vision_encoder,
     remove_weights,
+    resolve_text_recurrent_state_dtype,
 )
 
 _PendingBlockOutput = torch.Tensor | _DeferredSharedExpertFinalize
@@ -1168,10 +1170,25 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
         _normalize_qwen35_exclude_modules(model_config)
         _normalize_qwen35_quant_config_dict(model_config)
         spec_config = getattr(model_config, "spec_config", None)
-        if spec_config is not None and spec_config.spec_dec_mode.is_mtp_one_model():
-            # The checkpoint contains one trained layer. Multi-token drafting
-            # replays that layer recurrently rather than expecting distinct weights.
-            model_config.pretrained_config.num_nextn_predict_layers = 1
+        if spec_config is not None:
+            mode = spec_config.spec_dec_mode
+            if mode.is_mtp_one_model() and not spec_config.use_dynamic_tree:
+                # The checkpoint contains one trained layer, replayed for each draft token.
+                model_config.pretrained_config.num_nextn_predict_layers = 1
+            elif mode.use_one_engine() or mode.has_spec_drafter():
+                if mode.is_mtp_vanilla():
+                    reason = (
+                        "does not support dynamic trees with vanilla MTP (use_dynamic_tree=True)"
+                    )
+                else:
+                    name = spec_config.decoding_type
+                    if mode.is_mtp_eagle_one_model():
+                        name = "MTP-Eagle (use_dynamic_tree=True)"
+                    reason = f"cannot roll back PLE and QSA state with {name}"
+                raise UnsupportedError(
+                    f"Qwen4-Exp {reason}. "
+                    "Use vanilla MTP or linear MTP-Eagle with use_dynamic_tree=False."
+                )
         SpecDecOneEngineForCausalLM.__init__(
             self,
             Qwen4ExpModel(model_config),
@@ -1455,6 +1472,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     supports_encoder_cache = True
     # The inner decoder's GDN layers read it.
     mamba_metadata_cls = Qwen4ExpForCausalLM.mamba_metadata_cls
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:

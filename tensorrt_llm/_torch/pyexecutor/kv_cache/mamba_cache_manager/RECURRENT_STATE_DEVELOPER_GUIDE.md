@@ -41,7 +41,8 @@ it for these questions:
 
 | Question | Reader |
 |---|---|
-| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` / `get_model_config_recurrent_state_spec` (`models/modeling_utils.py`); prefers `modeling_v2_target.get_recurrent_state_spec` when it returns a declaration, otherwise falls back to the architecture class registered for `pretrained_config` or the Modeling V2 `@recurrent_state_specs` routing registry when no built-in class is registered (applying `modeling_v2_target.transform_recurrent_state_spec` if defined). The cache invalidates when the config objects, target, resolved provider for the outer or nested config, or a field tracked by `_recurrent_spec_cache_fingerprint` changes |
+| Cached declaration on a `ModelConfig` | `ModelConfig.get_recurrent_state_spec` and `get_model_config_recurrent_state_spec` prefer a declaration from `modeling_v2_target.get_recurrent_state_spec`. Otherwise they use the registered architecture class or the Modeling V2 `@recurrent_state_specs` registry, applying `modeling_v2_target.transform_recurrent_state_spec` if defined |
+| Cache invalidation | `_recurrent_spec_cache_fingerprint` tracks the target, the resolved state and dtype providers for the outer and nested configs, the SSM cache dtype, the stochastic rounding flag and the fields read by the declaration. Replacing either config object also invalidates the cache |
 | Single-rank V2 base geometry and pre-allocation layout | `resolve_mamba_base_geometry`, `resolve_mamba_layer_masks`, and `resolve_mamba_state_layout` (`mamba_cache_manager/common.py`) |
 | Legacy cache parameters (V1 managers, compatibility) | `extract_mamba_kv_cache_params` (`pyexecutor/config_utils.py`), which reuses `ModelConfig.get_recurrent_state_spec()` when given a `ModelConfig`; see "Single-rank geometry and cache parameters of a declaration" below |
 | Number of attention layers and of recurrent layers | `ModelConfig.get_num_attention_layers` and `ModelConfig.get_num_mamba_layers` |
@@ -111,9 +112,27 @@ Rules:
   `quant_config.mamba_ssm_cache_dtype`, which `validate_and_set_mamba_ssm_cache_dtype` sets from
   the KV cache configuration while the model config is loaded. A reader that runs before that
   gets the family's default dtype, so it uses the layer kinds only.
-- **`None` is not "no recurrent layers".** The hook returns `None` for an architecture that has no
-  recurrent layers at all. A recurrent architecture whose configuration selects none returns a
-  declaration without `RECURRENT` layers; it has no plane, so it carries no geometry.
+
+  The loader and the cache parameter builder each resolve
+  `get_recurrent_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)`
+  for their own config. The loader may see a composite checkpoint and the builder its text config.
+  The hook returns a dtype or raises to reject the request. Returning `None` preserves an
+  explicit request. For `auto` (`requested_dtype=None`), it defers to the checkpoint.
+  The loader passes the selected dtype and rounding flag into plane construction before
+  writing either setting back to the quantization config.
+
+  A VLM forwards to the text model that declares its state. When the policy defers on
+  `auto`, `resolve_text_recurrent_state_dtype` checks `mamba_ssm_cache_dtype` on the wrapper
+  first and its selected text config second. It then tries the text model dtype before
+  the wrapper dtype. Nemotron-H reads `llm_config`. Qwen and MiniCPM read `text_config`.
+  These fallbacks apply only to the SSM cache.
+
+  If the architecture has no dtype override, including when it inherits the base hook,
+  `@recurrent_state_dtypes` in `routing.py` supplies the policy by checkpoint `model_type`.
+  Only a missing or empty `model_type` permits a registered `architectures[0]` alias.
+- **Architectures without state.** `get_recurrent_state_spec` returns `None` for an architecture
+  that has no recurrent layers. A recurrent architecture whose configuration selects none
+  returns a declaration without `RECURRENT` layers. It has no planes or geometry.
 
 ### Who declares, and how it is found
 
@@ -225,6 +244,7 @@ Add a fixture to `test_recurrent_state_spec.py` that exercises the new dependenc
 | Provided | Answers |
 |---|---|
 | `get_recurrent_state_spec` | Layer kinds and the geometry of the base state |
+| `get_recurrent_state_dtype` or `@recurrent_state_dtypes` | Automatic SSM cache dtype and validation or coercion of explicit requests |
 | `get_recurrent_kv_cache_manager_cls` | The V2 manager class of the family. A staticmethod of the model class; `DecoderModelForCausalLM` returns `None`, and a VLM wrapper forwards it as it forwards the declaration. A Modeling V2 family without a built-in class declares a manager selector beside its state selector. `get_kv_cache_manager_cls` returns this class on the V2 route. A model can replace the resolved class with a subclass through `RuntimeHooks.kv_cache_manager_cls` |
 | `requires_kv_cache_manager_v2` | Whether V2 is the only route the model supports, which GLM5Next declares. Model loading and `get_kv_cache_manager_cls` then reject a setting that leads to a V1 manager |
 | The V2 manager subclass of the family | Which manager implements the cache, and what its construction needs; see "Construction" below |
@@ -371,6 +391,41 @@ last pipeline rank whatever layers that rank holds. Its cache manager reads
 `mamba_metadata.state_indices` when committing the base state, and GLM5Next's kpool attention
 keeps its block tables on the metadata object.
 
+### Per-step uploads
+
+The V2 manager records request IDs, SSM slots and dummy flags in scheduled order.
+When they match the previous step, the manager reuses the slot upload. The forward
+tracks its own dummy mask because it can reorder requests or append CUDA graph
+padding. With three requests padded to four, a steady step keeps the four-row
+mask until the next forward needs different flags. Private replay slots have an
+independent key because their pages can move while the SSM slots stay fixed.
+
+A family can set `_skips_steady_state_index_upload = False` to run slot preparation
+on every step. When removing a request's mapping, call `_forget_state_index`
+even if the request might resume in the same slot. Moving a mapping outside
+`_setup_state_indices` must also invalidate `_steady_state_index_key`.
+
+The [copy plan](../../../../../docs/source/developer-guide/device-copy-plan.md)
+can merge a copy only while the decoder forward has an open pack for graph replay.
+Resource preparation and acceptance updates run outside that pack and issue their
+copies eagerly, even if a plan lists those sites.
+
+| Copy site | When it can merge | First possible reader |
+|---|---|---|
+| `RECURRENT_STATE_INDICES`, `RECURRENT_REGION_INDICES` | Eager during resource preparation | Context reset |
+| `RECURRENT_SLOT_IDS`, `RECURRENT_SLOT_SEEDS` | Eager during resource updates | Slot reset, relocation or seed assignment |
+| `KdaCopySite.DRAFT_ACCEPTANCE` | Eager during acceptance | Host-drafted replay bookkeeping |
+| `RECURRENT_DUMMY_MASK` | A forward that changes the scheduled mask | Mixer or acceptance in forward order |
+| `RECURRENT_METADATA_INDICES`, `RECURRENT_REPLAY_INDICES` | Forward metadata preparation | Decode alignment, slot pairing or replay work items |
+| `RECURRENT_HAS_INITIAL_STATES`, `GdnCopySite.INFORWARD_SPLIT`, `KdaCopySite.SCHEDULE`, `KdaCopySite.SNAPSHOT` | Prefill in a replayed forward with an open pack | Prefill kernels or snapshot writes |
+
+The engine, Kimi K3 VL and K3.1 share `KdaPrefillSchedule`. The K3.1 targets
+use aligned indices for their own verify kernels. K3 VL and Rubin K3.1 use the
+same snapshot plan builder, with K3 VL assigning its in-forward staging rows locally.
+
+Leave early reads on the eager path or ensure each merged write lands before its first reader.
+An unchanged upload can skip its barrier. Run with `TLLM_DEVICE_COPY_CHECK=1` to check the plan.
+
 ### Warmup and CUDA graphs
 
 Decoder warmup and the CUDA-graph runner read these declarations:
@@ -424,14 +479,8 @@ Which worker raises which phase when drafting:
 | `DFlashWorker`, `DSparkWorker`, `SAWorker` | Before the draft pass | Not raised |
 | `PARDWorker`, `DraftTargetOneModelWorker`, `DSv4DSparkWorker` | Not raised | Not raised |
 
-Raising `AUXILIARY_STATE` does not mean a manager commits anything. `Qwen4ExpHybridCacheManager`
-holds and commits its PLE and QSA records only under the two workers that restore that state after a
-rejection, `MTPWorker` and `MTPEagleWorker`. Under `Eagle3OneModelWorker` and
-`Eagle3OneModelDynamicTreeWorker` the phase arrives, the manager holds no records, and the state
-stays as the verification wrote it. Under `MTPEagleDynamicTreeWorker`, which raises no auxiliary
-phase, the manager holds no records either.
-
-A phase that is not raised leaves that state as the verification wrote it.
+Each cache manager decides what to commit when a worker raises `AUXILIARY_STATE`.
+If the worker skips this phase, the auxiliary state stays as verification wrote it.
 
 Rules:
 
@@ -501,7 +550,9 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
 
 1. Implement `get_recurrent_state_spec` on the model class, or declare the state in `routing.py`
    for a Modeling V2 family without a built-in model class. Declare one entry per target layer and
-   only base state; give each plane its whole shape and how ranks split it.
+   only base state. Give each plane its whole shape and how ranks split it. For a family-specific
+   SSM cache dtype rule, implement `get_recurrent_state_dtype` or register the policy with
+   `@recurrent_state_dtypes` in `routing.py`.
 2. Subclass `MambaHybridCacheManagerV2` in the family module and declare the subclass beside the
    recurrent state: through `get_recurrent_kv_cache_manager_cls` on the model class, or the
    Modeling V2 manager selector. Derive any family-specific attention geometry or constructor
@@ -510,10 +561,10 @@ runtime layout rather than checking for `MambaHybridCacheManagerV2`:
    `_get_recurrent_buffer_configs`, names one of them `_state_anchor_role`, and overrides
    `_setup_states()` to bind its buffers through `_get_state_buffer()`: the inherited
    `_setup_states()` binds the SSM and convolution state.
-3. In every VLM wrapper around a built-in model, forward `get_recurrent_state_spec` and
-   `get_recurrent_kv_cache_manager_cls` with the config the wrapper builds the language model
-   from, and accept that config as well as the composite one. Forward
-   `requires_kv_cache_manager_v2` as well when the model overrides it: model loading reads it on
+3. In every VLM wrapper around a built-in model, forward `get_recurrent_state_spec`,
+   `get_recurrent_state_dtype` and `get_recurrent_kv_cache_manager_cls` to the same text
+   backbone. Accept both the composite config and the text config used to build that model.
+   Forward `requires_kv_cache_manager_v2` when the model overrides it. The loader reads it on
    the wrapper class.
 4. Add the family's predicate to `is_hybrid_linear` in `pyexecutor/config_utils.py`, which the
    entry of `get_kv_cache_manager_cls` and the snapshot validation of the loader read. That entry

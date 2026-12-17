@@ -21,7 +21,7 @@ each worker prefixes its own rank namespace, so one broadcast serves all shards.
 """
 
 from dataclasses import dataclass, field
-from typing import List
+from typing import List, Tuple
 
 __all__ = ["MooncakeStoreMetadata", "PageTransfer", "RequestTransfers"]
 
@@ -48,6 +48,10 @@ class RequestTransfers:
 
     request_id: int
     pages: List[PageTransfer] = field(default_factory=list)
+    #: Loads only: an exclusive pool keeps these pages' pool copies, since the
+    #: host-tier chain cannot put them back (requests with media or prompt
+    #: embeddings).
+    keep_pool_copy: bool = False
 
 
 @dataclass
@@ -56,7 +60,11 @@ class MooncakeStoreMetadata:
 
     loads: List[RequestTransfers] = field(default_factory=list)
     saves: List[RequestTransfers] = field(default_factory=list)
+    #: Chain mode: (radix block key, connector block hash) of the blocks computed
+    #: this iteration, so every rank (tensor-parallel followers included, which
+    #: have no scheduler) can name its evicted host pages in the pool.
+    chain_map: List[Tuple[bytes, bytes]] = field(default_factory=list)
 
     def __bool__(self) -> bool:
         """Whether there is any work at all this iteration."""
-        return bool(self.loads or self.saves)
+        return bool(self.loads or self.saves or self.chain_map)

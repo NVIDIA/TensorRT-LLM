@@ -301,7 +301,16 @@ def run_disagg_server(
 
 
 async def _wait_for_disagg_server_status(
-    port, ready, min_ctx_workers=-1, min_gen_workers=-1, request_timeout: float = 5
+    port,
+    ready,
+    min_ctx_workers=-1,
+    min_gen_workers=-1,
+    request_timeout: float = 5,
+    *,
+    check_routed_workers: bool = False,
+    expected_ready: bool | None = None,
+    exact_worker_counts: bool = False,
+    host: str = "localhost",
 ):
     """Check disagg server status via /cluster_info endpoint.
 
@@ -311,6 +320,12 @@ async def _wait_for_disagg_server_status(
         min_ctx_workers: Minimum context workers (-1 to skip check)
         min_gen_workers: Minimum generation workers (-1 to skip check)
         request_timeout: HTTP request timeout in seconds
+        check_routed_workers: Also require router server_lists counts even when
+            ready is False
+        expected_ready: When set, require is_ready to match exactly (missing
+            or non-bool values never satisfy the check)
+        exact_worker_counts: Require exact worker counts instead of minima
+        host: Server host
 
     Returns:
         bool: True if all conditions are met
@@ -318,23 +333,48 @@ async def _wait_for_disagg_server_status(
     try:
         client_timeout = aiohttp.ClientTimeout(total=request_timeout)
         async with aiohttp.ClientSession(timeout=client_timeout) as session:
-            async with session.get(f"http://localhost:{port}/cluster_info") as info_resp:
+            async with session.get(f"http://{host}:{port}/cluster_info") as info_resp:
                 if info_resp.status != 200:
                     return False
                 info = await info_resp.json()
 
-        if ready and not info.get("is_ready", False):
+        if expected_ready is not None:
+            if info.get("is_ready") is not expected_ready:
+                return False
+        elif ready and not info.get("is_ready", False):
             return False
 
-        if min_ctx_workers != -1:
-            ctx_count = len(info.get("current_workers", {}).get("context_servers", []))
-            if ctx_count < min_ctx_workers:
-                return False
+        # The router routes to workers in server_lists; registered but unrouted
+        # workers cannot serve requests yet.
+        check_routed = bool(ready) or bool(check_routed_workers)
+        current_workers = info.get("current_workers")
+        server_lists = info.get("server_lists")
 
-        if min_gen_workers != -1:
-            gen_count = len(info.get("current_workers", {}).get("generation_servers", []))
-            if gen_count < min_gen_workers:
+        for reg_key, routed_key, target in (
+            ("context_servers", "context", min_ctx_workers),
+            ("generation_servers", "generation", min_gen_workers),
+        ):
+            if target == -1:
+                continue
+            if not isinstance(current_workers, dict) or not isinstance(
+                reg_list := current_workers.get(reg_key), list
+            ):
                 return False
+            if exact_worker_counts:
+                if len(reg_list) != target:
+                    return False
+            elif len(reg_list) < target:
+                return False
+            if check_routed:
+                if not isinstance(server_lists, dict) or not isinstance(
+                    routed_list := server_lists.get(routed_key), list
+                ):
+                    return False
+                if exact_worker_counts:
+                    if len(routed_list) != target:
+                        return False
+                elif len(routed_list) < target:
+                    return False
 
         return True
     except Exception as e:
@@ -350,6 +390,11 @@ async def _poll_disagg_server(
     min_gen_workers: int = -1,
     timeout: float = DEFAULT_SERVER_START_TIMEOUT,
     processes: Sequence[Any] | None = None,
+    interval: float = 0.5,
+    check_routed_workers: bool = False,
+    expected_ready: bool | None = None,
+    exact_worker_counts: bool = False,
+    host: str = "localhost",
 ) -> bool:
     """Poll /cluster_info until ready/worker counts match, failing fast on exits."""
     deadline = time.monotonic() + timeout
@@ -369,12 +414,16 @@ async def _poll_disagg_server(
             min_ctx_workers=min_ctx_workers,
             min_gen_workers=min_gen_workers,
             request_timeout=min(5.0, remaining),
+            check_routed_workers=check_routed_workers,
+            expected_ready=expected_ready,
+            exact_worker_counts=exact_worker_counts,
+            host=host,
         ):
             return True
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        await asyncio.sleep(min(0.5, remaining))
+        await asyncio.sleep(min(interval, remaining))
     raise TimeoutError(f"Timeout after {timeout}s waiting for disagg server on port {port}")
 
 
@@ -382,9 +431,23 @@ async def wait_for_disagg_server_ready(
     port: int,
     timeout: float = DEFAULT_SERVER_START_TIMEOUT,
     processes: Sequence[Any] | None = None,
+    min_ctx_workers: int = -1,
+    min_gen_workers: int = -1,
+    interval: float = 0.5,
+    *,
+    host: str = "localhost",
 ) -> bool:
     """Wait for disagg server to be ready, failing fast if any child exits."""
-    return await _poll_disagg_server(port, ready=True, timeout=timeout, processes=processes)
+    return await _poll_disagg_server(
+        port,
+        ready=True,
+        min_ctx_workers=min_ctx_workers,
+        min_gen_workers=min_gen_workers,
+        timeout=timeout,
+        processes=processes,
+        interval=interval,
+        host=host,
+    )
 
 
 async def wait_for_disagg_server_status(
@@ -393,6 +456,10 @@ async def wait_for_disagg_server_status(
     min_gen_workers: int = -1,
     timeout: float = DEFAULT_SERVER_START_TIMEOUT,
     processes: Sequence[Any] | None = None,
+    interval: float = 0.5,
+    *,
+    check_routed_workers: bool = False,
+    host: str = "localhost",
 ) -> bool:
     """Wait for disagg server to have minimum number of workers."""
     return await _poll_disagg_server(
@@ -402,6 +469,37 @@ async def wait_for_disagg_server_status(
         min_gen_workers=min_gen_workers,
         timeout=timeout,
         processes=processes,
+        interval=interval,
+        check_routed_workers=check_routed_workers,
+        host=host,
+    )
+
+
+async def wait_for_disagg_server_cluster_state(
+    port: int,
+    *,
+    ready: bool,
+    ctx_workers: int,
+    gen_workers: int,
+    timeout: float = DEFAULT_SERVER_START_TIMEOUT,
+    processes: Sequence[Any] | None = None,
+    interval: float = 0.5,
+    check_routed_workers: bool = True,
+    host: str = "localhost",
+) -> bool:
+    """Wait for exact readiness and registered/routed worker counts, failing fast on exits."""
+    return await _poll_disagg_server(
+        port,
+        ready=ready,
+        min_ctx_workers=ctx_workers,
+        min_gen_workers=gen_workers,
+        timeout=timeout,
+        processes=processes,
+        interval=interval,
+        check_routed_workers=check_routed_workers,
+        expected_ready=ready,
+        exact_worker_counts=True,
+        host=host,
     )
 
 
@@ -416,11 +514,15 @@ async def wait_for_worker_ready(port):
         return False
 
 
-async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
+async def wait_for_port_released(
+    port: int, timeout: float = 300, interval: float = 0.5, *, host: str = "localhost"
+) -> bool:
     """Wait for port to be released after killing a process.
 
     When we kill a server, the port is not released immediately.
     If the port is not released, bind will fail with OSError: [Errno 98] Address already in use.
+    SO_REUSEADDR matches the server bind flags, so kernel TIME_WAIT sockets do
+    not stall the probe while an active listener still fails with OSError.
     """
     import socket
 
@@ -428,7 +530,8 @@ async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
     while (remaining := deadline - time.monotonic()) > 0:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-                s.bind(("localhost", port))
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                s.bind((host, port))
                 print(f"Port {port} is released")
                 return True
         except OSError:
@@ -436,7 +539,7 @@ async def wait_for_port_released(port: int, timeout: float = 300) -> bool:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break
-        await asyncio.sleep(min(3, remaining))
+        await asyncio.sleep(min(interval, remaining))
     raise TimeoutError(f"Timeout after {timeout}s waiting for wait_for_port_released")
 
 
@@ -466,7 +569,18 @@ def get_registered_worker_urls(port: int) -> tuple[list[str], list[str]]:
     return _urls("context_servers"), _urls("generation_servers")
 
 
-def verify_cluster_info(ready, ctx_workers=-1, gen_workers=-1, port=0, expected_code=200):
+def verify_cluster_info(
+    ready,
+    ctx_workers=-1,
+    gen_workers=-1,
+    port=0,
+    expected_code=200,
+    *,
+    check_routed_workers: bool = False,
+    minimal_instances: tuple[int, int] | None = None,
+    host: str = "localhost",
+    timeout: float = 5,
+):
     """Verify cluster info from /cluster_info endpoint.
 
     Args:
@@ -475,17 +589,52 @@ def verify_cluster_info(ready, ctx_workers=-1, gen_workers=-1, port=0, expected_
         gen_workers: Expected number of generation workers (-1 to skip check)
         port: Server port
         expected_code: Expected HTTP status code
+        check_routed_workers: Also check router server_lists counts when ready
+            is False
+        minimal_instances: Expected (context, generation) minimal_instances
+        host: Server host
+        timeout: HTTP request timeout in seconds
     """
     assert port > 0, "port must be positive"
-    info_resp = requests.get(f"http://localhost:{port}/cluster_info")
+    with requests.Session() as session:
+        session.trust_env = False
+        info_resp = session.get(f"http://{host}:{port}/cluster_info", timeout=timeout)
     assert info_resp.status_code == expected_code
     info = info_resp.json()
     logger.info(f"verify_cluster_info: {info}, ready={ready}, ctx={ctx_workers}, gen={gen_workers}")
     assert info["is_ready"] == ready
+    check_routed = bool(ready) or bool(check_routed_workers)
     if ctx_workers != -1:
-        assert len(info["current_workers"]["context_servers"]) == ctx_workers
+        actual_ctx = len(info["current_workers"]["context_servers"])
+        assert actual_ctx == ctx_workers, (
+            f"Expected {ctx_workers} registered context workers, got {actual_ctx}"
+        )
+        if check_routed:
+            routed_ctx = len(info["server_lists"]["context"])
+            assert routed_ctx == ctx_workers, (
+                f"Expected {ctx_workers} routed context workers, got {routed_ctx}"
+            )
     if gen_workers != -1:
-        assert len(info["current_workers"]["generation_servers"]) == gen_workers
+        actual_gen = len(info["current_workers"]["generation_servers"])
+        assert actual_gen == gen_workers, (
+            f"Expected {gen_workers} registered generation workers, got {actual_gen}"
+        )
+        if check_routed:
+            routed_gen = len(info["server_lists"]["generation"])
+            assert routed_gen == gen_workers, (
+                f"Expected {gen_workers} routed generation workers, got {routed_gen}"
+            )
+    if minimal_instances is not None:
+        expected_min_ctx, expected_min_gen = minimal_instances
+        reported = info["minimal_instances"]
+        assert reported["context_servers"] == expected_min_ctx, (
+            f"Expected minimal_instances.context_servers={expected_min_ctx}, "
+            f"got {reported['context_servers']}"
+        )
+        assert reported["generation_servers"] == expected_min_gen, (
+            f"Expected minimal_instances.generation_servers={expected_min_gen}, "
+            f"got {reported['generation_servers']}"
+        )
 
 
 def tail(file_path, n):
@@ -775,10 +924,15 @@ def worker_config(disagg_cluster_config, internal_request_auth_key):
         "disagg_cluster": disagg_cluster_config,
         "internal_request_auth_key": internal_request_auth_key,
         "disable_overlap_scheduler": True,
+        "max_batch_size": 16,
+        "max_num_tokens": 1024,
+        "max_seq_len": 1024,
         "cache_transceiver_config": {"backend": "DEFAULT"},
         "kv_cache_config": {
-            "free_gpu_memory_fraction": 0.2,
+            "free_gpu_memory_fraction": 0.1,
+            "max_tokens": 4096,
             "enable_partial_reuse": False,
         },
-        "cuda_graph_config": {},
+        "cuda_graph_config": None,
+        "enable_autotuner": False,
     }

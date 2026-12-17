@@ -79,7 +79,11 @@ from .modeling_multimodal_utils import (
 from .modeling_nemotron_h import NemotronHForCausalLM
 from .modeling_parakeet import ParakeetExtractor, ProjectedParakeet
 from .modeling_radio import RADIOVisionModel, calc_seq_len, calc_seq_lens, radio_prefix_token_counts
-from .modeling_utils import register_auto_model, register_vision_encoder
+from .modeling_utils import (
+    register_auto_model,
+    register_vision_encoder,
+    resolve_text_recurrent_state_dtype,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.recurrent_state_spec import RecurrentStateSpec
@@ -3108,6 +3112,10 @@ class NemotronHMultimodalModel(MultimodalModelMixin, transformers.PreTrainedMode
     ) -> Literal["PYTHON"]:
         """Match the NemotronH backbone's Python disaggregated route."""
         return NemotronHForCausalLM.get_preferred_transceiver_runtime(pretrained_config)
+
+    get_recurrent_state_dtype = staticmethod(
+        partial(resolve_text_recurrent_state_dtype, text_field="llm_config")
+    )
 
     @staticmethod
     def get_language_model_config(pretrained_config: Any) -> Any:

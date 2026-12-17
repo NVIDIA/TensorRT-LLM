@@ -69,8 +69,21 @@ def without_feature_checks() -> Iterator[None]:
 
 
 if TYPE_CHECKING:
+    from typing import Protocol
+
+    import torch
+
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
+    class RecurrentStateDtypePolicy(Protocol):
+        def __call__(
+            self,
+            pretrained_config: Any,
+            requested_dtype: torch.dtype | None,
+            stochastic_rounding: bool,
+        ) -> torch.dtype | None: ...
+
 
 # architectures[0] -> the ``route`` that decides where it lands, filled by ``@routes``.
 _ROUTES: Dict[str, Callable[..., type]] = {}
@@ -171,6 +184,43 @@ def modeling_v2_recurrent_state_spec(pretrained_config, *, quant_config=None):
     if declare is None:
         return None
     return declare(pretrained_config, quant_config=quant_config)
+
+
+# @recurrent_state_dtypes maps model_type to policy. Architecture aliases
+# serve custom configs that omit model_type.
+_RECURRENT_STATE_DTYPES: dict[str, RecurrentStateDtypePolicy] = {}
+_RECURRENT_STATE_DTYPES_BY_ARCH: dict[str, RecurrentStateDtypePolicy] = {}
+
+
+def recurrent_state_dtypes(
+    *model_types: str,
+    architectures: tuple[str, ...] = (),
+) -> Callable[[RecurrentStateDtypePolicy], RecurrentStateDtypePolicy]:
+    """Register a checkpoint family's policy for models without their own dtype override."""
+
+    def register(policy: RecurrentStateDtypePolicy) -> RecurrentStateDtypePolicy:
+        for model_type in model_types:
+            assert model_type not in _RECURRENT_STATE_DTYPES, f"Duplicate policy for {model_type}"
+            _RECURRENT_STATE_DTYPES[model_type] = policy
+        for arch in architectures:
+            assert arch not in _RECURRENT_STATE_DTYPES_BY_ARCH, f"Duplicate policy for {arch}"
+            _RECURRENT_STATE_DTYPES_BY_ARCH[arch] = policy
+        return policy
+
+    return register
+
+
+def get_recurrent_state_dtype_policy(pretrained_config: Any) -> RecurrentStateDtypePolicy | None:
+    """Find a family's policy before selecting a deployment target."""
+    model_type = getattr(pretrained_config, "model_type", None)
+    if model_type:
+        registered_routes()
+        return _RECURRENT_STATE_DTYPES.get(model_type)
+    architectures = getattr(pretrained_config, "architectures", None)
+    if not architectures:
+        return None
+    registered_routes()
+    return _RECURRENT_STATE_DTYPES_BY_ARCH.get(architectures[0])
 
 
 _RECURRENT_KV_CACHE_MANAGERS: Dict[str, Callable[..., type]] = {}
