@@ -17,11 +17,11 @@
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tp8.kernels.three_kernel_hop_route import (  # noqa: E501
-    hop_route as hr,
-)
-from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.kernels.three_kernel_routed import (
-    op as routed_op,
+from tensorrt_llm._utils import get_sm_version
+
+pytestmark = pytest.mark.skipif(
+    not torch.cuda.is_available() or get_sm_version() not in (100, 103, 107),
+    reason="three_kernel_hop_route requires a Blackwell-family GPU (sm_100, sm_103, or sm_107)",
 )
 
 HID = 6144
@@ -33,12 +33,15 @@ N_BUF = 3
 SENT = -2147483648  # 0x80000000
 
 
-def _require_sm10x():
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA device required")
-    major, _ = torch.cuda.get_device_capability()
-    if major < 10:
-        pytest.skip(f"Blackwell (sm_100+) required, got sm_{major}x")
+def _load_ops():
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tp8.kernels.three_kernel_hop_route import (  # noqa: E501
+        hop_route as hr,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.kernels.three_kernel_routed import (
+        op as routed_op,
+    )
+
+    return hr, routed_op
 
 
 def _reference_hop_and_route(
@@ -91,20 +94,20 @@ def _unpack_bf16_bits(u16: torch.Tensor) -> torch.Tensor:
     return u16.to(torch.int16).view(torch.bfloat16).float()
 
 
-def _make_transport(device: torch.device):
+def _make_transport(device: torch.device, t_max: int):
     """Allocate a simulated 3-buffer Lamport transport initialized to the 0x80000000 sentinel."""
-    ws = torch.empty((N_BUF, hr.T_MAX, RANKS, HID), dtype=torch.bfloat16, device=device)
+    ws = torch.empty((N_BUF, t_max, RANKS, HID), dtype=torch.bfloat16, device=device)
     ws.view(torch.int32).fill_(SENT)
     flags = torch.zeros(4, dtype=torch.int32, device=device)
     return ws, flags
 
 
 def test_hop_route_matches_reference_and_rotates_transport() -> None:
-    _require_sm10x()
+    hr, _ = _load_ops()
     device = torch.device("cuda")
     torch.manual_seed(0)
 
-    ws, flags = _make_transport(device)
+    ws, flags = _make_transport(device, hr.T_MAX)
     ho = hr.make_handover(device)
     gamma = (torch.randn(HID, device=device) * 0.25 + 1.0).to(torch.bfloat16)
     router_w = (torch.randn((EXPERTS, HID), device=device) * 0.05).to(torch.bfloat16)
@@ -189,7 +192,7 @@ def test_hop_route_matches_reference_and_rotates_transport() -> None:
 def test_hop_route_into_k2_cuda_graph_replay() -> None:
     """Capture a 2-layer alternating-tag hop_route -> K2 (red_out=1, xpf=2, trig_late=1) chain in a
     CUDA graph and verify 3 consecutive replays across the rotating 3-buffer Lamport transport."""
-    _require_sm10x()
+    hr, routed_op = _load_ops()
     device = torch.device("cuda")
     torch.manual_seed(7)
 
@@ -211,7 +214,7 @@ def test_hop_route_into_k2_cuda_graph_replay() -> None:
         (w1_c, w1_s), (w3_c, w3_s), (w2_c, w2_s), alpha, alpha, alpha
     )
 
-    ws, flags = _make_transport(device)
+    ws, flags = _make_transport(device, hr.T_MAX)
     ho = hr.make_handover(device)
     gamma = (torch.randn(HID, device=device) * 0.25 + 1.0).to(torch.bfloat16)
     router_w = (torch.randn((EXPERTS, HID), device=device) * 0.05).to(torch.bfloat16)
