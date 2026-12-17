@@ -4115,8 +4115,12 @@ def test_ratio2_compression_of_a_long_chunk(long_chunk_cache):
 
 
 def _native_context_layers(
-    layout, kv_cache_dtype="fp8_ds_mla", weights=None, sparse_options=None, q_lora_rank=128
-):
+    layout: CSA2Layout,
+    kv_cache_dtype: str = "fp8_ds_mla",
+    weights: list[dict[str, torch.Tensor]] | None = None,
+    sparse_options: dict[str, bool | str] | None = None,
+    q_lora_rank: int = 128,
+) -> tuple[list[DeepseekV41Attention], list[dict[str, torch.Tensor]]]:
     """Native MXFP8 layers with 64 heads and grouped 128-block O-A, one per layout layer.
 
     Returns the layers and their checkpoint weights; ``weights`` loads given ones instead.
@@ -4446,8 +4450,7 @@ def test_prims_ts_context_runs_fused_kernel(monkeypatch, fused_context_cache):
     calls.clear()
     actual, prims_metadata = _prefill(layers, manager, requests, hidden)
     assert calls == [hidden.shape[0]] * len(layers) and not attended
-    # The index Top-K may break an exact score tie for its last slot either way, in either
-    # prefill. Rows that select the same KV rows run the same kernel on the same inputs.
+    # Rows that select the same KV rows run the same kernel on the same inputs.
     assert native_metadata.csa2_indices.keys() == prims_metadata.csa2_indices.keys()
     tied = torch.zeros(hidden.shape[0], dtype=torch.bool, device=hidden.device)
     for layer, indices in native_metadata.csa2_indices.items():
@@ -4717,8 +4720,7 @@ def test_context_o_a_input_workspace_matches_fresh_buffers(monkeypatch, fused_co
 @torch.inference_mode()
 def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
     """The fused context Q projection hands the index-Q projection its MXFP8 latent instead of
-    the BF16 one; the index queries are unchanged, and so are the outputs up to the order in
-    which the top-k selection breaks ties between equal index scores."""
+    the BF16 one; the index queries are unchanged."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection
 
     manager, requests = fused_context_cache
@@ -4760,7 +4762,6 @@ def test_context_index_q_reads_mxfp8_latent(monkeypatch, fused_context_cache):
             assert actual is None
         else:
             torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-    # A tie broken the other way changes one query row's output (about 1e-3 relative).
     for actual, expected in zip(latent, normalized, strict=True):
         assert torch.isfinite(actual).all()
         error = (actual.float() - expected.float()).norm() / expected.float().norm()
