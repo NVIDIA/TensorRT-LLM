@@ -2011,7 +2011,7 @@ def test_pp_follower_continuation_reaps_delayed_send_and_respects_sync_guard(
         _prepare_context_pair=lambda r: True,
         _try_allocate_context=lambda r, resize_tokens: not (inflight or allocation_fails)
         and resize_tokens == 64,
-        _free_kv_caches=lambda r: None,
+        _free_unadmitted_caches=lambda r: None,
         _suspend_request=lambda r: None,
     )
     if completion is None or allocation_fails or not reuse:
