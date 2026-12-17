@@ -354,9 +354,9 @@ class InklingReasoningParser(BaseReasoningParser):
     client gets that invocation, framing included.
 
     Limits of the format: `ThinkingBudgetLogitsProcessor` cannot budget the thought, so a thinking
-    budget is rejected on every route; Anthropic clients send thinking "adaptive" or set the effort
-    through `output_config`, and "disabled" changes nothing, since the chat template reads only the
-    reasoning effort. Structured output (a `response_format` other than a structural tag, a
+    budget is rejected on every route. Anthropic clients send thinking "adaptive" or "disabled", or
+    set the effort through `output_config`. The `inkling2` serving extension maps "disabled" to
+    effort none. Structured output (a `response_format` other than a structural tag, a
     Responses `text.format` or an Anthropic `output_config.format`) opens with a thinking block,
     also at reasoning effort none.
 
