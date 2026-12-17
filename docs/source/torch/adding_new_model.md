@@ -3,7 +3,7 @@ SPDX-License-Identifier: Apache-2.0
 Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 -->
 
-# Adding a New Model in PyTorch Backend
+# Adding a New Model
 
 ## Table of Contents
 1. [Introduction](#introduction)
@@ -128,6 +128,15 @@ Optionally, you may replace the native PyTorch modules with our implementations 
 - `RMSNorm` (in `tensorrt_llm/_torch/modules/rms_norm.py`): Enables performant RMS norm.
 
 For a concrete reference, check out `tensorrt_llm/_torch/models/modeling_llama.py`.
+
+#### Multimodal Models
+
+For a Modeling V2 vision-language target, subclass `MultimodalModelForCausalLM`
+and name the concrete class `<Target>ForConditionalGenerationV2`.
+Set `llm_class` to the decoder and declare each tower in the `mm_encoder_specs`
+dictionary with its checkpoint prefix and supported modalities. See the
+[modeling guide](source:tensorrt_llm/_torch/modeling_v2/README.md#multimodal-targets)
+for the tower and decoder interfaces.
 
 #### Multimodal Encoder Parallelism
 

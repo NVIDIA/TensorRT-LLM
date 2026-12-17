@@ -14,11 +14,7 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils.smem_allocator import SmemAllocator
 
-from tensorrt_llm._torch.kernels.blackwell.utils import (
-    TRTLLM_ENABLE_PDL,
-    griddepcontrol_launch_dependents,
-    griddepcontrol_wait,
-)
+from tensorrt_llm._torch.kernels.blackwell.utils import TRTLLM_ENABLE_PDL, griddepcontrol_wait
 
 from . import dsv4_route_one as route_one
 
@@ -379,9 +375,10 @@ class DSv4RouteNvfp4QuantKernel:
         row, part, _ = cute.arch.block_idx()
         if cutlass.const_expr(self.pdl):
             # Nothing global is touched before the previous kernel completes: an earlier layer's
-            # finalize may still read buffers this launch reuses. Non-table SM103 launches release
-            # dependents after cute.arch.barrier() at kernel exit; table launches keep PDL off so
-            # downstream expert GEMMs do not contend with concurrent shared-expert GEMMs.
+            # finalize may still read buffers this launch reuses. Dependents are released
+            # implicitly as CTAs exit, so idle warps in warp-scored and tail CTAs exit immediately
+            # without a CTA barrier, and downstream expert GEMMs do not contend with concurrent
+            # shared-expert GEMMs while this launch routes.
             griddepcontrol_wait()
         if cutlass.const_expr(self.cta_scoring):
             # Every token's (routing tables) or this CTA's token's selection keys and unbiased
@@ -472,9 +469,6 @@ class DSv4RouteNvfp4QuantKernel:
                     group = (part - 1) * self.num_threads + tidx
                     if group < self.groups:
                         self.quantize(x, global_scale, x_fp4, x_sf, row, group, x_fp8, x_sf8)
-        if cutlass.const_expr(self.pdl and not self.has_tables):
-            cute.arch.barrier()
-            griddepcontrol_launch_dependents()
 
     def num_rows(self, logits: cute.Tensor):
         """The tokens of ``logits`` (or of their K-chunk partials)."""
@@ -1099,6 +1093,13 @@ class DSv4RouteNvfp4QuantKernel:
                     + ((row // 32) % 4) * 4
                     + block % 4
                 ] = Uint8(exponent)
+
+
+DSv4RouteNvfp4QuantKernel.kernel.set_name_prefix(
+    DSv4RouteNvfp4QuantKernel.__name__,
+    remove_cutlass_symbol=True,
+    keep_mangled_name=False,
+)
 
 
 _WEIGHT_TYPES = {torch.float32: Float32, torch.bfloat16: cutlass.BFloat16}

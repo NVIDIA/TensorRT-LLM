@@ -6,6 +6,7 @@ import functools
 import itertools
 import math
 import os
+import weakref
 from dataclasses import replace
 from typing import ClassVar, Dict, List, Optional, Sequence, Tuple, Type
 
@@ -856,6 +857,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
     import cutlass
     import cutlass.cute as cute
+
+    def _current_cu_stream(tensor: torch.Tensor) -> cuda.CUstream:
+        if tensor.is_cuda:
+            return cuda.CUstream(
+                torch._C._cuda_getCurrentRawStream(tensor.get_device()))
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
 
     from ..kernels.blackwell import fp8_block_scale_low_m_gemm as fp8_low_m
     from ..kernels.blackwell import kimi_k3_attn_res
@@ -3738,8 +3745,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              cute.AddressSpace.gmem,
                              assumed_align=16)
 
-            torch_stream = torch.cuda.current_stream()
-            stream = cuda.CUstream(torch_stream.cuda_stream)
+            stream = _current_cu_stream(a)
 
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
@@ -3839,10 +3845,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compiled_gemm(*exec_args, stream=stream)
             return c
 
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell",
-        mutates_args=("output", ),
-        device_types="cuda")
+        mutates_args=("output", ))
     def cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -4698,8 +4703,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             global_sf_ptr = make_ptr(cutlass.Float32, global_sf.data_ptr(),
                                      cute.AddressSpace.gmem)
 
-            torch_stream = torch.cuda.current_stream()
-            stream = cuda.CUstream(torch_stream.cuda_stream)
+            stream = _current_cu_stream(a)
 
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
@@ -4813,10 +4817,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             return c, c_sf
 
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+        mutates_args=())
     def cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -8278,7 +8281,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_row_states"
         _buf_prefix = "sp_mcta_"
         _kernel_class = SinglePassMultiCTARadixTopKKernel
@@ -8484,20 +8487,23 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compiled_kernel = cls.kernel_cache[key]
             reserve = torch.cuda.is_current_stream_capturing()
 
-            # Allocate row_states once with num_sms rows — large enough for
-            # any ctas_per_group config because group_id < num_groups
-            # <= num_sms // ctas_per_group <= num_sms.  The kernel resets
-            # the slots it used at end-of-kernel, so the buffer stays clean
-            # across calls without re-zeroing (FlashInfer pattern).
-            # extra buffer: 148 * 770 * 4 bytes = 452960 bytes = 440 KB
+            # Size row_states for num_sms rows — large enough for any
+            # ctas_per_group config because group_id < num_groups
+            # <= num_sms // ctas_per_group <= num_sms (148 * 770 * 4 bytes
+            # ~= 440 KB). The kernel resets the slots it used at end-of-kernel,
+            # so each underlying storage only needs zeroing before its first
+            # launch. A zero recorded during CUDA graph capture executes only
+            # on replay, so only an eager zero marks the storage initialized.
             buf_name = cls._row_states_buffer_name
             row_states = cls.buffers.get_buffer([num_sms, cls._state_size],
                                                 torch.int32,
                                                 buffer_name=buf_name,
                                                 reserve_buffer=reserve)
-            if not cls._row_states_initialized:
+            row_states_storage = row_states.untyped_storage()
+            if row_states_storage not in cls._initialized_row_states_storages:
                 row_states.zero_()
-                cls._row_states_initialized = True
+                if not reserve:
+                    cls._initialized_row_states_storages.add(row_states_storage)
 
             # Allocate outputs
             if output_indices is not None:
@@ -8541,7 +8547,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         """
         kernel_cache = dict()
         buffers = get_memory_buffers()
-        _row_states_initialized = False
+        _initialized_row_states_storages: weakref.WeakSet = weakref.WeakSet()
         _row_states_buffer_name = "sp_mcta_cluster_row_states"
         _buf_prefix = "sp_mcta_cluster_"
         _kernel_class = SinglePassMultiCTARadixTopKClusterKernel
@@ -10860,7 +10866,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              c_tensor.data_ptr(),
                              cute.AddressSpace.gmem,
                              assumed_align=16)
-            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            stream = _current_cu_stream(a_tensor)
 
             cache_key = (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn,
                          raster_along, swizzle_size)
@@ -10909,9 +10915,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         assert output.stride(2) == 1, "output N dim must be contiguous"
 
     # a/b: bf16, output: fp8 e4m3 (scale 1.0), possibly a strided column slice
-    @torch.library.custom_op("trtllm::cute_dsl_bf16_bmm_fp8out_blackwell",
-                             mutates_args=("output", ),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_bf16_bmm_fp8out_blackwell",
+                    mutates_args=("output", ))
     def cute_dsl_bf16_bmm_fp8out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,

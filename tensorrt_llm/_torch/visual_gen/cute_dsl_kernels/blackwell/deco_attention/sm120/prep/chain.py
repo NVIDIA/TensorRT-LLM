@@ -14,7 +14,8 @@
 # limitations under the License.
 """Host side that the preparation chains of the sm_120 kernels share: compile, launch sizes, scratch and the call.
 
-The chain of a kernel package is its host function (<kernel package>/prep.py): basis launch, V pass, Q'/K' pass, encode.
+The chain of a kernel package is its host function (<kernel package>/prep.py): hot tile, basis launch, Q'/K' pass,
+V pass, encode, K swap.
 """
 
 import inspect
@@ -27,12 +28,31 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
-from ...constants import HEAD_DIM, QK_CHANNELS, TRANSFORM_BYTES, key_tiles
-from ...inputs import Compensation, hadamard
+from ...common.hot_tile import (
+    Hot,
+    HotShape,
+    hot_addrs,
+    hot_call,
+    hot_sizes,
+    launch_k_swap,
+    launch_q_mean,
+    launch_score,
+    launch_select,
+)
+from ...common.mem import gptr
+from ...constants import (
+    HEAD_DIM,
+    QK_CHANNELS,
+    QK_ROW_BYTES,
+    QK_SCALE_ATOMS,
+    TRANSFORM_BYTES,
+    key_tiles,
+)
+from ...inputs import Compensation, hadamard, sample_rows
 from ...runtime import Basis, Layout, compiled, current_stream, num_sms, token_pitches
 from .basis import EIG_THREADS, basis_plan
 from .encode import ENCODE_THREADS, encode_kernel
-from .qk_pass import QK_THREADS, TILE_SCALES, qk_kernel
+from .qk_pass import QK_THREADS, SCORE_GROUPS, TILE_SCALES, qk_kernel
 
 # the buffers of a stored basis (scratch): that of the Q-residual term, which is the one basis of bases "shared", and
 # that of the K-residual term
@@ -66,9 +86,24 @@ def _compile(
     separate: bool,
     with_grams: bool,
     qk_smoothing: bool,
+    head_groups: int,
+    hot: bool,
 ) -> Callable:
-    """Return the host function of a chain compiled for one key, kept in the cache of its kernel package."""
-    key = (device.index, fused, with_lens, rank, separate, with_grams, qk_smoothing)
+    """Return the host function of a chain compiled for one key, kept in the cache of its kernel package.
+
+    head_groups: the Q heads per K/V head. hot: whether the call has a hot tile.
+    """
+    key = (
+        device.index,
+        fused,
+        with_lens,
+        rank,
+        separate,
+        with_grams,
+        qk_smoothing,
+        head_groups,
+        hot,
+    )
 
     def make() -> tuple:
         args = [
@@ -76,16 +111,28 @@ def _compile(
             for p in inspect.signature(host).parameters.values()
             if p.annotation in (Int64, Int32, Float32)
         ]
-        switches = (fused, with_lens, rank, separate, with_grams, qk_smoothing)
+        switches = (fused, with_lens, rank, separate, with_grams, qk_smoothing, head_groups, hot)
         return host, *args, cute.runtime.make_fake_stream(), *switches
 
     return compiled(cache, key, make)
 
 
+def _tensor(p: Int64) -> cute.Tensor:
+    """Return a tensor at the global address p, for a kernel that reads only its address."""
+    return cute.make_tensor(gptr(Int32, p, 16), cute.make_layout(1))
+
+
 def make_host(
-    basis_kernel, v_kernel, v_threads: int, n_vout: int, k_image=(0, 0, None)
+    basis_kernel, v_kernel, v_threads: int, n_vout: int, k_image=(0, 0, None), v_fix_kernel=None
 ) -> Callable:
-    """Return the host function of the chain of a kernel package."""
+    """Return the host function of the chain of a kernel package.
+
+    * Every launch takes the shape at run time: SQ tokens and T 128-token tiles of q, SK and TK of k and v.
+    * HEAD_GROUPS: the Q heads per K/V head. k and v hold H / HEAD_GROUPS heads, and the basis launch, the V pass
+      and the Q'/K' pass read their head h // HEAD_GROUPS for head h of q. Every operand keeps H heads.
+    * HOT: the call has a hot tile (common/hot_tile.py). With the V pass as its own launch and at most SCORE_GROUPS
+      Q heads per K/V head, the Q'/K' pass scores the keys and v_fix_kernel rescans the V tiles with moved keys.
+    """
 
     @cute.jit
     def _host(
@@ -114,8 +161,11 @@ def make_host(
         tr_p: Int64,
         k_mean_p: Int64,
         lens_p: Int64,
+        hot_p: Int64,
+        score_rows_p: Int64,
         B: Int32,
-        S: Int32,
+        SQ: Int32,
+        SK: Int32,
         H: Int32,
         QP: Int32,
         KP: Int32,
@@ -123,6 +173,7 @@ def make_host(
         NQ: Int32,
         NK: Int32,
         T: Int32,
+        TK: Int32,
         msl: Int32,
         neig: Int32,
         nspare: Int32,
@@ -134,6 +185,10 @@ def make_host(
         rows_mode: Int32,
         weight_q: Float32,
         weight_k: Float32,
+        nscore: Int32,
+        score_chunks: Int32,
+        spans: Int32,
+        span: Int32,
         stream: cuda.CUstream,
         FUSED: cutlass.Constexpr,
         LENS: cutlass.Constexpr,
@@ -141,6 +196,8 @@ def make_host(
         SEPARATE: cutlass.Constexpr,
         WITH_GRAMS: cutlass.Constexpr,
         QK_SMOOTHING: cutlass.Constexpr,
+        HEAD_GROUPS: cutlass.Constexpr,
+        HOT: cutlass.Constexpr,
     ):
         # LENS: the kernels read the lengths at lens_p in place and take the rows mode; otherwise both are None
         lens_p = lens_p if cutlass.const_expr(LENS) else None
@@ -152,6 +209,20 @@ def make_host(
             grams = (grams_p, grams_p + Int64(BH) * (HEAD_DIM * HEAD_DIM * 4))
         vout = (vo0_p, vo1_p, vo2_p, vo3_p)[:n_vout]
         k_codes, k_scales, k_pitch = k_image
+        # late select: the Q'/K' pass scores the keys
+        late = HOT and not FUSED and HEAD_GROUPS <= SCORE_GROUPS
+        # the V readers of a kernel package with a hot tile take the addresses of perm and moved
+        hot, v_hot = None, {}
+        if cutlass.const_expr(HOT):
+            hot = hot_addrs(hot_p, B, H, SK)
+            v_hot = {"hot": (hot.perm, hot.moved)}
+            # the hot tile kernels take their buffers as tensors
+            tensors = Hot(*(_tensor(p) for p in hot[:7]), None)
+            shape = HotShape(B, H, SK, HEAD_GROUPS)
+            launch_q_mean(tensors, shape, _tensor(q_p), SQ, QP, score_rows_p, nscore, stream)
+        if cutlass.const_expr(HOT and not late):
+            launch_score(tensors, shape, _tensor(k_p), KP, score_chunks, stream)
+            launch_select(tensors, shape, spans, span, stream)
         basis_kernel(
             q_p,
             k_p,
@@ -163,12 +234,13 @@ def make_host(
             done_p,
             *vout,
             B,
-            S,
+            SQ,
+            SK,
             H,
             QP,
             KP,
             VP,
-            T,
+            TK,
             BH,
             nspare,
             rows_q_p,
@@ -187,11 +259,9 @@ def make_host(
             qk_smoothing=QK_SMOOTHING,
             tr_p=tr_p,
             k_mean_p=k_mean_p,
+            head_groups=HEAD_GROUPS,
+            **({"vtiles": hot.vtiles} if cutlass.const_expr(late) else v_hot),
         ).launch(grid=(neig + nspare, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
-        if cutlass.const_expr(not FUSED):
-            v_kernel(v_p, vmax_p, *vout, S, H, VP, T, nspare, nv_items, nv_cta, lens_p).launch(
-                grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream
-            )
         qk_kernel(
             q_p,
             k_p,
@@ -203,11 +273,13 @@ def make_host(
             prov_p,
             gmax_p,
             B,
-            S,
+            SQ,
+            SK,
             H,
             QP,
             KP,
             T,
+            TK,
             nqk_items,
             nqk_cta,
             lens_p,
@@ -216,7 +288,30 @@ def make_host(
             separate=SEPARATE,
             qk_smoothing=QK_SMOOTHING,
             tr_p=tr_p,
+            head_groups=HEAD_GROUPS,
+            hot_score=(hot.q_sum, hot.score) if cutlass.const_expr(late) else None,
         ).launch(grid=(nqk_cta, 1, 1), block=(QK_THREADS, 1, 1), stream=stream)
+        if cutlass.const_expr(late):
+            launch_select(tensors, shape, spans, span, stream)
+            v_fix_kernel(
+                v_p, vmax_p, hot.vtiles, B, SK, H, VP, nspare, head_groups=HEAD_GROUPS, **v_hot
+            ).launch(grid=(2 * nqk_cta, 1, 1), block=(EIG_THREADS, 1, 1), stream=stream)
+        if cutlass.const_expr(not FUSED):
+            v_kernel(
+                v_p,
+                vmax_p,
+                *vout,
+                SK,
+                H,
+                VP,
+                TK,
+                nspare,
+                nv_items,
+                nv_cta,
+                lens_p,
+                head_groups=HEAD_GROUPS,
+                **v_hot,
+            ).launch(grid=(nv_cta, 1, 1), block=(v_threads, 1, 1), stream=stream)
         encode_kernel(
             prov_p,
             gmax_p,
@@ -226,12 +321,16 @@ def make_host(
             B,
             H,
             T,
+            TK,
             nqk_cta,
             msl,
             nenc_cta,
             tile_pitch=k_pitch,
             rank=RANK,
         ).launch(grid=(nenc_cta, 1, 1), block=(ENCODE_THREADS, 1, 1), stream=stream)
+        if cutlass.const_expr(HOT):
+            k4, k_sf = _tensor(k4_p), _tensor(ksf_p)
+            launch_k_swap(tensors, shape, k4, k_sf, TK, QK_ROW_BYTES, QK_SCALE_ATOMS, stream)
 
     return _host
 
@@ -251,7 +350,8 @@ class Grids(NamedTuple):
 
 def _grids(
     B: int,
-    S: int,
+    SQ: int,
+    SK: int,
     H: int,
     nsm: int,
     rank: tuple[int, int],
@@ -260,23 +360,24 @@ def _grids(
 ) -> Grids:
     """Return the form and the launch sizes of a chain at a shape on a device of nsm SMs."""
     BH = B * H
-    T = key_tiles(S)
+    T, TK = key_tiles(SQ), key_tiles(SK)
     neig = basis_plan(rank, separate, qk_smoothing)[0] * BH
     fused = 4 * neig <= nsm and nsm - neig >= 16
     nspare = nsm - neig if fused else max(nsm - min(neig, BH), 16)
-    nqk_items = 2 * BH * T
+    nqk_items = BH * (T + TK)
     nqk_cta = min(nqk_items, nsm)
-    nv_items = BH * T
+    nv_items = BH * TK
     nv_cta = min(nv_items, 2 * nsm)
     nenc_cta = min(
-        max((2 * BH * T * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 1), 8 * nsm
+        max((nqk_items * QK_CHANNELS + ENCODE_THREADS - 1) // ENCODE_THREADS, 1), 8 * nsm
     )
     return Grids(neig, fused, nspare, nqk_items, nqk_cta, nv_items, nv_cta, nenc_cta)
 
 
 def scratch(
     B: int,
-    S: int,
+    SQ: int,
+    SK: int,
     H: int,
     nsm: int,
     rank: tuple[int, int],
@@ -285,8 +386,7 @@ def scratch(
 ) -> Layout:
     """Return the scratch of a chain at this shape on a device of nsm SMs, name -> (dtype, shape)."""
     separate = bases == "separate"
-    grids = _grids(B, S, H, nsm, rank, separate, qk_smoothing)
-    BH, T = B * H, key_tiles(S)
+    grids = _grids(B, SQ, SK, H, nsm, rank, separate, qk_smoothing)
     out: Layout = {
         **{
             name: (torch.float32, (B, H, rows, HEAD_DIM))
@@ -294,7 +394,7 @@ def scratch(
         },
         "vmax": (torch.float32, (grids.nspare,)),
         "gmax": (torch.float32, (grids.nqk_cta * 8,)),
-        "prov": (torch.bfloat16, (2 * BH * T * TILE_SCALES,)),
+        "prov": (torch.bfloat16, (grids.nqk_items * TILE_SCALES,)),
         "done": (torch.int32, (4,)),
     }
     if qk_smoothing:
@@ -314,15 +414,23 @@ def run(
     lens: torch.Tensor | None,
     comp: Compensation,
 ) -> None:
-    """Run the launches of a chain on the current stream: raw BF16 q, k, v [B, S, H, 128] into the call's buffers."""
-    B, S, H, _ = q.shape
-    T = key_tiles(S)
+    """Run the launches of a chain on the current stream: raw BF16 q [B, SQ, H, 128] and k, v [B, SK, Hkv, 128] into
+    the call's buffers. H is a multiple of Hkv: the chain compiles for H / Hkv Q heads per K/V head."""
+    B, SQ, H, _ = q.shape
+    SK = k.shape[1]
     dev = q.device
     nsm = num_sms(dev)
     separate = comp.bases == "separate"
     qk_smoothing = comp.qk_smoothing
-    grids = _grids(B, S, H, nsm, comp.rank, separate, qk_smoothing)
+    grids = _grids(B, SQ, SK, H, nsm, comp.rank, separate, qk_smoothing)
     with_grams = comp.grams is not None
+    # only the layout of a kernel package with a hot tile holds its buffer
+    hot = "hot" in buffers and hot_call(lens, B, H, k.shape[2], SK)
+    nscore, score_rows_addr, score_chunks, spans, span = 0, 0, 1, 1, 0
+    if hot:
+        score_rows = sample_rows(SQ, dev, comp.rank)
+        nscore, score_rows_addr = score_rows.shape[0], score_rows.data_ptr()
+        score_chunks, spans, span = hot_sizes(B, k.shape[2], SK, nsm)
     fn = _compile(
         host,
         cache,
@@ -333,6 +441,8 @@ def run(
         separate,
         with_grams,
         qk_smoothing,
+        H // k.shape[2],
+        hot,
     )
     neig, rows, ut = grids.neig, (comp.rows_q, comp.rows_k), basis(buffers, comp.bases)
     if comp.basis is not None:
@@ -353,12 +463,16 @@ def run(
         tr_addr,
         km_addr,
         lens.data_ptr() if lens is not None else 0,
+        buffers["hot"].data_ptr() if hot else 0,
+        score_rows_addr,
         B,
-        S,
+        SQ,
+        SK,
         H,
         *token_pitches(q, k, v),
         *(r.shape[-1] if r is not None else 0 for r in rows),
-        T,
+        key_tiles(SQ),
+        key_tiles(SK),
         min_score_log2,
         neig,
         grids.nspare,
@@ -374,5 +488,9 @@ def run(
         # bases "separate" each take one Gram matrix alone)
         2.0 * comp.gram_weight,
         2.0 - 2.0 * comp.gram_weight,
+        nscore,
+        score_chunks,
+        spans,
+        span,
         current_stream(dev),
     )

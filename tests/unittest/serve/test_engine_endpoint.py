@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -14,10 +15,14 @@ import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from unittest.mock import Mock
 
 import httpx
 import pytest
 from click.testing import CliRunner
+from fastapi import Request
+from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
+from test_common.serve.fakes import FakeLLM, ScriptedOutput, ScriptedRequestOutput
 
 import tensorrt_llm
 from tensorrt_llm.commands import serve as serve_mod
@@ -35,6 +40,54 @@ from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_h
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.mark.parametrize(
+    ("openengine", "option", "use_override"),
+    [
+        (False, "kv_connector_config", False),
+        (True, "kv_connector_config", False),
+        (False, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", True),
+    ],
+)
+def test_remote_frontend_rejects_local_kv_config_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    openengine: bool,
+    option: str,
+    use_override: bool,
+) -> None:
+    """Reject engine-only settings before either frontend can wait for a connection."""
+    config = tmp_path / "frontend.yaml"
+    args = [str(tmp_path), "--config", str(config)]
+    launch = Mock()
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    if openengine:
+        from tensorrt_llm.grpc.openengine import server as oe_server
+
+        monkeypatch.setattr(oe_server, "launch_server", launch)
+        args.extend(["--grpc", "--grpc-protocol", "openengine"])
+    else:
+        monkeypatch.setattr(serve_mod, "launch_server", launch)
+    if option == "kv_connector_config":
+        config.write_text("kv_connector_config: {connector: mooncake-store}\n", encoding="utf-8")
+    else:
+        config.write_text(
+            "kv_cache_config:\n  kv_events_config:\n    enable_kv_cache_events: true\n",
+            encoding="utf-8",
+        )
+        if use_override:
+            # A nested override turns the validated KvCacheConfig back into a mapping.
+            args.extend(["--set", "kv_cache_config.kv_events_config.hwm=100"])
+    result = CliRunner().invoke(
+        serve_mod.serve, args, env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"}
+    )
+    assert result.exit_code == 2, result.exception or result.output
+    assert "TLLM_ENGINE_ENDPOINT does not support" in result.output
+    assert option in result.output
+    launch.assert_not_called()
 
 
 def test_serve_env_endpoint_validation_and_dispatch(
@@ -368,6 +421,7 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
         "cancelled_reasons": [],
         "logit_bias_counts": [],
         "prompt_logprobs_requested": [],
+        "has_conversation_id": [],
     }
 
     def _atomic_write_text(path: Path, text: str) -> None:
@@ -379,13 +433,14 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
         _atomic_write_text(state_file, json.dumps(STATE))
 
     def _build_capabilities():
-        return pb.capabilities_pb2.Capabilities(
+        caps = pb.capabilities_pb2.Capabilities(
             model=pb.capabilities_pb2.ModelCapabilities(
                 engine_name="external-custom-engine",
                 engine_build="0.1",
                 vocab_size=32,
                 max_seq_len=1024,
-                max_num_tokens=1024,
+                max_num_tokens=64,
+                chunked_prefill=False,
                 max_batch_size=16,
                 eos_token_ids=[2],
                 bos_token_id=1,
@@ -422,7 +477,13 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
             ),
             guided=pb.capabilities_pb2.GuidedDecodingCapabilities(kinds=[]),
             metrics=pb.capabilities_pb2.MetricsCapabilities(perf=True, iteration_stats=True),
+            tokenizer=pb.capabilities_pb2.TokenizerFingerprint(
+                vocab_size=32,
+                eos_token_ids=list(json.loads(sys.argv[5])) or [2],
+                bos_token_id=1,
+            ),
         )
+        return caps
 
     def _make_limits():
         return pb.session_pb2.SessionLimits(
@@ -581,6 +642,9 @@ _STANDALONE_CUSTOM_ENGINE_SCRIPT = textwrap.dedent(
                         for idx, req in enumerate(msg.submit_batch.requests):
                             h = int(req.handle)
                             STATE["submitted_handles"].append(h)
+                            STATE["has_conversation_id"].append(
+                                req.sched.HasField("conversation_id")
+                            )
                             STATE["logit_bias_counts"].append(
                                 len(req.sampling.logit_bias) if req.HasField("sampling") else 0
                             )
@@ -790,7 +854,7 @@ def _make_minimal_model_dir(model_dir: Path) -> Path:
 
 @contextmanager
 def _spawn_external_custom_engine_proc(
-    tmp_path: Path, *, name_prefix: str = "engine"
+    tmp_path: Path, *, name_prefix: str = "engine", tokenizer_eos: tuple[int, ...] = ()
 ) -> Iterator[tuple[str, Path, subprocess.Popen[str]]]:
     script_path = tmp_path / f"external_custom_{name_prefix}.py"
     port_file = tmp_path / f"{name_prefix}.port"
@@ -806,6 +870,7 @@ def _spawn_external_custom_engine_proc(
             str(port_file),
             str(state_file),
             installed_pkg_root,
+            json.dumps(tokenizer_eos),
         ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -956,9 +1021,10 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     state_after_echo = json.loads(state_file.read_text(encoding="utf-8"))
                     assert state_after_echo["prompt_logprobs_requested"][-1] is False
 
-                    # 3. Non-streaming /v1/chat/completions
+                    # This engine does not advertise sched.conversation_id.
                     r_chat = await client.post(
                         "/v1/chat/completions",
+                        headers={"X-Session-ID": "sess-1"},
                         json={
                             "model": "external-custom-engine-v1",
                             "messages": [{"role": "user", "content": "hi"}],
@@ -968,6 +1034,25 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     )
                     assert r_chat.status_code == 200, r_chat.text
                     assert r_chat.json()["choices"][0]["message"]["content"] == "Hello world"
+                    state_after_chat = json.loads(state_file.read_text(encoding="utf-8"))
+                    assert state_after_chat["has_conversation_id"][-1] is False
+
+                    # Exceed only the prefill limit. Its message does not match the
+                    # legacy context-length pattern, so this requires the engine error code.
+                    for stream in (False, True):
+                        too_long = await client.post(
+                            "/v1/chat/completions",
+                            json={
+                                "model": "external-custom-engine-v1",
+                                "messages": [{"role": "user", "content": "hi"}],
+                                "prompt_token_ids": [21] * 65,
+                                "max_tokens": 1,
+                                "stream": stream,
+                            },
+                        )
+                        assert too_long.status_code == 400, too_long.text
+                        assert "without chunked_prefill" in too_long.json()["message"]
+                        assert too_long.json()["code"] == "context_length_exceeded"
 
                     # 4. Streaming /v1/chat/completions SSE
                     streamed: list[str] = []
@@ -1103,26 +1188,36 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                         await asyncio.sleep(0.05)
                     assert cancelled, "Expected CancelBatch handle on external engine"
 
-                    # 7b. Unsupported control endpoints return HTTP 501; /memory_report keeps auth dep
+                    # 7b. Unsupported control endpoints return HTTP 501; auth-protected routes keep auth dep
+                    r_501 = await client.get("/v1/data_transceiver_state")
+                    assert r_501.status_code == 501, (
+                        "GET",
+                        "/v1/data_transceiver_state",
+                        r_501.status_code,
+                        r_501.text,
+                    )
                     for method, path in (
-                        ("GET", "/v1/data_transceiver_state"),
+                        ("GET", "/memory_report"),
                         ("POST", "/start_profile"),
                         ("POST", "/stop_profile"),
                     ):
-                        r_501 = await client.request(method, path)
-                        assert r_501.status_code == 501, (
+                        r_unauth = await client.request(method, path)
+                        assert r_unauth.status_code == 401, (
                             method,
                             path,
-                            r_501.status_code,
-                            r_501.text,
+                            r_unauth.status_code,
+                            r_unauth.text,
                         )
-                    r_mem_unauth = await client.get("/memory_report")
-                    assert r_mem_unauth.status_code == 401, r_mem_unauth.text
-                    auth_headers = build_runtime_control_auth_headers(
-                        runtime_control_key, "GET", "/memory_report", b""
-                    )
-                    r_mem_auth = await client.get("/memory_report", headers=auth_headers)
-                    assert r_mem_auth.status_code == 501, r_mem_auth.text
+                        auth_headers = build_runtime_control_auth_headers(
+                            runtime_control_key, method, path, b""
+                        )
+                        r_auth = await client.request(method, path, headers=auth_headers)
+                        assert r_auth.status_code == 501, (
+                            method,
+                            path,
+                            r_auth.status_code,
+                            r_auth.text,
+                        )
 
                     # 8. /server_info reflects live session disconnected state and /health flips to 503
                     assert proxy._session is not None
@@ -1138,6 +1233,82 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                     _teardown_openai_server(server)
 
         asyncio.run(_run_e2e())
+
+
+@pytest.mark.parametrize("model_type", ["llama", "gpt_oss"])
+def test_chat_validation_error_status(serve_env: ServeTestEnv, model_type: str) -> None:
+    """Both chat handlers preserve engine status and ordinary ValueError semantics."""
+    server = serve_env.build_openai_server(AggConfig(model_type=model_type))
+    assert server.use_harmony == (model_type == "gpt_oss")
+    if server.use_harmony:
+        adapter = Mock(spec=openai_server_mod.HarmonyAdapter)
+        adapter.get_stop_tokens.return_value = [1]
+        server.harmony_adapter = adapter
+
+    generator = server.generator
+    assert isinstance(generator, FakeLLM)
+    client = serve_env.client(server.app, lifespan=False)
+    body = {
+        "model": "fake-model",
+        "messages": [{"role": "user", "content": "hi"}],
+        "prompt_token_ids": [5],
+    }
+    conflict = errors_mod.EngineValidationError(
+        "duplicate", code=pb.common_pb2.ERROR_CODE_ALREADY_EXISTS
+    )
+    generator.script(
+        ScriptedOutput(raise_on_call=conflict),
+        ScriptedOutput(raise_on_call=ValueError("invalid input")),
+    )
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 409, response.text
+    assert response.json()["type"] == "ConflictError"
+    response = client.post("/v1/chat/completions", json=body)
+    assert response.status_code == 400, response.text
+    assert response.json()["type"] == "BadRequestError"
+    assert response.json()["message"] == "invalid input"
+
+
+def test_completion_aborts_submitted_prompts(
+    serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Rejecting a later prompt aborts earlier requests and stops their disconnect checks."""
+    server = serve_env.build_openai_server(AggConfig())
+    generator = server.generator
+    assert isinstance(generator, FakeLLM)
+    rejection = errors_mod.EngineValidationError(
+        "too long", code=pb.common_pb2.ERROR_CODE_CONTEXT_TOO_LONG
+    )
+    generator.script(ScriptedOutput(), ScriptedOutput(), ScriptedOutput(raise_on_call=rejection))
+    watchers: list[asyncio.Task[object]] = []
+
+    async def _watch(_request: Request, _promise: ScriptedRequestOutput) -> None:
+        task = asyncio.current_task()
+        assert task is not None
+        watchers.append(task)
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(server, "await_disconnected", _watch)
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=server.app), base_url="http://testserver"
+        ) as client:
+            response = await client.post(
+                "/v1/completions",
+                json={"model": "fake-model", "prompt": ["ok1", "ok2", "too_long"]},
+            )
+            assert response.status_code == 400, response.text
+            assert response.json()["code"] == "context_length_exceeded"
+            first, second, rejected = generator.generate_calls
+            assert rejected.result is None
+            for call in (first, second):
+                assert call.result is not None and call.result.aborted()
+            assert len(watchers) == 2
+            await asyncio.wait(watchers, timeout=2.0)
+            assert all(task.cancelled() for task in watchers)
+
+    asyncio.run(_run())
 
 
 def test_public_error_policy_basics() -> None:
@@ -1182,6 +1353,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
         GenerationRequest,
         PostprocWorkerConfig,
     )
+    from tensorrt_llm.llmapi.engine_client.grpc.capabilities import LocalTokenizerFingerprint
     from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineUnsupportedError
     from tensorrt_llm.llmapi.engine_client.grpc_proxy import GenerationExecutorGrpcProxy
     from tensorrt_llm.llmapi.llm import RequestOutput
@@ -1189,6 +1361,21 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
 
     tok = _SimpleChatTokenizer()
 
+    compute_fp = GenerationExecutorGrpcProxy._compute_local_tokenizer_fingerprint
+    checked_threads: list[bool] = []
+
+    def _check_thread(
+        client: GenerationExecutorGrpcProxy,
+    ) -> LocalTokenizerFingerprint | None:
+        from threading import current_thread
+
+        assert current_thread() is not client._thread
+        checked_threads.append(True)
+        return compute_fp(client)
+
+    monkeypatch.setattr(
+        GenerationExecutorGrpcProxy, "_compute_local_tokenizer_fingerprint", _check_thread
+    )
     with _spawn_external_custom_engine(tmp_path) as (endpoint, state_file):
         # Verify GenerationExecutor.create() dispatches on TLLM_ENGINE_ENDPOINT and rejects
         # postproc workers.
@@ -1204,6 +1391,7 @@ def test_grpc_proxy_e2e_against_external_custom_engine(
             is_llm_executor=True,
         )
         assert isinstance(created, GenerationExecutorGrpcProxy)
+        assert checked_threads == [True]
         created.shutdown()
         monkeypatch.delenv("TLLM_ENGINE_ENDPOINT", raising=False)
 
@@ -1495,7 +1683,13 @@ def test_llm_construction_via_env_endpoint_on_cpu(
         encoding="utf-8",
     )
 
-    with _spawn_external_custom_engine(tmp_path) as (endpoint, _state_file):
+    # An unresolved tokenizer source leaves the loaded generation config as the only
+    # local source of the second EOS in the engine fingerprint.
+    monkeypatch.setattr(_SimpleChatTokenizer, "name_or_path", str(tmp_path / "missing_tokenizer"))
+    (model_dir / "generation_config.json").write_text(
+        json.dumps({"eos_token_id": [2, 9]}), encoding="utf-8"
+    )
+    with _spawn_external_custom_engine_proc(tmp_path, tokenizer_eos=(2, 9)) as (endpoint, _, _proc):
         monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", endpoint)
         monkeypatch.setenv("TLLM_ENGINE_READY_TIMEOUT", "15")
         monkeypatch.setenv("TLLM_ENGINE_CONTROL_TIMEOUT", "5")
@@ -1520,6 +1714,9 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             assert llm._hf_model_config is not None
             assert llm._hf_model_config.architectures == ["UnregisteredCustomEngineForCausalLM"]
             assert isinstance(llm._executor, GenerationExecutorGrpcProxy)
+            assert not llm._executor._verify_tokenizer_files
+            fingerprint = llm._executor.capabilities.capabilities.tokenizer
+            assert list(fingerprint.eos_token_ids) == [2, 9]
             assert llm._check_health() is True
             output = llm.generate(
                 "hi",
@@ -1530,6 +1727,125 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             assert output.outputs[0].finish_reason == "stop"
         finally:
             llm.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("name", "process_value", "override_value"),
+    [
+        ("TLLM_ENGINE_ENDPOINT", "localhost:50051", "localhost:1234"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0", "1"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "1"),
+        ("TLLM_ENGINE_READY_TIMEOUT", None, "15"),
+        ("TLLM_ENGINE_CONTROL_TIMEOUT", "5", "2"),
+    ],
+)
+def test_llm_rejects_engine_overrides_before_mutating_env(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    process_value: str | None,
+    override_value: str,
+) -> None:
+    """Reject a conflicting option before applying any part of the mapping."""
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    monkeypatch.setenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0")
+    if process_value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, process_value)
+    monkeypatch.delenv("OTHER_SETTING", raising=False)
+    before = os.getenv(name)
+    with pytest.raises(ValueError, match=f"{name} .*env_overrides"):
+        LLM(model="org/model", env_overrides={"OTHER_SETTING": "x", name: override_value})
+    assert "OTHER_SETTING" not in os.environ
+    assert os.getenv(name) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "process_value", "override_value"),
+    [
+        ("TLLM_ENGINE_ENDPOINT", "localhost:50051", " localhost:50051 "),
+        ("TLLM_ENGINE_READY_TIMEOUT", "15", "15.0"),
+        ("TLLM_ENGINE_CONTROL_TIMEOUT", "5.0", "5"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "1", True),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "false", "0"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "0"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "false"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, False),
+    ],
+)
+def test_llm_accepts_matching_engine_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    name: str,
+    process_value: str | None,
+    override_value: object,
+) -> None:
+    """Accept overrides that repeat the active process setting semantically."""
+    from tensorrt_llm.llmapi.engine_client._endpoint_config import (
+        ENGINE_SERVER_INFO_DEBUG_ENV,
+        validate_engine_env_overrides,
+    )
+
+    connect = Mock(side_effect=RuntimeError("stop at connection"))
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    if process_value is None:
+        # Register an undo entry before deleting so LLM(env_overrides=...) does not leak into os.environ.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, process_value)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.utils.download_hf_partial", Mock(side_effect=OSError("offline"))
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.llm_args.tokenizer_factory", Mock(return_value=_WrappedChatTokenizer())
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy", connect
+    )
+    with pytest.raises(RuntimeError, match="stop at connection"):
+        LLM(model=str(_make_minimal_model_dir(tmp_path)), env_overrides={name: override_value})
+    assert connect.call_count == 1
+    if name == ENGINE_SERVER_INFO_DEBUG_ENV and process_value is None:
+        # Local-engine startup (no TLLM_ENGINE_ENDPOINT) must also accept a falsy debug override.
+        validate_engine_env_overrides({name: override_value}, process_endpoint=None, environ={})
+
+
+@pytest.mark.parametrize("simulate_missing_httpx", [True, False])
+def test_llm_does_not_retry_failed_tokenizer_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    simulate_missing_httpx: bool,
+) -> None:
+    """The executor must use the in-memory fingerprint after a failed metadata lookup."""
+    from huggingface_hub.errors import HfHubHTTPError
+
+    class _FakeHubHTTPError(HfHubHTTPError):
+        def __init__(self) -> None:
+            Exception.__init__(self, "hub unavailable")
+
+    if simulate_missing_httpx:
+        monkeypatch.setitem(sys.modules, "httpx", None)
+        download_exc: Exception = _FakeHubHTTPError()
+    else:
+        download_exc = httpx.ConnectError("transport offline")
+    download = Mock(side_effect=download_exc)
+    connect = Mock(side_effect=RuntimeError("stop at connection"))
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.download_hf_partial", download)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.llm_args.tokenizer_factory", Mock(return_value=_WrappedChatTokenizer())
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy", connect
+    )
+    with pytest.raises(RuntimeError, match="stop at connection"):
+        LLM(model=str(_make_minimal_model_dir(tmp_path)), tokenizer="org/separate")
+    download.assert_called_once()
+    assert download.call_args.args == ("org/separate",)
+    connect.assert_called_once()
+    assert connect.call_args.kwargs["tokenizer_dir"] is None
+    assert connect.call_args.kwargs["verify_tokenizer_files"] is False
 
 
 def test_llm_rejects_malformed_env_endpoint_before_downloads(
@@ -1799,8 +2115,6 @@ def test_external_engine_status_mapping_context_length_and_engine_lost_signal(
     # Verify _iteration_stats_collector_loop uses a positive polling timeout on timer wakeups
     # for external gRPC engines (so GetLoad / GetIterationStats fallback runs when session pushes
     # are unavailable), while preserving 0-timeout timer polling for local executors.
-    from test_common.serve.app_factory import AggConfig, isolated_serve_env
-
     async def _check_collector_timer_poll(external: bool) -> list[float]:
         poll_timeouts: list[float] = []
         recorded: list[dict[str, object]] = []
@@ -1915,6 +2229,11 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
     assert download_calls == [("org/separate-tokenizer", None)]
     assert factory_inputs == [tok_snap_dir]
 
+    download_calls.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(model="org/model", revision="pinned", tokenizer="org/model/")
+    assert download_calls == [("org/model", "pinned")]
+
     # 3. tokenizer=None + explicit tokenizer_revision resolves model repo at tokenizer_revision.
     download_calls.clear()
     factory_inputs.clear()
@@ -1995,9 +2314,9 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prometheus request metrics populate via frontend steady clock when engine omits metrics.perf."""
-    import queue as stdlib_queue
-    import threading
     from datetime import timedelta
+
+    from test_common.engine_client import make_stub_proxy
 
     from tensorrt_llm.contracts.engine.v1 import wire_codec
     from tensorrt_llm.executor import GenerationRequest, GenerationResult
@@ -2005,23 +2324,7 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     from tensorrt_llm.metrics.collector import FINISH_REASON_LABEL
     from tensorrt_llm.metrics.enums import MetricNames
 
-    proxy = object.__new__(GenerationExecutorGrpcProxy)
-    proxy._error_queue = stdlib_queue.Queue()
-    proxy._results = {}
-    proxy._results_lock = threading.Lock()
-    proxy._client_to_handle = {}
-    proxy._handle_to_client = {}
-    proxy._client_session_gen = {}
-    proxy._stop_entries_by_client = {}
-    proxy._frag_states = {}
-    proxy._wire_decode_logged_handles = set()
-    proxy._session_gen = 1
-    proxy._session = None
-    proxy._llm_args = None
-    proxy._max_queued_responses = 64
-    proxy._loop = None
-    proxy._thread = None
-    proxy.endpoint = "127.0.0.1:50051"
+    proxy = make_stub_proxy(endpoint="127.0.0.1:50051", max_queued_responses=64)
 
     clock_ticks = iter([100.25, 100.75])
     monkeypatch.setattr(
@@ -2091,3 +2394,53 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     assert metrics[MetricNames.TTFT] == pytest.approx(0.25)
     assert metrics[MetricNames.E2E] == pytest.approx(0.75)
     assert metrics[MetricNames.TPOT] == pytest.approx(0.5)
+
+
+def test_remote_engine_rejects_disagg_cluster_config(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Reject a YAML cluster before the CLI starts a remote engine frontend."""
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", Mock(return_value=False))
+    launch = Mock()
+    monkeypatch.setattr(serve_mod, "launch_server", launch)
+    config = tmp_path / "cluster.yaml"
+    config.write_text("disagg_cluster:\n  cluster_uri: etcd://localhost:2379\n", encoding="utf-8")
+    result = CliRunner().invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(config)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert result.exit_code == 2, result.output
+    assert "TLLM_ENGINE_ENDPOINT serves aggregated requests only" in result.output
+    launch.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "mm_encoder_only,post_processor_hook,option",
+    [(True, None, "mm_encoder_only=True"), (False, "my.mod:hook", "post_processor_hook")],
+)
+def test_llm_rejects_remote_options_before_downloads_or_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    mm_encoder_only: bool,
+    post_processor_hook: str | None,
+    option: str,
+) -> None:
+    """Reject local-only options before fetching a tokenizer or opening a gRPC channel."""
+    from tensorrt_llm.executor import GenerationExecutor
+    from tensorrt_llm.llmapi import utils as llmapi_utils
+
+    def _unexpected_call(*args: object, **kwargs: object) -> None:
+        pytest.fail("Unexpected download or executor creation")
+
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "127.0.0.1:50051")
+    monkeypatch.setattr(llmapi_utils, "download_hf_partial", _unexpected_call)
+    monkeypatch.setattr(GenerationExecutor, "create", _unexpected_call)
+    with pytest.raises(ValueError, match=f"{option} is not supported with TLLM_ENGINE_ENDPOINT"):
+        LLM(
+            model=str(tmp_path),
+            tokenizer="org/remote-tokenizer",
+            mm_encoder_only=mm_encoder_only,
+            post_processor_hook=post_processor_hook,
+        )

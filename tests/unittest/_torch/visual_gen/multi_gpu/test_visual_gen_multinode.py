@@ -6,6 +6,7 @@
 All tests run without GPU — CUDA/dist operations are mocked out.
 """
 
+import os
 import threading
 from unittest.mock import MagicMock, patch
 
@@ -253,5 +254,59 @@ class TestSingleNodeSpawnLocalRank:
                 )
                 assert kwargs["report_addr"] == client.report_addr_connect
                 assert kwargs["report_hmac_key"] == client.report_hmac_key
+        finally:
+            client._close_memory_report_gatherer()
+
+
+# =============================================================================
+# DiffusionRemoteClient — external launch selects the serial MP4 feed
+# =============================================================================
+
+
+class TestExternalLaunchVideoPipe:
+    """Rank 0 of an external launch runs its worker as a thread of the process that encodes.
+
+    DiffusionRemoteClient selects ``TRTLLM_VIDEO_ENCODING_PIPE=serial`` for that process and
+    keeps a value the operator exported.
+    """
+
+    @pytest.mark.parametrize("exported", [False, True], ids=["unset", "exported"])
+    def test_serial_feed_unless_exported(
+        self, monkeypatch: pytest.MonkeyPatch, exported: bool
+    ) -> None:
+        pipe_env = "TRTLLM_VIDEO_ENCODING_PIPE"
+        # setenv records the variable, so teardown also undoes what the client writes; delenv
+        # of an unset variable records nothing.
+        monkeypatch.setenv(pipe_env, "chunked")
+        if not exported:
+            monkeypatch.delenv(pipe_env)
+
+        args = VisualGenArgs(
+            model="/tmp/model",
+            parallel_config={"cfg_size": 2, "ulysses_size": 2},
+        )
+
+        # Pre-set all threading.Event instances so event_loop_ready.wait() returns immediately.
+        original_event = threading.Event
+
+        def pre_set_event() -> threading.Event:
+            e = original_event()
+            e.set()
+            return e
+
+        with (
+            patch(
+                "tensorrt_llm._torch.visual_gen.executor._detect_external_launch",
+                return_value=(0, 0, 4, "127.0.0.1", 29500),
+            ),
+            patch("tensorrt_llm._torch.visual_gen.executor._Thread") as mock_thread_cls,
+            patch("tensorrt_llm._torch.visual_gen.executor._Event", side_effect=pre_set_event),
+            patch("tensorrt_llm._torch.visual_gen.executor._register_atexit"),
+            patch.object(DiffusionRemoteClient, "_wait_ready"),
+        ):
+            mock_thread_cls.return_value = MagicMock()  # thread.start() is a no-op
+            client = DiffusionRemoteClient(args=args)
+        try:
+            assert os.environ[pipe_env] == ("chunked" if exported else "serial")
         finally:
             client._close_memory_report_gatherer()

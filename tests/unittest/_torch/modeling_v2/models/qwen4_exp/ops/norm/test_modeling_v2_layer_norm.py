@@ -16,11 +16,13 @@ import zlib
 import pytest
 import torch
 
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.norm.layer_norm import (  # noqa: E501
     layer_norm as op,
 )
 
 __extra_import_path__ = ["../../../.."]
+from _cells import certified_cells  # noqa: E402 — needs the path declared above
 from _validating import certifying, validating  # noqa: E402,F401
 
 assert torch.cuda.is_available(), "layer_norm requires a CUDA device"
@@ -28,6 +30,24 @@ assert torch.cuda.is_available(), "layer_norm requires a CUDA device"
 DEVICE = torch.device("cuda")
 WIDTH = 1152
 EPS = 1e-6
+
+#: The Qwen4 vision tower's norms (1152 wide, as the entry's own cells), which both
+#: ModelCores run on every rank at every layout.
+_QWEN4_CELLS = tuple(
+    Cell(
+        why=f"Qwen4 vision norm, {rows} patch rows x 1152 bf16, every layout",
+        spec=dict(shape=(rows, WIDTH), dtype=torch.bfloat16),
+    )
+    for rows in (4, 16)
+)
+
+#: The shapes each ModelCore calls this entry with beyond its own cells, by ModelCore directory.
+TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
+    "qwen4_exp/qwen4_35b_a3b_fp8__sm_103__default": _QWEN4_CELLS,
+    "qwen4_exp/qwen4_35b_a3b_bf16__sm_103__default": _QWEN4_CELLS,
+}
+
+CELLS = certified_cells(op, TARGET_CELLS)
 
 #: Over all of model.visual.*.norm{1,2} and model.visual.merger.norm (bf16).
 WEIGHT_LO, WEIGHT_HI = -1.210938, 17.5
@@ -52,7 +72,7 @@ def _build(spec, seed):
     return x, weight, bias, EPS
 
 
-@pytest.mark.parametrize("cell", op.CELLS, ids=[c.why[:44] for c in op.CELLS])
+@pytest.mark.parametrize("cell", CELLS, ids=[c.why[:44] for c in CELLS])
 def test_certified_cells(cell, certifying):  # noqa: F811
     certifying(op)
     x, weight, bias, eps = _build(cell.spec, seed=zlib.crc32(cell.why.encode()))

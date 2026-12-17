@@ -29,6 +29,7 @@ The kernel takes sequences of at least one key tile (128 tokens).
 
 import torch
 
+from ...common.hot_tile import hot_buffers, hot_tile
 from ...constants import HEAD_DIM, QK_ROW_BYTES, QK_SCALE_ATOMS, key_tiles
 from ...inputs import Compensation
 from ...runtime import Layout
@@ -38,26 +39,29 @@ from . import launch, prep
 def layout(
     b: int,
     s: int,
+    sk: int,
     h: int,
     nsm: int,
     rank: tuple[int, int],
     bases: str,
     qk_smoothing: bool = False,
 ) -> Layout:
-    """Return the buffers of one call in their order in the workspace, name -> (dtype, shape), with T key tiles."""
-    tiles = key_tiles(s)
+    """Return the buffers of one call in their order in the workspace, name -> (dtype, shape), with T tiles of the
+    s query tokens and of the sk key tokens."""
+    q_tiles, tiles = key_tiles(s), key_tiles(sk)
     return {
         "q4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "k4": (torch.uint8, (b, s, h, QK_ROW_BYTES)),
-        "q_sf": (torch.uint8, (b, h, tiles, QK_SCALE_ATOMS, 512)),
+        "k4": (torch.uint8, (b, sk, h, QK_ROW_BYTES)),
+        "q_sf": (torch.uint8, (b, h, q_tiles, QK_SCALE_ATOMS, 512)),
         "k_sf": (torch.uint8, (b, h, tiles, QK_SCALE_ATOMS, 512)),
-        "v8": (torch.float8_e4m3fn, (b, s, h, HEAD_DIM)),
+        "v8": (torch.float8_e4m3fn, (b, sk, h, HEAD_DIM)),
         "v_mean": (torch.bfloat16, (b, h, tiles * 8, HEAD_DIM)),
         "score_scale": (torch.float32, (1,)),
         "v8_scale": (torch.float32, (1,)),
         "v_flags": (torch.int32, (b, h, tiles)),
-        **prep.scratch(b, s, h, nsm, rank, bases, qk_smoothing),
-        **launch.scratch(b, s, h, nsm),
+        **prep.scratch(b, s, sk, h, nsm, rank, bases, qk_smoothing),
+        **launch.scratch(b, s, sk, h, nsm),
+        **(hot_buffers(b, h, sk) if hot_tile(sk) else {}),
     }
 
 
@@ -79,9 +83,11 @@ def prepare(
 def attention(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
+    sk: int,
     lens: torch.Tensor | None,
     rescale_threshold: float,
 ) -> None:
-    """Run the attention of this kernel: BF16 o from the buffers that prepare has filled, with the lengths it took
-    and the rescale threshold of the softmax, one of constants.RESCALE_THRESHOLDS["fp8"]."""
-    launch.run(buffers, o, lens, rescale_threshold)
+    """Run the attention of this kernel: BF16 o from the buffers that prepare has filled, with the sequence length sk
+    of k and v, the lengths it took and the rescale threshold of the softmax, one of
+    constants.RESCALE_THRESHOLDS["fp8"]."""
+    launch.run(buffers, o, sk, lens, rescale_threshold)

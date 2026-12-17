@@ -260,8 +260,11 @@ class KVCacheV2Scheduler(RequestScheduler):
     # by _try_allocate_generation and by the context and disagg generation-init admissions, consumed by
     # _on_lost_kv_cache.
     _lost_kv_error: Optional[RemoteMemError] = None
-    # (request, error message) of requests that lost KV pages and cannot recompute them; take_lost_kv_requests.
+    # (request, error message) of requests to fail alone: those that lost KV pages and cannot recompute them, and
+    # under GUARANTEED_NO_EVICT those that can never fit; take_lost_kv_requests.
     _lost_kv_requests: tuple = ()
+    # Whether the scheduler runs GUARANTEED_NO_EVICT; see __init__.
+    _guarantees_completion: bool = False
     # Managers whose remote cache level failing stops this rank (recover_lost_kv_per_rank=False); empty otherwise.
     _lockstep_remote_managers: tuple = ()
 
@@ -414,13 +417,22 @@ class KVCacheV2Scheduler(RequestScheduler):
             if kv_cache_manager.can_share_inflight_prefix
             else None
         )
-        if scheduler_policy != CapacitySchedulerPolicy.MAX_UTILIZATION:
+        if scheduler_policy == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT:
+            # The manager reserves completion capacity only for an explicit setting it supports, and
+            # logs why when it cannot; the field's default, also GUARANTEED_NO_EVICT, runs MAX_UTILIZATION.
+            if not kv_cache_manager.reserves_completion:
+                scheduler_policy = CapacitySchedulerPolicy.MAX_UTILIZATION
+        elif scheduler_policy != CapacitySchedulerPolicy.MAX_UTILIZATION:
             logger.warning(
-                "KVCacheV2Scheduler only supports MAX_UTILIZATION for now, "
+                "KVCacheV2Scheduler supports MAX_UTILIZATION and GUARANTEED_NO_EVICT, "
                 f"got {scheduler_policy.name}, setting to MAX_UTILIZATION"
             )
             scheduler_policy = CapacitySchedulerPolicy.MAX_UTILIZATION
         self.policy = scheduler_policy
+        # Only GUARANTEED_NO_EVICT consults the manager's completion ledger.
+        self._guarantees_completion = (
+            scheduler_policy == CapacitySchedulerPolicy.GUARANTEED_NO_EVICT
+        )
         self.peft_cache_manager = peft_cache_manager
 
         # Chunking config.
@@ -913,6 +925,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         self, active_requests: RequestList, inflight_request_ids: set[int]
     ) -> SchedulerOutput:
         held_requests, self._transfer_held_requests = self._transfer_held_requests, []
+        self.kv_cache_manager.begin_completion_admission(active_requests)
         self._sched_iter += 1
         self._oop_gate_iter += 1
         self._reuse_probes.clear()
@@ -1326,7 +1339,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             request that paid a re-prefill for them. Letting a later context
             request take them instead would leave `req` preempting again every
             pass without ever being admitted.
+
+            Under GUARANTEED_NO_EVICT, no request is given up: `req` waits.
             """
+            if self._guarantees_completion:
+                self._report_completion_shortfall(req, "its context chunk")
+                return False
             protected = {r.py_request_id for r in scheduled_gen}
             protected.update(r.py_request_id for r in scheduled_ctx)
             protected.add(req.py_request_id)
@@ -1571,7 +1589,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                     except RemoteMemError as error:
                         # Raised by its cache's resume, before anything was taken for it.
                         self._lost_kv_error = error
-                        action = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+                        self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
+                        continue
                     if action is ScheduleAction.STOP:
                         ctx_stopped = True
                         break
@@ -2292,8 +2311,13 @@ class KVCacheV2Scheduler(RequestScheduler):
         # under disagg keep their layers in that manager (MTP/Eagle fold them
         # in; DFlash uses explicit draft layer specs). A separate draft manager
         # gets no transfer and no paired-reuse path here.
+        from ..kv_cache.kv_cache_manager_v2 import CompletionCapacityError
+
         try:
             prepared = self.kv_cache_manager.prepare_disagg_gen_init(req)
+        except CompletionCapacityError as error:
+            self._reject_request(req, str(error))
+            return ScheduleAction.SKIP, 0
         except RemoteMemError as error:
             # Its prefix match resumed pages a failed remote cache level took with it: drop the match, and the next
             # pass matches again without them.
@@ -2324,6 +2348,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         Source reservations advance the prefix before budget checks. Destination
         pages are allocated here; loads are accepted after the final batch trims.
         A loading request remains outside the schedulable state range.
+
+        On a disaggregated server without an eviction tier whose connector
+        declares `requires_completion_reservation`, or whose
+        `kv_cache_config.enable_disagg_completion_reservation` is set, a
+        connector first chunk can be deferred for completion headroom; the
+        rollback below also drops its bound.
         """
         first_chunk = req.is_first_context_chunk
         gate = False
@@ -2412,6 +2442,48 @@ class KVCacheV2Scheduler(RequestScheduler):
                 manager.free_resources(req)
         rewind_context_after_cache_drop(req, self.tokens_per_block)
 
+    def _reject_request(self, req: LlmRequest, message: str) -> None:
+        """Hand *req* to the executor to fail alone (``take_lost_kv_requests``); other requests keep scheduling.
+
+        Lock-step peers reject the same request: its completion capacity follows from the GPU quota, which
+        ``KVCacheManagerV2`` min-reduces across ranks at construction, and from padding allocations those peers make
+        alike. A failed remote cache level, by contrast, is seen by one rank only (``_on_lost_kv_cache``).
+        """
+        logger.error(f"[V2Scheduler] Failing request {req.py_request_id}: {message}")
+        if all(rejected is not req for rejected, _ in self._lost_kv_requests):
+            self._lost_kv_requests = (*self._lost_kv_requests, (req, message))
+
+    def _report_completion_shortfall(self, req: LlmRequest, allocation: str) -> None:
+        """Log an allocation the completion ledger should have left room for."""
+        logger.error_once(
+            f"[V2Scheduler] GUARANTEED_NO_EVICT: request {req.py_request_id} could not "
+            f"allocate {allocation} although the completion ledger admitted it "
+            f"({self.kv_cache_manager.completion_shortfall(req)}); it waits instead of "
+            "evicting a request",
+            key=f"completion_shortfall:{req.py_request_id}",
+        )
+
+    def _defer_for_completion_headroom(self, req: LlmRequest) -> bool:
+        """Whether a completion ledger holds `req` back, rejecting it if it can never fit.
+
+        The manager decides whether a ledger applies: GUARANTEED_NO_EVICT's or
+        the disaggregated completion reservation.
+        """
+        from ..kv_cache.kv_cache_manager_v2 import CompletionCapacityError
+
+        try:
+            if self.kv_cache_manager.reserve_context_completion(req):
+                return False
+        except CompletionCapacityError as error:
+            # Padding allocations shrank the idle capacity below what the request needs: it can never be admitted.
+            self._reject_request(req, str(error))
+            return True
+        logger.debug(
+            "Deferring context request %s: admitted requests hold the completion headroom",
+            req.py_request_id,
+        )
+        return True
+
     def _try_schedule_context_full(
         self,
         req: LlmRequest,
@@ -2422,10 +2494,12 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         Returns ``(action, tokens, chunking_flag)``.
         """
+        if self.kv_cache_manager.completion_admission_blocked(req):
+            return ScheduleAction.SKIP, 0, False
         pre_prepare_context_tokens = req.context_remaining_length
         draft_len = get_draft_token_length(req)
+        req_tokens = pre_prepare_context_tokens + draft_len
         if not self.enable_prefix_aware_scheduling:
-            req_tokens = pre_prepare_context_tokens + draft_len
             if not budget.can_fit_tokens(req_tokens):
                 return ScheduleAction.STOP, 0, False
             assert (
@@ -2459,6 +2533,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # V2 resizes KV cache directly in the scheduler (no separate
         # prepareResources for main cache), so include draft tokens.
         req.context_chunk_size = context_tokens
+        if self._defer_for_completion_headroom(req):
+            return ScheduleAction.SKIP, 0, False
         if not self._try_allocate_context(req, context_tokens + draft_len):
             # Out of pages. Give up one started request so this one can
             # proceed, and retry next iteration: a failed resize leaves a
@@ -2544,6 +2620,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         be chunked small enough is skipped, allowing subsequent gen requests
         (needing only ~1 token) to still be scheduled.
         """
+        if self.kv_cache_manager.completion_admission_blocked(req):
+            return ScheduleAction.SKIP, 0, False
         remaining_budget = budget.remaining_tokens
         pre_prepare_context_remaining = req.context_remaining_length
         force_chunk = self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
@@ -2704,6 +2782,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         # than schedule a chunk that would corrupt attention. Next iteration
         # gets a fresh budget; under steady-state load this resolves quickly.
         if chunk_size <= 0:
+            return ScheduleAction.SKIP, 0, False
+        # Defer before the decoder hold: a held chunk is marked as held once and
+        # counts as progress, neither of which a deferred request should leave.
+        if self._defer_for_completion_headroom(req):
             return ScheduleAction.SKIP, 0, False
         # A pre-grown chunk replays exactly (see above), so it is never cut back.
         if self._ctx_decoder_hold_window and not force_chunk and pregrown == 0:
@@ -3246,6 +3328,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
                 return lost, 0, scheduled_beam_width, req_it_end
 
+        if not success and self._guarantees_completion:
+            # The ledger left room for this step, so no request is suspended or
+            # preempted for it; it waits for pages a finishing request frees.
+            self._report_completion_shortfall(req, "its generation step")
+            self._clear_request_runtime_state(req)
+            return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
+
         if not success and self.has_cp_helix and not self.enable_recompute_pause:
             # Without recompute pause (e.g. a disaggregated generation server,
             # which cannot replay a prefill) and with the deferred closes above
@@ -3405,8 +3494,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
 
     def take_lost_kv_requests(self) -> list[tuple[LlmRequest, str]]:
-        """Requests the last passes could neither schedule nor recompute after a remote cache level failed, with their
-        error messages; the executor fails them."""
+        """Requests the last passes failed alone, with their error messages; the executor fails each of them alone.
+
+        They could not be recomputed after a remote cache level failed, or their completion can never fit the KV cache.
+        """
         lost, self._lost_kv_requests = self._lost_kv_requests, ()
         return list(lost)
 
@@ -3610,7 +3701,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         candidates count alongside generation ones because a disaggregated
         prefill server has no generation requests at all.
         """
-        if made_progress:
+        # A request queued to fail alone leaves the active list once the
+        # executor takes it, so the pass must return for that to happen.
+        if made_progress or self._lost_kv_requests:
             if self._stalled_schedules:
                 logger.debug(
                     f"[V2Scheduler] Stall cleared after {self._stalled_schedules} pass(es); "
@@ -3632,7 +3725,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             for r in pending_ctx
             if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
         )
-        if num_gen_candidates == 0 and num_ctx_candidates == 0:
+        num_gen_init_candidates = sum(
+            r.state_value == self._disagg_gen_init_state_value
+            and r.request_id not in inflight_request_ids
+            for r in active_requests
+        )
+        if num_gen_candidates == 0 and num_ctx_candidates == 0 and num_gen_init_candidates == 0:
             # Legitimately idle: nothing to schedule.
             if self._stalled_schedules:
                 logger.debug(
@@ -3757,6 +3855,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             ):
                 candidates.append(req)
                 failed_ids.add(req.py_request_id)
+        # A disaggregated generation-init request that can never be admitted
+        # stalls the pass too; fail it rather than spin.
+        for req in active_requests:
+            if (
+                req.state_value == self._disagg_gen_init_state_value
+                and req.py_request_id not in failed_ids
+                and req.request_id not in inflight_request_ids
+            ):
+                candidates.append(req)
+                failed_ids.add(req.py_request_id)
         # Match preemption's newest-first ordering. Prefer a page holder so
         # freeing one request can admit the older work instead of rejecting
         # every arrival while a starved partial prefill keeps the pool pinned.
@@ -3795,15 +3903,22 @@ class KVCacheV2Scheduler(RequestScheduler):
             for r in pending_ctx
             if r.py_request_id not in preempted_ids and r.request_id not in inflight_request_ids
         ]
-        states = Counter(LlmRequestState(r.state_value).name for r in gen + ctx)
-        sample_ids = [r.py_request_id for r in (gen + ctx)[:5]]
+        gen_init = [
+            r
+            for r in active_requests
+            if r.state_value == self._disagg_gen_init_state_value
+            and r.request_id not in inflight_request_ids
+        ]
+        states = Counter(LlmRequestState(r.state_value).name for r in gen + ctx + gen_init)
+        sample_ids = [r.py_request_id for r in (gen + ctx + gen_init)[:5]]
         has_connector = getattr(self.kv_cache_manager, "kv_connector_manager", None) is not None
         transfers_in_flight = (
             self._async_transfer_manager is not None
             and self._async_transfer_manager.has_any_inflight_requests()
         )
         return (
-            f"{len(gen)} generation and {len(ctx)} context request(s) blocked; "
+            f"{len(gen)} generation, {len(ctx)} context and {len(gen_init)} "
+            "generation-init request(s) blocked; "
             f"states={dict(states)}; sample_ids={sample_ids}; "
             f"kv_connector={has_connector}; "
             f"cache_tier_below_gpu={self.kv_cache_manager.has_cache_tier_below_gpu}; "
