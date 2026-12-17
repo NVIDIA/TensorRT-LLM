@@ -401,6 +401,8 @@ class RouteCapture:
         self._pop_cursor: Dict[int, int] = {}  # rid -> next prompt pos to store
         self._prefix_populated: set = set()  # rids whose prompt positions are all stored
         self._stale_rids: Set[int] = set()  # rids open across a V2 reset (no publish/readback)
+        # Fresh prompt-region routes from recompute replays for SharedRouteCache.
+        self._recompute_shared: Dict[int, Dict[int, torch.Tensor]] = {}
         self._had_context: bool = False  # this forward had prefill -> force-drain
 
         # device buffer + copier: allocated lazily on the first eager capture
@@ -579,8 +581,15 @@ class RouteCapture:
             if rid is None:  # dummy / padding row
                 continue
             per_req = self._store.setdefault(rid, {})
+            row = None
             if pos not in per_req:  # write-once per (req, pos)
-                per_req[pos] = rows[r].clone()
+                row = rows[r].clone()
+                per_req[pos] = row
+            shared_req = self._recompute_shared.get(rid)
+            if shared_req is not None and self._shared_cap > 0:
+                plen = self._req_plen.get(rid, 0)
+                if pos < plen and pos not in shared_req:
+                    shared_req[pos] = rows[r].clone() if row is None else row
 
     # ---- assemble on completion (production output path calls this) ----
     def assemble(self, req_id: int) -> Optional[torch.Tensor]:
@@ -610,10 +619,51 @@ class RouteCapture:
             out[pos] = row
         return out
 
+    def prepare_recompute(self, req_id: int) -> None:
+        """Prepare a request for recompute while keeping captured route history.
+
+        This method drains pending copies and keeps ``_store[req_id]`` for the
+        request's ``routed_experts`` output. Replay prefill writes fresh prompt
+        routes into ``_recompute_shared[req_id]`` to populate SharedRouteCache
+        for the rebuilt KV blocks.
+        """
+        if self._copier is not None and any(
+            rid == req_id for _, layout, _ in self._copier._pending for rid, _ in layout
+        ):
+            self._copier.drain(self.commit, force=True)
+        self._final_readback(req_id)
+        self._fill_prefix_misses(req_id)
+        pos_map = self._store.get(req_id)
+        plen = self._req_plen.get(req_id, 0)
+        # Drop abandoned first-prefill chunks when no token was sampled yet:
+        # replay rebuilds the entire prompt KV from scratch under current weights.
+        if (
+            req_id not in self._recompute_shared
+            and pos_map is not None
+            and plen > 0
+            and (plen - 1) not in pos_map
+        ):
+            self.free(req_id)
+            return
+        self._gen_count.pop(req_id, None)
+        self._req_toks.pop(req_id, None)
+        self._req_plen.pop(req_id, None)
+        self._req_hashes.pop(req_id, None)
+        self._pop_cursor.pop(req_id, None)
+        self._req_reused.pop(req_id, None)
+        self._prefix_populated.discard(req_id)
+        self._readback_done.discard(req_id)
+        self._stale_rids.discard(req_id)
+        if req_id in self._store:
+            self._recompute_shared[req_id] = {}
+        else:
+            self._recompute_shared.pop(req_id, None)
+
     def free(self, req_id: int) -> None:
         if self._copier is not None:
             self._copier.drop_request(req_id)
         self._store.pop(req_id, None)
+        self._recompute_shared.pop(req_id, None)
         self._gen_count.pop(req_id, None)
         self._req_toks.pop(req_id, None)
         self._req_plen.pop(req_id, None)
@@ -790,16 +840,21 @@ class RouteCapture:
         stored — reuse only ever reads back [0, prepopulated_prompt_len)."""
         if rid in self._stale_rids:
             return
-        pos_map = self._store.get(rid)
+        recompute_map = self._recompute_shared.get(rid)
+        pos_map = recompute_map if recompute_map is not None else self._store.get(rid)
         if not pos_map:
             return
         if self._shared_cap <= 0:
             return  # block reuse is off: nothing could ever read these back
         cur = self._pop_cursor.get(rid, 0)
+        reused = self._req_reused.get(rid, 0) if recompute_map is not None else 0
         n = len(hashes)
         while cur < n:
             row = pos_map.get(cur)
             if row is None:
+                if cur < reused:
+                    cur += 1  # replay hit cached KV prefix; publish only computed tail
+                    continue
                 break  # not captured yet — resume next step
             if row is self._missing_row:
                 cur += 1  # never publish the sentinel under an evicted key

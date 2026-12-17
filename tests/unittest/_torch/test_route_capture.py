@@ -383,7 +383,7 @@ def test_clear_shared_marks_open_requests_stale():
     rc._req_reused[3] = 4
     recompute_toks = list(range(70, 74))
     _publish(rc, 5, recompute_toks)
-    rc.free(5)
+    rc.prepare_recompute(5)
 
     rc.clear_shared(open_request_ids=[1, 2, 3])
     assert not rc._shared
@@ -400,22 +400,30 @@ def test_clear_shared_marks_open_requests_stale():
     rc.attach_routes(_FakeReq(2, flag=False))
     assert not rc._shared
 
-    # Recomputed request (5), whose old cache closed before reset, stays eligible
-    # and publishes fresh routes under its same request id; a later prefix hit
-    # reads back those fresh routes instead of -1.
-    rc._store[5] = {p: _row(50 + p) for p in range(4)}
-    rc._req_toks[5] = list(recompute_toks)
-    rc._req_plen[5] = 4
+    # Recomputed request (5) keeps its original pre-reset routes in _store while
+    # publishing fresh post-reset replay routes to SharedRouteCache.
+    replay_req = _CtxReq(5, recompute_toks + [74], prepop=0)
+    rc.prepare(_Batch(ctx=[replay_req]), 32)
+    rc.commit(
+        torch.stack([_row(50 + p) for p in range(5)]).to(torch.int32),
+        rc._layout,
+    )
     rc._incremental_populate()
-    recompute_hashes = rc._hashes_for(5, recompute_toks, 4)
+    recompute_hashes = rc._hashes_for(5, recompute_toks + [74], 5)
     assert all(h in rc._shared for h in recompute_hashes)
-    hit_reader = _CtxReq(6, recompute_toks + [88], prepop=4)
-    rc._store[6] = {4: _row(60)}
+    hit_reader = _CtxReq(6, recompute_toks + [74, 88], prepop=5)
+    rc._store[6] = {5: _row(60)}
     rc.prepare(_Batch(ctx=[hit_reader]), 32)
     rc.attach_routes(hit_reader)
     ((_, hit_routes),) = hit_reader.py_result.appended
-    for p in range(4):
+    for p in range(5):
         assert torch.equal(hit_routes[p], _row(50 + p))
+    rc.attach_routes(replay_req)
+    ((_, replay_routes),) = replay_req.py_result.appended
+    assert replay_routes.shape == (5, _L, _K)
+    for p in range(4):
+        assert torch.equal(replay_routes[p], _row(p))
+    assert torch.equal(replay_routes[4], _row(54))
 
     # Post-reset owner (4) publishes fresh routes under the same prefix.
     hashes = _publish(rc, 4, toks)
@@ -462,6 +470,145 @@ def test_free_suppresses_pending_copier_rows():
     rc.commit(torch.stack([_row(9), _row(8), _row(7)]).to(torch.int32), pending_layout)
     assert 1 not in rc._store
     assert torch.equal(rc._store[2][0], _row(8))
+
+
+def test_prepare_recompute_drains_pending_resets_decode_and_handles_prefix_hit():
+    class _FakeEvent:
+        def query(self):
+            return True
+
+        def synchronize(self):
+            pass
+
+    from tensorrt_llm._torch.route_capture import RouteCopier
+
+    rc = RouteCapture(rank=0)
+    rc.prepare(_Batch(), 32, shared_capacity=64)
+    prompt = [10, 11, 12, 13]
+
+    # Initial prefill + one decode step under old weights (decode row pending in copier).
+    req = _CtxReq(1, prompt, prepop=0)
+    rc.prepare(_Batch(ctx=[req]), 32)
+    rc.commit(torch.stack([_row(10 + p) for p in range(4)]).to(torch.int32), rc._layout)
+    rc._incremental_populate()
+
+    rc.prepare(_Batch(gen=[req]), 32)
+    assert rc._layout == [(1, 4)] and rc._gen_count[1] == 1
+    copier = RouteCopier.__new__(RouteCopier)
+    copier._ring = [torch.stack([_row(14)]).to(torch.int32)]
+    copier._d2h = [_FakeEvent()]
+    copier._pending = [(0, list(rc._layout), 1)]
+    copier._last_d2h = None
+    rc._copier = copier
+
+    # Recompute drains the pending decode row before clearing the shared cache.
+    rc.prepare_recompute(1)
+    assert not copier._pending
+    assert torch.equal(rc._store[1][4], _row(14))
+    assert 1 not in rc._gen_count
+    rc.clear_shared(open_request_ids=[])
+
+    # Another post-reset request populates the 4-token prompt prefix under new weights.
+    post_owner = _CtxReq(2, prompt, prepop=0)
+    rc.prepare(_Batch(ctx=[post_owner]), 32)
+    rc.commit(torch.stack([_row(80 + p) for p in range(4)]).to(torch.int32), rc._layout)
+    rc._incremental_populate()
+
+    # Recomputed request replays [p0..p3, g0, g1] with a prefix hit on [0..4),
+    # then runs one post-recompute decode step at position 6.
+    replay = _CtxReq(1, prompt + [100, 101], prepop=4)
+    rc.prepare(_Batch(ctx=[replay]), 32)
+    assert rc._layout == [(1, 4), (1, 5)]
+    rc.commit(torch.stack([_row(94), _row(95)]).to(torch.int32), rc._layout)
+    rc._incremental_populate()
+
+    # SharedRouteCache holds fresh routes for both the hit prefix and computed tail.
+    hashes = rc._hashes_for(1, prompt + [100, 101], 6)
+    for p in range(4):
+        assert torch.equal(rc._shared[hashes[p]], _row(80 + p))
+    assert torch.equal(rc._shared[hashes[4]], _row(94))
+    assert torch.equal(rc._shared[hashes[5]], _row(95))
+
+    # Decode counter restarted at 0 so the next decode lands at new_prompt_len (6).
+    rc.prepare(_Batch(gen=[replay]), 32)
+    assert rc._layout == [(1, 6)]
+    rc.commit(torch.stack([_row(96)]).to(torch.int32), rc._layout)
+
+    # Attached routes preserve original old-weight rows [0..4] and append new rows [5..6].
+    rc.attach_routes(replay)
+    ((_, routes),) = replay.py_result.appended
+    assert routes.shape == (7, _L, _K)
+    for p in range(5):
+        assert torch.equal(routes[p], _row(10 + p))
+    assert torch.equal(routes[5], _row(95))
+    assert torch.equal(routes[6], _row(96))
+    assert 1 not in rc._recompute_shared
+
+
+def test_prepare_recompute_mid_chunked_prefill_and_multi_refit():
+    rc = RouteCapture(rank=0)
+    rc.prepare(_Batch(), 32, shared_capacity=64)
+    prompt = [20, 21, 22, 23, 24, 25]
+
+    # Mid-chunked-prefill recompute (only chunk [0..3) of 6-token prompt ran,
+    # no token sampled yet): abandoned W0 chunk is dropped so W1 owns [0..6).
+    chunk0 = _CtxReq(1, prompt, prepop=0)
+    chunk0.context_current_position = 0
+    chunk0.context_chunk_size = 3
+    rc.prepare(_Batch(ctx=[chunk0]), 32)
+    assert rc._layout == [(1, 0), (1, 1), (1, 2)]
+    rc.commit(torch.stack([_row(10 + p) for p in range(3)]).to(torch.int32), rc._layout)
+    rc._incremental_populate()
+
+    rc.prepare_recompute(1)
+    assert 1 not in rc._store and 1 not in rc._recompute_shared
+    rc.clear_shared(open_request_ids=[])
+
+    # Full prefill under W1 produces first generated token -> positions [0..6) locked in.
+    w1_prefill = _CtxReq(1, prompt, prepop=0)
+    rc.prepare(_Batch(ctx=[w1_prefill]), 32)
+    rc.commit(torch.stack([_row(20 + p) for p in range(6)]).to(torch.int32), rc._layout)
+    rc._incremental_populate()
+
+    # Refit #2 + recompute -> W2 starts chunked replay of 7-token prompt [0..4),
+    # then Refit #3 + recompute interrupts mid-replay before pos 6 runs!
+    rc.prepare_recompute(1)
+    rc.clear_shared(open_request_ids=[])
+    w2_chunk0 = _CtxReq(1, prompt + [100], prepop=0)
+    w2_chunk0.context_current_position = 0
+    w2_chunk0.context_chunk_size = 4
+    rc.prepare(_Batch(ctx=[w2_chunk0]), 32)
+    rc.commit(torch.stack([_row(30 + p) for p in range(4)]).to(torch.int32), rc._layout)
+    rc._incremental_populate()
+
+    # Mid-replay recompute must keep original W1 routes [0..5] while dropping
+    # the abandoned W2 replay chunk from _recompute_shared.
+    rc.prepare_recompute(1)
+    assert set(rc._store[1]) == set(range(6))
+    assert rc._recompute_shared[1] == {}
+    rc.clear_shared(open_request_ids=[])
+
+    # W3 completes full replay [0..7) and decodes pos 7.
+    w3_replay = _CtxReq(1, prompt + [100], prepop=0)
+    rc.prepare(_Batch(ctx=[w3_replay]), 32)
+    rc.commit(torch.stack([_row(40 + p) for p in range(7)]).to(torch.int32), rc._layout)
+    rc._incremental_populate()
+
+    hashes = rc._hashes_for(1, prompt + [100], 7)
+    for p in range(7):
+        assert torch.equal(rc._shared[hashes[p]], _row(40 + p))
+
+    rc.prepare(_Batch(gen=[w3_replay]), 32)
+    assert rc._layout == [(1, 7)]
+    rc.commit(torch.stack([_row(47)]).to(torch.int32), rc._layout)
+
+    rc.attach_routes(w3_replay)
+    ((_, routes),) = w3_replay.py_result.appended
+    assert routes.shape == (8, _L, _K)
+    for p in range(6):
+        assert torch.equal(routes[p], _row(20 + p))  # W1 routes (abandoned W0 & W2 dropped)
+    assert torch.equal(routes[6], _row(46))  # W3 route for replay tail
+    assert torch.equal(routes[7], _row(47))  # W3 route for decode
 
 
 def test_attach_routes_opt_out_frees_store_and_feeds_shared_cache():

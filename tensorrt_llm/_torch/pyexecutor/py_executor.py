@@ -8211,7 +8211,7 @@ class PyExecutor:
         # The same teardown an immediate recompute pause does. Pausing alone
         # would clear py_seq_slot while SeqSlotManager still owned the slot,
         # and the next schedule would trip its assertion.
-        self._free_request_resources(request)
+        self._free_request_resources(request, for_recompute=True)
         self._pause_recompute_request(request)
         return True
 
@@ -8844,7 +8844,8 @@ class PyExecutor:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                     self._pause_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    self._terminate_requests(scheduled_batch.paused_requests,
+                                             for_recompute=True)
                     self._pause_requests(scheduled_batch.paused_requests)
 
                 finished_requests = []
@@ -10056,7 +10057,8 @@ class PyExecutor:
                 if self._is_kv_manager_v2:
                     self._terminate_recompute_paused_requests(scheduled_batch)
                 else:
-                    self._terminate_requests(scheduled_batch.paused_requests)
+                    self._terminate_requests(scheduled_batch.paused_requests,
+                                             for_recompute=True)
 
                 gpu_forward_events_from_perf_pool = False
                 # Per-iteration scope labels for torch.profiler. The
@@ -15276,7 +15278,10 @@ class PyExecutor:
         return (self._can_release_allocation(request)
                 and not self._has_pending_response(request))
 
-    def _terminate_request(self, request: LlmRequest) -> None:
+    def _terminate_request(self,
+                           request: LlmRequest,
+                           *,
+                           for_recompute: bool = False) -> None:
         """Record terminal intent and release once all owners permit teardown.
 
         The coordinator retries retained receives, connector completion retries
@@ -15311,12 +15316,21 @@ class PyExecutor:
                 and not request.is_dummy_request
                 and not request.py_request_pp_termination_agreed):
             self._disagg_pp_termination_handler.terminate(request)
+        elif for_recompute:
+            self._do_terminate_request(request, for_recompute=True)
         else:
             self._do_terminate_request(request)
 
-    def _free_request_resources(self, request: LlmRequest) -> None:
+    def _free_request_resources(self,
+                                request: LlmRequest,
+                                *,
+                                for_recompute: bool = False) -> None:
         """Release execution resources without removing response routing."""
+        route_capture = getattr(getattr(self, "model_engine", None),
+                                "route_capture", None)
         if request.py_request_resources_released:
+            if not for_recompute and route_capture is not None:
+                route_capture.free(request.py_request_id)
             return
         connector = getattr(self, "kv_connector_manager", None)
         if (self.enable_attention_dp and connector is not None
@@ -15346,13 +15360,17 @@ class PyExecutor:
                               "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
-        route_capture = getattr(getattr(self, "model_engine", None),
-                                "route_capture", None)
         if route_capture is not None:
-            route_capture.free(request.py_request_id)
+            if for_recompute:
+                route_capture.prepare_recompute(request.py_request_id)
+            else:
+                route_capture.free(request.py_request_id)
         request.py_request_resources_released = True
 
-    def _do_terminate_request(self, request: LlmRequest) -> None:
+    def _do_terminate_request(self,
+                              request: LlmRequest,
+                              *,
+                              for_recompute: bool = False) -> None:
         if request.py_request_terminated:
             return
         if not self._can_release_request(request):
@@ -15360,10 +15378,16 @@ class PyExecutor:
                     and self._can_release_allocation(request)):
                 # PP peers release their allocations at consensus. Buffered
                 # responses retain routing until publication, but not KV slots.
-                self._free_request_resources(request)
+                if for_recompute:
+                    self._free_request_resources(request, for_recompute=True)
+                else:
+                    self._free_request_resources(request)
             self._terminate_request(request)
             return
-        self._free_request_resources(request)
+        if for_recompute:
+            self._free_request_resources(request, for_recompute=True)
+        else:
+            self._free_request_resources(request)
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
@@ -15415,7 +15439,7 @@ class PyExecutor:
                                 for active_request in self.active_requests)
                             and not request.is_finished)
         if should_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, for_recompute=True)
             self._pause_recompute_request(request)
         else:
             # Cancellation or failure made this request terminal while its
@@ -16496,12 +16520,17 @@ class PyExecutor:
         if error is self._event_loop_error:
             self._event_loop_error_delivered.set()
 
-    def _terminate_requests(
-            self, requests_to_terminate: Iterable[LlmRequest]) -> None:
+    def _terminate_requests(self,
+                            requests_to_terminate: Iterable[LlmRequest],
+                            *,
+                            for_recompute: bool = False) -> None:
         # todo: support work with self.inflight_req_ids.
         #       Currently, self.inflight_req_ids is not updated.
         for req in requests_to_terminate:
-            self._terminate_request(req)
+            if for_recompute:
+                self._terminate_request(req, for_recompute=True)
+            else:
+                self._terminate_request(req)
 
     def _pause_requests(self, requests_to_pause: Iterable[LlmRequest]) -> None:
         for req in requests_to_pause:
@@ -16524,7 +16553,7 @@ class PyExecutor:
                 self.inflight_req_ids.insert(request_id)
                 self._disagg_pp_termination_handler.terminate(req)
             else:
-                self._free_request_resources(req)
+                self._free_request_resources(req, for_recompute=True)
 
     def _pause_recompute_paused_requests(
             self, scheduled_batch: ScheduledRequests) -> None:
@@ -16849,7 +16878,7 @@ class PyExecutor:
         # the request's response routing (its Ray result wait queue) and release
         # its multimodal inputs, neither of which a continuing request can lose.
         for request in requests_to_recompute:
-            self._free_request_resources(request)
+            self._free_request_resources(request, for_recompute=True)
             self._pause_recompute_request(request)
 
         # free_resources() may register old-weight blocks for reuse. Clear the
