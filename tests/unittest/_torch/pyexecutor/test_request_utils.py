@@ -41,7 +41,6 @@ from tensorrt_llm._torch.pyexecutor.request_utils import (
     merge_helix_requests,
     merge_requests,
     partition_context_for_helix,
-    strip_for_gen_skip,
 )
 from tensorrt_llm._torch.pyexecutor.sampler.sampling_resolution import SlotSamplingParams
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
@@ -1039,6 +1038,8 @@ class _SingleRoundDist:
     ``broadcast_or_none`` behaves like the real one: the root's object comes
     back on the root, ``received`` stands for what a non-root rank gets.
     """
+
+    mapping: Mapping
 
     def __init__(
         self,
@@ -2609,71 +2610,87 @@ def test_request_broadcast_leaves_prompt_embeds_rows_on_rank0(broadcast_kind: st
 
 
 class TestDisaggGenSkipPromptTokens:
-    """Generation workers can omit prompt tokens when the request never reads them."""
+    """Check the prompt IDs and lengths that Helix generation workers receive."""
 
     @staticmethod
     def _make_gen_item(
-        req_id: int,
-        prompt_len: int,
-        *,
-        request_type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
-        exclude_input: bool = True,
-        return_context_logits: bool = False,
-        repetition_penalty: float = 1.0,
-        presence_penalty: float = 0.0,
-        frequency_penalty: float = 0.0,
-        beam_width: int = 1,
-        stop_words=None,
+        req_id: int, prompt_len: int, *, with_context: bool = True
     ) -> RequestQueueItem:
-        out_cfg = trtllm.OutputConfig()
-        out_cfg.exclude_input_from_output = exclude_input
-        out_cfg.return_context_logits = return_context_logits
-        sc = trtllm.SamplingConfig(
-            beam_width=beam_width,
-            repetition_penalty=repetition_penalty,
-            presence_penalty=presence_penalty,
-            frequency_penalty=frequency_penalty,
-        )
-        ctx_params = trtllm.ContextPhaseParams(
-            first_gen_tokens=[42],
-            req_id=req_id,
-            opaque_state=None,
-            draft_tokens=None,
-            ctx_dp_rank=None,
-            disagg_info_endpoint=None,
-        )
-        req = trtllm.Request(
+        output = trtllm.OutputConfig()
+        output.exclude_input_from_output = True
+        request = trtllm.Request(
             input_token_ids=list(range(10, 10 + prompt_len)),
             max_tokens=16,
-            sampling_config=sc,
-            output_config=out_cfg,
-            type=request_type,
-            context_phase_params=ctx_params,
-            stop_words=stop_words,
+            output_config=output,
+            type=trtllm.RequestType.REQUEST_TYPE_GENERATION_ONLY,
+            context_phase_params=trtllm.ContextPhaseParams(
+                first_gen_tokens=[42],
+                req_id=req_id,
+                opaque_state=None,
+                draft_tokens=None,
+                ctx_dp_rank=None,
+                disagg_info_endpoint=None,
+            )
+            if with_context
+            else None,
         )
-        return RequestQueueItem(req_id, req)
+        return RequestQueueItem(req_id, request)
 
     @staticmethod
-    def _broadcaster(monkeypatch, dist, *, target_opt_in=True, draft=None) -> RequestBroadcaster:
+    def _broadcaster(dist: _SingleRoundDist, reader: str = "") -> RequestBroadcaster:
         from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+        from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
+        from tensorrt_llm.llmapi.llm_args import SADecodingConfig
 
-        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
         executor = object.__new__(PyExecutor)
-        executor.dist = SimpleNamespace(
-            mapping=Mapping(world_size=4, cp_size=4, cp_config={"cp_type": CpType.HELIX})
+        executor.global_rank = dist.rank
+        executor.dist = dist
+        dist.mapping = (
+            Mapping()
+            if reader == "non_helix"
+            else Mapping(world_size=4, cp_size=4, cp_config={"cp_type": CpType.HELIX})
         )
-        executor.kv_cache_transceiver = object()
-        executor.kv_cache_manager = SimpleNamespace(enable_block_reuse=False)
-        executor.draft_kv_cache_manager = None
-        executor.adp_router = None
-        model = SimpleNamespace(prepare_disagg_generation_request=lambda request: None)
-        if target_opt_in:
-            model.supports_disagg_gen_skip_prompt_tokens = True
-        executor.model_engine = SimpleNamespace(model=model)
-        executor.draft_model_engine = SimpleNamespace(model=draft) if draft else None
-        executor.request_broadcaster = RequestBroadcaster(dist, MagicMock())
-        executor._maybe_enable_disagg_gen_skip_prompt_tokens()
-        return executor.request_broadcaster
+        executor.hang_detector = MagicMock()
+        executor._gen_admission = SimpleNamespace(needs_clock=False)
+        executor._waiting_queue_needs_clock = False
+        executor.llm_args = SimpleNamespace(
+            speculative_config=SADecodingConfig.model_construct() if reader == "sa" else None,
+            cache_transceiver_config=None,
+            kv_cache_config=SimpleNamespace(
+                enable_block_reuse=False, event_buffer_max_size=0, use_kv_cache_manager_v2=True
+            ),
+            kv_connector_config=None,
+            enable_return_routed_experts=reader == "routed_experts",
+            watermark_config=object() if reader == "watermark" else None,
+        )
+        executor.kv_cache_transceiver = None if reader == "no_transceiver" else object()
+        executor.track_unique_tokens = reader == "unique_tokens"
+        executor.enable_kv_cache_events = reader == "events"
+        executor.kv_connector_manager = object() if reader == "connector" else None
+        executor.kv_cache_manager = SimpleNamespace(
+            enable_block_reuse=reader == "reuse",
+            kv_connector_manager=object() if reader == "cache_connector" else None,
+        )
+        executor.draft_kv_cache_manager = SimpleNamespace(
+            enable_block_reuse=reader == "draft_reuse"
+        )
+        executor.adp_router = SimpleNamespace(reads_prompt_tokens=reader == "router")
+        target = SimpleNamespace(
+            runtime_hooks=RuntimeHooks(supports_disagg_gen_skip_prompt_tokens=reader != "target"),
+            model=SimpleNamespace(disagg_remote_tail_replay=reader == "remote_tail"),
+            prepare_disagg_generation_request=lambda request: None,
+        )
+        executor.model_engine = SimpleNamespace(model=target)
+        draft = SimpleNamespace(
+            runtime_hooks=RuntimeHooks(supports_disagg_gen_skip_prompt_tokens=reader != "draft"),
+            prepare_disagg_generation_request=lambda request: None,
+        )
+        executor.draft_model_engine = SimpleNamespace(model=draft)
+        executor.drafter = SimpleNamespace(
+            runtime_hooks=RuntimeHooks(supports_disagg_gen_skip_prompt_tokens=reader != "drafter"),
+            draft_model_engine=executor.draft_model_engine,
+        )
+        return executor._create_request_broadcaster()
 
     @pytest.mark.parametrize("single_round", [True, False])
     def test_skipped_prompt_preserves_queued_load_and_helix_positions(
@@ -2683,11 +2700,12 @@ class TestDisaggGenSkipPromptTokens:
         prompt_len = 4 * 64 + 1
         item = self._make_gen_item(101, prompt_len)
         threshold = prompt_len * 4
-        assert not strip_for_gen_skip([item], threshold=threshold + 1)[0].gen_skip_prompt
-
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
         monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", str(threshold))
         dist = _SingleRoundDist(rank=0, supports=single_round)
-        broadcaster = self._broadcaster(monkeypatch, dist)
+        broadcaster = self._broadcaster(dist)
+        short = self._make_gen_item(102, prompt_len - 1)
+        assert broadcaster.broadcast([short])[0].request.num_input_tokens == prompt_len - 1
         root = broadcaster.broadcast([item])
         assert root[0].gen_skip_prompt and root[0].num_input_tokens == prompt_len
         assert item.request.num_input_tokens == prompt_len
@@ -2715,46 +2733,164 @@ class TestDisaggGenSkipPromptTokens:
                 req.add_new_token(99, 0)
                 assert req.get_tokens(0)[req.prompt_len :] == [42, 99]
 
-    @pytest.mark.parametrize("reader", ["target", "draft"])
-    def test_undeclared_generation_hook_gets_full_prompt(self, monkeypatch, reader):
+    @pytest.mark.parametrize("threshold", [0, 4])
+    def test_rebroadcast_preserves_original_length(
+        self, monkeypatch: pytest.MonkeyPatch, threshold: int
+    ) -> None:
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", str(threshold))
+        dist = _SingleRoundDist(rank=0)
+        broadcaster = self._broadcaster(dist)
+        deferred = broadcaster.broadcast([self._make_gen_item(1, 257)])
+        assert deferred[0].request.num_input_tokens == 1
+        broadcaster.broadcast(deferred)
+        received = pickle.loads(pickle.dumps(dist.calls[-1][1]))
+        assert received[0].num_input_tokens == 257
+        request = merge_helix_requests(received, 0, 4, 64, True)[0]
+        assert request.total_input_len_cp == 257
+        assert request.py_position_ids[-1] == 256
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            "default",
+            "target",
+            "draft",
+            "drafter",
+            "sa",
+            "no_transceiver",
+            "non_helix",
+            "reuse",
+            "draft_reuse",
+            "connector",
+            "cache_connector",
+            "router",
+            "remote_tail",
+            "watermark",
+            "unique_tokens",
+            "events",
+            "routed_experts",
+        ],
+    )
+    def test_worker_keeps_full_prompt(self, monkeypatch: pytest.MonkeyPatch, reader: str) -> None:
+        if reader == "default":
+            monkeypatch.delenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", raising=False)
+        else:
+            monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
         monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "16")
         dist = _SingleRoundDist(rank=0)
-        draft = SimpleNamespace(prepare_disagg_generation_request=lambda request: None)
-        broadcaster = self._broadcaster(
-            monkeypatch,
-            dist,
-            target_opt_in=reader != "target",
-            draft=draft if reader == "draft" else None,
-        )
+        broadcaster = self._broadcaster(dist, reader)
         broadcaster.broadcast([self._make_gen_item(1, 4)])
         received = pickle.loads(pickle.dumps(dist.calls[-1][1]))[0]
-        assert not received.gen_skip_prompt
         np.testing.assert_array_equal(
             received.request.get_input_token_ids_array(), [10, 11, 12, 13]
         )
 
-    def test_requests_that_read_the_prompt_keep_all_tokens(self):
+    @pytest.mark.parametrize(
+        "name,value",
+        [
+            ("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "2"),
+            ("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "64k"),
+            ("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "-1"),
+        ],
+    )
+    def test_invalid_configuration(
+        self, monkeypatch: pytest.MonkeyPatch, name: str, value: str
+    ) -> None:
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv(name, value)
+        with pytest.raises(ValueError, match=name):
+            self._broadcaster(_SingleRoundDist(rank=0))
+
+    @pytest.mark.parametrize(
+        "reader",
+        [
+            "context_only",
+            "missing_context",
+            "children",
+            "include_prompt",
+            "context_logits",
+            "repetition_penalty",
+            "presence_penalty",
+            "frequency_penalty",
+            "beam_width",
+            "num_return_sequences",
+            "no_repeat_ngram_size",
+            "prompt_ignore_length",
+            "stop_words",
+            "bad_words",
+            "prompt_logprobs",
+            "prompt_embeds",
+            "trimmed_prefix",
+            "logits_processor",
+            "guided_decoding",
+            "multimodal",
+            "multimodal_data",
+            "mrope",
+            "encoder_ids",
+            "encoder_features",
+            "generation_first",
+            "remote_tail",
+        ],
+    )
+    def test_requests_that_read_the_prompt_keep_all_tokens(
+        self, monkeypatch: pytest.MonkeyPatch, reader: str
+    ) -> None:
+        from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
         from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
-        logprobs = self._make_gen_item(9, 4)
-        logprobs.request.inputs.prompt_logprobs = 1
-        embeds = self._make_gen_item(10, 4)
-        _, prompt_embeds = build_prompt_embeds([10, 11, 12, 13], torch.ones(4, 2))
-        embeds.request.inputs.prompt_embeds = prompt_embeds.identity_only()
-        guarded = [
-            logprobs,
-            embeds,
-            self._make_gen_item(1, 4, request_type=trtllm.RequestType.REQUEST_TYPE_CONTEXT_ONLY),
-            self._make_gen_item(2, 4, exclude_input=False),
-            self._make_gen_item(3, 4, return_context_logits=True),
-            self._make_gen_item(4, 4, repetition_penalty=1.1),
-            self._make_gen_item(5, 4, presence_penalty=0.2),
-            self._make_gen_item(6, 4, frequency_penalty=0.2),
-            self._make_gen_item(7, 4, beam_width=2),
-            self._make_gen_item(8, 4, stop_words=[[11, 12, 99]]),
-        ]
-        out = strip_for_gen_skip(guarded, threshold=16)
-        for orig, res in zip(guarded, out, strict=True):
-            assert res.id == orig.id
-            assert not res.gen_skip_prompt
-            np.testing.assert_array_equal(res.request.get_input_token_ids_array(), [10, 11, 12, 13])
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS", "1")
+        monkeypatch.setenv("TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES", "16")
+        item = self._make_gen_item(1, 4, with_context=reader != "missing_context")
+        raw, inputs = item.request.request, item.request.inputs
+        if reader == "context_only":
+            raw.request_type = trtllm.RequestType.REQUEST_TYPE_CONTEXT_ONLY
+        elif reader == "children":
+            item.child_req_ids = [2]
+        elif reader in ("include_prompt", "context_logits"):
+            output = raw.output_config
+            output.exclude_input_from_output = reader != "include_prompt"
+            output.return_context_logits = reader == "context_logits"
+            raw.output_config = output
+        elif reader in ("stop_words", "bad_words"):
+            setattr(raw, reader, [[11, 12, 99]])
+        elif reader == "prompt_logprobs":
+            inputs.prompt_logprobs = 1
+        elif reader == "prompt_embeds":
+            _, embeds = build_prompt_embeds([10, 11, 12, 13], torch.ones(4, 2))
+            inputs.prompt_embeds = embeds.identity_only()
+        elif reader == "trimmed_prefix":
+            inputs.prompt_trimmed_prefix = 3
+        elif reader == "logits_processor":
+            inputs.logits_post_processors = []
+        elif reader == "guided_decoding":
+            raw.guided_decoding_params = trtllm.GuidedDecodingParams(
+                trtllm.GuidedDecodingParams.GuideType.REGEX, guide="[0-9]+"
+            )
+        elif reader == "multimodal":
+            raw.multimodal_input = trtllm.MultimodalInput([[1, 2]], [1], [2])
+        elif reader == "multimodal_data":
+            inputs.multimodal_data = {}
+        elif reader == "mrope":
+            raw.mrope_config = trtllm.MropeConfig(
+                torch.ones(2, 4), torch.zeros(1, dtype=torch.int32)
+            )
+        elif reader == "encoder_ids":
+            raw.encoder_input_token_ids = [1, 2]
+        elif reader == "encoder_features":
+            raw.encoder_input_features = torch.ones(2, 2)
+        elif reader == "generation_first":
+            inputs.disaggregated_params = DisaggregatedParams(
+                schedule_style=DisaggScheduleStyle.GENERATION_FIRST
+            )
+        elif reader == "remote_tail":
+            inputs.disaggregated_params = DisaggregatedParams(remote_tail_start=2)
+        elif reader != "missing_context":
+            raw.sampling_config = trtllm.SamplingConfig(**{reader: 2})
+
+        dist = _SingleRoundDist(rank=0)
+        self._broadcaster(dist).broadcast([item])
+        received = dist.calls[-1][1][0]
+        np.testing.assert_array_equal(
+            received.request.get_input_token_ids_array(), [10, 11, 12, 13]
+        )

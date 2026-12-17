@@ -76,9 +76,8 @@ class RequestQueueItem:
     # that owns such a request (see RequestBroadcaster).
     num_input_tokens: Optional[int] = None
     prompt_token_ids: Optional[np.ndarray] = None
-    # True when prompt token bytes were intentionally omitted on a disaggregated GEN worker
-    # (TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS=1, enable_block_reuse=False); ``num_input_tokens``
-    # carries the original prompt length and merge paths materialize zero placeholders.
+    # When the broadcast skips prompt IDs, merge_helix_requests uses
+    # num_input_tokens to reconstruct this rank's positions and placeholders.
     gen_skip_prompt: bool = False
 
     def __post_init__(self) -> None:

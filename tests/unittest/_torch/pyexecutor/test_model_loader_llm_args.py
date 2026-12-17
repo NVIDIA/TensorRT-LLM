@@ -3,12 +3,14 @@
 """Model loader configuration and model-specific LLM arguments."""
 
 from contextlib import nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 import torch
 
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import NoTarget
 from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5MoeForCausalLM, Qwen3_5MoeVLModel
 from tensorrt_llm._torch.models.modeling_qwen3_next import Qwen3NextForCausalLM
@@ -71,36 +73,54 @@ def test_modeling_v2_only_architecture_checks_its_target(monkeypatch, tmp_path, 
         model_loader.ModelLoader.load_config_with_defaults(str(tmp_path), args, checkpoint_loader)
 
 
-@pytest.mark.parametrize("prepare_layout", [False, True])
-def test_model_loader_prepares_target_layout(monkeypatch, tmp_path, prepare_layout):
+@pytest.mark.parametrize("layout", ["default", "local", "replace", "change_topology"])
+def test_model_loader_prepares_target_layout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, layout: str
+) -> None:
     """The model constructor and the executor both see the layout chosen by the target."""
     from transformers import LlamaConfig
 
     from tensorrt_llm._torch.models.checkpoints.hf.checkpoint_loader import HfCheckpointLoader
-    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.mapping import CpType, Mapping
 
     class Target(torch.nn.Module):
-        def __init__(self, config):
+        def __init__(self, config: ModelConfig) -> None:
             super().__init__()
             self.model_config = config
-            self.shard_lm_head = config.mapping.enable_lm_head_tp_in_adp
+            self.local_tp = config.mapping.helix_adp_local_tp
 
     class ShardedTarget(Target):
         @classmethod
-        def prepare_model_config(cls, config, llm_args):
-            config.mapping.enable_lm_head_tp_in_adp = True
+        def prepare_model_config(cls, config: ModelConfig, llm_args: TorchLlmArgs) -> None:
+            if layout == "replace":
+                config.mapping = Mapping.from_dict(config.mapping.to_dict())
+            elif layout == "change_topology":
+                config.mapping.rank = 1
+            else:
+                config.mapping.helix_adp_local_tp = True
 
-    target = ShardedTarget if prepare_layout else Target
+    target = Target if layout == "default" else ShardedTarget
     monkeypatch.setattr(model_loader, "modeling_v2_resolve_on_all_ranks", lambda *_: target)
     monkeypatch.setattr(model_loader.memory_init, "allocate_model_on_cuda", lambda *a, **kw: None)
     LlamaConfig(architectures=["LlamaForCausalLM"], num_hidden_layers=1).save_pretrained(tmp_path)
     args = TorchLlmArgs(model=str(tmp_path), modeling_v2="require", load_format="dummy")
-    mapping = Mapping(enable_attention_dp=True)
+    mapping = Mapping(
+        world_size=4,
+        tp_size=2,
+        cp_size=2,
+        enable_attention_dp=True,
+        cp_config={"cp_type": CpType.HELIX},
+    )
     loader = model_loader.ModelLoader(args, mapping, None, None, 128, 128)
-    model, _ = loader.load(str(tmp_path), HfCheckpointLoader(weight_mapper=MagicMock()))
+    checkpoint = HfCheckpointLoader(weight_mapper=MagicMock())
+    if layout in ("replace", "change_topology"):
+        with pytest.raises(ValueError, match="prepare_model_config must preserve"):
+            loader.load(str(tmp_path), checkpoint)
+        return
 
-    assert model.shard_lm_head is prepare_layout
-    assert mapping.enable_lm_head_tp_in_adp is prepare_layout
+    model, _ = loader.load(str(tmp_path), checkpoint)
+    assert model.local_tp is (layout == "local")
+    assert mapping.helix_adp_local_tp is model.local_tp
 
 
 def test_modeling_v2_only_architecture_reports_route_refusal_in_auto(monkeypatch, tmp_path):

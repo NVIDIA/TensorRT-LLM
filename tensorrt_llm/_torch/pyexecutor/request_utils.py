@@ -19,11 +19,22 @@ import numpy as np
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.bindings import executor as tllm_executor
 from tensorrt_llm.bindings.executor import Request
+from tensorrt_llm.disaggregated_params import DisaggScheduleStyle
 from tensorrt_llm.mapping import CpType
 
 from ..distributed import Distributed
 from .hang_detector import HangDetector
 from .llm_request import ExecutorRequest, LlmRequest, executor_request_to_llm_request
+from .sampler.penalties import has_occurrence_penalty
+
+
+def queued_prompt_length(item: "RequestQueueItem") -> int:
+    """Count all prompt tokens for queue statistics, including IDs omitted in transit."""
+    request = item.request
+    if request is None:
+        raise ValueError("A queued request must have a payload to count its prompt tokens")
+    count = item.num_input_tokens if item.num_input_tokens is not None else request.num_input_tokens
+    return count + request.py_prompt_trimmed_prefix
 
 
 def get_num_child_requests(request: ExecutorRequest) -> int:
@@ -475,28 +486,13 @@ def _check_prompt_splice() -> None:
     ):
         raise RuntimeError(
             "The pickled state of tensorrt_llm.bindings.executor.Request no longer leads with "
-            "the prompt as int32 bytes, which broadcasting requests without their prompts "
-            "(RequestBroadcaster prompts_to_owners) relies on."
+            "the prompt as int32 bytes. Both prompts_to_owners and "
+            "TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS require this format."
         )
 
 
-_GEN_SKIP_ENV = "TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS"
-_GEN_SKIP_MIN_BYTES_ENV = "TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES"
-
-
-def gen_skip_requested() -> bool:
-    return os.environ.get(_GEN_SKIP_ENV, "0") == "1"
-
-
-def gen_skip_min_bytes() -> int:
-    try:
-        return int(os.environ.get(_GEN_SKIP_MIN_BYTES_ENV, 4096))
-    except ValueError:
-        return 4096
-
-
 def _gen_prompt_skippable(item: "RequestQueueItem") -> bool:
-    """Whether a disaggregated GENERATION_ONLY request never reads prompt token IDs on GEN."""
+    """Return whether a generation-only request can skip all prompt IDs."""
     req = item.request
     if not item.is_normal_request or item.child_req_ids or not isinstance(req, ExecutorRequest):
         return False
@@ -504,6 +500,16 @@ def _gen_prompt_skippable(item: "RequestQueueItem") -> bool:
     if raw.request_type != tllm_executor.RequestType.REQUEST_TYPE_GENERATION_ONLY:
         return False
     if raw.context_phase_params is None or inputs.prompt_trimmed_prefix:
+        return False
+    params = inputs.disaggregated_params
+    if params is not None and (
+        params.schedule_style not in (None, DisaggScheduleStyle.CONTEXT_FIRST)
+        or params.remote_tail_start is not None
+        or params.prompt_embeds is not None
+        or params.multimodal_positions is not None
+        or params.multimodal_embedding_handles is not None
+        or params.multimodal_hashes is not None
+    ):
         return False
     output_cfg = raw.output_config
     if (
@@ -514,14 +520,13 @@ def _gen_prompt_skippable(item: "RequestQueueItem") -> bool:
         return False
     if (
         raw.multimodal_input is not None
-        or getattr(raw, "prompt_tuning_config", None) is not None
         or raw.guided_decoding_params is not None
         or raw.mrope_config is not None
         or inputs.logits_post_processors is not None
-        or getattr(raw, "logits_post_processor_name", None) is not None
         or inputs.multimodal_data is not None
         or inputs.prompt_embeds is not None
         or inputs.prompt_logprobs is not None
+        or inputs.return_routed_experts
         or raw.encoder_input_token_ids is not None
         or raw.encoder_input_features is not None
     ):
@@ -530,26 +535,22 @@ def _gen_prompt_skippable(item: "RequestQueueItem") -> bool:
         if words and any(len(word) > 1 for word in words):
             return False
     sc = raw.sampling_config
-    if sc is None:
-        return False
-    if (
-        (getattr(sc, "beam_width", 1) or 1) != 1
-        or (getattr(sc, "num_return_sequences", 1) or 1) != 1
-        or getattr(sc, "repetition_penalty", None) not in (None, 1.0)
-        or getattr(sc, "presence_penalty", None) not in (None, 0.0)
-        or getattr(sc, "frequency_penalty", None) not in (None, 0.0)
-        or getattr(sc, "prompt_ignore_length", None) not in (None, 0)
-        or getattr(sc, "no_repeat_ngram_size", None) not in (None, 0)
-    ):
-        return False
-    return True
+    return (
+        sc is not None
+        and sc.beam_width == 1
+        and sc.num_return_sequences in (None, 1)
+        and not has_occurrence_penalty(raw)
+        and not sc.prompt_ignore_length
+        and not sc.no_repeat_ngram_size
+    )
 
 
 def strip_for_gen_skip(items: list["RequestQueueItem"], threshold: int) -> list["RequestQueueItem"]:
-    """Rank 0: omit prompt token bytes for GENERATION_ONLY requests whose token values are unused."""
+    """Skip unused prompt IDs on rank zero before broadcasting generation requests."""
     out = []
     for item in items:
-        if not _gen_prompt_skippable(item):
+        # A control request can defer this item to the next broadcast.
+        if item.gen_skip_prompt or not _gen_prompt_skippable(item):
             out.append(item)
             continue
         assert item.request is not None
@@ -598,6 +599,8 @@ class RequestBroadcaster:
     Requests go out without their prompt_embeds rows (``_without_prompt_embeds_rows``).
     With ``prompts_to_owners`` the broadcast carries requests without their prompts, and
     ``deliver_prompts`` sends each prompt only to the rank the request is admitted on.
+    With ``gen_skip_min_bytes``, eligible Helix generation requests skip prompt IDs on
+    every rank, including rank zero. The threshold counts four bytes per ID.
     """
 
     def __init__(
@@ -606,6 +609,7 @@ class RequestBroadcaster:
         hang_detector: HangDetector,
         sync_clock: bool = False,
         prompts_to_owners: bool = False,
+        gen_skip_min_bytes: int | None = None,
     ) -> None:
         self.dist = dist
         self.hang_detector = hang_detector
@@ -618,14 +622,11 @@ class RequestBroadcaster:
         self.rank0_now: Optional[float] = None
         self.aux: Optional[float] = None
         self.rank0_aux: Optional[float] = None
-        if prompts_to_owners:
+        if prompts_to_owners or gen_skip_min_bytes is not None:
             # Every rank fails here at startup, rather than rank 0 alone mid-broadcast.
             _check_prompt_splice()
         self.prompts_to_owners = prompts_to_owners
-        # Disaggregated GEN zero-prompt broadcast (TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS=1, default off):
-        # omits unused prompt token bytes across all ranks when enable_block_reuse is False.
-        self.disagg_gen_skip_prompt_tokens = False
-        self._gen_skip_min_bytes = gen_skip_min_bytes()
+        self._gen_skip_min_bytes = gen_skip_min_bytes
 
     def broadcast(
         self,
@@ -635,6 +636,8 @@ class RequestBroadcaster:
         prefer_cpu: bool = False,
     ) -> list["RequestQueueItem"]:
         """Broadcast self-contained request envelopes across ranks.
+
+        All ranks receive the original length when Helix generation skips prompt IDs.
 
         Args:
             new_requests: Requests fetched on rank 0 (ignored on other ranks).
@@ -651,7 +654,7 @@ class RequestBroadcaster:
                 broadcast directly. Must be passed with the same value on all
                 ranks.
         """
-        if self.disagg_gen_skip_prompt_tokens and self.dist.rank == 0 and new_requests:
+        if self._gen_skip_min_bytes is not None and self.dist.rank == 0 and new_requests:
             new_requests = strip_for_gen_skip(new_requests, self._gen_skip_min_bytes)
         if not known_nonempty:
             if self._single_round(prefer_cpu):
@@ -666,7 +669,6 @@ class RequestBroadcaster:
                 return []
 
         if self.dist.rank == 0:
-            # Preserve the original envelopes on rank 0 (with eligible GEN prompts stripped).
             self._broadcast_requests(new_requests)
         else:
             with self.hang_detector.pause():
@@ -730,7 +732,6 @@ class RequestBroadcaster:
         if received is None:
             return []
         if self.dist.rank == 0:
-            # Preserve the original objects on rank 0.
             return new_requests
         return received
 
@@ -820,7 +821,7 @@ class RequestBroadcaster:
         return payloads
 
     def _root_payloads(self, new_requests: list["RequestQueueItem"]) -> list["RequestQueueItem"]:
-        """Rank 0's copies of ``new_requests`` as broadcast; rank 0 keeps the originals."""
+        """Prepare peer payloads without changing the requests that rank zero keeps."""
         payloads = [_without_prompt_embeds_rows(item) for item in new_requests]
         if self.prompts_to_owners:
             payloads = [_without_prompt(item) for item in payloads]

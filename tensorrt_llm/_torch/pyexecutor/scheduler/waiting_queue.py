@@ -27,6 +27,7 @@ from tensorrt_llm.llmapi.llm_args import WaitingQueuePolicy
 from tensorrt_llm.logger import logger
 
 from ..executor_request_queue import RequestQueueItem
+from ..request_utils import queued_prompt_length
 
 
 class QueuedLoadTracker:
@@ -60,13 +61,7 @@ class QueuedLoadTracker:
             entry[2] += 1
             return
         try:
-            # The prompt length, with the ids a prompt-tail transport left out.
-            base_tokens = (
-                item.num_input_tokens
-                if item.num_input_tokens is not None
-                else item.request.num_input_tokens
-            )
-            tokens = int(base_tokens + item.request.py_prompt_trimmed_prefix)
+            tokens = int(queued_prompt_length(item))
             is_gen = item.request.request_type == RequestType.REQUEST_TYPE_GENERATION_ONLY
         except (AttributeError, TypeError) as e:
             logger.warning(

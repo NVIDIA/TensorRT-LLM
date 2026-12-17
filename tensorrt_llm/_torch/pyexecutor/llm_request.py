@@ -1072,7 +1072,7 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # Owned entirely on the Python side: the TorchSampler is the only
         # consumer, so the C++ request no longer carries a copy.
         self.py_embedding_bias = embedding_bias
-        self.py_position_ids: list[int] | None = kwargs.pop(
+        self.py_position_ids: list[int] | np.ndarray | None = kwargs.pop(
             "position_ids", None)
         self.py_guided_decoding_params = kwargs.pop("guided_decoding_params",
                                                     None)
@@ -2071,8 +2071,8 @@ def executor_request_to_llm_request(
     executor_request: ExecutorRequest | tllm_executor.Request,
     child_req_ids: List[int],
     exclude_last_generation_logits: bool,
-    input_token_ids: Optional[List] = None,
-    position_ids: Optional[List] = None,
+    input_token_ids: list[int] | np.ndarray | None = None,
+    position_ids: list[int] | np.ndarray | None = None,
     track_unique_tokens: bool = True,
     locality_domain_id: Optional[int] = None,
     *,
