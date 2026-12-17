@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import fnmatch
 import os
 from dataclasses import dataclass, replace
 from enum import Enum
@@ -1703,7 +1702,7 @@ class LTXModel(BaseDiffusionModel):
           - FeedForward:        ``ff.net.0.proj / ff.net.2`` → ``ff.up_proj / ff.down_proj``
 
         Returns a combined list containing both original and remapped patterns
-        so that ``fnmatch`` can match either convention.
+        so that exclusions can match either convention.
         """
         remapped: set[str] = set()
         for entry in exclude_modules:
@@ -1731,12 +1730,12 @@ class LTXModel(BaseDiffusionModel):
         kv_cache_quant_algo = quant_config.kv_cache_quant_algo if quant_config else None
         no_quant_config = QuantConfig(kv_cache_quant_algo=kv_cache_quant_algo)
 
-        needs_remap = quant_config.quant_algo in (QuantAlgo.FP8,)
-        if needs_remap:
-            # FP8 static checkpoint: remap exclude names (see above)
-            all_patterns = self._remap_exclude_modules(quant_config.exclude_modules)
-        else:
-            all_patterns = list(quant_config.exclude_modules)
+        if quant_config.quant_algo == QuantAlgo.FP8:
+            quant_config = quant_config.model_copy(
+                update={
+                    "exclude_modules": self._remap_exclude_modules(quant_config.exclude_modules)
+                }
+            )
 
         wrapped_prefixes = {
             f"{name}.inner.": f"{name}."
@@ -1750,10 +1749,9 @@ class LTXModel(BaseDiffusionModel):
                     if name.startswith(actual_prefix):
                         logical_name = logical_prefix + name[len(actual_prefix) :]
                         break
-                is_excluded = any(
-                    fnmatch.fnmatchcase(candidate, pattern)
-                    for candidate in (name, logical_name)
-                    for pattern in all_patterns
+                is_excluded = quant_config.is_module_excluded_from_quantization(name) or (
+                    logical_name != name
+                    and quant_config.is_module_excluded_from_quantization(logical_name)
                 )
                 if is_excluded and getattr(module, "quant_config", None) is not None:
                     module.quant_config = no_quant_config

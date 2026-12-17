@@ -12,6 +12,7 @@
   "height": 512,
   "width": 768,
   "num_frames": 49,
+  "audio_samples": 96480,
   "num_inference_steps": 8,
   "guidance_scale": 5.0,
   "seed": 42,
@@ -30,5 +31,21 @@
   "distilled_lora": "ltx-2.3-22b-distilled-lora-384-1.1.safetensors",
   "distilled_lora_strength": 1.0,
   "spatial_upsampler": "ltx-2.3-spatial-upscaler-x2-1.1.safetensors",
-  "refine_audio": false
+  "refine_audio": false,
+  "ulysses": {
+    "video": "ltx23_two_stage_33f_trtllm_bf16_1gpu.mp4",
+    "audio": "ltx23_two_stage_33f_trtllm_bf16_1gpu.wav",
+    "source": "TensorRT-LLM LTX23TwoStagesPipeline, BF16, 1x B200",
+    "trtllm_runtime": "1.4.0rc7 with PR #21979 VisualGen sources",
+    "config": "ltx23-t2v-bf16-1gpu.yaml",
+    "prompt": "A beautiful sunset over the ocean",
+    "num_frames": 33,
+    "audio_samples": 63840,
+    "torch_compile": true,
+    "cuda_graph": true,
+    "torch_version": "2.15.0+cu132",
+    "cuda_version": "13.2",
+    "video_sha256": "13ad17d512b7db8abb4fbc503d4bfca21880a526f3058e943c16da95fb409ee4",
+    "audio_sha256": "bf48686c2514eebebb12ee3041fa0fcffb4334d70ce1510e8ed3e9defe06c881"
+  }
 }

@@ -203,8 +203,9 @@ python examples/visual_gen/models/ltx23.py \
 For NVFP4, use `ltx23-t2v-two-stage-fp4-1gpu.yaml` instead. For BF16, use
 `ltx23-t2v-bf16-1gpu.yaml` with the same two auxiliary paths. The pipeline does not
 discover or download auxiliary files. Omitting both paths selects single-stage generation;
-supplying only one is an error. `TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE=1` forces single-stage
-and warns if it overrides the configured paths.
+supplying only one is an error. The pipeline validates the path pair and cache settings
+before it checks `TLLM_LTX2_FORCE_ONE_STAGE_PIPELINE=1`. This flag overrides a valid
+pair and logs a warning. To use TeaCache or Cache-DiT, remove both paths.
 
 Refinement uses resident original/LoRA-merged weights.
 Retake, caching, runtime LoRA, and CPU offloading are not supported in two-stage generation.

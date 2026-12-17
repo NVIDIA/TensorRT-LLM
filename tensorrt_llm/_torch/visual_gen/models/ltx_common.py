@@ -82,11 +82,15 @@ def load_spatial_upsampler(
             raise
         logger.warning(f"Using default upsampler metadata for {path}: {exc}")
 
+    if strict and not isinstance(config, dict):
+        raise ValueError(f"Expected a JSON object in upsampler config: {sft_paths[0]}")
     upsampler = LatentUpsamplerConfigurator.from_config(config)
     state_dict: Dict[str, torch.Tensor] = {}
     for checkpoint in sft_paths:
         with safetensors.torch.safe_open(checkpoint, framework="pt") as handle:
             for key in handle.keys():
+                if strict and key in state_dict:
+                    raise ValueError(f"Duplicate upsampler key {key!r} in shard {checkpoint}")
                 state_dict[key] = handle.get_tensor(key)
 
     missing, unexpected = upsampler.load_state_dict(state_dict, strict=strict)
@@ -205,6 +209,8 @@ def load_lora_deltas(
     for path in sft_paths:
         with safetensors.torch.safe_open(path, framework="pt") as f:
             for key in f.keys():
+                if strict and key in raw:
+                    raise ValueError(f"Duplicate LoRA key {key!r} in shard {path}")
                 raw[key] = f.get_tensor(key)
 
     down_suffix = (".lora_A.weight", ".lora_down.weight")
@@ -221,10 +227,14 @@ def load_lora_deltas(
     for key, tensor in raw.items():
         base = _strip(key, down_suffix)
         if base is not None:
+            if strict and base in down_keys:
+                raise ValueError(f"Duplicate LoRA down factor for {base!r}: {key}")
             down_keys[base] = tensor
             continue
         base = _strip(key, up_suffix)
         if base is not None:
+            if strict and base in up_keys:
+                raise ValueError(f"Duplicate LoRA up factor for {base!r}: {key}")
             up_keys[base] = tensor
             continue
         if key.endswith(".alpha"):
@@ -302,6 +312,8 @@ def load_lora_deltas(
 
         if f"{fused_key}.weight" not in model_params:
             continue
+        if strict and fused_key in deltas:
+            raise ValueError(f"Both fused and separate LoRA deltas target {fused_key!r}")
 
         deltas[fused_key] = torch.cat([deltas[q_key], deltas[k_key], deltas[v_key]], dim=0)
         fused_keys.update((q_key, k_key, v_key))

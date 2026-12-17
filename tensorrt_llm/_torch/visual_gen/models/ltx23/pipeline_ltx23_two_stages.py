@@ -15,7 +15,6 @@ import torch
 from safetensors import SafetensorError
 
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
-from tensorrt_llm._torch.visual_gen.pipeline_registry import register_pipeline
 from tensorrt_llm._utils import nvtx_range
 from tensorrt_llm.quantization import QuantAlgo
 
@@ -40,7 +39,6 @@ if TYPE_CHECKING:
 _STAGE_2_SIGMAS = (0.909375, 0.725, 0.421875, 0.0)
 
 
-@register_pipeline("LTX23TwoStagesPipeline")
 class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
     """Full-dev-model two-stage generation with BF16, FP8, or NVFP4 weights."""
 
@@ -172,8 +170,7 @@ class LTX23TwoStagesPipeline(LTXTwoStageMixin, LTX23Pipeline):
             ),
             latent_channels=1,
         )
-        parallel = self.pipeline_config.parallel
-        divisor = parallel.ulysses_size * parallel.ring_size
+        divisor = self.pipeline_config.parallel.seq_parallel_size
         tokens = shape.frames * shape.height * shape.width
         if tokens % divisor:
             raise ValueError(

@@ -2410,7 +2410,9 @@ class TestLTX23TwoStagePipeline:
                 torch.testing.assert_close(audio_latents, original_audio)
 
     @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
-    @pytest.mark.parametrize("quant_algo", ["FP8_BLOCK_SCALES", "NVFP4"])
+    @pytest.mark.parametrize(
+        "quant_algo", ["FP8_BLOCK_SCALES", "FP8_PER_CHANNEL_PER_TOKEN", "NVFP4"]
+    )
     def test_ltx23_quantized_cache_survives_post_load(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, quant_algo: str
     ) -> None:
@@ -2423,7 +2425,7 @@ class TestLTX23TwoStagePipeline:
         if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
             pytest.skip("LTX-2.3 quantized recipes require SM100/SM103")
 
-        out_features, in_features = (256, 256) if quant_algo == "FP8_BLOCK_SCALES" else (112, 256)
+        out_features, in_features = (112, 256) if quant_algo == "NVFP4" else (256, 256)
         quant_config = QuantConfig(
             quant_algo=quant_algo, group_size=16 if quant_algo == "NVFP4" else 128
         )
@@ -2481,6 +2483,10 @@ class TestLTX23TwoStagePipeline:
             original_dense = ltx_common._dequantize_fp8_weight(
                 transformer.proj.weight, transformer.proj.weight_scale, packed=True
             )
+        elif quant_algo == "FP8_PER_CHANNEL_PER_TOKEN":
+            scales = transformer.proj.weight_scale
+            assert scales.shape == (out_features,) and scales.dtype == torch.float32
+            original_dense = transformer.proj.weight.float() * scales[:, None]
         else:
             assert transformer.proj.weight.shape[0] > out_features
             original_dense = ltx_common._dequantize_fp4_weight(
@@ -2490,7 +2496,7 @@ class TestLTX23TwoStagePipeline:
                 transformer.proj.weight.shape[0],
                 in_features,
             )[:out_features]
-        # Match the shared merge contract: packed FP8 dequantizes to FP32,
+        # Match the shared merge contract: packed and rowwise FP8 dequantize to FP32,
         # whereas NVFP4 dequantizes to BF16. Do not add an extra BF16 rounding
         # boundary to the independent load-time-quantized reference.
         delta = (b.float() @ a.float()).to(device="cuda", dtype=original_dense.dtype)
@@ -2535,6 +2541,110 @@ class TestLTX23TwoStagePipeline:
                 )
         finally:
             cache.bind_original()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("config", ["null", "[]", "{}", None])
+def test_strict_upsampler_metadata(tmp_path: Path, config: str | None) -> None:
+    from unittest.mock import patch
+
+    from safetensors.torch import save_file
+
+    path = tmp_path / "upsampler.safetensors"
+    metadata = {"config": config} if config is not None else None
+    save_file({"weight": torch.ones(2, 2)}, str(path), metadata=metadata)
+    with patch.object(
+        ltx_common.LatentUpsamplerConfigurator,
+        "from_config",
+        return_value=torch.nn.Linear(2, 2, bias=False),
+    ) as build:
+        if config in ("null", "[]"):
+            with pytest.raises(ValueError, match="JSON object.*upsampler.safetensors"):
+                ltx_common.load_spatial_upsampler(
+                    str(path), torch.device("cpu"), torch.float32, strict=True
+                )
+            build.assert_not_called()
+        else:
+            ltx_common.load_spatial_upsampler(
+                str(path), torch.device("cpu"), torch.float32, strict=True
+            )
+            build.assert_called_once_with({})
+
+
+@pytest.mark.cpu_only
+def test_strict_upsampler_shards_cannot_overwrite_weights(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from safetensors.torch import save_file
+
+    save_file({"weight": torch.ones(2, 2)}, str(tmp_path / "a.safetensors"))
+    save_file({"bias": torch.zeros(2)}, str(tmp_path / "b.safetensors"))
+    args = str(tmp_path), torch.device("cpu"), torch.float32
+    with patch.object(
+        ltx_common.LatentUpsamplerConfigurator, "from_config", return_value=torch.nn.Linear(2, 2)
+    ):
+        loaded = ltx_common.load_spatial_upsampler(*args, strict=True)
+        torch.testing.assert_close(loaded.weight, torch.ones(2, 2))
+        save_file({"weight": torch.zeros(2, 2)}, str(tmp_path / "c.safetensors"))
+        with pytest.raises(ValueError, match="Duplicate upsampler key 'weight'.*c.safetensors"):
+            ltx_common.load_spatial_upsampler(*args, strict=True)
+        loaded = ltx_common.load_spatial_upsampler(*args)
+        torch.testing.assert_close(loaded.weight, torch.zeros(2, 2))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("down,up", [("A", "B"), ("down", "up")])
+@pytest.mark.parametrize("duplicate", ["down", "up", "raw"])
+def test_strict_lora_shard_collisions(tmp_path: Path, down: str, up: str, duplicate: str) -> None:
+    from safetensors.torch import save_file
+
+    module = torch.nn.Linear(2, 2, bias=False)
+    save_file({f"weight.lora_{down}.weight": torch.ones(1, 2)}, str(tmp_path / "a.safetensors"))
+    save_file({f"weight.lora_{up}.weight": torch.ones(2, 1)}, str(tmp_path / "b.safetensors"))
+    deltas = ltx_common.load_lora_deltas(str(tmp_path), module, strict=True)
+    torch.testing.assert_close(deltas["weight"], torch.ones(2, 2))
+
+    if duplicate == "raw":
+        alias, error = down, "key .*c.safetensors"
+    elif duplicate == "down":
+        alias, error = ("down" if down == "A" else "A"), "down factor"
+    else:
+        alias, error = ("up" if up == "B" else "B"), "up factor"
+    shape = (2, 1) if duplicate == "up" else (1, 2)
+    save_file({f"weight.lora_{alias}.weight": torch.zeros(shape)}, str(tmp_path / "c.safetensors"))
+    with pytest.raises(ValueError, match=f"Duplicate LoRA {error}"):
+        ltx_common.load_lora_deltas(str(tmp_path), module, strict=True)
+    if duplicate == "raw":
+        loose = ltx_common.load_lora_deltas(str(tmp_path), module)
+        torch.testing.assert_close(loose["weight"], torch.zeros(2, 2))
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("layout", ["fused", "split", "both"])
+def test_strict_lora_qkv_targets(tmp_path: Path, layout: str) -> None:
+    from safetensors.torch import save_file
+
+    model = torch.nn.Module()
+    model.attn = torch.nn.Module()
+    model.attn.qkv_proj = torch.nn.Linear(2, 6, bias=False)
+    factors = {}
+    if layout != "fused":
+        for i, name in enumerate(("to_q", "to_k", "to_v"), 1):
+            factors[f"attn.{name}.lora_A.weight"] = torch.ones(1, 2)
+            factors[f"attn.{name}.lora_B.weight"] = torch.full((2, 1), float(i))
+    if layout != "split":
+        factors["attn.qkv_proj.lora_A.weight"] = torch.ones(1, 2)
+        factors["attn.qkv_proj.lora_B.weight"] = torch.ones(6, 1)
+    save_file(factors, str(tmp_path / "adapter.safetensors"))
+    if layout == "both":
+        with pytest.raises(ValueError, match="Both fused and separate.*attn.qkv_proj"):
+            ltx_common.load_lora_deltas(str(tmp_path), model, strict=True)
+    else:
+        result = ltx_common.load_lora_deltas(str(tmp_path), model, strict=True)
+        assert list(result) == ["attn.qkv_proj"]
+        values = [1, 2, 3] if layout == "split" else [1, 1, 1]
+        expected = torch.tensor(values, dtype=torch.float32).repeat_interleave(2)
+        torch.testing.assert_close(result["attn.qkv_proj"], expected[:, None].expand(6, 2))
 
 
 @pytest.mark.cpu_only
@@ -2597,21 +2707,34 @@ def test_strict_lora_accepts_one_supported_prefix(tmp_path: Path, prefix: str) -
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("size,valid", [(320, False), (384, True)])
+@pytest.mark.parametrize(
+    "parallel,frames", [({"ulysses_size": 2}, 49), ({"attn2d_size": (2, 2)}, 17)]
+)
+@pytest.mark.parametrize("height,width,valid", [(576, 832, False), (512, 768, True)])
 def test_ltx23_stage1_sequence_divisibility_is_checked_before_warmup(
-    size: int, valid: bool
+    parallel: dict, frames: int, height: int, width: int, valid: bool
 ) -> None:
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.visual_gen.models.ltx23.pipeline_ltx23 import LTX23Pipeline
     from tensorrt_llm.visual_gen.args import ParallelConfig
 
     pipeline = object.__new__(LTX23TwoStagesPipeline)
     torch.nn.Module.__init__(pipeline)
-    pipeline.pipeline_config = DiffusionPipelineConfig(parallel=ParallelConfig(ulysses_size=2))
+    pipeline.pipeline_config = DiffusionPipelineConfig(parallel=ParallelConfig(**parallel))
     assert pipeline.resolution_multiple_of == (64, 64)
-    if valid:
-        pipeline.validate_resolution(size, size, 49)
-    else:
-        with pytest.raises(ValueError, match="stage-1 video token count"):
-            pipeline.validate_resolution(size, size, 49)
+    inputs = dict(prompt="test", seed=42, height=height, width=width, num_frames=frames)
+    with patch.object(LTX23Pipeline, "forward") as forward:
+        if valid:
+            pipeline.forward(**inputs)
+            forward.assert_called_once()
+            assert forward.call_args.kwargs["height"] == height // 2
+            assert forward.call_args.kwargs["width"] == width // 2
+            assert forward.call_args.kwargs["num_frames"] == frames
+        else:
+            with pytest.raises(ValueError, match="stage-1 video token count"):
+                pipeline.forward(**inputs)
+            forward.assert_not_called()
 
 
 @pytest.mark.cpu_only
@@ -2720,8 +2843,14 @@ def test_ltx23_cache_argument_hook_rejects_unknown_keys_even_when_none() -> None
         ("transformer_blocks.0.proj", True),
         ("transformer_blocks.0.inner.proj", True),
         ("transformer_blocks.*.proj", True),
+        ("transformer_blocks.0", True),
+        ("transformer_blocks.0.inner", True),
+        (r"re:transformer_blocks\.0\.proj", True),
+        (r"re:transformer_blocks\.1", False),
+        ("transformer_blocks.1", False),
         ("transformer_blocks.1.proj", False),
         ("transformer_blocks.0.projection", False),
+        ("transformer_blocks.0.to_q", True),
     ],
 )
 def test_cache_dit_quant_exclusions_match_logical_and_wrapped_paths(
@@ -2736,12 +2865,19 @@ def test_cache_dit_quant_exclusions_match_logical_and_wrapped_paths(
 
     model = object.__new__(LTXModel)
     torch.nn.Module.__init__(model)
-    quant = QuantConfig(quant_algo="FP8_BLOCK_SCALES", exclude_modules=[pattern])
+    static = pattern.endswith(".to_q")
+    quant = QuantConfig(
+        quant_algo="FP8" if static else "FP8_BLOCK_SCALES", exclude_modules=[pattern]
+    )
     model.model_config = DiffusionModelConfig(quant_config=quant)
     inner = torch.nn.Module()
     projection = Linear(128, 128, bias=False, dtype=torch.bfloat16, quant_config=quant)
-    inner.proj = projection
+    if static:
+        inner.qkv_proj = projection
+    else:
+        inner.proj = projection
     model.transformer_blocks = torch.nn.ModuleList([LTX2CacheDiTPattern0BlockWrapper(inner, model)])
     model._apply_quant_config_exclude_modules()
+    assert model.model_config.quant_config.exclude_modules == [pattern]
     assert projection.quant_config is not None
     assert (projection.quant_config.quant_algo is None) is excluded
