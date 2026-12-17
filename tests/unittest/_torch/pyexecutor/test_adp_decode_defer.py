@@ -170,7 +170,8 @@ def test_router_arms_on_large_generation_workers_of_an_opted_in_model(world, kv_
 
 
 def test_model_without_the_hook_gets_no_deferral():
-    """KV-balanced admission alone (a model that does not set RuntimeHooks.adp_decode_defer) defers nothing."""
+    """KV-balanced admission alone (a model that does not set RuntimeHooks.adp_decode_defer) defers nothing
+    and keeps main's admission plan (no step-cost score)."""
     adp_config = AttentionDpConfig(enable_kv_balanced_admission=True)
     router = ADPRouter.create(
         dist=_dist(0, 32), has_seq_slot_headroom=False, attention_dp_config=adp_config
@@ -178,6 +179,7 @@ def test_model_without_the_hook_gets_no_deferral():
     assert isinstance(router, DefaultADPRouter)
     assert router.kv_balanced_admission
     assert router.decode_defer is None
+    assert router.admission_score_tokens is None
     assert router.rank_state_payload_width(False) == len(RankState(rank=0).serialize(False))
     opted_in = ADPRouter.create(
         dist=_dist(0, 32),
@@ -186,6 +188,7 @@ def test_model_without_the_hook_gets_no_deferral():
         decode_defer=True,
     )
     assert opted_in.decode_defer is not None
+    assert opted_in.admission_score_tokens is not None
 
 
 def test_router_gathers_decode_work_and_plans():

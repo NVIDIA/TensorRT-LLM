@@ -1007,8 +1007,10 @@ class DefaultADPRouter(ADPRouter):
                 f"{type(kv_balanced_admission_planner).__name__}"
             )
         # Request-equivalent KV tokens of the step-cost admission score, or None.
+        # The score shares the decode deferral's cost model, so only a model that
+        # opts into the deferral uses it.
         self.admission_score_tokens = (
-            ADMISSION_SCORE_DEFAULT_TOKENS if kv_balanced_admission else None
+            ADMISSION_SCORE_DEFAULT_TOKENS if kv_balanced_admission and decode_defer else None
         )
         if self.admission_score_tokens:
             logger.info(
