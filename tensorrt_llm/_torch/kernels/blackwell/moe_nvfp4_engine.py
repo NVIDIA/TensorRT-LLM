@@ -801,7 +801,7 @@ class MoeNvfp4Engine(PersistentMoeEngine):
         sb_base = sB.iterator.toint()
         sfb_base = sSFB.iterator.toint()
         route_done = None
-        if cutlass.const_expr(self.route):
+        if cutlass.const_expr(self.route or self.ownk_rows > 0):
             # Completes once every epilogue thread wrote its routing outputs, which the MoE-output all-reduce reads
             # before (Lamport FC2) or without its dependency wait: the scheduler releases the dependents after it.
             route_done = smem.allocate_tensor(
@@ -1174,6 +1174,11 @@ class MoeNvfp4Engine(PersistentMoeEngine):
                     tidx,
                     bidx,
                 )
+                # Only CTA 0 publishes packed routing. Every CTA has its own
+                # scheduler and must complete its local release barrier.
+                if bidx == 0:
+                    _fence_gpu()
+                cute.arch.mbarrier_arrive(route_done)
             self.epilogue(
                 acc_full,
                 acc_empty,
@@ -2311,18 +2316,31 @@ def moe_nvfp4_engine(
         if ownk_lg is not None
         else (0, 10, 64)
     )
+    from ...cute_dsl_utils import smem_optin_bytes
+
+    route_lists, route_top_k = 0, 0
+    if candidates is not None:
+        m = xq.shape[0]
+        assert candidates.dim() == 3 and candidates.shape[0] == m <= ROUTE_MAX_ROWS
+        _, route_lists, route_top_k = candidates.shape
+        assert route_error(route_top_k, route_lists) is None, route_error(route_top_k, route_lists)
     per_stage = (128 + n_max) * tile_k // 2 + 2 * 128 * tile_k // SF_VEC
     ownk_smem = 4 * ownk_max_exp * ((ownk_rows + 31) // 32) + 512 if ownk_lg is not None else 0
-    fixed_smem = 14336 + ownk_smem
+    # s_pick lives outside the operand ring. The single-CTA automatic budget
+    # already reserves routing scratch in NON_RING_SMEM.
+    fixed_smem = 14336 + ownk_smem + ROUTE_MAX_ROWS * route_top_k * 4
     max_ctas_per_sm = 512 // _tmem_alloc_cols(n_max, tile_k)
     ctas_per_sm = min(ctas_per_sm, max_ctas_per_sm)
-    if ctas_per_sm > 1:
-        from ...cute_dsl_utils import smem_optin_bytes
-
+    if ctas_per_sm > 1 or num_stages_override > 0:
         smem_cap = smem_optin_bytes(xq.device)
         min_stages = num_stages_override if num_stages_override > 0 else 2
-        smem_max_ctas = max(1, smem_cap // (fixed_smem + min_stages * per_stage))
-        ctas_per_sm = min(ctas_per_sm, smem_max_ctas)
+        required = fixed_smem + min_stages * per_stage
+        if required > smem_cap:
+            raise ValueError(
+                f"MoE engine requires {required} bytes of shared memory per CTA for "
+                f"{min_stages} stages, exceeding the device limit of {smem_cap}"
+            )
+        ctas_per_sm = min(ctas_per_sm, smem_cap // required)
     if num_stages_override > 0:
         num_stages = num_stages_override
     elif ctas_per_sm > 1:
@@ -2352,7 +2370,6 @@ def moe_nvfp4_engine(
         Int64(state.data_ptr()),
         Int32(e),
     )
-    route_lists, route_top_k = 0, 0
     route_args = ()
     if ownk_lg is not None:
         assert ownk_wts is not None and ownk_e2p is not None
@@ -2367,10 +2384,6 @@ def moe_nvfp4_engine(
             Int32(ownk_local_start),
         )
     elif candidates is not None:
-        m = xq.shape[0]
-        assert candidates.dim() == 3 and candidates.shape[0] == m <= ROUTE_MAX_ROWS
-        _, route_lists, route_top_k = candidates.shape
-        assert route_error(route_top_k, route_lists) is None, route_error(route_top_k, route_lists)
         assert candidates.dtype == torch.int32 and candidates.is_contiguous()
         assert topk_ids.shape == (m, route_top_k) and topk_ids.dtype == torch.int32
         assert topk_weights.shape == (m, route_top_k) and topk_weights.dtype == torch.bfloat16

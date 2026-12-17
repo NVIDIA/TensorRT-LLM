@@ -1098,6 +1098,63 @@ def test_engine_routes_before_releasing_its_dependents(m, release_after_wait, st
         )
 
 
+@pytest.mark.parametrize("release_after_wait", [False, True])
+@pytest.mark.parametrize("fc2_chunk", [1, 3])
+def test_ownk_routes_before_releasing_its_dependents(
+    monkeypatch, state, release_after_wait, fc2_chunk
+):
+    """A no-wait PDL consumer must see CTA 0's packed outputs across the persistent grid."""
+    import cuda.bindings.driver as cuda
+    import cutlass.cute as cute
+    from cutlass import Int32, Int64
+
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    m, tile = 63, 32
+    ex = _experts()
+    xq, xsf, ids, weights = _inputs(m, ex, seed=101)
+    # Only a few experts work, so most CTAs can release their dependents early.
+    ids[:] = torch.arange(TOPK, device="cuda")
+    packed = torch.zeros((m, 24), dtype=torch.int16, device="cuda")
+    packed[:, :TOPK] = ids
+    packed[:, TOPK : 2 * TOPK] = weights.view(torch.int16)
+    views, _ = _tables(ids, tile)
+    e2p = torch.empty_like(ids)
+    wts = torch.empty_like(weights)
+    got = torch.empty((m * TOPK, 2), dtype=torch.int32, device="cuda")
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    reader = cute.compile(_pdl_table_reader(), Int64(0), Int64(0), Int64(0), Int32(0), stream)
+    for poison in (-7, 0x2AAA) * 4:
+        e2p.fill_(poison)
+        wts.view(torch.int16).fill_(poison)
+        got.fill_(poison)
+        torch.cuda.synchronize()
+        _engine_on(
+            ex,
+            xq,
+            xsf,
+            views,
+            tile,
+            state,
+            poison,
+            sync=False,
+            release_after_wait=release_after_wait,
+            fc2_chunk=fc2_chunk,
+            ownk_lg=packed,
+            ownk_e2p=e2p,
+            ownk_wts=wts,
+        )
+        reader(
+            Int64(e2p.data_ptr()),
+            Int64(wts.data_ptr()),
+            Int64(got.data_ptr()),
+            Int32(m * TOPK),
+            stream,
+        )
+        torch.cuda.synchronize()
+        assert torch.equal(got[:, 0], views[0][: m * TOPK])
+        assert torch.equal(got[:, 1], weights.view(torch.int16).flatten().int() & 0xFFFF)
+
+
 def _ref_route(logits, top_k):
     """Host routing of BF16 ``logits`` for ``top_k``: ids by reduceTopK key (equal logits to the smaller expert) and
     the weights with the route front's arithmetic (exp of v - v0, warp-butterfly sum, divide, round to BF16)."""
@@ -1359,7 +1416,7 @@ def test_ownk_routing_matches_host_tables(m, top_k, n_max, flat_outputs, state):
     assert torch.equal(out[rows].view(torch.int16), ref[rows].view(torch.int16))
 
 
-def test_ownk_routing_validates_layout_and_output_contracts():
+def test_ownk_routing_validates_layout_and_output_contracts(monkeypatch):
     """``moe_nvfp4_engine`` rejects padded-row ``ownk_lg`` views, undersized or non-contiguous
     outputs, and device/dtype mismatches before launching the kernel."""
     from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import moe_nvfp4_engine
@@ -1422,6 +1479,23 @@ def test_ownk_routing_validates_layout_and_output_contracts():
             ownk_wts=ownk_wts,
             **extra,
         )
+
+    with pytest.raises(ValueError, match="shared memory per CTA"):
+        _call(ownk_lg=None, num_stages_override=100)
+
+    # Two stages fit exactly without s_pick. Candidate routing needs its own
+    # 64 x top_k int32 array even when density falls back to one CTA per SM.
+    from tensorrt_llm._torch import cute_dsl_utils
+
+    with monkeypatch.context() as patch:
+        patch.setattr(cute_dsl_utils, "smem_optin_bytes", lambda device: 14336 + 2 * 22528)
+        with pytest.raises(ValueError, match="shared memory per CTA"):
+            _call(
+                ownk_lg=None,
+                candidates=torch.empty((m, 2, top_k), dtype=torch.int32, device=dev),
+                ctas_per_sm=2,
+                num_stages_override=2,
+            )
 
     # An output's spare capacity cannot tell us where packed weights start.
     with pytest.raises(ValueError, match="explicit ownk_top_k"):
