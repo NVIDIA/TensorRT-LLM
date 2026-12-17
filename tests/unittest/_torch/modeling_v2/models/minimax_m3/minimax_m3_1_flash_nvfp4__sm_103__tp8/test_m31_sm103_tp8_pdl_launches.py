@@ -93,10 +93,11 @@ def _stock_silu_and_mul(x, limit, alpha, beta):
 
 
 # The modeling's calls: the shared expert (intermediate 384 per rank) and the dense MLP (1536 per rank).
+# SwiGLU-OAI (the checkpoint's) and plain SwiGLU (no clamp, alpha 1, beta 0).
+@pytest.mark.parametrize("params", [(7.0, 1.702, 1.0), (None, None, None)], ids=["oai", "plain"])
 @pytest.mark.parametrize("rows,inter", [(48, 384), (1, 1536)])
-def test_target_silu_and_mul(rows, inter):
+def test_target_silu_and_mul(rows, inter, params):
     act = importlib.import_module(f"{_TP8}.ops.activation.m3_silu_and_mul").m3_silu_and_mul
-    params = (7.0, 1.702, 1.0)
     x = (torch.randn(rows, 2 * inter, device="cuda") * 4).bfloat16()
     want = _stock_silu_and_mul(x, *params)
     assert _equal(act(x, *params), want)
