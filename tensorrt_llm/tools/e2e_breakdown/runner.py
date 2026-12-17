@@ -28,10 +28,11 @@ barrier just before the replay, outside the graph. Thus the work of the graph be
 probe still spreads the starts of the ranks. On each rank, the barrier and the full replay are
 queued behind a hold of its GPU. The ranks release their holds together.
 
-Each case starts from the same cache contents and feeds seeded random token ids. The cache
-contents are seeded random bytes in each cache pool, then seeded Gaussian DSA index keys. The
-tool quantizes these keys as the indexer quantizes its keys. Then the tool sets the accepted-draft
-counts of the recurrent state slots as the forced acceptance sets them (``_AcceptedDrafts``).
+Each case starts from the cache contents that its ``cache_fill`` sets and feeds seeded random token
+ids. With ``random``, the cache contents are seeded random bytes in each cache pool, then seeded
+Gaussian DSA index keys. The tool quantizes these keys as the indexer quantizes its keys. With
+``zeros``, the pools and the index keys hold zeros. Then the tool sets the accepted-draft counts
+of the recurrent state slots as the forced acceptance sets them (``_AcceptedDrafts``).
 Thus the data-dependent kernels (MoE routing, sparse attention selection) see different inputs.
 The tool checks that each forward ran those ids. The ranks of a tensor-parallel group run the
 same ids. Under attention DP, each rank runs the batch of the case as its own batch, with ids of
@@ -798,8 +799,8 @@ class BreakdownRunner:
         )
         logger.info(
             f"E2E breakdown: {len(self._cache_regions)} cache pools, "
-            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, seeded random fill, "
-            f"Gaussian index keys in {len(self._index_keys.pages)} DSA layers, forced "
+            f"{sum(r.numel() for r in self._cache_regions) / (1 << 30):.2f} GiB, filled as each "
+            f"case sets, index keys in {len(self._index_keys.pages)} DSA layers, forced "
             f"accepted-draft counts in {len(self._accepted_drafts.counts)} recurrent caches; "
             "module probes in "
             + (
@@ -1234,7 +1235,7 @@ class BreakdownRunner:
             request.get_last_tokens = lambda beam=0, token=row[0]: token
             request.py_draft_tokens = row[1 : 1 + len(request.py_draft_tokens or [])]
             fed += [row[0], *request.py_draft_tokens]
-        self._fill_caches()
+        self._fill_caches(case)
         return batch, torch.tensor(fed, dtype=torch.int32)
 
     def _prefill_batch(self, case: BreakdownCase) -> Tuple[ScheduledRequests, torch.Tensor]:
@@ -1281,23 +1282,30 @@ class BreakdownRunner:
             static_draft_len=static_draft_len,
             draft_len=static_draft_len,
         )
-        self._fill_caches()
+        self._fill_caches(case)
         return batch, ids[:, case.kv_len :].reshape(-1)
 
-    def _fill_caches(self) -> None:
-        """Fill every cache pool with seeded random bytes, then the DSA index keys and draft counts.
+    def _fill_caches(self, case: BreakdownCase) -> None:
+        """Fill the cache pools and index keys as ``case.cache_fill`` sets, then the draft counts.
 
-        The index keys are seeded keys as the indexer writes them (``_IndexKeys``). The
-        accepted-draft counts of the recurrent state slots are those of the forced acceptance
-        (``_AcceptedDrafts``). The fills run on the stream of the forwards that read the caches.
-        That stream first waits for the stream of the caller, where the requests of the batch set
-        up their resources.
+        With ``random``, the pools hold seeded random bytes, and the index keys are seeded keys as
+        the indexer writes them (``_IndexKeys``). With ``zeros``, the pools and the index keys hold
+        zeros. The accepted-draft counts of the recurrent state slots are those of the forced
+        acceptance (``_AcceptedDrafts``). The fills run on the stream of the forwards that read the
+        caches. That stream first waits for the stream of the caller, where the requests of the
+        batch set up their resources.
         """
         stream = self.executor.execution_stream
         stream.wait_stream(torch.cuda.current_stream())
         with torch.cuda.stream(stream):
-            fill_random_(self._cache_regions, self.seed)
-            self._index_keys.fill_(self.seed)
+            if case.cache_fill == "zeros":
+                for region in self._cache_regions:
+                    region.zero_()
+                for pages in self._index_keys.pages:
+                    pages.zero_()
+            else:
+                fill_random_(self._cache_regions, self.seed)
+                self._index_keys.fill_(self.seed)
             self._accepted_drafts.fill_(self.seed, self.forced_acceptance, self.draft_len)
 
     def _capture_decode_graphs(self, *, bracket: bool) -> Recording:

@@ -15,9 +15,11 @@ from tensorrt_llm.sampling_params import SamplingParams
 
 _NAME = re.compile(r"^[A-Za-z0-9_.-]+$")
 _REQUIRED = ("name", "batch_size", "input_len")
-_FIELDS = _REQUIRED + ("kv_len", "iterations", "sampling")
+_FIELDS = _REQUIRED + ("kv_len", "iterations", "sampling", "cache_fill")
 #: The sampling params a case's requests can set (``BreakdownCase.sampling``).
 SAMPLING_FIELDS = ("temperature", "top_k", "top_p", "min_p")
+#: What the cache pools of a case hold (``BreakdownCase.cache_fill``).
+CACHE_FILLS = ("random", "zeros")
 
 #: The environment variable that pins the draft tokens a speculative decoding step accepts.
 FORCE_ACCEPTED_TOKENS_ENV = "TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS"
@@ -62,12 +64,14 @@ class BreakdownCase:
     Each request has ``kv_len`` tokens already in the KV cache. ``input_len == 1`` is a decode
     step: a CUDA graph replay, with the speculative decoding draft tokens the engine verifies per
     step riding along. ``input_len > 1`` is a prefill chunk, run eagerly; with ``kv_len > 0`` it
-    continues a ``kv_len``-token prefix. Every cached token is synthesized: the cache pools hold
-    seeded random bytes, not the KV of an earlier forward. ``iterations`` overrides the tool's
-    timed iterations for this case. ``sampling`` holds the requests' sampling params, (name,
-    value) pairs of :data:`SAMPLING_FIELDS`: those of the requests whose steps the case stands
-    for. Without them the requests decode greedily; :attr:`decodes_greedily` resolves them as the
-    server does.
+    continues a ``kv_len``-token prefix. Every cached token is synthesized, not the KV of an
+    earlier forward. With ``cache_fill`` ``random``, the default, the cache pools hold seeded
+    random values. With ``zeros``, they hold zeros. A generation server that receives no KV cache
+    from a context server decodes on prompt tokens whose KV cache no forward wrote. ``zeros`` stands
+    for this KV cache. ``iterations`` overrides the tool's timed iterations for this case. ``sampling`` holds
+    the requests' sampling params, (name, value) pairs of :data:`SAMPLING_FIELDS`: those of the
+    requests whose steps the case stands for. Without them the requests decode greedily;
+    :attr:`decodes_greedily` resolves them as the server does.
     """
 
     name: str
@@ -76,6 +80,7 @@ class BreakdownCase:
     kv_len: int = 0
     iterations: Optional[int] = None
     sampling: Tuple[Tuple[str, float], ...] = ()
+    cache_fill: str = "random"
 
     @property
     def is_decode(self) -> bool:
@@ -161,6 +166,9 @@ def parse_cases(entries: Any) -> List[BreakdownCase]:
                 raise ValueError(f"breakdown case {name}: {key} must be an integer >= {minimum}")
             return value
 
+        cache_fill = entry.get("cache_fill", "random")
+        if cache_fill not in CACHE_FILLS:
+            raise ValueError(f"breakdown case {name}: cache_fill must be one of {CACHE_FILLS}")
         cases.append(
             BreakdownCase(
                 name=name,
@@ -170,6 +178,7 @@ def parse_cases(entries: Any) -> List[BreakdownCase]:
                 # Without one, the case runs the tool's iteration count.
                 iterations=None if entry.get("iterations") is None else integer("iterations", 1),
                 sampling=_parse_sampling(name, entry.get("sampling")),
+                cache_fill=cache_fill,
             )
         )
     names = [case.name for case in cases]

@@ -3267,7 +3267,7 @@ class BreakdownCaseConfig:
     ``input_len`` of 1 is a decode step, replayed from its CUDA graph; more is a prefill chunk,
     run eagerly. ``iterations`` optionally overrides the tool's number of timed forwards. The
     requests decode greedily, or sample with ``sampling``, a mapping of temperature, top_k,
-    top_p and min_p.
+    top_p and min_p. The caches hold seeded random values, or zeros with ``cache_fill: zeros``.
     """
 
     def __init__(self, case_data: dict):
@@ -3289,6 +3289,7 @@ class BreakdownCaseConfig:
                 f"{key}={value}" for key, value in sorted(self.sampling.items())
             )
             or "greedy",
+            "s_breakdown_cache_fill": self.data.get("cache_fill", "random"),
         }
 
 

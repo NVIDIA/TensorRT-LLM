@@ -20,6 +20,11 @@
 # Under attention DP, each rank runs the batch of the case. KV block reuse stays off. No engine has a
 # cache transceiver. Thus a prefill case of the context server also drafts.
 #
+# CI runs the con64 and con1024 cases as gen_only_no_context. Their generation server receives no KV
+# cache from a context server. Thus no forward writes the KV cache of the prompt tokens that its
+# decode steps read. The decode cases of the generation servers run on zero caches (cache_fill:
+# zeros).
+#
 # The tool sets the size of the KV cache pool from its memory fraction, without an estimate. Without
 # the estimate, the fraction also applies to the memory that a serving engine keeps for its
 # activations. Thus each fraction is lower than in the serving config. The timed forwards must fit
@@ -156,6 +161,7 @@ server_configs:
     batch_size: 16
     input_len: 1
     kv_len: 8704
+    cache_fill: zeros
 
 # DEP4 disaggregated generation server (mistral_large_4_nvfp4__sm_103__dep): of the 8k1k con1024
 # case. A decode case replays the CUDA graph of its own batch size, so the case is the batch of 48,
@@ -195,3 +201,4 @@ server_configs:
     batch_size: 48
     input_len: 1
     kv_len: 8704
+    cache_fill: zeros
