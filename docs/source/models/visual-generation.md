@@ -142,6 +142,7 @@ MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; ch
 The server writes each work record at INFO level as a tag followed by a JSON object on one line.
 Each object includes the integer `schema_version`. Version 1 uses the fields below. Readers should ignore additional fields.
 The records omit prompts and model paths.
+The server writes non-finite numbers as the JSON strings `"Infinity"`, `"-Infinity"` and `"NaN"` to distinguish them from `null`.
 
 | Tag | When the server writes the record | Fields |
 | --- | --- | --- |

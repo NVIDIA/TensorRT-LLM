@@ -33,7 +33,7 @@ from tensorrt_llm._torch.visual_gen.profiler import VisualGenProfiler
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.serve import openai_video_routes
-from tensorrt_llm.visual_gen import VisualGenArgs, VisualGenParams
+from tensorrt_llm.visual_gen import TeaCacheConfig, VisualGenArgs, VisualGenParams
 
 pytestmark = pytest.mark.cpu_only
 
@@ -53,6 +53,22 @@ def test_work_record_format(tag, expected):
         expected + ': {"a": 1, "schema_version": 1, "z": 2}'
     )
     assert "schema_version" not in fields
+
+
+def test_args_record_with_infinite_teacache_threshold():
+    args = VisualGenArgs(cache_config=TeaCacheConfig(teacache_thresh=float("inf")))
+    fields = executor_module.visual_gen_args_log_record(args)
+    line = work_log.format_work_record(work_log.ARGS_TAG, fields)
+    record = json.loads(line.removeprefix("visual_gen_args: "))
+    assert record["cache_config"]["teacache_thresh"] == "Infinity"
+    assert fields["cache_config"]["teacache_thresh"] == float("inf")
+
+
+def test_work_record_normalizes_nested_nonfinite_floats():
+    fields = {"values": [{"limits": (float("-inf"), float("inf"), float("nan"))}, 0.5, None]}
+    line = work_log.format_work_record(work_log.ENGINE_TAG, fields)
+    record = json.loads(line.removeprefix("visual_gen_engine: "))
+    assert record["values"] == [{"limits": ["-Infinity", "Infinity", "NaN"]}, 0.5, None]
 
 
 def _lines(info, prefix):
