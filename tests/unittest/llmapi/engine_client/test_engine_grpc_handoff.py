@@ -491,7 +491,7 @@ def test_generation_first_context_done_signed_and_remote_tail() -> None:
     )
     assert meta_gf.schedule_style is gf
 
-    # SEC-P1: omitted outer schedule_style must never accept a GENERATION_FIRST envelope.
+    # Omitted outer schedule_style must never accept a GENERATION_FIRST envelope.
     with pytest.raises(EngineValidationError) as exc_sec:
         h.apply_generation_request_disagg(_req(), _gen_dp(raw_gf_unsigned, schedule_style=None))
     assert exc_sec.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""CPU G-C0 contract tests for disaggregated serving over GenerationExecutorGrpcProxy."""
+"""CPU contract tests for disaggregated serving over GenerationExecutorGrpcProxy."""
 
 from __future__ import annotations
 
@@ -93,8 +93,10 @@ class _SimpleTokenizer(TokenizerBase):
         ids = [token_ids] if isinstance(token_ids, int) else token_ids
         return "".join(f"t{t}" for t in ids if not (skip_special_tokens and t in (0, 1, 2)))
 
-    def batch_encode_plus(self, texts: list[str], **kwargs: object) -> dict[str, list[list[int]]]:
-        return {"input_ids": [self.encode(t, **kwargs) for t in texts]}
+    def batch_encode_plus(
+        self, texts: list[str], add_special_tokens: bool = False, **_kwargs: object
+    ) -> dict[str, list[list[int]]]:
+        return {"input_ids": [self.encode(t, add_special_tokens=add_special_tokens) for t in texts]}
 
 
 def _make_caps(
@@ -714,13 +716,13 @@ def test_magic_constant_single_source_of_truth() -> None:
 @pytest.mark.parametrize(
     "integrity_scheme", [_CAP.INTEGRITY_SCHEME_HMAC_SHA256, _CAP.INTEGRITY_SCHEME_NONE]
 )
-def test_context_first_paired_pd_e2e_r1_r2_r6_and_dsv4_max_tokens_1(
+def test_context_first_paired_pd_e2e_and_max_tokens_1_context_done(
     monkeypatch: pytest.MonkeyPatch,
     integrity_scheme: int,
 ) -> None:
-    """Paired P/D context_first: R1 budget, R2 byte-exact HTTP round-trip, 3 P terminal cases, R6."""
+    """Paired P/D context_first: stop budget, byte-exact HTTP round-trip, 3 P terminal cases, ZMQ isolation."""
 
-    # R6 guard: ZMQ disagg_codec.apply_result_handoff must never be entered from GrpcProxy.
+    # ZMQ disagg_codec.apply_result_handoff must never be entered from GrpcProxy.
     def _forbid_zmq_handoff(*_args: object, **_kwargs: object) -> None:
         raise AssertionError("GrpcProxy must never fall through to ZMQ disagg_codec")
 
@@ -848,7 +850,7 @@ def test_context_first_paired_pd_e2e_r1_r2_r6_and_dsv4_max_tokens_1(
             assert _UNK_FWD in d_wire_req.disagg.handoff.handoff_bytes
             assert _UNK_FWD in d_wire_req.disagg.handoff.SerializeToString()
 
-            # 2. dsv4 / Dynamo Path 1: FINISH_REASON_CONTEXT_DONE with max_tokens=1 -> "length".
+            # 2. FINISH_REASON_CONTEXT_DONE with max_tokens=1 normalizes to "length".
             sp_1 = SamplingParams(max_tokens=1, end_id=2, pad_id=0)
             ctx_1 = p_proxy.submit(
                 GenerationRequest(
@@ -1567,7 +1569,7 @@ def test_r7_4mib_payload_r12_role_reconnect_capabilities_drift_and_subagent_affi
             d_big.shutdown()
             d_small.shutdown()
 
-    # 2. R12 + #24054 K17: live CAPABILITIES_CHANGED drift marks engine lost; compatible refresh passes.
+    # 2. Live CAPABILITIES_CHANGED drift marks engine lost; compatible refresh passes.
     drift_state = _MockDisaggState(
         caps=_make_caps(phases=(_C.PHASE_CONTEXT_ONLY,), instance_id="ctx-drift", key_ids=("k1",)),
     )
