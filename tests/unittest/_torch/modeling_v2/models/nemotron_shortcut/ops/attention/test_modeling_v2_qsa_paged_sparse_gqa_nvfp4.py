@@ -272,7 +272,9 @@ def _start(request: int, rows: int) -> int:
 def _decode_step(spec, groups, per_request):
     """The decode site's step: `groups` requests x `per_request` rows."""
     segments = tuple((_start(g, per_request), per_request) for g in range(groups))
-    return {**spec, "segments": segments}
+    rows = groups * per_request
+    launches = _entry._SINGLE_SPLIT if rows * spec["kv_heads"] > 256 else spec["launches"]
+    return {**spec, "segments": segments, "launches": launches}
 
 
 def _capture_once(shape, seed, launches, where) -> None:
@@ -363,3 +365,41 @@ def test_rejects_positions_without_a_compress_ratio() -> None:
     with pytest.raises(ValueError, match=re.escape(message)):
         with validating(op):
             op(**args)
+
+
+@pytest.mark.parametrize("batch_invariant", [False, True])
+def test_inline_fp8_quantization_matches_reference(batch_invariant: bool) -> None:
+    """Verify inline FP8 output matches reference on both split-K merge and single-split paths."""
+    args = _build(_with(segments=tuple((4000 + 37 * i, 4) for i in range(4))), seed=9200)
+    args["batch_invariant"] = batch_invariant
+    fp8_out = torch.empty(args["q"].shape, dtype=torch.float8_e4m3fn, device=DEV)
+    fp8_ref = torch.empty_like(fp8_out)
+    fp8_scale = torch.tensor([0.05], dtype=torch.float32, device=DEV)
+
+    out = op(**args, fp8_out=fp8_out, fp8_scale=fp8_scale)
+    ref = op.reference(**args, fp8_out=fp8_ref, fp8_scale=fp8_scale)
+    _compare(out, ref)
+    # Inline FP8 quantizes the BF16 attention output with static scale.
+    expected_from_out = torch.clamp(out.float() / fp8_scale.float(), -448.0, 448.0).to(
+        torch.float8_e4m3fn
+    )
+    assert torch.equal(fp8_out.view(torch.uint8), expected_from_out.view(torch.uint8))
+
+
+def test_inline_fp8_validation_rejects_bad_arguments() -> None:
+    """Verify inline FP8 rejects mismatched pair, non-BF16 queries, and prefill mode."""
+    args = _build(_with(segments=((600, 1),) * 4), seed=9300)
+    fp8_out = torch.empty(args["q"].shape, dtype=torch.float8_e4m3fn, device=DEV)
+    fp8_scale = torch.tensor([0.1], dtype=torch.float32, device=DEV)
+    with pytest.raises(ValueError, match="pass both fp8_out and fp8_scale"):
+        op(**args, fp8_out=fp8_out)
+    fp16_args = {**args, "q": args["q"].to(torch.float16)}
+    with pytest.raises(ValueError, match="requires BF16 queries"):
+        op(**fp16_args, fp8_out=fp8_out, fp8_scale=fp8_scale)
+    prefill_args = {
+        **args,
+        "query_positions": torch.arange(4, dtype=torch.int64, device=DEV),
+        "compress_ratio": 32,
+    }
+    with pytest.raises(ValueError, match="not supported with prefill"):
+        op(**prefill_args, fp8_out=fp8_out, fp8_scale=fp8_scale)

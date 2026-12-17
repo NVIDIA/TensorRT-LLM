@@ -465,6 +465,8 @@ def _nvfp4_sparse_gqa_splitk_kernel(
     partial_output,
     partial_lse,
     output,
+    fp8_out,
+    fp8_scale,
     softmax_scale,
     num_rows,
     num_cache_pages,
@@ -495,6 +497,7 @@ def _nvfp4_sparse_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    QUANT_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -599,6 +602,22 @@ def _nvfp4_sparse_gqa_splitk_kernel(
         )
     tl.store(out_ptr, even, mask=head_mask)
     tl.store(out_ptr + 1, odd, mask=head_mask)
+    if NUM_SPLITS == 1 and QUANT_FP8:
+        inv_s = tl.math.div_rn(1.0, tl.load(fp8_scale))
+        fp8_ptr = (
+            fp8_out
+            + row * output_stride_row
+            + query_heads[:, None] * output_stride_head
+            + 2 * half_offsets[None, :]
+        )
+        q_even = tl.clamp(even.to(tl.bfloat16).to(tl.float32) * inv_s, -448.0, 448.0).to(
+            tl.float8e4nv
+        )
+        q_odd = tl.clamp(odd.to(tl.bfloat16).to(tl.float32) * inv_s, -448.0, 448.0).to(
+            tl.float8e4nv
+        )
+        tl.store(fp8_ptr, q_even.to(tl.uint8, bitcast=True), mask=head_mask)
+        tl.store(fp8_ptr + 1, q_odd.to(tl.uint8, bitcast=True), mask=head_mask)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -608,6 +627,8 @@ def _nvfp4_merge_splitk_kernel(
     partial_output,
     partial_lse,
     output,
+    fp8_out,
+    fp8_scale,
     num_rows,
     output_stride_row,
     output_stride_head,
@@ -615,6 +636,7 @@ def _nvfp4_merge_splitk_kernel(
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    QUANT_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -643,13 +665,20 @@ def _nvfp4_merge_splitk_kernel(
     )
     merged = tl.sum(partials * weights[:, None], axis=0)
     merged = tl.where(denominator > 0, merged / denominator, 0.0)
-    tl.store(output + row * output_stride_row + head * output_stride_head + dim_offsets, merged)
+    out_off = row * output_stride_row + head * output_stride_head + dim_offsets
+    tl.store(output + out_off, merged)
+    if QUANT_FP8:
+        inv_s = tl.math.div_rn(1.0, tl.load(fp8_scale))
+        q_val = tl.clamp(merged.to(tl.bfloat16).to(tl.float32) * inv_s, -448.0, 448.0).to(
+            tl.float8e4nv
+        )
+        tl.store(fp8_out + out_off, q_val.to(tl.uint8, bitcast=True))
 
 
 def _splitk_launch_config(
     rows: int, num_kv_heads: int, selected_width: int
 ) -> tuple[int, int, int]:
-    """(BLOCK_N, splits, warps) by programs = rows x Hkv."""
+    """(BLOCK_N, splits, warps) by programs = rows x Hkv (tuned for sm_103 GB300)."""
     base_programs = rows * num_kv_heads
     if base_programs <= 4:
         block_n, target_splits, num_warps = 32, 64, 4
@@ -657,18 +686,12 @@ def _splitk_launch_config(
         block_n, target_splits, num_warps = 32, 16, 4
     elif base_programs <= 32:
         block_n, target_splits, num_warps = 32, 8, 4
-    elif base_programs <= 64:
-        block_n, target_splits, num_warps = 32, 4, 4
     elif base_programs <= 128:
-        block_n, target_splits, num_warps = 64, 4, 2
+        block_n, target_splits, num_warps = 32, 4, 4
     elif base_programs <= 256:
-        block_n, target_splits, num_warps = 32, 8, 2
-    elif base_programs <= 512:
-        block_n, target_splits, num_warps = 32, 4, 2
-    elif base_programs <= 1024:
-        block_n, target_splits, num_warps = 32, 2, 2
+        block_n, target_splits, num_warps = 64, 4, 4
     else:
-        block_n, target_splits, num_warps = 32, 1, 2
+        block_n, target_splits, num_warps = 128, 1, 4
     num_tiles = triton.cdiv(selected_width, block_n)
     max_useful_splits = 1 << (num_tiles.bit_length() - 1)
     return block_n, min(max_useful_splits, target_splits), num_warps
@@ -690,6 +713,8 @@ def _sparse_gqa_nvfp4(
     query_positions: Optional[torch.Tensor] = None,
     compress_ratio: Optional[int] = None,
     batch_invariant: bool = False,
+    fp8_out: Optional[torch.Tensor] = None,
+    fp8_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Sparse GQA over the selected tokens of an NVFP4 HND paged pool (see the entry)."""
     if q.ndim != 3:
@@ -762,11 +787,37 @@ def _sparse_gqa_nvfp4(
             "NVFP4 sparse GQA: query_positions must be one contiguous int per row and "
             "compress_ratio positive"
         )
+    if (fp8_out is None) != (fp8_scale is None):
+        raise ValueError("NVFP4 sparse GQA: pass both fp8_out and fp8_scale, or neither")
+    if fp8_out is not None:
+        if q.dtype != torch.bfloat16:
+            raise ValueError("NVFP4 sparse GQA: inline fp8_out requires BF16 queries")
+        if query_positions is not None:
+            raise ValueError(
+                "NVFP4 sparse GQA: inline fp8_out is not supported with prefill query_positions"
+            )
+        if (
+            fp8_out.dtype not in (torch.float8_e4m3fn, torch.uint8)
+            or not fp8_out.is_contiguous()
+            or fp8_out.numel() != q.numel()
+        ):
+            raise ValueError(
+                "NVFP4 sparse GQA: fp8_out must be contiguous float8_e4m3fn/uint8 matching q numel"
+            )
+        if (
+            fp8_scale.dtype != torch.float32
+            or fp8_scale.numel() < 1
+            or not fp8_scale.is_contiguous()
+        ):
+            raise ValueError(
+                "NVFP4 sparse GQA: fp8_scale must be a non-empty contiguous fp32 tensor"
+            )
     if not (softmax_scale > 0 and softmax_scale < float("inf")):
         raise ValueError("NVFP4 sparse GQA: softmax_scale must be finite and positive")
     operands = (q, k_cache, v_cache, k_scale_cache, v_scale_cache, kv_scale_quant_orig)
     operands += (block_table, selected_tokens, request_indices)
     operands += () if query_positions is None else (query_positions,)
+    operands += () if fp8_out is None else (fp8_out, fp8_scale)
     if not all(t.is_cuda and t.device == q.device for t in operands):
         raise ValueError("NVFP4 sparse GQA: every operand must be on q's CUDA device")
 
@@ -846,6 +897,8 @@ def _sparse_gqa_nvfp4(
         partial_lse = torch.empty(
             (num_splits, rows, num_q_heads), dtype=torch.float32, device=q.device
         )
+    quant_fp8 = fp8_out is not None and fp8_scale is not None
+    quant_in_split1 = num_splits == 1 and quant_fp8
     _nvfp4_sparse_gqa_splitk_kernel[(rows, num_kv_heads, num_splits)](
         q,
         k_cache,
@@ -859,6 +912,8 @@ def _sparse_gqa_nvfp4(
         partial_output,
         partial_lse,
         output,
+        fp8_out.view(torch.uint8) if quant_in_split1 else output.view(torch.uint8),
+        fp8_scale if quant_in_split1 else kv_scale_quant_orig,
         softmax_scale,
         rows,
         num_pages,
@@ -880,9 +935,10 @@ def _sparse_gqa_nvfp4(
         BLOCK_M=block_m,
         BLOCK_N=block_n,
         HEAD_DIM=head_dim,
+        QUANT_FP8=quant_in_split1,
         USE_PDL=use_pdl,
         num_warps=num_warps,
-        num_stages=2,
+        num_stages=1 if block_n >= 128 else 2,
         launch_pdl=use_pdl,
     )
     if num_splits == 1:
@@ -891,6 +947,8 @@ def _sparse_gqa_nvfp4(
         partial_output,
         partial_lse,
         output,
+        fp8_out.view(torch.uint8) if quant_fp8 else output.view(torch.uint8),
+        fp8_scale if quant_fp8 else kv_scale_quant_orig,
         rows,
         output.stride(0),
         output.stride(1),
@@ -898,6 +956,7 @@ def _sparse_gqa_nvfp4(
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
         HEAD_DIM=head_dim,
+        QUANT_FP8=quant_fp8,
         USE_PDL=use_pdl,
         num_warps=2,
         num_stages=1,
@@ -1046,12 +1105,12 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
     `max_seq_len` 9216) and the trunk layout's 24 role pages a slot.
 
     Launch shapes at Hkv 2 (programs = rows x 2): split-K at 32-token tiles
-    64-way up to 2 rows, 16-way up to 8, 8-way up to 16 and 4-way up to 32
-    (4 warps); 64-token tiles 4-way up to 64 rows; 32-token tiles 8-way up to
-    128, 4-way up to 256 and 2-way up to 512 rows (2 warps); each followed by
-    the merge. Past 256 rows the prefill kernel (32-token tiles, 2 warps) when the pair
-    is passed; past 512 rows otherwise one split and no merge. The decode site
-    reaches 256 rows at max_draft_len 7 (32 requests x 8).
+    64-way up to 2 rows, 16-way up to 8, 8-way up to 16 and 4-way up to 64
+    (4 warps); 64-token tiles 4-way up to 128 rows (4 warps); each followed by
+    the merge. Past 128 rows (256 programs) one split with 128-token tiles
+    (4 warps, 1 stage) and no merge; past 256 rows the prefill kernel (32-token
+    tiles, 2 warps) when the prefill pair is passed. The decode site reaches
+    256 rows at max_draft_len 7 (32 requests x 8).
 
     Each byte is decoded once, into the even and the odd halves of the head
     dimension, which the kernels keep apart: q's halves against K's on two MMAs,
@@ -1130,6 +1189,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        fp8_out: Optional[torch.Tensor] = None,
+        fp8_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         return _sparse_gqa_nvfp4(
             q=q,
@@ -1146,6 +1207,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
             query_positions=query_positions,
             compress_ratio=compress_ratio,
             batch_invariant=batch_invariant,
+            fp8_out=fp8_out,
+            fp8_scale=fp8_scale,
         )
 
     def reference(
@@ -1164,6 +1227,8 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
         query_positions: Optional[torch.Tensor] = None,
         compress_ratio: Optional[int] = None,
         batch_invariant: bool = False,
+        fp8_out: Optional[torch.Tensor] = None,
+        fp8_scale: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """fp32 sparse GQA over every resident selected token, rounded once.
 
@@ -1212,7 +1277,12 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
             weights = torch.nan_to_num(torch.softmax(scores, dim=-1), nan=0.0)
             pooled = torch.einsum("bhgk,bkhd->bhgd", weights, values)
             out[start:stop] = pooled.reshape(stop - start, num_q_heads, head_dim)
-        return out.to(q.dtype)
+        result = out.to(q.dtype)
+        if fp8_out is not None and fp8_scale is not None:
+            inv_s = 1.0 / fp8_scale.float().reshape(())
+            q_fp8 = torch.clamp(result.float() * inv_s, -448.0, 448.0).to(torch.float8_e4m3fn)
+            fp8_out.view(torch.uint8).reshape(-1).copy_(q_fp8.view(torch.uint8).reshape(-1))
+        return result
 
 
 qsa_paged_sparse_gqa_nvfp4 = QsaPagedSparseGqaNvfp4()
