@@ -160,6 +160,8 @@ def _validate_index_scores(
     logits: torch.Tensor,
     splits: int,
     block_m: int,
+    *,
+    check_device_values: bool = False,
 ) -> None:
     assert q.ndim == 2 and q.stride(1) == 1 and q.dtype in (torch.bfloat16, torch.float16)
     d = q.shape[1]
@@ -183,7 +185,7 @@ def _validate_index_scores(
         and logits.shape[0] == q.shape[0]
     ), f"IndexScoresNvfp4 requires float16/float32 row-contiguous logits, got {logits.dtype}"
     assert slot_scale > 0 and splits >= 1 and block_m >= 1
-    if tile_rows.numel() > 0:
+    if check_device_values and tile_rows.numel() > 0:
         assert int(tile_rows.max()) <= block_m, (
             f"IndexScoresNvfp4 tile_rows max {int(tile_rows.max())} exceeds block_m={block_m}"
         )
@@ -462,7 +464,17 @@ class IndexScoresNvfp4(OpWrapper):
     ) -> None:
         del tile_row0, is_decode
         _validate_index_scores(
-            q, cache, k_offsets, slot_scale, row_req, row_len, tile_rows, logits, splits, block_m
+            q,
+            cache,
+            k_offsets,
+            slot_scale,
+            row_req,
+            row_len,
+            tile_rows,
+            logits,
+            splits,
+            block_m,
+            check_device_values=True,
         )
 
 
