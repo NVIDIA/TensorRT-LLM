@@ -3759,8 +3759,9 @@ class TestFailedEncodeLeavesNoFiles:
 
     @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("when", ["after_the_job_failed", "while_the_save_refuses"])
     async def test_deleting_a_job_refused_for_an_occupied_path_keeps_that_file(
-        self, tmp_path, monkeypatch, encodes
+        self, tmp_path, monkeypatch, encodes, when
     ):
         from types import SimpleNamespace
 
@@ -3774,16 +3775,37 @@ class TestFailedEncodeLeavesNoFiles:
         )
         occupied = tmp_path / "video_fixed_0.mp4"
         occupied.write_bytes(b"earlier")
+        # "while_the_save_refuses": the save thread waits until a DELETE has cancelled the job,
+        # then refuses the occupied path, so the refusal reaches the job's cancellation drain.
+        entered, release = threading.Event(), threading.Event()
+        if when == "while_the_save_refuses":
+            save = openai_video_routes._save_video_files
+
+            def held_save(*args):
+                entered.set()
+                assert release.wait(30)
+                return save(*args)
+
+            monkeypatch.setattr(openai_video_routes, "_save_video_files", held_save)
         client = _create_async_client(self._generator(1))
         try:
             resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
             assert resp.status_code == 202, resp.text
             video_id = resp.json()["id"]
             assert video_id == "video_fixed"
-            assert await _adrive_job_to_completion(client, video_id) == "failed"
-            deleted = await client.delete(f"/v1/videos/{video_id}")
+            if when == "after_the_job_failed":
+                assert await _adrive_job_to_completion(client, video_id) == "failed"
+                deleted = await client.delete(f"/v1/videos/{video_id}")
+            else:
+                assert await asyncio.to_thread(entered.wait, 30)
+                delete = asyncio.create_task(client.delete(f"/v1/videos/{video_id}"))
+                await asyncio.sleep(0.2)
+                assert not delete.done()  # the DELETE waits on the cancelled job's held save
+                release.set()
+                deleted = await delete
             after = await client.get(f"/v1/videos/{video_id}")
         finally:
+            release.set()
             await client.aclose()
         assert deleted.status_code == 200 and deleted.json() == {"deleted": True}
         assert after.status_code == 404

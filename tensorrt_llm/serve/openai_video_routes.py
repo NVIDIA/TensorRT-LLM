@@ -607,9 +607,17 @@ class _VideoRoutesMixin:
                     # up, and ``delete_video`` cleans up by path before this
                     # coroutine records them. Outwait the thread and remove what
                     # it wrote, so the cancellation leaves nothing behind.
-                    with contextlib.suppress(Exception):
+                    try:
                         for path in await save_future:
                             Path(path).unlink(missing_ok=True)
+                    except _OccupiedVideoPathError:
+                        # The save wrote nothing: keep the DELETE off the file at its path.
+                        job = await VIDEO_STORE.get(video_id)
+                        if job:
+                            job.output_paths = []
+                            await VIDEO_STORE.upsert(video_id, job)
+                    except Exception:
+                        pass
                     raise
             latency = time.perf_counter() - background_start  # seconds
             metrics = output.metrics
@@ -832,6 +840,8 @@ class _VideoRoutesMixin:
                     await task
                 except (asyncio.CancelledError, Exception):
                     pass
+                # The task may have recorded what it wrote while it drained.
+                job = await VIDEO_STORE.get(video_id) or job
 
             # Delete all generated video files (batch-aware).
             paths_to_delete: list[str] = []
