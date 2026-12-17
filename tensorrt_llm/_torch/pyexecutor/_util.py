@@ -5206,6 +5206,11 @@ class KvCacheCreator:
                 "avg_seq_len": self._avg_seq_len_in,
                 "max_tokens": self._max_kv_tokens_in,
             })
+        if (self._kv_estimation_without_host_tier
+                and final_cfg.host_cache_size is None):
+            # The probe was built without the automatic host tier the final
+            # manager gets, and an in-place resize cannot add a tier.
+            return False
         model_config = self._model_engine.model.model_config
         if _derive_v2_layer_type_attention_windows(
                 final_cfg, type(kv_cache_manager), model_config,
