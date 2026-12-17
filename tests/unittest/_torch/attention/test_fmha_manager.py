@@ -230,7 +230,6 @@ def test_select_non_mla_fmha_combines_supported_phases() -> None:
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "generation", None),
         ("support", "generation", FmhaPhase.GENERATION),
     ]
 
@@ -256,8 +255,8 @@ def test_select_non_mla_fmha_checks_followup_support() -> None:
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "followup", None),
         ("support", "followup", FmhaPhase.GENERATION),
+        ("support", "followup", None),
     ]
 
 
@@ -369,12 +368,6 @@ def _whole_batch_fake(attn, events, supported_phases=None):
     return FakePhasedFmha(attn, supported_phases, "fallback", events)
 
 
-class _PairingFakePhasedFmha(FakePhasedFmha):
-    """A generation library that opted in to pair with a whole-batch context library."""
-
-    pairs_with_whole_batch_context = True
-
-
 def _select_mixed(manager, attn, *, num_contexts=1, num_generations=2):
     return manager.select(
         attn,
@@ -390,57 +383,39 @@ def _select_mixed(manager, attn, *, num_contexts=1, num_generations=2):
     )
 
 
-def test_select_non_mla_fmha_pairs_generation_library_with_whole_batch_context() -> None:
-    """A mixed batch: the opted-in generation library keeps its rows, the phased whole-batch
-    library takes only the context requests."""
+@pytest.mark.parametrize("phase", [FmhaPhase.CONTEXT, FmhaPhase.GENERATION])
+def test_select_non_mla_fmha_preserves_phase_priority(phase: FmhaPhase) -> None:
+    """A later library that supports the whole batch fills only the remaining phase."""
     events: list[tuple] = []
     attn, manager = _make_manager()
-    generation_fmha = _PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
-    fallback_fmha = _whole_batch_fake(attn, events)
-    manager.fmha_libs = [generation_fmha, fallback_fmha]
+    preferred = FakePhasedFmha(attn, {phase}, "preferred", events)
+    fallback = _whole_batch_fake(attn, events)
+    manager.fmha_libs = [preferred, fallback]
 
     selected = _select_mixed(manager, attn)
 
     assert isinstance(selected, CombinedFmha)
-    assert selected._get_context_impl() is fallback_fmha
-    assert selected._get_generation_impl() is generation_fmha
-    assert events == [
-        ("support", "generation", None),
-        ("support", "generation", FmhaPhase.CONTEXT),
-        ("support", "generation", FmhaPhase.GENERATION),
-        ("support", "fallback", None),
-        ("support", "fallback", FmhaPhase.CONTEXT),
-    ]
-
-
-@pytest.mark.parametrize("pairs, phased", [(False, True), (True, False)])
-def test_select_non_mla_fmha_keeps_whole_batch_library_without_both_opt_ins(
-    pairs: bool, phased: bool
-) -> None:
-    """Without the generation library's opt-in, or with a whole-batch library that is not
-    phased (it cannot serve the context phase alone), the whole-batch library serves the
-    mixed batch as before."""
-    events: list[tuple] = []
-    attn, manager = _make_manager()
-    generation_cls = _PairingFakePhasedFmha if pairs else FakePhasedFmha
-    generation_fmha = generation_cls(attn, {FmhaPhase.GENERATION}, "generation", events)
-    fallback_fmha = (
-        _whole_batch_fake(attn, events) if phased else FakeFmha(attn, "fallback", events)
+    context, generation = (
+        (preferred, fallback) if phase == FmhaPhase.CONTEXT else (fallback, preferred)
     )
-    manager.fmha_libs = [generation_fmha, fallback_fmha]
+    assert selected._get_context_impl() is context
+    assert selected._get_generation_impl() is generation
 
-    assert _select_mixed(manager, attn) is fallback_fmha
 
-
-def test_select_non_mla_fmha_pairing_requires_context_phase_support() -> None:
+@pytest.mark.parametrize("phased", [False, True])
+def test_select_non_mla_fmha_requires_support_for_the_remaining_phase(phased: bool) -> None:
+    """A library that can only serve the whole batch must run both phases together."""
     events: list[tuple] = []
     attn, manager = _make_manager()
-    generation_fmha = _PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
-    # Whole batch supported, context phase alone refused.
-    fallback_fmha = _whole_batch_fake(attn, events, supported_phases={None})
-    manager.fmha_libs = [generation_fmha, fallback_fmha]
+    generation = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    fallback = (
+        _whole_batch_fake(attn, events, supported_phases={None})
+        if phased
+        else FakeFmha(attn, "fallback", events)
+    )
+    manager.fmha_libs = [generation, fallback]
 
-    assert _select_mixed(manager, attn) is fallback_fmha
+    assert _select_mixed(manager, attn) is fallback
 
 
 @pytest.mark.parametrize("with_xqa", [True, False], ids=["xqa", "fa4-only"])
@@ -452,16 +427,23 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
         FlashAttn4GenerationFmha,
     )
 
-    class Fa4(_PairingFakePhasedFmha):
+    class Fa4(FakePhasedFmha):
         serves_mixed_generation_rows = FlashAttn4GenerationFmha.serves_mixed_generation_rows
 
+        def __init__(self, attn: FakeAttention) -> None:
+            super().__init__(attn, {FmhaPhase.GENERATION}, "fa4", events)
+
     monkeypatch.delenv(MIXED_MIN_KV_ENV, raising=False)
+    monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     events: list[tuple] = []
-    attn, manager = _make_manager()
-    fa4 = Fa4(attn, {FmhaPhase.GENERATION}, "fa4", events)
+    attn = FakeAttention()
+    manager = FmhaManager(attn, fmha_libs=[Fa4], use_fmha_libs_env=False)
+    fa4 = manager.fmha_libs[0]
     fmha_v2 = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "fmha_v2", events)
     xqa = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "xqa", events)
-    manager.fmha_libs = [fa4, fmha_v2, *([xqa] if with_xqa else [])]
+    manager.fmha_libs.append(fmha_v2)
+    if with_xqa:
+        manager.fmha_libs.append(xqa)
 
     selected = []
     with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
@@ -490,23 +472,12 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
 def test_select_non_mla_fmha_pairing_leaves_pure_batches_alone() -> None:
     events: list[tuple] = []
     attn, manager = _make_manager()
-    generation_fmha = _PairingFakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
+    generation_fmha = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "generation", events)
     fallback_fmha = _whole_batch_fake(attn, events)
     manager.fmha_libs = [generation_fmha, fallback_fmha]
 
     assert _select_mixed(manager, attn, num_contexts=0, num_generations=2) is generation_fmha
     assert _select_mixed(manager, attn, num_contexts=2, num_generations=0) is fallback_fmha
-
-
-def test_only_flash_attn4_opts_in_to_whole_batch_pairing() -> None:
-    """Pairing is opt-in: with FA4 disabled no enabled library changes its mixed-batch selection."""
-    from tensorrt_llm._torch.attention.backends.fmha.registry import FMHA_LIBS
-
-    assert {
-        name
-        for name, cls in FMHA_LIBS.items()
-        if getattr(cls, "pairs_with_whole_batch_context", False)
-    } == {"flash_attn4_generation"}
 
 
 def test_fmha_cache_separates_non_uniform_generation_rows() -> None:
@@ -1188,12 +1159,10 @@ def test_fmha_cache_sanity_check_accepts_equivalent_combined_fmha() -> None:
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "generation", None),
         ("support", "generation", FmhaPhase.GENERATION),
         ("support", "context", None),
         ("support", "context", FmhaPhase.CONTEXT),
         ("support", "context", FmhaPhase.GENERATION),
-        ("support", "generation", None),
         ("support", "generation", FmhaPhase.GENERATION),
     ]
 

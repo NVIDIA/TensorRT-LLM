@@ -30,8 +30,8 @@ The page table is derived on the device from the attention op's block offsets on
 shared by the layers of a forward (``fmha_step_caches``), and every
 launch reads only fixed-address tensors, so the layer can be captured in a CUDA graph.
 Draft layers (they run on a draft KV-cache manager) are served too unless ``TLLM_FLASH_ATTN4_GENERATION_DRAFT=0``.
-In a mixed context+generation batch the library serves the generation rows while the regular op serves
-the context phase (``CombinedFmha``), so continuous request arrival keeps the generation rows on FA4.
+In a mixed batch, ``CombinedFmha`` can pair FA4 generation with the first supported context library.
+FA4 defers short generation rows to another library when one is available.
 The kernels are in ``flash_attn4_kernels``, shared with the shared-prefix libraries.
 
 Opt in with ``TLLM_FMHA_LIBS=+flash_attn4_generation``.
@@ -101,9 +101,8 @@ SPLIT_TABLE_CACHE_KEY = f"{LIB_NAME}.split_tables"
 
 MIXED_MIN_KV_ENV = "TLLM_FLASH_ATTN4_GENERATION_MIXED_MIN_KV"
 """Mixed context+generation steps run eagerly, where each FA4 layer call issues several launches
-(RoPE and KV write, page table, FA4) against a single attention-op call. The generation rows of a
-mixed step go to FA4 only when their mean KV length reaches this many tokens (default 2048), so that
-the kernel time FA4 saves outweighs that host cost; 0 always uses FA4."""
+(RoPE and KV write, page table, FA4). To offset that host cost, FA4 defers generation to another
+supported library below this mean KV length (default 2048 tokens). Set it to 0 to disable deferral."""
 
 
 @functools.lru_cache(maxsize=4)
@@ -137,9 +136,6 @@ def _split_workspace(
 class FlashAttn4GenerationFmha(PhasedFmha):
     """Generation-phase library on FlashAttention-4; see the module docstring."""
 
-    # Mixed context+generation batches: the thop op serves the context requests through a
-    # context-only call and this library the generation rows (``CombinedFmha``).
-    pairs_with_whole_batch_context = True
     requires_uniform_generation_rows = True
 
     def __init__(self, attn: "TrtllmAttention"):

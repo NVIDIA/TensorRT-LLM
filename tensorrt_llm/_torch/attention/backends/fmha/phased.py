@@ -182,19 +182,16 @@ class PhasedFmha(Fmha):
     REQUIRES_PAGED_KV = True
     # Required by backends that construct tensor views over the KV pool.
     NEEDS_BLOCK_EXTENT = True
-    # Whether the manager may serve the generation rows of a mixed batch with this
-    # library while a phased library that supports the whole batch (e.g. the thop op)
-    # serves the context requests; see ``FmhaManager._select_non_mla``. Opt-in per
-    # library so that the selection of every other library is unchanged.
-    pairs_with_whole_batch_context: ClassVar[bool] = False
     # Whether the library serves only generation rows that all carry the same number of query
     # tokens; FmhaManager then keys its selection cache on that (``generation_rows_uniform``).
     requires_uniform_generation_rows: ClassVar[bool] = False
 
     def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
-        """Per-step choice of a library paired with a whole-batch context library: whether it
-        should serve this mixed batch's generation rows. FmhaManager selects and keys its cache
-        on it; host-side only, called on every layer of a mixed step."""
+        """Return False to defer generation to another library for this mixed batch.
+
+        The manager includes this host-side decision in the selection cache key.
+        It uses the first deferred library only if no other library can serve generation.
+        """
         return True
 
     def __init__(self, attn: "TrtllmAttention"):
