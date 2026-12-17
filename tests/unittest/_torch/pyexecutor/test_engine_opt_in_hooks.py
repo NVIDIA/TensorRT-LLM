@@ -398,6 +398,25 @@ def test_the_early_fetch_is_armed_only_where_safe(opted_in, overrides, armed):
     assert _early_fetch_executor(opted_in, **overrides)._adp_early_fetch_armed() is armed
 
 
+def test_rebinding_resources_with_a_connector_disarms_the_early_fetch(monkeypatch):
+    executor = _early_fetch_executor()
+    assert executor._adp_early_fetch_armed() is True
+    executor._closed = False
+    executor._resources_released = True
+    executor._event_loop_error = None
+    executor._fatal_error = None
+    executor._perf_metrics = Mock()
+    monkeypatch.setattr(py_executor_module, "moe_warmup_placement_restart", Mock())
+
+    def bind(resources):
+        executor.kv_connector_manager = resources.kv_connector_manager
+
+    executor._initialize_execution = bind
+    executor.rebind_resources(SimpleNamespace(kv_connector_manager=object()))
+
+    assert executor._adp_early_fetch_armed() is False
+
+
 def test_the_early_fetch_hands_its_requests_and_counts_to_the_next_schedule():
     executor = _early_fetch_executor()
     dummy = SimpleNamespace(is_attention_dp_dummy=True)
