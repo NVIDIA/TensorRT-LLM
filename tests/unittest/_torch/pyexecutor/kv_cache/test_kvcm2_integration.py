@@ -200,8 +200,8 @@ def test_create_kv_cache_swa_endpoint_priority(
         assert kwargs["custom_priority_callback"](255, AttnLifeCycle(4096, 0)) == 70
 
 
-@pytest.mark.parametrize("rewind", [0, 1024])
-def test_create_kv_cache_forwards_custom_priority_callback(rewind: int) -> None:
+@pytest.mark.parametrize(("is_dummy", "rewind"), [(False, 0), (False, 1024), (True, 1024)])
+def test_create_kv_cache_forwards_custom_priority_callback(is_dummy: bool, rewind: int) -> None:
     """A caller's priority callback (a subclass's _context_priority_callback) reaches the backend.
 
     With SWA endpoint priorities on, attention pages keep them and every other
@@ -229,13 +229,15 @@ def test_create_kv_cache_forwards_custom_priority_callback(rewind: int) -> None:
         0,
         None,
         None,
-        is_dummy=False,
+        is_dummy=is_dummy,
         expected_prompt_length=8192,
         custom_priority_callback=callback,
     )
 
     kwargs = manager.impl.create_kv_cache.call_args.kwargs
-    if rewind == 0:
+    if is_dummy:
+        assert "custom_priority_callback" not in kwargs
+    elif rewind == 0:
         assert kwargs["custom_priority_callback"] is callback
     else:
         priority = kwargs["custom_priority_callback"]
@@ -420,6 +422,8 @@ def _make_cache_config_for_test(
     cache_manager = make_host_cache_manager()
     cache_manager.layer_specs = None
     cache_manager._sparse_kv_offload = sparse_kv_offload
+
+    cache_manager.kv_connector_manager = None
     cache_manager.max_beam_width = 1
     cache_manager.kv_cache_type = kv_cache_type
     cache_manager.dtype = dtype
@@ -473,6 +477,7 @@ def _make_manager_for_cache_tier_test(
     layer_specs: list[KVCacheLayerSpec] | None = None,
     remote_donor: object | None = None,
     manager_cls: type = KVCacheManagerV2,
+    kv_connector_manager: object | None = None,
 ) -> tuple[KVCacheManagerV2, Mock]:
     impl_constructor = Mock(side_effect=impl_side_effect)
     if mapping is None:
@@ -582,6 +587,7 @@ def _make_manager_for_cache_tier_test(
             execution_stream=Mock(),
             cold_page_codec_provider=cold_page_codec_provider,
             remote_donor=remote_donor,
+            kv_connector_manager=kv_connector_manager,
         )
     return manager, impl_constructor
 
@@ -685,10 +691,9 @@ def test_base_config_uses_local_attention_window_order() -> None:
         pp_layers=[3, 4],
     )
 
-    assert [layer.sliding_window_size for layer in config.layers] == [
-        128,
-        None,
-    ]
+    for layer, expected in zip(config.layers, (128, None), strict=True):
+        assert isinstance(layer, AttentionLayerConfig)
+        assert layer.sliding_window_size == expected
 
 
 @pytest.mark.parametrize("kv_cache_type", [CacheType.SELF, CacheType.SELFKONLY])
@@ -761,10 +766,9 @@ def test_zero_size_layers_are_removed_before_pool_allocation(
         assert manager.head_dim_per_layer == [head_dim[2], head_dim[4]]
         assert manager.max_attention_window_vec == [None, TOKENS_PER_BLOCK]
         assert [layer.layer_id for layer in config.layers] == [0, 1]
-        assert [layer.sliding_window_size for layer in config.layers] == [
-            None,
-            TOKENS_PER_BLOCK,
-        ]
+        for layer, expected in zip(config.layers, (None, TOKENS_PER_BLOCK), strict=True):
+            assert isinstance(layer, AttentionLayerConfig)
+            assert layer.sliding_window_size == expected
         assert config.initial_pool_ratio == pytest.approx([0.5, 0.5])
         assert all(buffer.size > 0 for layer in config.layers for buffer in layer.buffers)
         assert set(manager.layer_to_pool_mapping_dict) == {0, 1}
@@ -788,6 +792,131 @@ def test_zero_size_layers_are_removed_before_pool_allocation(
             assert torch.all(buffer[0] == global_layer_id)
     finally:
         manager.shutdown()
+
+
+@pytest.mark.parametrize(
+    ("profiling_quota", "final_quota", "expands_in_place"),
+    [
+        pytest.param(16 << 20, 32 << 20, True, id="same-allocation-granularity"),
+        pytest.param(16 << 20, 2 << 30, False, id="larger-allocation-granularity"),
+        pytest.param(1 << 30, 2 << 30, False, id="cross-boundary-1g-to-2g"),
+        pytest.param(2047 << 20, 2048 << 20, False, id="cross-boundary-2047m-to-2048m"),
+        pytest.param(2 << 30, 1 << 30, False, id="smaller-allocation-granularity"),
+    ],
+)
+def test_estimation_expansion_respects_gpu_allocation_granularity(
+    profiling_quota: int, final_quota: int, expands_in_place: bool
+) -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    profiling_config = KvCacheConfig(max_gpu_total_bytes=profiling_quota, host_cache_size=0)
+    manager = KVCacheManagerV2(
+        profiling_config,
+        CacheType.SELF,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=64,
+        tokens_per_block=32,
+        max_seq_len=64,
+        max_batch_size=1,
+        max_num_tokens=32,
+        mapping=Mapping(),
+        dtype=DataType.HALF,
+        is_estimating_kv_cache=True,
+    )
+    try:
+        initial_quota = manager.impl.get_quota(GPU_LEVEL)
+        initial_addresses = manager.kv_cache_pool_pointers.clone()
+        serving_config = profiling_config.model_copy(update={"max_gpu_total_bytes": final_quota})
+
+        with (
+            patch.object(
+                manager, "reset_reuse_state", wraps=manager.reset_reuse_state
+            ) as reset_reuse,
+            patch.object(
+                manager,
+                "check_invalid_values_in_kv_cache",
+                wraps=manager.check_invalid_values_in_kv_cache,
+            ) as scrub_cache,
+        ):
+            assert (
+                manager.expand_from_estimation(serving_config, max_seq_len=64) is expands_in_place
+            )
+            if expands_in_place:
+                reset_reuse.assert_called_once_with()
+                scrub_cache.assert_called_once_with(fill_with_zero=True)
+            else:
+                reset_reuse.assert_not_called()
+                scrub_cache.assert_not_called()
+        assert manager.is_estimating_kv_cache is not expands_in_place
+        assert manager.impl.get_quota(GPU_LEVEL) == (
+            final_quota if expands_in_place else initial_quota
+        )
+        assert torch.equal(manager.kv_cache_pool_pointers, initial_addresses)
+    finally:
+        manager.shutdown()
+
+
+def test_estimation_expansion_honors_peer_rebuild() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    distributed = Mock(local_world_size=1)
+    distributed.allreduce.side_effect = lambda value, op: value
+    profiling_config = KvCacheConfig(max_gpu_total_bytes=16 << 20, host_cache_size=0)
+    with patch.object(
+        Distributed,
+        "get",
+        mock_target("tensorrt_llm._torch.distributed.communicator:Distributed.get")(
+            staticmethod(lambda mapping: distributed)
+        ),
+    ):
+        manager = KVCacheManagerV2(
+            profiling_config,
+            CacheType.SELF,
+            num_layers=2,
+            num_kv_heads=1,
+            head_dim=64,
+            tokens_per_block=32,
+            max_seq_len=64,
+            max_batch_size=1,
+            max_num_tokens=32,
+            mapping=Mapping(world_size=2, rank=0, tp_size=1, pp_size=2),
+            dtype=DataType.HALF,
+            is_estimating_kv_cache=True,
+        )
+        try:
+            initial_quota = manager.impl.get_quota(GPU_LEVEL)
+            initial_addresses = manager.kv_cache_pool_pointers.clone()
+            quotas_at_veto = []
+
+            def peer_veto(value, op):
+                if op == ReduceOp.MIN and value == 1:
+                    quotas_at_veto.append(manager.impl.get_quota(GPU_LEVEL))
+                    return 0
+                return value
+
+            distributed.allreduce.side_effect = peer_veto
+            serving_config = profiling_config.model_copy(update={"max_gpu_total_bytes": 32 << 20})
+
+            with (
+                patch.object(
+                    manager, "reset_reuse_state", wraps=manager.reset_reuse_state
+                ) as reset_reuse,
+                patch.object(
+                    manager,
+                    "check_invalid_values_in_kv_cache",
+                    wraps=manager.check_invalid_values_in_kv_cache,
+                ) as scrub_cache,
+            ):
+                assert not manager.expand_from_estimation(serving_config, max_seq_len=64)
+                reset_reuse.assert_not_called()
+                scrub_cache.assert_not_called()
+            assert quotas_at_veto == [initial_quota]
+            assert manager.is_estimating_kv_cache
+            assert manager.impl.get_quota(GPU_LEVEL) == initial_quota
+            assert torch.equal(manager.kv_cache_pool_pointers, initial_addresses)
+        finally:
+            manager.shutdown()
 
 
 def _layer_api_snapshot(manager: KVCacheManagerV2) -> dict:
@@ -1309,6 +1438,8 @@ def test_zero_size_filter_keeps_a_sparse_fetch_path() -> None:
 
     kept, emptied = manager._remove_zero_size_buffers(config).layers
 
+    assert isinstance(kept, AttentionLayerConfig)
+    assert isinstance(emptied, AttentionLayerConfig)
     assert kept.sparse_cache is not None
     assert kept.sparse_cache.max_cached_units == 2
     assert emptied.sparse_cache is None
@@ -1714,9 +1845,104 @@ def test_one_model_prompt_lookahead_configures_reuse_backoff(
         tokens_per_block=TOKENS_PER_BLOCK,
         cache_tiers=[GpuCacheTierConfig(quota=1 << 30)],
     )
-    assert core_config.layers[0].sliding_window_size == expected_windows[0]
+    layer = core_config.layers[0]
+    assert isinstance(layer, AttentionLayerConfig)
+    assert layer.sliding_window_size == expected_windows[0]
     assert core_config.reuse_match_backoff == 1
     assert replace(core_config, commit_min_snapshot=True).reuse_match_backoff == 1
+
+
+@pytest.mark.parametrize(
+    (
+        "requires",
+        "drops",
+        "capacity_only",
+        "is_draft",
+        "expected_backoff",
+        "expected_alignment",
+        "expected_windows",
+    ),
+    [
+        (False, False, False, False, 1, 1, [6]),
+        (True, False, False, False, 1, TOKENS_PER_BLOCK, [6]),
+        # `drops_reuse_match_backoff` cannot disable the runtime backoff.
+        (True, True, False, False, 1, TOKENS_PER_BLOCK, [6]),
+        (True, True, True, False, 1, 1, [6]),
+        # A paired draft pool keeps its backoff but aligns with the target.
+        (True, True, False, True, 1, TOKENS_PER_BLOCK, [6]),
+    ],
+    ids=["no_declaration", "align", "legacy_override_ignored", "capacity_only", "joint_draft"],
+)
+@pytest.mark.parametrize(
+    "spec_config",
+    [
+        Eagle3DecodingConfig(
+            max_draft_len=1,
+            speculative_model="draft-model",
+        ),
+        MTPDecodingConfig(max_draft_len=1),
+    ],
+    ids=["eagle3_one_model", "mtp_eagle_one_model"],
+)
+@pytest.mark.parametrize("partial_reuse", [False, True])
+def test_kv_connector_reuse_declarations_shape_the_core_match(
+    partial_reuse: bool,
+    spec_config: Eagle3DecodingConfig | MTPDecodingConfig,
+    requires: bool,
+    drops: bool,
+    capacity_only: bool,
+    is_draft: bool,
+    expected_backoff: int,
+    expected_alignment: int,
+    expected_windows: list[int | None],
+) -> None:
+    """A whole-block connector's declarations reach the real core config."""
+    kv_cache_config = KvCacheConfig(
+        enable_block_reuse=True,
+        enable_partial_reuse=partial_reuse,
+        max_gpu_total_bytes=16 << 20,
+        max_attention_window=[5, MAX_SEQ_LEN, MAX_SEQ_LEN - 1],
+    )
+    connector = SimpleNamespace(
+        capacity_only=capacity_only,
+        requires_block_aligned_reuse=requires and not capacity_only,
+        drops_reuse_match_backoff=drops and not capacity_only,
+        reports_failed_loads=False,
+    )
+    manager, _ = _make_manager_for_cache_tier_test(
+        kv_cache_config,
+        [Mock()],
+        spec_config=spec_config,
+        is_draft=is_draft,
+        joint_reuse=is_draft,
+        kv_connector_manager=connector,
+    )
+
+    assert manager.enable_partial_reuse == (partial_reuse and not (requires and not capacity_only))
+    assert manager.reuse_match_backoff == expected_backoff
+    # The raw lookahead stays for the lender and the public property.
+    assert manager.draft_prompt_lookahead == 1
+    assert manager.max_attention_window_vec == expected_windows
+    if expected_backoff == 0:
+        # Without the backoff the lookup stops one token short of the prompt.
+        prompt = list(range(65))
+        request = SimpleNamespace(
+            multimodal_hashes=None,
+            multimodal_positions=None,
+            multimodal_lengths=None,
+        )
+        manager._reuse_token_source = lambda _: prompt
+        assert list(manager._context_reuse_tokens(request)) == prompt[:-1]
+
+    core_config = manager._build_base_config(
+        kv_cache_config,
+        tokens_per_block=TOKENS_PER_BLOCK,
+        cache_tiers=[GpuCacheTierConfig(quota=1 << 30)],
+    )
+    assert core_config.reuse_match_backoff == expected_backoff
+    assert core_config.reuse_match_alignment == expected_alignment
+    rebuilt = replace(core_config, commit_min_snapshot=True)
+    assert rebuilt.reuse_match_alignment == expected_alignment
 
 
 @pytest.mark.parametrize(
@@ -1972,7 +2198,7 @@ def test_kv_cache_manager_init_status_sync_uses_world_max() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.skipif(not ENABLE_MULTI_DEVICE, reason="multi-device (MPI) build required")
 def test_world_ranks_converge_on_host_failure() -> None:
-    from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
     session = MpiPoolSession(n_workers=2)
     try:
@@ -2373,6 +2599,30 @@ class TestRemoteTierInitStatus:
         target_donor.close.assert_not_called()
         assert list(tmp_path.iterdir()) == []  # nor does the draft mark a donation failed
 
+    @pytest.mark.cpu_only
+    @pytest.mark.parametrize("bind_host_tier", [False, True])
+    def test_strict_host_tier_binding_controls_donation_gpu_numa_preference(
+        self, bind_host_tier: bool
+    ) -> None:
+        config = KvCacheConfig(
+            max_gpu_total_bytes=16 << 20,
+            host_cache_size=16 << 20,
+            host_cache_bind_to_gpu_numa_node=bind_host_tier,
+        )
+        with (
+            patch(f"{self.module}._host_tier_numa_node", return_value=0) as mock_node,
+            patch(
+                f"{self.module}._sync_kv_cache_manager_init_status",
+                side_effect=lambda status, mapping: status,
+            ),
+        ):
+            manager, _ = _make_manager_for_cache_tier_test(config, [Mock()])
+        assert manager._donation_prefers_gpu_node is (not bind_host_tier)
+        if bind_host_tier:
+            mock_node.assert_called_once()
+        else:
+            mock_node.assert_not_called()
+
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("peer_failed", [False, True])
@@ -2641,6 +2891,7 @@ def test_record_branch_snapshot_point(
     request.expect_snapshot_points = points
     kv_cache = Mock(num_committed_tokens=0)
     kv_cache._get_num_reusable_tokens_before_pruning.return_value = 512
+    kv_cache._get_num_reusable_tokens_before_hybrid_pruning.return_value = 512
 
     manager._record_branch_snapshot_point(
         request,
@@ -2676,6 +2927,7 @@ def test_generation_allocation_reserves_dynamic_width() -> None:
     manager.is_draft = True
     manager._has_cp_helix = False
     manager.kv_cache_map = {request.py_request_id: kv_cache}
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
     manager._kv_reserve_draft_tokens = 4
@@ -2703,6 +2955,76 @@ def test_generation_allocation_reserves_dynamic_width() -> None:
     assert kv_cache.resize.call_args_list[1].args == (103, 102)
     assert request.py_request_id not in manager._allocated_draft_lens
     assert request.py_request_id not in manager._inflight_draft_lens
+
+
+@pytest.mark.parametrize("accepted", range(4))
+@pytest.mark.parametrize("prompt_length", [(1 << 20) - 65, (1 << 20) - 64, (1 << 20) - 63])
+@pytest.mark.parametrize("is_draft", [False, True], ids=["target", "draft"])
+def test_long_spec_rejection_rewinds_real_cache(
+    accepted: int, prompt_length: int, is_draft: bool
+) -> None:
+    """A four-token verification crossing a long page boundary must retain only accepted KV."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    torch.cuda.synchronize()
+    core = KVCacheManager(
+        KVCacheManagerConfig(
+            tokens_per_block=64,
+            cache_tiers=[GpuCacheTierConfig(quota=96 << 20)],
+            layers=[AttentionLayerConfig(layer_id=0, buffers=[BufferConfig(role="key", size=16)])],
+        )
+    )
+    prompt = list(range(prompt_length))
+    cache = core.create_kv_cache(None, prompt)
+    manager = object.__new__(KVCacheManagerV2)
+    manager.is_draft = is_draft
+    manager.kv_cache_type = CacheType.SELF
+    manager.kv_cache_map = {1: cache}
+    manager._inflight_draft_lens = {1: [3]}
+    manager._allocated_draft_lens = {1: 3}
+    manager._kv_reserve_draft_tokens = 3
+    manager._has_cp_helix = False
+    manager.kv_compression_manages_history = False
+    manager._sharing = None
+    manager.enable_block_reuse = False
+    req = SimpleNamespace(
+        py_request_id=1,
+        state=LlmRequestState.GENERATION_IN_PROGRESS,
+        py_num_accepted_draft_tokens=accepted,
+        py_num_accepted_draft_tokens_indices=[],
+        py_rewind_len=3 - accepted,
+        max_beam_num_tokens=prompt_length + 1 + accepted,
+    )
+    batch = ScheduledRequests()
+    batch.generation_requests.append(req)
+    try:
+        stream = CudaStream(torch.cuda.current_stream().cuda_stream)
+        assert cache.resume(stream)
+        assert cache.resize(prompt_length)
+        cache.commit(prompt)
+        assert cache.resize(prompt_length + 4)
+        manager.update_resources(batch)
+        assert cache.capacity == prompt_length + 1 + accepted
+        assert cache.history_length == prompt_length + accepted
+        assert cache.num_committed_tokens == prompt_length
+        # A subsequent verification must be able to grow over the reclaimed boundary.
+        assert cache.resize(cache.capacity + 4)
+        manager._inflight_draft_lens = {1: [3]}
+        manager._allocated_draft_lens = {1: 3}
+        req.max_beam_num_tokens += 1
+        req.py_num_accepted_draft_tokens = 0
+        req.py_rewind_len = 3
+        manager.update_resources(batch)
+        assert cache.capacity == prompt_length + 2 + accepted
+        assert cache.history_length == prompt_length + 1 + accepted
+        cache.close()
+        cache = core.create_kv_cache(None, prompt)
+        assert cache.resume(stream)
+        assert cache.num_committed_tokens >= prompt_length // 64 * 64
+        assert cache.num_committed_tokens <= prompt_length
+    finally:
+        cache.close()
+        core.shutdown()
 
 
 def _revert_context_request(request_id: int) -> SimpleNamespace:
@@ -2759,6 +3081,24 @@ def test_context_revert_shrinks_in_place_when_history_fits() -> None:
     assert request.context_chunk_size == 192
 
 
+@pytest.mark.cpu_only
+def test_drop_context_allocation_frees_and_rewinds() -> None:
+    """A failed connector load restarts the request from the start of its prompt."""
+    request = _revert_context_request(93)
+    manager = object.__new__(KVCacheManagerV2)
+    manager.tokens_per_block = 64
+    manager.free_resources = Mock()
+
+    manager.drop_context_allocation(request)
+
+    manager.free_resources.assert_called_once_with(request)
+    request.set_prepopulated_prompt_len.assert_called_once_with(0, 64)
+    assert request.context_current_position == 0
+    assert request.context_chunk_size == 512
+    assert request.estimated_reusable_tokens == 0
+    assert request.py_ctx_pre_resize_cap is None
+
+
 def test_draft_manager_keeps_shared_progress_across_context_and_generation() -> None:
     request = LlmRequest(
         request_id=39,
@@ -2795,6 +3135,7 @@ def test_draft_manager_keeps_shared_progress_across_context_and_generation() -> 
     assert request.context_current_position == 192
 
     request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {request.py_request_id: 3}
     manager._required_gen_capacity = Mock()
     batch = ScheduledRequests()
@@ -2929,6 +3270,7 @@ def test_unpaired_draft_mirror_that_cannot_grow_raises_with_the_pool_diagnostic(
     manager._mirror_uses_draft_view = False
     manager.num_extra_kv_tokens = 0
     manager.kv_cache_map = dict(caches)
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = set()
     manager._resume_and_restore = Mock(return_value=True)
     manager._required_gen_capacity = Mock(return_value=position + 1 + draft_len)
@@ -3463,7 +3805,7 @@ def test_disagg_generation_drafter_writes_stay_on_its_own_draft_pages(
         spec_metadata = DFlashSpecMetadata(
             max_num_requests=2, max_draft_len=max_draft_len, max_total_draft_tokens=max_draft_len
         )
-        spec_metadata._dflash_worker = worker
+        setattr(spec_metadata, "_dflash_worker", worker)
 
         def prepare(request_ids: list[int]) -> None:
             """DFlashSpecMetadata.prepare() for a batch of generation rows at
@@ -3678,7 +4020,7 @@ def test_trailing_drafter_slot_reads_only_pages_its_request_holds(
         spec_metadata = DFlashSpecMetadata(
             max_num_requests=2, max_draft_len=max_draft_len, max_total_draft_tokens=max_draft_len
         )
-        spec_metadata._dflash_worker = worker
+        setattr(spec_metadata, "_dflash_worker", worker)
         spec_metadata.request_ids = [request.py_request_id]
         spec_metadata.num_generations = 1
         spec_metadata.seq_lens = [max_draft_len + 1]
@@ -4087,6 +4429,7 @@ def _adp_dummy_executor(
     # Two attention-DP ranks: a single-rank group skips dummy padding.
     executor.dist = SimpleNamespace(tp_size=2)
     executor.kv_cache_transceiver = object() if transactional else None
+    executor.kv_connector_manager = None
     executor.adp_router = SimpleNamespace(exclude_retiring_requests=False)
     executor.active_requests = []
     executor.expected_num_active_requests = 1
@@ -4203,6 +4546,7 @@ def test_adp_dummy_grows_unpaired_draft_mirror(path: str) -> None:
             cleanup, spec, joint_reuse=False, transactional=path == "transactional"
         )
         draft = executor.draft_kv_cache_manager
+        assert isinstance(executor.scheduler, KVCacheV2Scheduler)
         assert executor.scheduler._joint_draft_manager is None
 
         previous_batch = None
@@ -5185,7 +5529,7 @@ def test_recurrent_state_managers_allow_only_a_full_reprefill_tail(
         pytest.skip("requires CUDA")
     torch.cuda.init()
 
-    with patch.object(KVCacheManagerV2, "_has_recurrent_state", has_recurrent_state):
+    with patch.object(KVCacheManagerV2, "keeps_recurrent_state", has_recurrent_state):
         manager = _make_spec_recompute_manager("all_reusable", context_recompute_tail=6)
         try:
             assert manager._spec_recompute_tail == expected_tail
@@ -5235,7 +5579,10 @@ def test_live_storage_stats_use_the_manager_api() -> None:
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "kv_connector_manager, expected_connector_cached_tokens",
-    [(None, None), (SimpleNamespace(capacity_only=False), 9)],
+    [
+        (None, None),
+        (SimpleNamespace(capacity_only=False, requires_block_aligned_reuse=False), 9),
+    ],
     ids=["no_connector", "serving_connector"],
 )
 def test_iteration_stats_reports_physical_pool_groups_without_window_metadata(
@@ -5968,6 +6315,7 @@ def _native_config_with_sparse_arena(
     kv_cache_config: KvCacheConfig | None = None,
     host_history_budget: int = 0,
     host_pinnable_bytes: float = float("inf"),
+    kv_connector_manager: object | None = None,
 ) -> KVCacheManagerConfig:
     """Construct a manager that reserves ``arena_bytes`` for its arena and
     ``batch_buffer_bytes`` for its offload buffers, and plans
@@ -6093,6 +6441,7 @@ def _native_config_with_sparse_arena(
             execution_stream=Mock(),
             is_disagg=True,
             sparse_kv_offload_config=sparse_kv_offload_config,
+            kv_connector_manager=kv_connector_manager,
         )
     # A lease follows Batch membership, so the arena is sized by the rows rather than by
     # the 5 indices the mapper can hand out -- disagg doubling and padding included.
@@ -6257,6 +6606,29 @@ def test_automatic_host_tier_gets_what_offload_leaves(monkeypatch) -> None:
     assert isinstance(host_tier, HostCacheTierConfig)
     assert host_tier.quota == int((10 << 20) * 0.8)
     assert not any("cache tier" in c.args[0] for c in warning.call_args_list)
+
+
+@pytest.mark.cpu_only
+def test_automatic_host_tier_leaves_what_the_connector_pins(monkeypatch) -> None:
+    """Two ranks share 136 MiB; each connector pins 64 MiB once the manager is built."""
+    monkeypatch.setattr(
+        kv_cache_v2_module,
+        "get_host_memory_limits",
+        (lambda mapping: HostMemoryLimits(2, float(2 * ((64 << 20) + (4 << 20))), float("inf"))),
+    )
+    connector = SimpleNamespace(
+        capacity_only=False,
+        accepts_cache_tiers_below_gpu=True,
+        requires_block_aligned_reuse=False,
+        pinned_host_bytes=64 << 20,
+    )
+
+    config = _native_config_with_sparse_arena(
+        arena_bytes=0, budget=16 << 20, kv_connector_manager=connector
+    )
+
+    _, host_tier = config.cache_tiers
+    assert host_tier.quota == int((4 << 20) * kv_cache_v2_module.AUTO_HOST_MEMORY_SHARE)
 
 
 @pytest.mark.cpu_only
@@ -6705,6 +7077,7 @@ def test_sparse_ordinal_overflow_fails_startup_on_every_rank(local_overflow: boo
     config = _sparse_arena_config(2, False)
     # Only the token-sparse rank exceeds the limit; the four-token units fit.
     layer = config.layers[0]
+    assert isinstance(layer, AttentionLayerConfig)
     layer.sparse_cache = SparseCacheConfig(
         num_selected_blocks=2, max_cached_units=4, unit_tokens=1 if local_overflow else 4
     )
@@ -7089,6 +7462,7 @@ def test_free_resources_releases_host_history() -> None:
     manager.kv_connector_manager = None
     manager.conversation_manager = None
     manager._allocated_draft_lens = {}
+    manager._retained_generation_allocations = {}
     manager._inflight_draft_lens = {}
     manager._request_stats_enabled_ids = set()
     manager._fresh_pages_filled = {}
@@ -9113,7 +9487,8 @@ class TestLongPrefillDemotion:
         items = []
         for request_id, conversation_id, prompt in turns:
             request = trtllm.Request(input_token_ids=prompt, max_tokens=1)
-            request.py_scheduling_params = None
+            request.py_scheduling_params = None  # pyrefly: ignore [missing-attribute]
+            # pyrefly: ignore [missing-attribute]
             request.py_conversation_params = ConversationParams(conversation_id=conversation_id)
             items.append(RequestQueueItem(request_id, request))
         router.route_requests([RankState(rank=0)], items, max_num_active_requests=8)
@@ -9411,6 +9786,7 @@ class TestVetoedContextChunk:
         executor = object.__new__(PyExecutor)
         executor._is_kv_manager_v2 = True
         executor.kv_cache_manager = manager
+        executor.kv_connector_manager = None
         executor.enable_joint_kv_cache_reuse = False
         executor._num_skipped_forward_ctx_chunks = 0
         executor._num_reverted_ctx_tokens = 0
@@ -9493,3 +9869,63 @@ class TestVetoedContextChunk:
         assert cache.capacity == cache.history_length == long_turn.context_current_position
         for request in (long_turn, short_turn):
             manager.free_resources(request)
+
+
+# Ranks 1 through 5 have the same history and active state for these lengths.
+@pytest.mark.parametrize("rank", [0, 1, 6, 7])
+def test_helix_generation_dummy_cache_covers_speculative_positions(
+    monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    """Every warmup token addresses history backed by the global cache ledger."""
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    dist = SimpleNamespace(allreduce=lambda value, op: value, local_world_size=1)
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    cp_size, page_size, draft_len = 8, 64, 7
+    token_counts = [8, 64, 385, 513]
+    manager = KVCacheManagerV2(
+        KvCacheConfig(enable_block_reuse=False, max_gpu_total_bytes=4 << 20),
+        CacheType.SELFKONLY,
+        num_layers=1,
+        num_kv_heads=1,
+        head_dim=576,
+        tokens_per_block=page_size,
+        max_seq_len=1024,
+        max_batch_size=len(token_counts),
+        max_num_tokens=len(token_counts) * (draft_len + 1),
+        mapping=Mapping(
+            world_size=cp_size,
+            cp_size=cp_size,
+            tp_size=1,
+            rank=rank,
+            cp_config={"cp_type": "HELIX"},
+        ),
+        dtype=DataType.FP8,
+    )
+    requests = None
+    try:
+        requests = manager.add_dummy_requests(
+            list(range(len(token_counts))),
+            token_nums=token_counts,
+            is_gen=True,
+            max_num_draft_tokens=draft_len,
+        )
+        assert requests is not None
+        for request, token_count in zip(requests, token_counts):
+            generated_len = request.max_beam_num_tokens - request.py_prompt_len
+            base = request.total_input_len_cp + generated_len - 1
+            assert base == token_count - 1
+            assert generated_len == 1
+            local_history = sum(
+                (position // page_size) % cp_size == rank for position in range(base)
+            )
+            assert request.py_prompt_len == local_history
+            active = (base // page_size) % cp_size == rank
+            assert request.py_helix_is_inactive_rank == (not active)
+            assert request.seqlen_this_rank_cp == local_history + int(active)
+            cache = manager.kv_cache_map[request.py_request_id]
+            assert cache.capacity >= base + draft_len + 1
+    finally:
+        for request in requests or []:
+            manager.free_resources(request)
+        manager.shutdown()

@@ -220,7 +220,7 @@ def observe_quantization_paths(
                 route = "bf16" if type(method) is UnquantizedLinearMethod else "quantized"
                 observe_linear(method, name, route)
             if isinstance(module, GatedMLP):
-                for method_name in ("_fused_gate_up_swiglu", "_fused_gate_up_swiglu_bf16"):
+                for method_name in ("_fused_gate_up_swiglu",):
                     observe_fused_projection(module, name, method_name)
             for attribute in (
                 "attn",

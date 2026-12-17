@@ -26,6 +26,46 @@ trtllm-serve <model> \
 
 Existing `--grpc` invocations continue to select SMG. OpenEngine and VisualGen cannot be enabled together.
 
+## Remote engine (`TLLM_ENGINE_ENDPOINT`)
+
+Start a separate server that implements the
+[`trtllm.engine.v1` contract](../../../contracts/engine/v1/). Point the frontend
+at that server and supply the matching model metadata and tokenizer.
+
+```bash
+TLLM_ENGINE_ENDPOINT=127.0.0.1:50051 trtllm-serve /models/my-model \
+  --grpc --grpc-protocol openengine --host 127.0.0.1 --port 30001
+```
+
+Leave `TLLM_ENGINE_ENDPOINT` unset to run a local engine. Remote startup waits
+up to `TLLM_ENGINE_READY_TIMEOUT` (default 1800 seconds) for readiness.
+`TLLM_ENGINE_CONTROL_TIMEOUT` defaults to 5 seconds per control RPC.
+Set `TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` to a truthy value (`1`, `true`, `yes`,
+or `on`; unset means disabled) to include the remote endpoint and session ID in
+the HTTP `GET /server_info` engine diagnostics block.
+
+All four `TLLM_ENGINE_*` variables must be set in the process environment;
+YAML or `LLM(env_overrides=...)` entries that supply an unset endpoint or
+timeout variable, or that change an active process value (including enabling
+`TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` when unset), fail startup.
+
+- `GetServerInfo` reports the engine's parallelism, batch and token limits,
+  KV block size and rank-targeting support. When the engine owns placement,
+  a known DP group appears as one routable worker. Unknown sizes stay unset.
+- `GetModelInfo` uses the engine's context window, logprob limits, cache salt
+  support and supported OpenEngine guided modes. The remote engine compiles
+  grammars. No local grammar backend is required.
+- Use one frontend and aggregated text or token requests. The engine client
+  rejects multimodal input even when the frontend loads a VLM processor.
+  Remote serving disables encoder handoff, LoRA, separate prefill and decode,
+  subagent affinity and routing load metrics.
+  Omit local KV connectors, cache transceivers and KV event publishing.
+  The frontend does not provision an engine KV cache pool.
+- The frontend skips local conversation-affinity routing. It forwards
+  `extra["conversation_id"]` only when the engine advertises
+  `sched.conversation_id`. A conversation ID alone does not guarantee rank
+  affinity across turns.
+
 ## Health checks
 
 OpenEngine serves the standard `grpc.health.v1.Health` service on the same gRPC port as Inference and Control.
@@ -69,10 +109,14 @@ Set `failureThreshold * periodSeconds` to cover the longest expected model start
 
 OpenEngine gRPC does not yet expose sleep or weight updates. When those operations are added, they must publish `inference=NOT_SERVING` for their duration while keeping `liveness=SERVING`; the current executor health predicate alone does not detect those admission states. A sidecar that loses `Watch` or sees a new engine identity must validate health again.
 
-For models that do not accept token-ID input, including Whisper, the optional
-`Health(include_inference_probe=True)` check reports the inference probe as not
-applicable. It does not submit inference and does not establish inference liveness;
-the ordinary lifecycle and executor health checks still apply.
+For encoder-only engines and models that do not accept token-ID input, including
+Whisper, the optional `Health(include_inference_probe=True)` check reports the
+inference probe as not applicable. It does not submit inference and does not
+establish inference liveness; the ordinary lifecycle and executor health checks
+still apply.
+
+`Control.Shutdown` currently returns `UNIMPLEMENTED`. Stop the serving process
+through its supervisor or with SIGTERM to run the normal engine shutdown path.
 
 The `Inference.Generate` RPC loads the selected model through TensorRT-LLM's PyTorch `LLM` API and streams incremental token and text events. It supports text and token-ID inputs, native sampling and stopping options, top-N prompt and output log probabilities, TensorRT-LLM guided-decoding modes, cache salt, trace-context propagation, multiple output sequences, finish reasons, and final usage.
 
@@ -255,7 +299,7 @@ Replace `engine-host` with an address Prometheus can reach. For remote scraping,
 
 - `trtllm_request_success_total` counts completed output candidates by finish reason. One successful request with `num_sequences=2` contributes two candidates.
 - `trtllm_prompt_tokens_total` counts the prompt once per request; `trtllm_generation_tokens_total` sums tokens across outputs.
-- `trtllm_openengine_rpc_outcomes_total{phase,outcome}` counts one outcome per `Generate` call, including rejection, cancellation, and engine errors. Use this to distinguish RPC outcomes from candidate completion. Completion means the server consumed the response stream, not that the client acknowledged receipt.
+- `trtllm_openengine_rpc_outcomes_total{phase,outcome}` counts one outcome per `Generate` or `Encode` call, including rejection, cancellation, and engine errors. Encode uses `phase="encode"` and does not record generated-token or candidate statistics. Completion means the handler produced its result, not that the client acknowledged receipt.
 - `trtllm_openengine_metrics_errors_total{source}` reports collection failures without failing inference.
 
 Request latency histograms measure this worker's execution phase. For separate prefill and decode workers, they do not measure the client's full request latency. Rejected or interrupted requests may have no candidate timing observations. Health probes are excluded from request metrics, but their engine work can appear in iteration statistics.
@@ -273,8 +317,18 @@ Engine statistics are collected approximately once per second. Gauges retain the
 The listener is plaintext h2c with no authentication. Any client that can reach
 the port can run inference and call `Control.Abort`, including `all_requests`.
 Bind it to loopback alongside its caller, or front it with a proxy that
-terminates TLS and authenticates. The server logs a warning when it binds to a
-non-loopback address.
+terminates TLS and authenticates, with direct access to the backend listener
+restricted to the proxy. These requirements also apply when OpenEngine connects
+to an external engine. The server logs a warning when it binds to a non-loopback
+address.
+
+The separate frontend-to-engine connection uses plaintext
+`grpc.aio.insecure_channel`. On a shared host, set `TLLM_ENGINE_ENDPOINT` to
+a Unix socket such as `unix:///run/trtllm/engine.sock` in a directory accessible
+only to the serving account. Other local users can bind a loopback port before
+the engine starts. Use loopback only on a trusted host. For a remote host, use
+an isolated private network. TLS termination at the OpenEngine listener does
+not protect this connection.
 
 ## Multiple frontend processes
 
@@ -335,3 +389,140 @@ For token-only clients, send boolean `extra["detokenize"] = false`. Omitted deto
 Conversation-affinity placement requires `attention_dp_config.kv_cache_routing_conversation_affinity: true` when using attention DP; it is disabled by default. Per-conversation cache retention requires block reuse to be enabled and `kv_cache_config.block_reuse_config.policy: per_conversation` with KV cache manager v2; the default policy is `all_reusable`. Forwarding a conversation ID does not enable either setting. These extensions do not require KV-event discovery, publication, or routing-load snapshots.
 
 For disaggregated subagent context requests, configure `internal_request_auth_key` in the `trtllm-serve` config and use the same key in the Dynamo sidecar's `TRTLLM_SUBAGENT_AFFINITY_AUTH_KEY`. The sidecar sends the parent session as signed `x-trtllm-subagent-affinity-id` and `x-trtllm-subagent-affinity-auth` gRPC metadata. OpenEngine accepts the hint only on `context_only` requests with a stable child `extra["conversation_id"]` and conversation-aware attention DP; it passes the parent to the ADP router without changing the child conversation ID. `ServerInfo.extra.trtllm_supports_subagent_affinity` reports whether the receiving server is configured for this extension. Keep the gRPC listener behind a trusted gateway: the signature authenticates the sidecar-to-engine hop, while the gateway must authorize the parent-child relationship. OpenEngine rejects `openengine-routing-key` and unknown `openengine-*` metadata rather than silently ignoring routing requests.
+
+## Image encoder handoff (experimental)
+
+Image E+PD and E+P+D use the unary `Encoder.Encode` contract released in
+[OpenEngine v0.2.0](https://github.com/ai-dynamo/openengine/tree/v0.2.0). Both client
+and server need compatible bindings and a TensorRT-LLM build containing the
+native encoder integration. TP/PP/CP must each be 1.
+
+The model processor must support native multimodal disaggregation. Load the same
+immutable checkpoint revision and processor configuration on every engine.
+
+| Topology | Encoder | Language engines | Handoffs |
+| --- | --- | --- | --- |
+| E+PD | `mm_encoder_only: true` | One combined engine with `disable_mm_encoder: true` | Encoder handoff to PD |
+| E+P+D | `mm_encoder_only: true` | Separate prefill and decode engines, both with `disable_mm_encoder: true` | Encoder handoff to P; KV session and prepared decode metadata from P to D |
+
+For E+P+D, configure a compatible native `cache_transceiver_config` on both P and
+D, independently of the encoder transfer backend. The prefill request sets
+`extra.request_type = "context_only"` and consumes the encoder handoff. The decode
+request carries the resulting `kv.session`, preserves the original prompt/media
+identity, and omits `encoded_media`; an encoder reference must not be consumed
+twice. Decode reuses the expanded tokens and portable model state from prefill
+without fetching media or running the vision encoder.
+
+E+P+D requires the processor's decode-state capture and restore hooks. Missing
+capture hooks, missing state, or preparation metadata over the existing size bound cause
+the encoder-consuming prefill request to fail before language execution. These
+requirements do not change the ordinary PD preparation fallback or E+PD behavior.
+
+`EncodeRequest` carries ordered media and optional prompt/token-ID context.
+Native TRT-LLM preparation requires that context; the portable API does not impose
+it on other frameworks. Encode returns one `EncodedMediaRef` containing only an
+`opaque_state` byte field. TRT-LLM serializes and validates its own format and
+version inside those bytes; the adapter forwards them unchanged. The downstream
+Generate repeats the original
+context and media and supplies `encoded_media` to PD or P. The consumer does not
+fetch media or run its vision encoder. It reports the expanded prompt and
+generation usage. Text-only requests can bypass E.
+
+Dedicated E workers advertise `ENGINE_ROLE_ENCODER`. There is no encoder-specific
+capability negotiation: explicitly configure compatible E/P builds and validate
+their existing schema-release identity. `Encoder.ReleaseEncodedMedia` releases an
+unused output at E; `Control.Abort` cancels active Encode or Generate work.
+TRT-LLM owns reference validation, transfer and lifetime independently of the
+public protobuf adapter. Dynamo forwards the reference unchanged.
+
+For the optional shared-file backend, set `TRTLLM_OPENENGINE_ENCODER_CACHE_DIR`
+to the same private directory on the encoder and its consuming PD or P engine.
+They must run on the same host and use the same checkpoint path.
+Cache files are isolated in `.trtllm-encoder-cache-v1` beneath that directory;
+empty paths and symlinked cache directories are rejected.
+
+Both native backends default to 1 GiB per encoded output and 4 GiB retained.
+Set `TRTLLM_ENCODER_MAX_TENSOR_BYTES` and `TRTLLM_ENCODER_MAX_CACHE_BYTES`
+on each engine to change these budgets. The cache budget must cover one output.
+NIXL CUDA staging uses dedicated allocations compatible with expandable segments;
+received buffers are copied into PyTorch-owned storage before native CUDA IPC.
+
+The engine materializes native encoder exports into safetensors storage; tensor
+contents never pass through Dynamo. This baseline adds CPU copies and storage I/O.
+References are single-use and expire after five minutes; expired files are
+collected on the next cache operation. Published and claimed files are limited
+to 256 MiB, with at most one additional 64 MiB publication temporary under the
+cache lock. Tensor data is limited to 64 MiB per result. The shared-file backend
+rejects cross-host encoder references. Both backends reject video/audio inputs.
+
+### Networked encoder handoffs
+
+Set `TRTLLM_OPENENGINE_ENCODER_TRANSFER=nixl` on encoder and language engines.
+All must load the same immutable checkpoint revision and set
+`TRTLLM_OPENENGINE_ENCODER_MODEL_REVISION` to that revision. Load it with
+`--hf_revision`; this identity must not be a mutable branch name. On the encoder,
+set `TRTLLM_OPENENGINE_ENCODER_ENDPOINT` to its reachable OpenEngine `host:port`.
+The engines need compatible NIXL/UCX connectivity; no shared directory is used.
+The image-only and TP/PP/CP=1 restrictions still apply. In E+P+D, the encoder
+cache is transferred only to P; D receives the native KV handoff and does not
+request another encoder transfer.
+
+The encoder imports native exports into owned GPU tensors. Its single-use
+reference includes layout, dtype, shape,
+input/model identity and the producer endpoint, not source memory addresses.
+The consumer allocates/registers receive tensors and invokes
+the TensorRT-LLM-owned `trtllm.openengine.v1.EncoderTransfer.Transfer` RPC on
+the same gRPC listener; the producer writes to those buffers and returns
+only after native completion. Dynamo carries the opaque reference only. Metadata
+and mRoPE tensors are carried along with the image embeddings.
+
+Each send and receive exclusively owns its native registrations through completion.
+OpenEngine reuses clean idle NIXL agents by default, bounded by media-preparation
+concurrency (four by default, at most eight). Idle native progress threads consume
+CPU; provision up to one CPU core per retained agent on each engine. Independent
+handoffs do not share imported peer metadata or hold the cache-state lock during
+network waits. Shutdown closes admission, drains active handoffs, and closes idle
+agents.
+Proven pre-WRITE rejections carry `INVALID_ARGUMENT` and trailing metadata
+`trtllm-encoder-write: not-started`; consumers release their receive buffers and
+report invalid input. Unmarked failures remain uncertain, including failures from
+older peers. A claimed source reference remains consumed after failure. A fresh encoding
+is required to retry; a lost reply does not make the old reference reusable.
+
+Language engines release transport request references after native enqueue
+accepts ownership. Context-only KV transfers continue making progress while the
+engine is idle and retire request resources on completion. OpenEngine reclaims
+unused prefill exports once and drains cleanup before engine shutdown. Healthy
+CUDA NIXL consumers then reclaim zero-reference CUDA IPC allocations after
+successful native shutdown.
+
+Only trusted engine peers may call the transfer RPC or provide handoff metadata;
+its private schema lives in `proto/trtllm/openengine/v1/`. Sharing the listener
+does not restrict access to the service. Deployment networking must make the
+advertised gRPC and NIXL endpoints reachable across hosts.
+
+Pending exports expire after five minutes when the cache is collected, and
+owned tensor storage is bounded to 256 MiB per engine (64 MiB per request).
+An uncertain producer WRITE stops producer admission. An uncertain receive retains
+only that operation's registrations, buffers and agent until process exit; other
+receives can proceed within the memory quota and eight active-or-quarantined
+receive slots. Quarantined resources remain charged to both limits, including
+after shutdown, and require a process restart to reclaim. Exhausting the
+quarantine budget marks the cache unhealthy; subsequent operations fail. A missing RPC reply does not establish that
+a remote write stopped. Do not retry a consumed handoff.
+The cross-host GPU path requires the matching protocol and serving changes;
+a published runtime containing them is not yet available.
+
+### Encoder transport tests
+
+The CPU CI list collects `test_encoder_nixl.py`, but its two native NIXL/UCX
+transfer tests are opt-in local/QA tests. They require a compatible native runtime
+and are not enabled by the default CPU job. Run them explicitly with:
+
+```bash
+TRTLLM_TEST_NIXL_ENCODER=1 python3 -m pytest tests/unittest/grpc/openengine/test_encoder_nixl.py
+```
+
+These native tests use CPU buffers and exercise registration, WRITE, and
+release, including separate producer/consumer processes. Cross-host CUDA E+PD
+and E/P/D require separate GPU validation.

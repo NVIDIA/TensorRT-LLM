@@ -115,6 +115,7 @@ class Qwen4ExpTextConfig(Qwen3NextConfig):
             shared = kwargs.get("shared_expert_intermediate_size") or 0
             if moe_inter is not None and top_k is not None:
                 kwargs["intermediate_size"] = top_k * moe_inter + shared
+        kwargs.pop("model_type", None)
         super().__init__(**kwargs)
 
 
@@ -154,6 +155,7 @@ class Qwen4ExpVisionConfig(PretrainedConfig):
         self.num_position_embeddings = num_position_embeddings
         self.deepstack_visual_indexes = list(deepstack_visual_indexes or [])
         self.initializer_range = initializer_range
+        kwargs.pop("model_type", None)
         super().__init__(**kwargs)
 
 
@@ -183,11 +185,6 @@ class Qwen4ExpConfig(PretrainedConfig):
         elif text_config is None:
             text_config = Qwen4ExpTextConfig()
         if isinstance(vision_config, dict):
-            # Early checkpoints used the composite model type for this nested
-            # block. The runtime class is unambiguous once it is nested here.
-            vision_config = dict(vision_config)
-            if vision_config.get("model_type") == "qwen4_exp":
-                vision_config["model_type"] = "qwen4_exp_vision"
             vision_config = Qwen4ExpVisionConfig(**vision_config)
         elif vision_config is None:
             vision_config = Qwen4ExpVisionConfig()
@@ -198,4 +195,5 @@ class Qwen4ExpConfig(PretrainedConfig):
         self.video_token_id = video_token_id
         self.vision_start_token_id = vision_start_token_id
         self.vision_end_token_id = vision_end_token_id
+        kwargs.pop("model_type", None)
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)

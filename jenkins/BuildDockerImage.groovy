@@ -22,6 +22,8 @@ import groovy.transform.Field
 // Docker image registry
 IMAGE_NAME = "artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm-staging"
 NGC_IMAGE_NAME = "${IMAGE_NAME}/ngc"
+// Proxy for nvcr.io on artifactory.nvidia.com. Its "docker" repository does not proxy nvcr.io.
+NVCR_PROXY_PREFIX = "artifactory.nvidia.com/nvcr-remote/"
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
 ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
 
@@ -201,15 +203,6 @@ def createKubernetesPodConfig(type, arch = "amd64", build_wheel = false, stageNa
                   persistentVolumeClaim:
                     claimName: sw-tensorrt-pvc
     """
-    if (arch == "arm64") {
-        // PVC mount isn't supported on aarch64 platform. Use NFS as a WAR.
-        pvcVolume = """
-                - name: sw-tensorrt-pvc
-                  nfs:
-                    server: 10.117.145.13
-                    path: /vol/scratch1/scratch.svc_tensorrt_blossom
-        """
-    }
     def nodeLabelPrefix = "cpu"
     def jobName = "llm-build-images"
     def nodeLabel = trtllm_utils.generateNodeLabel(nodeLabelPrefix, jobName)
@@ -545,7 +538,7 @@ def buildImage(config, imageKeyToTag, versionOverride)
         customImageWithTag = "${NGC_IMAGE_NAME}:${customTag}"
     }
 
-    args += " GITHUB_MIRROR=https://urm.nvidia.com/artifactory/github-go-remote"
+    args += " GITHUB_MIRROR=https://artifactory.nvidia.com/artifactory/github-go-remote"
     // Also reaches the dependent ngc-devel build (it shares `args`), where install_base.sh runs.
     if (target == "ngc-release") {
         args += " IS_NGC_RELEASE=1"
@@ -631,8 +624,8 @@ def buildImage(config, imageKeyToTag, versionOverride)
         }
 
         // Replace the base image and triton image with the internal mirror
-        BASE_IMAGE = BASE_IMAGE.replace("nvcr.io/", "urm.nvidia.com/docker/")
-        TRITON_IMAGE = TRITON_IMAGE.replace("nvcr.io/", "urm.nvidia.com/docker/")
+        BASE_IMAGE = BASE_IMAGE.replace("nvcr.io/", NVCR_PROXY_PREFIX)
+        TRITON_IMAGE = TRITON_IMAGE.replace("nvcr.io/", NVCR_PROXY_PREFIX)
 
         // Gated by BOLT_OVERLAY_ENABLED: when the overlay is enabled the
         // raw build is published to <tag>-noprofiles and the CANONICAL <tag> is
@@ -793,8 +786,8 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         internalReleaseSBSA: "Build Internal release (SBSA trtllm)",
         ciImageX86:          "Build CI Image (x86_64 tritondevel)",
         ciImageSBSA:         "Build CI Image (SBSA tritondevel)",
-        ciImageRockyPy310:   "Build CI Image (RockyLinux8 Python310)",
         ciImageRockyPy312:   "Build CI Image (RockyLinux8 Python312)",
+        ciImageRockyPy314:   "Build CI Image (RockyLinux8 Python314)",
         ciImageSBSAUbuntu:   "Build CI Image (SBSA Ubuntu24.04 Python312)",
         ngcReleaseX86:       "Build NGC devel And release (x86_64)",
         ngcReleaseSBSA:      "Build NGC devel And release (SBSA)",
@@ -819,15 +812,15 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         (stageNames.ciImageSBSA): [
             arch: "arm64",
         ],
-        (stageNames.ciImageRockyPy310): [
-            target: "rockylinux8",
-            args: "PYTHON_VERSION=3.10.12",
-            postTag: "-py310",
-        ],
         (stageNames.ciImageRockyPy312): [
             target: "rockylinux8",
             args: "PYTHON_VERSION=3.12.3",
             postTag: "-py312",
+        ],
+        (stageNames.ciImageRockyPy314): [
+            target: "rockylinux8",
+            args: "PYTHON_VERSION=3.14.10",
+            postTag: "-py314",
         ],
         (stageNames.ciImageSBSAUbuntu): [
             arch: "arm64",
@@ -887,7 +880,10 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         enabledStages += [stageNames.internalReleaseX86, stageNames.internalReleaseSBSA]
     }
     if (buildCiImage) {
-        enabledStages += [stageNames.ciImageX86, stageNames.ciImageSBSA, stageNames.ciImageSBSAUbuntu, stageNames.ciImageRockyPy310, stageNames.ciImageRockyPy312]
+        enabledStages += [
+            stageNames.ciImageX86, stageNames.ciImageSBSA, stageNames.ciImageSBSAUbuntu,
+            stageNames.ciImageRockyPy312, stageNames.ciImageRockyPy314,
+        ]
     }
     if (buildNgcRelease) {
         enabledStages += [stageNames.ngcReleaseX86, stageNames.ngcReleaseSBSA]

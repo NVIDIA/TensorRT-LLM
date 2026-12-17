@@ -21,7 +21,18 @@ import math
 import os
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    cast,
+)
 
 import torch
 from fla.modules import ShortConvolution
@@ -75,6 +86,36 @@ class _KDAPrefillState:
     recurrent_in: torch.Tensor | None
     staged_state: torch.Tensor | None
     use_indexed_state: bool
+
+
+class _FlaRecurrentKda(Protocol):
+    """FLA recurrent kernel calls that request the final state."""
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        A_log: torch.Tensor | None = ...,
+        dt_bias: torch.Tensor | None = ...,
+        initial_state: torch.Tensor | None = ...,
+        output_final_state: Literal[True],
+        use_qk_l2norm_in_kernel: bool = ...,
+        use_gate_in_kernel: bool = ...,
+        use_beta_sigmoid_in_kernel: bool = ...,
+        lower_bound: float | None = ...,
+        state_v_first: bool = ...,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def _get_fla_recurrent_kda() -> _FlaRecurrentKda:
+    from fla.ops.kda import fused_recurrent_kda
+
+    # FLA's input_guard annotation also includes its one-argument decorator factory.
+    return cast(_FlaRecurrentKda, fused_recurrent_kda)
 
 
 def _meta_safe_cast_dtype(module: nn.Module, dtype: torch.dtype) -> None:
@@ -179,9 +220,16 @@ def _extract_kda_extra_attrs(layer_idx: str):
 
 
 def kda_core_inplace(hidden_states: torch.Tensor, layer_idx: str, output: torch.Tensor) -> None:
-    """Run the metadata-dependent KDA core and write it into ``output``."""
+    """Run the metadata-dependent KDA core and write it into ``output``.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     metadata, kda_layer = _extract_kda_extra_attrs(layer_idx)
     kda_layer._forward_impl(hidden_states, metadata, output=output)
+    if output.shape[0] > metadata.num_tokens:
+        output[metadata.num_tokens :].zero_()
 
 
 maybe_bcg_kda_core_inplace = eager_on_graph(kda_core_inplace)
@@ -377,6 +425,24 @@ class KimiKDALinearAttention(nn.Module):
                 suffix += 1
             kda_layers[self.layer_idx_str] = weakref.ref(self)
             self.register_to_config = True
+
+    def validate_breakable_cuda_graph(self) -> None:
+        """Validate KDA requirements before BCG capture."""
+        if not self._use_indexed_ssm_pool:
+            raise ValueError(
+                "Kimi K3 breakable CUDA graph requires TLLM_KDA_ENABLE_INDEXED_STATE_POOL=1"
+            )
+        if self._dispatch.decode_kernel_path != "optimized" or not self.use_full_rank_gate:
+            raise ValueError(
+                "Kimi K3 breakable CUDA graph requires optimized KDA decode "
+                "with head_dim=128 and use_full_rank_gate=True on a supported GPU"
+            )
+        if (
+            self._qkvg_proj_weight is None and self.qkvg_proj is None
+        ) or self._bfa_proj_weight is None:
+            raise ValueError(
+                "Kimi K3 breakable CUDA graph requires finalized QKVG/BFA decode weights"
+            )
 
     def finalize_decode_weights(self) -> None:
         """Build fused projection weights and decode constants after weight load.
@@ -651,6 +717,7 @@ class KimiKDALinearAttention(nn.Module):
                 # accepted step after sampling.
                 verify_states = hidden_states[num_ctx_tokens:num_tokens]
                 verify_output = output[num_ctx_tokens:num_tokens] if output is not None else None
+                kept_rows = None
                 if ragged_verify:
                     # Request i verifies only its first n_i rows. Run the uniform layout
                     # with its last row repeated in the rows past n_i: only the golden
@@ -1317,7 +1384,7 @@ class KimiKDALinearAttention(nn.Module):
             new_conv_k = torch.cat([conv_k[:, :, 1:], k_proj.transpose(1, 2)], dim=-1)
             new_conv_v = torch.cat([conv_v[:, :, 1:], v_proj.transpose(1, 2)], dim=-1)
         else:
-            from fla.ops.kda import fused_recurrent_kda
+            fused_recurrent_kda = _get_fla_recurrent_kda()
 
             conv_q = _kda_expand_fla_conv_cache(conv_q)
             conv_k = _kda_expand_fla_conv_cache(conv_k)
@@ -1814,7 +1881,8 @@ class KimiKDALinearAttention(nn.Module):
         accepted step's state after sampling.
         """
         from einops import rearrange
-        from fla.ops.kda import fused_recurrent_kda
+
+        fused_recurrent_kda = _get_fla_recurrent_kda()
 
         intermediate_conv = layer_cache.intermediate_conv_window
         intermediate_ssm = layer_cache.intermediate_ssm

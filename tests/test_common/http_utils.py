@@ -4,6 +4,7 @@
 import os
 import subprocess
 import time
+from collections.abc import Callable
 
 import requests
 
@@ -54,6 +55,7 @@ def wait_for_endpoint_ready(
     server_proc: subprocess.Popen | None = None,
     check_interval: float = 30.0,
     additional_server_procs: list[tuple[subprocess.Popen | None, str]] | None = None,
+    health_check: Callable[[], None] | None = None,
 ):
     """Poll ``url`` until it returns 200, failing fast and loudly otherwise.
 
@@ -64,11 +66,17 @@ def wait_for_endpoint_ready(
       - an error keyword appears in a ``check_files`` log (scanned every
         ``check_interval`` seconds; time-based rather than iteration-based);
       - ``timeout`` elapses without the endpoint becoming ready.
+
+    ``health_check``, when provided, runs before each HTTP probe and may raise
+    to abort immediately when a remote dependency fails.
     """
+    # The optional callback checks dependencies such as a remote peer each poll.
     start = time.monotonic()
     next_file_check = start + check_interval
     missing_warned: set[str] = set()
     while time.monotonic() - start < timeout:
+        if health_check is not None:
+            health_check()
         fail_if_proc_died(server_proc, "Server process (before becoming ready)", check_files)
         for additional_proc, what in additional_server_procs or []:
             fail_if_proc_died(additional_proc, what, check_files)

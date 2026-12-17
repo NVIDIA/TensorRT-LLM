@@ -26,7 +26,7 @@ pytest.importorskip("grpc", reason='gRPC runtime not installed (pip install "grp
 pytest.importorskip("grpc_health", reason="gRPC health runtime not installed")
 
 import torch  # noqa: E402
-from conftest import AbortError, FakeServicerContext  # noqa: E402
+from servicer_context import AbortError, FakeServicerContext  # noqa: E402
 from utils.llm_data import llm_models_root  # noqa: E402
 
 from tensorrt_llm import LLM  # noqa: E402

@@ -547,7 +547,11 @@ def _logic_attention_ignore_steps(
     )
 
     from tensorrt_llm._torch.visual_gen.attention.backends.utils import create_attention
-    from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+    from tensorrt_llm.visual_gen.args import (
+        AttentionConfig,
+        QuantAttentionConfig,
+        SageQuantAttentionConfig,
+    )
 
     device = torch.device(f"cuda:{rank}")
     torch.manual_seed(42)
@@ -582,13 +586,7 @@ def _logic_attention_ignore_steps(
     attention._quantization_excluded = False
     wrapper = UlyssesAttention if parallelism == "ulysses" else RingAttention
     recipe = (
-        QuantAttentionConfig(
-            qk_dtype="fp8",
-            v_dtype="fp8",
-            q_block_size=1,
-            k_block_size=16,
-            v_block_size=1,
-        )
+        SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=16)
         if backend == "TRTLLM"
         else QuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
     )

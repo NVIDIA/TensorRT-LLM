@@ -212,12 +212,14 @@ class TestV1PrefixCacheInvalidation:
 def _make_proxy(cls_name, model_world_size=1, rpc_client=None):
     """Construct an IPC or RPC proxy shell without triggering ZMQ/MPI init."""
     if cls_name == "ipc":
-        from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy as Cls
-    else:
-        from tensorrt_llm.executor.rpc_proxy import GenerationExecutorRpcProxy as Cls
-    p = object.__new__(Cls)
-    if cls_name == "ipc":
+        from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
+
+        p = object.__new__(GenerationExecutorProxy)
         p.workers_started = False
+    else:
+        from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
+
+        p = object.__new__(GenerationExecutorRpcProxy)
     p.model_world_size = model_world_size
     p.rpc_client = rpc_client
     return p
@@ -1873,6 +1875,7 @@ class TestListenerAbortAndShutdown:
                 sent_acks.append(payload)
 
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
         executor._sleep_wakeup_comm = FakeComm()
         executor.device_id = 0
         executor.dist = SimpleNamespace(rank=1, pp_size=1, world_size=2)
@@ -2378,10 +2381,10 @@ class TestWorkerCollectiveRpc:
 
     def test_multirank_other_method_rejected_before_dispatch(self) -> None:
         worker = self._make_worker(world_size=2)
-        worker.update_weights = MagicMock()
-        with pytest.raises(NotImplementedError, match="model_world_size > 1"):
-            worker.collective_rpc("update_weights")
-        worker.update_weights.assert_not_called()
+        with patch.object(worker, "update_weights", create=True) as update_weights:
+            with pytest.raises(NotImplementedError, match="model_world_size > 1"):
+                worker.collective_rpc("update_weights")
+            update_weights.assert_not_called()
 
     def test_worker_error_propagates(self) -> None:
         worker = self._make_worker()

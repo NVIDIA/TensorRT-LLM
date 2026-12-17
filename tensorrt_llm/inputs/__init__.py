@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from .content_format import ContentFormat, detect_content_format
-from .data import PromptInputs, TextPrompt, TokensPrompt, prompt_inputs
+from .data import (EmbedsPrompt, GenerationInputs, PromptInputs, TextPrompt,
+                   TokensPrompt, prompt_inputs)
 from .evs import (compute_retained_tokens_count,
                   compute_retained_tokens_from_tubelet_budget,
                   compute_retention_mask)
@@ -27,8 +28,7 @@ from .utils import (ALL_SUPPORTED_AUDIO_MODELS, ALL_SUPPORTED_IMAGE_MODELS,
                     async_load_image, async_load_video, convert_image_mode,
                     default_multimodal_input_loader,
                     encode_base64_content_from_url, encode_base64_image,
-                    load_base64_image_embeds, load_base64_tensor, load_image,
-                    load_video)
+                    load_base64_tensor, load_image, load_video)
 
 # yapf: enable
 
@@ -43,9 +43,11 @@ __all__ = [
     "BaseModalityData",
     "VideoData",
     "PromptInputs",
+    "GenerationInputs",
     "prompt_inputs",
     "TextPrompt",
     "TokensPrompt",
+    "EmbedsPrompt",
     "InputProcessor",
     "create_input_processor",
     "create_input_processor_with_hash",
@@ -79,7 +81,6 @@ __all__ = [
     "compute_retained_tokens_count",
     "compute_retained_tokens_from_tubelet_budget",
     "compute_retention_mask",
-    "load_base64_image_embeds",
     "load_base64_tensor",
     "async_load_base64_tensor",
 ]

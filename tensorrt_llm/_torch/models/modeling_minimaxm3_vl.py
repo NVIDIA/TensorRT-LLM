@@ -2235,19 +2235,16 @@ class MiniMaxM3VLInputProcessor:
         images = self._coerce_to_list(mm_data.get("image"))
         video_inputs = self._coerce_to_list(mm_data.get("video"))
         if not images and not video_inputs:
+            from tensorrt_llm.inputs.tokenization import tokenize_prompt
+
             ids = self._encode_with_tokenization_cache(text_prompt or "", sampling_params)
             if ids is not None:
                 return ids, None
-            truncate_prompt_tokens = getattr(sampling_params, "truncate_prompt_tokens", None)
-            kwargs = (
-                {}
-                if truncate_prompt_tokens is None
-                else dict(truncation=True, max_length=truncate_prompt_tokens)
-            )
-            token_ids = self._tokenizer.encode(
+            token_ids = tokenize_prompt(
+                self._tokenizer,
                 text_prompt or "",
                 add_special_tokens=getattr(sampling_params, "add_special_tokens", True),
-                **kwargs,
+                truncate_prompt_tokens=getattr(sampling_params, "truncate_prompt_tokens", None),
             )
             return list(token_ids), None
 

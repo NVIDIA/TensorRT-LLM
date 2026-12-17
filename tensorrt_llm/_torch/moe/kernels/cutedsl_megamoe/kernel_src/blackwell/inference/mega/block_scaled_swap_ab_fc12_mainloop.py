@@ -84,6 +84,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
             "mainloop_smem_budget_bytes": int,
             "num_accumulator_consumer_warps_per_cta": int,
             "weight_evict_first": OptionalRequirement(bool),
+            "relaxed_poll": OptionalRequirement(bool),
         }
 
     def __init__(self, problem_desc: ProblemDesc, impl_desc: ImplDesc) -> None:
@@ -170,6 +171,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
         self.num_tma_load_bytes = self.ab_stage_tma_bytes * self.mma_cta_count
         # Evict-first L2 hint on the expert-weight and weight-scale TMA loads.
         self.weight_evict_first = bool(impl_desc.get("weight_evict_first", False))
+        self.relaxed_poll = bool(impl_desc.get("relaxed_poll", False))
         self.shared_intermediate_size = problem_desc.get("shared_intermediate_size")
         self.fuse_shared = self.shared_intermediate_size is not None
         if self.fuse_shared:
@@ -1324,7 +1326,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
             if is_fc1:
                 iket.range_push("tma_token_fc1")
                 iket.range_push("tma_token_fc1_wait")
-                kernel_extension.wait_for_input(work_tile)
+                kernel_extension.wait_for_input(work_tile, relaxed_poll=self.relaxed_poll)
                 iket.range_pop()
                 k_tile_count = self.fc1_k_tile_count
                 real_b, b_descriptor_ptr = kernel_extension.get_gmem_tensor("b", fc1_tma_b_tensor, work_tile)
@@ -1417,6 +1419,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
                             shared_fc1_done_counter_pointer + work_tile.tile_n_idx,
                             lambda value: value >= Int32(shared_fc2_spin_threshold),
                             sleep_cycles=500,
+                            relaxed_poll=self.relaxed_poll,
                         )
                         ab_pipeline_state = self._load_shared_token_tile(
                             work_tile,
@@ -1444,6 +1447,7 @@ class BlockScaledSwapAbFc12Mainloop(KernelComponent):
                     lambda value: value >= fc2_spin_threshold,
                     sleep_cycles=500,
                     peek_status=work_tile.peek_ready,
+                    relaxed_poll=self.relaxed_poll,
                 )
                 iket.range_pop()
 

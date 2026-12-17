@@ -73,6 +73,15 @@ def test_tool_validation_is_scoped_to_beam_parser() -> None:
     get_serving_extension(None).validate_tools(tools)
 
 
+@pytest.mark.parametrize("reasoning_parser", [None, "beam_harmony_text"])
+def test_reject_null_json_schema(reasoning_parser: str | None) -> None:
+    response_format = ResponseFormat(
+        type="json_schema", json_schema={"name": "answer", "schema": None}
+    )
+    with pytest.raises(ValueError, match="schema cannot be null"):
+        _response_format_to_guided_decoding_params(response_format, reasoning_parser)
+
+
 @pytest.mark.parametrize(
     "response_format,content",
     [

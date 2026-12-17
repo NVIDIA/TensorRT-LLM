@@ -138,6 +138,7 @@ def test_full_import_path_still_works(stub_tokenizer_modules):
 
     args = TorchLlmArgs(model="dummy", custom_tokenizer=import_path)
 
+    assert isinstance(args.tokenizer, _StubTokenizer)
     assert args.tokenizer.import_path == import_path
 
 

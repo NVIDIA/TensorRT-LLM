@@ -38,8 +38,10 @@ from ...models.modeling_utils import QuantConfig
 from ..model_config import ModelConfig, MoESelection
 from ..modules.linear import Linear
 from ..modules.rms_norm import RMSNorm
+from ..moe.fused_moe.trtllm_gen.trtllm_w4a8_mxfp4_mxfp8 import TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl
 from ..utils import AuxStreamType
 from .modeling_deepseekv41 import (
+    _MOE_CUTE_FC2_ROWS,
     DeepseekV41DecoderLayer,
     DeepseekV41WeightLoader,
     _remap_deepseek_v41_checkpoint_keys,
@@ -292,10 +294,39 @@ def remap_dspark_v41_draft_keys(
     }
 
 
+def _enable_dspark_draft_moe(experts: nn.Module) -> None:
+    backend = getattr(experts, "backend", experts)
+    if isinstance(backend, TrtllmTrtllmGenW4a8Mxfp4Mxfp8Impl):
+        backend.unfinalized_output_opt_in = True
+        backend.cute_fc2_rows = _MOE_CUTE_FC2_ROWS
+
+
 class DSv41DSparkBlock(DSv4DSparkBlock, DeepseekV41DecoderLayer):
     """V4.1 decoder numerics with DSpark's stage-0 and final-stage heads."""
 
     uses_hc_head = False
+
+    def __init__(
+        self,
+        model_config: ModelConfig,
+        layer_idx: int,
+        aux_stream_dict: dict[AuxStreamType, torch.cuda.Stream],
+        *,
+        stage_id: int,
+        num_stages: int,
+        num_capture_layers: int,
+        block_size: int = 0,
+    ) -> None:
+        super().__init__(
+            model_config,
+            layer_idx,
+            aux_stream_dict,
+            stage_id=stage_id,
+            num_stages=num_stages,
+            num_capture_layers=num_capture_layers,
+            block_size=block_size,
+        )
+        _enable_dspark_draft_moe(self.mlp.experts)
 
     @staticmethod
     def _capture_quant_config(model_config: ModelConfig) -> QuantConfig:
@@ -310,7 +341,7 @@ class DSv41DSparkDraftModel(DSv4DSparkDraftModel):
     block_cls = DSv41DSparkBlock
     uses_lagged_pre = True
     checkpoint_fp8_block_size = 32
-    # V4.1 binds BF16 attention projections; the FP8 backend is rejected.
+    # V4.1 keeps BF16 fallback weights alongside its eligible batched MXFP8 paths.
     supports_fp8_attn_projections = False
     # Reference DSparkBlock.forward_head passes collapsed x to confidence,
     # while only the shared vocabulary projection consumes norm(x).

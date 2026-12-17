@@ -110,11 +110,13 @@ def cpu_decoder_runner(
     model: torch.nn.Module | None = None,
     backend: Mock | None = None,
     get_runtime_tokens_per_gen_step: Callable[[int], int] | None = None,
+    mapping: Mapping | None = None,
 ) -> tuple[DecoderRunner, torch.Tensor]:
     """Build a decoder runner with host input buffers and a mock graph backend."""
     if model is None:
         model = torch.nn.Identity()
         model.model_config = SimpleNamespace(pretrained_config=SimpleNamespace(rope_scaling=None))
+        model.extra_attrs = {}
     if backend is None:
         backend = Mock(enabled=False, is_warmup_only=False)
     input_ids = torch.zeros(2, dtype=torch.int32)
@@ -132,7 +134,7 @@ def cpu_decoder_runner(
             model,
             config,
             model_caller=Mock(),
-            mapping=Mapping(),
+            mapping=mapping if mapping is not None else Mapping(),
             dist=None,
             moe_load_balancer=None,
             sparse_attention_config=None,

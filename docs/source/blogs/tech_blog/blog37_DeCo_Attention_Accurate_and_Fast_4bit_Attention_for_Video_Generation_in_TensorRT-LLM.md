@@ -350,40 +350,39 @@ Both halves are also general. The compensation needs no training, calibration, o
 
 ## Usage in TensorRT-LLM VisualGen
 
-DeCo-Attention is integrated into TensorRT-LLM VisualGen as an attention backend and was added in [#22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614). The kernels are written in CuTe DSL with FP8 PV for GB300 and VR200 and NVFP4 PV for RTX PRO 6000, and run on existing checkpoints of Wan2.2, HunyuanVideo-1.5, and MiniMax-H3. DeCo-Attention is a switch on the quantized attention configuration of VisualGen and does not need calibration or model-specific code. The following YAML enables DeCo-Attention with FP8 PV.
+DeCo-Attention was added to VisualGen's `CUTEDSL` backend in [#22614](https://github.com/NVIDIA/TensorRT-LLM/pull/22614). It runs on existing Wan2.2, HunyuanVideo-1.5, and MiniMax-H3 checkpoints.
+
+To serve Wan2.2 with NVFP4 QK and FP8 PV, save this YAML as `config.yml`. VisualGen uses one shared compensation basis. For Wan2.2 video self-attention, it samples 1/64 of the sequence with a minimum budget of 1,024 rows. The results in this post used the original recipe. That recipe has 32 compensation channels per term on every GPU and samples 1/256 of the sequence with at least 64 rows. The VR200 default is now 64 channels per term with a 256-channel QK. Setting `q_channels: 32` and `k_channels: 32` on VR200 selects the 192-channel build that the figures used.
 
 ```yaml
 attention_config:
   backend: CUTEDSL
   quant_attention_config:
-    qk_dtype: nvfp4
-    v_dtype: fp8
-    deco_attention: true
+    algorithm: deco_attention
 ```
 
-For NVFP4 PV, set `v_dtype` to `nvfp4`. Pass the file to the server with `--visual_gen_args`.
+Pass the file and the model ID to the server.
 
 ```bash
 trtllm-serve Wan-AI/Wan2.2-T2V-A14B-Diffusers --visual_gen_args config.yml
 ```
 
-The same configuration in Python:
+The equivalent Python configuration uses the same defaults.
 
 ```python
+from tensorrt_llm import VisualGenArgs
+from tensorrt_llm.visual_gen import AttentionConfig, DeCoQuantAttentionConfig
+
 args = VisualGenArgs(
     model="Wan-AI/Wan2.2-T2V-A14B-Diffusers",
     attention_config=AttentionConfig(
         backend="CUTEDSL",
-        quant_attention_config=QuantAttentionConfig(
-            qk_dtype="nvfp4",
-            v_dtype="fp8",
-            deco_attention=True,
-        ),
+        quant_attention_config=DeCoQuantAttentionConfig(),
     ),
 )
 ```
 
-NVFP4 QK with FP8 PV runs on SM100, SM103, SM107, and SM120, which covers B200, GB300, VR200, and RTX PRO 6000, while NVFP4 PV runs on SM120 only and is not yet enabled on GB300. The kernels run self-attention with a head dimension of 128 and at least 8,192 tokens, and other calls fall back to unquantized attention. All options of the quantized attention are described in the [VisualGen quantized attention guide](../../features/visualgen-quantized-attention.md).
+FP8 PV is the default on B200 (SM100), GB300 (SM103), VR200 (SM107), and RTX PRO 6000 Blackwell (SM120). To use the 4-bit PV format measured on RTX in Figure 14, set `v_dtype: nvfp4` under `quant_attention_config` (SM120 only). DeCo runs eligible self-attention calls with a head dimension of 128 and at least 8,192 tokens. Other calls use unquantized attention. For guidance on compensation channels and sampling budgets, see [Tuning DeCo-Attention](../../features/visualgen-quantized-attention.md#tuning-deco-attention).
 
 ## Conclusion and Future Work
 

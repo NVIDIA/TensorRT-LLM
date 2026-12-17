@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import types
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -80,6 +81,8 @@ class FakeKvManager:
     A real class rather than a SimpleNamespace: providers hold the manager
     weakly, and SimpleNamespace forbids weak references.
     """
+
+    impl: SimpleNamespace
 
     def __init__(self, *stats: types.SimpleNamespace) -> None:
         self._stats = list(stats)
