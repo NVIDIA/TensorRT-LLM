@@ -65,7 +65,6 @@ class _Metadata:
         self.spec_bl_tree_first_sparse_mask_offset_kv = None
         self.spec_decoding_bl_tree_mask = None
         self.spec_decoding_position_offsets = None
-        self.spec_decoding_position_offsets_cpp = None
         self.spec_decoding_position_offsets_for_cpp = None
 
     @property
@@ -366,9 +365,6 @@ def test_scoped_metadata_slices_generation_indexed_spec_inputs():
         torch.testing.assert_close(
             metadata.spec_decoding_position_offsets, torch.arange(6, 18).view(4, 3)
         )
-        assert (
-            metadata.spec_decoding_position_offsets_cpp is metadata.spec_decoding_position_offsets
-        )
         assert metadata.spec_decoding_bl_tree_mask is domain1_mask
     assert metadata.spec_decoding_generation_lengths.numel() == num_gen
     assert metadata.spec_decoding_position_offsets.dim() == 1
@@ -377,7 +373,7 @@ def test_scoped_metadata_slices_generation_indexed_spec_inputs():
 
 def test_trtllm_metadata_spec_offsets_for_cpp_and_token_major_gen_view(monkeypatch):
     """Real ``TrtllmAttentionMetadata`` exposes ``spec_decoding_position_offsets_for_cpp``,
-    slices cleanly under ``_locality_domain_metadata`` without a pre-set ``_cpp`` attribute,
+    slices ``spec_decoding_position_offsets`` cleanly under ``_locality_domain_metadata``,
     and accepts ``token_sparse`` on ``token_major_gen_view``."""
     from tensorrt_llm._torch.attention.backends.fmha import phased as phased_mod
 
@@ -423,7 +419,6 @@ def test_trtllm_metadata_spec_offsets_for_cpp_and_token_major_gen_view(monkeypat
     md._attn_num_rows = 0
 
     monkeypatch.setattr(phased_mod, "get_sm_version", lambda: 107)
-    assert not hasattr(md, "spec_decoding_position_offsets_cpp")
     offsets_2d = md.spec_decoding_position_offsets_for_cpp
     assert offsets_2d is not None and offsets_2d.shape == (max_num_requests, buf_dim)
 
@@ -439,9 +434,7 @@ def test_trtllm_metadata_spec_offsets_for_cpp_and_token_major_gen_view(monkeypat
         torch.testing.assert_close(
             md.spec_decoding_position_offsets, torch.arange(6, 18, dtype=torch.int32).view(4, 3)
         )
-        assert md.spec_decoding_position_offsets_cpp is md.spec_decoding_position_offsets
     assert md.spec_decoding_position_offsets.dim() == 1
-    assert not hasattr(md, "spec_decoding_position_offsets_cpp")
 
 
 def test_scoped_metadata_gives_each_domain_its_own_cute_dsl_mla_split_plan():

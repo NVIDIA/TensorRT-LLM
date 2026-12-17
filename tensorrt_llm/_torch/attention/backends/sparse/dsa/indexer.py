@@ -369,6 +369,7 @@ def transform_local_topk_and_prepare_pool_view_grouped(
     layer_ids: torch.Tensor,
     page_index_scale: int,
     is_generation: bool = False,
+    local_layer_idx: Optional[int] = None,
 ) -> torch.Tensor:
     """Grouped (cross-layer fan-out) variant of the local-topk → global-index
     remap (``TRTLLM_DISABLE_DSA_GROUP_REMAP``).
@@ -387,7 +388,7 @@ def transform_local_topk_and_prepare_pool_view_grouped(
     """
     assert topk_indices.dtype == torch.int32
 
-    attn_metadata._ensure_pool_view_cached()
+    attn_metadata._ensure_pool_view_cached(local_layer_idx=local_layer_idx)
 
     if is_generation:
         block_table = attn_metadata._cached_block_table_gen

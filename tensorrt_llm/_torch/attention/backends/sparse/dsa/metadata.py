@@ -1645,6 +1645,7 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
         elif self.block_table is not None:
             device = self.block_table.device
 
+        get_primary_pool = getattr(kvm, "get_primary_pool", None)
         group_active = {}
         group_scale = {}
         group_size = {}
@@ -1654,8 +1655,15 @@ class DSAtrtllmAttentionMetadata(TrtllmAttentionMetadata):
             params = [kvm.get_primary_pool_page_index_params(m) for m in member_list]
             scale0 = params[0][0]
             uniform_scale = all(p[0] == scale0 for p in params)
+            if len(member_list) >= 2 and uniform_scale and callable(get_primary_pool):
+                pool0_ptr = get_primary_pool(member_list[0]).data_ptr()
+                same_pool = all(
+                    get_primary_pool(m).data_ptr() == pool0_ptr for m in member_list[1:]
+                )
+            else:
+                same_pool = True
             offsets = [int(p[1]) for p in params]
-            active = len(member_list) >= 2 and uniform_scale and device is not None
+            active = len(member_list) >= 2 and uniform_scale and same_pool and device is not None
             group_active[leader] = active
             group_scale[leader] = int(scale0)
             if active:

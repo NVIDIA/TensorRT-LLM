@@ -728,20 +728,23 @@ def test_recompute_slot_mappings_helix_host_gen_slot_rows_hook(mode):
 
 @pytest.mark.cpu_only
 def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
-    """NVFP4 context path in ``sparse_attn_predict`` looks up the local layer's pool
-    and passes its capacity to gather."""
+    """Mixed-pool ``sparse_attn_predict`` dispatches NVFP4 gather per layer pool dtype,
+    not by manager dtype alone."""
     import tensorrt_llm.bindings
 
-    slots, nvfp4_pages, tokens_per_block, head_dim = 5, 22, 64, 576
+    slots, nvfp4_pages, fp8_pages, tokens_per_block, head_dim = 5, 22, 2, 64, 576
     nvfp4_pool = torch.zeros(
         slots, nvfp4_pages, 1, tokens_per_block * head_dim // 2, dtype=torch.int8
     )
+    fp8_pool = torch.zeros(
+        slots, fp8_pages, 1, tokens_per_block * head_dim, dtype=torch.float8_e4m3fn
+    )
+    pools = {3: nvfp4_pool, 91: fp8_pool}
     asked: list[int] = []
 
     def get_primary_pool(layer_idx: int) -> torch.Tensor:
         asked.append(layer_idx)
-        assert layer_idx == 3
-        return nvfp4_pool
+        return pools[layer_idx]
 
     manager = SimpleNamespace(
         dtype=tensorrt_llm.bindings.DataType.NVFP4,
@@ -752,7 +755,9 @@ def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
         get_unique_primary_pool=lambda: (_ for _ in ()).throw(
             AssertionError("mixed manager must not call get_unique_primary_pool")
         ),
-        get_primary_pool_page_index_params=lambda layer_idx: (nvfp4_pages, layer_idx + 4),
+        get_primary_pool_page_index_params=lambda layer_idx: (
+            (nvfp4_pages, layer_idx + 4) if layer_idx == 3 else (fp8_pages, 0)
+        ),
     )
 
     topk_indices = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.int32)
@@ -771,11 +776,13 @@ def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
         host_kv_cache_pool_mapping=torch.zeros(1, dtype=torch.int32),
         has_mixed_precision_high_rows=False,
         nvfp4_mla_context_fp8_scratch=None,
+        in_mtp_draft_loop=False,
         _pool_cache_valid=False,
         _cached_pool_key=None,
         _cached_pool_view=None,
         _cached_num_pool_tokens=0,
         _cached_tokens_per_block=0,
+        check_shared_topk_fallback=lambda _local_idx: None,
     )
     metadata._ensure_pool_view_cached = MethodType(
         DSAtrtllmAttentionMetadata._ensure_pool_view_cached, metadata
@@ -787,12 +794,28 @@ def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
         get_local_layer_idx=Mock(return_value=3),
         _nvfp4_mla_kv_scale_quant_orig=torch.ones(1, dtype=torch.float32),
     )
+    backend._remap_topk_to_global = MethodType(DSATrtllmAttention._remap_topk_to_global, backend)
+    backend._grouped_remap_topk_to_global = Mock(return_value=None)
 
     gather_calls: list[tuple] = []
+    gen_gather_calls: list[tuple] = []
+    remapped = torch.tensor([[10, 11, 12, 13], [14, 15, 16, 17]], dtype=torch.int32)
     monkeypatch.setattr(
         torch.ops.trtllm,
         "nvfp4_mla_context_kv_cache_gather",
         lambda *args: gather_calls.append(args),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "nvfp4_mla_kv_cache_gather",
+        lambda *args: gen_gather_calls.append(args),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "convert_req_index_to_global",
+        lambda *args: remapped,
         raising=False,
     )
 
@@ -810,7 +833,7 @@ def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
 
     assert extra is None
     assert compact_indices is not None and compact_indices.shape == topk_indices.shape
-    assert asked == [3]
+    assert set(asked) == {3}
     assert len(gather_calls) == 1
     gather_args = gather_calls[0]
     assert gather_args[9] == 3
@@ -822,6 +845,28 @@ def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
         forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr
         == metadata.nvfp4_mla_context_fp8_scratch.data_ptr()
     )
+
+    # An FP8 layer on the same NVFP4 manager must bypass NVFP4 gather in both context and decode.
+    backend.get_local_layer_idx.return_value = 91
+    for input_type in (AttentionInputType.context_only, AttentionInputType.generation_only):
+        fp8_args = AttentionForwardArgs(
+            attention_input_type=input_type,
+            sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=[]),
+        )
+        out, fp8_extra = DSATrtllmAttention.sparse_attn_predict(
+            backend,
+            torch.empty((2, 1)),
+            None,
+            metadata,
+            fp8_args,
+        )
+        assert fp8_extra is None
+        assert out is remapped
+        assert fp8_args.sparse_runtime_params.aux_kv_cache_pool_ptr is None
+    assert len(gather_calls) == 1
+    assert gen_gather_calls == []
+    assert metadata._cached_pool_view is not None
+    assert metadata._cached_pool_view.data_ptr() == fp8_pool.data_ptr()
 
 
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"])

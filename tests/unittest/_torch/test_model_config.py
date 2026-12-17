@@ -1683,6 +1683,11 @@ def test_deepseek_v4_index_topk_unset_none_and_explicit_int(
         window_size=128,
         sliding_window=128,
         compress_ratios=[1, 1, 1, 1],
+        dsa_indexer_config=types.SimpleNamespace(
+            index_n_heads=16,
+            index_head_dim=64,
+            index_topk=512,
+        ),
     )
     monkeypatch.setattr(transformers.AutoConfig, "from_pretrained", lambda *args, **kwargs: v4_cfg)
     (tmp_path / "config.json").write_text(json.dumps({"architectures": ["DeepseekV4ForCausalLM"]}))

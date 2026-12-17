@@ -122,7 +122,7 @@ def test_a_layer_of_the_same_pool_keeps_the_cached_view():
     # A step boundary recomputes it.
     md._pool_cache_valid = False
     md._ensure_pool_view_cached(92)
-    assert md._cached_pool_view is not sentinel
+    assert isinstance(md._cached_pool_view, torch.Tensor)
     assert md._cached_pool_view.data_ptr() == fp8_pool.data_ptr()
 
 
@@ -272,3 +272,93 @@ def test_bf16_caller_derives_local_layer_for_pool_view(monkeypatch, mode):
     assert len(captured_pools) == 1
     assert captured_pools[0].data_ptr() == selected_pool.data_ptr()
     assert tuple(captured_pools[0].shape) == (_SLOTS * _FP8_PAGES * _TOKENS_PER_BLOCK, 1, _HEAD_DIM)
+
+
+def test_grouped_remap_mixed_pool_guards_and_cache_refresh(monkeypatch):
+    """Grouped remap disables cross-pool groups and refreshes per-layer pool views for leaders and
+    followers on mixed-pool managers."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.backend import DSATrtllmAttention
+
+    nvfp4_pool = torch.zeros(
+        _SLOTS, _NVFP4_PAGES, 1, _TOKENS_PER_BLOCK * _HEAD_DIM // 2, dtype=torch.int8
+    )
+    fp8_pool = torch.zeros(
+        _SLOTS, _FP8_PAGES, 1, _TOKENS_PER_BLOCK * _HEAD_DIM, dtype=torch.float8_e4m3fn
+    )
+    # Layers 0 & 1 share nvfp4_pool (valid group); layers 2 & 3 have matching scale but different
+    # physical pools (must deactivate the group).
+    pools = {0: nvfp4_pool, 1: nvfp4_pool, 2: nvfp4_pool, 3: fp8_pool}
+    asked: list[int] = []
+
+    def get_primary_pool(layer: int) -> torch.Tensor:
+        asked.append(layer)
+        return pools[layer]
+
+    manager = SimpleNamespace(
+        indexer_k_cache_local_layer_mask=[True, False, True, False],
+        get_primary_pool=get_primary_pool,
+        get_unique_primary_pool=lambda: (_ for _ in ()).throw(
+            AssertionError("mixed manager must not call get_unique_primary_pool")
+        ),
+        get_primary_pool_page_index_params=lambda layer_idx: (_NVFP4_PAGES, layer_idx),
+        tokens_per_block=_TOKENS_PER_BLOCK,
+        head_dim=_HEAD_DIM,
+    )
+    topk = torch.zeros((2, 4), dtype=torch.int32)
+    md = SimpleNamespace(
+        kv_cache_manager=manager,
+        shared_topk_indices=topk,
+        block_table=torch.arange(12, dtype=torch.int32).view(3, 4),
+        num_contexts=1,
+        num_seqs=3,
+        num_ctx_tokens=5,
+        num_tokens=7,
+        req_idx_per_token=torch.tensor([0, 0, 0, 0, 0, 1, 2], dtype=torch.int32),
+        _pool_cache_valid=False,
+        _cached_pool_key=None,
+        _cached_pool_view=None,
+        _cached_num_pool_tokens=0,
+        _cached_tokens_per_block=0,
+        _group_remap_struct=None,
+        _group_remap_struct_kv_id=None,
+        _group_remap_batched={},
+    )
+    md._ensure_pool_view_cached = MethodType(
+        DSAtrtllmAttentionMetadata._ensure_pool_view_cached, md
+    )
+    md._ensure_group_remap_struct = MethodType(
+        DSAtrtllmAttentionMetadata._ensure_group_remap_struct, md
+    )
+
+    batched_out = torch.arange(16, dtype=torch.int32).view(2, 2, 4)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "convert_req_index_to_global_grouped",
+        lambda *_args: batched_out,
+        raising=False,
+    )
+
+    struct = md._ensure_group_remap_struct()
+    assert struct["group_active"][0] is True
+    assert struct["group_active"][2] is False
+
+    leader = SimpleNamespace(indexer=object())
+    follower = SimpleNamespace(indexer=None)
+    asked.clear()
+
+    out0 = DSATrtllmAttention._grouped_remap_topk_to_global(leader, topk, md, 0, True)
+    assert out0 is not None and torch.equal(out0, batched_out[0])
+    assert asked == [0]
+    assert md._cached_num_pool_tokens == _SLOTS * _NVFP4_PAGES * _TOKENS_PER_BLOCK
+
+    # Simulate an intervening layer switching the cached pool view to the FP8 pool before follower 1.
+    md._ensure_pool_view_cached(3)
+    assert md._cached_num_pool_tokens == _SLOTS * _FP8_PAGES * _TOKENS_PER_BLOCK
+    asked.clear()
+
+    out1 = DSATrtllmAttention._grouped_remap_topk_to_global(follower, topk, md, 1, True)
+    assert out1 is not None and torch.equal(out1, batched_out[1])
+    assert asked == [1]
+    assert md._cached_num_pool_tokens == _SLOTS * _NVFP4_PAGES * _TOKENS_PER_BLOCK
+    assert md._cached_pool_view is None

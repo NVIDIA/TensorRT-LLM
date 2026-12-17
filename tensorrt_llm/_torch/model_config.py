@@ -2170,19 +2170,17 @@ class ModelConfig(Generic[TConfig]):
                 # derive its hash multipliers) has no other way to find it.
                 if not getattr(pretrained_config, '_name_or_path', None):
                     pretrained_config._name_or_path = str(checkpoint_dir)
-                dsa_config = getattr(pretrained_config, "dsa_indexer_config",
-                                     None)
-                is_named_dsa_arch = pretrained_config.architectures[0] in (
-                    "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
-                    "MistralLarge4ForCausalLM")
-                if is_named_dsa_arch:
-                    dsa_config = pretrained_config
-                if dsa_config is not None:
-                    sparse_attention_config = kwargs.get(
-                        'sparse_attention_config')
+
+                def build_dsa_sparse_attention_config(
+                    dsa_config,
+                    sparse_attention_config,
+                    *,
+                    allow_rope_interleave_override: bool,
+                ):
                     indexer_rope_interleave = getattr(
                         dsa_config, 'indexer_rope_interleave', False)
-                    if (sparse_attention_config and not is_named_dsa_arch
+                    if (sparse_attention_config
+                            and allow_rope_interleave_override
                             and 'indexer_rope_interleave'
                             in sparse_attention_config.model_fields_set):
                         indexer_rope_interleave = sparse_attention_config.indexer_rope_interleave
@@ -2232,27 +2230,34 @@ class ModelConfig(Generic[TConfig]):
                         indexer_k_dtype = "fp8"
                         index_share_for_mtp_iteration = None
                         offload_kwargs = {}
+                    return DeepSeekSparseAttentionConfig(
+                        index_n_heads=index_n_heads,
+                        index_head_dim=index_head_dim,
+                        index_topk=index_topk,
+                        indexer_max_chunk_size=indexer_max_chunk_size,
+                        skip_indexer_for_short_seqs=skip_indexer_for_short_seqs,
+                        use_cute_dsl_topk=use_cute_dsl_topk,
+                        use_cute_dsl_paged_mqa_logits=
+                        use_cute_dsl_paged_mqa_logits,
+                        q_split_threshold=q_split_threshold,
+                        indexer_rope_interleave=indexer_rope_interleave,
+                        enable_heuristic_topk=enable_heuristic_topk,
+                        use_self_sampling_topk=use_self_sampling_topk,
+                        use_gvr_emission=use_gvr_emission,
+                        gvr_deterministic_topk=gvr_deterministic_topk,
+                        indexer_k_dtype=indexer_k_dtype,
+                        index_share_for_mtp_iteration=
+                        index_share_for_mtp_iteration,
+                        **offload_kwargs)
+
+                if pretrained_config.architectures[0] in (
+                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
+                        "MistralLarge4ForCausalLM"):
                     kwargs[
-                        'sparse_attention_config'] = DeepSeekSparseAttentionConfig(
-                            index_n_heads=index_n_heads,
-                            index_head_dim=index_head_dim,
-                            index_topk=index_topk,
-                            indexer_max_chunk_size=indexer_max_chunk_size,
-                            skip_indexer_for_short_seqs=
-                            skip_indexer_for_short_seqs,
-                            use_cute_dsl_topk=use_cute_dsl_topk,
-                            use_cute_dsl_paged_mqa_logits=
-                            use_cute_dsl_paged_mqa_logits,
-                            q_split_threshold=q_split_threshold,
-                            indexer_rope_interleave=indexer_rope_interleave,
-                            enable_heuristic_topk=enable_heuristic_topk,
-                            use_self_sampling_topk=use_self_sampling_topk,
-                            use_gvr_emission=use_gvr_emission,
-                            gvr_deterministic_topk=gvr_deterministic_topk,
-                            indexer_k_dtype=indexer_k_dtype,
-                            index_share_for_mtp_iteration=
-                            index_share_for_mtp_iteration,
-                            **offload_kwargs)
+                        'sparse_attention_config'] = build_dsa_sparse_attention_config(
+                            pretrained_config,
+                            kwargs.get('sparse_attention_config'),
+                            allow_rope_interleave_override=False)
                 elif pretrained_config.architectures[
                         0] in _DEEPSEEK_V41_ARCHITECTURES:
                     sparse_config = kwargs.get('sparse_attention_config')
@@ -2359,6 +2364,14 @@ class ModelConfig(Generic[TConfig]):
                     kwargs[
                         'sparse_attention_config'] = DeepSeekV4SparseAttentionConfig(
                             **resolved_sparse_config)
+                elif (dsa_config :=
+                      getattr(pretrained_config, "dsa_indexer_config",
+                              None)) is not None:
+                    kwargs[
+                        'sparse_attention_config'] = build_dsa_sparse_attention_config(
+                            dsa_config,
+                            kwargs.get('sparse_attention_config'),
+                            allow_rope_interleave_override=True)
             else:
                 raise ValueError(
                     "checkpoint_dir is None. Cannot load model config without a valid checkpoint directory."
