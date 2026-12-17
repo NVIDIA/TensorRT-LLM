@@ -265,6 +265,25 @@ def _attention_dp_relax(req_item) -> bool:
     return True if relax is None else relax
 
 
+def _num_sequences(req_item) -> int:
+    """Active requests a queue item becomes: the parent and each n>1 child."""
+    return 1 + len(req_item.child_req_ids or ())
+
+
+def _parked_for_connector_load(req) -> bool:
+    """A context request waiting on an asynchronous KV cache connector load.
+
+    The connector parks it in DISAGG_GENERATION_TRANS_IN_PROGRESS
+    (`KvCacheConnectorManager.take_scheduled_requests_pending_load`), and it
+    prefills the rest of its prompt once the load lands. A generation-only
+    request in that state receives its KV and prefills nothing.
+    """
+    return (
+        req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        and not req.is_generation_only_request
+    )
+
+
 def is_retiring_request(request) -> bool:
     """True if ``request`` has produced its final token and is being torn down."""
     return request.state == LlmRequestState.GENERATION_TO_COMPLETE
@@ -348,19 +367,18 @@ class ADPRouter(ABC):
                 disabled; ignored by ConversationAwareADPRouter and
                 KVCacheAwareADPRouter.
             kv_connector_manager: The executor's KV cache connector manager (may
-                be None). WorkAwareADPRouter needs one that moves KV (not
-                `capacity_only`). Under attention DP the manager has already
-                validated that such a connector shares one storage pool across
-                the ranks (`KvCacheConnectorManager.validate_attention_dp`), so
-                a conversation's earlier prompt is restorable on any rank.
+                be None). WorkAwareADPRouter needs one whose ranks restore
+                prefixes from storage they share
+                (`KvCacheConnectorManager.shares_prefixes_across_ranks`), so a
+                conversation's earlier prompt is restorable on any rank.
 
         Returns:
             A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
             is set; otherwise a KVCacheAwareADPRouter if enable_kv_cache_aware_routing
             is set, the kv_cache_manager has block reuse enabled and helix CP is
             off; otherwise a WorkAwareADPRouter if enable_work_aware_routing is
-            set and a KV-moving connector is attached; otherwise a
-            DefaultADPRouter.
+            set and the attached connector shares prefixes across the ranks;
+            otherwise a DefaultADPRouter.
         """
         bucket_routing_requested = (
             attention_dp_config is not None and attention_dp_config.enable_cuda_graph_bucket_routing
@@ -451,15 +469,20 @@ class ADPRouter(ABC):
             attention_dp_config is not None
             and attention_dp_config.enable_work_aware_routing is True
         ):
-            if kv_connector_manager is not None and not kv_connector_manager.capacity_only:
+            if (
+                kv_connector_manager is not None
+                and kv_connector_manager.shares_prefixes_across_ranks is True
+            ):
                 return WorkAwareADPRouter(dist=dist, has_seq_slot_headroom=has_seq_slot_headroom)
             # The KV-cache estimation executor is built without its connector
             # (create_py_executor); the final executor decides, so stay quiet here.
             if getattr(kv_cache_manager, "is_estimating_kv_cache", False) is not True:
                 logger.warning(
                     "attention_dp_config.enable_work_aware_routing requires a KV cache "
-                    "connector that restores prefixes from a pool shared by the "
-                    "attention-DP ranks; falling back to load-based attention-DP routing."
+                    "connector whose attention-DP ranks restore prefixes from a pool they "
+                    "share (KvCacheConnectorWorker.shares_prefixes_across_ranks; for "
+                    "mooncake-store, a role that loads, and no host_tier_chain on a role "
+                    "that saves); falling back to load-based attention-DP routing."
                 )
 
         router = DefaultADPRouter(
@@ -1904,12 +1927,18 @@ class WorkAwareADPRouter(ADPRouter):
     which leaves one rank working through a large uncached prefill while the
     others run padding iterations in lockstep.
 
-    The estimate for a request is how much its prompt grew since the previous
-    request of the same conversation (the earlier prompt is the reusable part);
-    a request with no known predecessor, or whose prompt shrank, counts its
-    whole prompt. A rank's load is the summed estimate of its requests still in
-    the context phase, and each new request goes, largest first, to the
-    least-loaded rank with room for it.
+    The estimate for a request is how much its prompt grew over an earlier
+    request of the same conversation (the earlier prompt is the reusable part).
+    Each conversation keeps the prompt lengths of its latest requests, and
+    growth is measured from the longest one the new prompt can extend, so
+    requests that share a conversation id but not a prefix (an agent's side
+    requests under one session id) do not erase its main thread; a request
+    that extends none of them counts its whole prompt.
+    A rank's load is the prefill its requests still in the context phase,
+    or parked for an asynchronous connector load, have left: the estimate
+    until a request starts, then its remaining context. Each new request goes,
+    largest first, to the least-loaded rank with room for it; an n>1 request
+    takes a slot, and adds the estimate, for each of its sequences.
 
     Every rank routes the same new requests in the same order, so the
     conversation and per-request bookkeeping stay identical across ranks.
@@ -1921,7 +1950,7 @@ class WorkAwareADPRouter(ADPRouter):
     from a pool shared by all attention-DP ranks: a conversation's earlier
     prompt is restorable on whichever rank a later request lands, so the
     estimate does not depend on the rank. `ADPRouter.create` builds it only
-    when such a connector is attached.
+    when the connector reports `shares_prefixes_across_ranks`.
 
     Only `route_requests` changes the two tables, including their LRU order,
     and it runs on every rank with the same gathered states and broadcast
@@ -1935,6 +1964,8 @@ class WorkAwareADPRouter(ADPRouter):
     # LRU cap on each table (entries are tens of bytes each), bounding memory on
     # long-running servers as conversations and requests churn.
     DEFAULT_MAX_ENTRIES = 1 << 16
+    # Prompt lengths kept per conversation.
+    CONVERSATION_HISTORY = 8
 
     def __init__(
         self,
@@ -1944,8 +1975,8 @@ class WorkAwareADPRouter(ADPRouter):
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self._max_entries = max(1, int(max_entries))
-        # conversation_id -> prompt length of its latest request.
-        self._conv_prompt_len: "OrderedDict[str, int]" = OrderedDict()
+        # conversation_id -> prompt lengths of its latest requests, oldest first.
+        self._conv_prompt_lens: "OrderedDict[str, Tuple[int, ...]]" = OrderedDict()
         # request id (and n>1 child ids) -> estimated prefill tokens.
         self._estimated_work: "OrderedDict[int, int]" = OrderedDict()
         self._publish_uncached_estimate_enabled = False
@@ -1973,6 +2004,11 @@ class WorkAwareADPRouter(ADPRouter):
     def _estimate_prefill_tokens(self, req_item: RequestQueueItem) -> int:
         """Estimate, record and (optionally) publish a new request's uncached prefill.
 
+        Only reads the conversation history: `_record_prompt_len` adds the
+        request once every request of the pass is estimated, so a request gets
+        no credit for a sibling routed in the same pass, whose prompt is not
+        computed yet.
+
         Args:
             req_item: A new request being routed.
 
@@ -1983,10 +2019,13 @@ class WorkAwareADPRouter(ADPRouter):
         conv_id = self._conversation_id(req_item)
         work = prompt_len
         if conv_id is not None:
-            previous = self._conv_prompt_len.get(conv_id)
-            if previous is not None and prompt_len >= previous:
-                work = prompt_len - previous
-            _lru_put(self._conv_prompt_len, conv_id, prompt_len, self._max_entries)
+            # Growth over the longest earlier prompt this one can extend.
+            base = max(
+                (n for n in self._conv_prompt_lens.get(conv_id, ()) if n <= prompt_len),
+                default=None,
+            )
+            if base is not None:
+                work = prompt_len - base
         work = max(1, work)
         _lru_put(self._estimated_work, req_item.id, work, self._max_entries)
         for child_id in req_item.child_req_ids or ():
@@ -1994,6 +2033,16 @@ class WorkAwareADPRouter(ADPRouter):
         if self._publish_uncached_estimate_enabled and req_item.request is not None:
             req_item.request.py_uncached_prefill_tokens = work
         return work
+
+    def _record_prompt_len(self, req_item: RequestQueueItem) -> None:
+        """Add a routed request's prompt length to its conversation's history."""
+        conv_id = self._conversation_id(req_item)
+        if conv_id is None:
+            return
+        prompt_len = _item_num_input_tokens(req_item)
+        history = tuple(n for n in self._conv_prompt_lens.get(conv_id, ()) if n != prompt_len)
+        history = (history + (prompt_len,))[-self.CONVERSATION_HISTORY :]
+        _lru_put(self._conv_prompt_lens, conv_id, history, self._max_entries)
 
     def create_rank_state(
         self,
@@ -2004,9 +2053,14 @@ class WorkAwareADPRouter(ADPRouter):
         # rank-local, and the tables must stay identical across ranks.
         load = 0
         for req in active_requests:
-            if not req.is_context_init_state:
+            if not (req.is_context_init_state or _parked_for_connector_load(req)):
                 continue
-            load += self._estimated_work.get(req.py_request_id, req.py_orig_prompt_len)
+            if req.context_current_position > 0:
+                # A started prefill, chunked or past its reused prefix, has
+                # exactly its remaining context left (as `_pending_prefill_tokens`).
+                load += req.context_remaining_length
+            else:
+                load += self._estimated_work.get(req.py_request_id, req.py_orig_prompt_len)
         return RankState(
             rank=self.dist.tp_rank,
             num_active_requests=len(active_requests),
@@ -2028,20 +2082,32 @@ class WorkAwareADPRouter(ADPRouter):
         counts = [s.num_active_requests for s in all_rank_states]
         loads = [s.num_active_tokens for s in all_rank_states]
         ordered = sorted(new_requests, key=_attention_dp_relax)
-        # Every request is estimated once, in this order, identically on every rank.
+        # Every request is estimated once, in this order, identically on every
+        # rank, against the conversation history from before this pass.
         work = {req_item.id: self._estimate_prefill_tokens(req_item) for req_item in ordered}
+        for req_item in ordered:
+            self._record_prompt_len(req_item)
         remaining = self._assign_explicit_dp_ranks(
             ordered, all_ranks_new_requests, counts, max_num_active_requests
         )
         for rank, assigned in all_ranks_new_requests.items():
-            loads[rank] += sum(work[req_item.id] for req_item in assigned)
+            for req_item in assigned:
+                sequences = _num_sequences(req_item)
+                # The shared helper counted the parent; each child is an active
+                # request of its own at the next gather, with the same estimate.
+                counts[rank] += sequences - 1
+                loads[rank] += sequences * work[req_item.id]
         # Largest first, so big prefills spread before small ones fill in (stable sort).
         for req_item in sorted(remaining, key=lambda item: work[item.id], reverse=True):
-            candidates = [r for r in range(tp_size) if counts[r] < max_num_active_requests]
-            rank = min(candidates or range(tp_size), key=lambda r: (loads[r], counts[r], r))
+            sequences = _num_sequences(req_item)
+            # Ranks with room for every sequence; else, when none has (admission
+            # checks only the total), ranks with some room; else any rank.
+            fits = [r for r in range(tp_size) if counts[r] + sequences <= max_num_active_requests]
+            open_ranks = [r for r in range(tp_size) if counts[r] < max_num_active_requests]
+            rank = min(fits or open_ranks or range(tp_size), key=lambda r: (loads[r], counts[r], r))
             all_ranks_new_requests[rank].append(req_item)
-            loads[rank] += work[req_item.id]
-            counts[rank] += 1
+            loads[rank] += sequences * work[req_item.id]
+            counts[rank] += sequences
         # Capped like the other routers; a rank already above the cap is
         # tolerated by PyExecutor's padding check.
         expected_num_active_requests = min(max(counts), max_num_active_requests)

@@ -864,6 +864,13 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         """In chain mode a writing role keeps the host tier and puts what it drops to the pool."""
         return self._host_tier_chain and self._config.role.saves
 
+    @property
+    def shares_prefixes_across_ranks(self) -> bool:
+        """A role that loads restores the pool's prefixes on any rank, unless this
+        rank runs the host-tier chain: its pages reach the pool only when the host
+        tier drops them, and an exclusive pool removes the pool copy a rank loads."""
+        return self._config.role.loads and not self.accepts_cache_tiers_below_gpu
+
     def bind_kv_cache_manager(self, kv_cache_manager: object) -> None:
         self._kv_cache_manager = kv_cache_manager
 

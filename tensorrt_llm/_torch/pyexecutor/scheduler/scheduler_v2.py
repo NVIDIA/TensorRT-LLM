@@ -791,8 +791,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                     "effect without context chunking"
                 )
             else:
-                logger.info(
-                    "KVCacheV2Scheduler: admission-time connector queries, up to "
+                # PyExecutor decides whether the connector can be asked and logs
+                # the outcome; see `_resolve_admission_query_scheduler`.
+                logger.debug(
+                    "KVCacheV2Scheduler: admission-time connector queries configured, up to "
                     f"{self._max_uncharged_parks} uncharged parks per pass (chunks >= "
                     f"{self._uncharged_park_min_tokens} tokens), up to "
                     f"{self._max_offer_deferrals} deferrals for offer pages"
@@ -1595,6 +1597,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         break
                     if other.py_request_id in demoted_ids:
                         protected.add(other.py_request_id)
+            preempted_before = len(preempted_ids)
             freed = self._try_preempt_for_pages(
                 requests_list,
                 protected,
@@ -1605,8 +1608,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 locality_domain_id=getattr(req, "py_locality_domain_id", None),
                 protect_started=self._ctx_srpt_max_wait_passes > 0 and req.is_first_context_chunk,
             )
-            if freed and self._admission_pass_active:
+            if (
+                self._admission_pass_active
+                and req.is_first_context_chunk
+                and (freed or len(preempted_ids) > preempted_before)
+            ):
                 # Its next admission keeps these pages; see _defer_for_offer_pages.
+                # Also when the victim waits for its connector saves and releases
+                # them on a later pass (`_preempt_or_defer`). Only a first chunk
+                # is asked at admission, so a started request is not marked.
                 req.py_preempted_for_pages = True
             return freed
 
@@ -1890,9 +1900,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
-            # A deferral for offer pages gives its pages back, and
-            # max_connector_offer_deferrals bounds the wait per request.
-            or self._offer_page_deferrals_pass > 0
         )
         if (
             self.remote_tail_phase is None
@@ -1926,7 +1933,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             inflight_request_ids,
             pending_ctx + starved_ctx,
             preempted_ids,
-            made_progress=made_progress,
+            # A deferral for offer pages gives its pages back, and
+            # max_connector_offer_deferrals bounds the wait per request. It
+            # schedules nothing, so it does not skip the remote-tail retry above.
+            made_progress=made_progress or self._offer_page_deferrals_pass > 0,
         )
         if disagg_gate is not None and disagg_gate.num_skipped:
             logger.debug(

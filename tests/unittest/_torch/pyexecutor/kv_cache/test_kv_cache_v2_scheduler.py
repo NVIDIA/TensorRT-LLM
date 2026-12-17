@@ -8255,6 +8255,73 @@ class TestConnectorAdmission:
         assert ids(out.recompute_paused_requests) == [99]
         assert requester.py_preempted_for_pages is admission
 
+    @pytest.mark.parametrize("admission", [False, True])
+    def test_a_victim_parked_behind_its_saves_still_marks_the_requester(self, admission):
+        """The victim releases its pages on a later pass, once its connector saves retire."""
+        mgr = make_kv_cache_manager(
+            resize_context_fn=_out_of_pages_for(0),
+            has_cache_tier_below_gpu=False,
+        )
+        defer_preemption(mgr, 99)
+        mgr.connector_admission_query_enabled.return_value = True
+        mgr.query_connector_at_admission.return_value = False
+        mgr.cover_admission_offer.return_value = True
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
+            connector_admission_query=admission,
+        )
+        requester = make_ctx_request(0, 500)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+
+        out = sched.schedule_request([requester, victim], set())
+
+        mgr.preempt_request.assert_called_once_with(victim)
+        # Parked rather than paused: nothing is released in this pass.
+        assert out.recompute_paused_requests == []
+        assert requester.py_preempted_for_pages is admission
+
+    def test_a_started_requester_is_not_marked(self):
+        """Only a first chunk is asked at admission; a started request would keep a stale marker."""
+        mgr = make_kv_cache_manager(
+            resize_context_fn=_out_of_pages_for(0),
+            has_cache_tier_below_gpu=False,
+        )
+        mgr.connector_admission_query_enabled.return_value = True
+        mgr.query_connector_at_admission.return_value = False
+        mgr.cover_admission_offer.return_value = True
+        sched = make_scheduler(
+            mgr,
+            max_num_tokens=1000,
+            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
+            connector_admission_query=True,
+        )
+        requester = make_ctx_request(0, 500, is_first_context_chunk=False)
+        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
+
+        out = sched.schedule_request([requester, victim], set())
+
+        mgr.preempt_request.assert_called_once_with(victim)
+        assert ids(out.recompute_paused_requests) == [99]
+        assert requester.py_preempted_for_pages is False
+
+    def test_an_offer_deferral_does_not_skip_the_remote_tail_retry(self):
+        """A deferral schedules nothing, so a pass that only defers a source replay
+        retries admission without the replay and lets the held-back decode run."""
+        mgr = self._parking_manager(set())
+        mgr.cover_admission_offer.return_value = False
+        sched = self._scheduler(mgr)
+        decoding = make_gen_request(0)
+        replay = make_ctx_request(1, context_remaining_length=4000)
+        replay.py_csa2_remote_tail_mode = "source"
+
+        out = sched.schedule_request([decoding, replay], set())
+
+        assert ids(out.generation_requests) == [0]
+        assert out.context_requests == []
+        assert replay.py_connector_offer_deferrals == 1
+
     @pytest.mark.parametrize("answer", [False, "mock"])
     def test_inert_when_the_manager_reports_no_capability(self, answer):
         """Attention DP, a capacity-only role, prefix reservations or a connector without

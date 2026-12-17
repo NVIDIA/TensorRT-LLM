@@ -700,8 +700,11 @@ def test_mooncake_e2e_work_aware_routing_under_attention_dp(mooncake_pool: Simpl
 
     PyExecutor hands every attention-DP fetch to the router together with the
     ranks pop_requests planned, so this is the path that breaks when the router
-    and the executor disagree on that contract. The router is built only with a
-    connector that moves KV, as mooncake_store does. Four copies of one prompt go
+    and the executor disagree on that contract. The router is built only when the
+    connector reports shares_prefixes_across_ranks, which a mooncake_store consumer
+    does: it loads, and saving nothing, it runs no host-tier chain (the unit test
+    test_work_aware_routing_follows_the_worker_through_the_manager pins that
+    decision, which this test cannot observe). Four copies of one prompt go
     to an engine with one request slot per owner: every copy must finish with the
     tokens of the first, and rank 0 must have prefilled one, so the router placed
     requests on both owners rather than stalling or crashing the fetch.

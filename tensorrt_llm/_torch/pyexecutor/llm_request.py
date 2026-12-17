@@ -1479,6 +1479,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                                          clear_draft_tokens=True)
         # The replay prefills against the prefix cache as it is now.
         self.py_uncached_prefill_probed = False
+        # The replay holds none of the pages a preemption freed for it.
+        self.py_preempted_for_pages = False
 
     @property
     def py_admitted_max_tokens(self) -> int:
