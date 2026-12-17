@@ -320,6 +320,11 @@ def apply_coverage_tier(
                 if cov.import_sanity_files
                 else {}
             ),
+            **(
+                {"expanded_import_files": cov.expanded_import_files}
+                if cov.expanded_import_files
+                else {}
+            ),
             **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
             **({"coverage_previous_paths": renamed} if renamed else {}),

@@ -36,6 +36,7 @@ from cbts.coverage.selection.python_change_analysis import (
     PythonChangeFacts,
     analyze_execution_phases,
     analyze_python_changes,
+    expanded_import_files,
     import_executed_qualnames,
     qualnames_for_lines,
 )
@@ -78,6 +79,7 @@ class CoverageResult:
     no_diff_files: list[str] = field(default_factory=list)
     import_sanity_files: set[str] = field(default_factory=set)
     shared_state_sanity: dict[str, str] = field(default_factory=dict)
+    expanded_import_files: dict[str, str] = field(default_factory=dict)
 
 
 # Fallback for a changed function with no DB rows: whole file / its importers / nothing.
@@ -130,6 +132,7 @@ class CoverageSelector:
         self._sanity_fallbacks: set[str] = set()
         self._zero_touch_files: set[str] = set()
         self._helper_importers: set[str] = set()
+        self._expanded_import_files: dict[str, str] = {}
         self._worker_sentinel = worker_sentinel
         self._launch_markers = launch_markers
         self._min_funcs = min_funcs
@@ -182,6 +185,9 @@ class CoverageSelector:
         self._shared_state_sanity.clear()
         self._zero_touch_files.clear()
         self._helper_importers.clear()
+        self._expanded_import_files.clear()
+        images: dict[str, tuple[str, str]] = {}
+        reasons: dict[str, str] = {}
         for path in residual_files:
             cf = canon(path)
             if not self.db.file_has_touch_rows(cf):
@@ -259,6 +265,14 @@ class CoverageSelector:
                     or (bool(phases.runtime_qualnames) and not phases.changed_import_effects)
                 )
             )
+            if (
+                self._allow_import_sanity
+                and use_phases
+                and phases.runtime_qualnames
+                and previous is not None
+            ):
+                # A forwarding module can already have a bound under the normal rules.
+                images[path] = (previous, source)
             if allow_sanity and (phases.changed_signature or path in self._zero_touch_files):
                 self._sanity_fallbacks.add(path)
             pytest_reason = self._pytest_impact.shared_state_reason(
@@ -311,7 +325,9 @@ class CoverageSelector:
                         why = f"import-executed change, no sound bound: {path}::{min(imports)} ({limitation})"
                         if limitation.startswith("import-"):
                             why = limitation
-                        return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+                        if path not in images:
+                            return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+                        reasons[path] = why
                     self._sanity_fallbacks.add(path)
                 runtime.update(dependencies.binding_consumers)
             if path in self._zero_touch_files:
@@ -339,6 +355,33 @@ class CoverageSelector:
                     no_data.add(f"{cf}::{qualname}")
                     if bounded:
                         caller_bounded.add(f"{cf}::{qualname}")
+        if reasons:
+            expanded = expanded_import_files(images)
+            for path, why in reasons.items():
+                if path not in expanded:
+                    return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+            paths = set(expanded)
+            consumers: set[str] = set()
+            refs = self._pytest_impact.references
+            for path in expanded:
+                sources = {path}
+                for consumer in refs.static_importer_paths(path):
+                    if consumer.startswith("tests/"):
+                        consumers.add(consumer)
+                    else:
+                        sources.add(consumer)
+                hits = set().union(*(self.db.tests_touching_file(p) for p in sources))
+                if not hits:
+                    why = reasons.get(path, f"no file or importer coverage: {path}")
+                    return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+                impacted.update(hits)
+                paths.update(sources)
+            consumers.update(refs.test_importers(paths, include_helpers=True))
+            self._helper_importers.update(
+                self._pytest_impact.test_consumers(consumers, require_tests=True)
+            )
+            self._sanity_fallbacks.update(expanded)
+            self._expanded_import_files.update(expanded)
         return impacted, sorted(no_data), sorted(caller_bounded), no_diff, None
 
     def _binding_impact(self, path: str, facts: PythonChangeFacts) -> tuple[set[str], str | None]:
@@ -684,5 +727,6 @@ class CoverageSelector:
             zero_touch_files=set(self._zero_touch_files),
             caller_bounded_funcs=caller_bounded_funcs,
             import_sanity_files=set(self._sanity_fallbacks),
+            expanded_import_files=dict(self._expanded_import_files),
             shared_state_sanity=dict(self._shared_state_sanity),
         )
