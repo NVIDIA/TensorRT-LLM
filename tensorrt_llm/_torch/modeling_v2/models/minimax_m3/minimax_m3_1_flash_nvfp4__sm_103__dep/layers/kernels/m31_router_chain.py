@@ -113,7 +113,8 @@ def stage(
 ) -> Optional[torch.Tensor]:
     """Route `x` [M, 6144] (BF16) into `idx_buf` / `w_buf` (int64 / fp32 [max_T >= M, >= top_k]) as
     `m31_gen_fuse.route_stage(cublas_mm(cat([x] * 3), split_w.t()), ...)` does, and return the FP32 logits [M, 128];
-    or None (nothing launched) where the stock chain runs (module docstring)."""
+    or None (nothing launched) where the stock chain runs (module docstring). The kernel reads `x` and `split_w`
+    through TMA and, in the counter-gated form, `bias` with 16-byte loads, so each must start 16-byte aligned."""
     m = int(x.shape[0]) if x.dim() == 2 else -1
     kern = stage_kernel(m) if m > 0 else None
     dev = x.device
@@ -123,12 +124,15 @@ def stage(
         or x.dtype != torch.bfloat16
         or not x.is_contiguous()
         or x.shape[1] != HIDDEN
+        or x.data_ptr() % 16 != 0
         or split_w.dtype != torch.bfloat16
         or split_w.shape != (NUM_EXPERTS, KTOT)
         or not split_w.is_contiguous()
+        or split_w.data_ptr() % 16 != 0
         or bias.dtype != torch.float32
         or bias.numel() != NUM_EXPERTS
         or not bias.is_contiguous()
+        or (kern[1] != 0 and bias.data_ptr() % 16 != 0)
         or idx_buf.dtype != torch.int64
         or idx_buf.dim() != 2
         or idx_buf.stride(1) != 1

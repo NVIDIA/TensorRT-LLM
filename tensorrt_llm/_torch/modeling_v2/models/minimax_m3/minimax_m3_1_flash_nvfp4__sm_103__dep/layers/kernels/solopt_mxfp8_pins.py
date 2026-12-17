@@ -146,8 +146,9 @@ def offered_input_early_producer(linear: Linear, rows: int) -> bool:
 def quant_takes_cute(act: torch.Tensor, n: int) -> bool:
     """Whether the MXFP8 quantize of `act` ([M, K], ahead of an [N, K] weight GEMM) runs FlashInfer's CuTe DSL
     quantizer whatever the AutoTuner picked: where `run` takes the weight-first kernel at a `QUANT_CUTE_RANGES` row
-    count; under stream capture only at a K this process already quantized outside one."""
-    if act.dim() != 2:
+    count; under stream capture only at a K this process already quantized outside one. Not for an input that does not
+    start 16-byte aligned: the CuTe DSL quantizers load it in 16-byte vectors."""
+    if act.dim() != 2 or act.data_ptr() % 16 != 0:
         return False
     m, k = int(act.shape[0]), int(act.shape[1])
     if not weight_first_takes(m, n, k) or not any(

@@ -84,7 +84,8 @@ def test_router_chain_logits_are_the_gate_gemm(router, rows):
     split_weight, bias, _ = router
     m31_router_chain.load(16)
     assert m31_router_chain.stage_ready(rows), f"the cluster form of {rows} rows is not resident"
-    x = torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16)
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn(rows, HIDDEN, device="cuda", generator=gen).to(torch.bfloat16)
     idx, w = _bucket(rows)
     logits = m31_router_chain.stage(x, split_weight, bias, TOP_K, ROUTED_SCALING, idx, w)
     assert logits is not None
@@ -101,7 +102,8 @@ def test_router_chain_staging_is_the_stock_chain(router, world_size, rows, live,
     m31_router_chain.load(world_size)
     slots = placement if placed else None
     word = _live_word(rows, live)
-    x = torch.randn(rows, HIDDEN, device="cuda").to(torch.bfloat16)
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+    x = torch.randn(rows, HIDDEN, device="cuda", generator=gen).to(torch.bfloat16)
     idx, w = _bucket(rows)
     assert (
         m31_router_chain.stage(

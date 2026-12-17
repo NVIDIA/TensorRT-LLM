@@ -46,11 +46,13 @@ void routerChainStage(torch::Tensor const& x, torch::Tensor const& w, torch::Ten
     namespace k = TRTLLM_MV2_NS::kernels::minimaxM31Sm103Dep;
     int64_t const rows = x.size(0);
     TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 && x.is_contiguous() && rows >= 1
-            && rows <= k::kRouterChainMaxRows && x.size(1) == k::kRouterChainHidden,
-        "minimax_m31_dep_router_chain_stage: x must be contiguous BF16 [rows <= 256, 6144]");
-    TORCH_CHECK(w.device() == x.device() && w.scalar_type() == at::kBFloat16 && w.is_contiguous()
-            && w.size(0) == k::kRouterChainExperts && w.size(1) == k::kRouterChainHidden * k::kRouterChainTerms,
-        "minimax_m31_dep_router_chain_stage: w must be contiguous BF16 [128, 18432] on x's device");
+            && rows <= k::kRouterChainMaxRows && x.size(1) == k::kRouterChainHidden
+            && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0,
+        "minimax_m31_dep_router_chain_stage: x must be contiguous 16-byte aligned BF16 [rows <= 256, 6144]");
+    TORCH_CHECK(w.device() == x.device() && w.scalar_type() == at::kBFloat16 && w.dim() == 2 && w.is_contiguous()
+            && w.size(0) == k::kRouterChainExperts && w.size(1) == k::kRouterChainHidden * k::kRouterChainTerms
+            && reinterpret_cast<uintptr_t>(w.data_ptr()) % 16 == 0,
+        "minimax_m31_dep_router_chain_stage: w must be contiguous 16-byte aligned BF16 [128, 18432] on x's device");
     TORCH_CHECK(bias.device() == x.device() && bias.scalar_type() == at::kFloat && bias.is_contiguous()
             && bias.numel() == k::kRouterChainExperts,
         "minimax_m31_dep_router_chain_stage: bias must be contiguous FP32 [128] on x's device");

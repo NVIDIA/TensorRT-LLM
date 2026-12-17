@@ -22,6 +22,7 @@ try:
         router_stage,
     )
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.layers.kernels import (  # noqa: E501
+        m31_router_chain,
         solopt_mxfp8_pins,
     )
 except NoTarget as exc:
@@ -145,6 +146,50 @@ def test_handoff_refuses_a_required_offer_it_cannot_take(same_tensor, usable):
     assert handoff._take(linear, source if same_tensor else source.clone(), usable) is None
 
 
+def test_handoff_apply_returns_the_projection_in_the_input_shape(monkeypatch):
+    hidden, out_features = 64, 5
+    linear = SimpleNamespace(
+        weight=torch.zeros(out_features, hidden, dtype=torch.uint8),
+        weight_scale=torch.zeros(8, dtype=torch.uint8),
+        dtype=torch.bfloat16,
+        mxfp8_allowed_backends=DEFAULT_BACKENDS,
+    )
+    source = torch.zeros(2, 3, hidden, dtype=torch.bfloat16)
+    act = torch.zeros(2, 3, hidden, dtype=torch.uint8)
+    scales = torch.zeros(512, dtype=torch.uint8)
+    handoff.offer(linear, source, act, scales)
+    gemm_out = torch.arange(6 * out_features, dtype=torch.bfloat16).reshape(6, out_features)
+    seen = []
+
+    def gemm(act_e4m3, act_sf, weight, weight_scale, dtype, backends):
+        seen.append((tuple(act_e4m3.shape), act_sf is scales, backends))
+        return gemm_out
+
+    monkeypatch.setattr(handoff, "_GEMM_OVERRIDE", gemm)
+    monkeypatch.setattr(handoff.HandoffMxfp8LinearMethod, "_autotune_dispatch", lambda self: True)
+    method = handoff.HandoffMxfp8LinearMethod.__new__(handoff.HandoffMxfp8LinearMethod)
+    method.use_cutlass = True
+    bias = torch.full((out_features,), 0.5, dtype=torch.bfloat16)
+    out = method.apply(linear, source, bias)
+    # The GEMM runs on the offered rows flattened; the result comes back in the input's leading shape, with the bias.
+    assert seen == [((6, hidden), True, DEFAULT_BACKENDS)]
+    assert out.shape == (2, 3, out_features)
+    assert torch.equal(out, (gemm_out + bias).reshape(2, 3, out_features))
+    assert not _pending(linear)
+
+
+def _misaligned(rows, cols, dtype=torch.bfloat16):
+    """A contiguous [rows, cols] view that starts one element (2 bytes) past a 16-byte boundary."""
+    return torch.zeros(1 + rows * cols, dtype=dtype)[1:].view(rows, cols)
+
+
+def test_forced_cute_quantize_declines_a_misaligned_input():
+    aligned = torch.zeros(20, O_PROJ[1], dtype=torch.bfloat16)
+    assert solopt_mxfp8_pins.quant_takes_cute(aligned, O_PROJ[0])
+    # The CuTe DSL quantizers load 16-byte vectors: a misaligned input keeps the tuned quantizer.
+    assert not solopt_mxfp8_pins.quant_takes_cute(_misaligned(20, O_PROJ[1]), O_PROJ[0])
+
+
 def test_pinned_gemms_honor_the_mxfp8_backend_allowlist():
     assert solopt_mxfp8_pins.pins_allowed(DEFAULT_BACKENDS)
     assert not solopt_mxfp8_pins.pins_allowed(("trtllm_cutlass",))
@@ -171,6 +216,34 @@ def _router_call(all_rank_num_tokens, max_num_tokens=128):
     x = torch.zeros(120, 8, dtype=torch.bfloat16)
     gate = SimpleNamespace(split_weight=torch.zeros(1))
     return router_stage.router_chain_stage(experts, plan_, x, gate, all_rank_num_tokens), calls
+
+
+@pytest.mark.parametrize("form", [0, 32])
+@pytest.mark.parametrize("operand", ["x", "split_w", "bias"])
+def test_router_chain_declines_misaligned_operands(monkeypatch, operand, form):
+    monkeypatch.setattr(m31_router_chain, "stage_kernel", lambda rows: (16, form))
+    rows = 64
+    operands = {
+        "x": torch.zeros(rows, m31_router_chain.HIDDEN, dtype=torch.bfloat16),
+        "split_w": torch.zeros(
+            m31_router_chain.NUM_EXPERTS, m31_router_chain.KTOT, dtype=torch.bfloat16
+        ),
+        "bias": torch.zeros(m31_router_chain.NUM_EXPERTS, dtype=torch.float32),
+    }
+    flat = torch.zeros(1 + operands[operand].numel(), dtype=operands[operand].dtype)
+    operands[operand] = flat[1:].view(operands[operand].shape)
+    launched = []
+    ops = SimpleNamespace(minimax_m31_dep_router_chain_stage=lambda *args: launched.append(args))
+    monkeypatch.setattr(m31_router_chain, "_ops", lambda: ops)
+    idx = torch.zeros(rows, 8, dtype=torch.int64)
+    w = torch.zeros(rows, 8, dtype=torch.float32)
+    out = m31_router_chain.stage(
+        operands["x"], operands["split_w"], operands["bias"], 8, 2.5, idx, w
+    )
+    # x and the weight are TMA operands in both forms; the counter-gated form also reads the bias in 16-byte loads.
+    declined = operand != "bias" or form != 0
+    assert (out is None) == declined
+    assert len(launched) == (0 if declined else 1)
 
 
 def test_router_chain_gives_ineligible_steps_to_the_stock_gate(monkeypatch):
