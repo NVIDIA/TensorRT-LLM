@@ -175,7 +175,8 @@ deepseek-ai/DeepSeek-V4.1-Flash:
   # trays as a disaggregated pair (ctx dep2 + gen tep8_moe_tp4_ep2, NIXL), full 5-shot split, flexible-extract:
   # 0.9196 (DSpark on); the built-in implementation scored 0.9158 +/- 0.0076 on the same pair. The floor is
   # that anchor minus 2 SE (SE = 0.0076), shared by both rows because DSpark is lossless. The three
-  # deepseek_v41 targets (dep2, tep8_moe_tp4_ep2, dep) read these rows: same checkpoint, same evaluator.
+  # deepseek_v41 targets (dep2, tep8_moe_tp4_ep2, dep) read these rows with the same evaluator. They load
+  # the 1017 export (MXFP4 Engram tables) and use the same floor.
   - quant_algo: MIXED_PRECISION
     kv_cache_quant_algo: FP8
     accuracy: 91.96
