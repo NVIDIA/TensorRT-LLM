@@ -8,7 +8,7 @@ import base64
 import binascii
 from collections.abc import Mapping
 from io import BytesIO
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, Generic, List, Optional, TypeVar
 from urllib.parse import urlparse
 
 from PIL import Image, UnidentifiedImageError
@@ -20,6 +20,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ImageEditRequest,
     ImageGenerationRequest,
     VideoGenerationRequest,
+    VideoJob,
 )
 
 if TYPE_CHECKING:
@@ -596,8 +597,11 @@ def parse_visual_gen_params(
     return params
 
 
-class AsyncDictStore:
-    """A small async-safe in-memory key-value store for dict items.
+_Item = TypeVar("_Item")
+
+
+class AsyncDictStore(Generic[_Item]):
+    """A small async-safe in-memory key-value store.
 
     This encapsulates the usual pattern of a module-level dict guarded by
     an asyncio.Lock and provides simple CRUD methods that are safe to call
@@ -605,34 +609,26 @@ class AsyncDictStore:
     """
 
     def __init__(self) -> None:
-        self._items: Dict[str, Dict[str, Any]] = {}
+        self._items: Dict[str, _Item] = {}
         self._lock = asyncio.Lock()
 
-    async def upsert(self, key: str, value: Dict[str, Any]) -> None:
+    async def upsert(self, key: str, value: _Item) -> None:
         async with self._lock:
             self._items[key] = value
 
-    async def update_fields(self, key: str, updates: Dict[str, Any]) -> Optional[Dict[str, Any]]:
-        async with self._lock:
-            item = self._items.get(key)
-            if item is None:
-                return None
-            item.update(updates)
-            return item
-
-    async def get(self, key: str) -> Optional[Dict[str, Any]]:
+    async def get(self, key: str) -> Optional[_Item]:
         async with self._lock:
             return self._items.get(key)
 
-    async def pop(self, key: str) -> Optional[Dict[str, Any]]:
+    async def pop(self, key: str) -> Optional[_Item]:
         async with self._lock:
             return self._items.pop(key, None)
 
-    async def list_values(self) -> List[Dict[str, Any]]:
+    async def list_values(self) -> List[_Item]:
         async with self._lock:
             return list(self._items.values())
 
 
 # Global stores shared by OpenAI entrypoints
-# [request_id, dict]
-VIDEO_STORE = AsyncDictStore()
+# [video_id, VideoJob]
+VIDEO_STORE: AsyncDictStore[VideoJob] = AsyncDictStore()

@@ -366,15 +366,20 @@ def test_save_video_preserves_frames_and_raw_audio(
         write_wav = stack.enter_context(
             patch.object(encoder, "_write_wav", wraps=encoder._write_wav)
         )
-        if not real_ffmpeg:
+        if real_ffmpeg:
+            # Watch the real ffmpeg commands.
+            popen_kwargs = {"wraps": encoding.subprocess.Popen}
+        else:
             # Exercise the encoder and real WAV writing without an external binary. The mocked
             # process takes the clip in the serial path's single communicate() call.
             monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
             stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
-            popen = stack.enter_context(
-                patch.object(encoding.subprocess, "Popen", return_value=process)
-            )
+            popen_kwargs = {"return_value": process}
+        popen = stack.enter_context(patch.object(encoding.subprocess, "Popen", **popen_kwargs))
         saved = output.save(paths)
+    assert popen.call_count == (batch_size or 1)
+    for call in popen.call_args_list:
+        assert "-shortest" not in call.args[0]
     required_samples = math.ceil(num_frames * sample_rate / frame_rate)
     assert write_wav.call_count == (batch_size or 1)
     for i, call in enumerate(write_wav.call_args_list):
@@ -419,8 +424,6 @@ def test_save_video_preserves_frames_and_raw_audio(
         for i, call in enumerate(process.communicate.call_args_list):
             video_i = raw_video if batch_size is None else raw_video[i]
             assert bytes(call.kwargs["input"]) == video_i.numpy().tobytes()
-        for call in popen.call_args_list:
-            assert "-shortest" not in call.args[0]
     assert output.audio is audio
     assert output.video is video
     torch.testing.assert_close(output.audio, raw_audio, rtol=0, atol=0)
