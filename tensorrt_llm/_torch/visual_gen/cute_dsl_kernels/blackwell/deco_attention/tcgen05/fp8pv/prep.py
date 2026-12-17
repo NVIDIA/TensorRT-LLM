@@ -223,6 +223,7 @@ def _launch_chain(
         head_groups,
         page_table,
         page_size,
+        bool(page_size and qk_dtype == "nvfp4"),
     )
     vs.launch(
         grid=(v_grid, 1, 1),
@@ -298,6 +299,7 @@ def _launch_chain(
             v8_scale,
             min_prod,
             rank,
+            lens.kv if page_size else None,
         ).launch(
             grid=(egrid, groups, 1), block=(encode_threads(qk_channels(rank)), 1, 1), stream=stream
         )

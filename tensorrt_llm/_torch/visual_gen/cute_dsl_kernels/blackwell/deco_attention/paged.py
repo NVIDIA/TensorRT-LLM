@@ -26,6 +26,7 @@ import torch
 import triton
 import triton.language as tl
 
+from . import target
 from .api import (
     TENSOR_ALIGNMENT,
     Operands,
@@ -104,6 +105,10 @@ def _statistics(q, k, table, lengths, scratch, seq_len, group, rank, qk, q_rate,
     capacity = table.shape[1] * k.shape[2]
     tile = 32
     grid = (b * h, (d // tile) ** 2)
+    # Keep exactly the same draw and BF16 MMA accumulation order, grouping
+    # more sampled rows per iteration. Preserve the old reduction for K means.
+    wide = target.kernel_family() == "tcgen05" and qk == "nvfp4" and "k_mean" not in scratch
+    block_rows = 256 if wide else 32
 
     def launch(x, size, rate, gram, *, ratio=1, page_size=0, mean=None):
         rows = sample_rows(size, q.device, rank, rate=rate, min_rows=min_rows, qk=qk)
@@ -125,7 +130,7 @@ def _statistics(q, k, table, lengths, scratch, seq_len, group, rank, qk, q_rate,
             page_size,
             d,
             tile,
-            32,
+            block_rows,
         )
 
     # Use [batch or page, token, head, D] strides for both operands without moving K.

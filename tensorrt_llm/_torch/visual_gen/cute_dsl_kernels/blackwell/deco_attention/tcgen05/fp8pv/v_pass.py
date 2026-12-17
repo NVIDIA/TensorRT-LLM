@@ -328,11 +328,26 @@ def _v_scan_body(
 
 @cute.jit
 def _v_encode_body(
-    v, v8, v_mean, gmax, SK, H, VP, NBK, nunits, lens, hot_tile, HEAD_GROUPS, page_table, PAGE_SIZE
+    v,
+    v8,
+    v_mean,
+    gmax,
+    SK,
+    H,
+    VP,
+    NBK,
+    nunits,
+    lens,
+    hot_tile,
+    HEAD_GROUPS,
+    page_table,
+    PAGE_SIZE,
+    LIVE_TILES,
 ):
     """The encode: v8 = E4M3((V - mu) / s), s the power-of-two scale of the maximum of the scan (the encode launch's
-    v8_scale), and v_mean = mu / s (exact). HEAD_GROUPS, lens: as for _v_scan_body; the keys from the length on get
-    zero codes. hot_tile: as for _v_scan_body."""
+    v8_scale), and v_mean = mu / s (exact). HEAD_GROUPS, lens, and hot_tile follow _v_scan_body.
+    Pad a partial tile with zero codes. LIVE_TILES leaves later codes untouched because
+    attention skips those tiles. Their means stay zero for the grouped mean MMA."""
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
@@ -359,6 +374,9 @@ def _v_encode_body(
         nvalid = nrows
         if cutlass.const_expr(lens is not None):
             nvalid = cutlass.max(cutlass.min(nrows, valid_len(lens, b, SK) - s0), Int32(0))
+        if cutlass.const_expr(LIVE_TILES):
+            # Clear the last partial tile, never the complete invisible tiles beyond it.
+            nrows = Int32(cutlass.select_(nvalid > 0, nrows, Int32(0)))
         q = (piece - u * pieces) * Int32(V_THREADS) + tidx
         while q < nchunk:
             hh = q >> 4
@@ -482,6 +500,7 @@ def v_encode_kernel(
     HEAD_GROUPS: cutlass.Constexpr,
     page_table: Int64,
     PAGE_SIZE: cutlass.Constexpr,
+    LIVE_TILES: cutlass.Constexpr,
 ):
     """The encode (_v_encode_body); LENS, HOT: as for v_scan_kernel; HEAD_GROUPS: as for _v_scan_body."""
     _v_encode_body(
@@ -499,4 +518,5 @@ def v_encode_kernel(
         HEAD_GROUPS,
         page_table,
         PAGE_SIZE,
+        LIVE_TILES,
     )

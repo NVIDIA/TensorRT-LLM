@@ -172,3 +172,32 @@ def test_deco_paged_basis_reuse(require_deco_kernels):
         )
     with pytest.raises(ValueError, match="basis"):
         deco_attention.prepare_paged(q, pool, table, lengths, rank=0, pv="fp8", basis=saved)
+
+
+def test_deco_paged_separate_basis_replay(require_deco_kernels):
+    """Both bases must survive alternations between short, full and empty prefixes."""
+    device = require_deco_kernels()
+    q, pool, table, lengths = _inputs(device, pages=129)
+    kwargs = dict(rank=16, pv="fp8", bases="separate")
+    ws = _workspace(q, pool, table, **kwargs)
+    source = deco_attention.prepare_paged(q, pool, table, lengths, ws, **kwargs)
+    saved = tuple(t.clone() for t in source.basis)
+
+    def run(workspace):
+        ops = deco_attention.prepare_paged(
+            q, pool, table, lengths, workspace, **kwargs, basis=saved
+        )
+        return deco_attention.attention(ops, torch.empty_like(q))
+
+    expected = deco_attention.attention(source, torch.empty_like(q))
+    assert torch.equal(run(ws), expected)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        actual = run(ws)
+    for n in (0, 1, 127, 128, 129, 4095):
+        lengths[0], lengths[1] = n, 4095 - n
+        table.copy_(table.flip(1))
+        ws.fill_(255)
+        graph.replay()
+        assert torch.isfinite(actual).all()
+        assert torch.equal(actual, run(torch.zeros_like(ws)))
