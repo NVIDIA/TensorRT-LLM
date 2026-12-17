@@ -779,6 +779,8 @@ class BaseWorker(GenerationExecutor):
                                 "mRoPE decode requires one integer position delta"
                             )
                         first = prompt_len + int(deltas.item())
+                        from .._torch.pyexecutor.engine.multimodal import \
+                            mrope_decode_capacity
                         from .._torch.speculative.utils import \
                             get_num_extra_kv_tokens
                         width = engine.original_max_total_draft_tokens
@@ -815,17 +817,10 @@ class BaseWorker(GenerationExecutor):
                         needs_disagg_decode_check = (
                             sampling_config.beam_width != 1
                             or not can_finish_disagg_on_first_token)
-                        # The first token needs no forward here. Token k >= 2
-                        # forwards position first + k - 2, plus the lookahead,
-                        # and the first decode step can receive a wider draft
-                        # from context.
-                        fitting = limit + 1 - first - lookahead
-                        # A budget of two ends after one decode step. Reserve
-                        # the next draft only for a longer overlapping decode.
-                        if fitting > 2 and not getattr(
-                                self.engine, "disable_overlap_scheduler",
-                                False):
-                            fitting = max(2, fitting - width)
+                        fitting = mrope_decode_capacity(
+                            limit, first, lookahead, 0 if getattr(
+                                self.engine, "disable_overlap_scheduler", False)
+                            else width)
                         if first + context_drafts >= limit:
                             fitting = min(fitting, 1)
                         # The delta puts first right after the prompt's highest

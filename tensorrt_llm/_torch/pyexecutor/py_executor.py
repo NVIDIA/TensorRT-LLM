@@ -63,7 +63,7 @@ from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
                                           ExecutorMemoryType,
                                           GenPreemptionConfig, PeftCacheConfig,
                                           PrefillCudaGraphBackend,
-                                          WaitingQueuePolicy)
+                                          SADecodingConfig, WaitingQueuePolicy)
 from tensorrt_llm.llmapi.utils import \
     _reapply_current_thread_affinity_to_all_threads
 from tensorrt_llm.logger import logger
@@ -10984,15 +10984,17 @@ class PyExecutor:
                 table_size = getattr(text_config, "max_position_embeddings",
                                      None)
                 if table_size is not None:
-                    # As the KV cache is sized: the draft tokens of a step and
-                    # of the overlap scheduler's next step, plus extra tokens of
-                    # a one-engine drafter.
                     spec_config = self.model_engine.spec_config
                     draft_tokens = self.model_engine.original_max_total_draft_tokens
-                    decode_lookahead = (
-                        draft_tokens *
-                        (1 if self.disable_overlap_scheduler else 2) +
-                        get_num_extra_kv_tokens(spec_config))
+                    overlap_drafts = 0 if self.disable_overlap_scheduler else draft_tokens
+                    decode_lookahead = draft_tokens
+                    if not (request.is_generation_only_request
+                            and isinstance(spec_config, SADecodingConfig)):
+                        decode_lookahead += get_num_extra_kv_tokens(spec_config)
+                    if not request.is_generation_only_request:
+                        # Prefill reserves both windows before the first token.
+                        decode_lookahead += overlap_drafts
+                        overlap_drafts = 0
                     # Once the acceptance-rate cutoff turns speculation off it
                     # stays off: each later step of a linear decoder clears its
                     # drafts, context's included, and forwards none. The full
@@ -11007,12 +11009,13 @@ class PyExecutor:
                             and not (self.enable_attention_dp
                                      and self.dist.tp_size > 1)
                             and not self.dist.has_pp):
-                        decode_lookahead = 0
+                        decode_lookahead = overlap_drafts = 0
                     validate_mrope_positions(
                         request,
                         mrope_config,
                         table_size,
                         decode_lookahead,
+                        overlap_drafts=overlap_drafts,
                         can_finish_disagg_on_first_token=(
                             self._can_finish_disagg_on_first_token),
                     )

@@ -302,7 +302,7 @@ def test_prepared_decode_ends_at_the_context_token_when_no_decode_step_fits(last
 
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
     from tensorrt_llm.bindings import executor as trtllm
-    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig
+    from tensorrt_llm.llmapi.llm_args import MTPDecodingConfig, SADecodingConfig
     from tensorrt_llm.mapping import Mapping
 
     llm, request, capture, _ = _fixture()
@@ -396,6 +396,19 @@ def test_prepared_decode_ends_at_the_context_token_when_no_decode_step_fits(last
         )
         assert engine.spec_config.is_linear_tree == (total == 1)
         assert admit() == context_token_only
+
+    # One verification fits. A second overlapping draft cannot run, and the
+    # suffix automaton needs no extra rotary positions for its KV allocation.
+    for width, overlap in ((1, True), (2, False)):
+        executor.speculation_permanently_disabled = False
+        engine.original_max_total_draft_tokens = width
+        engine.spec_config = SADecodingConfig(max_draft_len=width)
+        executor.disable_overlap_scheduler = not overlap
+        table.max_position_embeddings = last + 2 + width
+        assert admit(2) == admit() == (2, None)
+        if overlap:
+            executor.speculation_permanently_disabled = True
+            assert admit() == (3, None)
 
 
 @pytest.mark.parametrize("max_tokens", [None, 8])
