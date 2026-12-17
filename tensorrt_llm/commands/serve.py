@@ -43,6 +43,7 @@ from torch.cuda import device_count
 
 from tensorrt_llm import LLM as PyTorchLLM
 from tensorrt_llm import MultimodalEncoder
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._errors import ConfigInputError
 from tensorrt_llm._utils import mpi_rank
 from tensorrt_llm._utils import normalize_disagg_role as _serving_role
@@ -1263,9 +1264,9 @@ def launch_visual_gen_server(
 
             n_workers = visual_gen_model.args.parallel_config.n_workers
             logger.info(
-                "visual_gen_args: " +
-                json.dumps(visual_gen_args_log_record(visual_gen_model.args),
-                           sort_keys=True))
+                work_log.format_work_record(
+                    work_log.ARGS_TAG,
+                    visual_gen_args_log_record(visual_gen_model.args)))
             logger.info(f"World size: {n_workers}")
             logger.info(
                 f"CFG size: {visual_gen_model.args.parallel_config.cfg_size}")

@@ -3,7 +3,6 @@
 
 import asyncio
 import atexit
-import json
 import os
 import queue
 import socket
@@ -39,6 +38,7 @@ import zmq
 from pydantic import BaseModel
 from torch.distributed.constants import default_pg_timeout
 
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._torch.distributed.initialization import init_torch_distributed
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.visual_gen.batching import (
@@ -865,7 +865,7 @@ class DiffusionExecutor:
             "torch_compile": bool(args.torch_compile_config.enable),
             "cuda_graphs": bool(args.cuda_graph_config.enable),
         }
-        logger.info("visual_gen_engine: " + json.dumps(engine, default=str, sort_keys=True))
+        logger.info(work_log.format_work_record(work_log.ENGINE_TAG, engine))
 
     def _log_denoise(self, req: DiffusionRequest) -> None:
         """One ``visual_gen_denoise`` line per request: the parameters it ran with and the
@@ -906,7 +906,7 @@ class DiffusionExecutor:
                 "from_output": bool(media),
                 **steps,
             }
-            logger.info("visual_gen_denoise: " + json.dumps(record, default=str, sort_keys=True))
+            logger.info(work_log.format_work_record(work_log.DENOISE_TAG, record))
 
     def _merge_defaults(self, req: DiffusionRequest):
         """Fill ``None`` fields in *req.params* with pipeline-specific defaults.

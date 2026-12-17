@@ -137,12 +137,29 @@ The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queue
 
 MP4 output needs an `ffmpeg` with the libx264 encoder on the server's `PATH`; check that your runtime has one. The server encodes MP4s with the libx264 preset from `TRTLLM_VIDEO_ENCODING_X264_PRESET` (default `medium`) and constant rate factor 23. A video request can set either for its own MP4 with `x264_preset` and `x264_crf` (0 to 51). A request that sets them for an output that is not an MP4 is rejected with HTTP 400. An AVI encoded with ffmpeg always uses `medium` and CRF 23; without ffmpeg, AVI is written as Motion JPEG.
 
-The server logs its work as JSON lines, without prompts or model paths:
+### VisualGen work records
 
-- `visual_gen_args:` the resolved settings, once at startup;
-- `visual_gen_engine:` what the loaded pipeline runs with, including parameter dtypes and quantization;
-- `visual_gen_request:` the engine request id of each `/v1/videos` job;
-- `visual_gen_denoise:` per request, the size, frame count and frame rate of its output (`from_output`; the requested values after a failure), its step count and seed, and the denoise steps it completed (`total` is `null` when a loop without a known step count stopped early).
+The server writes each work record at INFO level as a tag followed by a JSON object on one line.
+Each object includes the integer `schema_version`. Version 1 uses the fields below. Readers should ignore additional fields.
+The records omit prompts and model paths.
+
+| Tag | When the server writes the record | Fields |
+| --- | --- | --- |
+| `visual_gen_args` | Once at startup, after the server resolves its settings and removes free-form text from the record | `attention_config`, `batching_config`, `cache_config`, `compilation_config`, `cpu_offload_config`, `cuda_graph_config`, `enable_layerwise_nvtx_marker`, `parallel_config`, `pipeline_config`, `quant_config`, `runtime_lora_enabled`, `torch_compile_config`, `vae_config` |
+| `visual_gen_engine` | On rank 0 when the pipeline is ready | `pipeline`, `world_size`, `ulysses_size`, `tp_size`, `cfg_size`, `dit_dtypes`, `attention_backend`, `quant_algo`, `quant_algos`, `quant_attention`, `sparse_attention`, `step_cache`, `lora`, `cpu_offload`, `torch_compile`, `cuda_graphs` |
+| `visual_gen_request` | After the server submits a `/v1/videos` job to the engine | `job_id`, `request_id` |
+| `visual_gen_denoise` | On rank 0 after a pipeline call, including failures, once per request in the batch | `request_id`, `seed`, `width`, `height`, `num_frames`, `fps`, `from_output`, `num_inference_steps`, `completed`, `total`, `loops` |
+
+Use `request_id` to match a job to its denoise record. This example links job `video_abc` to request 7.
+
+```text
+visual_gen_request: {"job_id": "video_abc", "request_id": 7, "schema_version": 1}
+```
+
+When `from_output` is true, the dimensions, frame count and frame rate describe the output.
+Otherwise, the record uses the request values after the server applies defaults.
+`num_inference_steps` is the requested step count. `completed` and `total` count completed and scheduled steps across all denoise loops.
+`total` is `null` if a loop with an unknown step count stops early.
 
 ### Reference Inputs
 

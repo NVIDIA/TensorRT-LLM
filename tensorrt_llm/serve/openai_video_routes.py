@@ -28,6 +28,7 @@ from fastapi import Request
 from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import ValidationError
 
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import _resolve_batch_paths, _video_container, resolve_video_format
 from tensorrt_llm.media.tensor_payload import is_tensor_format
@@ -199,7 +200,9 @@ def _release_references(params: VisualGenParams) -> None:
 def _log_engine_request(video_id: str, handle: "VisualGenResult") -> None:
     """Name the engine request that runs this job; the worker's per-request lines carry its id."""
     logger.info(
-        "visual_gen_request: " + json.dumps({"job_id": video_id, "request_id": handle.request_id})
+        work_log.format_work_record(
+            work_log.REQUEST_TAG, {"job_id": video_id, "request_id": handle.request_id}
+        )
     )
 
 

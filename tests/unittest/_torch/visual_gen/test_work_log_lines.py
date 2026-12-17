@@ -23,6 +23,7 @@ from unittest.mock import patch
 import pytest
 import torch
 
+from tensorrt_llm import _visual_gen_work_log as work_log
 from tensorrt_llm._torch.visual_gen import executor as executor_module
 from tensorrt_llm._torch.visual_gen.batching import BatchInfo
 from tensorrt_llm._torch.visual_gen.executor import DiffusionExecutor, DiffusionRequest
@@ -35,6 +36,23 @@ from tensorrt_llm.serve import openai_video_routes
 from tensorrt_llm.visual_gen import VisualGenArgs, VisualGenParams
 
 pytestmark = pytest.mark.cpu_only
+
+
+@pytest.mark.parametrize(
+    "tag, expected",
+    [
+        (work_log.ARGS_TAG, "visual_gen_args"),
+        (work_log.ENGINE_TAG, "visual_gen_engine"),
+        (work_log.REQUEST_TAG, "visual_gen_request"),
+        (work_log.DENOISE_TAG, "visual_gen_denoise"),
+    ],
+)
+def test_work_record_format(tag, expected):
+    fields = {"z": 2, "a": 1}
+    assert work_log.format_work_record(tag, fields) == (
+        expected + ': {"a": 1, "schema_version": 1, "z": 2}'
+    )
+    assert "schema_version" not in fields
 
 
 def _lines(info, prefix):
@@ -75,6 +93,7 @@ def test_engine_line_records_the_loaded_dtypes_and_resolved_settings():
     with patch.object(executor_module.logger, "info") as info:
         _executor(args, _Pipeline(torch.bfloat16))._log_engine()
     [engine] = _lines(info, "visual_gen_engine: ")
+    assert engine["schema_version"] == 1
     assert engine["dit_dtypes"] == ["bfloat16"]
     assert engine["attention_backend"] == "FA4"
     assert (engine["world_size"], engine["ulysses_size"], engine["tp_size"]) == (4, 4, 1)
@@ -136,6 +155,7 @@ def test_denoise_line_names_the_request_its_parameters_and_steps(loops, complete
         _executor(VisualGenArgs(), pipeline)._log_denoise(request)
     [line] = _lines(info, "visual_gen_denoise: ")
     assert line == {
+        "schema_version": 1,
         "request_id": 7,
         "width": 1344,
         "height": 768,
@@ -298,7 +318,9 @@ def test_request_line_maps_the_job_to_its_engine_request():
     handle = SimpleNamespace(request_id=7)
     with patch.object(openai_video_routes.logger, "info") as info:
         openai_video_routes._log_engine_request("video_abc", handle)
-    assert _lines(info, "visual_gen_request: ") == [{"job_id": "video_abc", "request_id": 7}]
+    assert _lines(info, "visual_gen_request: ") == [
+        {"job_id": "video_abc", "request_id": 7, "schema_version": 1}
+    ]
 
 
 @pytest.mark.parametrize("dict_quant", [False, True])
