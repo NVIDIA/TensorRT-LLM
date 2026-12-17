@@ -1861,11 +1861,12 @@ def _chained_chunk_hashes(data: bytes, chunk_bytes: int) -> list[int]:
 
 @dataclass
 class _KvTurn:
-    """One placement, kept in order until earlier requests have settled."""
+    """A pending placement or a run of consecutive successful placements."""
     pin: str
     server: Optional[str]
     tokens: int
-    ts: float
+    first_ts: float
+    ts: float  # Last placement, used for expiry and the gap to the next run.
     req_key: Optional[object]
 
 
@@ -2276,24 +2277,31 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 self._active_kv_undo.pop(turn.req_key, None)
             return
 
-        settled = 0
+        compacted: list[_KvTurn] = []
         tokens = 0
-        previous = None
-        for i, turn in enumerate(turns):
-            if (previous is None or previous.server != turn.server
-                    or turn.ts - previous.ts > self._active_kv_ttl_s):
-                tokens = 0
-            tokens = max(tokens, turn.tokens)
-            if i == settled and turn.req_key is None:
-                settled += 1
-                turn.tokens = tokens
-            previous = turn
-        if settled:
-            # One settled base suffices. A retired worker has no base to restore.
-            base = turns[settled - 1]
-            turns = turns[settled:]
-            if base.server is not None:
-                turns.insert(0, base)
+        for turn in turns:
+            prev = compacted[-1] if compacted else None
+            continuous = (prev is not None and prev.server == turn.server
+                          and turn.first_ts - prev.ts <= self._active_kv_ttl_s)
+            tokens = max(tokens, turn.tokens) if continuous else turn.tokens
+            if (prev is not None and prev.req_key is None
+                    and turn.req_key is None):
+                if len(compacted) == 1:
+                    # No earlier pending request can change the settled base.
+                    turn.tokens = tokens
+                    compacted[0] = turn
+                    continue
+                if continuous and prev.pin == turn.pin:
+                    # Behind a pending request, keep only this run's own peak.
+                    # Earlier charges can still roll back or be evicted by pin.
+                    prev.tokens = max(prev.tokens, turn.tokens)
+                    prev.ts = turn.ts
+                    continue
+            compacted.append(turn)
+        turns = compacted
+        if turns[0].req_key is None and turns[0].server is None:
+            # A retired worker has no base to restore.
+            turns = turns[1:]
         if not turns:
             self._anonymous_kv.pop(key, None)
             return
@@ -2332,7 +2340,7 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                 self._settle_active_kv(oldest, ts, evicted=oldest)
             kv_key = f"anonymous:{uuid.uuid4().hex}"
             self._anonymous_kv[kv_key] = None
-        turn = _KvTurn(pin or kv_key, server, max(int(tokens or 1), 1), ts,
+        turn = _KvTurn(pin or kv_key, server, max(int(tokens or 1), 1), ts, ts,
                        req_key)
         self._kv_turns.setdefault(kv_key, []).append(turn)
         if req_key is not None:

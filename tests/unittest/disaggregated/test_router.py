@@ -4994,6 +4994,57 @@ async def test_active_kv_failed_peak(order):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("gap", [10, 11])
+async def test_active_kv_compacts_completed_turns_behind_pending(
+        monkeypatch, gap):
+    from tensorrt_llm.serve import router as router_mod
+
+    now = 0
+    monkeypatch.setattr(router_mod, "time",
+                        SimpleNamespace(monotonic=lambda: now))
+    router = _active_router()
+    server = await _place_kv(router, 0, "a", 5000)
+
+    async def complete_run(start, peak):
+        nonlocal now
+        for now in range(start, start + 50):
+            await _place_kv(router, now, "a", peak if now == start + 5 else 1)
+            await router.finish_request_by_id(now)
+
+    await complete_run(1, 300)
+    assert len(router._kv_turns["a"]) == 2
+    assert router._server_active_kv[server] == 5000
+    now = 55
+    await _place_kv(router, now, "a", 7000)
+    await complete_run(50 + gap, 90)
+    assert len(router._kv_turns["a"]) == 4
+    assert router._server_active_kv[server] == 7000
+
+    # Losing the bridge exposes the gap between the two successful runs.
+    await router.finish_request_by_id(55, success=False)
+    assert router._server_active_kv[server] == (5000 if gap == 10 else 90)
+    await router.finish_request_by_id(0, success=False)
+    assert router._server_active_kv[server] == (300 if gap == 10 else 90)
+    assert len(router._kv_turns["a"]) == 1
+    router._expire_active_kv(now + 11)
+    assert not router._kv_turns and not router._active_kv_undo
+
+
+@pytest.mark.asyncio
+async def test_active_kv_compaction_respects_pin_eviction():
+    router = _active_router(max_sessions=2)
+    await _place_kv(router, 1, "parent", 500, owner="child")
+    await _place_kv(router, 2, "parent", 300, owner="child")
+    await router.finish_request_by_id(2)
+    await _place_kv(router, 3, "child", 20, exclude="s2")
+    await router.finish_request_by_id(3)
+    # Both pins used s1. Evicting the parent must leave the child's own peak.
+    await _place_kv(router, 4, "third", 5)
+    await router.finish_request_by_id(1, success=False)
+    assert router._active_kv_convs["child"][:2] == ("s1", 20)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("slots", [0, 1])
 async def test_active_kv_evicted_pending(slots):
     router = _active_router(max_sessions=slots)
