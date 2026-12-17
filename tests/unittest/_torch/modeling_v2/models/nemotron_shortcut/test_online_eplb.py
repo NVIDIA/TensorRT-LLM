@@ -189,8 +189,10 @@ def _tiny_model_config(
         mtp_use_repeated_layer=True,
         moe_shortcut_disable_mtp=True,
     )
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+
     spec = MTPDecodingConfig(max_draft_len=2)
-    update_spec_config_from_model_config(spec, cfg)
+    update_spec_config_from_model_config(spec, cfg, ShortcutForCausalLM)
     # 12 slots across 4 EP ranks -> 3 slots per rank, reversed with replicas.
     placement = [7, 6, 7, 5, 4, 6, 3, 2, 5, 1, 0, 4]
     lb = MoeLoadBalancerConfig(

@@ -400,9 +400,6 @@ When its layers carry recurrent state, a function decorated with
 `get_recurrent_state_spec` does for a Modeling V1 model class.
 A function decorated with `@recurrent_kv_cache_managers(...)` returns the
 family's recurrent KV cache manager class.
-When a checkpoint encodes its physical MTP layer count differently from the
-standard config fields, a function decorated with `@num_mtp_layers(...)`
-declares that count as `get_num_mtp_layers` does for a Modeling V1 model class.
 
 Use `@recurrent_state_dtypes(...)` in `routing.py` to declare an SSM cache
 dtype policy by checkpoint `model_type`. A model class that overrides

@@ -985,33 +985,56 @@ def test_executor_shares_lora_configuration_with_real_cache_constructor(
     assert engine._lora_model is model.language_model
 
 
-def test_mamba_lora_projection_dims_resolved_from_model_declaration() -> None:
+_MAMBA_TEST_FIELDS = dict(mamba_head_dim=64, mamba_num_heads=8, n_groups=4, ssm_state_size=128)
+
+
+@pytest.mark.parametrize(
+    ("pretrained_config", "expected_dims"),
+    [
+        (
+            SimpleNamespace(architectures=["NemotronHForCausalLM"], **_MAMBA_TEST_FIELDS),
+            (2056, 512),
+        ),
+        (
+            SimpleNamespace(architectures=["NemotronHPuzzleForCausalLM"], **_MAMBA_TEST_FIELDS),
+            (2056, 512),
+        ),
+        (
+            SimpleNamespace(
+                architectures=["NemotronH_Nano_VL_V2"],
+                llm_config=SimpleNamespace(
+                    architectures=["NemotronHForCausalLM"], **_MAMBA_TEST_FIELDS
+                ),
+            ),
+            (2056, 512),
+        ),
+        (
+            SimpleNamespace(architectures=["NemotronH_Nano_VL_V2"], **_MAMBA_TEST_FIELDS),
+            (2056, 512),
+        ),
+        (
+            SimpleNamespace(
+                architectures=["NemotronHForCausalLM"], mamba_head_dim=0, mamba_num_heads=8
+            ),
+            None,
+        ),
+        (SimpleNamespace(architectures=["LlamaForCausalLM"], **_MAMBA_TEST_FIELDS), None),
+    ],
+    ids=[
+        "nemotron_h",
+        "nemotron_h_puzzle",
+        "nemotron_vl_composite",
+        "nemotron_vl_unwrapped",
+        "mamba_disabled",
+        "non_mamba",
+    ],
+)
+def test_mamba_lora_projection_dims_resolved_from_model_declaration(
+    pretrained_config: SimpleNamespace, expected_dims: tuple[int, int] | None
+) -> None:
     from tensorrt_llm._torch.models.modeling_utils import resolve_mamba_lora_projection_dims
 
-    mamba_fields = dict(mamba_head_dim=64, mamba_num_heads=8, n_groups=4, ssm_state_size=128)
-    expected_inner = 64 * 8
-    expected_in_proj = 2 * expected_inner + 2 * 4 * 128 + 8
-
-    for arch in ("NemotronHForCausalLM", "NemotronHPuzzleForCausalLM"):
-        cfg = SimpleNamespace(architectures=[arch], **mamba_fields)
-        assert resolve_mamba_lora_projection_dims(cfg) == (expected_in_proj, expected_inner)
-
-    composite_vl = SimpleNamespace(
-        architectures=["NemotronH_Nano_VL_V2"],
-        llm_config=SimpleNamespace(architectures=["NemotronHForCausalLM"], **mamba_fields),
-    )
-    assert resolve_mamba_lora_projection_dims(composite_vl) == (expected_in_proj, expected_inner)
-
-    unwrapped_vl = SimpleNamespace(architectures=["NemotronH_Nano_VL_V2"], **mamba_fields)
-    assert resolve_mamba_lora_projection_dims(unwrapped_vl) == (expected_in_proj, expected_inner)
-
-    disabled = SimpleNamespace(
-        architectures=["NemotronHForCausalLM"], mamba_head_dim=0, mamba_num_heads=8
-    )
-    assert resolve_mamba_lora_projection_dims(disabled) is None
-
-    non_mamba = SimpleNamespace(architectures=["LlamaForCausalLM"], **mamba_fields)
-    assert resolve_mamba_lora_projection_dims(non_mamba) is None
+    assert resolve_mamba_lora_projection_dims(pretrained_config) == expected_dims
 
 
 def _run_mamba_lora_executor_setup(
@@ -1035,7 +1058,9 @@ def _run_mamba_lora_executor_setup(
     engine = ModelEngine.__new__(ModelEngine)
     engine._cleanup_done = True
     engine.model = model
-    engine.input_processor = _MultimodalInputProcessor()
+    engine.input_processor = (
+        _MultimodalInputProcessor() if isinstance(model, _MultimodalLoraModel) else None
+    )
     engine.spec_config = None
     engine._lora_owner = engine._lora_model = None
     engine._runner = _runner_for_lora(DecoderRunner, runner_model, graph_lora_settings[1])
@@ -1075,59 +1100,47 @@ def _run_mamba_lora_executor_setup(
 
 
 @pytest.mark.parametrize(
-    ("architecture", "expect_mamba_dims"),
-    [("NemotronHForCausalLM", True), ("LlamaForCausalLM", False)],
+    ("architecture", "expected_in_proj", "expected_out_proj"),
+    [
+        ("NemotronHForCausalLM", (96, 2056), (512, 96)),
+        ("LlamaForCausalLM", (96, 0), (0, 96)),
+    ],
+    ids=["nemotron_h", "llama"],
 )
 def test_executor_shards_declared_mamba_lora_projection_dims(
     graph_lora_settings: tuple[LoraConfig, LoraModelConfig],
     architecture: str,
-    expect_mamba_dims: bool,
+    expected_in_proj: tuple[int, int],
+    expected_out_proj: tuple[int, int],
 ) -> None:
     model = _MultimodalLoraModel()
     pretrained_config = SimpleNamespace(
         architectures=[architecture],
         num_hidden_layers=4,
-        mamba_head_dim=64,
-        mamba_num_heads=8,
-        n_groups=4,
-        ssm_state_size=128,
+        **_MAMBA_TEST_FIELDS,
     )
     in_proj, out_proj = _run_mamba_lora_executor_setup(
         model, model, graph_lora_settings, pretrained_config
     )
-    if expect_mamba_dims:
-        expected_inner = 64 * 8
-        expected_in_proj = 2 * expected_inner + 2 * 4 * 128 + 8
-        assert (in_proj.in_dim, in_proj.out_dim) == (96, expected_in_proj)
-        assert (out_proj.in_dim, out_proj.out_dim) == (expected_inner, 96)
-    else:
-        assert (in_proj.out_dim, out_proj.in_dim) == (0, 0)
+    assert (in_proj.in_dim, in_proj.out_dim) == expected_in_proj
+    assert (out_proj.in_dim, out_proj.out_dim) == expected_out_proj
 
 
 def test_executor_unwraps_compiled_model_for_mamba_lora_dims(
     graph_lora_settings: tuple[LoraConfig, LoraModelConfig],
 ) -> None:
-    class _DeclaredMambaLoraModel(_MultimodalLoraModel):
+    class _DeclaredMambaLoraModel(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.model_config = SimpleNamespace(extra_attrs={})
+            self.config = SimpleNamespace(hidden_size=96, torch_dtype=torch.float16)
+
         @staticmethod
         def get_mamba_lora_projection_dims(pretrained_config: Any) -> tuple[int, int]:
             return (2056, 512)
 
-    class _CompiledModelWrapper(torch.nn.Module):
-        def __init__(self, orig_mod: torch.nn.Module) -> None:
-            super().__init__()
-            self._orig_mod = orig_mod
-
-        def __getattr__(self, name: str) -> Any:
-            try:
-                return super().__getattr__(name)
-            except AttributeError:
-                return getattr(super().__getattr__("_orig_mod"), name)
-
-        def get_submodule(self, target: str) -> torch.nn.Module:
-            return super().__getattr__("_orig_mod").get_submodule(target)
-
     orig_model = _DeclaredMambaLoraModel()
-    compiled_model = _CompiledModelWrapper(orig_model)
+    compiled_model = torch.compile(orig_model, backend="eager")
     pretrained_config = SimpleNamespace(
         architectures=["UnregisteredArch"],
         num_hidden_layers=4,

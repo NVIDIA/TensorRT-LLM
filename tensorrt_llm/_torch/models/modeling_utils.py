@@ -1016,27 +1016,28 @@ class DecoderModelForCausalLM(nn.Module,
     def get_language_model_config(pretrained_config: Any) -> Any:
         """Return the nested language-model config for a composite VLM wrapper.
 
-        Returns ``pretrained_config`` unchanged for text-only architectures.
+        Receives the composite checkpoint config. Returns ``pretrained_config``
+        unchanged for text-only architectures.
         """
         return pretrained_config
 
     @staticmethod
     def get_num_mtp_layers(pretrained_config: Any) -> Optional[int]:
-        """Return the checkpoint's physical MTP layer count, or ``None`` for default lookup.
+        """Return the checkpoint's physical MTP layer count, or ``None``.
 
-        Architectures whose checkpoint stores fewer physical MTP layers than the
-        nominal config field (for example, a repeated shared layer) override
-        this.
+        Receives the unwrapped language-model config. Override this when a
+        checkpoint stores fewer physical MTP layers than its config field. A VLM
+        wrapper forwards to the class of its language model.
         """
         return None
 
     @staticmethod
     def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
-        """Return the per-token hidden-state width passed to MTP layers.
+        """Return the per-token hidden-state width passed to MTP layers, or ``None``.
 
-        Returns ``None`` to use ``pretrained_config.hidden_size``. Models with
-        multi-stream residual representations (such as hyper-connections) return
-        the flattened width.
+        Receives the model's pretrained config (composite or text). Return
+        ``None`` to use ``hidden_size``. A VLM wrapper forwards to the class of
+        its language model.
         """
         return None
 
@@ -1045,7 +1046,9 @@ class DecoderModelForCausalLM(nn.Module,
             pretrained_config: Any) -> Optional[tuple[int, int]]:
         """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules.
 
-        Returns ``None`` for architectures without Mamba2 LoRA projections.
+        Receives the model's pretrained config (composite or text). Return
+        ``None`` for models without Mamba2 LoRA projections. A VLM wrapper
+        forwards to the class of its language model.
         """
         return None
 
@@ -1687,66 +1690,62 @@ def resolve_recurrent_kv_cache_manager_cls(
     return get_cls(pretrained_config)
 
 
+def _declared_by_model(
+    hook_name: str,
+    pretrained_config: Any,
+    model_cls: Optional[type] = None,
+    *,
+    is_declared: Callable[[Any], bool] = lambda value: value is not None,
+    default: Any = None,
+) -> Any:
+    """Query ``hook_name`` on ``model_cls``, then on the config's registered class."""
+    if isinstance(model_cls, type):
+        hook = getattr(model_cls, hook_name, None)
+        if hook is not None:
+            value = hook(pretrained_config)
+            if is_declared(value):
+                return value
+    registered = resolve_model_class(pretrained_config)
+    if registered is not None and registered is not model_cls:
+        hook = getattr(registered, hook_name, None)
+        if hook is not None:
+            value = hook(pretrained_config)
+            if is_declared(value):
+                return value
+    return default
+
+
 def resolve_language_model_config(
     pretrained_config: Any,
     model_cls: Optional[type] = None,
 ) -> Any:
     """Return the language-model config for a composite config, or ``pretrained_config``."""
-    if isinstance(model_cls, type):
-        get_cfg = getattr(model_cls, 'get_language_model_config', None)
-        if get_cfg is not None:
-            unwrapped = get_cfg(pretrained_config)
-            if unwrapped is not None and unwrapped is not pretrained_config:
-                return unwrapped
-    registered = resolve_model_class(pretrained_config)
-    if registered is not None and registered is not model_cls:
-        get_cfg = getattr(registered, 'get_language_model_config', None)
-        if get_cfg is not None:
-            unwrapped = get_cfg(pretrained_config)
-            if unwrapped is not None and unwrapped is not pretrained_config:
-                return unwrapped
-    return pretrained_config
+    return _declared_by_model(
+        'get_language_model_config',
+        pretrained_config,
+        model_cls,
+        is_declared=lambda value: value is not None and value is
+        not pretrained_config,
+        default=pretrained_config,
+    )
 
 
 def resolve_num_mtp_layers(
     pretrained_config: Any,
     model_cls: Optional[type] = None,
 ) -> Optional[int]:
-    """Return the model-declared physical MTP layer count, or ``None`` for default lookup."""
-    if isinstance(model_cls, type):
-        get_layers = getattr(model_cls, 'get_num_mtp_layers', None)
-        if get_layers is not None:
-            declared = get_layers(pretrained_config)
-            if declared is not None:
-                return declared
-    registered = resolve_model_class(pretrained_config)
-    if registered is not None:
-        if registered is model_cls:
-            return None
-        get_layers = getattr(registered, 'get_num_mtp_layers', None)
-        return get_layers(pretrained_config) if get_layers is not None else None
-    from tensorrt_llm._torch.modeling_v2 import modeling_v2_num_mtp_layers
-
-    return modeling_v2_num_mtp_layers(pretrained_config)
+    """Return the model-declared physical MTP layer count, or ``None``."""
+    return _declared_by_model('get_num_mtp_layers', pretrained_config,
+                              model_cls)
 
 
 def resolve_mtp_hidden_size(
     pretrained_config: Any,
     model_cls: Optional[type] = None,
 ) -> Optional[int]:
-    """Return the model-declared MTP hidden-state width, or ``None`` for ``hidden_size``."""
-    if isinstance(model_cls, type):
-        get_hidden = getattr(model_cls, 'get_mtp_hidden_size', None)
-        if get_hidden is not None:
-            declared = get_hidden(pretrained_config)
-            if declared is not None:
-                return declared
-    registered = resolve_model_class(pretrained_config)
-    if registered is not None and registered is not model_cls:
-        get_hidden = getattr(registered, 'get_mtp_hidden_size', None)
-        if get_hidden is not None:
-            return get_hidden(pretrained_config)
-    return None
+    """Return the model-declared MTP hidden-state width, or ``None``."""
+    return _declared_by_model('get_mtp_hidden_size', pretrained_config,
+                              model_cls)
 
 
 def resolve_mamba_lora_projection_dims(
@@ -1754,18 +1753,8 @@ def resolve_mamba_lora_projection_dims(
     model_cls: Optional[type] = None,
 ) -> Optional[tuple[int, int]]:
     """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules, or ``None``."""
-    if isinstance(model_cls, type):
-        get_dims = getattr(model_cls, 'get_mamba_lora_projection_dims', None)
-        if get_dims is not None:
-            dims = get_dims(pretrained_config)
-            if dims is not None:
-                return dims
-    registered = resolve_model_class(pretrained_config)
-    if registered is not None and registered is not model_cls:
-        get_dims = getattr(registered, 'get_mamba_lora_projection_dims', None)
-        if get_dims is not None:
-            return get_dims(pretrained_config)
-    return None
+    return _declared_by_model('get_mamba_lora_projection_dims',
+                              pretrained_config, model_cls)
 
 
 def is_model_arch_known(model_arch: str) -> bool:
@@ -2100,6 +2089,11 @@ def filter_weights(prefix, weights: Dict):
 
 
 _TORCH_COMPILE_WRAPPER_ATTR = "_orig_mod"
+
+
+def model_class_of(model: Any) -> type:
+    """Return the model's class, unwrapping a ``torch.compile`` wrapper."""
+    return type(getattr(model, _TORCH_COMPILE_WRAPPER_ATTR, model))
 
 
 def strip_torch_compile_wrapper(name: str) -> str:

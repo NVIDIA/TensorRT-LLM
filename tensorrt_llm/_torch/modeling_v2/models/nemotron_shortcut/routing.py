@@ -9,10 +9,7 @@ from typing import Any
 
 import torch
 
-from tensorrt_llm._torch.configs.nemotron_shortcut import (
-    NemotronShortcutTextConfig,
-    num_mtp_layers_for_config,
-)
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm.functional import AllReduceStrategy
 from tensorrt_llm.llmapi.llm_args import LoadFormat
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -22,7 +19,6 @@ from ..._router_index import (
     engine_kv_cache_quant_algo,
     input_processor_for,
     moe_eplb_mode,
-    num_mtp_layers,
     recurrent_kv_cache_managers,
     recurrent_state_dtypes,
     recurrent_state_specs,
@@ -452,8 +448,3 @@ def recurrent_kv_cache_manager(config: Any) -> type:
     )
 
     return NemotronShortcutCacheManager
-
-
-@num_mtp_layers(NemotronShortcutTextConfig.causal_lm_architecture)
-def num_mtp_layers_declaration(config: Any) -> int | None:
-    return num_mtp_layers_for_config(config)

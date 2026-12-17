@@ -5,7 +5,7 @@ import json
 import os
 from bisect import bisect_left
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Dict, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 
@@ -536,7 +536,8 @@ def _build_spec_metadata(spec_config,
     return None
 
 
-def get_mtp_hidden_size(model_config, model_cls: Optional[type] = None) -> int:
+def get_mtp_hidden_size(model_config: Any,
+                        model_cls: Optional[type] = None) -> int:
     from ..models.modeling_utils import resolve_mtp_hidden_size
 
     pretrained_config = getattr(model_config, "pretrained_config", model_config)
@@ -555,11 +556,12 @@ def seat_pool_or_none(model_engine) -> Optional[int]:
 
 
 def get_spec_resource_manager(model_engine):
+    from ..models.modeling_utils import model_class_of
+
     spec_config = model_engine.spec_config
     if spec_config is None:
         return None
-    model_cls = type(
-        getattr(model_engine.model, "_orig_mod", model_engine.model))
+    model_cls = model_class_of(model_engine.model)
     model_config = model_engine.model.config
     max_num_requests = model_engine.batch_size
     max_seq_len = model_engine.max_seq_len
@@ -956,13 +958,11 @@ def update_spec_config_from_model_config(spec_config,
         draft_nextn = _merge_mtp_fields_from_speculative_model(
             spec_config, model_config)
 
-    # Read the MTP layer count from the model's pretrained config. This
-    # determines the actual MTP layer count in the checkpoint and drives the
-    # spec_dec_mode decision (EAGLE vs vanilla MTP). Different checkpoints expose
-    # this under different names: DeepSeek-style configs use
-    # `num_nextn_predict_layers`, while Qwen3Next-style configs (including
-    # Qwen3.5) use `mtp_num_hidden_layers`. Fall back to a single shared MTP /
-    # EAGLE layer when neither field is present.
+    # Resolve the physical MTP layer count to select EAGLE vs vanilla MTP.
+    # A model declaration answers first, and the config fields apply when it
+    # returns None (`num_nextn_predict_layers` for DeepSeek-style configs,
+    # `mtp_num_hidden_layers` for Qwen3Next-style configs). Fall back to 1 when
+    # neither field is present.
     if draft_nextn is not None:
         num_nextn_predict_layers = draft_nextn
     else:
@@ -1009,8 +1009,10 @@ def update_spec_config_from_model_config(spec_config,
 
 def update_spec_config_from_loaded_model(spec_config, model) -> None:
     """Populate spec config fields from loaded target and draft model configs."""
-    update_spec_config_from_model_config(
-        spec_config, model.config, type(getattr(model, "_orig_mod", model)))
+    from ..models.modeling_utils import model_class_of
+
+    update_spec_config_from_model_config(spec_config, model.config,
+                                         model_class_of(model))
     draft_config = getattr(model, 'draft_config', None)
     if draft_config is not None:
         update_spec_config_from_draft_model_config(

@@ -256,38 +256,6 @@ def modeling_v2_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> Option
     return declare(pretrained_config) if declare is not None else None
 
 
-_NUM_MTP_LAYERS: dict[str, Callable[[Any], Optional[int]]] = {}
-
-
-def num_mtp_layers(
-    *architectures: str,
-) -> Callable[[Callable[[Any], Optional[int]]], Callable[[Any], Optional[int]]]:
-    """Declare the physical MTP layer count without selecting a device-specific target.
-
-    A family without a built-in model provides ``fn(config) -> Optional[int]``
-    in its ``routing.py`` when its checkpoint encodes the physical MTP layer
-    count differently from the standard config fields.
-    """
-
-    def register(fn: Callable[[Any], Optional[int]]) -> Callable[[Any], Optional[int]]:
-        for arch in architectures:
-            assert arch not in _NUM_MTP_LAYERS, f"{arch} already declares MTP layer count"
-            _NUM_MTP_LAYERS[arch] = fn
-        return fn
-
-    return register
-
-
-def modeling_v2_num_mtp_layers(pretrained_config: Any) -> Optional[int]:
-    """Return the family-declared physical MTP layer count, or ``None`` if unset."""
-    architectures = getattr(pretrained_config, "architectures", None) or []
-    if not architectures:
-        return None
-    registered_routes()
-    declare = _NUM_MTP_LAYERS.get(architectures[0])
-    return declare(pretrained_config) if declare is not None else None
-
-
 #: Turns the step contract check on. Off by default, so a served engine runs
 #: the forward and nothing else: the checks describe facts fixed at engine
 #: construction, and a check that can only ever hold is a check whose failure

@@ -447,10 +447,12 @@ def test_update_spec_config_from_loaded_model_unwraps_compiled_model() -> None:
 
 @pytest.mark.cpu_only
 def test_mtp_two_draft_tokens_share_one_checkpoint_layer() -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+
     # This checkpoint records draft depth even though it stores a single set of weights.
     text = NemotronShortcutTextConfig(num_nextn_predict_layers=2, mtp_use_repeated_layer=True)
     spec = MTPDecodingConfig(max_draft_len=2)
-    update_spec_config_from_model_config(spec, text)
+    update_spec_config_from_model_config(spec, text, ShortcutForCausalLM)
     assert spec.spec_dec_mode.is_mtp_eagle_one_model()
     assert spec.num_nextn_predict_layers == 1
     assert spec.max_draft_len == spec.max_total_draft_tokens == text.num_nextn_predict_layers == 2

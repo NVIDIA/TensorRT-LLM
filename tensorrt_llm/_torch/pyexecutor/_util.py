@@ -74,6 +74,7 @@ from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
                                                 _run_encoder_on_replica)
 from ..models.modeling_utils import (declares_recurrent_state,
                                      get_model_config_recurrent_state_spec,
+                                     model_class_of,
                                      resolve_mamba_lora_projection_dims,
                                      resolve_model_class,
                                      resolve_recurrent_kv_cache_manager_cls)
@@ -6151,10 +6152,8 @@ def create_py_executor_resources(
 
         mamba_in_proj_size = 0
         mamba_inner_size = 0
-        unwrapped_model = getattr(model_engine.model, "_orig_mod",
-                                  model_engine.model)
         mamba_lora_dims = resolve_mamba_lora_projection_dims(
-            pretrained_config, model_cls=type(unwrapped_model))
+            pretrained_config, model_cls=model_class_of(model_engine.model))
         if mamba_lora_dims is not None:
             d_in_proj, d_inner = mamba_lora_dims
             mamba_in_proj_size = d_in_proj // mapping.tp_size

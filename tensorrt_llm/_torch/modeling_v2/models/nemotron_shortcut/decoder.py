@@ -16,7 +16,6 @@ from torch import nn
 if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends import AttentionMetadata
 
-from tensorrt_llm._torch.configs.nemotron_shortcut import num_mtp_layers_for_config
 from tensorrt_llm._torch.distributed.allreduce_helper import force_all_reduce_deterministic
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer, PrefillCudaGraph
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import thop_attention
@@ -1064,7 +1063,17 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
 
     @staticmethod
     def get_num_mtp_layers(pretrained_config: Any) -> int | None:
-        return num_mtp_layers_for_config(pretrained_config)
+        """Return 1 when prediction depths reuse one physical MTP layer."""
+        num_layers = getattr(pretrained_config, "num_nextn_predict_layers", None)
+        if num_layers is None:
+            num_layers = getattr(pretrained_config, "mtp_num_hidden_layers", None)
+        if (
+            num_layers is not None
+            and num_layers > 0
+            and getattr(pretrained_config, "mtp_use_repeated_layer", False)
+        ):
+            return 1
+        return None
 
     def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config
