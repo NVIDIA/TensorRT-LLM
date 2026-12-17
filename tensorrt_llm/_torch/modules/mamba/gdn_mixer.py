@@ -7,7 +7,7 @@ import functools
 import math
 import os
 import weakref
-from typing import NamedTuple, Optional, Tuple
+from typing import TYPE_CHECKING, NamedTuple, Optional, Tuple, cast
 
 import torch
 import triton
@@ -42,6 +42,7 @@ from ...autotuner import AutoTuner
 from ...cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from ...distributed import AllReduceParams
 from ...model_config import ModelConfig
+from ...pyexecutor import device_copy
 from ...pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
 from ...pyexecutor.kv_cache.mamba_cache_manager.common import _stack_state_views
 from ...speculative import SpecMetadata
@@ -53,6 +54,7 @@ from ...utils import (
     is_torch_compiling,
 )
 from ..fla.gdn_metadata import GDNMambaMetadata, InforwardSnapshotSplit
+from ..fla.periodic_snapshot import SNAPSHOT_CONV, SNAPSHOT_STATE, PeriodicSnapshotBatch
 from ..linear import (
     FP8QDQLinearMethod,
     FP8RowwiseLinearMethod,
@@ -92,6 +94,9 @@ from .layernorm_gated import RMSNorm as RMSNormGated
 from .layernorm_gated import rms_norm_gated_token_major
 from .mamba2_mixer import _cached_arange
 from .recurrent_state_cache import reset_recurrent_state_rows
+
+if TYPE_CHECKING:
+    from ..fla.cache_manager import Qwen35HybridCacheManager
 
 # Shapes trtllm::gdn_verify covers besides the 128-wide heads (see gdnVerifyKernels.h).
 _FUSED_VERIFY_MIN_TOKENS = 2
@@ -233,6 +238,79 @@ def _prefill_query_start_loc(query_start_loc: torch.Tensor, num_prefill: int) ->
     # FLA caches chunk metadata by tensor identity. Keep this view stable across
     # warmup and CUDA graph capture so preparing the metadata needs no host copy.
     return query_start_loc[: num_prefill + 1]
+
+
+def _periodic_snapshot_conv_states(
+    mixed_qkv: torch.Tensor,
+    periodic: PeriodicSnapshotBatch,
+    stage_conv: torch.Tensor,
+) -> None:
+    """Save raw ``[tokens, channels]`` inputs as ``[rows, channels, window]`` histories."""
+    width = stage_conv.shape[-1]
+    for row, point in enumerate(periodic.entry.points):
+        offset = point - periodic.entry.start
+        if offset < width or offset >= mixed_qkv.shape[0]:
+            raise RuntimeError("Periodic convolution checkpoint is outside the context chunk")
+        device_copy.copy(SNAPSHOT_CONV, stage_conv[row], mixed_qkv[offset - width : offset].T)
+        device_copy.flush()
+        if device_copy.CHECK_MODE:
+            device_copy.expect_landed(SNAPSHOT_CONV, stage_conv[row])
+
+
+def _periodic_snapshot_prefill_core(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    ssm_states: torch.Tensor,
+    state_indices: torch.Tensor,
+    periodic: PeriodicSnapshotBatch,
+    stage_ssm: torch.Tensor,
+    output: torch.Tensor | None,
+    *,
+    g_is_linear: bool,
+    state_workspace: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Scan one context through its checkpoints without ending the model forward.
+
+    Each segment reads and writes the live ``[slots, heads, value_dim, key_dim]``
+    state pool, including its storage dtype conversion. Interior states are copied
+    to ``stage_ssm``; the live slot retains the state at the full chunk's end.
+    """
+    entry = periodic.entry
+    if len(periodic.cu_seqlens) != len(entry.points) + 1:
+        raise RuntimeError("Periodic GDN scan metadata has the wrong number of segments")
+    if output is None:
+        output = value.new_empty((1, entry.end - entry.start, *value.shape[2:]))
+    begin = 0
+    for row, point in enumerate((*entry.points, entry.end)):
+        end = point - entry.start
+        chunk_gated_delta_rule(
+            q=query[:, begin:end],
+            k=key[:, begin:end],
+            v=value[:, begin:end],
+            g=g[:, begin:end],
+            beta=beta[:, begin:end],
+            initial_state=ssm_states,
+            initial_state_indices=state_indices,
+            inplace_indexed_state_update=True,
+            output_final_state=False,
+            cu_seqlens=periodic.cu_seqlens[row],
+            head_first=False,
+            use_qk_l2norm_in_kernel=False,
+            output=output[:, begin:end],
+            use_cp=_gdn_prefill_use_cp(end - begin),
+            state_workspace=state_workspace,
+            g_is_linear=g_is_linear,
+        )
+        if row < len(entry.points):
+            device_copy.copy(SNAPSHOT_STATE, stage_ssm[row], ssm_states[periodic.live_slot])
+            device_copy.flush()
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(SNAPSHOT_STATE, stage_ssm[row])
+        begin = end
+    return output
 
 
 def _inforward_split_prefill_core(
@@ -929,7 +1007,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             self._ba_kernel = sm120_inproj_ba
             self._ba_kernel.check_hardware()
         self._replay_value_tile = (
-            linear_attention_config.replay_value_tile if linear_attention_config is not None else None
+            linear_attention_config.replay_value_tile
+            if linear_attention_config is not None
+            else None
         )
         self.pretrained_config = config
         # FlashInfer's chunked prefill reads the sequence boundaries on the
@@ -1243,8 +1323,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             fw = self._in_proj_fused_weight
             w = fw if fw is not None else getattr(getattr(self, "in_proj_ba", None), "weight", None)
             if w is None or not w.is_cuda:
-                raise RuntimeError("linear_attention_config.sm120_ba_kernel is enabled but this "
-                                   "layer has no CUDA b/a projection weight")
+                raise RuntimeError(
+                    "linear_attention_config.sm120_ba_kernel is enabled but this "
+                    "layer has no CUDA b/a projection weight"
+                )
             self._ba_kernel.check_weight(w)
             self._ba_kernel.prepare(w)
 
@@ -1334,7 +1416,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         """
         fused_weight = self._in_proj_fused_weight
         if fused_weight is not None:
-            if self._ba_kernel is not None and self._ba_kernel.supports(hidden_states, fused_weight):
+            if self._ba_kernel is not None and self._ba_kernel.supports(
+                hidden_states, fused_weight
+            ):
                 projected = self._ba_kernel.proj(hidden_states, fused_weight)
             else:
                 projected = torch.nn.functional.linear(hidden_states, fused_weight)
@@ -2158,6 +2242,20 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         state_workspace = kwargs.get("state_workspace")
         cu_seqlens_cpu = kwargs.get("cu_seqlens_cpu")
         inforward_split = kwargs.get("inforward_split")
+        periodic = kwargs.get("periodic_snapshot")
+        if periodic is not None:
+            if (
+                batch_size != 1
+                or num_prefill != 1
+                or num_decode_tokens
+                or num_decodes
+                or is_target_verify
+                or inforward_split is not None
+                or not _use_flashinfer_gdn_prefill()
+                or mixed_qkv.shape[0] != periodic.entry.end - periodic.entry.start
+            ):
+                raise RuntimeError("Periodic GDN snapshots require one context and no decode rows")
+            _periodic_snapshot_conv_states(mixed_qkv, periodic, kwargs["periodic_stage"][1])
         # Gate convention of the resolved prefill scan (see _gdn_prefill_uses_flashinfer).
         g_linear = kwargs.get("g_linear")
         if g_linear is None:
@@ -2184,6 +2282,44 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 has_initial_states,
             )
         )
+        if periodic is not None:
+            if fused_conv:
+                query, key, value, g, beta, _ = self._fused_prefill_conv_post(
+                    mixed_qkv,
+                    conv_states_to_use,
+                    query_start_loc,
+                    cache_indices,
+                    has_initial_states,
+                    a,
+                    b,
+                    g_linear,
+                )
+            else:
+                query, key, value, g, beta, _ = self._prefill_conv_post_conv(
+                    mixed_qkv,
+                    conv_states_to_use,
+                    has_initial_states,
+                    cache_indices,
+                    query_start_loc,
+                    a,
+                    b,
+                    g_linear,
+                )
+            return _periodic_snapshot_prefill_core(
+                query,
+                key,
+                value,
+                g,
+                beta,
+                ssm_states,
+                cache_indices,
+                periodic,
+                kwargs["periodic_stage"][0],
+                output,
+                g_is_linear=g_linear,
+                state_workspace=state_workspace,
+            )
+
         inforward_window = None
         if inforward_split is not None:
             if num_decode_tokens > 0 or is_target_verify:
@@ -2984,6 +3120,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         ):
             return None
         mamba_metadata = attn_metadata.mamba_metadata
+        if getattr(mamba_metadata, "periodic_snapshot", None) is not None:
+            return None
         layer_cache = attn_metadata.kv_cache_manager.mamba_layer_cache(self.layer_idx)
         key = (
             num_contexts,
@@ -3179,6 +3317,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             kwargs["inforward_stage"] = (
                 attn_metadata.kv_cache_manager.inforward_snapshot_stage_views(self.layer_idx)
             )
+        periodic = getattr(mamba_metadata, "periodic_snapshot", None)
+        periodic_manager = None
+        if periodic is not None:
+            periodic_manager = cast("Qwen35HybridCacheManager", attn_metadata.kv_cache_manager)
+            kwargs["periodic_snapshot"] = periodic
+            kwargs["periodic_stage"] = periodic_manager.periodic_snapshot_stage_views(
+                self.layer_idx
+            )
         if num_prefills > 0:
             state_workspace = self._get_prefill_state_workspace(attn_metadata, ssm_states)
             if state_workspace is not None and num_prefills > state_workspace[0].shape[0]:
@@ -3196,6 +3342,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 state_workspace=state_workspace,
                 **kwargs,
             )
+            if periodic_manager is not None:
+                periodic_manager.mark_periodic_snapshot_layer_staged(self.layer_idx)
         else:
             attn_out = self.forward_decode(
                 conv_states,

@@ -548,6 +548,8 @@ def make_kv_cache_manager(
     mgr.can_evict = can_evict
     mgr._has_cp_helix = False
     mgr.inforward_snapshot_rows = 0
+    mgr.periodic_snapshot_rows = 0
+    mgr.periodic_snapshot_points.return_value = None
     mgr.is_vswa = is_vswa
     # Default: no request contributes a full new block, so the prefix-aware
     # skip never fires and tests that don't care about it are unaffected.
@@ -6822,6 +6824,131 @@ class TestFirstChunkBudgetBeforeClaim:
         assert sorted(ids(out.context_requests)) == [0, 1, 2, 3]
         assert starved[3].context_chunk_size == 2000
         assert self._claimed(mgr) == {0, 1, 2, 3}
+
+
+class TestPeriodicGDNCheckpoints:
+    """Checkpoint expansion uses ordinary admission and preserves competing work."""
+
+    PROMPT = 321
+    POINTS = (64, 128, 192, 256, 320)
+
+    def _setup(self, *, max_num_tokens=512, draft_manager=None):
+        manager = make_kv_cache_manager(
+            tokens_per_block=64,
+            enable_joint_kv_cache_reuse=draft_manager is not None,
+        )
+        manager.periodic_snapshot_rows = 8
+        manager.periodic_snapshot_points.return_value = self.POINTS
+        scheduler = make_scheduler(
+            manager,
+            max_num_tokens=max_num_tokens,
+            ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 64),
+            draft_kv_cache_manager=draft_manager,
+        )
+        return manager, scheduler
+
+    def _request(self, request_id=0):
+        request = make_ctx_request(request_id, self.PROMPT)
+        request.expect_snapshot_points = list(self.POINTS)
+        request.py_multimodal_data = None
+        request.py_mamba_periodic_snapshot_points = None
+        type(request).is_last_context_chunk = PropertyMock(
+            side_effect=lambda: request.context_chunk_size == request.context_remaining_length
+        )
+        return request
+
+    def test_single_context_admits_full_suffix_and_marks_checkpoints(self):
+        manager, scheduler = self._setup(max_num_tokens=self.PROMPT)
+        request = self._request()
+
+        output = scheduler.schedule_request([request], set())
+
+        assert output.context_requests == [request]
+        assert request.context_chunk_size == self.PROMPT
+        assert request.py_mamba_periodic_snapshot_points == self.POINTS
+        manager.resize_context.assert_called_once_with(request, self.PROMPT)
+
+    @pytest.mark.parametrize(
+        "limit", ["budget", "context", "token_cap", "draft", "replay", "pregrown"]
+    )
+    def test_ineligible_suffix_keeps_normal_snapshot_boundary(self, limit):
+        manager, scheduler = self._setup()
+        request = self._request()
+        scheduler._periodic_snapshot_allowed = True
+        budget = self.PROMPT - 1 if limit == "budget" else 512
+        token_cap = self.PROMPT - 1 if limit == "token_cap" else None
+        if limit == "context":
+            scheduler.max_context_length = self.PROMPT - 1
+        elif limit == "draft":
+            request.py_draft_tokens = [17, 18, 19]
+        elif limit == "replay":
+            manager.context_replay_tokens.side_effect = lambda _request: 64
+        elif limit == "pregrown":
+            scheduler._swa_scratch_reuse = True
+            manager.kv_cache_map[request.py_request_id].capacity = self.POINTS[0]
+
+        action, cost, chunked = scheduler._try_schedule_context_chunked(
+            request, BudgetTracker(budget, 1), lambda _request: False, token_cap
+        )
+
+        assert action is ScheduleAction.SCHEDULED
+        assert chunked
+        assert request.context_chunk_size == self.POINTS[0]
+        assert request.py_mamba_periodic_snapshot_points is None
+        assert cost == self.POINTS[0] + (64 if limit == "replay" else 0)
+        manager.periodic_snapshot_points.assert_not_called()
+
+    @pytest.mark.parametrize("competitor", ["decode", "context"])
+    def test_competing_request_keeps_the_ordinary_batch(self, competitor):
+        manager, scheduler = self._setup(max_num_tokens=1024)
+        request = self._request()
+        other = make_gen_request(1) if competitor == "decode" else self._request(1)
+
+        output = scheduler.schedule_request([request, other], set())
+
+        assert request.context_chunk_size == self.POINTS[0]
+        assert request.py_mamba_periodic_snapshot_points is None
+        assert other in output.generation_requests + output.context_requests
+        manager.periodic_snapshot_points.assert_not_called()
+
+    @pytest.mark.parametrize("draft_accepts", [True, False])
+    def test_expansion_uses_paired_target_and_draft_admission(self, draft_accepts):
+        draft = make_kv_cache_manager(tokens_per_block=64)
+        draft.try_allocate_draft_context.side_effect = lambda _request, _tokens: draft_accepts
+        manager, scheduler = self._setup(draft_manager=draft)
+        request = self._request()
+        scheduler._periodic_snapshot_allowed = True
+
+        action, _, _ = scheduler._try_schedule_context_chunked(
+            request, BudgetTracker(512, 1), lambda _request: False
+        )
+
+        manager.resize_context.assert_called_once_with(request, self.PROMPT)
+        draft.try_allocate_draft_context.assert_called_once_with(request, self.PROMPT)
+        if draft_accepts:
+            assert action is ScheduleAction.SCHEDULED
+            assert request.py_mamba_periodic_snapshot_points == self.POINTS
+            manager.revert_allocate_context.assert_not_called()
+        else:
+            assert action is ScheduleAction.SKIP
+            assert request.py_mamba_periodic_snapshot_points is None
+            manager.revert_allocate_context.assert_called_once_with(request)
+
+    def test_retry_clears_mark_from_an_unexecuted_expansion(self):
+        manager, scheduler = self._setup()
+        request = self._request()
+        scheduler.schedule_request([request], set())
+        assert request.py_mamba_periodic_snapshot_points == self.POINTS
+        manager.resize_context.reset_mock()
+        manager.resize_context.side_effect = lambda _request, _tokens: False
+
+        action, _, _ = scheduler._try_schedule_context_chunked(
+            request, BudgetTracker(512, 1), lambda _request: False
+        )
+
+        assert action is ScheduleAction.SKIP
+        assert request.py_mamba_periodic_snapshot_points is None
+        manager.resize_context.assert_called_once_with(request, self.PROMPT)
 
 
 class TestInforwardMambaSnapshot:

@@ -1956,8 +1956,8 @@ class ModelLoader:
             HostMailboxAllReduce
         from tensorrt_llm._torch.distributed.ops import AllReduce
         pretrained = config.pretrained_config
-        hidden_size = getattr(getattr(pretrained, "text_config", None), "hidden_size",
-                              None) or pretrained.hidden_size
+        hidden_size = getattr(getattr(pretrained, "text_config", None),
+                              "hidden_size", None) or pretrained.hidden_size
         host_allreduce = HostMailboxAllReduce.create(self.mapping, host_config,
                                                      hidden_size)
         for module in model.modules():
@@ -2063,6 +2063,11 @@ class ModelLoader:
 
         from tensorrt_llm._torch import sm120_decode_gate
         sm120_decode_gate.validate(self.llm_args, self.mapping, config)
+        from tensorrt_llm._torch.modules.fla.periodic_snapshot import \
+            validate_periodic_snapshot_config
+        config.extra_attrs[
+            "gdn_periodic_checkpoints"] = validate_periodic_snapshot_config(
+                self.llm_args, self.mapping, config)
 
         if uses_mtp_head_checkpoint(self.spec_config):
             # `load_config_and_apply_defaults` already ran this, but against a

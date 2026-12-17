@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import itertools
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, cast
 
 import torch
 
@@ -22,13 +22,17 @@ from tensorrt_llm._torch.modules.mamba.replay_metadata import (
     build_replay_work_items,
     snapshot_gdn_mtp_replay_work_items,
 )
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._utils import prefer_pinned
 
 from .flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from .inforward_snapshot import InforwardSnapshotEntry
+from .periodic_snapshot import METADATA, PeriodicSnapshotBatch, PeriodicSnapshotEntry
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import GdnIterationContext
+
+    from .cache_manager import Qwen35HybridCacheManager
 
 
 class InforwardSnapshotSplit(NamedTuple):
@@ -80,6 +84,7 @@ class GDNMambaMetadata(Mamba2Metadata):
     # plans an in-forward snapshot split for the context requests, so warmup
     # captures the CUDA graphs of the split GDN prefill core.
     _warmup_inforward_split: bool = False
+    periodic_snapshot: PeriodicSnapshotBatch | None = None
 
     @classmethod
     @contextlib.contextmanager
@@ -164,6 +169,31 @@ class GDNMambaMetadata(Mamba2Metadata):
             )
 
         self.inforward_split = None
+        self.periodic_snapshot = None
+        periodic = getattr(kv_cache_manager, "periodic_snapshot_entry", None)
+        if isinstance(periodic, PeriodicSnapshotEntry):
+            gdn_manager = cast("Qwen35HybridCacheManager", kv_cache_manager)
+            if num_contexts != 1 or batch_size != 1 or request_ids is None:
+                raise RuntimeError("GDN intermediate checkpoint metadata requires one context")
+            if int(attn_metadata.seq_lens[0]) != periodic.end - periodic.start:
+                raise RuntimeError("GDN intermediate checkpoint token count changed")
+            if request_ids[0] != gdn_manager.periodic_snapshot_request_id:
+                raise RuntimeError("GDN intermediate checkpoint request changed")
+            lengths = [
+                b - a
+                for a, b in zip(
+                    (periodic.start, *periodic.points), (*periodic.points, periodic.end)
+                )
+            ]
+            host = torch.tensor(
+                [[0, length] for length in lengths], dtype=torch.long, pin_memory=prefer_pinned()
+            )
+            cu = torch.empty_like(host, device=self.state_indices.device)
+            device_copy.copy(METADATA, cu, host)
+            device_copy.flush()
+            self.periodic_snapshot = PeriodicSnapshotBatch(
+                periodic, tuple(cu.unbind(0)), gdn_manager.state_index(request_ids[0])
+            )
         plan = getattr(kv_cache_manager, "inforward_snapshot_plan", None)
         if (
             GDNMambaMetadata._warmup_inforward_split
@@ -193,6 +223,7 @@ class GDNMambaMetadata(Mamba2Metadata):
         # accepted tokens of the previous step.
         self.prefill_needs_state_reset = False
         self.state_reset_done = False
+        self.periodic_snapshot = None
         self.gdn_iteration_context = None
         super().prepare_steady_gen_step(attn_metadata)
         batch_size = attn_metadata.seq_lens.shape[0]

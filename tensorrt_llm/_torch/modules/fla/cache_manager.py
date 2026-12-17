@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import math
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, NamedTuple, Optional
 
@@ -50,10 +50,13 @@ from .cached_replay import (
 )
 from .gdn_metadata import GDNMambaMetadata
 from .inforward_snapshot import InforwardSnapshotHost, InforwardSnapshots
+from .periodic_snapshot import GDNPeriodicSnapshots
+from .periodic_snapshot_plan import PeriodicSnapshotEntry
 from .replay_region import REPLAY_STATE_REGION, GDNReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 
 MIN_REPLAY_HISTORY_SIZE = 16
@@ -1347,6 +1350,7 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
     # Whether the model's GDN layers can verify drafts with the GDN MTP replay
     # kernels (modules/mamba/gdn_mixer.py) instead of the cached replay.
     gdn_mtp_replay = False
+    _periodic_snapshots: GDNPeriodicSnapshots | None = None
 
     @override
     def __init__(
@@ -1375,6 +1379,10 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
         self._context_only = _is_disagg_context_server(pool_args.get("is_disagg", False))
         self._replay_region = None
         self._inforward_snapshots = InforwardSnapshots()
+        self._periodic_snapshots = GDNPeriodicSnapshots(
+            enabled=model_config is not None
+            and model_config.extra_attrs.get("gdn_periodic_checkpoints", False) is True
+        )
         pool_args.setdefault("conv_state_layout", "q_k_v")
         super().__init__(**pool_args)
 
@@ -1396,6 +1404,46 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
     def prepare_resources(self, scheduled_batch: ScheduledRequests) -> None:
         super().prepare_resources(scheduled_batch)
         self._plan_inforward_snapshots(scheduled_batch)
+        if self._periodic_snapshots is not None and self._periodic_snapshots.rows:
+            self._periodic_snapshots.plan_batch(self, scheduled_batch)
+
+    @property
+    def periodic_snapshot_rows(self) -> int:
+        return 0 if self._periodic_snapshots is None else self._periodic_snapshots.rows
+
+    @property
+    def periodic_snapshot_request_id(self) -> int | None:
+        return None if self._periodic_snapshots is None else self._periodic_snapshots.request_id
+
+    @property
+    def periodic_snapshot_entry(self) -> PeriodicSnapshotEntry | None:
+        return None if self._periodic_snapshots is None else self._periodic_snapshots.entry
+
+    @override
+    def periodic_snapshot_points(self, request: LlmRequest) -> tuple[int, ...] | None:
+        if self._periodic_snapshots is None:
+            return None
+        entry = self._periodic_snapshots.propose(self, request)
+        return None if entry is None else entry.points
+
+    def periodic_snapshot_stage_views(self, layer_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        assert self._periodic_snapshots is not None
+        return self._periodic_snapshots.stage_views(self.mamba_layer_offsets[layer_idx])
+
+    def mark_periodic_snapshot_layer_staged(self, layer_idx: int) -> None:
+        assert self._periodic_snapshots is not None
+        self._periodic_snapshots.mark_staged(self.mamba_layer_offsets[layer_idx])
+
+    @override
+    def update_forward_resources(
+        self, scheduled_batch: ScheduledRequests, *, wait_for_input_copy: Callable[[], None]
+    ) -> None:
+        if self.periodic_snapshot_entry is not None:
+            # Native commit can move pages while input preparation is copying their indices.
+            wait_for_input_copy()
+            assert self._periodic_snapshots is not None
+            self._periodic_snapshots.finish(self, scheduled_batch)
+        super().update_forward_resources(scheduled_batch, wait_for_input_copy=wait_for_input_copy)
 
     @override
     def _initialize_spec_state(self) -> GDNIntermediateState | GDNReplayState:
@@ -1460,6 +1508,8 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
             )
         super()._setup_model_state()
         self._setup_inforward_snapshots()
+        if self._periodic_snapshots is not None:
+            self._periodic_snapshots.setup(self)
 
     @property
     def replay_layer_group_id(self) -> int | None:
@@ -1524,6 +1574,8 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
 
     @override
     def free_resources(self, request, pin_on_release: bool = False) -> None:
+        if self._periodic_snapshots is not None:
+            self._periodic_snapshots.cancel(self, request.py_request_id)
         if self._replay_region is not None:
             self._replay_region.release(request.py_request_id)
         super().free_resources(request, pin_on_release)
@@ -1533,6 +1585,8 @@ class Qwen35HybridCacheManager(InforwardSnapshotHost, MambaHybridCacheManagerV2)
         if self._replay_region is not None:
             self._replay_region.shutdown()
         self._inforward_snapshots.shutdown()
+        if self._periodic_snapshots is not None:
+            self._periodic_snapshots.shutdown()
         super().shutdown()
 
     @classmethod

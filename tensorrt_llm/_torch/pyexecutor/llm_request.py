@@ -1205,6 +1205,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # In-forward Mamba snapshot point P the scheduler let this context
         # chunk run past (the GDN cache manager consumes it).
         self.py_mamba_inforward_snapshot_point: Optional[int] = None
+        # Absolute interior checkpoint depths of a merged context chunk.
+        self.py_mamba_periodic_snapshot_points: tuple[int, ...] | None = None
         # Whether the first GEN step of a generation-only request was streamed.
         self.py_gen_first_emitted = False
         # KVCacheV2Scheduler context ordering: the scheduler iteration the

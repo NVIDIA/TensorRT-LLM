@@ -276,6 +276,8 @@ class KVCacheV2Scheduler(RequestScheduler):
     _oop_gate_enabled = False
     _oop_gate_iter = 0
 
+    _periodic_snapshot_allowed: bool = False
+
     def __init__(
         self,
         max_batch_size: int,
@@ -1349,6 +1351,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         deferred_behind_contributor = False
         # Only context-only batches take Mamba snapshots inside the forward.
         self._inforward_snapshot_rows_left = 0 if scheduled_gen else self._inforward_snapshot_rows
+        # Do not reserve a pass for one prompt while other contexts or decoders wait.
+        self._periodic_snapshot_allowed = (
+            not scheduled_gen and not scheduled_encoder and len(pending_ctx) == 1
+        )
         first_chunk_contributors: dict = {}
         context_init_ids = (
             {
@@ -1371,9 +1377,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             pending_ctx, starved_ctx = (
                 sorted(
                     reqs,
-                    key=lambda r: not (
-                        r.state_value == self._context_init_state_value
-                        and self._pregrown_context_tokens(r) > 0
+                    key=lambda r: (
+                        not (
+                            r.state_value == self._context_init_state_value
+                            and self._pregrown_context_tokens(r) > 0
+                        )
                     ),
                 )
                 for reqs in (pending_ctx, starved_ctx)
@@ -2502,6 +2510,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         pre_prepare_context_remaining = req.context_remaining_length
         force_chunk = self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
         inforward_point = None
+        periodic_points = None
+        req.py_mamba_periodic_snapshot_points = None
         if self._inforward_snapshot_rows:
             # A mark from an earlier pass whose batch did not run this request
             # must not outlive that pass.
@@ -2582,7 +2592,28 @@ class KVCacheV2Scheduler(RequestScheduler):
             # With no remaining state to snapshot, avoid artificial boundaries.
             chunk_size = _get_forced_context_chunk_size(req)
             budget_context_remaining = context_remaining
-            if self._inforward_snapshot_rows_left > 0 and not has_recovery:
+            if (
+                self._periodic_snapshot_allowed
+                and type(self.kv_cache_manager.periodic_snapshot_rows) is int
+                and self.kv_cache_manager.periodic_snapshot_rows > 1
+                and budget.num_requests == 0
+                and not has_recovery
+                and self._pregrown_context_tokens(req) == 0
+                and get_draft_token_length(req) == 0
+                and self.cross_kv_cache_manager is None
+                and (remaining_budget is None or context_remaining <= remaining_budget)
+                and (
+                    self.max_context_length is None or context_remaining <= self.max_context_length
+                )
+            ):
+                periodic_points = self.kv_cache_manager.periodic_snapshot_points(req)
+                if periodic_points is not None:
+                    chunk_size = context_remaining
+            if (
+                periodic_points is None
+                and self._inforward_snapshot_rows_left > 0
+                and not has_recovery
+            ):
                 inforward_point = self._inforward_snapshot_point(req, chunk_size, remaining_budget)
                 if inforward_point is not None:
                     chunk_size = context_remaining
@@ -2696,6 +2727,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         if inforward_point is not None and req.context_chunk_size == context_remaining:
             req.py_mamba_inforward_snapshot_point = inforward_point
             self._inforward_snapshot_rows_left -= 1
+        if periodic_points is not None:
+            if req.context_chunk_size != context_remaining:
+                raise RuntimeError("Periodic checkpoint chunk changed during admission")
+            req.py_mamba_periodic_snapshot_points = periodic_points
 
         return ScheduleAction.SCHEDULED, chunk_tokens, chunking_flag
 

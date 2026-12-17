@@ -2572,6 +2572,13 @@ class KVCacheManagerV2(BaseResourceManager):
     # Staging rows per batch for recurrent-state snapshots taken inside the
     # forward (the GDN cache manager's in-forward snapshots); 0 = none.
     inforward_snapshot_rows: int = 0
+    # Bounded staging for checkpoints inside a context forward; 0 disables it.
+    periodic_snapshot_rows: int = 0
+
+    def periodic_snapshot_points(self, request: LlmRequest) -> tuple[int, ...] | None:
+        """Interior checkpoints if this request's remaining context can run together."""
+        return None
+
     # Block width of a drafter whose layers share this manager, else 0.
     _shared_draft_block_width: int = 0
     # Deferred KvCache closes of finished generation-only requests (enable_deferred_close);

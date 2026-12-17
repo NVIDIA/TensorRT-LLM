@@ -253,6 +253,62 @@ host_allreduce_config:
 
 Start the server as in [Launch the TensorRT LLM Server](#launch-the-tensorrt-llm-server), with `--config` pointing at this file. Drop any option from the file to turn it off; the remaining ones are independent of each other.
 
+### Experimental intermediate GDN checkpoints
+
+`TRTLLM_GDN_INTERMEDIATE_CHECKPOINTS=1` opts the built-in dense Qwen3.5/3.6-27B
+block-FP8 model into a bounded prefill experiment on SM120 TP4. Set the environment
+variable identically on every worker. Leave it unset for ordinary scheduling.
+This can be combined with the decode options above, with ordinary decoding or
+embedded linear MTP-3. Use KV cache manager V2 and eager prefill:
+
+```yaml
+modeling_v2: off
+max_num_tokens: 8192
+enable_chunked_prefill: true
+prefill_cuda_graph_backend: disabled
+kv_cache_config:
+  use_kv_cache_manager_v2: true
+  enable_block_reuse: true
+  mamba_ssm_cache_dtype: float32
+  mamba_state_config:
+    periodic_snapshot_interval: 832
+```
+
+Merge these values into the serving configuration above, preserving its other
+KV-cache settings. Do not set `torch_compile_config` or additional snapshot
+offsets. Keep FlashInfer GDN prefill enabled (the default;
+`TLLM_USE_FLASHINFER_GDN_PREFILL=1`). The interval must match the cache geometry of the selected model;
+832 is the value for this configuration, not a constant in the implementation.
+
+When exactly one context is waiting and no request is decoding, its entire
+uncached suffix may cross several periodic checkpoint boundaries in **one
+full-model forward**. The suffix must fit the remaining token budget, any
+scheduler context cap, and the staging allocation. For example, 7,753 new tokens
+with an 832-token interval require nine interior checkpoint rows plus terminal
+scratch. Other batches retain their ordinary chunking, including mixed
+prefill/decode, multiple waiting contexts, recovery, and actual draft input rows.
+The normal scheduler still allocates both target and draft KV capacity.
+
+Each GDN layer scans to a checkpoint, stores the recurrent state, and resumes
+from that stored dtype before scanning the next segment. Its raw convolution
+history is saved at the same boundary. Projections, attention, MLPs, and their
+collectives still process the larger forward; this is not a single CUDA kernel.
+After all local GDN layers finish, the cache manager publishes the checkpoints
+in order and restores the terminal live state. It waits for input page-table
+copies before publication and uses the ordinary execution stream and error path.
+
+Staging is allocated once, outside the KV pool quota, with at most 16 rows and
+512 MiB per rank, including terminal scratch. Initialization fails if the
+requested staging cannot be allocated. Disaggregation, connectors, alternative
+modeling implementations, prefill CUDA graphs and torch.compile are unsupported.
+Decode CUDA graphs remain independently configurable.
+
+This experiment has no validated end-to-end speedup or accuracy result yet.
+Larger GEMM and convolution shapes can change floating-point rounding even
+though the recurrent scan resumes through stored states. GPU checkpoint/resume,
+real TP4/MTP-3, and model-output/accuracy checks must pass before production use.
+Measure unprofiled serving latency separately from any Nsight capture.
+
 ### Unsupported configurations
 
 Each option is validated at startup. Enabling an option on a setup it does not support (a non-SM120 GPU for the BA kernel or the host-memory all-reduce, a tensor-parallel size other than 4 or a pipeline-parallel or context-parallel size other than 1, attention data parallelism or more than one node for the host-memory all-reduce, head sizes other than 128x128 for `replay_value_tile`, a checkpoint that is not a Qwen3.5/3.6 model with native FP8 block scales for `keep_fp8_qkvz`, a `host_allreduce_config.num_blocks` above the SM count, or an invalid draft vocabulary file or LM head) raises an error that names the option, instead of being ignored. Leave the options unset, which is the default, for every other model and GPU.
