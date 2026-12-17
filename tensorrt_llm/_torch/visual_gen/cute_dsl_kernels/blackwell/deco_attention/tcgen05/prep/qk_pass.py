@@ -49,7 +49,8 @@ Kernel body (qk_kernel): the setup of the CTA and one role per warp, each a func
       that range with its own copy of the tile iterator (_first_tile, _next_tile). Where q and k differ in length,
       the blocks past the shorter tensor hold a tile of the longer one alone.
     * With seq lengths, or lengths of k, the CTAs share the live tiles in the same order (_live_tiles,
-      _live_k_tiles), and the load warp stores zero block scales for the other tiles (_zero_scales).
+      _live_k_tiles). Paged NVFP4 also limits scale encoding to live tiles. For other paths the
+      load warp stores zero block scales for the remaining tiles (_zero_scales).
     * The state object holds what the roles share: the thread's warp and lane, the shared-memory and TMEM addresses,
       the tile range and the trace-time constants.
 
@@ -644,7 +645,11 @@ def _load_warp(st, ut_addrs, scales):
                 bh_prev = bh
                 _stage_basis(st, ut_addrs, bh, ucount)
         kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
-    if cutlass.const_expr(st.lens is not None or st.k_lens is not None):
+    # Paged NVFP4 encoding and attention both stop at the last live K tile.
+    if cutlass.const_expr(
+        (st.lens is not None or st.k_lens is not None)
+        and not (st.page_size and st.QK_DTYPE == "nvfp4")
+    ):
         _zero_scales(st, scales)
 
 
@@ -1342,10 +1347,10 @@ def _qk_body(
     * RANK: (r_q, r_k), the channels of the two compensation terms. ut_addrs: the global address of the basis U^T
       [B, H, directions, 128] of both terms, directions = eig_directions(RANK), or of two of them: the basis of the
       Q-residual term and that of the K-residual term.
-    * lens: None, or the addresses of the valid lengths (constants.Lens). The block scales of the tokens past the
-      length of their batch element are zero and stay out of the maxima. With seq lengths the CTAs share the live
-      tiles (_live_tiles); other lengths (kv_lens) bound each token (_key_live), and with lengths of k the CTAs share
-      the q tiles and the k tiles below the valid keys (_live_k_tiles).
+    * lens: None or addresses of valid lengths (constants.Lens). Invalid tokens of the final
+      live tile have zero scales and stay out of the maxima. With seq lengths the CTAs share
+      the live tiles (_live_tiles). Other lengths (kv_lens) bound each token (_key_live).
+      With lengths of k the CTAs share the q tiles and live k tiles (_live_k_tiles).
     * HEAD_GROUPS: the Q heads per head of k (_load_warp).
     * smoothing: None, or (records, rotation_t) for fused Q/K smoothing.
     """
