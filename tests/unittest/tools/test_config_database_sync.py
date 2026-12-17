@@ -287,6 +287,8 @@ class TestConfigDatabaseSync(unittest.TestCase):
             ("recipe_page", "docs/source/missing.md"),
             ("recipe_page", "docs/source/../../outside.md"),
             ("config_path", "/abs/example.yaml"),
+            ("recipe_page", "docs/source/../../README.md"),
+            ("config_path", str(REPO_ROOT / beam[0].config_path)),
         ):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 _module.CuratedRecipeList.model_validate([{**beam[0].model_dump(), key: value}])
