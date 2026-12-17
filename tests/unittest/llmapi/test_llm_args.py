@@ -2055,11 +2055,17 @@ class TestModelDefaults:
         assert llm_args.model_fields_set == before | {"enable_chunked_prefill"}
         assert "modeling_v2" not in llm_args.model_fields_set
 
-    def test_applied_defaults_leave_nested_fields_unset(self):
+    @pytest.mark.parametrize("as_object", [False, True], ids=["dict", "object"])
+    def test_applied_defaults_leave_nested_fields_unset(
+            self, as_object: bool) -> None:
         """Nested configs keep only the fields the user set or a default applied."""
+        kv_cache_config = (KvCacheConfig(
+            free_gpu_memory_fraction=0.5) if as_object else {
+                "free_gpu_memory_fraction": 0.5
+            })
         llm_args = TorchLlmArgs(
             model="/tmp/dummy_model",
-            kv_cache_config={"free_gpu_memory_fraction": 0.5},
+            kv_cache_config=kv_cache_config,
             sparse_attention_config={
                 "algorithm": "deepseek_v4",
                 "index_n_heads": 64,

@@ -221,7 +221,7 @@ not used to mark a feature as supported here.
 
 [^30]: The encoder TP and DP columns apply when `multimodal_config.encoder_data_parallel_size` is set. `No` means the model does not support the option. `Untested` marks integrated modes that still need a GPU check with multimodal requests. Qwen2.5-VL-7B, Qwen3-VL-8B, and Gemma4-E4B were checked with four images on TP4. Qwen2.5-VL checkpoint coverage used LLM attention DP off. Both two and four encoder replicas produced the same four greedy output tokens as the default. See [multimodal encoder parallelism](../features/parallel-strategy.md#multimodal-encoders) for configuration and restrictions.
 [^31]: Gemma4 vision shards weights within each replica. Gemma4 audio, Gemma4 Unified front ends, and the Hugging Face Qwen2-VL vision tower run replicated within a replica, including when the replica has multiple TP ranks.
-[^40]: `FLASHINFER` is the default attention backend and the only one this model accepts. Image requests need chunked prefill and KV cache block reuse off, so block reuse is off by default; a deployment that serves only text can turn it back on with `kv_cache_config.enable_block_reuse=True`.
+[^40]: `FLASHINFER` is the default attention backend and the only one this model accepts. For image requests, keep `enable_chunked_prefill=False` and KV cache block reuse disabled. For image benchmarks with `trtllm-bench throughput`, pass `--disable_chunked_context`. Block reuse is off by default, and text-only deployments can enable it with `kv_cache_config.enable_block_reuse=True`.
 
 Note:
 - L: Language
