@@ -4,7 +4,6 @@
 
 import asyncio
 import json
-import os
 import re
 import time
 import uuid
@@ -18,7 +17,6 @@ from typing import (Any, Callable, List, Literal, Optional, OrderedDict, Tuple,
 
 import anyio
 from fastapi.responses import StreamingResponse
-from jinja2.exceptions import TemplateError
 from openai.types.responses import (ResponseCompletedEvent,
                                     ResponseContentPartAddedEvent,
                                     ResponseContentPartDoneEvent,
@@ -52,7 +50,6 @@ from openai_harmony import (Author, Conversation, DeveloperContent,
                             StreamState, SystemContent, TextContent,
                             ToolDescription, load_harmony_encoding)
 from transformers import AutoProcessor, PretrainedConfig
-from transformers.utils.chat_template_utils import render_jinja_template
 
 from tensorrt_llm._utils import \
     get_steady_clock_now_in_seconds  # noqa: F401  (re-export)
@@ -62,8 +59,7 @@ from tensorrt_llm.inputs import PromptInputs, prompt_inputs
 from tensorrt_llm.inputs.chat_template_guard import \
     unreferenced_chat_template_kwargs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-from tensorrt_llm.inputs.utils import (rendered_hf_chat_template_source,
-                                       resolve_hf_chat_template)
+from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
 from tensorrt_llm.llmapi.llm import RequestOutput
@@ -74,9 +70,11 @@ from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase, TransformersTokenizer
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
     InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
@@ -95,8 +93,6 @@ from tensorrt_llm.serve.tool_parser.base_tool_parser import (
 from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.web_search import load_web_search_config
-from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
-from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
@@ -109,12 +105,6 @@ REASONING_EFFORT = {
     "medium": ReasoningEffort.MEDIUM,
     "low": ReasoningEffort.LOW,
 }
-
-# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
-# prompt handed to the model. Off by default: it prints whole
-# conversations, so it is a debugging aid rather than something to leave
-# enabled on a shared server.
-ENABLE_RESPONSES_DEBUG_MSG = os.environ.get("TRTLLM_RESPONSES_DEBUG") == "1"
 
 # The parameter a freeform custom tool is described with; see
 # _get_chat_completion_function_tools and _tool_call_output_item.
@@ -137,8 +127,12 @@ class StreamedItem:
     text: str = ""
 
 
+# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
+# prompt handed to the model. Off by default: it prints whole
+# conversations, so it is a debugging aid rather than something to leave
+# enabled on a shared server.
 def _responses_debug_log(msg):
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         logger.info(msg)
 
 
@@ -293,7 +287,7 @@ class ConversationHistoryStore:
         resp_id = resp.id
         _responses_debug_log(
             f"ConversationHistoryStore storing resp: {resp_id}")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             _responses_debug_log(f" -> resp_msgs:")
             for msg in resp_msgs:
                 _responses_debug_log(f" -> {msg}")
@@ -350,7 +344,7 @@ class ConversationHistoryStore:
             None
         """
         _responses_debug_log(f"ConversationHistoryStore storing msg:")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             for msg in msgs:
                 _responses_debug_log(f" -> {msg}")
 
@@ -602,7 +596,7 @@ def _construct_harmony_messages(
 
 def _render_for_completion(messages: list[Message]) -> list[int]:
     conversation = Conversation.from_messages(messages)
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log("Rendering conversation:")
         _responses_debug_log(conversation.to_json())
     token_ids = _get_encoding().render_conversation_for_completion(
@@ -901,73 +895,6 @@ def _tool_output_content(output):
     if isinstance(output, str):
         return output
     return str(output)
-
-
-def _render_developer_as_system(
-    messages: list[ChatCompletionMessageParam],
-    tokenizer: Optional[TokenizerBase],
-    processor: Optional[AutoProcessor],
-    tools: Optional[list[dict[str, Any]]],
-    chat_template: Optional[str] = None,
-) -> list[ChatCompletionMessageParam]:
-    """Render ``developer`` messages as ``system`` where the template lacks them.
-
-    A chat template that does not render a ``developer`` message (it has no
-    branch for the role, or rejects it) loses that message unless it is sent
-    as ``system``. The DeepSeek tokenizers render ``developer`` themselves.
-    """
-    if not any(message.get("role") == "developer" for message in messages):
-        return messages
-    if isinstance(tokenizer, (DeepseekV32Tokenizer, DeepseekV4Tokenizer)):
-        return messages
-    template = resolve_hf_chat_template(getattr(tokenizer, "tokenizer",
-                                                tokenizer),
-                                        processor,
-                                        chat_template=chat_template,
-                                        tools=tools)
-    if not isinstance(template, str) or _template_renders(
-            template, "developer"):
-        return messages
-    if not _template_renders(template, "system"):
-        # The probe cannot tell what the template does; leave the roles alone.
-        return messages
-    return [{
-        **message, "role": "system"
-    } if message.get("role") == "developer" else message
-            for message in messages]
-
-
-_ROLE_PROBE = "trtllm-chat-template-role-probe"
-_TEMPLATE_RENDERS_ROLE: dict[tuple[str, str], bool] = {}
-
-
-def _template_renders(template: str, role: str) -> bool:
-    """Whether ``template`` renders the content of a message with ``role``.
-
-    Decided by rendering one such message rather than by searching the source
-    for the role's name: a template may name a role only to reject it. A
-    template that raises renders nothing. Cached per template and role.
-    """
-    key = (template, role)
-    renders = _TEMPLATE_RENDERS_ROLE.get(key)
-    if renders is None:
-        conversation = [{
-            "role": role,
-            "content": _ROLE_PROBE
-        }, {
-            "role": "user",
-            "content": "hi"
-        }]
-        try:
-            rendered, _ = render_jinja_template(conversations=[conversation],
-                                                chat_template=template,
-                                                add_generation_prompt=True)
-            renders = _ROLE_PROBE in rendered[0]
-        except (TemplateError, TypeError, KeyError, IndexError, ValueError,
-                AttributeError):
-            renders = False
-        _TEMPLATE_RENDERS_ROLE[key] = renders
-    return renders
 
 
 def _response_output_item_to_chat_completion_message(
@@ -1574,6 +1501,7 @@ async def _render_input_tokens(
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, Optional[str]]:
     """Render the model input and template text for a Responses request."""
     messages = await _create_input_messages(
@@ -1598,10 +1526,11 @@ async def _render_input_tokens(
         render_resources.extension.serialize_tool(tool)
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
-    messages = _render_developer_as_system(messages, tokenizer, processor,
-                                           flat_tool_dicts, chat_template)
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
-        messages, model_config, multimodal_server_config)
+        messages,
+        model_config,
+        multimodal_server_config,
+        processor=media_processor)
     has_media = any(message.get("media") for message in conversation)
     # Resolved before the tool-form decision: the same source drives both
     # the native-vs-flattened choice and the reasoning-kwargs injection.
@@ -1721,6 +1650,7 @@ async def request_preprocess(
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
     input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, SamplingParams]:
     """Prepare prompt inputs and sampling parameters for a Responses request."""
     model_type = (None if use_harmony else
@@ -1739,7 +1669,7 @@ async def request_preprocess(
     prev_response_id = request.previous_response_id
 
     # TODO: better way to enable metrics
-    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+    if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
         sampling_params.return_perf_metrics = True
 
     prev_msgs = []
@@ -1776,6 +1706,7 @@ async def request_preprocess(
             tokenizer=tokenizer,
             model_config=model_config,
             processor=processor,
+            media_processor=media_processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
             input_processor=input_processor,
@@ -1799,7 +1730,7 @@ async def request_preprocess(
                             request, model_type=model_type),
                     ))
 
-    if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
+    if envs.TRTLLM_RESPONSES_DEBUG:  # decoding is not free; skip it otherwise
         if isinstance(input_tokens, dict):
             prompt_text = (input_tokens.get("prompt")
                            if "prompt" in input_tokens else _decode_tokens(
@@ -2223,7 +2154,7 @@ def _create_output_content_harmony(
     output_messages = _parse_output_tokens(final_res.outputs[0].token_ids)
     output_content = []
 
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log(f"output messages: {len(output_messages)}")
         for msg in output_messages:
             _responses_debug_log(f" -> {msg.to_json()}")
@@ -3054,6 +2985,7 @@ def _generate_streaming_event(
     if calls:
         yield from _close_open_item(streaming_events_helper)
 
+    call_fragments = None
     if incremental_calls:
         call_fragments = streaming_events_helper.tool_call_fragments(output_idx)
         _accumulate_tool_call_fragments(call_fragments, calls)
@@ -3457,7 +3389,7 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     name internal hosts.
     """
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
-        return f"{type(exc).__name__}: {exc}"
+        return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
     return type(exc).__name__
 
 
@@ -3497,6 +3429,7 @@ async def guard_responses_stream(
                 text = tail + chunk
                 delimiter, markers = _sse_delimiter_and_markers(text)
                 events_sent += text.count(delimiter) - tail.count(delimiter)
+                frame_rest = 0
                 if in_terminal_frame:
                     # A delimiter that ends the frame takes a byte of this chunk.
                     frame_rest = max(len(tail) - len(delimiter) + 1, 0)
@@ -3517,13 +3450,15 @@ async def guard_responses_stream(
             raise
         cause = classify_stream_termination(exc)
         logger.error("Responses stream terminated before completion "
-                     f"({cause}): {type(exc).__name__}: {exc}")
+                     f"({cause}): {type(exc).__name__}: "
+                     f"{sanitize_opaque_state_text(str(exc))}")
         try:
             frames = terminal_events(cause,
                                      describe_stream_termination(exc, cause),
                                      events_sent)
         except Exception as report_error:  # noqa: BLE001 - keep the original error
-            logger.error(f"Failed to build the terminal event: {report_error}")
+            logger.error("Failed to build the terminal event: "
+                         f"{sanitize_opaque_state_text(str(report_error))}")
             frames = []
         if frames and tail:
             delimiter, _ = _sse_delimiter_and_markers(tail)

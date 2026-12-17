@@ -574,6 +574,11 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         if reason is not None and request_carries_watermark(self._watermark_config, request):
             raise ValueError(reason)
 
+        # The worker selects tokens inside the forward, before a runner callback could
+        # edit the logits. The callback is a request field independent of SamplingConfig.
+        if getattr(request, "py_logits_post_processors", None):
+            raise ValueError(UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG)
+
         sampling_config = request.sampling_config
         if sampling_config is None:
             return
@@ -616,11 +621,10 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
         """Reject logits-side sampling features the one-model path cannot apply.
 
         TorchSampler implements min_length, bad_words, no_repeat_ngram_size,
-        embedding_bias, top_p_decay and logits post-processor callbacks by editing
-        the target logits before sampling. The one-model path applies embedding_bias and
-        bad_words inside the worker where the deploy supports it (``logit_edits_unsupported``
-        is None) and the request fits the per-slot tables; everything else is
-        rejected here instead of being silently dropped.
+        embedding_bias and top_p_decay by editing the target logits before sampling.
+        The one-model path applies embedding_bias and bad_words inside the worker
+        where the deployment supports it (``logit_edits_unsupported`` is None) and the
+        request fits the per-slot tables. Other unsupported edits are rejected here.
 
         Each check gates on a non-neutral value rather than on presence, since a
         frontend may forward a default explicitly.
@@ -641,11 +645,6 @@ class SpecSampler(Sampler[SampleStateSpec], AsyncWorkerMixin):
                 raise ValueError(reason)
         if getattr(request, "py_no_repeat_ngram_size", None):
             raise ValueError(UNSUPPORTED_NO_REPEAT_NGRAM_MSG)
-        # The one-model sampler never calls a request's logits post-processors, and a fused
-        # verify (e.g. the MiniMax-M3 shard verify) does not even gather the full logits, so
-        # the callback would be skipped silently.
-        if getattr(request, "py_logits_post_processors", None):
-            raise ValueError(UNSUPPORTED_LOGITS_POST_PROCESSOR_MSG)
         # Reuse the handler's own predicate so "active" cannot drift between paths.
         if top_p_decay_active(_request_get_sampling_params(request)):
             raise ValueError(UNSUPPORTED_TOP_P_DECAY_MSG)

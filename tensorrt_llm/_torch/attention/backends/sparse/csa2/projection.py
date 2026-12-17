@@ -37,8 +37,36 @@ from tensorrt_llm._torch.modules.mxfp8_swapab import (
 from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 
+from .sm103_support import is_sm103_device, sm103_op_supported
+
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.linear import Linear
+
+
+@triton.jit
+def _zero_mhc_unscaled_groups(Q, S, rows, groups: tl.constexpr):
+    # Invert the 128-row x 4-group scale swizzle. Skip payload traffic for ordinary tiles.
+    tile = tl.program_id(0)
+    i = tl.arange(0, 512)
+    row = tile // (groups // 4) * 128 + i // 16 + (i // 4 % 4) * 32
+    zero = (tl.load(S + tile * 512 + i) == 0) & (row < rows)
+    if tl.max(zero.to(tl.int32), 0) != 0:
+        group = row * groups + tile % (groups // 4) * 4 + i % 4
+        offsets = group[:, None] * 8 + tl.arange(0, 8)[None, :]
+        words = tl.load(Q + offsets, zero[:, None], other=0)
+        tl.store(Q + offsets, words & ~0x7F7F7F7F, zero[:, None])
+
+
+def finalize_mhc_prefill_mxfp8_(values: torch.Tensor, scales: torch.Tensor) -> None:
+    """Match FlashInfer's signed zero for UE8M0 code 0 on private mHC output.
+
+    ``values`` contains contiguous E4M3 [M, K] data. K must be a multiple of 128.
+    ``scales`` contains contiguous uint8 [ceil(M / 128) * K / 128 * 512] swizzled scale bytes.
+    The tiled mHC epilogue multiplies by 2**127 for that code, including tiny nonzero groups.
+    """
+    _zero_mhc_unscaled_groups[(scales.numel() // 512,)](
+        values.view(torch.int32), scales.view(torch.uint8), values.shape[0], values.shape[1] // 32
+    )
 
 
 def native_mxfp8_gemm(
@@ -149,7 +177,8 @@ def l2_touch(tensors: tuple[torch.Tensor, ...], sink: torch.Tensor, block: int =
         args += [tensor.view(torch.uint8).view(torch.int32), size // 4]
     while len(args) < 6:
         args += [sink, 0]
-    _l2_touch_kernel[(sink.numel(),)](*args, sink, block, num_warps=8)
+    a, a_words, b, b_words, c, c_words = args
+    _l2_touch_kernel[(sink.numel(),)](a, a_words, b, b_words, c, c_words, sink, block, num_warps=8)
 
 
 _PREFETCH_COMPILED = {}
@@ -284,14 +313,8 @@ def _rms_norm_mxfp8_kernel(
     tl.store(S + offset, tl.where(row < M, exponent, 0).to(tl.uint8), (blocks < N // 32) & quantize)
 
 
-@cache
-def _sm103_norm_quant_supported() -> bool:
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3):
-        return False
-    try:
-        return bool(torch.ops.trtllm.mhc_sm103_supported())
-    except (AttributeError, RuntimeError):
-        return False
+def _sm103_norm_quant_supported(device: torch.device) -> bool:
+    return is_sm103_device(device) and sm103_op_supported("mhc_sm103_supported", device)
 
 
 def fused_qnorm_mxfp8_swa_scatter(
@@ -321,7 +344,7 @@ def fused_qnorm_mxfp8_swa_scatter(
     Returns:
         ``(quantized_q, scales_q)`` MXFP8 pair when the SM103 kernel runs, else ``None``.
     """
-    if not _sm103_norm_quant_supported():
+    if not _sm103_norm_quant_supported(combined.device):
         return None
     rows, total_w = combined.shape
     if (
@@ -452,7 +475,7 @@ def rms_norm_mxfp8(
             and width == 1280
             and rows >= 1024
             and not prefetch
-            and _sm103_norm_quant_supported()
+            and _sm103_norm_quant_supported(x.device)
             and x.data_ptr() % 16 == 0
             and weight.data_ptr() % 16 == 0
             and x.stride(0) % 8 == 0
@@ -526,7 +549,7 @@ def mxfp8_quantize_rows(
             not prefetch
             and rows >= 128
             and (width >= 2048 or rows <= 4096)
-            and _sm103_norm_quant_supported()
+            and _sm103_norm_quant_supported(x.device)
             and x.data_ptr() % 32 == 0
             and (x.stride(0) * 2) % 32 == 0
         ):
@@ -590,17 +613,28 @@ def mxfp8_query_gemm(
     weight_scale: torch.Tensor,
     *,
     allowed_backends: tuple[str, ...] | None = None,
+    query_b: bool = False,
+    tune: bool | None = None,
 ) -> torch.Tensor:
-    """Consume fused activation quantization using the existing GEMM tactic cache."""
-    from tensorrt_llm._torch.custom_ops.mxfp8_gemm import MXFP8_DEFAULT_BACKENDS
+    """Consume fused activation quantization, with optional Q-B tuning control."""
+    from tensorrt_llm._torch.custom_ops import mxfp8_gemm
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import _choose_mxfp8_tactic
 
+    backends = mxfp8_gemm.MXFP8_DEFAULT_BACKENDS if allowed_backends is None else allowed_backends
+    if query_b:
+        runner = mxfp8_gemm.CSA2QbMXFP8GemmRunner(torch.bfloat16, backends)
+        inputs = [activation, scales, weight, weight_scale]
+        if tune is None and AutoTuner.get().is_tuning_mode:
+            tune = True
+        tactic = _choose_mxfp8_tactic(mxfp8_gemm.CSA2_QB_MXFP8_AUTOTUNED_OP, runner, inputs, tune)
+        return runner(inputs, tactic=tactic)
     return mxfp8_gemm_autotuned(
         activation,
         scales,
         weight,
         weight_scale,
         torch.bfloat16,
-        MXFP8_DEFAULT_BACKENDS if allowed_backends is None else allowed_backends,
+        backends,
     )
 
 
@@ -1911,21 +1945,31 @@ _DENSE_TILE, _DENSE_CLUSTER = (256, 256), (2, 2)
 _DENSE_N_MAJOR_MIN_BYTES = 128 << 20  # 128 MiB
 
 
-def _dense_schedule(rows: int, depth: int) -> tuple:
-    """Tile, cluster shape and M-major tile order of ``dense_mxfp8_gemm`` for ``[rows, depth]``."""
+_DENSE_OB_SCHEDULE = (_DENSE_TILE, (2, 1), True)
+
+
+def _sm103_ob_weight(device: torch.device, columns: int, depth: int) -> bool:
+    return (columns, depth) == (5120, 8192) and is_sm103_device(device)
+
+
+def _dense_schedule(device: torch.device, columns: int, depth: int, rows: int) -> tuple:
+    """Select the tile, cluster shape and M-major order for the dense MXFP8 projection."""
+    if 3584 < rows <= 3840 and _sm103_ob_weight(device, columns, depth):
+        return _DENSE_OB_SCHEDULE
     if rows * depth >= _DENSE_N_MAJOR_MIN_BYTES:
         return _DENSE_TILE, (2, 1), False
     return _DENSE_TILE, _DENSE_CLUSTER, True
 
 
-def _dense_key(device: torch.device, columns: int, depth: int, rows: int) -> tuple:
-    return ("dense", device.index, *_dense_schedule(rows, depth), columns, depth)
+def _dense_key(device: torch.device, columns: int, depth: int, schedule: tuple) -> tuple:
+    return ("dense", device.index, *schedule, columns, depth)
 
 
 def dense_mxfp8_gemm_compiled(device: torch.device, columns: int, depth: int, rows: int) -> bool:
     """Whether ``dense_mxfp8_gemm`` is compiled for ``rows`` rows and an ``[N, K]`` weight, so a
     graph capture can run it."""
-    return _dense_key(device, columns, depth, rows) in _COMPILED
+    schedule = _dense_schedule(device, columns, depth, rows)
+    return _dense_key(device, columns, depth, schedule) in _COMPILED
 
 
 def dense_mxfp8_gemm(
@@ -1970,8 +2014,8 @@ def dense_mxfp8_gemm(
         )
     ):
         raise ValueError("CSA2 dense MXFP8 GEMM got an unsupported input")
-    tile, cluster, raster_along_m = _dense_schedule(rows, depth)
-    key = _dense_key(activation.device, columns, depth, rows)
+    schedule = _dense_schedule(activation.device, columns, depth, rows)
+    key = _dense_key(activation.device, columns, depth, schedule)
     use_caller_out = (
         out is not None
         and out.shape == (rows, columns)
@@ -2003,22 +2047,31 @@ def dense_mxfp8_gemm(
             make_ptr(dtype, tensor.data_ptr(), cute.AddressSpace.gmem, assumed_align=16)
             for tensor, dtype in zip(tensors, dtypes)
         ]
-        # One group of the grouped O-A kernel is a plain [M, N] GEMM.
-        kernel = _kernel_type()(32, tile, cluster, raster_along_m=raster_along_m)
-        active = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
-        _COMPILED[key] = cute.compile(
-            kernel.wrapper_grouped,
-            rows_exec,
-            sf_rows // 128,
-            columns,
-            depth,
-            1,
-            *pointers,
-            cute.runtime.from_dlpack(alpha),
-            active,
-            cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
-            options="--opt-level 2 --enable-tvm-ffi",
-        )
+        # M is dynamic. Compile the short O-B schedule with the first eager O-B call.
+        schedules = [schedule]
+        if schedule != _DENSE_OB_SCHEDULE and _sm103_ob_weight(activation.device, columns, depth):
+            schedules.append(_DENSE_OB_SCHEDULE)
+        for candidate in schedules:
+            candidate_key = _dense_key(activation.device, columns, depth, candidate)
+            if candidate_key in _COMPILED:
+                continue
+            tile, cluster, raster_along_m = candidate
+            # One group of the grouped O-A kernel is a plain [M, N] GEMM.
+            kernel = _kernel_type()(32, tile, cluster, raster_along_m=raster_along_m)
+            active = cutlass.utils.HardwareInfo().get_max_active_clusters(cluster[0] * cluster[1])
+            _COMPILED[candidate_key] = cute.compile(
+                kernel.wrapper_grouped,
+                rows_exec,
+                sf_rows // 128,
+                columns,
+                depth,
+                1,
+                *pointers,
+                cute.runtime.from_dlpack(alpha),
+                active,
+                cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True),
+                options="--opt-level 2 --enable-tvm-ffi",
+            )
     _COMPILED[key](rows_exec, sf_rows // 128, *(tensor.data_ptr() for tensor in tensors), alpha)
     return output[:rows] if rows_exec != rows else output
 

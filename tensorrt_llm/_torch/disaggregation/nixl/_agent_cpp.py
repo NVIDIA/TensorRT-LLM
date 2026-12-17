@@ -373,7 +373,7 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         return self._cpp_agent.get_notified_sync_messages()
 
     @nvtx_range("BindingsNixlTransferAgent.submit_transfer_requests")
-    def submit_transfer_requests(self, request: TransferRequest) -> TransferStatus:
+    def submit_transfer_requests(self, request: TransferRequest) -> BindingsNixlTransferStatus:
         """Submit transfer requests and return status.
 
         request should be a C++ TransferRequest (from tensorrt_llm_transfer_agent_binding).

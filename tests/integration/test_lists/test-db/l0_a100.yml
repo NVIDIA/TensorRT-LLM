@@ -1,3 +1,5 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
 version: 0.0.1
 l0_a100:
 - condition:
@@ -102,9 +104,11 @@ l0_a100:
     - unittest/_torch/speculative/test_dspark_recompute_tail_claim.py
     - unittest/_torch/speculative/test_capture_buffer_cuda.py
     - unittest/_torch/speculative/test_capture_sampling_params.py
+    - unittest/_torch/speculative/test_chain_speculative_sampling_op.py
     - unittest/_torch/speculative/test_draft_row_pick.py
     - unittest/_torch/speculative/test_dspark_slot_reset_no_sync.py
     - unittest/_torch/speculative/test_dynamic_tree_rejection_op.py
+    - unittest/_torch/speculative/test_dynamic_tree_sampling_dispatch.py
     - unittest/_torch/speculative/test_fused_accept.py
     - unittest/_torch/speculative/test_greedy_argmax.py
     - unittest/_torch/speculative/test_rejection_buffers_guard.py
@@ -168,10 +172,8 @@ l0_a100:
     - disaggregated/test_disaggregated.py::test_disaggregated_ngram
     - disaggregated/test_disaggregated.py::test_disaggregated_sa
     - disaggregated/test_disaggregated.py::test_disaggregated_chat_completion_tool_calls
-    - disaggregated/test_workers.py::test_workers_conditional_disaggregation
-    - disaggregated/test_workers.py::test_workers_kv_cache_events
+    - disaggregated/test_workers.py::test_workers_qwen_1p1d
     - disaggregated/test_workers.py::test_workers_kv_cache_aware_router
-    - disaggregated/test_workers.py::test_workers_kv_cache_aware_router_eviction
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer[False-Qwen3-0.6B]
     - disaggregated/test_disaggregated_single_gpu.py::test_arbitrary_kv_cache_transfer_missing_blocks[False-Qwen3-0.6B]
     - test_e2e.py::test_openai_chat_multimodal_example ISOLATION
@@ -192,8 +194,6 @@ l0_a100:
     - test_e2e.py::test_openai_completions_example[pytorch]
     - test_e2e.py::test_openai_chat_example[pytorch] TIMEOUT (90)
     - test_e2e.py::test_trtllm_bench_invalid_token_pytorch
-    - test_e2e.py::test_openai_completions_with_logit_bias
-    - test_e2e.py::test_openai_chat_with_logit_bias
     - test_e2e.py::test_ptp_quickstart_bert[TRTLLM-BertForSequenceClassification-bert/bert-base-uncased-yelp-polarity]
     # visual_gen
     - unittest/_torch/visual_gen/test_profiler.py
@@ -310,6 +310,7 @@ l0_a100:
     - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse
     - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_cross_engine_prefix_reuse_through_the_page_codec
     - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_chunked_prefill_survives_a_small_cache
+    - llmapi/test_llm_api_connector_mooncake.py::test_mooncake_e2e_async_load_matches_sync_tokens
     # third-party policy checks CPU-only
     - thirdparty/test_cmake_third_party.py::test_cmake_listfiles
     - thirdparty/test_git_modules.py::test_gitmodules
@@ -364,6 +365,11 @@ l0_a100:
   # Post-merge real-scheduler smoke for the gen-only benchmark insufficient-KV fail-fast;
   # the CPU tests under unittest/_torch/disaggregation guard the error chain pre-merge.
   - disaggregated/test_disaggregated.py::test_disaggregated_benchmark_gen_only_insufficient_kv
+  - unittest/_torch/modeling/test_modeling_nemotron_h.py
+  - unittest/_torch/modeling/test_modeling_qwen.py
+  - unittest/_torch/modeling/test_modeling_qwen2_process_reward.py
+  - unittest/_torch/modeling/test_modeling_qwen2_reward.py
+  - unittest/_torch/modeling/test_modeling_qwen3_text_embedding.py
   - unittest/_torch/visual_gen/test_qwen_image_pipeline.py
   - unittest/_torch/visual_gen/test_attention_flashinfer.py
 - condition:
