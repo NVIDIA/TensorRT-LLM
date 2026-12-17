@@ -2468,16 +2468,19 @@ def _flag_nonfinite_rows(rows: torch.Tensor,
     return gathered.view(mapping.tp_size, -1).any(dim=0)
 
 
-def _publish_nonfinite_request_flags(outputs: dict,
-                                     row_flags: Optional[torch.Tensor],
-                                     spec_metadata: object,
-                                     num_contexts: Optional[int]) -> None:
+def _publish_nonfinite_request_flags(
+        outputs: dict,
+        row_flags: Optional[torch.Tensor],
+        spec_metadata: object,
+        num_contexts: Optional[int],
+        verified_width: Optional[int] = None) -> None:
     """Flag each request owning a flagged verify row as ``outputs[NONFINITE_REQUEST_FLAGS_KEY]``.
 
     ``row_flags`` is bool ``[R]`` from ``_nonfinite_row_flags``; the result is
     bool ``[B]``, one per output row. Rows come one per context request, then
     per generation request. A generation request owns its ``qo_indptr`` window
-    on a ragged step, else a uniform count (verify width or tree size). A step
+    on a ragged step, else a uniform count (verify width or tree size), of
+    which only the first ``verified_width`` rows count when given. A step
     whose rows match neither publishes nothing.
     """
     if row_flags is None or num_contexts is None:
@@ -2521,7 +2524,7 @@ def _publish_nonfinite_request_flags(outputs: dict,
             _skip_nonfinite_check(spec_metadata,
                                   "verify rows match no generation width")
             return
-        gen_flags = gen_row_flags.view(gens, -1).any(dim=1)
+        gen_flags = gen_row_flags.view(gens, -1)[:, :verified_width].any(dim=1)
     outputs[NONFINITE_REQUEST_FLAGS_KEY] = (gen_flags if num_contexts == 0 else
                                             torch.cat((row_flags[:num_contexts],
                                                        gen_flags)))
@@ -2845,9 +2848,16 @@ class SpecWorkerBase(nn.Module, ABC):
                 logits = gathered
             publish_target_logprobs(outputs, logits, spec_metadata,
                                     num_contexts)
-            _publish_nonfinite_request_flags(outputs, nonfinite, spec_metadata,
-                                             num_contexts)
+            if nonfinite is not None:
+                _publish_nonfinite_request_flags(
+                    outputs, nonfinite, spec_metadata, num_contexts,
+                    self._verified_rows_per_request(spec_metadata))
         return outputs
+
+    def _verified_rows_per_request(self,
+                                   spec_metadata: object) -> Optional[int]:
+        """How many leading rows of each generation request's window the verifier reads; None: all."""
+        return None
 
     @abstractmethod
     def _forward_impl(self, *args, **kwargs):

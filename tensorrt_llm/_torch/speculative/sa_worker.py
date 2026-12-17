@@ -38,6 +38,8 @@ from .suffix_automaton import SuffixAutomatonManager
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import SADecodingConfig
 
+    from ..model_config import ModelConfig
+
 
 @dataclass
 class SASpecMetadata(SpecMetadata):
@@ -111,8 +113,11 @@ class SAWorker(SpecWorkerBase):
     verifies_on_target_shard = True
 
     def __init__(
-        self, spec_config: "SADecodingConfig", model_config=None, mapping: Optional[Mapping] = None
-    ):
+        self,
+        spec_config: "SADecodingConfig",
+        model_config: Optional["ModelConfig"] = None,
+        mapping: Optional[Mapping] = None,
+    ) -> None:
         super().__init__()
         self.spec_config = spec_config
         # The TP group SpecWorkerBase.forward agrees on non-finite verify rows over.

@@ -36,6 +36,7 @@ from tensorrt_llm._torch.speculative.interface import (
     SpecMetadata,
     SpecWorkerBase,
 )
+from tensorrt_llm._torch.speculative.pard import PARDWorker
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 from tensorrt_llm.bindings import SamplingConfig
 from tensorrt_llm.llmapi.llm_args import LoadFormat
@@ -407,6 +408,9 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     draft_len = 3
     width = draft_len + 1
     requests = _requests(SamplingParams())
+    # Slots out of batch order: flags follow the batch, tokens the slot.
+    for request, slot in zip(requests, (2, 0, 1)):
+        request.py_seq_slot = slot
     for request in requests[1:]:
         request.py_draft_tokens = [7] * draft_len
     chunking = LlmRequest(
@@ -441,9 +445,11 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     if not peer:
         hidden[gather_ids[row], 2] = bad_value
     rows = NUM_REQUESTS + 1
-    # A flagged request's outputs come from non-finite rows: its accepted count is garbage too.
+    ragged = layout == "ragged"
+    # A flagged request's outputs come from non-finite rows. Its accepted count is valid here, so applying it
+    # would show; under ragged windows it is out of range, which the window check must not reject.
     lens = [1, 1, 2, 2]
-    if not exempt:
+    if not exempt and ragged:
         lens[bad + 1] = 0
     outputs = {
         "new_tokens": torch.full((rows, width), 9, dtype=torch.int32, device="cuda"),
@@ -451,7 +457,6 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
         "next_draft_tokens": torch.zeros((rows, draft_len), dtype=torch.int32, device="cuda"),
         "next_new_tokens": torch.zeros((rows, width), dtype=torch.int32, device="cuda"),
     }
-    ragged = layout == "ragged"
     if ragged:
         # The executed windows a ragged worker publishes, in output-row order.
         outputs["verify_lens"] = torch.tensor([1, 1, *windows], dtype=torch.int32, device="cuda")
@@ -508,7 +513,9 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     if bad_row == "finished":
         requests[bad].state = LlmRequestState.GENERATION_COMPLETE
     bad_prior_state = requests[bad].state
+    bad_prior_iter = requests[bad].py_decoding_iter
     # Under pipeline parallelism, a stage that did not sample updates from a pickled copy of the host tensors.
+    state.sampler_event.synchronize()
     state.host = pickle.loads(pickle.dumps(state.host))
     # A step with a flagged request never takes the native updater, which would apply every token.
     with patch.object(SpecSampler, "_update_requests_native", return_value=False) as native:
@@ -517,6 +524,8 @@ def test_speculative_decoding_stops_only_the_request_with_nonfinite_rows(
     assert state.nonfinite_requests == ([] if exempt else [requests[bad]])
     assert native.called == exempt
     assert requests[bad].state == bad_prior_state
+    if not exempt:
+        assert requests[bad].py_decoding_iter == bad_prior_iter
     assert [request.get_num_tokens(0) for request in requests] == [
         3 if i == bad and bad_row != "padding" and bad_row != "check_off" else 4 if i == 0 else 5
         for i in range(NUM_REQUESTS)
@@ -608,3 +617,43 @@ def test_nonfinite_flags_follow_the_step_layout(case: str) -> None:
     expected = {"identity": [False, True], "padded": [False, False], "context_only": [False, True]}
     published = outputs.get(NONFINITE_REQUEST_FLAGS_KEY)
     assert (None if published is None else published.tolist()) == expected.get(case)
+
+
+class _PardStep(PARDWorker):
+    """PARD with its step returning fixed outputs, so its verified-row count reaches ``SpecWorkerBase.forward``."""
+
+    def __init__(self, outputs: dict) -> None:
+        torch.nn.Module.__init__(self)
+        self.outputs = outputs
+
+    def _forward_impl(self, *args: object, **kwargs: object) -> dict:
+        return self.outputs
+
+
+@pytest.mark.parametrize("bad_row, flagged", [(2, True), (3, False)])
+def test_pard_flags_only_the_rows_it_verifies(bad_row: int, flagged: bool) -> None:
+    """PARD verifies the first K + 1 of each request's 2K rows, so its trailing mask rows fail no request."""
+    K = 2
+    hidden = torch.zeros(2 * K, 8, device="cuda")
+    hidden[bad_row, 0] = float("nan")
+    spec_metadata = SpecMetadata(
+        max_num_requests=1,
+        max_draft_len=K,
+        max_total_draft_tokens=K,
+        gather_ids=torch.arange(2 * K, device="cuda"),
+        runtime_draft_len=K,
+        runtime_tokens_per_gen_step=2 * K,
+    )
+    outputs = {
+        "new_tokens": torch.zeros((1, K + 1), dtype=torch.int32, device="cuda"),
+        "new_tokens_lens": torch.ones(1, dtype=torch.int32, device="cuda"),
+    }
+    attn_metadata = SimpleNamespace(
+        num_contexts=0, num_tokens=2 * K, has_spec_dec_saved_state=False
+    )
+
+    _PardStep(outputs)(
+        hidden_states=hidden, attn_metadata=attn_metadata, spec_metadata=spec_metadata
+    )
+
+    assert outputs[NONFINITE_REQUEST_FLAGS_KEY].tolist() == [flagged]
