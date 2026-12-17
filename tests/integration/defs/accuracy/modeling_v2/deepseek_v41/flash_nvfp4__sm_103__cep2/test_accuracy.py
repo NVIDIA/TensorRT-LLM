@@ -84,7 +84,7 @@ def _check_split_long_context(llm: LLM) -> None:
 
 
 class TestModelingV2DeepseekV41FlashNvfp4Sm103Cep2(_DeepseekV41Gate):
-    """DeepSeek-V4.1-Flash-NVFP4 / sm_103 / cep2: TP2-scheduled attention CP + MoE EP2 (ctx role)."""
+    """deepseek-v4.1-flash-nvfp4 / sm_103 / cep2: TP2-scheduled attention CP + MoE EP2 (ctx role)."""
 
     @skip_not_sm103
     @pytest.mark.skip_less_device(2)
