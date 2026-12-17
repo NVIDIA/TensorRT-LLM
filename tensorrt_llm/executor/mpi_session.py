@@ -342,13 +342,37 @@ class MpiSession(abc.ABC):
         return lock
 
     def _shutdown_owned_executor(self, resource, wait: bool) -> None:
-        resource.shutdown(wait=False)
         if wait and not self._is_abandoned():
-            self._run_interruptible_join(lambda: resource.shutdown(wait=True))
+            claim_lock = threading.Lock()
+            claimed = False
 
-    def _run_interruptible_join(self, fn: Callable[[], None]) -> None:
-        if self._is_abandoned():
+            def _claim() -> bool:
+                nonlocal claimed
+                with claim_lock:
+                    if claimed:
+                        return False
+                    claimed = True
+                    return True
+
+            def _join() -> None:
+                if _claim():
+                    resource.shutdown(wait=True)
+
+            try:
+                if self._run_interruptible_join(_join):
+                    return
+            except BaseException:
+                if _claim():
+                    resource.shutdown(wait=False)
+                raise
+            if _claim():
+                resource.shutdown(wait=False)
             return
+        resource.shutdown(wait=False)
+
+    def _run_interruptible_join(self, fn: Callable[[], None]) -> bool:
+        if self._is_abandoned():
+            return False
         cond = self._get_abandon_cond()
         finished = False
         err_box: List[BaseException] = []
@@ -373,6 +397,7 @@ class MpiSession(abc.ABC):
             t.join()
             if err_box and not self._is_abandoned():
                 raise err_box[0]
+        return finished
 
     def _abort_on_timeout(self, fut: Future, timeout: float, reason=None):
         try:
