@@ -75,6 +75,9 @@ l0_cpu:
   # ModelExpress accuracy-canary guard (reference entries and worker argv, no GPUs):
   # catches a pruned reference before the post-merge canary does.
   - model_express/test_model_express_accuracy.py::test_mx_accuracy_cases_have_references
+  # Cross-host peer-write CI wrapper: one rank's failed device query is reported, not raised
+  # before the gather. The two-node test itself runs on the GB300 multi-node list.
+  - visual_gen/test_peer_write_multi_host.py::test_gather_query_reports_failing_rank
   - unittest/test_s3_output.py
   - unittest/test_mmmu_accuracy.py
   - unittest/test_multimodal_accuracy.py
@@ -365,6 +368,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_mxfp4__sm_120__tp4_moe_tp2_ep2/test_modeling_v2_step_keywords.py
   # DeepSeek-V4.1-Flash dep (8 and 32 ranks) MegaMoE build-time decisions (slots, ladder, placement, refusals): synthetic engine configs.
   - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__dep/test_modeling_v2_dep_megamoe_config.py
+  - unittest/_torch/modeling_v2/models/deepseek_v41/flash_nvfp4__sm_103__cep2/test_cp_plan.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/engram/engram_table/test_modeling_v2_engram_node_share.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/ops/moe/test_modeling_v2_nvfp4_fc1_scale_fold.py
   - unittest/_torch/modeling_v2/models/deepseek_v41/vision/test_modeling_v2_image_model.py
