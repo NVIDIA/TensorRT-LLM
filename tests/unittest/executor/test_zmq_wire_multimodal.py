@@ -3139,9 +3139,9 @@ def test_strict_wire_unsupported_dtype_releases_native_cpu_exports(
             mrope_position_deltas_handle=res_deltas,
         ),
     )
-    with pytest.raises(StrictProtoWireError, match="Unsupported external tensor dtype"):
-        worker_publish_responses(worker, [rsp], mode="strict")
-    assert pub_queue.sent == []
+    assert worker_publish_responses(worker, [rsp], mode="strict")
+    (rejected,) = proxy_decode_raw_frame(pub_queue.sent[0], pub_queue.hmac_key)
+    assert "Unsupported external tensor dtype" in rejected.error_msg
     assert {h["storage_handle"] for h in released} == {
         res_embed["storage_handle"],
         res_ids["storage_handle"],
@@ -3166,6 +3166,7 @@ def test_release_external_tensor_handle_retains_safety_checks_without_wire_dtype
         "dtype": non_wire_dtype,
         "tensor_size": [2, 2],
         "tensor_stride": [2, 1],
+        "tensor_offset": 0,
         "storage_size_bytes": 4 * itemsize,
         "expires_at_unix_ms": 1,
     }
