@@ -536,9 +536,20 @@ def test_visualgen_ops_select_only_importing_families(module):
     assert catalog_consumers <= selected
     # A pytest node ID selects a case from the same registered consumer file.
     selected_files = {path.partition("::")[0] for path in selected}
+    # A catalog change also selects the dependency check of every family that has one.
+    models = REPO_ROOT / "tests/unittest/_torch/visual_gen/modeling_v2/models"
+    dependency_checks = (
+        {
+            path.relative_to(REPO_ROOT / "tests").as_posix()
+            for path in models.glob("*/test_dependencies.py")
+        }
+        if scope.startswith("catalog/")
+        else set()
+    )
+    assert dependency_checks <= selected_files
     assert all(
         path == unit or path.startswith((unit + "/", "visual_gen/modeling_v2/minimax_h3/"))
-        for path in selected_files - catalog_consumers - {contracts}
+        for path in selected_files - catalog_consumers - dependency_checks - {contracts}
     )
 
 
@@ -653,6 +664,43 @@ def test_shared_llm_provider_adds_vg_tests_and_remains_in_coverage_residual(
         "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py",
     } <= selected
     assert unit + unrelated not in selected
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        # Register torch.ops.trtllm.fused_moe and bf16_moe_runner: no Python import edge.
+        "custom_ops/torch_custom_ops.py",
+        "custom_ops/trtllm_gen_custom_ops.py",
+        # V1 MoE modules that the trtllm-gen MoE path imports.
+        "moe/fused_moe/quantization.py",
+        "moe/fused_moe/routing.py",
+        # Defines the row permutations that quantization.py re-exports.
+        "moe/core/trtllm_gen/row_permutation.py",
+    ],
+)
+def test_praxis_moe_provider_adds_praxis_tests_and_remains_in_coverage_residual(path):
+    path = f"tensorrt_llm/_torch/{path}"
+    index = YAMLIndex.load(REPO_ROOT / "tests/integration/test_lists/test-db")
+    stages = parse_stages_from_groovy(REPO_ROOT / "jenkins/L0_Test.groovy")
+    selector = Selector(stages)
+    pr = PRInputs([path], {})
+    result = selector.run(pr, [VisualGenRule(index, stages, REPO_ROOT)])
+    assert result.scope is None
+    assert coverage_preflight(pr, selector.pairs, selector.handled) == ([path], "")
+    assert len(selector.pairs) == 1
+    rule_result = selector.pairs[0][1]
+    selected = {entry for block in rule_result.block_filters.values() for entry in block}
+    unit = "unittest/_torch/visual_gen/modeling_v2/models/praxis/"
+    quality = "visual_gen/modeling_v2/praxis/praxis1/"
+    assert {
+        unit + "ops/test_moe_kernels.py",
+        unit + "components/test_kernel_paths.py",
+        quality + "test_smoke.py::test_policy_calls",
+        quality + "test_serve.py::test_videos_sync",
+        "unittest/_torch/modeling_v2/test_modeling_v2_contracts.py",
+    } <= selected
+    assert unit + "ops/test_window_attention.py" not in selected
 
 
 @pytest.mark.parametrize(

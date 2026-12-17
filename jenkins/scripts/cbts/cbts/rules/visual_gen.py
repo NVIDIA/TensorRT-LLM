@@ -87,7 +87,13 @@ _LOW_M_RUNNER_SOURCES = {
     "tensorrt_llm/_torch/kernels/blackwell/low_m_mma_gemm.py",
 }
 _BLACKWELL_UTILS = "tensorrt_llm/_torch/kernels/blackwell/utils.py"
-_SHARED_PROVIDERS = (_PRIMS_PACKAGE, _SAGE_PACKAGE, _LOW_M_RUNNER)
+# The V1 MoE modules Praxis-1's trtllm-gen MoE imports: the expert weight layout and the routing type.
+_MOE_QUANTIZATION = "tensorrt_llm._torch.moe.fused_moe.quantization"
+_MOE_ROUTING = "tensorrt_llm._torch.moe.fused_moe.routing"
+_MOE_MODULES = (_MOE_QUANTIZATION, _MOE_ROUTING)
+# Defines the trtllm-gen row permutations that the MoE quantization module re-exports.
+_MOE_ROW_PERMUTATION = "tensorrt_llm/_torch/moe/core/trtllm_gen/row_permutation.py"
+_SHARED_PROVIDERS = (_PRIMS_PACKAGE, _SAGE_PACKAGE, _LOW_M_RUNNER, *_MOE_MODULES)
 _SHARED_VG_KERNELS = "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/"
 _SOL_PREDICTOR_KERNEL = "tensorrt_llm/_torch/visual_gen/attention/backends/sparse/sol/kernels.py"
 _H3_GEMM_PROVIDERS = frozenset(
@@ -111,6 +117,12 @@ _H3_QUANTIZED_GEMM_PROVIDERS = frozenset(
         "tensorrt_llm/quantization/utils/fp8_utils.py",
     }
 )
+# The files that register the MoE runners Praxis-1 calls through torch.ops, and the family modules
+# that call them: trtllm::fused_moe (CUTLASS, SM120) and trtllm::bf16_moe_runner (trtllm-gen, SM100).
+_PRAXIS_MOE_RUNNERS = {
+    "tensorrt_llm/_torch/custom_ops/torch_custom_ops.py": "praxis.ops.moe_cutlass",
+    "tensorrt_llm/_torch/custom_ops/trtllm_gen_custom_ops.py": "praxis.ops.moe_trtllm_gen",
+}
 _SCHEMA_TEST_TARGET = "unittest/llmapi/test_trtllm_serve_config_schemas.py"
 # VisualGen native libraries build with the Modeling V2 CMake helpers and export map.
 _SHARED_NATIVE_BUILD = frozenset(
@@ -211,7 +223,27 @@ def _external_provider(path: str) -> Optional[str]:
         return _SAGE_PACKAGE
     if path in _LOW_M_RUNNER_SOURCES or path == _BLACKWELL_UTILS:
         return _LOW_M_RUNNER
+    if path == _MOE_ROW_PERMUTATION:
+        return _MOE_QUANTIZATION
+    for module in _MOE_MODULES:
+        if path == module.replace(".", "/") + ".py":
+            return module
     return None
+
+
+def _native_op_callers(path: str) -> list[str]:
+    """Family modules, relative to ``models/``, that call a native op the file at `path` registers.
+
+    torch.ops dispatch carries no Python import edge from the caller to the registering file.
+    """
+    callers = []
+    if path in _H3_QUANTIZED_GEMM_PROVIDERS:
+        callers.append("minimax_h3.ops.quantized_gemm")
+    elif path in _H3_GEMM_PROVIDERS:
+        callers += ["minimax_h3.ops.cute_bf16_gemm", "minimax_h3.ops.quantized_gemm"]
+    if path in _PRAXIS_MOE_RUNNERS:
+        callers.append(_PRAXIS_MOE_RUNNERS[path])
+    return callers
 
 
 def _native_catalog_category(path: str) -> Optional[str]:
@@ -372,20 +404,16 @@ class VisualGenRule(Rule):
         shared: set[str] = set()
         for path in pr.changed_files:
             provider = _external_provider(path)
-            if path in _H3_GEMM_PROVIDERS or path in _H3_QUANTIZED_GEMM_PROVIDERS:
-                # torch.ops dispatch carries no Python import edge to the registered GEMM.
+            callers = _native_op_callers(path)
+            if callers:
                 shared.add(path)
-                h3 = self.families.get(_MODELS + "minimax_h3/")
-                if h3:
-                    ops = (
-                        ("quantized_gemm",)
-                        if path in _H3_QUANTIZED_GEMM_PROVIDERS
-                        else ("cute_bf16_gemm", "quantized_gemm")
-                    )
-                    for op in ops:
-                        selected |= h3.select(path, f"{h3.package}.ops.{op}")
-                else:
-                    all_vg = True
+                for caller in callers:
+                    family, _, module = caller.partition(".")
+                    scope = self.families.get(f"{_MODELS}{family}/")
+                    if scope:
+                        selected |= scope.select(path, f"{scope.package}.{module}")
+                    else:
+                        all_vg = True
             if path in _SHARED_NATIVE_BUILD:
                 claimed.add(path)
                 native = None if self.root is None else self._native_build_tests()
