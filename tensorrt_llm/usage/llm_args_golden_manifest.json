@@ -827,6 +827,11 @@
     {
       "capture_policy": "bool",
       "kind": "value",
+      "path": "kv_cache_config.enable_disagg_completion_reservation"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
       "path": "kv_cache_config.enable_kv_pool_rebalance"
     },
     {
@@ -1329,6 +1334,15 @@
     },
     {
       "allowed_values": [
+        "on",
+        "off"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.balance"
+    },
+    {
+      "allowed_values": [
         "per_layer_resident",
         "shared_banks"
       ],
@@ -1343,6 +1357,7 @@
     },
     {
       "allowed_values": [
+        "adaptive",
         "standard",
         "per_layer_dynamic"
       ],
@@ -1363,6 +1378,20 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "moe_config.load_balancer.planner"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "moe_config.load_balancer.rows_per_expert"
+    },
+    {
+      "allowed_values": [
+        "auto",
+        "off"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "moe_config.load_balancer.time_model"
     },
     {
       "capture_policy": "int",
@@ -1759,6 +1788,16 @@
       "capture_policy": "enum[CapacitySchedulerPolicy]",
       "kind": "categorical",
       "path": "scheduler_config.capacity_scheduler_policy"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.max_tokens_per_request"
+    },
+    {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "scheduler_config.context_chunk_cap.min_waiting_requests"
     },
     {
       "allowed_values": [
@@ -2164,6 +2203,19 @@
       "capture_policy": "float",
       "kind": "value",
       "path": "speculative_config.confidence_min_predicted_gain"
+    },
+    {
+      "allowed_values": [
+        "auto"
+      ],
+      "capture_policy": "literal",
+      "kind": "categorical",
+      "path": "speculative_config.context_kv_dtype"
+    },
+    {
+      "capture_policy": "bool",
+      "kind": "value",
+      "path": "speculative_config.context_kv_only"
     },
     {
       "capture_policy": "int|none",

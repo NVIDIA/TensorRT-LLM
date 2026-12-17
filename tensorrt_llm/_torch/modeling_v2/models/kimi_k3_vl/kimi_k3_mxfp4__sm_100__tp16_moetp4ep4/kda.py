@@ -76,14 +76,22 @@ _BREAK_LAYERS: "weakref.WeakValueDictionary[str, K3DecodeKDA]" = weakref.WeakVal
 def _core_inplace(hidden_states: torch.Tensor, layer_key: str, output: torch.Tensor) -> None:
     """The eager break of a breakable CUDA graph: the layer's core on the step's live attention metadata, into the
     graph-owned ``output``. Replays re-run it with the capture-time tensors and key, so the metadata, which changes
-    every step, is read from the engine's model attributes, never passed."""
+    every step, is read from the engine's model attributes, never passed.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     attrs = get_model_extra_attrs()
     assert attrs is not None and attrs.get("attention_metadata") is not None, (
         "a breakable CUDA graph's KDA break needs the engine's attention metadata in the model attributes"
     )
     layer = _BREAK_LAYERS.get(layer_key)
     assert layer is not None, f"no live Kimi K3 KDA layer {layer_key}"
-    layer._core(hidden_states, attrs["attention_metadata"](), output=output)
+    metadata = attrs["attention_metadata"]()
+    layer._core(hidden_states, metadata, output=output)
+    if metadata.num_tokens < output.shape[0]:
+        output[metadata.num_tokens :].zero_()
 
 
 class _ConvTaps(nn.Module):

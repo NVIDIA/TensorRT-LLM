@@ -44,7 +44,6 @@ from ..modules.bf16_draft_head import BF16DraftHead, build_bf16_draft_head
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor import device_copy, step_inputs
 from ..pyexecutor.device_copy import CopySite
-from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
 from ..pyexecutor.resource_manager import (ResourceManagerType,
                                            SpeculativeAcceptance,
                                            SpeculativeAcceptancePhase)
@@ -2595,6 +2594,10 @@ class SpecWorkerBase(nn.Module, ABC):
             handler.commit_speculative_states(num_accepted_tokens,
                                               state_indices, num_contexts)
 
+    def prepare_capture(self, draft_model: object,
+                        spec_metadata: SpecMetadata) -> None:
+        """Bind any drafter projection before the target captures this step's hidden states."""
+
     def prepare_managed_draft_cache(self, draft_model, spec_metadata,
                                     attn_metadata, resource_manager) -> None:
         """Runtime hook before each forward (eager, CUDA graph capture or replay) for a worker whose
@@ -3033,7 +3036,7 @@ class SpecWorkerBase(nn.Module, ABC):
             target_tokens = self._sample_tokens_for_batch(
                 sampled_logits, spec_metadata, num_contexts, batch_size)
 
-        accepted_tokens = torch.zeros((batch_size, 1),
+        accepted_tokens = torch.empty((batch_size, 1),
                                       dtype=torch.int,
                                       device=logits.device)
         accepted_tokens[:, 0] = target_tokens
@@ -3053,23 +3056,20 @@ class SpecWorkerBase(nn.Module, ABC):
                                    batch_size,
                                    has_drafts=False)
 
-        # Replay states verify every generation step, so its token is
-        # committed after sampling even without drafts.
-        kv_cache_manager = getattr(attn_metadata, "kv_cache_manager", None)
-        if (isinstance(kv_cache_manager, MambaHybridCacheManager)
-                and kv_cache_manager.commits_every_generation_step
-                and batch_size > num_contexts):
-            kv_cache_manager.update_mamba_states(
-                attn_metadata=attn_metadata,
-                num_accepted_tokens=num_accepted_tokens,
-                state_indices=attn_metadata.mamba_metadata.state_indices,
-            )
+        manager = attn_metadata.kv_cache_manager
+        if (batch_size > num_contexts and manager is not None
+                and manager.commits_every_generation_step):
+            self._commit_accepted_base_state(
+                SpeculativeAcceptance(attn_metadata=attn_metadata,
+                                      num_accepted_tokens=num_accepted_tokens,
+                                      num_contexts=num_contexts,
+                                      num_gens=batch_size - num_contexts))
 
         next_draft_tokens = torch.zeros((batch_size, 0),
                                         dtype=torch.int,
                                         device=logits.device)
 
-        next_new_tokens = torch.zeros((batch_size, 1),
+        next_new_tokens = torch.empty((batch_size, 1),
                                       dtype=torch.int,
                                       device=logits.device)
         next_new_tokens[:, 0] = target_tokens

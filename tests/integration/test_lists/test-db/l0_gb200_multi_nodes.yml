@@ -16,7 +16,8 @@ l0_gb200_multi_nodes:
       backend: pytorch
   tests:
   # DeepSeek-V4.1-Flash NVFP4 DEP8 (attention DP + EP8) with DSpark across two trays.
-  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-dp8] TIMEOUT (30)
+  # Allow 60 min for cold PrimTS CuTe-DSL JIT compilation + GSM8K evaluation on 2x4 GB200.
+  - accuracy/test_llm_api_pytorch.py::TestDeepSeekV41::test_gsm8k_dspark[nvfp4-dp8] TIMEOUT (60)
 - condition:
     ranges:
       # 2 nodes with each node has 4 GPUs

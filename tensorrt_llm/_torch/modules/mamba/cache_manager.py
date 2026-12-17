@@ -10,7 +10,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import torch
 
@@ -25,16 +25,21 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaStateLayout,
     _get_local_mamba_cache_layout,
     _is_disagg_context_server,
-    _mamba_effective_tp_size,
     _promote_intermediate_states,
+    _reset_mamba_seed_buffer,
+    _resolve_base_geometry_from_source,
     _stack_state_views,
+    allocate_mamba_seed_buffer,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    compute_deterministic_mamba_seed as compute_deterministic_mamba_seed,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
-from tensorrt_llm._utils import get_sm_version, prefer_pinned
+from tensorrt_llm._utils import get_sm_version
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
@@ -91,60 +96,6 @@ def _advance_replay_state(
         next_cache_buffer = torch.where(is_dummy_request, cache_buffer, next_cache_buffer)
     replay_metadata.prev_num_accepted_tokens[slots] = next_accepted
     replay_metadata.cache_buf_idx[slots] = next_cache_buffer
-
-
-_MAMBA_SSM_SEED_MASK = (1 << 62) - 1
-_MAMBA_SSM_UINT64_MASK = (1 << 64) - 1
-_MAMBA_SSM_SEED_BASE = 0x6A09E667F3BCC908
-_MAMBA_SSM_SEED_MIX_COUNTER = 0x2545F4914F6CDD1D
-_MAMBA_SSM_SEED_MIX_SLOT = 0x1B873593CC9E2D51
-_MAMBA_SSM_SEED_MIX_RANK = 0x9E3779B97F4A7C15
-
-
-def _splitmix64(value: int) -> int:
-    """Return the SplitMix64 finalizer for ``value``."""
-    value = (value + 0x9E3779B97F4A7C15) & _MAMBA_SSM_UINT64_MASK
-    value ^= value >> 30
-    value = (value * 0xBF58476D1CE4E5B9) & _MAMBA_SSM_UINT64_MASK
-    value ^= value >> 27
-    value = (value * 0x94D049BB133111EB) & _MAMBA_SSM_UINT64_MASK
-    value ^= value >> 31
-    return value & _MAMBA_SSM_UINT64_MASK
-
-
-def compute_deterministic_mamba_seed(counter: int, slot: int, rank_offset: int) -> int:
-    """Return a reproducible, nonzero int64 Philox seed."""
-    folded = (
-        _MAMBA_SSM_SEED_BASE
-        + counter * _MAMBA_SSM_SEED_MIX_COUNTER
-        + slot * _MAMBA_SSM_SEED_MIX_SLOT
-        + rank_offset * _MAMBA_SSM_SEED_MIX_RANK
-    ) & _MAMBA_SSM_UINT64_MASK
-    seed = _splitmix64(folded) & _MAMBA_SSM_SEED_MASK
-    return seed or 1
-
-
-def allocate_mamba_seed_buffer(
-    cache_size: int, rank_offset: int, device: torch.device
-) -> torch.Tensor:
-    """Allocate the graph-stable per-slot Philox seed buffer."""
-    seeds = [compute_deterministic_mamba_seed(0, slot, rank_offset) for slot in range(cache_size)]
-    return torch.tensor(seeds, dtype=torch.int64, device=device)
-
-
-def _reset_mamba_seed_buffer(
-    seed_buffer: torch.Tensor,
-    slots: torch.Tensor,
-    host_slots: list[int],
-    *,
-    counter: int,
-    rank_offset: int,
-) -> None:
-    """Refresh selected slots in the graph-stable int64 Philox buffer."""
-    seeds = [compute_deterministic_mamba_seed(counter, slot, rank_offset) for slot in host_slots]
-    seed_buffer[slots] = torch.tensor(seeds, dtype=torch.int64, pin_memory=prefer_pinned()).to(
-        seed_buffer.device, non_blocking=True
-    )
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -624,9 +575,13 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         if mamba_ssm_stochastic_rounding is None:
             if model_config is not None:
                 mamba_params = pool_args.get("mamba_params")
-                ssm_cache_dtype = (
-                    mamba_params.mamba_ssm_cache_dtype if mamba_params is not None else None
-                )
+                state_layout = pool_args.get("state_layout")
+                if mamba_params is not None:
+                    ssm_cache_dtype = mamba_params.mamba_ssm_cache_dtype
+                elif state_layout is not None:
+                    ssm_cache_dtype = state_layout.ssm_state_dtype
+                else:
+                    ssm_cache_dtype = None
                 # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
                 # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
                 # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
@@ -818,12 +773,14 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         )
 
     @classmethod
-    def _estimate_replay_bytes_per_slot(cls, model_config, mapping: Mapping, **kwargs) -> int:
+    def _estimate_replay_bytes_per_slot(
+        cls, model_config: ModelConfig, mapping: Mapping, **kwargs: Any
+    ) -> int:
         """Bytes of one replay slot across the local Mamba2 layers; 0 without replay."""
         spec_config = kwargs.get("spec_config")
         if spec_config is None:
             return 0
-        params, local_layers, _ = _get_local_mamba_cache_layout(
+        source, local_layers, _ = _get_local_mamba_cache_layout(
             model_config,
             mapping,
             spec_config=spec_config,
@@ -832,7 +789,10 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         )
         if not local_layers:
             return 0
-        ssm_cache_dtype = params.mamba_ssm_cache_dtype or params.dtype
+        geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="x_b_c")
+        if geometry.ssm_state_encoding is not None:
+            return 0
+        ssm_cache_dtype = geometry.ssm_state_dtype
         quant_config = getattr(model_config, "quant_config", None)
         stochastic_rounding = kwargs.get(
             "mamba_ssm_stochastic_rounding",
@@ -842,27 +802,16 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         use_replay, _ = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
         if not use_replay:
             return 0
-        tp_size = _mamba_effective_tp_size(mapping)
-        layer_ids = list(range(local_layers))
-        context = MambaStateLayout(
-            layer_mask=(True,) * local_layers,
-            pp_layers=tuple(layer_ids),
-            mamba_pp_layers=tuple(layer_ids),
-            mapping=mapping,
-            conv_state_shape=(),
-            ssm_state_shape=(params.num_heads // tp_size, params.head_dim, params.state_size),
-            conv_state_dtype=params.dtype,
-            ssm_state_dtype=ssm_cache_dtype,
-            n_groups_per_rank=params.n_groups // tp_size,
-            max_batch_size=0,
-            state_index_capacity=0,
-            slot_capacity=None,
+        context = geometry.to_estimation_layout(
+            local_layers,
+            mapping,
             spec_config=spec_config,
+            conv_state_layout="x_b_c",
         )
         state = ReplayHistory(spec_config.tokens_per_gen_step)
         return sum(
             dtype.itemsize * math.prod(shape)
-            for layer_id in layer_ids
+            for layer_id in context.mamba_pp_layers
             for dtype, shape in state.replay_layout(context, layer_id).values()
         )
 

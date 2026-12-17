@@ -191,6 +191,8 @@ def _multi_pg_logic(rank: int, world_size: int):
     # set_group_info must register both.
     pg_a = dist.new_group(ranks=list(range(world_size)))
     pg_b = dist.new_group(ranks=list(range(world_size)))
+    assert isinstance(pg_a, dist.ProcessGroup)
+    assert isinstance(pg_b, dist.ProcessGroup)
     assert pg_a.group_name != pg_b.group_name, "new_group should yield distinct names"
     pg_a_boxed = pg_a.boxed()
     pg_b_boxed = pg_b.boxed()

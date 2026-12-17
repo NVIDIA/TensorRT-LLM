@@ -26,12 +26,12 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
-from tensorrt_llm._torch.attention.backends.prims_ts._block_sparse.config import (
-    _validate_block_sparse_static_profile,
-)
 from tensorrt_llm._torch.attention.backends.prims_ts.sage import (
     SageAttentionConfig,
     SageAttentionParams,
+)
+from tensorrt_llm._torch.attention.backends.prims_ts.variants.block_sparse.config import (
+    validate_block_sparse_static_profile,
 )
 from tensorrt_llm._torch.attention.backends.sparse.params import BlockSparseForwardInputs
 from tensorrt_llm.logger import logger
@@ -99,7 +99,7 @@ class _BlockSparsePlanKey:
         # A dense plan has no route capacity.
         capacity = {"max_blocks_per_row": self.max_blocks_per_row} if self.use_block_sparse else {}
         try:
-            _validate_block_sparse_static_profile(
+            validate_block_sparse_static_profile(
                 batch_size=self.batch_size,
                 seq_len_q=self.seq_len_q,
                 seq_len_kv=self.kv_capacity,

@@ -81,6 +81,7 @@ from .config_utils import (is_decode_only, is_minimax_m3,
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .connectors.registry import uses_connector
 from .dwdp import DwdpManager, get_global_dwdp_manager
+from .engine.cuda_graph import decode_tokens_per_forward
 from .engine.runners.decoder.inputs import uses_full_generation_page_table
 from .guided_decoder import CapturableGuidedDecoder, GuidedDecoder
 from .hang_diagnostics import monitor_executor_initialization
@@ -126,7 +127,7 @@ def _validate_fp4_mla_chunk_unit(
             f"{chunk_unit_size}.")
 
 
-def _fp4_mla_block_reuse_blocker(pretrained_config, *,
+def _fp4_mla_block_reuse_blocker(model_config, *,
                                  enable_chunked_prefill: bool) -> Optional[str]:
     """Why FP4 MLA cannot reuse KV cache blocks, or ``None`` if it can.
 
@@ -139,8 +140,7 @@ def _fp4_mla_block_reuse_blocker(pretrained_config, *,
     reuse tied to chunked prefill, the only combination validated with
     their recurrent-state snapshots.
     """
-    if declares_recurrent_state(
-            pretrained_config) and not enable_chunked_prefill:
+    if declares_recurrent_state(model_config) and not enable_chunked_prefill:
         return ("hybrid linear-attention models reuse FP4 MLA cache blocks "
                 "only with chunked prefill; set enable_chunked_prefill=True")
     return None
@@ -1479,7 +1479,8 @@ def _create_py_executor(
             model_engine.attn_runtime_features.chunked_prefill = False
         if fp4_mla and kv_cache_config.enable_block_reuse:
             fp4_mla_reuse_blocker = _fp4_mla_block_reuse_blocker(
-                config, enable_chunked_prefill=enable_chunked_context)
+                model_engine.model.model_config,
+                enable_chunked_prefill=enable_chunked_context)
             if fp4_mla_reuse_blocker is not None:
                 logger.warning("Disabling KV cache block reuse for FP4 MLA: "
                                f"{fp4_mla_reuse_blocker}.")
@@ -1535,7 +1536,8 @@ def _create_py_executor(
     else:
         ctx_chunk_config = None
 
-    if kv_cache_config.enable_block_reuse and declares_recurrent_state(config):
+    if kv_cache_config.enable_block_reuse and declares_recurrent_state(
+            model_engine.model.model_config):
         # Snapshot boundaries come from expect_snapshot_points.  The unit is
         # only used to align chunks shortened by the scheduling budget.
         ctx_chunk_config = (ContextChunkingPolicy.FORCE_CHUNK, tokens_per_block)
@@ -1729,11 +1731,27 @@ def _create_py_executor(
             # ranks alike; this covers a caller that reached an executor
             # without the constructor, and a role it could not resolve. The KV
             # cache manager is built after this and reads the result.
-            if not kv_connector_manager.capacity_only:
-                mooncake_settings.apply_transferring_role_overrides(
-                    kv_cache_config)
+            mooncake_settings.apply_connector_overrides(kv_cache_config,
+                                                        kv_connector_manager)
     else:
         kv_connector_manager = None
+
+    # A load balancer that moves weights (adaptive EPLB moves the MoE slot
+    # planes into peer-mapped memory) does so before the KV cache is sized.
+    # Its decode shapes are the token rows of the decoder's graph keys.
+    if model_engine.moe_load_balancer is not None:
+        spec = model_engine.spec_config
+        schedule = spec.draft_len_schedule if spec is not None and spec.draft_len_schedule and \
+            spec.spec_dec_mode.support_dynamic_draft_len() else None
+        cutoff = spec.max_concurrency if spec is not None and \
+            not spec.spec_dec_mode.use_one_engine() else None
+        model_engine.moe_load_balancer.prepare_runtime(
+            model_engine.model,
+            decode_tokens=decode_tokens_per_forward(
+                model_engine.decode_graph_token_rows, model_engine.batch_size,
+                model_engine.max_num_tokens,
+                1 + model_engine.original_max_total_draft_tokens, schedule,
+                model_engine.max_beam_width, cutoff))
 
     resources = {}
     estimating_kv_cache = False
@@ -1748,8 +1766,7 @@ def _create_py_executor(
         f"[create_py_executor] Created execution_stream: {execution_stream}")
 
     is_disagg = is_disagg_enabled(cache_transceiver_config)
-    is_hybrid = declares_recurrent_state(
-        model_engine.model.model_config.pretrained_config)
+    is_hybrid = declares_recurrent_state(model_engine.model.model_config)
 
     if is_disagg and is_hybrid:
         # NOTE: TRTLLM_USE_PY_MAMBA is an agg-mode-only override and has
@@ -1951,9 +1968,9 @@ def _create_py_executor(
                 if reuse_kv_cache_manager:
                     if not kv_cache_creator.expand_managers(
                             resources, model_engine_max_seq_len):
-                        # In-place resize rejected the final quota (e.g. quota
-                        # below the estimation min_slots floor); fall back to
-                        # tearing down and rebuilding the final managers.
+                        # Expansion declined (for example GPU allocation
+                        # granularity mismatch) or a tier resize was rejected;
+                        # tear down and rebuild the final managers.
                         kv_cache_creator.teardown_managers(resources)
                         gc.collect()
                         torch.cuda.empty_cache()

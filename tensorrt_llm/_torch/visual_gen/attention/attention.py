@@ -183,9 +183,10 @@ class Attention(nn.Module):
                 key=(type(self).__name__, requested, backend_name),
             )
         elif is_cross_attention_layer and is_deco:
-            # DeCo-Attention attends one sequence to itself, so its cross-attention layers run on
-            # VANILLA. The module knows the kind of the layer; the backend only sees shapes, and
-            # a cross-attention call with as many queries as keys looks like one sequence to it.
+            # DeCo-Attention reads a key padding mask as the prefix of one sequence, so its
+            # cross-attention layers run on VANILLA. The module knows the kind of the layer; the
+            # backend only sees shapes, and a cross-attention call with as many queries as keys
+            # looks like one sequence to it.
             backend_name = "VANILLA"
         elif cudnn_fp8_fallback and cp_size > 1 and enable_sequence_parallel:
             # Attention2D and Ring merge partial results by LSE, which the trtllm-gen dense
@@ -294,6 +295,7 @@ class Attention(nn.Module):
                     force_dynamic_quantization=self.force_dynamic_quantization,
                     tensor_parallel_mode=TensorParallelMode.ROW if self.tp_size > 1 else None,
                     reduce_output=(self.tp_size > 1),
+                    enable_gemm_allreduce_fusion=not config.parallel.token_sharded_tp,
                     allreduce_strategy=self.allreduce_strategy,
                     override_tp_sharding=(self.local_q_dim_start, self.local_q_dim_end),
                 )

@@ -82,6 +82,7 @@ def test_response_metrics_are_deserialized_only_when_requested(
         assert wrapped is response
         deserialize.assert_not_called()
     else:
+        assert isinstance(wrapped, base_worker.ResponseWrapper)
         assert wrapped.request_perf_metrics is metrics
         deserialize.assert_called_once_with()
 
@@ -269,7 +270,7 @@ def test_cancelled_stream_keeps_cached_prompt_logprobs() -> None:
     generation_result = GenerationResult(
         generation_request, logprob_params=LogprobParams(prompt_logprobs=0))
     cached = [{11: "cached prompt logprob"}]
-    generation_result._cached_prompt_logprobs = cached
+    setattr(generation_result, "_cached_prompt_logprobs", cached)
     worker = SimpleNamespace(_results={7: generation_result})
     request = LlmRequest(request_id=1,
                          client_id=7,
@@ -448,37 +449,80 @@ def test_enqueue_request_wraps_lora_load_error():
         worker._enqueue_request(request)
 
 
-@pytest.mark.cpu_only
-def test_helix_v2_generation_budget_at_sequence_limit():
-    """A Helix prompt on KVCacheManagerV2 counts whole against max_seq_len."""
-    worker = object.__new__(BaseWorker)
-    worker.doing_shutdown = True
+@pytest.fixture
+def cp_worker(monkeypatch: pytest.MonkeyPatch) -> BaseWorker:
+    worker = BaseWorker()
+    monkeypatch.setattr(worker, "start", lambda: None)
+    worker.rank = 0
     worker._lora_manager = None
-    worker.max_seq_len = 1024
-    worker.mapping = Mapping(world_size=8,
-                             cp_size=8,
-                             cp_config={"cp_type": "HELIX"})
-    worker.engine = SimpleNamespace(
-        is_generation_model=True,
-        kv_cache_manager=Mock(spec=KVCacheManagerV2),
-        enqueue_request=Mock(return_value=1),
-    )
+    worker.max_seq_len = 16
+    worker.engine = Mock(is_generation_model=True)
+    worker.engine.enqueue_request.return_value = 1
+    worker.doing_shutdown = True
+    return worker
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cp_type,use_v2,prompt_len,max_tokens,expected",
+    [
+        ("HELIX", True, 15, 8, 1),
+        ("HELIX", True, 16, 1, 0),
+        ("HELIX", False, 30, 8, 1),
+        ("ULYSSES", False, 15, None, 1),
+        ("ULYSSES", True, 17, 1, 0),
+        ("ULYSSES", True, 10, 3, 3),
+    ],
+)
+def test_cp_generation_budget_at_sequence_limit(cp_worker: BaseWorker,
+                                                cp_type: str, use_v2: bool,
+                                                prompt_len: int,
+                                                max_tokens: int | None,
+                                                expected: int) -> None:
+    worker = cp_worker
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={"cp_type": cp_type})
+    worker.engine.kv_cache_manager = Mock(
+        spec=KVCacheManagerV2) if use_v2 else None
     request = GenerationRequest(
-        prompt_token_ids=[1] * 1024,
-        sampling_params=SamplingParams(max_tokens=1)).set_id(3)
+        prompt_token_ids=[1] * prompt_len,
+        sampling_params=SamplingParams(max_tokens=max_tokens))
+    if expected == 0:
+        with pytest.raises(RequestError) as error:
+            worker.submit(request)
+        assert str(error.value) == context_length_exceeded_message(
+            16, prompt_len)
+        worker.engine.enqueue_request.assert_not_called()
+        return
 
-    with pytest.raises(RequestError) as error:
-        worker._enqueue_request(request)
+    worker.submit(request)
+    admitted = worker.engine.enqueue_request.call_args.args[0]
+    assert admitted.max_tokens == expected
+    assert admitted.num_input_tokens == prompt_len
 
-    assert str(error.value) == context_length_exceeded_message(1024, 1024)
-    worker.engine.enqueue_request.assert_not_called()
 
-    request = GenerationRequest(
-        prompt_token_ids=[1] * 1023,
-        sampling_params=SamplingParams(max_tokens=8)).set_id(4)
-    assert worker._enqueue_request(request) == 1
-    worker.engine.enqueue_request.assert_called_once()
-    assert worker.engine.enqueue_request.call_args.args[0].max_tokens == 1
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("chunked,prompt_len", [(False, 8), (False, 9),
+                                                (True, 9)])
+def test_ulysses_prefill_budget(cp_worker: BaseWorker, chunked: bool,
+                                prompt_len: int) -> None:
+    """Every rank must fit the full prompt in one step unless prefill can split it."""
+    worker = cp_worker
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={"cp_type": "ULYSSES"})
+    worker.llm_args = SimpleNamespace(enable_chunked_prefill=chunked,
+                                      max_num_tokens=8)
+    request = GenerationRequest(prompt_token_ids=[1] * prompt_len,
+                                sampling_params=SamplingParams(max_tokens=1))
+    if prompt_len == 9 and not chunked:
+        with pytest.raises(RequestError, match=r"max_num_tokens \(8\)"):
+            worker.submit(request)
+        worker.engine.enqueue_request.assert_not_called()
+    else:
+        worker.submit(request)
+        worker.engine.enqueue_request.assert_called_once()
 
 
 def test_lora_request_does_not_probe_filesystem_on_init(tmp_path):
@@ -1270,6 +1314,85 @@ def test_worker_enqueues_serializable_python_input_envelope(
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("schedule_style",
+                         ["GENERATION_FIRST", "CONTEXT_FIRST"])
+def test_generation_first_rejects_generation_logits(
+        request_type: str, schedule_style: str) -> None:
+    # The auxiliary transfer carries no first-token logits, whatever the prompt.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2, return_generation_logits=True),
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=getattr(base_worker.DisaggScheduleStyle,
+                                   schedule_style)),
+    ).set_id(11)
+
+    if schedule_style == "GENERATION_FIRST":
+        with pytest.raises(RequestError, match="return_generation_logits"):
+            worker._enqueue_request(request)
+        assert not captured
+    else:
+        assert worker._enqueue_request(request) == 42
+
+
+@pytest.mark.cpu_only
+def test_generation_only_request_keeps_only_prompt_embeds_identity() -> None:
+    # A generation_first generation-only request carries the rows; the worker
+    # enqueues only their identity.
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, embeds = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    stub = _prompt_embeds_worker("float16")
+    captured = []
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.max_seq_len = 20
+    worker.llm_args = stub.llm_args
+    worker._cache_manager_keys_rows = stub._cache_manager_keys_rows
+    worker.engine = SimpleNamespace(
+        is_generation_model=True,
+        kv_cache_transceiver=object(),
+        model_engine=stub.engine.model_engine,
+        enqueue_request=lambda request: captured.append(request) or 42)
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=2),
+        prompt_embeds=embeds,
+        disaggregated_params=DisaggregatedParams(
+            request_type="generation_only",
+            first_gen_tokens=[4],
+            ctx_request_id=5,
+            disagg_request_id=5,
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST),
+    ).set_id(11)
+
+    assert worker._enqueue_request(request) == 42
+    enqueued = captured[0].inputs.prompt_embeds
+    assert enqueued.embeds is None
+    assert enqueued.digest == embeds.digest
+    assert enqueued.row_digests == embeds.row_digests
+    assert request.prompt_embeds.embeds is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 def test_first_postproc_params_carry_prompt_embeds_identity(
         request_type: str) -> None:
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -1387,8 +1510,8 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
                          [None, "CONTEXT_FIRST", "GENERATION_FIRST"])
 def test_prompt_embeds_disaggregated_deployment_checks(
         request_type: str, v2: bool, schedule_style: str | None) -> None:
-    # Both roles pass the full checks; the V1 transceiver cannot key blocks by rows,
-    # and with generation_first neither role can check the other's rows.
+    # Both roles pass the full checks under every schedule style; the V1
+    # transceiver cannot key blocks by rows.
     # The generation role holds only the identity of float32 rows for a float16 model.
     from tensorrt_llm.disaggregated_params import (DisaggregatedParams,
                                                    DisaggScheduleStyle)
@@ -1407,15 +1530,37 @@ def test_prompt_embeds_disaggregated_deployment_checks(
         ),
     )
     worker = _prompt_embeds_worker("float16", keys_rows=v2)
-    if schedule_style == "GENERATION_FIRST":
-        with pytest.raises(RequestError,
-                           match="schedule_style generation_first"):
-            BaseWorker._check_prompt_embeds(worker, request)
-    elif v2:
+    if v2:
         BaseWorker._check_prompt_embeds(worker, request)
     else:
         with pytest.raises(RequestError, match="use_kv_cache_manager_v2"):
             BaseWorker._check_prompt_embeds(worker, request)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
+@pytest.mark.parametrize("candidates", [
+    dict(n=2, top_k=4),
+    dict(n=1, best_of=2, top_k=4),
+    dict(n=2, use_beam_search=True),
+    dict(use_beam_search=True, beam_width_array=[1, 2])
+])
+def test_prompt_embeds_generation_first_rejects_candidates(
+        candidates: dict, request_type: str) -> None:
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
+
+    _, pe = build_prompt_embeds([1, 2, 3], torch.ones(3, 4))
+    request = GenerationRequest(
+        [1, 2, 3],
+        SamplingParams(max_tokens=1, **candidates),
+        prompt_embeds=pe,
+        disaggregated_params=DisaggregatedParams(
+            request_type=request_type,
+            schedule_style=base_worker.DisaggScheduleStyle.GENERATION_FIRST))
+    worker = _prompt_embeds_worker("float16", keys_rows=True)
+    with pytest.raises(RequestError, match="only n=1 and best_of=1"):
+        BaseWorker._check_prompt_embeds(worker, request)
 
 
 @pytest.mark.cpu_only

@@ -36,20 +36,25 @@ class FullCtxPlanBase:
         pdl: bool,
     ) -> None:
         """Build the pinned recipe with capacity-strided split scratch."""
-        from tensorrt_llm._torch.attention.backends.prims_ts import decode as tsdec
-        from tensorrt_llm._torch.attention.backends.prims_ts.kernels.fmha_decode.fmha_decode_config import (
+        from tensorrt_llm._torch.attention.backends.prims_ts.common.tensors import cutlass_dtype
+        from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode import (
+            launch as tsdec_launch,
+        )
+        from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.config import (
             get_max_active_clusters_for_cluster_size,
+        )
+        from tensorrt_llm._torch.attention.backends.prims_ts.variants.decode.kernel.selection import (
             make_decode_config,
         )
 
-        self._tsdec = tsdec
+        self._tsdec_launch = tsdec_launch
         self.qlen = qlen
         self.nreq = nreq
         self.max_kv_len = max_kv_len
         self.pdl = pdl
         self.recipe = dict(recipe)
         splits = int(self.recipe["splits"])
-        fp8 = tsdec._cutlass_dtype("float8_e4m3fn")
+        fp8 = cutlass_dtype("float8_e4m3fn")
         # PDL contract of the main kernel (prims_ts fmha_decode_kernel.py): every CTA acquires its producer
         # (griddepcontrol.wait) before any task reads q, lengths or tables, and triggers its dependents
         # (launch_dependents) only after its own tail: an active CTA after its last store and TMEM dealloc, an
@@ -68,7 +73,7 @@ class FullCtxPlanBase:
             q_dtype=fp8,
             k_dtype=fp8,
             v_dtype=fp8,
-            o_dtype=tsdec._cutlass_dtype("float16"),
+            o_dtype=cutlass_dtype("float16"),
             qkv_layout="pagedKv",
             num_tokens_per_page=self.GEOMETRY.page,
             storage_tokens_per_page=self.GEOMETRY.page,
@@ -83,7 +88,7 @@ class FullCtxPlanBase:
         check_layout(cfg, qlen, splits, heads_per_kv=self.GEOMETRY.heads_per_kv)
         with torch.cuda.device(device):
             max_active = get_max_active_clusters_for_cluster_size(1)
-        spec = tsdec._decode_launch_spec_from_config(
+        spec = tsdec_launch.decode_launch_spec_from_config(
             cfg,
             batch_size=nreq,
             num_qo_heads=self.GEOMETRY.heads,
@@ -92,7 +97,7 @@ class FullCtxPlanBase:
             seq_len_q=qlen,
             max_active_clusters=int(max_active),
         )
-        compile_spec = tsdec._make_decode_compile_spec(
+        compile_spec = tsdec_launch.make_decode_compile_spec(
             spec,
             device_index=device_index(device),
             num_qo_heads=self.GEOMETRY.heads,
@@ -108,15 +113,15 @@ class FullCtxPlanBase:
             kv_prefix_mode="dynamic",
             kv_lengths_mode="dynamic",
         )
-        self._main, self._primts_reducer = tsdec._get_compiled_decode(compile_spec)
-        layout = tsdec._make_decode_workspace_layout(
+        self._main, self._primts_reducer = tsdec_launch.get_compiled_decode(compile_spec)
+        layout = tsdec_launch.make_decode_workspace_layout(
             spec.scratch_shapes,
             torch.float16,
             use_separate_reduction_kernel=True,
             use_split_kv=True,
         )
         self._workspace_buffer = torch.empty(layout.total_bytes, device=device, dtype=torch.int8)
-        self.workspace = tsdec._bind_decode_workspace(self._workspace_buffer, layout)
+        self.workspace = tsdec_launch.bind_decode_workspace(self._workspace_buffer, layout)
         self.workspace.split_kv_counter.zero_()
         self.workspace.cu_seqlens_q.zero_()
         self.workspace.attention_sinks.zero_()
@@ -156,7 +161,7 @@ class FullCtxPlanBase:
         """Launch the pinned plan through PrimTS's runtime decode ABI."""
         # The kernel takes a compact query; a column view of the fused QKV projection is copied once.
         query = query.reshape(self.staging.shape).contiguous()
-        runtime = self._tsdec._prepare_decode_runtime_unchecked(
+        runtime = self._tsdec_launch.prepare_decode_runtime_unchecked(
             query,
             (key_pages, value_pages),
             None,
@@ -165,7 +170,7 @@ class FullCtxPlanBase:
             output_scale=1.0,
             out=self.staging,
         )
-        self._tsdec._launch_decode(
+        self._tsdec_launch.launch_decode(
             runtime,
             seq_lens_kv=sequence_lengths,
             qo_indptr=None,

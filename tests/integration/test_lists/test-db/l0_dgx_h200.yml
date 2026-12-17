@@ -103,6 +103,5 @@ l0_dgx_h200:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[pp4-mtp_nextn=0-attention_dp=False-cuda_graph=True-overlap_scheduler=False-torch_compile=True]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[pp4-mtp_nextn=0-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - unittest/llmapi/test_llm_kv_cache_events.py::test_llm_api_attention_dp_kv_events
-  - unittest/_torch/modeling/test_modeling_gpt_oss.py::test_gpt_oss_xqa_kernel_selection
   - llmapi/test_llm_examples.py::test_llmapi_example_distributed_tp2
   - unittest/llmapi/apps/_test_openai_multi_gpu.py -m "part0"

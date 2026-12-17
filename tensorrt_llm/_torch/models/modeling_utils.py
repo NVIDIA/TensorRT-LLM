@@ -43,6 +43,8 @@ from ._arch_index import (MODEL_ARCH_TO_MODULE, SPEC_MODE_TO_MODULE,
                           is_builtin_zoo_module)
 
 if TYPE_CHECKING:
+    from ...llmapi.llm_args import TorchLlmArgs
+    from ..modeling_v2._router_index import RecurrentStateDtypePolicy
     from ..recurrent_state_spec import RecurrentStateSpec
     # The checkpoints package imports this module, so import its loader base
     # classes for type checking only.
@@ -677,6 +679,14 @@ class DecoderModelForCausalLM(nn.Module,
     # The model-specific TorchLlmArgs fields this model implements; the loader
     # rejects a set one that is not listed.
     model_specific_llm_args: ClassVar[frozenset[str]] = frozenset()
+    # Set this flag when the model splits the sequence across Ulysses CP ranks.
+    # Ulysses does not prescribe the persistent KV cache layout. The default
+    # MHA/GQA cache manager assumes each rank stores the full sequence for
+    # its share of KV heads across TP x CP. For other layouts, a model can
+    # supply a compatible manager through ``RuntimeHooks.kv_cache_manager_cls``.
+    # Verify that KV estimation, allocation, and attention writes use the
+    # same layout on each rank.
+    supports_cp_ulysses: ClassVar[bool] = False
     # Opt in once ``forward`` computes the same output from ``inputs_embeds`` as
     # from ids and every layer that reads ids after the input embedding treats an
     # embedding row like an image row (``prompt_embeds_model_inputs``).
@@ -776,6 +786,7 @@ class DecoderModelForCausalLM(nn.Module,
         self.model = model
         self.pp_rank = config.mapping.pp_rank
         self.pp_size = config.mapping.pp_size
+        weight = None
         self.has_custom_lm_head = False
 
         # Quant config for lm_head (applies to both the attention-DP replicated
@@ -827,7 +838,7 @@ class DecoderModelForCausalLM(nn.Module,
                 output_dtype=config.lm_head_output_dtype,
             )
 
-            if self.has_custom_lm_head:
+            if weight is not None:
                 with torch.no_grad():
                     if config.mapping.tp_size > 1:
                         weight = split_matrix_tp(
@@ -947,6 +958,18 @@ class DecoderModelForCausalLM(nn.Module,
             pretrained_config: The loaded Hugging Face config.
         """
         return False
+
+    @staticmethod
+    def get_recurrent_state_dtype(
+            pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+            stochastic_rounding: bool) -> Optional[torch.dtype]:
+        """Choose or validate the SSM cache dtype during loading and plane construction.
+
+        Raise to reject a request. Returning None preserves an explicit
+        request and lets auto use checkpoint defaults. VLM wrappers forward
+        the request to the text model that declares their state.
+        """
+        return requested_dtype
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(
@@ -1447,6 +1470,62 @@ def resolve_model_class(pretrained_config: Any) -> Optional[type]:
     return get_registered_model_class(architectures[0])
 
 
+def _resolve_recurrent_state_dtype_provider(
+        pretrained_config: Any) -> "RecurrentStateDtypePolicy":
+    """Resolve the same callable for plane construction and cache invalidation."""
+    model_cls = resolve_model_class(pretrained_config)
+    default = DecoderModelForCausalLM.get_recurrent_state_dtype
+    policy = getattr(model_cls, "get_recurrent_state_dtype", default)
+    if policy is default:
+        from ..modeling_v2._router_index import get_recurrent_state_dtype_policy
+        return get_recurrent_state_dtype_policy(pretrained_config) or default
+    return policy
+
+
+def resolve_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool) -> Optional[torch.dtype]:
+    """Apply the registered model's cache policy, leaving None for the caller's auto fallback."""
+    policy = _resolve_recurrent_state_dtype_provider(pretrained_config)
+    return policy(pretrained_config, requested_dtype,
+                  stochastic_rounding) or requested_dtype
+
+
+def resolve_text_recurrent_state_dtype(
+        pretrained_config: Any,
+        requested_dtype: Optional[torch.dtype],
+        stochastic_rounding: bool,
+        *,
+        text_field: str = "text_config") -> Optional[torch.dtype]:
+    """Prefer the selected decoder's model dtype after both cache declarations."""
+    from ..pyexecutor.config_utils import (resolve_hf_torch_dtype,
+                                           resolve_ssm_cache_dtype)
+
+    text_config = getattr(pretrained_config, text_field, None)
+    if text_config is None:
+        return requested_dtype
+    dtype = resolve_recurrent_state_dtype(text_config, requested_dtype,
+                                          stochastic_rounding)
+    if dtype is not None:
+        return dtype
+    cache_dtype = resolve_ssm_cache_dtype(pretrained_config,
+                                          text_config=text_config)
+    return (cache_dtype or resolve_hf_torch_dtype(text_config)
+            or resolve_hf_torch_dtype(pretrained_config))
+
+
+def _resolve_recurrent_state_spec_provider(
+    pretrained_config: Any
+) -> Optional[Callable[..., Optional['RecurrentStateSpec']]]:
+    model_cls = resolve_model_class(pretrained_config)
+    if model_cls is not None:
+        return getattr(model_cls, 'get_recurrent_state_spec', None)
+
+    from ..modeling_v2._router_index import _get_recurrent_state_spec_provider
+
+    return _get_recurrent_state_spec_provider(pretrained_config)
+
+
 def resolve_recurrent_state_spec(
     pretrained_config: Any,
     *,
@@ -1458,26 +1537,98 @@ def resolve_recurrent_state_spec(
     family without a built-in model declares the state in its routing module.
     ``None`` means that neither source declares recurrent state.
     """
-    model_cls = resolve_model_class(pretrained_config)
-    if model_cls is None:
-        from tensorrt_llm._torch.modeling_v2 import \
-            modeling_v2_recurrent_state_spec
-        return modeling_v2_recurrent_state_spec(pretrained_config,
-                                                quant_config=quant_config)
-    get_spec = getattr(model_cls, 'get_recurrent_state_spec', None)
+    get_spec = _resolve_recurrent_state_spec_provider(pretrained_config)
     if get_spec is None:
         return None
     return get_spec(pretrained_config, quant_config=quant_config)
 
 
-def declares_recurrent_state(pretrained_config: Any) -> bool:
+def _resolve_model_config_recurrent_state_spec(
+    pretrained_config: Any,
+    quant_config: Optional[QuantConfig],
+    target: Optional[type],
+) -> Optional['RecurrentStateSpec']:
+    """Resolve ``RecurrentStateSpec`` for a config, preferring a target's own declaration.
+
+    Resolution order:
+    1. If ``target`` (e.g. ``model_config.modeling_v2_target``) declares a non-``None``
+       ``get_recurrent_state_spec``, that declaration wins.
+    2. Otherwise resolve from the architecture class registered for ``pretrained_config``.
+    3. If that base spec is non-``None`` and ``target`` defines
+       ``transform_recurrent_state_spec(spec, pretrained_config, *, quant_config=None)``,
+       apply it so a ``modeling_v2`` target can specialize plane storage without calling
+       Modeling V1 model code directly.
+    """
+    from ..recurrent_state_spec import RecurrentStateSpec
+
+    if isinstance(target, type):
+        target_get_spec = getattr(target, 'get_recurrent_state_spec', None)
+        if target_get_spec is not None:
+            spec = target_get_spec(pretrained_config, quant_config=quant_config)
+            if spec is not None:
+                if not isinstance(spec, RecurrentStateSpec):
+                    raise TypeError(
+                        "get_recurrent_state_spec must return RecurrentStateSpec or None"
+                    )
+                return spec
+    spec = resolve_recurrent_state_spec(pretrained_config,
+                                        quant_config=quant_config)
+    if spec is not None and isinstance(target, type):
+        transform = getattr(target, 'transform_recurrent_state_spec', None)
+        if transform is not None:
+            transformed = transform(spec,
+                                    pretrained_config,
+                                    quant_config=quant_config)
+            if transformed is not None:
+                if not isinstance(transformed, RecurrentStateSpec):
+                    raise TypeError(
+                        "transform_recurrent_state_spec must return RecurrentStateSpec or None"
+                    )
+                return transformed
+    return spec
+
+
+def get_model_config_recurrent_state_spec(
+    model_config: Any,
+    *,
+    quant_config: Optional[QuantConfig] = None,
+) -> Optional['RecurrentStateSpec']:
+    """Return the cached declaration from a ``ModelConfig``, or resolve from a stub."""
+    if isinstance(model_config, ModelConfig):
+        if quant_config is None or quant_config is model_config.quant_config:
+            return model_config.get_recurrent_state_spec()
+        return _resolve_model_config_recurrent_state_spec(
+            model_config.pretrained_config,
+            quant_config,
+            getattr(model_config, 'modeling_v2_target', None),
+        )
+    pretrained_config = getattr(model_config, 'pretrained_config', None)
+    if pretrained_config is None:
+        return None
+    resolved_quant = (quant_config if quant_config is not None else getattr(
+        model_config, 'quant_config', None))
+    return _resolve_model_config_recurrent_state_spec(
+        pretrained_config,
+        resolved_quant,
+        getattr(model_config, 'modeling_v2_target', None),
+    )
+
+
+def declares_recurrent_state(config: Any) -> bool:
     """Whether the model class of a config declares recurrent state.
 
-    True for every declaration :func:`resolve_recurrent_state_spec` returns,
-    including one without a recurrent layer. False when that class declares
-    no recurrent state, or when no class can be found.
+    Accepts a :class:`ModelConfig` (using its cached declaration resolved with
+    ``quant_config``), a lightweight config stand-in carrying
+    ``pretrained_config``, or a ``PretrainedConfig`` directly. True for every
+    declaration :func:`resolve_recurrent_state_spec` returns, including one
+    without a recurrent layer. False when that class declares no recurrent
+    state, or when no class can be found.
     """
-    return resolve_recurrent_state_spec(pretrained_config) is not None
+    if isinstance(config, ModelConfig):
+        return config.declares_recurrent_state()
+    if hasattr(config, 'pretrained_config'):
+        return get_model_config_recurrent_state_spec(config) is not None
+    return resolve_recurrent_state_spec(config) is not None
 
 
 def resolve_recurrent_kv_cache_manager_cls(

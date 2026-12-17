@@ -11,6 +11,8 @@ from tensorrt_llm._torch.modules.fla import gdn_metadata
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotEntry
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, DeviceCopier
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -106,6 +108,41 @@ def test_prepare_splits_the_planned_requests_for_in_forward_snapshots():
     assert split.gather.tolist() == [4, 1, 1]
     assert split.tail_tok.tolist() == [46, 47, 48, 49]
     assert split.conv_win.tolist() == [43, 44, 45]
+
+
+@pytest.mark.skipif(
+    not hasattr(torch.ops.trtllm, "step_inputs_scatter"), reason="requires the copy plan scatter op"
+)
+def test_retry_split_after_discard_restores_the_same_graph_buffers() -> None:
+    manager = _CacheManager({10: 4, 11: 1})
+    metadata = GDNMambaMetadata(max_batch_size=4, chunk_size=64)
+    manager.inforward_snapshot_plan = {
+        11: InforwardSnapshotEntry(row=0, point=26, num_before=26, num_after=4)
+    }
+    batch = _attn_metadata(manager, [20, 30], cached=[0, 8], num_decodes=0)
+    sites = {CopySite.RECURRENT_HAS_INITIAL_STATES, gdn_metadata.GdnCopySite.INFORWARD_SPLIT}
+    copier = DeviceCopier(CopyPlan(merge=sites), torch.device("cuda", torch.cuda.current_device()))
+
+    with device_copy.active(copier):
+        device_copy.begin()
+        metadata.prepare(batch)
+        cu = metadata.inforward_split.cu
+        assert copier.writes_pending(cu)
+        assert copier.writes_pending(metadata.has_initial_states)
+        device_copy.discard()
+
+        device_copy.begin()
+        metadata.prepare(batch)
+        device_copy.flush()
+        assert metadata.inforward_split.cu.data_ptr() == cu.data_ptr()
+        assert cu.tolist() == [0, 20, 46, 50]
+        assert metadata.has_initial_states[:2].tolist() == [False, True]
+
+        device_copy.begin()
+        metadata.prepare(_attn_metadata(manager, [14, 30], cached=[3, 0], num_decodes=0))
+        device_copy.flush()
+        assert cu.tolist() == [0, 14, 40, 44]
+        assert metadata.has_initial_states[:2].tolist() == [True, False]
 
 
 def test_warmup_split_reaches_prepare_from_any_resolved_class():
