@@ -31,8 +31,8 @@ function(tllm_configure_cuda_elf target)
   foreach(linker_type "${CMAKE_LINKER_TYPE}" "${target_linker_type}")
     if(linker_type AND NOT linker_type MATCHES "^(SYSTEM|BFD|LLD)$")
       message(
-        FATAL_ERROR
-          "${target}: CUDA ELF layout requires GNU ld (BFD) or LLVM lld, not ${linker_type}"
+        WARNING
+          "${target}: CUDA ELF layout is tested with GNU ld (BFD) and LLVM lld. Linker type ${linker_type} is untested."
       )
     endif()
   endforeach()
@@ -44,8 +44,8 @@ function(tllm_configure_cuda_elf target)
   if(NOT linker_result EQUAL 0 OR NOT linker_version MATCHES
                                   "(GNU ld[ (]|LLD )")
     message(
-      FATAL_ERROR
-        "${target}: CUDA ELF layout requires GNU ld (BFD) or LLVM lld: ${linker_version}${linker_error}"
+      WARNING
+        "${target}: CUDA ELF layout is tested with GNU ld (BFD) and LLVM lld. The configured linker is untested: ${linker_version}${linker_error}"
     )
   endif()
 

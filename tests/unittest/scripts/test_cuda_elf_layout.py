@@ -183,14 +183,16 @@ endif()
         'set(CMAKE_LINKER "${CMAKE_COMMAND}")',
     ],
 )
-def test_cuda_layout_rejects_unsupported_linkers(tmp_path: Path, setting: str) -> None:
+def test_cuda_layout_warns_for_untested_linkers(tmp_path: Path, setting: str) -> None:
     build = _project(
         tmp_path,
         "add_library(probe SHARED probe.cpp)\n" + setting + "\ntllm_configure_cuda_elf(probe)\n",
     )
     result = _configure(tmp_path, build)
-    assert result.returncode
-    assert "CUDA ELF layout requires GNU ld (BFD) or LLVM lld" in " ".join(result.stderr.split())
+    assert result.returncode == 0, result.stdout + result.stderr
+    diagnostic = " ".join(result.stderr.split())
+    assert "CUDA ELF layout is tested with GNU ld (BFD) and LLVM lld." in diagnostic
+    assert "untested" in diagnostic
 
 
 def test_cuda_layout_rejects_archive_policy_application(tmp_path: Path) -> None:
