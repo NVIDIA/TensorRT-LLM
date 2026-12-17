@@ -24,6 +24,8 @@ the worker applies before candidate selection. What is checked:
 from __future__ import annotations
 
 import types
+from collections import defaultdict
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -85,20 +87,6 @@ def _drafter_with_softcap():
     )
 
 
-@torch.no_grad()
-def test_worker_caps_the_draft_head_output_once():
-    drafter = _drafter_with_softcap()
-    check_draft_logits_processor(drafter)
-    head = torch.nn.Linear(16, 24, bias=False, device="cuda", dtype=torch.bfloat16)
-    hidden = 8 * torch.randn(5, 16, device="cuda", dtype=torch.bfloat16)
-    raw = head(hidden).float()
-    logits = drafter.logits_processor(hidden, head, None, True)
-    assert torch.equal(logits, raw)
-    capped = DFlashForCausalLM.apply_draft_logit_transform(drafter, logits)
-    assert capped.dtype == torch.float32
-    assert torch.equal(capped, CAP * torch.tanh(raw / CAP))
-
-
 VOCAB, SHARDS = 32, 4
 SHARD = VOCAB // SHARDS
 FIRST, SECOND, ANCHOR = 5, 27, 12  # candidates on shards 0 and 3; the anchor on shard 1
@@ -127,17 +115,76 @@ class _ShardHead(torch.nn.Module):
         return self.raw.expand(hidden.shape[0], SHARD).clone()
 
 
+def _raw_draft_logits() -> torch.Tensor:
+    raw = torch.full((VOCAB,), -100.0, device="cuda")
+    raw[FIRST], raw[SECOND] = 60.0, 20.0
+    return raw
+
+
+@torch.no_grad()
+def test_worker_caps_the_draft_head_output_once():
+    """Check the scores that reach candidate selection in a real generation step."""
+    worker = _worker()
+    md = _step_metadata(1)
+    md.draft_tokens = torch.zeros(K, dtype=torch.int32, device="cuda")
+    attn = types.SimpleNamespace(
+        num_seqs=1,
+        num_contexts=0,
+        kv_cache_manager=None,
+        has_spec_dec_saved_state=False,
+        prepare_for_spec_dec=Mock(),
+        restore_from_spec_dec=Mock(),
+        on_update=Mock(),
+    )
+
+    # The fixed draft block needs no attention or KV storage.
+    worker._lazy_init_ctx_buffers = Mock()
+    worker._compute_block_size = K + 1
+    worker._ctx_len = torch.zeros(1, dtype=torch.long, device="cuda")
+    worker._ctx_base_pages = torch.zeros_like(worker._ctx_len)
+    worker._ctx_len_host = [0]
+    worker._ctx_base_host = [0]
+    anchor = torch.tensor([ANCHOR], device="cuda")
+    worker.prepare_1st_drafter_inputs = Mock(
+        return_value=defaultdict(lambda: None, first_prev_tokens=anchor)
+    )
+
+    drafter = _drafter_with_softcap()
+    check_draft_logits_processor(drafter)
+    hidden = torch.ones(K + 1, HIDDEN, dtype=torch.bfloat16, device="cuda")
+    drafter.dflash_forward = Mock(return_value=hidden)
+    raw = _raw_draft_logits()
+    drafter.lm_head = Mock(return_value=raw.repeat(K, 1).bfloat16())
+    drafter.apply_draft_logit_transform = types.MethodType(
+        DFlashForCausalLM.apply_draft_logit_transform, drafter
+    )
+    drafter.has_candidate_selector = True
+    drafter.candidate_selector = _selector(9.0)
+    drafter.select_candidate_path = Mock(
+        wraps=types.MethodType(DFlashForCausalLM.select_candidate_path, drafter)
+    )
+
+    ids = torch.arange(K + 1, device="cuda")
+    worker.forward(ids, ids, hidden, _rows([ANCHOR] * (K + 1)), attn, md, drafter)
+
+    drafter.select_candidate_path.assert_called_once()
+    _, candidates, scores, *_ = drafter.select_candidate_path.call_args.args
+    expected = CAP * torch.tanh(raw[[FIRST, SECOND]] / CAP)
+    assert torch.equal(candidates, torch.tensor([FIRST, SECOND], device="cuda").expand(1, K, 2))
+    assert scores.dtype == torch.float32
+    assert torch.equal(scores, expected.expand(1, K, 2))
+
+
 def _selected_token(cap_applications: int, bonus: float, monkeypatch) -> int:
     """The draft token the native path picks for one block position, emulating four TP ranks.
 
     Each rank projects its vocabulary shard, then applies the checkpoint transform
-    ``cap_applications`` times (0 and 2 are fault controls, 1 is the worker path);
+    ``cap_applications`` times (0 and 2 simulate faults);
     the worker's global top-k merges the shards through an all-gather of every rank's
     (id, value) pairs; the selector scores the merged candidates after the anchor; the worker's
     greedy draft sampler reads the result.
     """
-    raw = torch.full((VOCAB,), -100.0, device="cuda")
-    raw[FIRST], raw[SECOND] = 60.0, 20.0
+    raw = _raw_draft_logits()
     hidden = torch.zeros(1, HIDDEN, dtype=torch.bfloat16, device="cuda")
     hidden[0, 0] = 1.0
     spec = types.SimpleNamespace(draft_vocab_size=VOCAB, vocab_size=VOCAB)
