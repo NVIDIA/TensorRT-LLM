@@ -485,7 +485,9 @@ class DecoderRunner(ScheduledModelRunner):
             lora=self._lora,
             forward_warmup=self._forward_warmup,
             torch_compile_bypass=self._bypass_torch_compile,
-            context_promotion_supported=self._context_graph_promotion_supported,
+            context_promotion_supported=(
+                self._context_graph_promotion_supported and not self._config.kv_query_capture
+            ),
             warmup_inputs=self._buffers.input_ids_cuda,
             moe_load_balancer=self._moe_load_balancer,
         )

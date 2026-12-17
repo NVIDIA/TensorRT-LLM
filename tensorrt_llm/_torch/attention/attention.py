@@ -1071,6 +1071,21 @@ class Attention(nn.Module):
         if v is not None:
             v = v[:num_tokens, :]
 
+        query_capture = attn_metadata.kv_query_capture
+        if (query_capture is not None
+                and query_capture.captures(self.layer_idx)):
+            # Opt-in KV-cache compression hook: copies this step's planned
+            # post-RoPE query rows. rope_fusion is off for every config that
+            # changes the physical KV length, so q is post-RoPE here.
+            if self.rope_fusion:
+                raise RuntimeError(
+                    "KV-cache query capture needs post-RoPE queries, but RoPE "
+                    "is fused into the attention kernel for this layer")
+            query_capture.record(self.layer_idx,
+                                 q,
+                                 num_heads=self.num_heads,
+                                 head_dim=self.head_dim)
+
         # Helix CP generation path: get partial outputs with softmax stats,
         # then exchange and combine across CP ranks.
         # NOTE: The helix post-process combine step works on unquantized

@@ -645,7 +645,18 @@ class ModelEngine:
             watermark_config=self.llm_args.watermark_config,
             is_disagg=is_disagg_enabled(self.llm_args.cache_transceiver_config),
             steady_decode_prepare=runtime_hooks_of(self.model).steady_decode_prepare,
+            kv_query_capture=self._kv_query_capture_enabled(),
             **extra_fields,
+        )
+
+    def _kv_query_capture_enabled(self) -> bool:
+        """Whether the KV-cache compression config captures prefill queries."""
+        config = getattr(self.llm_args, "kv_cache_compression_config", None)
+        num_layers = getattr(self.model.model_config.pretrained_config, "num_hidden_layers", None)
+        return (
+            config is not None
+            and num_layers is not None
+            and config.query_capture_spec(int(num_layers)) is not None
         )
 
     def _initialize_decoder_runner(

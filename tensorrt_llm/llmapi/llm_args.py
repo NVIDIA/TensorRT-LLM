@@ -104,6 +104,8 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.sparse.qsa import (
         QSASparseMetadataParams, QSASparseParams)
+    from tensorrt_llm._torch.kv_cache_compression.query_capture import \
+        QueryCaptureSpec
     from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm._torch.moe.fused_moe.moe_resolution import MoEImplRequest
     from tensorrt_llm._torch.virtual_memory import \
@@ -6570,6 +6572,20 @@ class KvCacheCompressionConfig(StrictBaseModel):
 
     def supports_speculative_decoding(self) -> bool:
         return False
+
+    def query_capture_spec(self,
+                           num_layers: int) -> Optional["QueryCaptureSpec"]:
+        """Post-RoPE prefill queries this method needs, or None (default).
+
+        Observation-window methods, which score the prompt with the attention
+        of its last queries, return a
+        ``tensorrt_llm._torch.kv_cache_compression.query_capture.QueryCaptureSpec``.
+        The bound compression manager then reads each request's window in
+        ``on_context_step_end`` through ``self.query_capture.get_window``.
+        Initial scope: TRTLLM attention backend, TP = 1, no block reuse, no
+        speculative decoding.
+        """
+        return None
 
 
 _TURBOQUANT_BITS = (2, 2.5, 3, 3.5, 4)
