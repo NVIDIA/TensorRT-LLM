@@ -849,8 +849,8 @@ def _context_only_warmup_requests(context_only: bool) -> Mock:
         return None if context_only and num_gen_requests else ScheduledRequests()
 
     requests.create_warmup_request.side_effect = create_warmup_request
-    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
-        request
+    requests.release_batch_context.side_effect = lambda request, _resources: (
+        contextlib.nullcontext(request)
     )
     return requests
 
@@ -1045,8 +1045,8 @@ def test_autotuner_warmup_hands_pp_cache_off_before_waiting_on_gpu(
     )
     requests = Mock()
     requests.create_warmup_request.return_value = ScheduledRequests()
-    requests.release_batch_context.side_effect = lambda request, _resources: contextlib.nullcontext(
-        request
+    requests.release_batch_context.side_effect = lambda request, _resources: (
+        contextlib.nullcontext(request)
     )
     # The first rank of a two-stage pipeline; the other rank agrees with every
     # warmup decision this rank reports.

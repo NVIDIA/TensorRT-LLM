@@ -1012,13 +1012,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         full = int(max_num_tokens)
         if full <= 0:
             full = 4096
-        sm = get_sm_version()
-        if sm == 103 and flash_decode and full <= 4096:
+        sm_version = get_sm_version()
+        rungs = (
+            (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
+            if sm_version == 107
+            else (256, 1024, 4096)
+        )
+        if sm_version == 103 and flash_decode and full <= 4096:
             rungs = (64, 96, 128, 192, 256, 512, 1024)
-        elif sm == 107:
-            rungs = (32, 64, 128, 192, 256, 384, 512, 1024, 4096)
-        else:
-            rungs = (256, 1024, 4096)
         cand = {b for b in rungs if b < full}
         cand.add(full)
         return sorted(cand)

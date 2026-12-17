@@ -680,19 +680,16 @@ def _sm103_schedules(key: Optional[Tuple], shared: bool = False) -> Optional[Tup
     """Compare the same bucket geometry. Only the separate 384-slot layout supports dedup."""
     if key is None or key[0] != 103:
         return None
-    placement = (key[1], key[3], key[7]) in ((32, 13, 256), (16, 27, 1024), (16, 27, 1536))
-    if not placement and not (_sm103_flash(key) and 512 <= key[7] <= 1536):
+    mid32 = (key[1], key[3], key[7]) == (32, 13, 256)
+    if not mid32 and (shared or not _sm103_flash(key) or not 512 <= key[7] <= 1536):
         return None
     plain = _shape_tuned_megamoe_tactic(key)
     if plain is None:
         return None
     plain = _unpack_tactic(plain)
-    if key[1] == 4:
-        return None if shared else (plain, _with_combine_dedup(plain))
-    optimized = (*plain[:3], (*plain[3], "sm103"), *plain[4:])
-    if placement or shared:
-        return plain, optimized
-    return plain, optimized, _with_combine_dedup(plain)
+    if mid32:
+        return plain, (*plain[:3], (*plain[3], "sm103"), *plain[4:])
+    return plain, _with_combine_dedup(plain)
 
 
 def _with_combine_dedup(tactic: Tuple) -> Tuple:
@@ -3728,7 +3725,7 @@ if IS_MEGAMOE_OP_AVAILABLE:
             )
 
         def tactic_space_key(self) -> Optional[Tuple]:
-            return ("sm103_bf16_schedule_v5",) if self.schedule_candidates else None
+            return ("sm103_bf16_schedule_v6",) if self.schedule_candidates else None
 
         def get_valid_tactics(
             self,
@@ -3949,8 +3946,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
 
         def _build_kernel_once(self, tactic: Tuple):
             validate_megamoe_tactic(tactic, sm_version=self.sm_version)
-            tagged = len(_unpack_tactic(tactic)[3]) == 3
-            if tagged and (not self.schedule_candidates or self.world_size == 4):
+            policy = tuple(_unpack_tactic(tactic)[3])
+            if len(policy) == 3 and not any(t[3] == policy for t in self.schedule_candidates or ()):
                 raise ValueError("SM103 schedule requires an eligible Flash bucket")
             cached = self.__class__.kernel_cache.get(self._tactic_cache_key(tactic))
             if cached is not None:
@@ -5038,8 +5035,8 @@ if IS_MEGAMOE_OP_AVAILABLE:
             if any(tensor is None for tensor in shared_inputs):
                 raise ValueError("The fused shared expert needs all six shared tensors.")
             inputs.extend(shared_inputs)
-        # The workspace probe precedes shared fusion. EP4 has only the plain tactic after fusion.
-        if shared_intermediate_size is not None and world_size == 4:
+        # Shared fusion can remove the only alternative after the workspace probe.
+        if shared_intermediate_size is not None and runner.schedule_candidates is None:
             tune_sm103_combine = False
         if tune_sm103_combine and (
             activation.shape[0] != max_tokens_per_rank
