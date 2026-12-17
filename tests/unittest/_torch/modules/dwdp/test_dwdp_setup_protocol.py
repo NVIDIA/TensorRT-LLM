@@ -42,7 +42,8 @@ GRANULARITY = 4096
 LAYER = 1
 #: int32 columns per expert: 160 and 384 bytes, so most ranges start and end inside a page.
 WEIGHTS = {"w2_weight": 40, "w3_w1_weight": 96}
-ALL_COLLECTIVES = ["handshake", "export", "export", "import status", "vote"]
+ALL_COLLECTIVES = ["transport", "handshake", "export", "export", "import status", "vote"]
+_REAL_WEIGHT_BUFFER_CREATE = dwdp_setup.WeightBuffer.create
 
 _RANK = threading.local()
 
@@ -82,7 +83,9 @@ class _Group(StoreDwdpGroup):
         self.log = []
 
     def allgather(self, obj: object) -> list[object]:
-        if not isinstance(obj, tuple):
+        if isinstance(obj, dict) and obj.get("tag") == "transport":
+            self.log.append("transport")
+        elif not isinstance(obj, tuple):
             self.log.append("import status")
         elif len(obj) == 6:
             self.log.append("handshake")
@@ -92,13 +95,16 @@ class _Group(StoreDwdpGroup):
 
 
 class _WeightManager:
-    """Stands in for ``DWDPWeightManager``: records its arguments, releases the transport."""
+    """Stands in for ``DWDPWeightManager``: records its arguments, releases buffer and transport."""
 
     def __init__(self, **kwargs: object) -> None:
         self.kwargs = kwargs
         self._transport = None
 
     def release(self) -> None:
+        weight_buffer = self.kwargs.get("weight_buffer")
+        if weight_buffer is not None:
+            weight_buffer.release()
         self._transport.release()
 
 
@@ -119,8 +125,10 @@ class _FakeDevice:
         self._next_id = GRANULARITY
         fabric = transport.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
         fakes = {
-            "get_allocation_granularity": lambda device_id, use_cache=True: GRANULARITY,
-            "peer_handle_type": lambda: fabric,
+            "get_allocation_granularity": (
+                lambda device_id, use_cache=True, handle_type=None: GRANULARITY
+            ),
+            "peer_handle_type": lambda device_id=None: fabric,
             "create_fabric_handle": self.create,
             "_export_handle": lambda handle, htype: handle,
             "_import_handle": self.import_handle,
@@ -163,7 +171,7 @@ class _FakeDevice:
         with self._lock:
             del table[key]
 
-    def create(self, size: int, device_id: int) -> int:
+    def create(self, size: int, device_id: int, handle_type: object = None) -> int:
         self._step("create", failing_call=2)
         return self._add(self.handles, torch.zeros(size, dtype=torch.uint8))
 
@@ -298,11 +306,11 @@ FAILING = 2
 @pytest.mark.parametrize(
     "fault, collectives",
     [
-        ("rows", ["handshake"]),
-        ("partition", ["handshake"]),
-        ("dtype", ["handshake"]),
-        ("create", ["handshake", "export", "export"]),
-        ("import", ALL_COLLECTIVES[:4]),
+        ("rows", ["transport", "handshake"]),
+        ("partition", ["transport", "handshake"]),
+        ("dtype", ["transport", "handshake"]),
+        ("create", ["transport", "handshake", "export", "export"]),
+        ("import", ALL_COLLECTIVES[:5]),
         ("ring", ALL_COLLECTIVES),
     ],
 )
@@ -331,7 +339,7 @@ def test_a_failure_on_one_rank_raises_on_every_rank_after_the_same_collective(
 
     assert [outcome.log for outcome in outcomes] == [collectives] * 4
     assert device.handles == device.va_ranges == device.mappings == {}
-    if collectives == ["handshake"]:
+    if collectives == ["transport", "handshake"]:
         assert device.calls["create"] == 0
         assert all(type(outcome.error) is RuntimeError for outcome in outcomes)
         assert len({str(outcome.error) for outcome in outcomes}) == 1
@@ -355,3 +363,207 @@ def test_the_handshake_names_rank_0_when_it_alone_computed_another_partition(
     assert len({str(outcome.error) for outcome in outcomes}) == 1
     named = re.findall(r"\brank (\d+) computed the (\w+) partition", str(outcomes[0].error))
     assert named == [("0", "redundant")]
+
+
+def test_posix_fd_nonempty_setup_falls_back_to_scm_rights_on_pidfd_eperm(
+    device: _FakeDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Nonempty POSIX setup handles peer-specific EPERM, >20s mapping, and WeightBuffer geometry."""
+    import errno
+    import os
+    import struct
+    import time as time_mod
+
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl_mod
+    from tensorrt_llm._torch.modules.dwdp import page_pool as dwdp_page_pool
+    from tensorrt_llm._torch.modules.dwdp import weight_buffer as dwdp_weight_buffer
+
+    fabric_t = transport.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    posix_t = transport.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+
+    def _mixed_peer_handle_type(device_id: int | None = None):
+        return fabric_t if _RANK.value == 0 else posix_t
+
+    def _distinct_granularity(device_id: int, use_cache: bool = True, handle_type=None) -> int:
+        if handle_type != posix_t:
+            return GRANULARITY * 2
+        return GRANULARITY
+
+    def _export_pipe_fd(handle: int, htype) -> int:
+        assert htype == posix_t
+        read_fd, write_fd = os.pipe()
+        os.set_inheritable(read_fd, False)
+        # Two peers each read one 8-byte handle ID from the duplicated descriptor's shared pipe.
+        os.write(write_fd, struct.pack("<Q", handle) * 2)
+        os.close(write_fd)
+        return read_fd
+
+    clock_offset = [0.0]
+    real_monotonic = time_mod.monotonic
+
+    def _import_pipe_fd(local_fd: int, htype) -> int:
+        assert htype == posix_t
+        assert not os.get_inheritable(local_fd)
+        (handle_id,) = struct.unpack("<Q", os.read(local_fd, 8))
+        clock_offset[0] += 15.0
+        return device.import_handle(handle_id, htype)
+
+    # Peer-specific EPERM: rank 0 succeeds pidfd_getfd against rank 1, denied ONLY against rank 2.
+    pid_to_rank = {1000 + r: r for r in range(3)}
+
+    def _pidfd_open_by_rank(pid: int) -> int:
+        fd = os.open("/dev/null", os.O_RDONLY)
+        pid_to_rank[fd] = pid_to_rank.get(pid, -1)
+        return fd
+
+    def _peer_specific_pidfd_getfd(pidfd: int, remote_fd: int) -> int:
+        target_rank = pid_to_rank.get(pidfd, -1)
+        if _RANK.value == 0 and target_rank == 2:
+            raise transport._PidfdError("peer 2 denied", errno.EPERM)
+        return os.open("/dev/null", os.O_RDONLY)
+
+    real_os_getpid = os.getpid
+    monkeypatch.setattr(transport, "peer_handle_type", _mixed_peer_handle_type)
+    monkeypatch.setattr(dwdp_setup, "get_allocation_granularity", _distinct_granularity)
+    monkeypatch.setattr(transport, "get_allocation_granularity", _distinct_granularity)
+    monkeypatch.setattr(dwdp_weight_buffer, "get_allocation_granularity", _distinct_granularity)
+    monkeypatch.setattr(dwdp_page_pool, "get_allocation_granularity", _distinct_granularity)
+    monkeypatch.setattr(transport, "_export_handle", _export_pipe_fd)
+    monkeypatch.setattr(transport, "_import_handle", _import_pipe_fd)
+    monkeypatch.setattr(mnnvl_mod, "peer_host_info", lambda: ("hostA", "bootA"), raising=False)
+    monkeypatch.setattr(mnnvl_mod.time, "monotonic", lambda: real_monotonic() + clock_offset[0])
+    monkeypatch.setattr(transport, "_pidfd_open", _pidfd_open_by_rank)
+    monkeypatch.setattr(transport, "_pidfd_getfd", _peer_specific_pidfd_getfd)
+    monkeypatch.setattr(dwdp_setup.WeightBuffer, "create", _REAL_WEIGHT_BUFFER_CREATE)
+    monkeypatch.setattr(
+        dwdp_weight_buffer,
+        "reserve_va",
+        lambda size, align: device._add(device.va_ranges, size, size + align),
+    )
+    monkeypatch.setattr(dwdp_weight_buffer, "map_handle", device.map)
+    monkeypatch.setattr(dwdp_weight_buffer, "set_access", lambda va, size, dev: None)
+    monkeypatch.setattr(
+        dwdp_weight_buffer,
+        "tensor_from_ptr",
+        lambda ptr, shape, dtype, device_id: torch.empty(shape, dtype=dtype),
+    )
+    monkeypatch.setattr(
+        dwdp_weight_buffer, "unmap_va", lambda va, size: device._drop(device.mappings, va)
+    )
+    monkeypatch.setattr(
+        dwdp_weight_buffer, "free_va", lambda va, size: device._drop(device.va_ranges, va)
+    )
+    monkeypatch.setattr(dwdp_page_pool, "map_handle", device.map)
+    monkeypatch.setattr(
+        dwdp_page_pool, "unmap_va", lambda va, size: device._drop(device.mappings, va)
+    )
+    monkeypatch.setattr(
+        dwdp_page_pool,
+        "create_local_handle",
+        lambda size, dev: device._add(device.handles, torch.zeros(size, dtype=torch.uint8)),
+    )
+    monkeypatch.setattr(
+        dwdp_page_pool, "release_handle", lambda handle: device._drop(device.handles, handle)
+    )
+    real_exchange = getattr(mnnvl_mod, "exchange_posix_fd_via_scm_rights", None)
+    if real_exchange is not None:
+        monkeypatch.setattr(
+            transport,
+            "exchange_posix_fd_via_scm_rights",
+            lambda comm, local_fd, _pids, **kw: real_exchange(
+                comm, local_fd, [real_os_getpid()] * 3, **kw
+            ),
+        )
+    monkeypatch.setattr(transport.os, "getpid", lambda: 1000 + _RANK.value)
+
+    partition = ExpertPartition.balanced(num_experts=9, dwdp_size=3)
+    fd_count_before = len(os.listdir("/proc/self/fd"))
+    outcomes = _run_setup(9, [(0, 0)] * 3, list(partition.ranges))
+    try:
+        for rank, outcome in enumerate(outcomes):
+            assert outcome.error is None, f"rank {rank}: {outcome.error!r}"
+            wb = outcome.result.kwargs["weight_buffer"]
+            assert isinstance(wb, dwdp_weight_buffer.WeightBuffer)
+            assert wb.granularity == GRANULARITY
+            assert wb._page_pool is not None and wb._page_pool.granularity == GRANULARITY
+            views = outcome.result._transport.get_peer_views()
+            for name, width in WEIGHTS.items():
+                for peer, (start, end) in enumerate(partition.ranges):
+                    if peer != rank:
+                        assert torch.equal(views[(peer, LAYER, name)], _rows(start, end, width))
+    finally:
+        for outcome in outcomes:
+            if outcome.result is not None:
+                outcome.result.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+
+def test_transport_agreement_propagates_probe_cross_host_and_granularity_errors(
+    device: _FakeDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Probe errors, cross-host POSIX groups, and granularity errors raise on every rank."""
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl_mod
+
+    fabric_t = transport.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    posix_t = transport.cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    partition = ExpertPartition.balanced(num_experts=6, dwdp_size=2)
+
+    # 1. One-rank probe OOM raises collectively after transport agreement.
+    def _oom_probe(device_id: int | None = None):
+        if _RANK.value == 1:
+            raise RuntimeError("CUDA_ERROR_OUT_OF_MEMORY")
+        return fabric_t
+
+    monkeypatch.setattr(transport, "peer_handle_type", _oom_probe)
+    monkeypatch.setattr(mnnvl_mod, "peer_host_info", lambda: ("hostA", "bootA"), raising=False)
+    outcomes = _run_setup(6, [(0, 0)] * 2, list(partition.ranges))
+    assert all(type(outcome.error) is RuntimeError for outcome in outcomes)
+    assert len({str(outcome.error) for outcome in outcomes}) == 1
+    assert "OUT_OF_MEMORY" in str(outcomes[0].error)
+    assert device.calls["create"] == 0
+    assert device.handles == device.va_ranges == device.mappings == {}
+
+    # 2. Cross-host group without fabric on all ranks raises collectively after transport agreement.
+    monkeypatch.setattr(transport, "peer_handle_type", lambda device_id=None: posix_t)
+    monkeypatch.setattr(
+        mnnvl_mod,
+        "peer_host_info",
+        lambda: ("hostA", "bootA") if _RANK.value == 0 else ("hostB", "bootB"),
+        raising=False,
+    )
+    outcomes = _run_setup(6, [(0, 0)] * 2, list(partition.ranges))
+    assert all(type(outcome.error) is RuntimeError for outcome in outcomes)
+    assert len({str(outcome.error) for outcome in outcomes}) == 1
+    assert "multiple hosts" in str(outcomes[0].error)
+    assert device.calls["create"] == 0
+    assert device.handles == device.va_ranges == device.mappings == {}
+
+    # 3. Local granularity failure on one rank propagates collectively in the handshake.
+    monkeypatch.setattr(mnnvl_mod, "peer_host_info", lambda: ("hostA", "bootA"), raising=False)
+
+    def _flaky_granularity(device_id: int, use_cache: bool = True, handle_type=None) -> int:
+        if _RANK.value == 1:
+            raise RuntimeError("CUDA_ERROR_INVALID_VALUE")
+        return GRANULARITY
+
+    monkeypatch.setattr(dwdp_setup, "get_allocation_granularity", _flaky_granularity)
+    outcomes = _run_setup(6, [(0, 0)] * 2, list(partition.ranges))
+    assert all(type(outcome.error) is RuntimeError for outcome in outcomes)
+    assert len({str(outcome.error) for outcome in outcomes}) == 1
+    assert "CUDA_ERROR_INVALID_VALUE" in str(outcomes[0].error)
+    assert device.calls["create"] == 0
+    assert device.handles == device.va_ranges == device.mappings == {}
+
+    # 4. Partial pre-agreed transport arguments (e.g. handle_type without all_pids/granularity)
+    # must be rejected rather than bypassing host-locality agreement.
+    with pytest.raises(ValueError, match="pre-agreed transport state"):
+        transport.DWDPTransport.create(
+            layer_weight_specs={},
+            local_params={},
+            comm=StoreDwdpGroup(0, 2, "unused", timeout_s=5, store=HashStore()),
+            dwdp_rank=0,
+            device_id=0,
+            partition=partition,
+            handle_type=posix_t,
+        )

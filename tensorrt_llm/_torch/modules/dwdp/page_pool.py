@@ -199,6 +199,8 @@ class PagePool:
         slot_sizes: List[int],
         device_id: int,
         page_size: int | None = None,
+        *,
+        granularity: int | None = None,
     ) -> PagePool:
         """Factory method to create a page pool.
 
@@ -208,11 +210,13 @@ class PagePool:
             device_id: CUDA device ordinal.
             page_size: Pool page handle size in bytes. If None, uses default
                 (8 * granularity = 16MB on GB200).
+            granularity: VMM page granularity in bytes. If None, queries the
+                device.
 
         Returns:
             Initialized PagePool instance.
         """
-        return cls(slot_sizes, device_id, page_size=page_size)
+        return cls(slot_sizes, device_id, granularity=granularity, page_size=page_size)
 
     @property
     def device_id(self) -> int:

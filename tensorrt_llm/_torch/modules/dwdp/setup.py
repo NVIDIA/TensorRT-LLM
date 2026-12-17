@@ -66,7 +66,7 @@ from tensorrt_llm.logger import logger
 
 from .rendezvous import GroupComm
 from .specs import ExpertPartition, LayerWeightSpecs, PeerRanges, WeightSpec, lookup_owner
-from .transport import DWDPTransport, _allgather_keeping, _describe_error
+from .transport import DWDPTransport, _allgather_keeping, _describe_error, agree_on_transport
 from .vmm import get_allocation_granularity
 from .weight_buffer import WeightBuffer
 from .weight_manager import DWDPWeightManager
@@ -319,13 +319,20 @@ def setup_dwdp(
         num_experts_per_worker=num_experts_per_worker,
         num_prefetch_experts=num_prefetch_experts,
     )
+    htype, all_pids = agree_on_transport(comm, device_id)
+    granularity: Union[int, str]
+    try:
+        granularity = get_allocation_granularity(device_id, handle_type=htype)
+    except Exception as exc:  # noqa: BLE001 - reported collectively in handshake
+        granularity = f"{type(exc).__name__}: {exc}"
     _agree_on_partition(
         comm,
         partition,
         dwdp_rank=mapping.dwdp_rank,
-        granularity=get_allocation_granularity(device_id),
+        granularity=granularity,
         layer_weight_specs=layer_weight_specs,
     )
+    assert isinstance(granularity, int)
     local_start, local_end = partition.range_of(mapping.dwdp_rank)
     logger.info(
         f"[DWDP Setup] Expert range: local=[{local_start}, {local_end}) "
@@ -342,6 +349,9 @@ def setup_dwdp(
         dwdp_rank=mapping.dwdp_rank,
         device_id=device_id,
         partition=partition,
+        handle_type=htype,
+        all_pids=all_pids,
+        granularity=granularity,
     )
     logger.info("[DWDP Setup] Transport created successfully.")
 
@@ -371,6 +381,7 @@ def setup_dwdp(
             dwdp_size=mapping.dwdp_size,
             device_id=device_id,
             num_slots=num_prefetch_slots,
+            granularity=granularity,
         )
         logger.info(
             f"[DWDP Setup] Weight buffer created successfully ({num_prefetch_slots} prefetch "
@@ -679,7 +690,7 @@ def _agree_on_partition(
     partition: ExpertPartition,
     *,
     dwdp_rank: int,
-    granularity: int,
+    granularity: Union[int, str],
     layer_weight_specs: LayerWeightSpecs,
 ) -> None:
     """One allgather after which every rank of the DWDP group goes on, or every rank raises.
@@ -723,6 +734,17 @@ def _agree_on_partition(
         raise RuntimeError(
             f"[DWDP Setup] DWDP ranks {malformed} sent no expert partition handshake: every rank "
             f"of the DWDP group must run the same TensorRT-LLM tree."
+        )
+    granularity_errors = [
+        f"rank {rank}: {rank_report[4]}"
+        for rank, rank_report in enumerate(reports)
+        if isinstance(rank_report[4], str)
+    ]
+    if granularity_errors:
+        raise RuntimeError(
+            "[DWDP Setup] Allocation granularity query failed on one or more ranks: "
+            + "; ".join(granularity_errors)
+            + ". Every rank of the DWDP group raises this."
         )
 
     problems = []

@@ -278,6 +278,7 @@ class WeightBuffer:
         dwdp_size: int,
         device_id: int,
         num_slots: int,
+        granularity: Optional[int] = None,
     ) -> WeightBuffer:
         """Create all VA mappings and remote page pool.
 
@@ -320,6 +321,7 @@ class WeightBuffer:
             dwdp_size=dwdp_size,
             device_id=device_id,
             num_slots=num_slots,
+            granularity=granularity,
         )
 
         try:
@@ -334,7 +336,10 @@ class WeightBuffer:
             slot_pages = _check_ring_fits(slot_sizes, buffer._pool_page_size, device_id)
 
             buffer._page_pool = PagePool.create(
-                slot_sizes, device_id, page_size=buffer._pool_page_size
+                slot_sizes,
+                device_id,
+                page_size=buffer._pool_page_size,
+                granularity=buffer._granularity,
             )
 
             # Step 3 & 4: Create composite VA mappings and tensor views

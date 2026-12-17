@@ -657,6 +657,11 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
     monkeypatch.setattr(mnnvl.cuda, "cuMemRelease", Mock(return_value=None))
     monkeypatch.setattr(mnnvl.ctypes, "CDLL", Mock(return_value=SimpleNamespace(syscall=syscall)))
     monkeypatch.setattr(mnnvl.ctypes, "get_errno", Mock(return_value=errno_value))
+    monkeypatch.setattr(
+        mnnvl,
+        "exchange_posix_fd_via_scm_rights",
+        Mock(side_effect=OSError("scm socket unavailable")),
+    )
     close_fd = Mock()
     monkeypatch.setattr(mnnvl.os, "close", close_fd)
 

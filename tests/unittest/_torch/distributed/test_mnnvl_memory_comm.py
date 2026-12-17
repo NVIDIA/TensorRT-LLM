@@ -275,3 +275,803 @@ def test_process_group_comm_barrier_uses_cpu_backend(
 
     assert pg.requested_devices == [torch.device("cpu")]
     assert waited == [True]
+
+
+@pytest.fixture
+def _clear_fabric_handle_cache() -> Iterator[None]:
+    if hasattr(MnnvlMemory, "_supports_fabric_handle"):
+        MnnvlMemory._supports_fabric_handle.cache_clear()
+    yield
+    if hasattr(MnnvlMemory, "_supports_fabric_handle"):
+        MnnvlMemory._supports_fabric_handle.cache_clear()
+
+
+def _mock_fabric_cuda(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    attr_fn=None,
+    create_fn=None,
+    export_fn=None,
+    import_fn=None,
+    release_fn=None,
+    granularity_fn=None,
+) -> None:
+    from types import SimpleNamespace
+
+    cuda = _mnnvl_utils.cuda
+    monkeypatch.setattr(cuda, "cuInit", lambda flags: (cuda.CUresult.CUDA_SUCCESS,))
+    monkeypatch.setattr(cuda, "cuDeviceGet", lambda ordinal: (cuda.CUresult.CUDA_SUCCESS, ordinal))
+    monkeypatch.setattr(
+        cuda,
+        "cuDeviceGetAttribute",
+        attr_fn or (lambda attr, dev: (cuda.CUresult.CUDA_SUCCESS, 1)),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuMemGetAllocationGranularity",
+        granularity_fn or (lambda prop, option: (cuda.CUresult.CUDA_SUCCESS, 2 * 1024 * 1024)),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuMemCreate",
+        create_fn or (lambda size, prop, flags=0: (cuda.CUresult.CUDA_SUCCESS, 101)),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuMemExportToShareableHandle",
+        export_fn
+        or (
+            lambda handle, htype, flags: (
+                cuda.CUresult.CUDA_SUCCESS,
+                SimpleNamespace(data=b"fab"),
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuMemImportFromShareableHandle",
+        import_fn or (lambda data, htype: (cuda.CUresult.CUDA_SUCCESS, 202)),
+    )
+    monkeypatch.setattr(
+        cuda,
+        "cuMemRelease",
+        release_fn or (lambda handle: (cuda.CUresult.CUDA_SUCCESS,)),
+    )
+
+
+def _make_prop(dev_id: int, *, use_fabric: bool):
+    cuda = _mnnvl_utils.cuda
+    prop = cuda.CUmemAllocationProp()
+    prop.type = cuda.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+    prop.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+    prop.location.id = dev_id
+    prop.requestedHandleTypes = (
+        cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        if use_fabric
+        else cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    )
+    return prop
+
+
+@pytest.mark.cpu_only
+def test_get_allocation_prop_aarch64_falls_back_to_posix_when_fabric_unsupported(
+    monkeypatch: pytest.MonkeyPatch,
+    _clear_fabric_handle_cache: None,
+) -> None:
+    from tensorrt_llm._torch.modules.dwdp import vmm as dwdp_vmm
+
+    cuda = _mnnvl_utils.cuda
+    create_calls = []
+    monkeypatch.setattr(_mnnvl_utils.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(dwdp_vmm.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    _mock_fabric_cuda(
+        monkeypatch,
+        attr_fn=lambda attr, dev: (cuda.CUresult.CUDA_SUCCESS, 0),
+        create_fn=lambda *args, **kwargs: create_calls.append(args),
+    )
+
+    posix_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    assert MnnvlMemory.get_allocation_prop(0).requestedHandleTypes == posix_t
+    assert create_calls == []
+    assert dwdp_vmm.peer_handle_type() == posix_t
+
+
+@pytest.mark.cpu_only
+def test_get_allocation_prop_aarch64_uses_fabric_when_probe_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+    _clear_fabric_handle_cache: None,
+) -> None:
+    from tensorrt_llm._torch.modules.dwdp import vmm as dwdp_vmm
+
+    cuda = _mnnvl_utils.cuda
+    created: set[int] = set()
+    released: set[int] = set()
+    monkeypatch.setattr(_mnnvl_utils.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(dwdp_vmm.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    _mock_fabric_cuda(
+        monkeypatch,
+        create_fn=lambda size, prop, flags=0: created.add(101) or (cuda.CUresult.CUDA_SUCCESS, 101),
+        import_fn=lambda data, htype: created.add(202) or (cuda.CUresult.CUDA_SUCCESS, 202),
+        release_fn=lambda handle: released.add(handle) or (cuda.CUresult.CUDA_SUCCESS,),
+    )
+
+    fabric_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    assert MnnvlMemory.get_allocation_prop(0).requestedHandleTypes == fabric_t
+    assert released == created
+    assert dwdp_vmm.peer_handle_type() == fabric_t
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("failing_stage", ["export", "import"])
+def test_get_allocation_prop_aarch64_falls_back_when_fabric_op_not_permitted(
+    monkeypatch: pytest.MonkeyPatch,
+    _clear_fabric_handle_cache: None,
+    failing_stage: str,
+) -> None:
+    cuda = _mnnvl_utils.cuda
+    created: set[int] = set()
+    released: set[int] = set()
+    monkeypatch.setattr(_mnnvl_utils.platform, "machine", lambda: "aarch64")
+    _mock_fabric_cuda(
+        monkeypatch,
+        create_fn=lambda size, prop, flags=0: created.add(303) or (cuda.CUresult.CUDA_SUCCESS, 303),
+        export_fn=(
+            (lambda handle, htype, flags: (cuda.CUresult.CUDA_ERROR_NOT_PERMITTED, None))
+            if failing_stage == "export"
+            else None
+        ),
+        import_fn=(
+            (lambda data, htype: (cuda.CUresult.CUDA_ERROR_NOT_PERMITTED, None))
+            if failing_stage == "import"
+            else None
+        ),
+        release_fn=lambda handle: released.add(handle) or (cuda.CUresult.CUDA_SUCCESS,),
+    )
+
+    posix_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    assert MnnvlMemory.get_allocation_prop(0).requestedHandleTypes == posix_t
+    assert released == created
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("oom_stage", ["attr", "create"])
+def test_get_allocation_prop_aarch64_does_not_cache_driver_oom(
+    monkeypatch: pytest.MonkeyPatch,
+    _clear_fabric_handle_cache: None,
+    oom_stage: str,
+) -> None:
+    cuda = _mnnvl_utils.cuda
+    calls: list[int] = []
+
+    def _flaky_attr(attr, dev_id: int):
+        calls.append(dev_id)
+        if oom_stage == "attr" and len(calls) == 1:
+            return (cuda.CUresult.CUDA_ERROR_OUT_OF_MEMORY, 0)
+        return (cuda.CUresult.CUDA_SUCCESS, 1)
+
+    def _flaky_create(size, prop, flags=0):
+        if oom_stage == "create" and len(calls) == 1:
+            return (cuda.CUresult.CUDA_ERROR_OUT_OF_MEMORY, None)
+        return (cuda.CUresult.CUDA_SUCCESS, 505)
+
+    monkeypatch.setattr(_mnnvl_utils.platform, "machine", lambda: "aarch64")
+    _mock_fabric_cuda(monkeypatch, attr_fn=_flaky_attr, create_fn=_flaky_create)
+
+    with pytest.raises(RuntimeError):
+        MnnvlMemory.get_allocation_prop(0)
+    assert MnnvlMemory._supports_fabric_handle.cache_info().currsize == 0
+
+    prop = MnnvlMemory.get_allocation_prop(0)
+    assert prop.requestedHandleTypes == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    assert calls == [0, 0]
+
+
+@pytest.mark.cpu_only
+def test_get_allocation_prop_x86_uses_posix_without_fabric_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    _clear_fabric_handle_cache: None,
+) -> None:
+    cuda = _mnnvl_utils.cuda
+    probe_calls: list[int] = []
+    monkeypatch.setattr(_mnnvl_utils.platform, "machine", lambda: "x86_64")
+    _mock_fabric_cuda(
+        monkeypatch,
+        attr_fn=lambda attr, dev_id: probe_calls.append(dev_id) or (cuda.CUresult.CUDA_SUCCESS, 1),
+    )
+
+    posix_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    assert MnnvlMemory.get_allocation_prop(0).requestedHandleTypes == posix_t
+    assert probe_calls == []
+
+
+@pytest.mark.cpu_only
+def test_dwdp_vmm_probes_requested_device_and_skips_probe_for_local_handle(
+    monkeypatch: pytest.MonkeyPatch,
+    _clear_fabric_handle_cache: None,
+) -> None:
+    from tensorrt_llm._torch.modules.dwdp import vmm as dwdp_vmm
+
+    cuda = _mnnvl_utils.cuda
+    fabric_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    posix_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+    created_props = []
+
+    monkeypatch.setattr(_mnnvl_utils.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(dwdp_vmm.platform, "machine", lambda: "aarch64")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+
+    # Device 0 (current) supports fabric, device 1 does not -> requesting device 1 must pick POSIX.
+    _mock_fabric_cuda(
+        monkeypatch,
+        attr_fn=lambda attr, dev_id: (cuda.CUresult.CUDA_SUCCESS, 1 if dev_id == 0 else 0),
+        create_fn=lambda size, prop, flags=0: created_props.append(
+            (size, prop.location.id, prop.requestedHandleTypes)
+        )
+        or (cuda.CUresult.CUDA_SUCCESS, 707),
+        granularity_fn=lambda prop, option: (
+            (cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED, 0)
+            if prop.requestedHandleTypes == fabric_t
+            else (cuda.CUresult.CUDA_SUCCESS, 4096)
+        ),
+    )
+    assert dwdp_vmm.get_allocation_prop(1, fabric_only=False).requestedHandleTypes == posix_t
+    assert dwdp_vmm.get_allocation_granularity(1, use_cache=False, handle_type=posix_t) == 4096
+
+    # VA-only reservation must not call cuMemCreate even if physical FABRIC allocation OOMs.
+    _mock_fabric_cuda(
+        monkeypatch,
+        create_fn=lambda *args, **kwargs: (cuda.CUresult.CUDA_ERROR_OUT_OF_MEMORY, None),
+        granularity_fn=lambda prop, option: (cuda.CUresult.CUDA_SUCCESS, 4096),
+    )
+    monkeypatch.setattr(dwdp_vmm, "reserve_va", lambda size, align: 0x20000)
+    monkeypatch.setattr(dwdp_vmm, "free_va", lambda va, size: None)
+    dwdp_vmm._get_allocation_granularity_cached.cache_clear()
+    region = dwdp_vmm.VARegion(4096, 0)
+    assert region.va == 0x20000
+    region.release()
+
+    # Reverse: device 0 (current) lacks fabric, device 1 supports fabric -> device 1 picks FABRIC.
+    MnnvlMemory._supports_fabric_handle.cache_clear()
+    _mock_fabric_cuda(
+        monkeypatch,
+        attr_fn=lambda attr, dev_id: (cuda.CUresult.CUDA_SUCCESS, 1 if dev_id == 1 else 0),
+        create_fn=lambda size, prop, flags=0: created_props.append(
+            (size, prop.location.id, prop.requestedHandleTypes)
+        )
+        or (cuda.CUresult.CUDA_SUCCESS, 707),
+    )
+    assert dwdp_vmm.get_allocation_prop(1, fabric_only=False).requestedHandleTypes == fabric_t
+
+    # Local-only handles must build HANDLE_TYPE_NONE directly without probing peer fabric handles.
+    created_props.clear()
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(
+            dwdp_vmm,
+            "peer_handle_type",
+            lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("must not probe peer handle")
+            ),
+        )
+        assert dwdp_vmm.create_local_handle(4096, 1) == 707
+        assert created_props == [(4096, 1, cuda.CUmemAllocationHandleType(0))]
+
+    # Paired VMMHandle + VARegion must align both physical allocation and VA to POSIX granularity
+    # (e.g. FABRIC=4096, POSIX=8192) and VARegion must work even if FABRIC granularity is denied.
+    from tensorrt_llm._torch.modules.dwdp import page_pool as dwdp_page_pool
+
+    with pytest.MonkeyPatch.context() as mp:
+        MnnvlMemory._supports_fabric_handle.cache_clear()
+        dwdp_vmm._get_allocation_granularity_cached.cache_clear()
+        vmm_created: list[tuple[int, object]] = []
+        reserved_aligns: list[int] = []
+        mapped_calls: list[tuple[int, int, int]] = []
+
+        def _strict_posix_create(size, prop, flags=0):
+            vmm_created.append((size, prop.requestedHandleTypes))
+            if prop.requestedHandleTypes == posix_t and size % 8192 != 0:
+                return (cuda.CUresult.CUDA_ERROR_INVALID_VALUE, None)
+            return (cuda.CUresult.CUDA_SUCCESS, 808)
+
+        _mock_fabric_cuda(
+            mp,
+            attr_fn=lambda attr, dev_id: (cuda.CUresult.CUDA_SUCCESS, 1),
+            export_fn=lambda h, ht, f: (cuda.CUresult.CUDA_ERROR_NOT_PERMITTED, None),
+            granularity_fn=lambda prop, option: (
+                cuda.CUresult.CUDA_SUCCESS,
+                4096 if prop.requestedHandleTypes == fabric_t else 8192,
+            ),
+            create_fn=_strict_posix_create,
+        )
+        mp.setattr(
+            dwdp_vmm,
+            "reserve_va",
+            lambda size, align: reserved_aligns.append(align)
+            or (0x40000 + (0 if align >= 8192 else 4096)),
+        )
+        mp.setattr(dwdp_vmm, "free_va", lambda va, size: None)
+        mp.setattr(
+            dwdp_vmm,
+            "map_handle",
+            lambda va, size, handle, offset=0: (
+                (_ for _ in ()).throw(RuntimeError("CUDA_ERROR_INVALID_VALUE"))
+                if va % 8192 != 0
+                else mapped_calls.append((va, size, handle))
+            ),
+        )
+        mp.setattr(dwdp_vmm, "set_access", lambda va, size, dev: None)
+        mp.setattr(dwdp_vmm, "unmap_va", lambda va, size: None)
+        vmm_handle = dwdp_vmm.VMMHandle(4096, 0)
+        va_region = dwdp_vmm.VARegion(4 * vmm_handle.size, 0)
+        try:
+            assert vmm_handle.size == 8192
+            assert (8192, posix_t) in vmm_created
+            assert reserved_aligns == [8192]
+            va_region.map(0, vmm_handle.size, vmm_handle.handle)
+            assert mapped_calls == [(0x40000, 8192, 808)]
+        finally:
+            va_region.release()
+            vmm_handle.release()
+            dwdp_vmm._get_allocation_granularity_cached.cache_clear()
+
+        # VARegion succeeds without cuMemCreate even when FABRIC granularity query is unsupported.
+        _mock_fabric_cuda(
+            mp,
+            create_fn=lambda *args, **kwargs: (_ for _ in ()).throw(
+                AssertionError("VARegion must not call cuMemCreate")
+            ),
+            granularity_fn=lambda prop, option: (
+                (cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED, 0)
+                if prop.requestedHandleTypes == fabric_t
+                else (cuda.CUresult.CUDA_SUCCESS, 8192)
+            ),
+        )
+        reserved_aligns.clear()
+        va_only = dwdp_vmm.VARegion(4096, 0)
+        try:
+            assert reserved_aligns == [8192]
+        finally:
+            va_only.release()
+            dwdp_vmm._get_allocation_granularity_cached.cache_clear()
+
+        # PagePool.create uses local/default granularity (unaffected by larger POSIX
+        # recommendations) and preserves page_size as the 3rd positional argument.
+        _mock_fabric_cuda(
+            mp,
+            granularity_fn=lambda prop, option: (
+                cuda.CUresult.CUDA_SUCCESS,
+                8192 if prop.requestedHandleTypes == posix_t else 4096,
+            ),
+        )
+        pool_sizes: list[int] = []
+        mp.setattr(
+            dwdp_page_pool,
+            "create_local_handle",
+            lambda size, dev: pool_sizes.append(size) or len(pool_sizes),
+        )
+        mp.setattr(dwdp_page_pool, "release_handle", lambda handle: None)
+        for req_slot, req_page, exp_page in (
+            ([4096], 4096, 4096),
+            ([4096], None, 32768),
+            ([8192], 8192, 8192),
+        ):
+            pool_sizes.clear()
+            pool = (
+                dwdp_page_pool.PagePool.create(req_slot, 0)
+                if req_page is None
+                else dwdp_page_pool.PagePool.create(req_slot, 0, req_page)
+            )
+            try:
+                assert pool.page_size == exp_page
+                assert pool_sizes == [exp_page]
+            finally:
+                pool.release()
+        dwdp_vmm._get_allocation_granularity_cached.cache_clear()
+
+
+@pytest.mark.cpu_only
+def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import threading
+    from types import SimpleNamespace
+
+    from torch.distributed import HashStore
+
+    from tensorrt_llm._torch.modules.dwdp.rendezvous import StoreDwdpGroup
+
+    cuda = _mnnvl_utils.cuda
+    fabric_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+    posix_t = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+
+    def _run_two_ranks(
+        per_rank_prop,
+        per_rank_host,
+        *,
+        exercise_restore: bool = False,
+        interrupt_on_map_call: int | None = None,
+    ):
+        store = HashStore()
+        rank_local = threading.local()
+        outcomes = [None, None]
+        created_types: list[list[object]] = [[], []]
+        freed_vas: list[tuple[int, int]] = []
+        map_calls: list[int] = [0, 0]
+
+        def _get_prop(cls, dev_id):
+            val = per_rank_prop[rank_local.rank]
+            if isinstance(val, Exception):
+                raise val
+            return _make_prop(dev_id, use_fabric=(val == fabric_t))
+
+        def _fake_create(size, prop, flags=0):
+            created_types[rank_local.rank].append(prop.requestedHandleTypes)
+            return (cuda.CUresult.CUDA_SUCCESS, 10 + rank_local.rank)
+
+        def _fake_export(handle, htype, flags):
+            if htype == fabric_t:
+                return (cuda.CUresult.CUDA_SUCCESS, SimpleNamespace(data=b"fab"))
+            return (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY))
+
+        comms = [StoreDwdpGroup(rank, 2, "unused", timeout_s=5, store=store) for rank in range(2)]
+        rank_classes = []
+        for rank in range(2):
+            rank_cls = type(
+                f"_IsolatedMnnvlRank{rank}",
+                (MnnvlMemory,),
+                {
+                    "allocated_map": {},
+                    "address_refcnt": {},
+                    "current_start_address": 0,
+                    "current_rank_stride": 0,
+                    "current_mem_offset": 0,
+                    "current_address_comm_size": 0,
+                    "get_allocation_prop": classmethod(_get_prop),
+                    "get_allocation_granularity": classmethod(
+                        lambda cls, dev_id, allocation_prop=None: 4096
+                    ),
+                    "new_mnnvl_memory_address": classmethod(
+                        lambda cls, mapping, size: setattr(cls, "current_start_address", 4096)
+                        or setattr(cls, "current_rank_stride", 8192)
+                        or setattr(cls, "current_mem_offset", 0)
+                        or setattr(cls, "current_address_comm_size", 2)
+                    ),
+                    "get_comm": classmethod(lambda cls, m: comms[m.rank]),
+                    "close_mnnvl_memory": classmethod(lambda cls, ptr: None),
+                },
+            )
+            rank_classes.append(rank_cls)
+
+        monkeypatch.setattr(
+            _mnnvl_utils, "peer_host_info", lambda: per_rank_host[rank_local.rank], raising=False
+        )
+        monkeypatch.setattr(MnnvlMemory, "initialize", staticmethod(lambda: None))
+        monkeypatch.setattr(MnnvlMemory, "dev_id", 0)
+        monkeypatch.setattr(MnnvlMemory, "get_allocation_prop", classmethod(_get_prop))
+        monkeypatch.setattr(cuda, "cuCtxGetDevice", lambda: (cuda.CUresult.CUDA_SUCCESS, 0))
+        monkeypatch.setattr(cuda, "cuMemCreate", _fake_create)
+        monkeypatch.setattr(cuda, "cuMemExportToShareableHandle", _fake_export)
+        monkeypatch.setattr(
+            cuda,
+            "cuMemImportFromShareableHandle",
+            lambda data, htype: (cuda.CUresult.CUDA_SUCCESS, 200),
+        )
+
+        def _fake_map(*args):
+            rank = rank_local.rank
+            map_calls[rank] += 1
+            if interrupt_on_map_call is not None and map_calls[rank] == interrupt_on_map_call:
+                raise KeyboardInterrupt("cancelled during map")
+            return (cuda.CUresult.CUDA_SUCCESS,)
+
+        monkeypatch.setattr(cuda, "cuMemMap", _fake_map)
+        monkeypatch.setattr(
+            cuda,
+            "cuMemAddressFree",
+            lambda ptr, size: freed_vas.append((int(ptr), int(size)))
+            or (cuda.CUresult.CUDA_SUCCESS,),
+        )
+        monkeypatch.setattr(cuda, "cuMemSetAccess", lambda *args: (cuda.CUresult.CUDA_SUCCESS,))
+        monkeypatch.setattr(cuda, "cuMemUnmap", lambda *args: (cuda.CUresult.CUDA_SUCCESS,))
+        monkeypatch.setattr(cuda, "cuMemRelease", lambda *args: (cuda.CUresult.CUDA_SUCCESS,))
+        monkeypatch.setattr(
+            _mnnvl_utils.ctypes,
+            "CDLL",
+            lambda *args, **kwargs: SimpleNamespace(
+                syscall=lambda *a: os.open("/dev/null", os.O_RDONLY)
+            ),
+        )
+        monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
+
+        def _worker(rank: int) -> None:
+            rank_local.rank = rank
+            mapping = _FakeMapping()
+            setattr(mapping, "rank", rank)
+            try:
+                mem = rank_classes[rank](mapping, 4096)
+                if exercise_restore:
+                    mem.checkpoint_prepare()
+                    mem.checkpoint_restore(comms[rank])
+            except BaseException as exc:
+                outcomes[rank] = exc
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        return outcomes, created_types, rank_classes, freed_vas
+
+    # 1. One-rank probe OOM raises collectively on both ranks.
+    outcomes, _, _, _ = _run_two_ranks(
+        [fabric_t, RuntimeError("CUDA_ERROR_OUT_OF_MEMORY")],
+        [("hostA", "bootA"), ("hostA", "bootA")],
+    )
+    assert all(isinstance(err, RuntimeError) and "OUT_OF_MEMORY" in str(err) for err in outcomes)
+
+    # 2. Mixed fabric/POSIX agrees on POSIX at open AND preserves POSIX through real restore.
+    outcomes, created_types, _, _ = _run_two_ranks(
+        [fabric_t, posix_t],
+        [("hostA", "bootA"), ("hostA", "bootA")],
+        exercise_restore=True,
+    )
+    assert outcomes == [None, None], outcomes
+    assert created_types == [[posix_t, posix_t], [posix_t, posix_t]]
+
+    # 3. Cross-host without fabric on all ranks raises collectively on both ranks.
+    outcomes, _, _, _ = _run_two_ranks(
+        [fabric_t, posix_t],
+        [("hostA", "bootA"), ("hostB", "bootB")],
+    )
+    assert all(isinstance(err, RuntimeError) and "multiple hosts" in str(err) for err in outcomes)
+
+    # 4. KeyboardInterrupt during open rolls back the newly reserved VA; during restore marks BROKEN.
+    outcomes, _, rank_classes, freed_vas = _run_two_ranks(
+        [posix_t, posix_t],
+        [("hostA", "bootA"), ("hostA", "bootA")],
+        interrupt_on_map_call=1,
+    )
+    assert all(isinstance(err, KeyboardInterrupt) for err in outcomes), outcomes
+    assert len(freed_vas) == 2
+    assert all(rc.current_start_address == 0 and rc.allocated_map == {} for rc in rank_classes)
+
+    outcomes, _, rank_classes, _ = _run_two_ranks(
+        [posix_t, posix_t],
+        [("hostA", "bootA"), ("hostA", "bootA")],
+        exercise_restore=True,
+        interrupt_on_map_call=3,
+    )
+    assert all(isinstance(err, KeyboardInterrupt) for err in outcomes), outcomes
+    for rc in rank_classes:
+        record = next(iter(rc.allocated_map.values()))
+        assert record.state is _mnnvl_utils._MnnvlAllocationState.BROKEN
+        assert record.pending_comm is None
+
+
+@pytest.mark.cpu_only
+def test_create_and_map_handles_falls_back_to_scm_rights_on_pidfd_eperm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import errno
+    import os
+    import socket as socket_mod
+    import threading
+    from types import SimpleNamespace
+
+    from torch.distributed import HashStore
+
+    from tensorrt_llm._torch.modules.dwdp.rendezvous import StoreDwdpGroup
+
+    cuda = _mnnvl_utils.cuda
+
+    class _IsolatedMnnvl(MnnvlMemory):
+        pass
+
+    rank_local = threading.local()
+
+    def _deny_syscall(num, *args):
+        if num == 438:
+            return -1
+        return os.open("/dev/null", os.O_RDONLY)
+
+    monkeypatch.setattr(MnnvlMemory, "dev_id", 0)
+    monkeypatch.setattr(cuda, "cuCtxGetDevice", lambda: (cuda.CUresult.CUDA_SUCCESS, 0))
+    monkeypatch.setattr(
+        cuda,
+        "cuMemCreate",
+        lambda size, prop, flags=0: (cuda.CUresult.CUDA_SUCCESS, 10 + rank_local.rank),
+    )
+    monkeypatch.setattr(cuda, "cuMemMap", lambda *args: (cuda.CUresult.CUDA_SUCCESS,))
+    monkeypatch.setattr(cuda, "cuMemUnmap", lambda *args: (cuda.CUresult.CUDA_SUCCESS,))
+    monkeypatch.setattr(cuda, "cuMemRelease", lambda *args: (cuda.CUresult.CUDA_SUCCESS,))
+    monkeypatch.setattr(cuda, "cuMemSetAccess", lambda *args: (cuda.CUresult.CUDA_SUCCESS,))
+    monkeypatch.setattr(
+        _mnnvl_utils.ctypes, "CDLL", lambda *args, **kwargs: SimpleNamespace(syscall=_deny_syscall)
+    )
+    monkeypatch.setattr(_mnnvl_utils.ctypes, "get_errno", lambda: errno.EPERM)
+    monkeypatch.setattr(_mnnvl_utils, "peer_host_info", lambda: ("hostA", "bootA"), raising=False)
+    prop = _make_prop(0, use_fabric=False)
+    monkeypatch.setattr(MnnvlMemory, "get_allocation_prop", classmethod(lambda cls, dev_id: prop))
+
+    def _run_two_ranks(export_fn, import_fn, comm_factory=None):
+        store = HashStore()
+        outcomes = [None, None]
+        monkeypatch.setattr(cuda, "cuMemExportToShareableHandle", export_fn)
+        monkeypatch.setattr(cuda, "cuMemImportFromShareableHandle", import_fn)
+
+        def _worker(rank: int) -> None:
+            rank_local.rank = rank
+            comm = (
+                comm_factory(store, rank)
+                if comm_factory is not None
+                else StoreDwdpGroup(rank, 2, "unused", timeout_s=5, store=store)
+            )
+            try:
+                outcomes[rank] = _IsolatedMnnvl._create_and_map_handles(
+                    comm, 4096, 0x10000, 0x4000, 0
+                )
+            except BaseException as exc:
+                outcomes[rank] = exc
+
+        threads = [threading.Thread(target=_worker, args=(r,)) for r in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+            assert not thread.is_alive()
+        return outcomes
+
+    # 1. EPERM falls back to real SCM_RIGHTS with FD_CLOEXEC and leaves zero leaked FDs.
+    fd_count_before = len(os.listdir("/proc/self/fd"))
+    pipes = [os.pipe(), os.pipe()]
+    os.write(pipes[0][1], b"rank0")
+    os.write(pipes[1][1], b"rank1")
+    os.close(pipes[0][1])
+    os.close(pipes[1][1])
+    imported_payloads: list[dict[int, bytes]] = [{}, {}]
+    imported_inheritable: list[bool] = []
+
+    def _fake_import(fd, htype):
+        imported_inheritable.append(os.get_inheritable(int(fd)))
+        data = os.read(int(fd), 16)
+        imported_payloads[rank_local.rank][len(imported_payloads[rank_local.rank])] = data
+        return (cuda.CUresult.CUDA_SUCCESS, 100 + int(fd))
+
+    outcomes = _run_two_ranks(
+        lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, pipes[rank_local.rank][0]),
+        _fake_import,
+    )
+    assert all(isinstance(res, list) and len(res) == 2 for res in outcomes), outcomes
+    assert imported_payloads[0] == {0: b"rank1"}
+    assert imported_payloads[1] == {0: b"rank0"}
+    assert imported_inheritable == [False, False]
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 2. Socket setup failure on rank 0 raises collectively on both ranks without leaking FDs.
+    real_socket = socket_mod.socket
+
+    def _flaky_socket(*args, **kwargs):
+        if getattr(rank_local, "rank", None) == 0:
+            raise OSError("socket creation failed")
+        return real_socket(*args, **kwargs)
+
+    monkeypatch.setattr(_mnnvl_utils.socket, "socket", _flaky_socket)
+    try:
+        outcomes = _run_two_ranks(
+            lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+            lambda fd, t: (cuda.CUresult.CUDA_SUCCESS, 100),
+        )
+        assert all(
+            isinstance(err, RuntimeError) and "socket creation failed" in str(err)
+            for err in outcomes
+        ), outcomes
+        assert len(os.listdir("/proc/self/fd")) == fd_count_before
+    finally:
+        monkeypatch.setattr(_mnnvl_utils.socket, "socket", real_socket)
+
+    # 3. Failed rendezvous allgather closes bound sockets with zero FD leak.
+    class _FailingRendezvousComm(StoreDwdpGroup):
+        def allgather(self, obj):
+            if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], bytes):
+                raise RuntimeError("rendezvous failed")
+            return super().allgather(obj)
+
+    outcomes = _run_two_ranks(
+        lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+        lambda fd, t: (cuda.CUresult.CUDA_SUCCESS, 100),
+        comm_factory=lambda s, r: _FailingRendezvousComm(r, 2, "unused", timeout_s=5, store=s),
+    )
+    assert all(
+        isinstance(err, RuntimeError) and "rendezvous failed" in str(err) for err in outcomes
+    ), outcomes
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 4. Recipient authentication via SO_PEERCRED rejects an impostor PID BEFORE transferring FDs.
+    import subprocess
+    import sys
+    import uuid
+
+    impostor_name = f"trtllm-impostor-{os.getpid()}-{uuid.uuid4().hex}"
+    impostor_addr = b"\0" + impostor_name.encode("ascii")
+    impostor_script = (
+        "import array, socket, sys\n"
+        "addr = b'\\0' + sys.argv[1].encode('ascii')\n"
+        "s = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)\n"
+        "s.bind(addr)\n"
+        "s.listen(4)\n"
+        "print('READY', flush=True)\n"
+        "s.settimeout(5)\n"
+        "total_fds = 0\n"
+        "for _ in range(2):\n"
+        "    conn, _ = s.accept()\n"
+        "    conn.settimeout(5)\n"
+        "    msg, ancdata, _, _ = conn.recvmsg(16, socket.CMSG_SPACE(array.array('i').itemsize))\n"
+        "    fds = array.array('i')\n"
+        "    for lvl, typ, data in ancdata:\n"
+        "        if lvl == socket.SOL_SOCKET and typ == socket.SCM_RIGHTS:\n"
+        "            fds.frombytes(data[: len(data) - (len(data) % fds.itemsize)])\n"
+        "    total_fds += len(fds)\n"
+        "    conn.close()\n"
+        "print(f'FDS={total_fds}', flush=True)\n"
+        "s.close()\n"
+    )
+    proc = subprocess.Popen(
+        [sys.executable, "-c", impostor_script, impostor_name],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None and proc.stdout.readline().strip() == "READY"
+
+        class _HijackedPeerComm(StoreDwdpGroup):
+            def allgather(self, obj):
+                res = super().allgather(obj)
+                if isinstance(obj, tuple) and len(obj) == 2 and isinstance(obj[0], bytes):
+                    peer = 1 - self.Get_rank()
+                    res = list(res)
+                    res[peer] = (impostor_addr, None)
+                return res
+
+        outcomes = _run_two_ranks(
+            lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+            lambda fd, t: (cuda.CUresult.CUDA_SUCCESS, 100),
+            comm_factory=lambda s, r: _HijackedPeerComm(r, 2, "unused", timeout_s=5, store=s),
+        )
+        out_line = proc.stdout.readline().strip()
+        proc.wait(timeout=5)
+        assert out_line == "FDS=0", f"impostor must receive 0 FDs, got {out_line!r}"
+        assert all(
+            isinstance(err, RuntimeError) and "Rejected unexpected Unix socket peer" in str(err)
+            for err in outcomes
+        ), outcomes
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        if proc.stdout is not None:
+            proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 5. Cancellation (KeyboardInterrupt) at completion collective closes all received FDs.
+    class _InterruptOnCompletionComm(StoreDwdpGroup):
+        def allgather(self, obj):
+            if obj is None:
+                raise KeyboardInterrupt("cancelled during completion")
+            return super().allgather(obj)
+
+    interrupt_outcomes = _run_two_ranks(
+        lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+        lambda fd, t: (cuda.CUresult.CUDA_SUCCESS, 100),
+        comm_factory=lambda s, r: _InterruptOnCompletionComm(r, 2, "unused", timeout_s=5, store=s),
+    )
+    assert all(isinstance(err, KeyboardInterrupt) for err in interrupt_outcomes), interrupt_outcomes
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before

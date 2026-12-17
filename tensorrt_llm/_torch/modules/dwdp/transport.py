@@ -40,12 +40,17 @@ Design:
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 from types import TracebackType
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
 
+from tensorrt_llm._torch.distributed.mnnvl_memory import (
+    agree_on_peer_handle_type,
+    exchange_posix_fd_via_scm_rights,
+)
 from tensorrt_llm.logger import logger
 
 try:
@@ -73,14 +78,14 @@ from .vmm import (
     unmap_va,
 )
 
-# Linux ``pidfd_open(2)`` and ``pidfd_getfd(2)`` syscall numbers (x86_64 /
-# aarch64 share the same numbers).  Used on the POSIX_FILE_DESCRIPTOR path
-# to dup an FD from a sibling DWDP MPI worker into the local fd table so
-# ``cuMemImportFromShareableHandle(fd, POSIX_FILE_DESCRIPTOR)`` accepts it.
-# Mirrors ``MnnvlMemory.open_mnnvl_memory`` in
-# ``tensorrt_llm/_torch/distributed/mnnvl_memory.py``.
 _SYS_pidfd_open = 434
 _SYS_pidfd_getfd = 438
+
+
+class _PidfdError(RuntimeError):
+    def __init__(self, message: str, errno_value: int) -> None:
+        super().__init__(message)
+        self.errno_value = errno_value
 
 
 def _pidfd_open(pid: int) -> int:
@@ -88,7 +93,7 @@ def _pidfd_open(pid: int) -> int:
     fd = libc.syscall(_SYS_pidfd_open, pid, 0)
     if fd < 0:
         err = ctypes.get_errno()
-        raise RuntimeError(f"pidfd_open({pid}) failed with errno {err}: {os.strerror(err)}")
+        raise _PidfdError(f"pidfd_open({pid}) failed with errno {err}: {os.strerror(err)}", err)
     return fd
 
 
@@ -101,14 +106,14 @@ def _pidfd_getfd(pidfd: int, remote_fd: int) -> int:
             f"pidfd_getfd(pidfd={pidfd}, fd={remote_fd}) failed with errno "
             f"{err}: {os.strerror(err)}."
         )
-        if err == 1:  # EPERM
+        if err == errno.EPERM:
             msg += (
                 " Permission denied. If running in a container, try adding "
                 "--cap-add=SYS_PTRACE to your docker run command."
             )
         else:
             msg += " This may be due to kernel version (requires Linux 5.6+)."
-        raise RuntimeError(msg)
+        raise _PidfdError(msg, err)
     return local_fd
 
 
@@ -182,7 +187,7 @@ def _export_local_chunk(
         ``(handle, payload)``: the handle and its export (FABRIC bytes or a POSIX FD).
     """
     # (a) Create the fabric handle
-    handle = create_fabric_handle(phys_size, device_id)
+    handle = create_fabric_handle(phys_size, device_id, handle_type=htype)
     local_handles.append(handle)
 
     # (b) Reserve temp VA, map, set access, create tensor view
@@ -258,6 +263,28 @@ def _check_peer_exports(
             f"[DWDPTransport] Layer {layer_idx} {name}: {'; '.join(problems)}. No peer handle "
             f"was imported; every rank of the DWDP group raises this."
         )
+
+
+def agree_on_transport(
+    comm: GroupComm,
+    device_id: int,
+) -> Tuple[cuda.CUmemAllocationHandleType, List[int]]:
+    """Collectively agree on FABRIC vs POSIX_FD transport and validate host locality."""
+    use_fabric, gathered_pids = agree_on_peer_handle_type(
+        comm,
+        lambda: (
+            peer_handle_type(device_id) == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+        ),
+        label="[DWDPTransport]",
+        operation="DWDP transport capability",
+        extra=os.getpid(),
+    )
+    if use_fabric:
+        return cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC, []
+    return (
+        cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR,
+        [int(pid) for pid in gathered_pids],
+    )
 
 
 class DWDPTransport:
@@ -340,6 +367,10 @@ class DWDPTransport:
         dwdp_rank: int,
         device_id: int,
         partition: ExpertPartition,
+        *,
+        handle_type: Optional[cuda.CUmemAllocationHandleType] = None,
+        all_pids: Optional[List[int]] = None,
+        granularity: Optional[int] = None,
     ) -> DWDPTransport:
         """Allocate MNNVL handles, populate them, and exchange with all peers.
 
@@ -395,20 +426,56 @@ class DWDPTransport:
             RuntimeError: If any CUDA operation fails, on any rank: every rank
                 raises after the same allgather.
         """
-        granularity = get_allocation_granularity(device_id)
-        htype = peer_handle_type()
-        is_posix_fd = (
-            htype == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-        )
+        if handle_type is None and all_pids is None and granularity is None:
+            htype, gathered_pids = agree_on_transport(comm, device_id)
+            is_posix_fd = (
+                htype == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+            )
+            gran_error = None
+            local_granularity: Optional[int] = None
+            try:
+                local_granularity = get_allocation_granularity(device_id, handle_type=htype)
+            except Exception as exc:  # noqa: BLE001 - reported collectively below
+                gran_error = _describe_error(exc)
+            gran_reports = comm.allgather(("granularity", local_granularity, gran_error))
+            gran_failed = [
+                f"rank {rank}: {err}"
+                for rank, (_tag, _gran, err) in enumerate(gran_reports)
+                if err is not None
+            ]
+            if gran_failed:
+                raise RuntimeError(
+                    "[DWDPTransport] Allocation granularity query failed on one or more ranks: "
+                    + "; ".join(gran_failed)
+                    + ". Every rank of the DWDP group raises this."
+                )
+            assert local_granularity is not None
+            granularity = local_granularity
+        elif (
+            handle_type is not None
+            and granularity is not None
+            and (
+                handle_type
+                != cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+                or (all_pids is not None and len(all_pids) == partition.dwdp_size)
+            )
+        ):
+            htype = handle_type
+            gathered_pids = list(all_pids or [])
+            is_posix_fd = (
+                htype == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+            )
+        else:
+            raise ValueError(
+                "[DWDPTransport] Pass either none or all of the pre-agreed transport state "
+                "(handle_type, granularity, and all_pids for POSIX_FD)."
+            )
 
-        # POSIX_FD path: dup peer FDs into our fd table via pidfd_getfd.
-        # Phase 2 opens one pidfd per peer ≠ self before importing its
-        # handles; they are closed after the Phase 3 allgather.
-        # ``peer_pidfds`` is empty on the FABRIC path (aarch64 / GB200).
         peer_pidfds: Dict[int, int] = {}
         # FDs returned by ``cuMemExportToShareableHandle`` on this rank.
-        # Must outlive every peer's ``pidfd_getfd`` (Phase 2) but are
-        # closed right after the Phase 3 allgather — at that point every
+        # Must outlive every peer's Phase 2 FD transfer (pidfd_getfd or
+        # SCM_RIGHTS fallback) and are closed right after the Phase 3 allgather
+        # — at that point every
         # peer has finished dup-ing them and the FDs no longer back
         # anything we need.  ``cuMemImportFromShareableHandle`` dups the
         # peer-side FD internally, so we do NOT have to track imported
@@ -444,11 +511,9 @@ class DWDPTransport:
         # indexed by peer rank.  Populated in Phase 1, consumed in Phase 2.
         # Payload is ``bytes`` on FABRIC and ``int`` (FD) on POSIX_FD.
         all_exports: Dict[Tuple[int, str], List[Union[bytes, int]]] = {}
+        use_scm_rights = False
 
         try:
-            # On POSIX_FD: every rank's pid, for the pidfds Phase 2 opens.
-            all_pids = comm.allgather(os.getpid()) if is_posix_fd else []
-
             # ----------------------------------------------------------
             # Phase 1: Allocate local handles and allgather exports
             # ----------------------------------------------------------
@@ -509,45 +574,98 @@ class DWDPTransport:
                 f"[DWDPTransport] Rank {dwdp_rank}: all handles exported, importing peer handles..."
             )
 
+            # On POSIX_FD, probe pidfd_open + pidfd_getfd across every peer so
+            # pidfd stays untouched when permitted; fall back collectively to
+            # per-weight AF_UNIX SCM_RIGHTS if any peer returns EPERM or ENOSYS.
+            if is_posix_fd and dwdp_size > 1 and local_export_fds:
+                first_key = min(all_exports.keys())
+                probe_err: Optional[str] = None
+                probe_errno: Optional[int] = None
+                try:
+                    for probe_peer in range(dwdp_size):
+                        if probe_peer == dwdp_rank:
+                            continue
+                        pidfd = _pidfd_open(gathered_pids[probe_peer])
+                        peer_pidfds[probe_peer] = pidfd
+                        probe_dup = _pidfd_getfd(pidfd, int(all_exports[first_key][probe_peer]))
+                        try:
+                            os.close(probe_dup)
+                        except OSError:
+                            pass
+                except _PidfdError as exc:
+                    probe_err = str(exc)
+                    probe_errno = exc.errno_value
+                except Exception as exc:  # noqa: BLE001
+                    probe_err = _describe_error(exc)
+                probe_reports = comm.allgather(("pidfd_probe", probe_err, probe_errno))
+                probe_failed = [
+                    f"rank {rank}: {err}"
+                    for rank, (_tag, err, _eno) in enumerate(probe_reports)
+                    if err is not None
+                ]
+                if probe_failed:
+                    for pidfd in peer_pidfds.values():
+                        try:
+                            os.close(pidfd)
+                        except OSError:
+                            pass
+                    peer_pidfds.clear()
+                    if all(
+                        eno in (errno.EPERM, errno.ENOSYS)
+                        for _tag, err, eno in probe_reports
+                        if err is not None
+                    ):
+                        use_scm_rights = True
+                    else:
+                        raise RuntimeError(
+                            "[DWDPTransport] POSIX FD pidfd import failed on one or more ranks: "
+                            + "; ".join(probe_failed)
+                            + ". Every rank of the DWDP group raises this."
+                        )
+
             # ----------------------------------------------------------
             # Phase 2: Import peer handles and create tensor views
             # ----------------------------------------------------------
             # Local work only: a failure becomes this rank's Phase 3 status.
             import_error = None
+            ordered_pairs = [
+                (layer_idx, name)
+                for layer_idx in sorted(layer_weight_specs.keys())
+                for name in sorted(layer_weight_specs[layer_idx].keys())
+            ]
             try:
-                for peer_rank in range(dwdp_size):
-                    if peer_rank == dwdp_rank:
-                        continue
-                    if is_posix_fd:
-                        # The pidfd through which (b) dups the peer's FDs.
-                        peer_pidfds[peer_rank] = _pidfd_open(all_pids[peer_rank])
-
-                    # The peer's range in the agreed partition: its handle is
-                    # handle_geometry() of that range, the size it allocated,
-                    # and its view has that range's rows, which may differ
-                    # from ours under the balanced partition or for a capped
-                    # last rank.
-                    peer_local_start, peer_local_end = peer_ranges[peer_rank]
-                    for layer_idx in sorted(layer_weight_specs.keys()):
-                        weight_specs = layer_weight_specs[layer_idx]
-                        for name in sorted(weight_specs.keys()):
-                            spec = weight_specs[name]
-
+                for pair_idx, (layer_idx, name) in enumerate(ordered_pairs):
+                    spec = layer_weight_specs[layer_idx][name]
+                    weight_scm_fds: Optional[List[int]] = None
+                    if is_posix_fd and use_scm_rights:
+                        weight_scm_fds = exchange_posix_fd_via_scm_rights(
+                            comm,
+                            local_export_fds[pair_idx],
+                            gathered_pids,
+                            rank=dwdp_rank,
+                            world_size=dwdp_size,
+                        )
+                    try:
+                        if import_error is not None:
+                            continue
+                        for peer_rank in range(dwdp_size):
+                            if peer_rank == dwdp_rank:
+                                continue
+                            peer_local_start, peer_local_end = peer_ranges[peer_rank]
                             phys_size, peer_data_offset = handle_geometry(
                                 spec.expert_bytes, peer_local_start, peer_local_end, granularity
                             )
 
-                            # (a) Retrieve peer handle payload from Phase 1 cache.
-                            peer_payload = all_exports[(layer_idx, name)][peer_rank]
-
-                            # (b) Import the handle.  On POSIX_FD we first dup
-                            # the peer's FD into our fd table via pidfd_getfd;
-                            # cuMemImportFromShareableHandle then accepts that
-                            # local FD and dups it internally, so we close
-                            # ours immediately after the import returns.  On
-                            # FABRIC the bytes blob is consumed directly.
                             if is_posix_fd:
-                                local_fd = _pidfd_getfd(peer_pidfds[peer_rank], int(peer_payload))
+                                if use_scm_rights:
+                                    assert weight_scm_fds is not None
+                                    local_fd = weight_scm_fds[peer_rank]
+                                    weight_scm_fds[peer_rank] = -1
+                                else:
+                                    peer_payload = all_exports[(layer_idx, name)][peer_rank]
+                                    local_fd = _pidfd_getfd(
+                                        peer_pidfds[peer_rank], int(peer_payload)
+                                    )
                                 try:
                                     imported_handle = _import_handle(local_fd, htype)
                                 finally:
@@ -559,6 +677,7 @@ class DWDPTransport:
                                             f"imported FD {local_fd}: {e}"
                                         )
                             else:
+                                peer_payload = all_exports[(layer_idx, name)][peer_rank]
                                 imported_handle = _import_handle(peer_payload, htype)
                             imported_handles.append(imported_handle)
 
@@ -608,8 +727,22 @@ class DWDPTransport:
                                 f"peer={peer_rank} layer={layer_idx} name={name} "
                                 f"peer_data_offset={peer_data_offset}"
                             )
+                    except Exception as exc:  # reported to the peers in Phase 3
+                        if import_error is None:
+                            import_error = exc
+                        if not use_scm_rights:
+                            break
+                    finally:
+                        if weight_scm_fds is not None:
+                            for leftover_fd in weight_scm_fds:
+                                if leftover_fd >= 0:
+                                    try:
+                                        os.close(leftover_fd)
+                                    except OSError:
+                                        pass
             except Exception as exc:  # reported to the peers in Phase 3
-                import_error = exc
+                if import_error is None:
+                    import_error = exc
 
             # ----------------------------------------------------------
             # Phase 3: allgather(status) — all handles imported
@@ -619,6 +752,12 @@ class DWDPTransport:
             # raises on every rank here.
             import_status = None if import_error is None else _describe_error(import_error)
             statuses = _allgather_keeping(comm, import_status, import_error)
+            for pidfd in peer_pidfds.values():
+                try:
+                    os.close(pidfd)
+                except OSError as e:
+                    logger.warning(f"[DWDPTransport] Failed to close pidfd {pidfd}: {e}")
+            peer_pidfds.clear()
             if import_error is not None:
                 raise import_error
             failed = [
@@ -631,15 +770,6 @@ class DWDPTransport:
                     f"[DWDPTransport] Importing the peer handles failed on "
                     f"{'; '.join(failed)}. Every rank of the DWDP group raises this."
                 )
-
-            # POSIX_FD: close the per-peer pidfds — they're no longer
-            # needed once every imported handle has been created.
-            for pidfd in peer_pidfds.values():
-                try:
-                    os.close(pidfd)
-                except OSError as e:
-                    logger.warning(f"[DWDPTransport] Failed to close pidfd {pidfd}: {e}")
-            peer_pidfds.clear()
 
             # POSIX_FD: close our exported FDs.  They had to stay open
             # through Phase 2 so peers could ``pidfd_getfd`` them, but
@@ -674,7 +804,7 @@ class DWDPTransport:
                 local_export_fds=local_export_fds,
             )
 
-        except Exception as exc:
+        except BaseException as exc:
             # On failure, log the original exception then clean up everything
             # we allocated so far.
             logger.error(

@@ -12,16 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import array
 import ctypes
 import errno
 import functools
 import os
 import platform
+import socket
+import struct
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any, List, Optional, Protocol
+from typing import Any, Callable, List, Optional, Protocol, Sequence
 
 import pynvml
 import torch
@@ -34,6 +38,11 @@ except ImportError:
 from torch.utils._python_dispatch import _disable_current_modes
 
 from tensorrt_llm._dlpack_utils import pack_strided_memory
+from tensorrt_llm._torch.distributed.peer_buffers import (
+    device_supports_fabric,
+    peer_host_ids,
+    peer_host_info,
+)
 from tensorrt_llm._utils import is_sm_120f, mpi_comm, mpi_disabled
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
@@ -88,6 +97,237 @@ _MNNVL_CHECKPOINT_COLLECTIVE_POLL_INTERVAL_S = 0.01
 _MNNVL_CHECKPOINT_REQUEST_CLEANUP_TIMEOUT_S = 0.1
 _MNNVL_CHECKPOINT_ALLGATHER_TAG = 31415
 _MNNVL_CHECKPOINT_ORPHANED_REQUESTS: list[Any] = []
+
+
+def agree_on_peer_handle_type(
+    comm: Any,
+    probe_fn: Callable[[], bool],
+    *,
+    label: str = "MNNVL",
+    operation: str = "transport capability",
+    extra: Any = None,
+) -> tuple[bool, list[Any]]:
+    """Collectively agree on FABRIC vs POSIX_FD transport and validate host locality."""
+    local_error = None
+    local_is_fabric = False
+    try:
+        local_is_fabric = bool(probe_fn())
+    except Exception as error:
+        local_error = f"{type(error).__name__}: {error}"
+
+    reports = _checkpoint_allgather(
+        comm,
+        {
+            "tag": "transport",
+            "error": local_error,
+            "is_fabric": local_is_fabric,
+            "host_info": peer_host_info(),
+            "extra": extra,
+        },
+        operation=operation,
+    )
+    probe_errors = [
+        f"rank {rank}: {payload['error']}"
+        for rank, payload in enumerate(reports)
+        if payload["error"] is not None
+    ]
+    if probe_errors:
+        raise RuntimeError(
+            f"{label} transport capability probe failed on one or more ranks:\n"
+            + "\n".join(probe_errors)
+        )
+
+    use_fabric = all(payload["is_fabric"] for payload in reports)
+    if not use_fabric:
+        host_ids = peer_host_ids([payload["host_info"] for payload in reports])
+        if len(set(host_ids)) > 1:
+            hosts = [payload["host_info"][0] for payload in reports]
+            non_fabric_ranks = [
+                f"rank {rank} ({hosts[rank]})"
+                for rank, payload in enumerate(reports)
+                if not payload["is_fabric"]
+            ]
+            raise RuntimeError(
+                f"{label} across multiple hosts requires CUDA fabric handles on every rank; "
+                "POSIX file descriptor sharing is host-local. Ranks without fabric handles: "
+                + ", ".join(non_fabric_ranks)
+            )
+    return use_fabric, [payload["extra"] for payload in reports]
+
+
+def exchange_posix_fd_via_scm_rights(
+    comm: Any,
+    local_fd: int,
+    peer_pids: Sequence[int],
+    *,
+    rank: Optional[int] = None,
+    world_size: Optional[int] = None,
+) -> list[int]:
+    """Exchange one POSIX file descriptor per rank via AF_UNIX SOCK_SEQPACKET SCM_RIGHTS.
+
+    Authenticates each connected recipient and sender via kernel ``SO_PEERCRED``
+    before transferring or accepting any descriptor, sets ``FD_CLOEXEC``
+    atomically via ``MSG_CMSG_CLOEXEC``, uses a fresh per-exchange timeout, and
+    releases all sockets and unreturned descriptors on every exit including
+    cancellation. Returns a ``world_size``-length list with ``-1`` at ``rank``.
+    """
+    my_rank = comm.Get_rank() if rank is None else rank
+    world = comm.Get_size() if world_size is None else world_size
+    received: list[int] = [-1] * world
+    if world <= 1:
+        return received
+
+    listener: Optional[socket.socket] = None
+    extra_fds: list[int] = []
+    try:
+        my_addr: Optional[bytes] = None
+        setup_error: Optional[str] = None
+        try:
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            my_addr = f"\0trtllm-mnnvl-fd-{os.getpid()}-{uuid.uuid4().hex}".encode("ascii")
+            listener.bind(my_addr)
+            listener.listen(max(world, 16))
+        except Exception as error:
+            setup_error = f"{type(error).__name__}: {error}"
+            my_addr = None
+
+        reports = _checkpoint_allgather(
+            comm,
+            (my_addr, setup_error),
+            operation="POSIX FD socket rendezvous",
+        )
+        setup_errors = [
+            f"rank {peer_rank}: {err}"
+            for peer_rank, (_addr, err) in enumerate(reports)
+            if err is not None
+        ]
+        if setup_errors:
+            raise RuntimeError("POSIX FD socket setup failed:\n" + "\n".join(setup_errors))
+
+        assert listener is not None
+        addrs = [addr for addr, _err in reports]
+        expected_pids = [int(pid) for pid in peer_pids]
+        expected_peer_pids = {expected_pids[r] for r in range(world) if r != my_rank}
+        my_uid = os.getuid()
+        cred_size = struct.calcsize("3i")
+        fd_arr = array.array("i", [int(local_fd)])
+        cmsg_space = socket.CMSG_SPACE(fd_arr.itemsize)
+        deadline = time.monotonic() + _MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S
+        local_error: Optional[str] = None
+        try:
+            for step in range(1, world):
+                dest_rank = (my_rank + step) % world
+                client = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+                try:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out connecting for POSIX FD Unix socket exchange")
+                    client.settimeout(remaining)
+                    client.connect(addrs[dest_rank])
+                    dest_pid, dest_uid, _dest_gid = struct.unpack(
+                        "3i",
+                        client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, cred_size),
+                    )
+                    if dest_uid != my_uid or dest_pid != expected_pids[dest_rank]:
+                        raise PermissionError(
+                            f"Rejected unexpected Unix socket peer rank={dest_rank} "
+                            f"pid={dest_pid} uid={dest_uid}"
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out sending POSIX FD over Unix socket")
+                    client.settimeout(remaining)
+                    client.sendmsg(
+                        [struct.pack("<I", my_rank)],
+                        [(socket.SOL_SOCKET, socket.SCM_RIGHTS, fd_arr)],
+                    )
+                finally:
+                    try:
+                        client.close()
+                    except OSError:
+                        pass
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Timed out accepting POSIX FD Unix socket peer")
+                listener.settimeout(remaining)
+                conn, _ = listener.accept()
+                try:
+                    peer_pid, peer_uid, _peer_gid = struct.unpack(
+                        "3i",
+                        conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, cred_size),
+                    )
+                    if peer_uid != my_uid or peer_pid not in expected_peer_pids:
+                        raise PermissionError(
+                            f"Rejected unexpected Unix socket peer pid={peer_pid} uid={peer_uid}"
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Timed out receiving POSIX FD over Unix socket")
+                    conn.settimeout(remaining)
+                    msg, ancdata, flags, _addr = conn.recvmsg(
+                        16, cmsg_space, socket.MSG_CMSG_CLOEXEC
+                    )
+                    msg_fds = array.array("i")
+                    for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                        if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                            msg_fds.frombytes(
+                                cmsg_data[: len(cmsg_data) - (len(cmsg_data) % msg_fds.itemsize)]
+                            )
+                    extra_fds.extend(msg_fds)
+                finally:
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                if (flags & socket.MSG_CTRUNC) or len(msg) != 4 or len(msg_fds) != 1:
+                    raise RuntimeError("Malformed SCM_RIGHTS message from Unix socket peer")
+                (sender_rank,) = struct.unpack("<I", msg)
+                if (
+                    sender_rank >= world
+                    or sender_rank == my_rank
+                    or peer_pid != expected_pids[sender_rank]
+                ):
+                    raise PermissionError(
+                        f"Rejected unexpected Unix socket peer rank={sender_rank} "
+                        f"pid={peer_pid} uid={peer_uid}"
+                    )
+                if received[sender_rank] >= 0:
+                    raise RuntimeError(f"Duplicate POSIX FD received from rank {sender_rank}")
+                received[sender_rank] = msg_fds[0]
+                extra_fds.pop()
+        except Exception as error:
+            local_error = f"{type(error).__name__}: {error}"
+
+        try:
+            listener.close()
+        except OSError:
+            pass
+        listener = None
+
+        errors = _checkpoint_allgather(
+            comm,
+            local_error,
+            operation="POSIX FD socket completion",
+        )
+        failed = [
+            f"rank {peer_rank}: {err}" for peer_rank, err in enumerate(errors) if err is not None
+        ]
+        if failed:
+            raise RuntimeError("POSIX FD socket exchange failed:\n" + "\n".join(failed))
+        return received
+    except BaseException:
+        for fd in {fd for fd in (*received, *extra_fds) if fd >= 0}:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        raise
+    finally:
+        if listener is not None:
+            try:
+                listener.close()
+            except OSError:
+                pass
 
 
 class MnnvlCheckpointCommunicator(Protocol):
@@ -266,6 +506,7 @@ class _MnnvlAllocationRecord:
     comm_signature: tuple[int, ...] = ()
     state: _MnnvlAllocationState = _MnnvlAllocationState.MAPPED
     pending_comm: Any = None
+    use_fabric: Optional[bool] = None
 
 
 class MnnvlMemory:
@@ -471,34 +712,151 @@ class MnnvlMemory:
         cls.comm = None
         cls.comm_signature = None
 
-    @classmethod
-    def get_allocation_prop(cls, dev_id: int):
+    @staticmethod
+    def _fabric_unsupported_cu_errors() -> tuple[Any, ...]:
+        return (
+            cuda.CUresult.CUDA_ERROR_NOT_SUPPORTED,
+            cuda.CUresult.CUDA_ERROR_NOT_PERMITTED,
+            cuda.CUresult.CUDA_ERROR_INVALID_VALUE,
+        )
+
+    @staticmethod
+    @functools.cache
+    def _supports_fabric_handle(dev_id: int) -> bool:
+        """Return whether CUDA fabric handles can be created, exported, and imported on ``dev_id``.
+
+        Reuses ``peer_buffers.device_supports_fabric`` for the device capability
+        attribute check and probes minimal-granularity ``CU_MEM_HANDLE_TYPE_FABRIC``
+        creation, export, and import (mirroring ``getMemHandleType()`` in
+        ``cpp/tensorrt_llm/runtime/ipcNvlsMemory.cu``). Unexpected driver errors
+        (such as out-of-memory) propagate without being cached as unsupported.
+        """
+        if not device_supports_fabric(dev_id):
+            logger.info(
+                f"[MnnvlMemory] dev {dev_id} does not support CUDA fabric handles; "
+                "using POSIX file descriptors."
+            )
+            return False
+
+        unsupported = MnnvlMemory._fabric_unsupported_cu_errors()
+        prop = cuda.CUmemAllocationProp()
+        prop.type = cuda.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
+        prop.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
+        prop.location.id = dev_id
+        prop.requestedHandleTypes = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+
+        err, granularity = cuda.cuMemGetAllocationGranularity(
+            prop=prop,
+            option=cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_MINIMUM,
+        )
+        if err in unsupported:
+            logger.info(
+                f"[MnnvlMemory] dev {dev_id} fabric granularity probe unsupported ({err}); "
+                "using POSIX file descriptors."
+            )
+            return False
+        _check_cu_result(err)
+        if granularity <= 0:
+            raise RuntimeError(f"Invalid fabric allocation granularity: {granularity}")
+
+        err, handle = cuda.cuMemCreate(granularity, prop, flags=0)
+        if err in unsupported:
+            logger.info(
+                f"[MnnvlMemory] dev {dev_id} fabric cuMemCreate unsupported ({err}); "
+                "using POSIX file descriptors."
+            )
+            return False
+        _check_cu_result(err)
+        imported = None
+        probe_failed = False
+        try:
+            err, exported = cuda.cuMemExportToShareableHandle(
+                handle,
+                cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
+                0,
+            )
+            if err in unsupported:
+                logger.info(
+                    f"[MnnvlMemory] dev {dev_id} fabric export unsupported ({err}); "
+                    "using POSIX file descriptors."
+                )
+                return False
+            _check_cu_result(err)
+            err, imported = cuda.cuMemImportFromShareableHandle(
+                exported.data,
+                cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC,
+            )
+            if err in unsupported:
+                logger.info(
+                    f"[MnnvlMemory] dev {dev_id} fabric import unsupported ({err}); "
+                    "using POSIX file descriptors."
+                )
+                return False
+            _check_cu_result(err)
+            return True
+        except BaseException:
+            probe_failed = True
+            raise
+        finally:
+            release_errors = []
+            for release_handle in (imported, handle):
+                if release_handle is None:
+                    continue
+                try:
+                    _check_cu_result(cuda.cuMemRelease(release_handle))
+                except RuntimeError as release_error:
+                    release_errors.append(release_error)
+            if release_errors:
+                if probe_failed:
+                    for release_error in release_errors:
+                        logger.warning(
+                            f"[MnnvlMemory] Failed to release fabric probe handle: {release_error}"
+                        )
+                else:
+                    raise release_errors[0]
+
+    @staticmethod
+    def _build_allocation_prop(dev_id: int, *, use_fabric: bool):
         location = cuda.CUmemLocation()
         location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
         location.id = dev_id
         allocation_prop = cuda.CUmemAllocationProp()
         allocation_prop.type = cuda.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
-
-        # TODO: We differentiate FABRIC for GB200 (aarch64) and POSIX_FILE_DESCRIPTOR for BB200 (x86_64).
-        # May need to find a better way to handle this.
-        arch = platform.machine().lower()
-        is_on_aarch64 = "aarch64" in arch
-        if is_on_aarch64:
-            allocation_prop.requestedHandleTypes = (
-                cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-            )
-        else:
-            allocation_prop.requestedHandleTypes = (
-                cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
-            )
+        allocation_prop.requestedHandleTypes = (
+            cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+            if use_fabric
+            else cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR
+        )
         allocation_prop.location = location
         return allocation_prop
 
     @classmethod
-    def get_allocation_granularity(cls, dev_id: int):
-        if cls.allocation_granularity != 0:
+    def _agree_on_allocation_prop(cls, comm, dev_id: int):
+        """Collectively agree on FABRIC vs POSIX_FD handle type and validate locality."""
+        use_fabric, _ = agree_on_peer_handle_type(
+            comm,
+            lambda: (
+                cls.get_allocation_prop(dev_id).requestedHandleTypes
+                == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+            ),
+            label="MNNVL",
+            operation="transport capability",
+        )
+        return cls._build_allocation_prop(dev_id, use_fabric=use_fabric)
+
+    @classmethod
+    def get_allocation_prop(cls, dev_id: int):
+        arch = platform.machine().lower()
+        is_on_aarch64 = "aarch64" in arch
+        use_fabric = is_on_aarch64 and cls._supports_fabric_handle(dev_id)
+        return cls._build_allocation_prop(dev_id, use_fabric=use_fabric)
+
+    @classmethod
+    def get_allocation_granularity(cls, dev_id: int, allocation_prop: Any = None):
+        if allocation_prop is None and cls.allocation_granularity != 0:
             return cls.allocation_granularity
-        allocation_prop = cls.get_allocation_prop(dev_id)
+        if allocation_prop is None:
+            allocation_prop = cls.get_allocation_prop(dev_id)
         option = cuda.CUmemAllocationGranularity_flags(
             cuda.CUmemAllocationGranularity_flags.CU_MEM_ALLOC_GRANULARITY_RECOMMENDED
         )
@@ -506,7 +864,7 @@ class MnnvlMemory:
             cuda.cuMemGetAllocationGranularity(prop=allocation_prop, option=option)
         )
         cls.allocation_granularity = granularity
-        return cls.allocation_granularity
+        return granularity
 
     @classmethod
     def new_mnnvl_memory_address(cls, mapping: Mapping, size: int):
@@ -550,6 +908,8 @@ class MnnvlMemory:
         start_address: int,
         rank_stride: int,
         address_offset: int,
+        *,
+        allocation_prop: Any = None,
     ) -> List[Any]:
         local_handle = None
         exported_handle = None
@@ -561,7 +921,7 @@ class MnnvlMemory:
         try:
             local_error = None
             local_handle_data = None
-            allocation_prop = None
+            resolved_prop = allocation_prop
             local_pid = None
             try:
                 dev_id = int(_check_cu_result(cuda.cuCtxGetDevice()))
@@ -569,17 +929,18 @@ class MnnvlMemory:
                     f"Different dev_id found dev_id={dev_id} but "
                     f"MnnvlMemory.dev_id={MnnvlMemory.dev_id}"
                 )
-                allocation_prop = MnnvlMemory.get_allocation_prop(dev_id)
+                if resolved_prop is None:
+                    resolved_prop = MnnvlMemory.get_allocation_prop(dev_id)
                 is_fabric = (
-                    allocation_prop.requestedHandleTypes
+                    resolved_prop.requestedHandleTypes
                     == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
                 )
                 local_handle = _check_cu_result(
-                    cuda.cuMemCreate(aligned_size, allocation_prop, flags=0)
+                    cuda.cuMemCreate(aligned_size, resolved_prop, flags=0)
                 )
                 exported_handle = _check_cu_result(
                     cuda.cuMemExportToShareableHandle(
-                        local_handle, allocation_prop.requestedHandleTypes, 0
+                        local_handle, resolved_prop.requestedHandleTypes, 0
                     )
                 )
                 local_handle_data = exported_handle.data if is_fabric else int(exported_handle)
@@ -594,6 +955,7 @@ class MnnvlMemory:
                     "handle": local_handle_data,
                     "is_fabric": is_fabric,
                     "pid": local_pid,
+                    "host_info": peer_host_info(),
                 },
                 operation="handle export",
             )
@@ -613,15 +975,24 @@ class MnnvlMemory:
             if is_fabric:
                 all_handles_data = [payload["handle"] for payload in exported_by_rank]
             else:
+                if all("host_info" in payload for payload in exported_by_rank):
+                    host_ids = peer_host_ids([payload["host_info"] for payload in exported_by_rank])
+                    if len(set(host_ids)) > 1:
+                        raise RuntimeError(
+                            "MNNVL POSIX file descriptor sharing requires all ranks on the same "
+                            "host, but communicator ranks span multiple hosts."
+                        )
                 all_exported_fds = [payload["handle"] for payload in exported_by_rank]
                 all_pids = [payload["pid"] for payload in exported_by_rank]
                 syscall = ctypes.CDLL(None, use_errno=True).syscall
                 fd_import_error = None
+                fd_import_errno = None
                 try:
                     for pid in all_pids:
                         pidfd = syscall(434, pid, 0)
                         if pidfd < 0:
                             err = ctypes.get_errno()
+                            fd_import_errno = err
                             raise RuntimeError(
                                 f"pidfd_open({pid}) failed with errno {err}: {os.strerror(err)}"
                             )
@@ -630,6 +1001,7 @@ class MnnvlMemory:
                         remote_fd = syscall(438, pidfd, fd, 0)
                         if remote_fd < 0:
                             err = ctypes.get_errno()
+                            fd_import_errno = err
                             error_msg = (
                                 f"pidfd_getfd(pidfd={pidfd}, fd={fd}) failed with errno "
                                 f"{err}: {os.strerror(err)}."
@@ -650,24 +1022,53 @@ class MnnvlMemory:
 
                 fd_import_errors = _checkpoint_allgather(
                     comm,
-                    fd_import_error,
+                    (fd_import_error, fd_import_errno),
                     operation="POSIX file descriptor import readiness",
                 )
                 failed_ranks = [
-                    f"rank {rank}: {error}"
-                    for rank, error in enumerate(fd_import_errors)
-                    if error is not None
+                    f"rank {rank}: {entry[0]}"
+                    for rank, entry in enumerate(fd_import_errors)
+                    if entry[0] is not None
                 ]
                 if failed_ranks:
-                    raise RuntimeError(
-                        "MNNVL POSIX file descriptor import failed on one or more ranks:\n"
-                        + "\n".join(failed_ranks)
+                    can_fallback_to_scm = exported_handle is not None and all(
+                        entry[1] in (errno.EPERM, errno.ENOSYS)
+                        for entry in fd_import_errors
+                        if entry[0] is not None
                     )
+                    if can_fallback_to_scm:
+                        for pidfd in pidfds:
+                            try:
+                                os.close(pidfd)
+                            except OSError:
+                                pass
+                        pidfds.clear()
+                        for fd in remote_fds:
+                            try:
+                                os.close(fd)
+                            except OSError:
+                                pass
+                        remote_fds.clear()
+                        try:
+                            remote_fds = exchange_posix_fd_via_scm_rights(
+                                comm, int(exported_handle), all_pids
+                            )
+                        except Exception as scm_error:
+                            raise RuntimeError(
+                                "MNNVL POSIX file descriptor import failed on one or more ranks:\n"
+                                + "\n".join(failed_ranks)
+                                + f"\nUnix socket SCM_RIGHTS fallback also failed: {scm_error}"
+                            ) from scm_error
+                    else:
+                        raise RuntimeError(
+                            "MNNVL POSIX file descriptor import failed on one or more ranks:\n"
+                            + "\n".join(failed_ranks)
+                        )
                 all_handles_data = remote_fds
 
-            assert allocation_prop is not None
+            assert resolved_prop is not None
             access_desc = cuda.CUmemAccessDesc()
-            access_desc.location = allocation_prop.location
+            access_desc.location = resolved_prop.location
             access_desc.flags = cuda.CUmemAccess_flags.CU_MEM_ACCESS_FLAGS_PROT_READWRITE
             for rank, handle_data in enumerate(all_handles_data):
                 rank_ptr = start_address + rank_stride * rank + address_offset
@@ -676,7 +1077,7 @@ class MnnvlMemory:
                     if rank == comm.Get_rank()
                     else _check_cu_result(
                         cuda.cuMemImportFromShareableHandle(
-                            handle_data, allocation_prop.requestedHandleTypes
+                            handle_data, resolved_prop.requestedHandleTypes
                         )
                     )
                 )
@@ -685,7 +1086,7 @@ class MnnvlMemory:
                 mapped_rank_ptrs.append(rank_ptr)
                 _check_cu_result(cuda.cuMemSetAccess(rank_ptr, aligned_size, [access_desc], 1))
             return mem_handles
-        except Exception:
+        except BaseException:
             for rank_ptr in reversed(mapped_rank_ptrs):
                 try:
                     _check_cu_result(cuda.cuMemUnmap(rank_ptr, aligned_size))
@@ -708,6 +1109,8 @@ class MnnvlMemory:
                 except OSError as error:
                     logger.warning(f"Failed to close MNNVL pidfd: {error}")
             for remote_fd in remote_fds:
+                if remote_fd < 0:
+                    continue
                 try:
                     os.close(remote_fd)
                 except OSError as error:
@@ -742,7 +1145,8 @@ class MnnvlMemory:
         all_rank_allocate_sizes = comm.allgather(size)
         assert len(all_rank_allocate_sizes) == comm_size
         assert all(x == size for x in all_rank_allocate_sizes), "Not all rank allocating same size."
-        granularity = cls.get_allocation_granularity(dev_id)
+        allocation_prop = cls._agree_on_allocation_prop(comm, dev_id)
+        granularity = cls.get_allocation_granularity(dev_id, allocation_prop=allocation_prop)
         aligned_size = (size + granularity - 1) // granularity * granularity
 
         previous_address_state = (
@@ -764,8 +1168,9 @@ class MnnvlMemory:
                 cls.current_start_address,
                 cls.current_rank_stride,
                 cls.current_mem_offset,
+                allocation_prop=allocation_prop,
             )
-        except Exception:
+        except BaseException:
             if reserved_new_address:
                 try:
                     device_ptr = cuda.CUdeviceptr(cls.current_start_address)
@@ -795,6 +1200,10 @@ class MnnvlMemory:
             start_address=cls.current_start_address,
             rank_stride=cls.current_rank_stride,
             address_offset=cls.current_mem_offset,
+            use_fabric=(
+                allocation_prop.requestedHandleTypes
+                == cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
+            ),
         )
         cls.address_refcnt[cls.current_start_address] = (
             cls.address_refcnt.get(cls.current_start_address, 0) + 1
@@ -873,7 +1282,7 @@ class MnnvlMemory:
             torch.cuda.synchronize()
             cls._unmap_and_release_handles(record)
             record.mem_handles = [None] * record.comm_size
-        except Exception:
+        except BaseException:
             record.state = _MnnvlAllocationState.BROKEN
             raise
         record.state = _MnnvlAllocationState.UNMAPPED
@@ -914,7 +1323,7 @@ class MnnvlMemory:
                     operation="communicator membership",
                 )
             )
-        except Exception:
+        except BaseException:
             self.checkpoint_fail_closed()
             raise
         if comm_membership != record.comm_membership:
@@ -927,18 +1336,39 @@ class MnnvlMemory:
         local_error = None
         try:
             torch.cuda.synchronize()
-            record.mem_handles = cls._create_and_map_handles(
-                comm,
-                record.aligned_size,
-                record.start_address,
-                record.rank_stride,
-                record.address_offset,
-            )
+            if record.use_fabric is not None:
+                restore_dev_id = (
+                    MnnvlMemory.dev_id
+                    if MnnvlMemory.dev_id is not None
+                    else int(_check_cu_result(cuda.cuCtxGetDevice()))
+                )
+                restore_prop = cls._build_allocation_prop(
+                    restore_dev_id, use_fabric=record.use_fabric
+                )
+                record.mem_handles = cls._create_and_map_handles(
+                    comm,
+                    record.aligned_size,
+                    record.start_address,
+                    record.rank_stride,
+                    record.address_offset,
+                    allocation_prop=restore_prop,
+                )
+            else:
+                record.mem_handles = cls._create_and_map_handles(
+                    comm,
+                    record.aligned_size,
+                    record.start_address,
+                    record.rank_stride,
+                    record.address_offset,
+                )
         except TimeoutError:
             record.state = _MnnvlAllocationState.BROKEN
             raise
         except Exception as error:
             local_error = f"{type(error).__name__}: {error}"
+        except BaseException:
+            self._checkpoint_restore_failed()
+            raise
 
         try:
             restore_errors = _checkpoint_allgather(
@@ -946,7 +1376,7 @@ class MnnvlMemory:
                 local_error,
                 operation="mapping readiness",
             )
-        except Exception:
+        except BaseException:
             self._checkpoint_restore_failed()
             raise
         failed_ranks = [
