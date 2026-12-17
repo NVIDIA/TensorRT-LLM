@@ -29,7 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import ValidationError
 
 from tensorrt_llm.logger import logger
-from tensorrt_llm.media.encoding import resolve_video_format
+from tensorrt_llm.media.encoding import _resolve_batch_paths, _video_container, resolve_video_format
 from tensorrt_llm.media.tensor_payload import is_tensor_format
 from tensorrt_llm.serve._visual_gen_errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.openai_protocol import VideoGenerationRequest, VideoJob, VideoJobList
@@ -42,6 +42,7 @@ from tensorrt_llm.serve.visual_gen_utils import VIDEO_STORE
 if TYPE_CHECKING:
     # Type-only: importing tensorrt_llm.visual_gen at runtime would pull the
     # whole visual_gen tree into every LLM serving process.
+    from tensorrt_llm.visual_gen.output import VisualGenOutput
     from tensorrt_llm.visual_gen.params import VisualGenParams
     from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
@@ -144,6 +145,28 @@ def _check_request_x264(request: VideoGenerationRequest, encoder_format: Optiona
 def _x264_save_kwargs(request: VideoGenerationRequest) -> dict:
     """The request's libx264 settings as ``VisualGenOutput.save`` keywords."""
     return dict(x264_preset=request.x264_preset, x264_crf=request.x264_crf)
+
+
+def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: dict) -> list:
+    """Encode one request's videos to its own paths; if the save fails, remove what it wrote.
+
+    The paths are new per request, so a file at one of them after a failed save is a partial
+    encode or an earlier item of the same batch. A file that was there before is kept.
+    """
+    fmt = save_kwargs.get("format")
+    targets = _resolve_batch_paths(
+        [str(p) for p in paths_in], len(paths_in), f".{fmt}" if fmt else ".mp4"
+    )
+    written = [_video_container(p, fmt)[1] for p in targets]
+    earlier = {p for p in written if os.path.lexists(p)}
+    try:
+        return output.save(paths_in, **save_kwargs)
+    except Exception:
+        for path in written:
+            if path not in earlier:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+        raise
 
 
 def _path_json_video_response(
@@ -289,7 +312,7 @@ class _VideoRoutesMixin:
             # video encodes. Only overlaps when >=2 requests are in flight per
             # server (i.e. client num_workers > server count).
             saved_paths = await asyncio.get_running_loop().run_in_executor(
-                None, lambda: output.save(paths_in, **_save_kwargs)
+                None, lambda: _save_video_files(output, paths_in, _save_kwargs)
             )
             latency = time.perf_counter() - sync_video_start  # seconds
             metrics = output.metrics
@@ -569,7 +592,7 @@ class _VideoRoutesMixin:
                 # stays responsive during ``postprocessing`` — pollers can
                 # observe the state and other requests progress meanwhile.
                 save_future = asyncio.get_running_loop().run_in_executor(
-                    None, lambda: output.save(paths_in, **_save_kwargs)
+                    None, lambda: _save_video_files(output, paths_in, _save_kwargs)
                 )
                 try:
                     saved_paths = await asyncio.shield(save_future)

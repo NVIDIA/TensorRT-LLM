@@ -3510,7 +3510,9 @@ class TestVideoRequestX264:
 
     @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
     @pytest.mark.asyncio
-    async def test_async_route_encodes_an_mp4_with_the_request_settings(self, tmp_path):
+    async def test_async_route_encodes_an_mp4_with_the_request_settings(
+        self, tmp_path, monkeypatch
+    ):
         """A real encode: the request's preset and CRF reach ffmpeg, and the downloaded MP4
         decodes to the frames the pipeline returned."""
         ffmpeg = _ffmpeg_with_libx264()
@@ -3521,7 +3523,7 @@ class TestVideoRequestX264:
         video = torch.stack(
             [torch.full((height, width, 3), level, dtype=torch.uint8) for level in levels]
         )
-        os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
         client = _create_async_client(MockVisualGen(video_output=video))
         try:
             with (
@@ -3546,7 +3548,6 @@ class TestVideoRequestX264:
                 content = await client.get(f"/v1/videos/{video_id}/content")
         finally:
             await client.aclose()
-            os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
         assert content.status_code == 200
         assert content.headers["content-type"] == "video/mp4"
 
@@ -3652,6 +3653,95 @@ class TestVideoRequestX264:
         )
         assert resp.status_code == 422
         _assert_llm_envelope(resp.json(), code=422, message_contains=next(iter(fields)))
+
+
+class TestFailedEncodeLeavesNoFiles:
+    """An encode that fails after writing bytes (ffmpeg exits nonzero once its input is fed)
+    leaves none of the request's files behind on either video route; other files stay."""
+
+    @pytest.fixture
+    def encodes(self):
+        """Every encode writes its file; the call numbered ``fail_on`` then raises."""
+        state = {"fail_on": None, "calls": 0}
+
+        def encode(video, audio, output_path, frame_rate, audio_sample_rate=24000):
+            state["calls"] += 1
+            with open(output_path, "wb") as f:
+                f.write(b"\x00\x00\x00\x1cftypisom partial")
+            if state["calls"] == state["fail_on"]:
+                raise RuntimeError("ffmpeg encoding failed: No space left on device")
+            return output_path
+
+        with patch.object(media_encoding, "_save_encoded_video", encode):
+            yield state
+
+    _BODY = {"prompt": "cleanup", "size": "64x64", "seconds": 1.0, "fps": 8}
+    _HEADERS = {"content-type": "application/json"}
+    # (videos the pipeline returns, encode call that fails)
+    _CASES = pytest.mark.parametrize(
+        ("batch", "fail_on"), [(1, 1), (2, 2)], ids=["only_file", "second_file"]
+    )
+
+    @staticmethod
+    def _generator(batch):
+        # A (B, T, H, W, C) tensor as returned, so a batch of two needs no request field.
+        return MockVisualGen(
+            video_output=_make_dummy_video_tensor().repeat(batch, 1, 1, 1, 1), batch_aware=False
+        )
+
+    @_CASES
+    def test_sync_route(self, tmp_path, monkeypatch, encodes, batch, fail_on):
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        (tmp_path / "unrelated.mp4").write_bytes(b"keep")
+        client = _create_server(self._generator(batch))
+        encodes["fail_on"] = fail_on
+        resp = client.post("/v1/videos/sync", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 500, resp.text
+        assert encodes["calls"] == fail_on
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["unrelated.mp4"]
+
+        encodes["fail_on"] = None
+        resp = client.post("/v1/videos/sync", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 200, resp.text
+        assert resp.content.startswith(b"\x00\x00\x00\x1cftypisom")
+
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    @_CASES
+    async def test_async_route(self, tmp_path, monkeypatch, encodes, batch, fail_on):
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        (tmp_path / "unrelated.mp4").write_bytes(b"keep")
+        client = _create_async_client(self._generator(batch))
+        try:
+            encodes["fail_on"] = fail_on
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            assert resp.status_code == 202, resp.text
+            assert await _adrive_job_to_completion(client, resp.json()["id"]) == "failed"
+            assert encodes["calls"] == fail_on
+            assert sorted(p.name for p in tmp_path.iterdir()) == ["unrelated.mp4"]
+
+            encodes["fail_on"] = None
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            video_id = resp.json()["id"]
+            assert await _adrive_job_to_completion(client, video_id) == "completed"
+            content = await client.get(f"/v1/videos/{video_id}/content")
+        finally:
+            await client.aclose()
+        assert content.status_code == 200
+        assert content.content.startswith(b"\x00\x00\x00\x1cftypisom")
+
+    def test_a_file_already_at_a_request_path_is_kept(self, tmp_path, encodes):
+        from tensorrt_llm.serve.openai_video_routes import _save_video_files
+
+        earlier = tmp_path / "vid_0.mp4"
+        earlier.write_bytes(b"earlier")
+        encodes["fail_on"] = 2
+        output = VisualGenOutput(
+            video=_make_dummy_video_tensor().repeat(2, 1, 1, 1, 1), frame_rate=8
+        )
+        with pytest.raises(RuntimeError, match="No space left"):
+            _save_video_files(output, [tmp_path / "vid_0", tmp_path / "vid_1"], {"format": "mp4"})
+        assert sorted(p.name for p in tmp_path.iterdir()) == ["vid_0.mp4"]
 
 
 class TestVideoTimingValidation:

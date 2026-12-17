@@ -143,9 +143,9 @@ video_encoding_config:
   x264_crf: 18
 ```
 
-A video request can override either setting for its own MP4 with `x264_preset` and `x264_crf`. A request that sets them for an output that is not an MP4 is rejected with HTTP 400.
+A video request can override either setting for its own MP4 with `x264_preset` and `x264_crf`. A request that sets them for an output that is not an MP4 is rejected with HTTP 400. An AVI encoded with ffmpeg always uses `medium` and CRF 23; without ffmpeg, AVI is written as Motion JPEG.
 
-`TRTLLM_VIDEO_ENCODING_X264_PRESET` is ignored, with a one-time warning when it is set: move its value to `video_encoding_config.x264_preset`. A direct call to `save_video` in `tensorrt_llm.media.encoding` has no preset argument and uses `medium` and CRF 23.
+`TRTLLM_VIDEO_ENCODING_X264_PRESET` is ignored, with a one-time warning when it is set: move its value to `video_encoding_config.x264_preset`, as the lowercase preset name without surrounding whitespace, for example `ultrafast`. A direct call to `save_video` in `tensorrt_llm.media.encoding` has no preset argument and uses `medium` and CRF 23.
 
 The server logs its work as JSON lines, without prompts or model paths:
 
