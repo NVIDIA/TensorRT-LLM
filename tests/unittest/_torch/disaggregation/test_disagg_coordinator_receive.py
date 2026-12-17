@@ -27,7 +27,7 @@ import torch
 from _torch.pyexecutor.llm_request_factory import make_llm_request
 from coordinator_harness import CoordinatorHarness, TransferRequest
 from fake_dist import FakeDistGroup
-from test_common.interface_checks import mock_target
+from test_common.interface_checks import mock_target, verify_instance
 
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import (
     DisaggTransferCoordinator,
@@ -1741,9 +1741,18 @@ def test_close_out_response_carries_the_prepended_first_token_logits() -> None:
     exclude_last_generation_logits, as the first-token response path does."""
     h = CoordinatorHarness()
     logits = torch.arange(8, dtype=torch.float32).reshape(1, 8)
+    py_result = SimpleNamespace(
+        append_generation_logits=lambda generation_logits: None,
+        get_latest_logits_unexcluded=lambda: logits,
+    )
+    verify_instance(
+        py_result,
+        "tensorrt_llm._torch.pyexecutor.llm_request:PyResult",
+        members=("append_generation_logits", "get_latest_logits_unexcluded"),
+    )
     req = _ClosingRequest(
         1,
-        py_result=SimpleNamespace(get_latest_logits_unexcluded=lambda: logits),
+        py_result=py_result,
         py_disaggregated_params=DisaggregatedParams(first_gen_logits=[logits]),
     )
     executor = _closing_executor(h.coordinator, [req])
