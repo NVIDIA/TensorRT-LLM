@@ -114,8 +114,13 @@ public:
     [[nodiscard]] DirectPeerCopyStats stats() const;
 
 private:
-    //! Stream 0 runs every SM kernel of this transport, so sm_kernel_max_ctas bounds the CTAs of this agent at any
-    //! time. Stream 1 uploads the plans of the SM kernel. Streams 2 and 3 run the copy engine.
+    //! Every SM kernel of this transport runs on this stream, so sm_kernel_max_ctas bounds the CTAs of this agent at
+    //! any time.
+    static constexpr std::size_t kKernelStream = 0;
+    //! Uploads the plans of the SM kernel (see enqueueCopyKernel).
+    static constexpr std::size_t kPlanUploadStream = 1;
+    //! The copy engine uses the streams from this index on.
+    static constexpr std::size_t kFirstCopyEngineStream = 2;
     static constexpr std::size_t kStreams = 4;
 
     //! A VRAM region registered with the agent: a copy source, and its export when it has one.
