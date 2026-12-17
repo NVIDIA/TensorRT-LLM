@@ -59,7 +59,8 @@ class MultistepDecode:
         if requested:
             checks = (
                 (pure_tp, "pure TP"),
-                (executor.max_batch_size == 1, "max_batch_size=1"),
+                # The executor publishes max_batch_size only after warmup.
+                (executor._execution_config.max_batch_size == 1, "max_batch_size=1"),
                 (not executor.disable_overlap_scheduler, "overlap scheduling"),
                 (isinstance(executor.scheduler, KVCacheV2Scheduler), "KV cache manager V2"),
                 (executor.draft_kv_cache_manager is None, "shared target KV manager"),
