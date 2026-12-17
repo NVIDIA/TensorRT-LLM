@@ -8365,22 +8365,22 @@ class DirectPeerCopyConfig(StrictBaseModel):
     enable: Optional[bool] = Field(
         default=None,
         description=
-        "Turn on direct peer copy. None uses the default of the model, which "
-        "is on only for MiniMax-M3.1-Flash NVFP4 on SM107 (the DEP and DEP2CTX "
-        "targets). Set it on both the context and the "
-        "generation servers: each side exports its KV pool, and the side "
-        "that writes maps the pools of its peers. A peer that cannot be "
-        "mapped (no shared NVLink domain or IMEX channel, no exportable "
-        "memory, or direct peer copy off) uses the bounce buffer or standard "
-        "NIXL.")
+        "Turn on direct peer copy. None uses the default of the model "
+        "(RuntimeHooks.kv_direct_peer_copy); most models leave it off. Set it "
+        "on both the context and the generation servers. Each side exports "
+        "its KV pool, and the side that writes maps the pools of its peers. "
+        "A peer that cannot be mapped (no shared NVLink domain or IMEX "
+        "channel, no exportable memory, or direct peer copy off) uses the "
+        "bounce buffer or standard NIXL.")
 
     copy_method: Literal["auto", "copy_engine", "sm_kernel"] = Field(
         default="auto",
         description=
         "How the writing side copies. 'auto' uses the copy engine when the "
-        "average descriptor size of a request, after adjacent descriptors are "
-        "merged, is at least copy_engine_min_bytes, and the SM kernel "
-        "otherwise. 'copy_engine' and 'sm_kernel' use only that method.")
+        "average descriptor size of a request is at least "
+        "copy_engine_min_bytes, and the SM kernel otherwise. The average "
+        "counts adjacent descriptors that merge as one descriptor. "
+        "'copy_engine' and 'sm_kernel' use only that method.")
 
     copy_engine_min_bytes: NonNegativeInt = Field(
         default=131_072,  # 128 KiB.
@@ -8390,16 +8390,16 @@ class DirectPeerCopyConfig(StrictBaseModel):
         "with a binary unit, such as '64KiB' or '1MiB' (KB and KiB both mean "
         "1024 bytes). Set it only with copy_method 'auto'.")
 
-    sm_kernel_max_ctas: Optional[PositiveInt] = Field(
-        default=None,
+    sm_kernel_max_ctas: PositiveInt = Field(
+        default=8,
         description=
         "The maximum number of CTAs that the SM kernel of a transfer agent "
         "uses at a time. Each rank has one transfer agent. "
-        "Each CTA usually occupies one SM. None uses the built-in default of 8 "
-        "CTAs. On GB200/GB300, 8 CTAs write about 400 GB/s and slow a "
-        "concurrent GEMM by about 3%. More CTAs give more bandwidth (about "
-        "700 GB/s with 32 CTAs) and slow the GEMM more (up to about 14% with "
-        "32 CTAs). Do not set it with copy_method 'copy_engine'.")
+        "Each CTA usually occupies one SM. On GB200/GB300, 8 CTAs write about "
+        "400 GB/s and slow a concurrent GEMM by about 3%. More CTAs give more "
+        "bandwidth (about 700 GB/s with 32 CTAs) and slow the GEMM more (up "
+        "to about 14% with 32 CTAs). Do not set it with copy_method "
+        "'copy_engine'.")
 
     idle_unmap_timeout_s: NonNegativeFloat = Field(
         default=300.0,
@@ -8425,7 +8425,7 @@ class DirectPeerCopyConfig(StrictBaseModel):
                 f"copy_method 'auto'; remove it or set copy_method 'auto' "
                 f"(got copy_method {self.copy_method!r}).")
         if (self.copy_method == "copy_engine"
-                and self.sm_kernel_max_ctas is not None):
+                and "sm_kernel_max_ctas" in self.model_fields_set):
             raise ValueError(
                 "direct_peer_copy.sm_kernel_max_ctas does not apply to "
                 "copy_method 'copy_engine'; remove it or select another "

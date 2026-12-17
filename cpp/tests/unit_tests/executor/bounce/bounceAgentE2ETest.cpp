@@ -541,11 +541,11 @@ TEST(BounceAgentE2E, DirectPeerCopyGoesFirstAndBounceServesTheOtherPeers)
     sender->loadRemoteAgent("dpcExporter", exporter->getLocalAgentDesc());
     sender->loadRemoteAgent("dpcBounceOnly", bounceOnly->getLocalAgentDesc());
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!sender->isDirectPeerCopyPeerReady("dpcExporter") && std::chrono::steady_clock::now() < deadline)
+    while (sender->getDirectPeerCopyStats().mappedPeers < 1 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    ASSERT_TRUE(sender->isDirectPeerCopyPeerReady("dpcExporter"));
+    ASSERT_EQ(sender->getDirectPeerCopyStats().mappedPeers, 1U);
 
     auto const directRequest = makeReq(toExporter, "dpcExporter");
     auto direct = sender->submitTransferRequests(directRequest);

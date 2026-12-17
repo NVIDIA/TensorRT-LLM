@@ -40,9 +40,6 @@ constexpr std::uint32_t kCopyKernelUnitsPerCta = kCopyKernelThreads / 32;
 constexpr std::uint32_t kCopyKernelMaxUnitBytes = 32U << 10;
 //! Units of one launch. The plan is the kernel parameter, which can hold at most 32,764 bytes.
 constexpr std::uint32_t kKernelPlanUnits = 1536;
-//! SM kernel CTAs when the configuration sets 0. It is the measured choice on GB200 / GB300 while the GPU also
-//! computes (about 5% of the SMs).
-constexpr std::uint32_t kDefaultSmKernelMaxCtas = 8;
 
 //! One descriptor of a request, with local addresses. Pieces merge only in one source region and one destination
 //! region.
@@ -76,7 +73,7 @@ enum class CopyPath
 };
 
 //! kAUTO uses the copy engine when the average copy is at least `copyEngineMinBytes`, else the SM kernel. An empty
-//! request takes the copy engine with every method: it then needs no copy call.
+//! request takes the copy engine with every method, so kAUTO never divides by zero.
 [[nodiscard]] CopyPath chooseCopyPath(
     DirectPeerCopyMethod method, std::uint64_t copyEngineMinBytes, CopySegments const& segments);
 
@@ -94,7 +91,7 @@ static_assert(sizeof(KernelPlan) <= 32764, "the kernel parameters exceed the CUD
 //! Split every copy into units of at most kCopyKernelMaxUnitBytes, with at most kKernelPlanUnits units per plan.
 [[nodiscard]] std::vector<KernelPlan> buildKernelPlans(CopySegments const& segments);
 
-//! CTAs for `units` plan units: one per kCopyKernelUnitsPerCta units, at most `maxCtas` (0: the default), at least 1.
+//! CTAs for `units` plan units: one per kCopyKernelUnitsPerCta units, at most `maxCtas`, at least 1.
 [[nodiscard]] std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t maxCtas) noexcept;
 
 //! The copy kernel as a driver function. Get it once, with the context current: the lookup can load the module, which

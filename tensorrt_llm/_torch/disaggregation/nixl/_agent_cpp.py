@@ -54,15 +54,14 @@ _DIRECT_PEER_COPY_METHODS = {
 
 
 def _direct_peer_copy_config(config: "DirectPeerCopyConfig | None") -> CppDirectPeerCopyConfig:
-    """The agent settings for an enabled ``config``; off when ``config`` is None."""
-    if config is None:
+    """The agent settings for an enabled ``config``; off when ``config`` is None or not enabled."""
+    if config is None or not config.enable:
         return CppDirectPeerCopyConfig()
     return CppDirectPeerCopyConfig(
         enable=True,
         copy_method=_DIRECT_PEER_COPY_METHODS[config.copy_method],
         copy_engine_min_bytes=config.copy_engine_min_bytes,
-        # 0 selects the built-in CTA count.
-        sm_kernel_max_ctas=config.sm_kernel_max_ctas or 0,
+        sm_kernel_max_ctas=config.sm_kernel_max_ctas,
         idle_unmap_timeout_s=config.idle_unmap_timeout_s,
     )
 
@@ -366,23 +365,20 @@ class BindingsNixlTransferAgent(BaseTransferAgent):
         return cpp_agent is not None and cpp_agent.direct_peer_copy_enabled
 
     def direct_peer_copy_stats(self) -> dict:
-        """Direct peer copy counters: submits and bytes for each copy method, writes handed
-        back to bounce or NIXL, and mapped peers."""
+        """Direct peer copy counters: submits and bytes for each copy method, candidate
+        writes that direct peer copy did not take, and mapped peers."""
         return self._cpp_agent.direct_peer_copy_stats()
 
-    def direct_peer_copy_peer_ready(self, name: str) -> bool:
-        """Whether the memory of peer ``name`` is mapped for direct peer copy."""
-        return self._cpp_agent.direct_peer_copy_peer_ready(name)
+    def direct_peer_copy_stop(self) -> bool:
+        """Stop direct peer copy for the rest of this agent's life.
 
-    def direct_peer_copy_quiesce(self, timeout_ms: int) -> bool:
-        """Turn direct peer copy off for the rest of this agent's life.
-
-        Waits up to ``timeout_ms`` for in-flight copies. Later requests use bounce or NIXL.
+        Later requests use bounce or NIXL. The call waits, bounded, for the copies in flight.
 
         Returns:
-            True when no direct peer copy is in flight, or when direct peer copy is off.
+            True when direct peer copy is off, or when every copy is proven complete and every
+            peer is unmapped.
         """
-        return self._cpp_agent.direct_peer_copy_quiesce(int(timeout_ms))
+        return self._cpp_agent.direct_peer_copy_stop()
 
     @property
     def progress_thread_delay_us(self) -> int:

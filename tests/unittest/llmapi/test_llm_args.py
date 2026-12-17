@@ -5918,7 +5918,7 @@ class TestStrictBaseModelArbitraryArgs:
             "enable": None,
             "copy_method": "auto",
             "copy_engine_min_bytes": 128 * 1024,
-            "sm_kernel_max_ctas": None,
+            "sm_kernel_max_ctas": 8,
             "idle_unmap_timeout_s": 300.0,
         }
         assert CacheTransceiverConfig.model_fields[
@@ -5961,8 +5961,7 @@ class TestStrictBaseModelArbitraryArgs:
             copy_method="sm_kernel",
             sm_kernel_max_ctas=8).sm_kernel_max_ctas == 8
         assert DirectPeerCopyConfig(
-            copy_method="copy_engine",
-            sm_kernel_max_ctas=None).copy_method == "copy_engine"
+            copy_method="copy_engine").sm_kernel_max_ctas == 8
         # A copy keeps which fields the user set, so validation gives the same result.
         forced = DirectPeerCopyConfig(copy_method="copy_engine")
         assert DirectPeerCopyConfig(**forced.model_dump(

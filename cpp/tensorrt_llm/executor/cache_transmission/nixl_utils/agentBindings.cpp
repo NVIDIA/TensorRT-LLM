@@ -384,11 +384,10 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 nb::gil_scoped_release release;
                 return self.isDirectPeerCopyEnabled();
             })
-        .def("direct_peer_copy_quiesce", &kvc::NixlTransferAgent::quiesceDirectPeerCopy, nb::arg("timeout_ms"),
-            nb::call_guard<nb::gil_scoped_release>())
-        .def("direct_peer_copy_peer_ready", &kvc::NixlTransferAgent::isDirectPeerCopyPeerReady, nb::arg("name"),
+        .def("direct_peer_copy_stop", &kvc::NixlTransferAgent::stopDirectPeerCopy,
             nb::call_guard<nb::gil_scoped_release>(),
-            "Test observability hook: True when direct peer copy has mapped the memory of the peer.")
+            "Stop direct peer copy for good. True when it is off, or when every copy is proven complete and every peer "
+            "is unmapped.")
         .def("direct_peer_copy_stats",
             [](kvc::NixlTransferAgent const& self)
             {

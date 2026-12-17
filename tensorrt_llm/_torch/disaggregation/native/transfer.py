@@ -147,9 +147,6 @@ _RANK_INFO_CHALLENGE_TTL_S = 10.0
 # context rank receives it in milliseconds. A context rank that has stopped never receives it, and the
 # shutdown waits the full deadline, so keep it short.
 _DEREGISTER_RANK_INFO_DEADLINE_S = 0.25
-# TransferWorker.prepare_shutdown: time for in-flight direct peer copies to end before the KV pool
-# is released.
-_DIRECT_PEER_COPY_QUIESCE_TIMEOUT_MS = 5000
 
 
 def _validate_rank_info_auth_key(key: Optional[bytes]) -> Optional[bytes]:
@@ -5000,8 +4997,8 @@ class Receiver(ReceiverBase):
         if skipped:
             logger.warning(
                 f"Receiver: DEREGISTER_RANK_INFO not sent to {len(skipped)} context endpoint(s) "
-                f"{skipped}; they keep their state for this rank, and release its KV pool "
-                "mappings only after an idle timeout."
+                f"{skipped}; they keep their state for this rank until it registers again or "
+                "they stop."
             )
         return notified
 
@@ -7338,7 +7335,6 @@ class TransferWorker:
                 f"inactive on agent {self._agent.name} (init failed); standard "
                 "per-descriptor NIXL transfers are in use."
             )
-        self._log_direct_peer_copy_setup()
         self._registered_mem: list = []
         try:
             self._register_kv_cache()
@@ -7432,29 +7428,6 @@ class TransferWorker:
             except Exception as e:
                 logger.warning(f"TransferWorker init-failure cleanup: {e}")
             raise
-
-    def _log_direct_peer_copy_setup(self) -> None:
-        """Log the requested direct peer copy settings and whether the agent uses them."""
-        config = self._config.direct_peer_copy
-        if config is None:
-            return
-        active = getattr(self._agent, "direct_peer_copy_enabled", False) is True
-        settings = (
-            f"copy_method={config.copy_method} "
-            f"copy_engine_min_bytes={config.copy_engine_min_bytes} "
-            f"sm_kernel_max_ctas={config.sm_kernel_max_ctas or 'auto'} "
-            f"idle_unmap_timeout_s={config.idle_unmap_timeout_s}"
-        )
-        if active:
-            logger.info(
-                f"TransferWorker: direct peer copy active on agent {self._agent.name}: {settings}"
-            )
-        else:
-            logger.warning(
-                "TransferWorker: direct peer copy was requested but is inactive on agent "
-                f"{self._agent.name} (see the earlier transfer agent warning); KV writes use the "
-                "bounce buffer or standard NIXL."
-            )
 
     def _request_agent_recovery(self, failed_generation: int) -> None:
         """Coalesce worker failures into one background recovery attempt."""
@@ -7729,24 +7702,23 @@ class TransferWorker:
             receiver.shutdown()
         if rank_info_server is not None:
             rank_info_server.shutdown()
-        self._quiesce_direct_peer_copy()
+        self._stop_direct_peer_copy()
         self._shutdown_prepared = True
 
-    def _quiesce_direct_peer_copy(self) -> None:
-        """Wait, bounded, for in-flight direct peer copies before the caller releases the KV pool.
+    def _stop_direct_peer_copy(self) -> None:
+        """Stop direct peer copy and wait, bounded, for its copies before the KV pool is released.
 
-        The pool is released before the agent shuts down, so this is the last point at which a
-        copy that still reads or writes it can be waited for.
+        The pool is released before the agent shuts down. Thus this is the last point to wait for
+        a copy that still reads or writes the pool.
         """
         agent = getattr(self, "_agent", None)
         if agent is None:
             return
         # True at once when direct peer copy is off.
-        if not agent.direct_peer_copy_quiesce(_DIRECT_PEER_COPY_QUIESCE_TIMEOUT_MS):
+        if not agent.direct_peer_copy_stop():
             logger.error(
-                f"TransferWorker: direct peer copies of agent {agent.name} did not end within "
-                f"{_DIRECT_PEER_COPY_QUIESCE_TIMEOUT_MS} ms; the KV pool is released while they "
-                "may still access it."
+                f"TransferWorker: direct peer copies of agent {agent.name} are not proven "
+                "complete; the KV pool is released while they may still access it."
             )
 
     def shutdown(self) -> None:

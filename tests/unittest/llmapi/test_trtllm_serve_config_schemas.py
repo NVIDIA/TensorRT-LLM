@@ -89,7 +89,7 @@ _DIRECT_PEER_COPY_CASES = [
     ({"copy_method": "sm_kernel", "sm_kernel_max_ctas": 4}, True),
     ({"copy_method": "sm_kernel", "copy_engine_min_bytes": 131072}, False),
     ({"copy_method": "copy_engine", "copy_engine_min_bytes": "128KiB"}, False),
-    ({"copy_method": "copy_engine", "sm_kernel_max_ctas": None}, True),
+    ({"copy_method": "copy_engine"}, True),
     ({"copy_method": "copy_engine", "sm_kernel_max_ctas": 8}, False),
     ({"sm_kernel_max_ctas": 0}, False),
     ({"idle_unmap_timeout_s": 0}, True),

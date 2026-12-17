@@ -557,8 +557,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
                     enable=True,
                     copy_method=DirectPeerCopyMethod.AUTO,
                     copy_engine_min_bytes=1 << 20,
-                    # None selects the built-in CTA count.
-                    sm_kernel_max_ctas=0,
+                    sm_kernel_max_ctas=8,
                     idle_unmap_timeout_s=0.0,
                 ),
             ),
@@ -568,7 +567,7 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
                     enable=True,
                     copy_method=DirectPeerCopyMethod.COPY_ENGINE,
                     copy_engine_min_bytes=128 * 1024,
-                    sm_kernel_max_ctas=0,
+                    sm_kernel_max_ctas=8,
                     idle_unmap_timeout_s=300.0,
                 ),
             ),
@@ -591,16 +590,13 @@ class TestBindingsNixlTransferAgentShutdown(TestCase):
         agent = self._agent_with_mock_cpp()
         cpp = agent._cpp_agent
         cpp.direct_peer_copy_enabled = True
-        cpp.direct_peer_copy_quiesce.return_value = False
-        cpp.direct_peer_copy_peer_ready.return_value = True
-        stats = {"sm_kernel_submits": 3, "fallbacks": {"peer_importing": 1}}
+        cpp.direct_peer_copy_stop.return_value = False
+        stats = {"sm_kernel_submits": 3, "fallbacks": 1}
         cpp.direct_peer_copy_stats.return_value = stats
 
         self.assertTrue(agent.direct_peer_copy_enabled)
-        self.assertFalse(agent.direct_peer_copy_quiesce(5000))
-        cpp.direct_peer_copy_quiesce.assert_called_once_with(5000)
-        self.assertTrue(agent.direct_peer_copy_peer_ready("gen0"))
-        cpp.direct_peer_copy_peer_ready.assert_called_once_with("gen0")
+        self.assertFalse(agent.direct_peer_copy_stop())
+        cpp.direct_peer_copy_stop.assert_called_once_with()
         self.assertEqual(agent.direct_peer_copy_stats(), stats)
         agent.shutdown()
         # A shut-down agent copies nothing; callers may still ask.

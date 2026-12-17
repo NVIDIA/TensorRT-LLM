@@ -218,7 +218,7 @@ class NixlTransferAgent(BaseTransferAgent):
         """This agent has no direct peer copy."""
         return False
 
-    def direct_peer_copy_quiesce(self, timeout_ms: int) -> bool:
+    def direct_peer_copy_stop(self) -> bool:
         """This agent has no direct peer copy, so no copy is in flight."""
         return True
 

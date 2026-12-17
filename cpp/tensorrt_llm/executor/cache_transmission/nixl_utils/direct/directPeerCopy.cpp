@@ -37,7 +37,6 @@ namespace
 
 using Clock = std::chrono::steady_clock;
 
-constexpr std::chrono::milliseconds kDestructorStopTimeout{5000};
 //! The worker waits this long for work, and looks for idle peers this often.
 constexpr std::chrono::milliseconds kWorkerPeriod{1000};
 //! An import checks every this many chunks that it is still current.
@@ -47,6 +46,8 @@ constexpr int kWaitSpins = 64;
 constexpr std::chrono::microseconds kWaitSleep{50};
 //! Copies per cuMemcpyBatchAsync call.
 constexpr std::size_t kMaxCopyEngineBatch = 8192;
+//! The fallback reason of a write to an idle peer. trySubmit compares the pointer to start a new import.
+constexpr char kPeerIdle[] = "peer_idle";
 
 std::string errorName(CUresult result)
 {
@@ -303,7 +304,13 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     // Here and not at the first launch: the lookup can load the module, which a graph capture refuses.
     if (result == CUDA_SUCCESS && getCopyKernel(&kernel) == cudaSuccess)
     {
-        TLLM_LOG_INFO("DirectPeerCopy(%s): enabled on device %d", agentName.c_str(), deviceId);
+        char const* const methods[] = {"auto", "copy_engine", "sm_kernel"};
+        TLLM_LOG_INFO(
+            "DirectPeerCopy(%s): enabled on device %d (copy_method=%s, copy_engine_min_bytes=%llu, "
+            "sm_kernel_max_ctas=%u, idle_unmap_timeout_s=%g)",
+            agentName.c_str(), deviceId, methods[static_cast<int>(config.copyMethod)],
+            static_cast<unsigned long long>(config.copyEngineMinBytes), config.smKernelMaxCtas,
+            config.idleUnmapTimeoutS);
         return std::unique_ptr<DirectPeerCopy>(new DirectPeerCopy(
             config, std::move(agentName), deviceId, busId.data(), std::move(retained), streams, kernel));
     }
@@ -334,7 +341,7 @@ DirectPeerCopy::DirectPeerCopy(DirectPeerCopyConfig const& config, std::string a
 
 DirectPeerCopy::~DirectPeerCopy()
 {
-    if (stop(kDestructorStopTimeout))
+    if (stop())
     {
         ScopedContext scope(mContext.get());
         for (CUstream stream : mStreams)
@@ -345,7 +352,7 @@ DirectPeerCopy::~DirectPeerCopy()
     }
     {
         std::lock_guard<std::mutex> lock(mWorkerMutex);
-        mWorkerExit = WorkerExit::kLeak;
+        mWorkerExit = WorkerExit::kKeepMappings;
     }
     mWorkerCv.notify_one();
     mWorker.join();
@@ -595,32 +602,47 @@ void DirectPeerCopy::retireLocked(Peer& peer)
     mWorkerCv.notify_one();
 }
 
+char const* DirectPeerCopy::peerRejectReasonLocked(Peer const* peer) const
+{
+    if (mStopped)
+    {
+        return "shutting_down";
+    }
+    if (peer == nullptr)
+    {
+        return "peer_unknown";
+    }
+    if (peer->writeFailed->load())
+    {
+        return "write_failed";
+    }
+    switch (peer->state)
+    {
+    case PeerState::kReady: return nullptr;
+    case PeerState::kImporting: return "peer_importing";
+    case PeerState::kIdle: return kPeerIdle;
+    case PeerState::kFailed: return "import_failed";
+    }
+    return "peer_unknown";
+}
+
 std::unique_ptr<TransferStatus> DirectPeerCopy::trySubmit(TransferRequest const& request)
 {
     std::string const& name = request.getRemoteName();
-    bool const vram
-        = request.getSrcDescs().getType() == MemoryType::kVRAM && request.getDstDescs().getType() == MemoryType::kVRAM;
-    char const* reason = request.getOp() != TransferOp::kWRITE ? "not_write"
-        : !vram                                                ? "not_vram"
-        : request.getSyncMessage().has_value()                 ? "sync_message"
-                                                               : nullptr;
-    bool idle = false;
+    char const* reason = nullptr;
     try
     {
         std::shared_lock<std::shared_mutex> lock(mMutex);
         auto const it = mPeers.find(name);
-        Peer* peer = reason != nullptr || it == mPeers.end() ? nullptr : &it->second;
-        idle = peer != nullptr && peer->state == PeerState::kIdle && !peer->writeFailed->load();
-        reason = reason != nullptr              ? reason
-            : mStopped                          ? "shutting_down"
-            : peer == nullptr                   ? "peer_unknown"
-            : peer->writeFailed->load()         ? "peer_disabled"
-            : peer->state == PeerState::kFailed ? "peer_failed"
-            : peer->state != PeerState::kReady  ? "peer_importing"
-                                                : nullptr;
-        if (auto status = reason == nullptr ? submitLocked(request, *peer, reason) : nullptr)
+        reason = peerRejectReasonLocked(it == mPeers.end() ? nullptr : &it->second);
+        if (reason == nullptr)
         {
-            return status;
+            auto submission = submitLocked(request, it->second);
+            if (submission.status)
+            {
+                return std::move(submission.status);
+            }
+            reason = submission.reason;
         }
     }
     catch (std::exception const& e)
@@ -630,28 +652,32 @@ std::unique_ptr<TransferStatus> DirectPeerCopy::trySubmit(TransferRequest const&
             name.c_str(), e.what());
         reason = "enqueue_failed";
     }
-    if (idle)
+    if (reason == kPeerIdle)
     {
-        std::unique_lock<std::shared_mutex> lock(mMutex);
-        if (auto const it = mPeers.find(name); !mStopped && it != mPeers.end() && it->second.state == PeerState::kIdle)
-        {
-            TLLM_LOG_INFO(
-                "DirectPeerCopy(%s): peer %s is written again; mapping it again", mAgentName.c_str(), name.c_str());
-            queueImportLocked(name, it->second);
-        }
+        remapIdlePeer(name);
     }
-    return fallback(reason, name);
+    logFallback(reason, name);
+    return nullptr;
 }
 
-std::unique_ptr<TransferStatus> DirectPeerCopy::submitLocked(
-    TransferRequest const& request, Peer& peer, char const*& reason)
+void DirectPeerCopy::remapIdlePeer(std::string const& name)
+{
+    std::unique_lock<std::shared_mutex> lock(mMutex);
+    if (auto const it = mPeers.find(name); !mStopped && it != mPeers.end() && it->second.state == PeerState::kIdle)
+    {
+        TLLM_LOG_INFO(
+            "DirectPeerCopy(%s): peer %s is written again; mapping it again", mAgentName.c_str(), name.c_str());
+        queueImportLocked(name, it->second);
+    }
+}
+
+DirectPeerCopy::Submission DirectPeerCopy::submitLocked(TransferRequest const& request, Peer& peer)
 {
     auto const& srcs = request.getSrcDescs().getDescs();
     auto const& dsts = request.getDstDescs().getDescs();
-    reason = "malformed_request";
     if (srcs.size() != dsts.size())
     {
-        return nullptr;
+        return {nullptr, "malformed_request"};
     }
     std::vector<CopyPiece> pieces;
     pieces.reserve(srcs.size());
@@ -665,7 +691,7 @@ std::unique_ptr<TransferStatus> DirectPeerCopy::submitLocked(
         std::uint64_t const size = srcs[i].getLen();
         if (size != dsts[i].getLen())
         {
-            return nullptr;
+            return {nullptr, "malformed_request"};
         }
         if (size == 0)
         {
@@ -685,13 +711,11 @@ std::unique_ptr<TransferStatus> DirectPeerCopy::submitLocked(
         }
         if (src == nullptr || dst == nullptr)
         {
-            reason = src == nullptr ? "src_not_registered" : "dst_not_mapped";
-            return nullptr;
+            return {nullptr, src == nullptr ? "src_not_registered" : "dst_not_mapped"};
         }
         pieces.push_back(CopyPiece{from, dst->va + (to - dst->chunkBase), size, src, dst});
         bytes += size;
     }
-    reason = nullptr;
     auto segments = coalesce(pieces);
     bool const kernel = chooseCopyPath(mConfig.copyMethod, mConfig.copyEngineMinBytes, segments) == CopyPath::kSmKernel;
     TLLM_LOG_DEBUG("DirectPeerCopy(%s): direct write to %s with the %s: %zu descs, %llu B", mAgentName.c_str(),
@@ -706,59 +730,47 @@ std::unique_ptr<TransferStatus> DirectPeerCopy::submitLocked(
     CUevent event = nullptr;
     if (cuEventCreate(&event, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
     {
-        reason = "enqueue_failed";
-        return nullptr;
+        return {nullptr, "enqueue_failed"};
     }
     CUstream const stream = kernel ? mStreams[0] : mStreams[1 + mNextCopyEngineStream++ % (kStreams - 1)];
-    // A kernel launch that fails enqueues nothing, so the write can still fall back when the first launch fails. A
-    // failed cuMemcpyBatchAsync can have enqueued part of its batch, so it never falls back.
-    if (CUresult const first
-        = kernel ? launchCopyKernel(mCopyKernel, plans.front(), mConfig.smKernelMaxCtas, stream) : CUDA_SUCCESS;
-        first != CUDA_SUCCESS)
+    // The write falls back while nothing is enqueued: a failed kernel launch enqueues nothing. A failed
+    // cuMemcpyBatchAsync can have enqueued part of its batch, so from the first batch call on the status reports a
+    // failure, after the stream is proven done. Nothing below throws.
+    char const* failedCall = nullptr;
+    CUresult result = CUDA_SUCCESS;
+    for (std::size_t i = 0; i < plans.size() && failedCall == nullptr; ++i)
     {
-        TLLM_LOG_DEBUG("DirectPeerCopy(%s): the first copy kernel launch to %s failed: %s", mAgentName.c_str(),
-            request.getRemoteName().c_str(), errorName(first).c_str());
-        (void) cuEventDestroy(event);
-        reason = "enqueue_failed";
-        return nullptr;
+        result = launchCopyKernel(mCopyKernel, plans[i], mConfig.smKernelMaxCtas, stream);
+        if (result != CUDA_SUCCESS && i == 0)
+        {
+            TLLM_LOG_DEBUG("DirectPeerCopy(%s): the first copy kernel launch to %s failed: %s", mAgentName.c_str(),
+                request.getRemoteName().c_str(), errorName(result).c_str());
+            (void) cuEventDestroy(event);
+            return {nullptr, "enqueue_failed"};
+        }
+        failedCall = result == CUDA_SUCCESS ? nullptr : "cuLaunchKernel";
     }
-    // From here on part of the write can run, so nothing may throw: the status reports a failure.
-    [&]() noexcept
+    CUmemcpyAttributes attributes{};
+    attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+    attributes.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
+    std::size_t attributeIndex = 0;
+    for (std::size_t first = 0; !kernel && failedCall == nullptr && first < segments.sizes.size();
+         first += kMaxCopyEngineBatch)
     {
-        char const* failedCall = nullptr;
-        CUresult result = CUDA_SUCCESS;
-        for (std::size_t i = 1; i < plans.size(); ++i)
-        {
-            result = launchCopyKernel(mCopyKernel, plans[i], mConfig.smKernelMaxCtas, stream);
-            if (result != CUDA_SUCCESS)
-            {
-                failedCall = "cuLaunchKernel";
-                break;
-            }
-        }
-        CUmemcpyAttributes attributes{};
-        attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
-        attributes.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
-        std::size_t attributeIndex = 0;
-        for (std::size_t first = 0; !kernel && failedCall == nullptr && first < segments.sizes.size();
-             first += kMaxCopyEngineBatch)
-        {
-            result = cuMemcpyBatchAsync(segments.dsts.data() + first, segments.srcs.data() + first,
-                segments.sizes.data() + first, std::min(kMaxCopyEngineBatch, segments.sizes.size() - first),
-                &attributes, &attributeIndex, 1, stream);
-            failedCall = result == CUDA_SUCCESS ? nullptr : "cuMemcpyBatchAsync";
-        }
-        status->arm(event, stream, failedCall, result);
-        // A write that fails after its first kernel launch, or in a batch call, counts as well: its status reports the
-        // failure.
-        (kernel ? mSmKernelSubmits : mCopyEngineSubmits).fetch_add(1, std::memory_order_relaxed);
-        (kernel ? mSmKernelBytes : mCopyEngineBytes).fetch_add(bytes, std::memory_order_relaxed);
-        peer.lastWriteNs.store(nowNanos(), std::memory_order_relaxed);
-    }();
-    return status;
+        result = cuMemcpyBatchAsync(segments.dsts.data() + first, segments.srcs.data() + first,
+            segments.sizes.data() + first, std::min(kMaxCopyEngineBatch, segments.sizes.size() - first), &attributes,
+            &attributeIndex, 1, stream);
+        failedCall = result == CUDA_SUCCESS ? nullptr : "cuMemcpyBatchAsync";
+    }
+    status->arm(event, stream, failedCall, result);
+    // A write that fails after it enqueued something counts as well: its status reports the failure.
+    (kernel ? mSmKernelSubmits : mCopyEngineSubmits).fetch_add(1, std::memory_order_relaxed);
+    (kernel ? mSmKernelBytes : mCopyEngineBytes).fetch_add(bytes, std::memory_order_relaxed);
+    peer.lastWriteNs.store(nowNanos(), std::memory_order_relaxed);
+    return {std::move(status), nullptr};
 }
 
-std::unique_ptr<TransferStatus> DirectPeerCopy::fallback(char const* reason, std::string const& peer)
+void DirectPeerCopy::logFallback(char const* reason, std::string const& peer)
 {
     mFallbacks.fetch_add(1, std::memory_order_relaxed);
     // The reasons are a fixed set of literals, so the keys of the WARNINGs are bounded.
@@ -768,7 +780,6 @@ std::unique_ptr<TransferStatus> DirectPeerCopy::fallback(char const* reason, std
         mAgentName.c_str(), peer.c_str(), reason);
     TLLM_LOG_DEBUG(
         "DirectPeerCopy(%s): a write to peer %s uses bounce or NIXL (%s)", mAgentName.c_str(), peer.c_str(), reason);
-    return nullptr;
 }
 
 bool DirectPeerCopy::stop(std::chrono::milliseconds timeout)
@@ -857,7 +868,7 @@ void DirectPeerCopy::runWorker()
                 mJobs.pop_front();
             }
         }
-        if (exit == WorkerExit::kLeak)
+        if (exit == WorkerExit::kKeepMappings)
         {
             return;
         }
@@ -958,7 +969,7 @@ void DirectPeerCopy::importPeer(ImportJob const& job)
                 std::uint64_t bytes = 0;
                 for (auto const& region : peer.mapping)
                 {
-                    bytes += region.mapped;
+                    bytes += region.mappedBytes;
                 }
                 TLLM_LOG_INFO(
                     "DirectPeerCopy(%s): peer %s mapped via %s: %zu regions, %llu chunks, %.2f GiB in %.0f ms",
@@ -991,7 +1002,7 @@ std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const
         mapped.va = 0;
         return "cuMemAddressReserve failed: " + errorName(result);
     }
-    mapped.reserved = span;
+    mapped.reservedBytes = span;
     CUmemAccessDesc access{};
     access.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
     access.location.id = mDeviceId;
@@ -1050,7 +1061,7 @@ std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const
         {
             return "cuMemMap failed: " + errorName(result);
         }
-        mapped.mapped += region.chunkSize;
+        mapped.mappedBytes += region.chunkSize;
         result = cuMemSetAccess(chunk, region.chunkSize, &access, 1);
         if (result != CUDA_SUCCESS)
         {
@@ -1062,13 +1073,13 @@ std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const
 
 void DirectPeerCopy::unmap(MappedRegion const& region) noexcept
 {
-    if (region.mapped > 0)
+    if (region.mappedBytes > 0)
     {
-        (void) cuMemUnmap(region.va, region.mapped);
+        (void) cuMemUnmap(region.va, region.mappedBytes);
     }
     if (region.va != 0)
     {
-        (void) cuMemAddressFree(region.va, region.reserved);
+        (void) cuMemAddressFree(region.va, region.reservedBytes);
     }
 }
 
@@ -1102,13 +1113,6 @@ DirectPeerCopyStats DirectPeerCopy::stats() const
     stats.mappedPeers = static_cast<std::uint32_t>(std::count_if(
         mPeers.begin(), mPeers.end(), [](auto const& item) { return item.second.state == PeerState::kReady; }));
     return stats;
-}
-
-bool DirectPeerCopy::peerReady(std::string const& peer) const
-{
-    std::shared_lock<std::shared_mutex> lock(mMutex);
-    auto const it = mPeers.find(peer);
-    return it != mPeers.end() && it->second.state == PeerState::kReady;
 }
 
 } // namespace tensorrt_llm::executor::kv_cache::direct

@@ -589,7 +589,7 @@ bool hasGpu()
 
 } // namespace
 
-// With the default configuration, direct peer copy is off: no export, no submission, nothing to quiesce.
+// With the default configuration, direct peer copy is off: no export, no submission, nothing to stop.
 TEST(NixlDirectPeerCopyTest, IsOffByDefault)
 {
     if (!hasGpu())
@@ -603,7 +603,7 @@ TEST(NixlDirectPeerCopyTest, IsOffByDefault)
     MemoryDescs const poolDescs{MemoryType::kVRAM, {MemoryDesc{pool.data(), pool.bytes(), 0}}};
     agent->registerMemory(poolDescs);
     EXPECT_TRUE(agent->getLocalAgentDesc().getDirectPeerCopyExport().empty());
-    EXPECT_TRUE(agent->quiesceDirectPeerCopy(0));
+    EXPECT_TRUE(agent->stopDirectPeerCopy());
     auto const stats = agent->getDirectPeerCopyStats();
     EXPECT_EQ(stats.smKernelSubmits + stats.copyEngineSubmits, 0U);
     EXPECT_EQ(stats.mappedPeers, 0U);
@@ -707,11 +707,11 @@ TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
     ASSERT_FALSE(receiverDesc.getDirectPeerCopyExport().empty());
     sender->loadRemoteAgent("dpc-receiver", AgentDesc::deserialize(receiverDesc.serialize()));
     auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    while (!sender->isDirectPeerCopyPeerReady("dpc-receiver") && std::chrono::steady_clock::now() < deadline)
+    while (sender->getDirectPeerCopyStats().mappedPeers < 1 && std::chrono::steady_clock::now() < deadline)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    ASSERT_TRUE(sender->isDirectPeerCopyPeerReady("dpc-receiver"));
+    ASSERT_EQ(sender->getDirectPeerCopyStats().mappedPeers, 1U);
 
     // 64 slices of 8 KiB to every other 8 KiB of the pool (they cannot merge): the SM kernel copies them.
     std::vector<MemoryDesc> srcs;
@@ -736,8 +736,8 @@ TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
     TLLM_CUDA_CHECK(cudaMemcpy(written.data(), pool.data(), pool.bytes(), cudaMemcpyDeviceToHost));
     EXPECT_TRUE(written == poolExpected);
 
-    // After quiesce, writes take NIXL again.
-    EXPECT_TRUE(sender->quiesceDirectPeerCopy(5000));
+    // After stop, writes take NIXL again.
+    EXPECT_TRUE(sender->stopDirectPeerCopy());
     status = sender->submitTransferRequests(request);
     ASSERT_EQ(status->wait(10000), TransferState::kSUCCESS);
     EXPECT_EQ(sender->getDirectPeerCopyStats().fallbacks, 1U);
