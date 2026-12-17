@@ -237,10 +237,12 @@ def engine_llm_args(
 ) -> Dict[str, Any]:
     """``llm_args``, a serving configuration, as the breakdown builds its engine from it.
 
-    The weights come in ``load_format``. The batch and token bounds just fit the cases. The decode
-    CUDA graphs are the graphs of the batch sizes of the decode cases, and none without a decode
-    case. Prefill runs eagerly. ``max_seq_len`` keeps the serving value, which sets the size of the
-    attention workspaces of the decode graphs, unless a case needs more.
+    The weights come in ``load_format``. ``max_batch_size``, ``max_num_tokens`` and ``max_seq_len``
+    keep the serving values, unless a case needs more. The startup autotuning of the engine tunes
+    the kernels for token counts up to ``max_num_tokens``. ``max_seq_len`` sets the size of the
+    attention workspaces of the decode graphs. Thus the engine runs the kernels of the serving
+    engine. The decode CUDA graphs are the graphs of the batch sizes of the decode cases, and none
+    without a decode case. Prefill runs eagerly.
 
     ``greedy_graphs_only`` applies to one-engine speculative decoding, which captures a graph for
     each sampling variant. With it, the engine captures only the greedy graphs when each decode
@@ -250,11 +252,14 @@ def engine_llm_args(
     """
     args = dict(llm_args)
     args["load_format"] = load_format
-    args["max_batch_size"] = max(case.batch_size for case in cases)
-    args["max_num_tokens"] = max(case.num_tokens(tokens_per_decode_step) for case in cases)
-    longest = max(case.seq_len(tokens_per_decode_step) for case in cases)
-    if args.get("max_seq_len") is None or args["max_seq_len"] < longest:
-        args["max_seq_len"] = longest
+    needs = {
+        "max_batch_size": max(case.batch_size for case in cases),
+        "max_num_tokens": max(case.num_tokens(tokens_per_decode_step) for case in cases),
+        "max_seq_len": max(case.seq_len(tokens_per_decode_step) for case in cases),
+    }
+    for key, need in needs.items():
+        if args.get(key) is None or args[key] < need:
+            args[key] = need
     decode_batch_sizes = sorted({case.batch_size for case in cases if case.is_decode})
     if decode_batch_sizes:
         if "cuda_graph_config" in args and args["cuda_graph_config"] is None:
