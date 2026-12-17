@@ -652,6 +652,17 @@ def test_collect_llm_api_config_captures_transceiver_runtime_categorical():
         assert meta["capture_succeeded"] is True
 
 
+def test_reasoning_parser_telemetry_allowlist_matches_builtins():
+    """Review changes to built-in names without deriving telemetry from a mutable registry."""
+    from tensorrt_llm.llmapi.reasoning_parser import ReasoningParserFactory
+    from tensorrt_llm.usage.llmapi_config import build_capture_manifest
+
+    entry = next(
+        field for field in build_capture_manifest(TorchLlmArgs) if field.path == "reasoning_parser"
+    )
+    assert set(entry.allowed_values) == {"auto", *ReasoningParserFactory.keys()}
+
+
 def test_collect_llm_api_config_redacts_out_of_allowlist_categorical_str():
     """The reasoning-parser allowlist rejects arbitrary strings."""
     args = TorchLlmArgs(

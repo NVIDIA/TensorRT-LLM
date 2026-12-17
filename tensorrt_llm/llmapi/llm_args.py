@@ -8951,12 +8951,14 @@ class BaseLlmArgs(StrictBaseModel):
         default=None,
         description="The parser to separate reasoning content from output.",
         status="prototype",
-        telemetry=TelemetryField.categorical('auto', 'deepseek-r1',
-                                             'poolside_v1', 'laguna', 'qwen3',
-                                             'qwen3_5', 'minimax_m2',
-                                             'minimax_m2_append_think',
-                                             'nano-v3', 'gemma4', 'kimi_k2',
-                                             'kimi_k25', 'k-exaone'))
+        # Plugins can register arbitrary names. Only report explicitly reviewed keys.
+        telemetry=TelemetryField.categorical(
+            'auto', 'deepseek-r1', 'poolside_v1', 'laguna', 'qwen3', 'qwen3_5',
+            'minimax_m2', 'minimax_m2_append_think', 'nano-v3', 'gemma4',
+            'kimi_k2', 'kimi_k25', 'k-exaone', 'beam_harmony_text',
+            'deepseek_v4', 'deepseek_v41', 'glm', 'glm45', 'glm47',
+            'glm_moe_dsa', 'inkling', 'kimi_k3', 'kimi_k31', 'minimax_m3',
+            'mistral_large_4', 'musespark', 'nemotron-v3', 'qwen4'))
 
     # TODO[Superjomn]: To deprecate this config.
     decoding_config: Optional[object] = Field(
