@@ -689,6 +689,65 @@ class TestInlineMediaDecoding:
             parse_visual_gen_params(request, self._generator())
 
 
+class TestInlineArrayDecoding:
+    """A pipeline that declares a ``numpy.ndarray`` extra param receives arrays.
+
+    JSON has no array type, so an HTTP client sends camera frames and state rows
+    as nested lists. Held as lists, they cost the engine about a second a call:
+    it walks every number to deep-copy, log and pickle its params.
+    """
+
+    def _generator(self):
+        return _StubVisualGen(
+            extra_param_specs={
+                "images": _StubExtraParamSpec(type="dict[str, numpy.ndarray | list]"),
+                "state": _StubExtraParamSpec(type="numpy.ndarray | list"),
+                "layers": _StubExtraParamSpec(type="list"),
+            }
+        )
+
+    def test_nested_lists_reach_the_pipeline_as_arrays(self):
+        frames = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(1, 2, 3, 3)
+        request = VideoGenerationRequest(
+            prompt="pick",
+            extra_params={
+                "images": {"exterior": frames.tolist(), "wrist": (frames / 255.0).tolist()},
+                "state": [[0.5, 1.0, -2.0]],
+            },
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        images = params.extra_params["images"]
+        assert images["exterior"].dtype.kind == "i"
+        np.testing.assert_array_equal(images["exterior"], frames)
+        assert images["wrist"].dtype == np.float64
+        np.testing.assert_array_equal(images["wrist"], frames / 255.0)
+        assert params.extra_params["state"].dtype == np.float64
+        np.testing.assert_array_equal(params.extra_params["state"], [[0.5, 1.0, -2.0]])
+
+    @pytest.mark.parametrize(
+        "value",
+        [[[1, 2], [3]], [["a", "b"]], [[True, False]], [[1, None]], [[2**70]]],
+        ids=["ragged", "strings", "booleans", "nulls", "beyond-int64"],
+    )
+    def test_a_list_that_is_not_an_array_of_numbers_stays_a_list(self, value):
+        request = VideoGenerationRequest(
+            prompt="pick", extra_params={"images": {"exterior": value}, "state": value}
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        for kept in (params.extra_params["images"]["exterior"], params.extra_params["state"]):
+            assert isinstance(kept, list)
+            assert kept == value
+
+    def test_other_params_and_values_are_untouched(self):
+        request = VideoGenerationRequest(
+            prompt="pick",
+            extra_params={"layers": [[1, 2]], "images": {"exterior": "frame.png"}},
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        assert params.extra_params["layers"] == [[1, 2]]
+        assert params.extra_params["images"] == {"exterior": "frame.png"}
+
+
 class TestPrepareReferenceSlots:
     """The engine choke point: every declared form resolves to raw bytes."""
 

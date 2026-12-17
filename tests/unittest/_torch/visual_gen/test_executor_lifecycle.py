@@ -159,6 +159,7 @@ def _rendezvous_worker(**worker_kwargs) -> None:
         extra_param_specs={},
         supports_image_edit=False,
         ref_slot_specs={},
+        action_policy_spec=None,
         cleanup=MagicMock(),
     )
     with (

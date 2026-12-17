@@ -32,7 +32,6 @@ from tensorrt_llm._torch.visual_gen.executor import (
     _reap_worker_process,
     find_free_port,
 )
-from tensorrt_llm._torch.visual_gen.output import PipelineOutput
 from tensorrt_llm._torch.visual_gen.session_channel import SessionChannel
 from tensorrt_llm._torch.visual_gen.session_protocol import (
     AdmissionFailure,
@@ -600,8 +599,7 @@ class StreamingDiffusionRemoteClient(DiffusionRemoteClient):
                                 response.output.get("supports_sessions", False)
                             )
 
-                    if isinstance(response.output, PipelineOutput):
-                        response.output.to_tensor()
+                    response = self._received(response)
 
                     # Schedule the lock acquisition and event setting in the event loop
                     asyncio.run_coroutine_threadsafe(

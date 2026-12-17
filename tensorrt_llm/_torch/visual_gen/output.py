@@ -21,7 +21,7 @@ occurs when the response is consumed.
 """
 
 from dataclasses import dataclass, fields
-from typing import TYPE_CHECKING, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 import torch
 
@@ -54,9 +54,10 @@ class PipelineOutput:
         action: Predicted or refined action trajectory as ``torch.Tensor``
             shape ``(B, T_action, D_raw)``, dtype ``float32``. Populated by
             Cosmos3 action generation (``policy`` / ``forward_dynamics`` /
-            ``inverse_dynamics``), already sliced to the embodiment's real
-            degrees of freedom, so ``D_raw`` states them; no VAE decode.
-            ``None`` when action generation was not requested.
+            ``inverse_dynamics``) and by action policies
+            (``BasePipeline.action_policy_spec``), already sliced to the
+            embodiment's real degrees of freedom, so ``D_raw`` states them; no
+            VAE decode. ``None`` when action generation was not requested.
         frame_rate: Video frame rate in fps. Populated by video pipelines
             (Wan T2V/I2V emit ``16.0``; LTX-2 emits ``params.frame_rate``).
             ``None`` for image-only pipelines.
@@ -73,6 +74,12 @@ class PipelineOutput:
         post_denoise: Wall-clock GPU-stream time (seconds) after the
             denoising loop (VAE decode, format conversion, audio decode),
             measured by CUDA events. ``0.0`` if not measured.
+        extras: Model-specific results that are not media, by name, such as
+            the robot commands of an action policy. Host data only (Python
+            values, numpy arrays, CPU tensors): the dict is pickled to the
+            client as is. It describes the whole pipeline call, so every
+            output split from a batched call (prompt list or dynamic batch)
+            carries the same dict. ``None`` when the pipeline returns none.
     """
 
     image: Optional[torch.Tensor] = None
@@ -84,6 +91,7 @@ class PipelineOutput:
     pre_denoise: float = 0.0
     denoise: float = 0.0
     post_denoise: float = 0.0
+    extras: Optional[Dict[str, Any]] = None
 
     def to_handle(self, local: bool = False) -> None:
         """Replace media tensors with handle dicts in place (avoids pickling the full blob over IPC).
@@ -103,7 +111,8 @@ class PipelineOutput:
         """
         for f in fields(self):
             v = getattr(self, f.name)
-            if isinstance(v, dict) and "method_key" in v:
+            # ``extras`` is a dict of results, never a handle, whatever its keys.
+            if f.name != "extras" and isinstance(v, dict) and "method_key" in v:
                 setattr(self, f.name, SharedTensorContainer.from_dict(v).get_local_view().clone())
 
 
@@ -212,6 +221,7 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
         frame_rate=out.frame_rate,
         audio_sample_rate=out.audio_sample_rate,
         metrics=metrics,
+        extras=out.extras,
     )
 
 
@@ -221,8 +231,8 @@ def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List[
     On error, returns ``batch_size`` outputs each carrying ``resp.error_msg``
     so the caller can iterate and check ``out.error`` per item. On success,
     slices each present media tensor along dim 0 to produce per-item
-    unbatched tensors and shares the metrics object across items (a single
-    batched inference produced one set of timings).
+    unbatched tensors and shares the metrics object and the ``extras`` dict
+    across items (a single batched inference produced one set of each).
 
     Slicing uses tensor views by default; switch to ``.clone().contiguous()``
     if a downstream consumer reports an aliasing issue.
@@ -275,6 +285,7 @@ def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List[
                 frame_rate=out.frame_rate,
                 audio_sample_rate=out.audio_sample_rate,
                 metrics=metrics,
+                extras=out.extras,
             )
         )
     return results

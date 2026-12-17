@@ -12,6 +12,7 @@ from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 from urllib.parse import urlparse
 
+import numpy as np
 from PIL import Image, UnidentifiedImageError
 
 from tensorrt_llm.inputs.media_io import read_allowed_local_media, sniff_media_kind
@@ -384,6 +385,42 @@ def _b64(key: str, value: str) -> bytes:
         ) from exc
 
 
+def _decode_inline_arrays(extra_params: dict | None, specs) -> None:
+    """Turn nested lists into numpy arrays for extra params declared as arrays.
+
+    JSON has no array type, so a client sends a camera frame or a state row as
+    nested lists. Held as lists, every number is a Python object that the
+    engine walks again each time it deep-copies, logs and pickles the params:
+    two camera frames cost about a second a call that way. Any extra param
+    whose spec type names ``numpy.ndarray`` is converted here, at the HTTP
+    boundary: the list itself, or each list value of a dict. A list that is
+    not one array of numbers stays a list, so the pipeline's validator
+    reports it.
+    """
+    if not extra_params:
+        return
+    for key, value in list(extra_params.items()):
+        spec = specs.get(key) if specs else None
+        if spec is None or "numpy.ndarray" not in getattr(spec, "type", ""):
+            continue
+        if isinstance(value, list):
+            extra_params[key] = _numeric_array(value)
+        elif isinstance(value, Mapping):
+            extra_params[key] = {
+                name: _numeric_array(item) if isinstance(item, list) else item
+                for name, item in value.items()
+            }
+
+
+def _numeric_array(value: list) -> Any:
+    """``value`` as a numpy array if it is one array of numbers, else ``value``."""
+    try:
+        array = np.asarray(value)
+    except (TypeError, ValueError, OverflowError):  # ragged nesting, for one
+        return value
+    return array if array.dtype.kind in "iuf" else value
+
+
 def _decode_base64_media(value: str) -> Optional[bytes]:
     payload = value
     if value.startswith("data:"):
@@ -591,6 +628,7 @@ def parse_visual_gen_params(
 
     _warn_if_set_with_no_semantic(request, getattr(generator, "model", None))
     _decode_inline_media(request.extra_params, generator.extra_param_specs)
+    _decode_inline_arrays(request.extra_params, generator.extra_param_specs)
     _merge_extra_params(params, request.extra_params, generator.extra_param_specs)
 
     return params

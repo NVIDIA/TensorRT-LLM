@@ -11,7 +11,7 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 
@@ -100,6 +100,12 @@ class VisualGenOutput:
     audio_sample_rate: Optional[int] = None
     error: Optional[str] = None
     metrics: Optional[VisualGenMetrics] = None
+    extras: Optional[Dict[str, Any]] = None
+    """Model-specific results that are not media, by name, such as the robot
+    commands of an action policy. Host data only: Python values, numpy arrays or
+    CPU tensors. ``None`` when the pipeline returns none; the items of a batched
+    request share one dict, as they share ``metrics``. :meth:`save` does not
+    write it."""
 
     def save(
         self,

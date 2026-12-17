@@ -29,7 +29,7 @@ from pydantic import ValidationError
 
 from tensorrt_llm.logger import logger
 from tensorrt_llm.media.encoding import resolve_video_format
-from tensorrt_llm.media.tensor_payload import is_tensor_format
+from tensorrt_llm.media.tensor_payload import infer_batch_size, is_tensor_format
 from tensorrt_llm.serve._visual_gen_errors import render_visual_gen_validation_error
 from tensorrt_llm.serve.openai_protocol import VideoGenerationRequest, VideoJob, VideoJobList
 from tensorrt_llm.serve.visual_gen_metrics import (
@@ -120,6 +120,26 @@ def _preflight_encoder_format(fmt):
 _DEFAULT_TENSOR_FORMAT = "safetensors"
 
 
+def _missing_video(output, fmt, generator, extra_params) -> bool:
+    """Whether ``output`` lacks the video its request needs.
+
+    A video request needs its video: without it, the generation failed, or a guardrail
+    withheld it and the rest of the output must not go out on its own. The exception is an
+    action policy call that did not ask for its predicted video (see
+    ``ActionPolicySpec.returns_video``): its action rows are the whole result, and a tensor
+    payload carries them.
+    """
+    if output.video is not None:
+        return False
+    spec = generator.action_policy_spec
+    return not (
+        spec is not None
+        and not spec.returns_video(extra_params)
+        and is_tensor_format(fmt)
+        and output.action is not None
+    )
+
+
 def _path_json_video_response(
     video_id: str, path: Union[str, Path], headers: Optional[dict[str, str]] = None
 ) -> JSONResponse:
@@ -203,7 +223,7 @@ class _VideoRoutesMixin:
                     status_code=HTTPStatus.SERVICE_UNAVAILABLE,
                 )
 
-            if output.video is None:
+            if _missing_video(output, request_format, self.generator, params.extra_params):
                 return self.create_error_response(
                     message="Video generation failed",
                     err_type="InternalServerError",
@@ -217,7 +237,7 @@ class _VideoRoutesMixin:
                 # item, ship the first as the route's primary download
                 # (OpenAI sync video API does not define a multi-file
                 # response yet — TRTLLM-11579).
-                batch_size = output.video.shape[0] if output.video.dim() == 5 else 1
+                batch_size = infer_batch_size(output)
                 tensor_paths = [
                     self.media_storage_path / f"{video_id}_{i}{ext}" for i in range(batch_size)
                 ]
@@ -488,7 +508,7 @@ class _VideoRoutesMixin:
                 await VIDEO_STORE.upsert(video_id, job)
             output = await handle
 
-            if output.video is None:
+            if _missing_video(output, request_format, self.generator, params.extra_params):
                 # Update job status to failed since we're in a background task
                 job = await VIDEO_STORE.get(video_id)
                 if job:
@@ -509,7 +529,7 @@ class _VideoRoutesMixin:
                 # One tensor file per batch item, mirroring the encoder
                 # path; the async job records all paths on
                 # ``output_paths`` so subsequent GETs can find each item.
-                batch_size = output.video.shape[0] if output.video.dim() == 5 else 1
+                batch_size = infer_batch_size(output)
                 tensor_paths = [
                     self.media_storage_path / f"{video_id}_{i}.{request_format}"
                     for i in range(batch_size)

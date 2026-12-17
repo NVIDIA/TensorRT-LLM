@@ -263,6 +263,8 @@ def _make_client():
     client._worker_failure = None
     # Read by the liveness check, which a send that would block runs.
     client._monitor_worker_liveness = False
+    # Read by enqueue_requests, which refuses work once shutdown has started.
+    client._shutdown_lock = threading.Lock()
     client._shutdown_started = False
     return client
 
@@ -1406,6 +1408,7 @@ def test_ready_signal_tells_the_client_whether_the_pipeline_has_sessions(monkeyp
         extra_param_specs={},
         supports_image_edit=False,
         ref_slot_specs={},
+        action_policy_spec=None,
         supports_sessions=supported,
     )
 
