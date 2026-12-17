@@ -6256,6 +6256,84 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     assert bool(route_capture._shared) == (failure_stage == "native_clear")
 
 
+def test_recompute_active_requests_frees_routes_and_keeps_open_requests_stale():
+    from tensorrt_llm._torch.route_capture import RouteCapture
+
+    manager = make_host_cache_manager()
+    manager.impl = Mock()
+    manager.event_manager = None
+    manager.conversation_manager = Mock()
+    manager._sharing = None
+    manager.kv_cache_map = {1: Mock(), 2: Mock()}
+
+    route_capture = RouteCapture(rank=0)
+    route_capture._set_shared_cap(64)
+    prompt = [10, 11, 12, 13]
+    for rid, val in ((1, 1), (2, 2)):
+        route_capture._store[rid] = {
+            p: torch.full((2, 2), val * 10 + p, dtype=torch.int16) for p in range(4)
+        }
+        route_capture._req_toks[rid] = list(prompt)
+        route_capture._req_plen[rid] = 4
+    route_capture._incremental_populate()
+    assert len(route_capture._shared) == 4
+
+    recomputed = make_llm_request_stub(request_id=1)
+    recomputed.py_request_id = 1
+    recomputed.py_request_resources_released = False
+    recomputed.is_context_only_request = False
+    recomputed.reset_for_recompute = Mock()
+
+    transfer_bound = make_llm_request_stub(request_id=2)
+    transfer_bound.py_request_id = 2
+    transfer_bound.py_request_resources_released = False
+    transfer_bound.is_context_only_request = False
+
+    def _free_resources(req):
+        manager.kv_cache_map.pop(req.py_request_id, None)
+
+    stub = object.__new__(PyExecutor)
+    stub.dist = types.SimpleNamespace(pp_size=1)
+    stub.is_encoder_decoder = False
+    stub.previous_batch = None
+    stub.kv_connector_manager = None
+    stub.dense_dwdp_manager = None
+    stub.enable_attention_dp = False
+    stub.enable_joint_kv_cache_reuse = False
+    stub.kv_cache_manager = manager
+    stub.sampler = Mock()
+    stub.resource_manager = types.SimpleNamespace(free_resources=_free_resources)
+    stub._prefetched_request_ids = set()
+    stub._disagg_coordinator = Mock()
+    stub.model_engine = types.SimpleNamespace(route_capture=route_capture, model=None)
+    stub.draft_model_engine = None
+    stub.active_requests = [recomputed, transfer_bound]
+    stub._is_disagg_transfer_bound = lambda req: req is transfer_bound
+
+    PyExecutor.recompute_active_requests(stub)
+
+    recomputed.reset_for_recompute.assert_called_once()
+    assert not route_capture._shared
+    # Recomputed request (1) had its old KV cache and routes freed and is NOT
+    # marked stale; untouched open request (2) remains stale.
+    assert 1 not in route_capture._store
+    assert 1 not in route_capture._stale_rids
+    assert route_capture._stale_rids == {2}
+
+    # Stale request (2) cannot re-publish pre-reset routes, while recomputed
+    # request (1) publishes fresh post-reset routes on its next prefill.
+    route_capture._incremental_populate()
+    assert not route_capture._shared
+    route_capture._store[1] = {p: torch.full((2, 2), 90 + p, dtype=torch.int16) for p in range(4)}
+    route_capture._req_toks[1] = list(prompt)
+    route_capture._req_plen[1] = 4
+    route_capture._incremental_populate()
+    hashes = route_capture._hashes_for(1, prompt, 4)
+    assert len(route_capture._shared) == 4
+    for p, h in enumerate(hashes):
+        assert torch.equal(route_capture._shared[h], torch.full((2, 2), 90 + p, dtype=torch.int16))
+
+
 @pytest.mark.parametrize("estimating", [False, True])
 def test_sleep_routes_native_kv_memory_around_runtime_vmm(monkeypatch, estimating):
     from tensorrt_llm._torch import virtual_memory

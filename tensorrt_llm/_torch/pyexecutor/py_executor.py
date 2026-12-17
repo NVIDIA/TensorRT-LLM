@@ -15346,6 +15346,10 @@ class PyExecutor:
                               "release_request_state", None)
             if release is not None:
                 release(request.py_request_id)
+        route_capture = getattr(getattr(self, "model_engine", None),
+                                "route_capture", None)
+        if route_capture is not None:
+            route_capture.free(request.py_request_id)
         request.py_request_resources_released = True
 
     def _do_terminate_request(self, request: LlmRequest) -> None:
@@ -16662,8 +16666,10 @@ class PyExecutor:
         clear_routes_in_manager = (route_capture is not None and isinstance(
             self.kv_cache_manager, KVCacheManagerV2))
         if clear_routes_in_manager:
+            open_ids = list(getattr(self.kv_cache_manager, "kv_cache_map", ()))
             self.kv_cache_manager.reset_reuse_state(
-                on_cleared=route_capture.clear_shared)
+                on_cleared=lambda: route_capture.clear_shared(open_request_ids=
+                                                              open_ids))
         else:
             self.kv_cache_manager.reset_reuse_state()
         if self.enable_joint_kv_cache_reuse:

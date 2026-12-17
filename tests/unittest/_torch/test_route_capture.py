@@ -369,6 +369,101 @@ def test_clear_shared_resets_bounded_cache_but_keeps_capacity():
     assert len(rc._shared) == 3
 
 
+def test_clear_shared_marks_open_requests_stale():
+    rc = RouteCapture(rank=0)
+    rc.prepare(_Batch(), 32, shared_capacity=64)
+    toks = list(range(10, 14))
+    # Request 1 holds pre-reset routes with an open KV cache; request 2 is open
+    # only in KV cache (no forward yet); request 3 is a stale prefix-hit reader;
+    # request 5 had its old KV cache closed before reset (e.g. for recompute).
+    _publish(rc, 1, toks)
+    rc._store[3] = {4: _row(30)}
+    rc._req_toks[3] = list(toks) + [99]
+    rc._req_plen[3] = 5
+    rc._req_reused[3] = 4
+    recompute_toks = list(range(70, 74))
+    _publish(rc, 5, recompute_toks)
+    rc.free(5)
+
+    rc.clear_shared(open_request_ids=[1, 2, 3])
+    assert not rc._shared
+    assert rc._stale_rids == {1, 2, 3}
+
+    # Stale held owner (1) and open-only request (2) never publish pre-reset routes.
+    rc._incremental_populate()
+    assert not rc._shared
+    rc._store[2] = {p: _row(20 + p) for p in range(4)}
+    rc._req_toks[2] = list(toks)
+    rc._req_plen[2] = 4
+    rc._incremental_populate()
+    rc.attach_routes(_FakeReq(1, flag=False))
+    rc.attach_routes(_FakeReq(2, flag=False))
+    assert not rc._shared
+
+    # Recomputed request (5), whose old cache closed before reset, stays eligible
+    # and publishes fresh routes under its same request id; a later prefix hit
+    # reads back those fresh routes instead of -1.
+    rc._store[5] = {p: _row(50 + p) for p in range(4)}
+    rc._req_toks[5] = list(recompute_toks)
+    rc._req_plen[5] = 4
+    rc._incremental_populate()
+    recompute_hashes = rc._hashes_for(5, recompute_toks, 4)
+    assert all(h in rc._shared for h in recompute_hashes)
+    hit_reader = _CtxReq(6, recompute_toks + [88], prepop=4)
+    rc._store[6] = {4: _row(60)}
+    rc.prepare(_Batch(ctx=[hit_reader]), 32)
+    rc.attach_routes(hit_reader)
+    ((_, hit_routes),) = hit_reader.py_result.appended
+    for p in range(4):
+        assert torch.equal(hit_routes[p], _row(50 + p))
+
+    # Post-reset owner (4) publishes fresh routes under the same prefix.
+    hashes = _publish(rc, 4, toks)
+    assert all(h in rc._shared for h in hashes)
+
+    # Stale reader (3) must not read back post-reset owner's rows; missing
+    # reused positions become -1 on attach.
+    stale_reader = _CtxReq(3, toks + [99], prepop=4)
+    rc.prepare(_Batch(ctx=[stale_reader]), 32)
+    assert set(rc._store[3]) == {4}
+    rc.attach_routes(stale_reader)
+    ((_, routes),) = stale_reader.py_result.appended
+    assert routes.shape == (5, _L, _K)
+    assert torch.all(routes[:4] == -1)
+    assert torch.equal(routes[4], _row(30))
+
+    # Freed and reused request id (1) publishes normally after free().
+    assert 1 not in rc._stale_rids
+    new_toks = list(range(50, 54))
+    new_hashes = _publish(rc, 1, new_toks)
+    assert all(h in rc._shared for h in new_hashes)
+
+    # Calling clear_shared() without open_request_ids keeps V1 behavior unchanged.
+    rc.clear_shared()
+    assert not rc._shared
+    again_hashes = _publish(rc, 1, new_toks)
+    assert all(h in rc._shared for h in again_hashes)
+
+
+def test_free_suppresses_pending_copier_rows():
+    from tensorrt_llm._torch.route_capture import RouteCopier
+
+    rc = RouteCapture(rank=0)
+    pending_layout = [(1, 0), (2, 0), (1, 1)]
+    copier = RouteCopier.__new__(RouteCopier)
+    copier._pending = [(0, pending_layout, 3)]
+    rc._copier = copier
+    rc._store[1] = {0: _row(1)}
+    rc._stale_rids.add(1)
+
+    rc.free(1)
+    assert 1 not in rc._store and 1 not in rc._stale_rids
+    assert pending_layout == [(None, -1), (2, 0), (None, -1)]
+    rc.commit(torch.stack([_row(9), _row(8), _row(7)]).to(torch.int32), pending_layout)
+    assert 1 not in rc._store
+    assert torch.equal(rc._store[2][0], _row(8))
+
+
 def test_attach_routes_opt_out_frees_store_and_feeds_shared_cache():
     rc = RouteCapture(rank=0)
     rc.prepare(_Batch(), 32, shared_capacity=64)

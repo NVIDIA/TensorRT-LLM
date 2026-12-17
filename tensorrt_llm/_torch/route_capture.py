@@ -57,7 +57,7 @@ routing only; fused backends fail closed (``assert_capturable``).
 """
 
 from collections import OrderedDict
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 import torch
 
@@ -161,6 +161,13 @@ class RouteCopier:
         if self._last_d2h is not None:
             torch.cuda.current_stream(self._device).wait_event(self._last_d2h)
 
+    def drop_request(self, req_id: int) -> None:
+        """Suppress any staged (not yet committed) rows for ``req_id``."""
+        for _, layout, _ in self._pending:
+            for i, (rid, _) in enumerate(layout):
+                if rid == req_id:
+                    layout[i] = (None, -1)
+
     def drain(self, commit_cb, force: bool = False) -> None:
         still = []
         for slot, layout, n in self._pending:
@@ -260,14 +267,22 @@ class RouteCapture:
         self._prepare(scheduled_batch)
         self._readback_prefix(scheduled_batch)
 
-    def clear_shared(self) -> None:
+    def clear_shared(self, open_request_ids: Optional[Iterable[int]] = None) -> None:
         """Hook from py_executor.reset_prefix_cache: route validity == KV
         validity, so when the KV reuse state is reset the cached routes must be
-        dropped too (the capacity and the diagnostic counters persist)."""
+        dropped too (the capacity and the diagnostic counters persist).
+
+        When ``open_request_ids`` is supplied (KV cache manager V2), only
+        requests whose KV caches remain open across the reset are marked stale
+        so they neither re-publish pre-reset routes nor read back rows computed
+        after the reset. Requests whose old KV caches were closed (e.g. for
+        recompute) stay eligible to publish fresh routes on their next prefill."""
         self._shared.clear()
         self._readback_done.clear()
         self._prefix_populated.clear()
         self._pop_cursor.clear()
+        if open_request_ids is not None:
+            self._stale_rids = set(open_request_ids)
 
     def finish_forward(self) -> None:
         self._finish_forward()
@@ -385,6 +400,7 @@ class RouteCapture:
         self._req_hashes: Dict[int, list] = {}  # rid -> cumulative prefix hashes
         self._pop_cursor: Dict[int, int] = {}  # rid -> next prompt pos to store
         self._prefix_populated: set = set()  # rids whose prompt positions are all stored
+        self._stale_rids: Set[int] = set()  # rids open across a V2 reset (no publish/readback)
         self._had_context: bool = False  # this forward had prefill -> force-drain
 
         # device buffer + copier: allocated lazily on the first eager capture
@@ -595,6 +611,8 @@ class RouteCapture:
         return out
 
     def free(self, req_id: int) -> None:
+        if self._copier is not None:
+            self._copier.drop_request(req_id)
         self._store.pop(req_id, None)
         self._gen_count.pop(req_id, None)
         self._req_toks.pop(req_id, None)
@@ -604,6 +622,7 @@ class RouteCapture:
         self._req_reused.pop(req_id, None)
         self._prefix_populated.discard(req_id)
         self._readback_done.discard(req_id)
+        self._stale_rids.discard(req_id)
         # Release the attach marker too: request ids can be reused by a later
         # request, and once the store is gone a repeated attach_routes call for
         # this request finds nothing to attach anyway.
@@ -676,6 +695,8 @@ class RouteCapture:
         """Copy cached rows for rid's KV-reused prompt positions [0, C) that are
         not in its store yet (reference, no copy; a hit refreshes the LRU order).
         Returns how many of those positions are still missing."""
+        if rid in self._stale_rids:
+            return 0
         per_req = self._store.setdefault(rid, {})
         missing = 0
         for p in range(min(C, len(hashes))):
@@ -767,6 +788,8 @@ class RouteCapture:
         over newly-landed contiguous positions, so each is visited once; stores a
         reference to the store's [L,K] row (no copy). Only the prompt region is
         stored — reuse only ever reads back [0, prepopulated_prompt_len)."""
+        if rid in self._stale_rids:
+            return
         pos_map = self._store.get(rid)
         if not pos_map:
             return
@@ -802,7 +825,7 @@ class RouteCapture:
         if not self._req_toks:
             return
         for rid in list(self._store.keys()):
-            if rid in self._prefix_populated:
+            if rid in self._prefix_populated or rid in self._stale_rids:
                 continue
             toks = self._req_toks.get(rid)
             plen = self._req_plen.get(rid)
