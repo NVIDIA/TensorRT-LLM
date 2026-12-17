@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 import torch
+import torch.distributed as dist
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103__dep.ops.gemm import (
     kda_verify_group,
@@ -12,6 +14,33 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kimi_k31_pro_nvfp4__sm_103_
 from tensorrt_llm.mapping import Mapping
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_tray_process_group_keeps_nccl2_startup_policy(
+    monkeypatch: pytest.MonkeyPatch, fresh_nccl_backend: None
+) -> None:
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+    create_group = Mock()
+    monkeypatch.setattr(kda_verify_group, "ensure_cutedsl_torch_distributed", Mock())
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=SimpleNamespace(bound_device_id=None)))
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    monkeypatch.setattr(dist, "new_group", create_group)
+
+    mapping = Mapping(world_size=8, rank=5, tp_size=8)
+    assert kda_verify_group.tray_process_group(mapping) is create_group.return_value
+
+    options = create_group.call_args.kwargs["pg_options"]
+    assert options.lazy_init
+    create_group.assert_called_once_with(
+        ranks=[4, 5, 6, 7],
+        backend="nccl",
+        use_local_synchronization=True,
+        pg_options=options,
+        device_id=torch.device("cuda", 1),
+    )
 
 
 def test_row_owned_wide_projection_returns_local_rank_planes(

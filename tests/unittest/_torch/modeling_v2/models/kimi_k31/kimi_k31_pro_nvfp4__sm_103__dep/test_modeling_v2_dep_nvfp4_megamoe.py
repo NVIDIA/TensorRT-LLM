@@ -886,12 +886,14 @@ def test_flag_override_validates_inactive_buckets(monkeypatch: pytest.MonkeyPatc
 
 @pytest.mark.cpu_only
 def test_ep_subgroup_cache_invalidates_when_default_world_recreated(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, fresh_nccl_backend: None
 ) -> None:
     import torch.distributed as dist
 
+    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
+
     class _FakeWorld:
-        pass
+        bound_device_id = None
 
     worlds = [_FakeWorld(), _FakeWorld()]
     current_world = [worlds[0]]
@@ -899,11 +901,17 @@ def test_ep_subgroup_cache_invalidates_when_default_world_recreated(
 
     monkeypatch.setattr(dist, "is_available", lambda: True)
     monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "group", SimpleNamespace(WORLD=current_world[0]))
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
     monkeypatch.setattr(dist, "get_world_size", lambda: 8)
     monkeypatch.setattr(dist, "get_rank", lambda: 0)
     monkeypatch.setattr(dist.distributed_c10d, "_get_default_group", lambda: current_world[0])
 
-    def _fake_new_group(ranks, backend=None):
+    def _fake_new_group(ranks, backend=None, *, pg_options, device_id):
+        assert backend == "nccl" and pg_options.lazy_init
+        assert device_id == torch.device("cuda", 1)
         handle = (tuple(ranks), len(created))
         created.append(handle)
         return handle
@@ -919,9 +927,11 @@ def test_ep_subgroup_cache_invalidates_when_default_world_recreated(
     g1 = _OPS_MOD._megamoe_ep_group(mapping)
     assert _OPS_MOD._megamoe_ep_group(mapping) is g1
     assert len(created) == 2
+    assert [handle[0] for handle in created] == [(0, 1, 2, 3), (4, 5, 6, 7)]
 
     # Simulate destroy_process_group() + init_process_group() even if Python reuses object id.
     current_world[0] = worlds[1]
+    monkeypatch.setattr(dist.group, "WORLD", current_world[0])
     g2 = _OPS_MOD._megamoe_ep_group(mapping)
     assert g2 is not g1
     assert len(created) == 4
