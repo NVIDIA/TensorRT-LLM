@@ -7,8 +7,8 @@ accumulation), and zero for rows that selected no key: one launch in place of a 
 that returns head-major ``[H, R, V]``, a transposing copy and a select over the result. The
 target runs it on its generation rows with a rank's 16 heads (``MlaLayer.generation_partial``).
 Calls of up to ``_PREFETCH_MAX_ROWS`` rows launch with programmatic dependent launch
-(``TRTLLM_ENABLE_PDL``): a program reads its head's weight tile before the grid-dependency wait and
-the latent rows after it, with the same products in the same order.
+(``TRTLLM_ENABLE_PDL``): a program starts reading its head's weight tile before the grid-dependency
+wait and reads latent rows after it, with the same products in the same order.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ import triton.language as tl
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+
+from ..gemm.low_m_bf16_gemm import gb300_gemms
 
 #: Calls of at most this many rows read their weight tiles before the grid-dependency wait; more rows
 #: run more programs than the registers of the prefetched tiles leave room for.
@@ -45,7 +47,18 @@ def _latent_values_kernel(
     r = tl.program_id(2) * BR + tl.arange(0, BR)
     rm = r < R
     acc = tl.zeros((BR, BN), tl.float32)
-    if PREFETCH:
+    if PREFETCH and L == 2 * BK:
+        k = tl.arange(0, BK)
+        w_rows = w_ptr + (h * L + k[:, None]) * V + n[None, :]
+        b0 = tl.load(w_rows)
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+        lat_rows = lat_ptr + (r[:, None] * H + h) * L + k[None, :]
+        acc = tl.dot(tl.load(lat_rows, mask=rm[:, None], other=0.0), b0)
+        acc = tl.dot(
+            tl.load(lat_rows + BK, mask=rm[:, None], other=0.0), tl.load(w_rows + BK * V), acc
+        )
+    elif PREFETCH:
         tl.static_assert(L == 4 * BK, "the weight tile is read as four K steps")
         k = tl.arange(0, BK)
         # The head's weight tile before the grid-dependency wait, the latent rows after it.
@@ -93,7 +106,9 @@ class LatentValues(OpWrapper):
         v = w_v_t.shape[2]
         out = torch.empty((rows, heads * v), dtype=torch.bfloat16, device=latent.device)
         prefetch = rows <= _PREFETCH_MAX_ROWS
-        _latent_values_kernel[(heads, v // 32, triton.cdiv(rows, 16))](
+        wide = prefetch and v % 64 == 0 and lat == 512 and gb300_gemms()
+        bn = 64 if wide else 32
+        _latent_values_kernel[(heads, v // bn, triton.cdiv(rows, 16))](
             latent,
             w_v_t,
             keep,
@@ -103,8 +118,8 @@ class LatentValues(OpWrapper):
             lat,
             v,
             16,
-            32,
-            lat // 4 if prefetch else 128,
+            bn,
+            lat // 2 if wide else lat // 4 if prefetch else 128,
             prefetch,
             num_warps=4,
             num_stages=4,

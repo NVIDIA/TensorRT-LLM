@@ -138,8 +138,19 @@ def test_kpool_select_decode_is_the_triton_kernel(kind):
     levels = int(kind[6:]) if kind.startswith("levels") else 0
     spec = dict(lengths=lengths, kind=kind, levels=levels)
     args = _args(spec, zlib.crc32(kind.encode()) % 2**31)
-    for got, want in zip(kpool_select_decode(*args, **KW), _triton(*args)):
-        assert torch.equal(got, want)
+    scores, visible, tables, tpb = args
+    # The rollout cache has 2052 pages and takes the 1024-thread selector on GB300.
+    pages = 2052
+    rows = sum(length <= pages * tpb for length in lengths)
+    rollout = (
+        scores[:rows, : pages * tpb // KPOOL].contiguous(),
+        visible[:rows],
+        tables[:rows, :pages],
+        tpb,
+    )
+    for case in (args, rollout):
+        for got, want in zip(kpool_select_decode(*case, **KW), _triton(*case)):
+            assert torch.equal(got, want)
 
 
 def test_kpool_select_decode_in_cuda_graph():

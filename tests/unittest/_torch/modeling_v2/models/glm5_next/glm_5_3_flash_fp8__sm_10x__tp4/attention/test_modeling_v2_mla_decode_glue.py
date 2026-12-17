@@ -11,6 +11,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.attention.kpool_select import (  # noqa: E501
     kpool_select,
 )
+from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.attention.kpool_update import (
+    kpool_update,
+)
 from tensorrt_llm._torch.modeling_v2.models.glm5_next.glm_5_3_flash_fp8__sm_10x__tp4.ops.attention.latent_values import (  # noqa: E501
     latent_values,
 )
@@ -71,11 +74,29 @@ def test_prologue_matches_reference(cell, certifying):  # noqa: F811
     """The rows, the latent cache and the indexer cache equal the reference's (same FP32 math)."""
     certifying(mla_prologue)
     args = _prologue_args(cell.spec, zlib.crc32(cell.why.encode()) % 2**31)
+    if cell.spec.get("refresh"):
+        # Start each window at a different point in a pool spanning old and new keys.
+        n, t = cell.spec["n"], cell.spec["t"]
+        args[8] = 93 + torch.arange(n, device="cuda")[:, None] % 4 + torch.arange(t, device="cuda")
+        gen = torch.Generator(device="cuda").manual_seed(157)
+        args[11] = torch.randn(
+            (_SLOTS, _TPB, 384), device="cuda", dtype=torch.bfloat16, generator=gen
+        )
+        ape = torch.randn((4, 128), device="cuda", dtype=torch.bfloat16, generator=gen)
+        separate = list(args)
+        separate[10], separate[11] = args[10].clone(), args[11].clone()
+        qr = mla_prologue(*separate)
+        kpool_update(separate[11], args[9], args[8], ape, _TPB, head_dim=128, kpool=4)
+        args.append(ape)
     mla_prologue.is_valid(*args)
     ref_args = list(args)
     ref_args[10], ref_args[11] = args[10].clone(), args[11].clone()
     out = mla_prologue(*args)
     ref = mla_prologue.reference(*ref_args)
+    if cell.spec.get("refresh"):
+        assert torch.equal(qr, out)
+        assert torch.equal(separate[10].view(torch.uint8), args[10].view(torch.uint8))
+        assert torch.equal(separate[11], args[11])
     torch.testing.assert_close(
         out.float(), ref.float(), rtol=0.0, atol=2**-7 * ref.abs().max().item()
     )

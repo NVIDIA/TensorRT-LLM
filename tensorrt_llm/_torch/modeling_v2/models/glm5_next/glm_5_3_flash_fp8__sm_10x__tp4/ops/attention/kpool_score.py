@@ -10,7 +10,7 @@ Row ``r`` scores each of its ``kv_lens[r] // kpool`` complete pools ``j``:
 where ``key_j`` is the pool key cached in the last ``head_dim`` columns of the indexer row of the
 pool's first member (``kpool_update`` maintains it). BF16 x BF16 products are exact in FP32, so
 each dot is an FP32 accumulation of exact products. Columns of pools a row cannot see yet are
-not written: ``kpool_select`` reads a row's complete pools only.
+unspecified: ``kpool_select`` reads a row's complete pools only.
 
 A program scores tiles of 64 pools at multiples of 64, so every score is the same whatever the
 grid; calls of few rows spread a row over more programs. Calls of up to ``_PDL_MAX_ROWS`` rows
@@ -91,14 +91,64 @@ def _kpool_score_kernel(
     tl.extra.cuda.gdc_launch_dependents()
 
 
+@triton.jit
+def _score_windows(
+    Q,
+    W,
+    POOL,
+    BT,
+    VIS,
+    OUT,
+    w_row_stride,
+    slot_stride,
+    bt_stride,
+    num_pools_max,
+    q_scale,
+    w_scale,
+    BP: tl.constexpr,
+    R: tl.constexpr,
+):
+    # A verify window reads one set of keys. Each row keeps its own
+    # tensor-core dot and 32-head reduction. Selection ignores the suffix
+    # between the current row's length and the final row's length.
+    r = tl.program_id(0) * R
+    j0 = tl.program_id(1) * BP
+    tl.extra.cuda.gdc_wait()
+    vis = tl.load(VIS + r + R - 1).to(tl.int32)
+    num = tl.minimum(vis // 4, num_pools_max)
+    if j0 >= num:
+        return
+    for start in tl.range(j0, num, tl.num_programs(1) * BP, num_stages=2):
+        j = start + tl.arange(0, BP)
+        d = tl.arange(0, 128)
+        h = tl.arange(0, 32)
+        valid = j < num
+        slots = tl.load(BT + r * bt_stride + j // 8, mask=valid, other=0)
+        keys = tl.load(
+            POOL + slots[:, None] * slot_stride + (j % 8)[:, None] * (4 * 384) + 256 + d[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        for i in tl.static_range(R):
+            q = tl.load(Q + ((r + i) * 32 + h[:, None]) * 128 + d[None, :])
+            w = tl.load(W + (r + i) * w_row_stride + h)
+            scores = tl.dot(q, tl.trans(keys), input_precision="ieee")
+            res = tl.sum(
+                tl.maximum(scores * q_scale, 0.0) * (w.to(tl.float32) * w_scale)[:, None], axis=0
+            )
+            tl.store(OUT + (r + i) * num_pools_max + j, res, mask=valid)
+    tl.extra.cuda.gdc_launch_dependents()
+
+
 class KpoolScore(OpWrapper):
     """``q`` BF16 ``[N, H, head_dim]`` (contiguous), ``weights`` ``[N, H]`` (any strides) ->
     FP32 ``[N, num_pools_max]`` pool scores.
 
     Row ``r`` reads block table ``r`` and sees ``kv_lens[r]`` positions: columns ``[0,
-    kv_lens[r] // kpool)`` are its scores; the other columns are not written (the graph reserves
+    kv_lens[r] // kpool)`` are its scores; the other columns are unspecified (the graph reserves
     the width of the longest possible history, and ``kpool_select`` reads no column past a row's
-    complete pools).
+    complete pools). A ``window`` groups consecutive rows of one table in position order.
+    The four-row kernel loads the last row's complete pool keys for all four rows.
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -155,6 +205,7 @@ class KpoolScore(OpWrapper):
         kpool: int,
         q_scale: float,
         w_scale: float,
+        window: int = 1,
     ) -> torch.Tensor:
         n, num_heads, hd = q.shape
         if hd != head_dim:
@@ -163,6 +214,38 @@ class KpoolScore(OpWrapper):
         if not n or not num_pools_max:
             return out
         bp = 64
+        if (
+            window == 4
+            and 24 < n <= 32
+            and n % window == 0
+            and num_heads == 32
+            and hd == 128
+            and tokens_per_block == 32
+            and kpool == 4
+            and block_tables.dtype == torch.int64
+            and index_pool.stride(1) == 384
+            and weights.stride(1) == 1
+            and num_pools_max >= 128 * bp
+        ):
+            _score_windows[(n // window, 128)](
+                q,
+                weights,
+                index_pool,
+                block_tables,
+                kv_lens,
+                out,
+                weights.stride(0),
+                index_pool.stride(0),
+                block_tables.stride(0),
+                num_pools_max,
+                q_scale,
+                w_scale,
+                bp,
+                window,
+                num_warps=2,
+                launch_pdl=get_env_enable_pdl(),
+            )
+            return out
         # Small batches need more concurrent tiles per row to fill the GPU.
         lanes = min(
             triton.cdiv(num_pools_max, bp),
@@ -208,6 +291,7 @@ class KpoolScore(OpWrapper):
         kpool: int,
         q_scale: float,
         w_scale: float,
+        window: int = 1,
     ) -> torch.Tensor:
         """The scores in FP32 from the BF16 operands; every invisible column (unspecified in the op) is
         the FP32 minimum here."""
@@ -250,7 +334,13 @@ class KpoolScore(OpWrapper):
         kpool: int,
         q_scale: float,
         w_scale: float,
+        window: int = 1,
     ) -> None:
+        if window > 1:
+            assert q.shape[0] % window == 0
+            tables = block_tables.view(-1, window, block_tables.shape[1])
+            assert bool((tables == tables[:, :1]).all())
+            assert bool((kv_lens.view(-1, window).diff(dim=1) == 1).all())
         assert q.dtype == torch.bfloat16 and index_pool.dtype == torch.bfloat16, (
             f"the dot reads q and the pool keys as BF16; got {q.dtype}, {index_pool.dtype}"
         )

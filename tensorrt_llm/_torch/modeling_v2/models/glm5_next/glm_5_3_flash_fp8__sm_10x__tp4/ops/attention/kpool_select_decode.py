@@ -4,7 +4,7 @@
 row: ``kpool_select`` for rows with their own block table, bit for bit.
 
 The kernel (``kernels/attention/kpool_select_decode.py``, CuTe DSL) keeps a row's order keys in registers, runs
-the radix passes on shared-memory histograms over the bits below the row's common key prefix, and reads the row's
+the radix passes on shared-memory histograms, and reads the row's
 page slots once into shared memory for the expansion. Calls it does not take (another select or pool width, a
 score row wider than it holds, non-int64 lengths or tables) run ``kpool_select``.
 """

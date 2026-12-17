@@ -186,7 +186,7 @@ count measured on GB300 (`ops/gemm/low_m_bf16_gemm.py`; B200 keeps its own table
 elsewhere. On GB300 a KDA layer computes `[q; k; v]` and `[f_a; g_a; b]` of its generation rows
 as one GEMM over the stacked weight, and an MLA layer `[q_a; kv_a]` and the indexer's
 `[k; gate; weights]` as one GEMM over their BF16 copies (two GEMMs side by side at 17-32 rows);
-the MLA indexer query GEMM runs beside the pool refresh rather than beside the query GEMM. The
+the indexer query GEMM runs before the query GEMM. The
 MLA projections take their dequantized BF16 copies up to 128 rows instead of quantizing the
 activations to FP8. The router logits of 12 to 128 rows come from the cluster split-K kernel with
 an FP32 output, one tactic for every row count, so a row's logits do not depend on the other
@@ -219,14 +219,24 @@ the unfused layer bit for bit.
 ## Sparse MLA decode selection
 
 Generation rows (decode, verify windows and the MTP draft passes) select their top-2048 positions on
-the target's CuTe DSL kernel (`kernels/attention/kpool_select_decode.py`): one CTA of 512 threads
-per row holds the row's pool scores in registers, an exact radix select on shared-memory histograms
-finds the 512th highest pool below the bits the row's smallest and largest scores share, and the
+the target's CuTe DSL kernel (`kernels/attention/kpool_select_decode.py`). One CTA per row holds
+pool scores in registers and finds the 512th highest pool with an exact radix selection on
+shared-memory histograms. The 512-thread CTA skips the common high bits. On GB300 with up to
+32 rows and at most 18,432 scores per row, 1,024 threads process 12 bits per pass. The
 selected pools are expanded to latent-cache rows with the row's page slots read once. The packed
 rows, lengths and masks are `kpool_select`'s bit for bit, ties included. The selection, and in
 calls of up to 32 rows the prologue, the scorer and the value projection, launch with programmatic
 dependent launch. `TRTLLM_GLM53_DECODE_SELECT=0` keeps `kpool_select`. The kernel compiles once per
-table width, in the engine's warmup.
+table width and CTA size in the engine's warmup.
+
+At up to 32 generation rows on GB300 with FP8 KV, the prologue also refreshes the touched
+four-member pools. Each pool has a single writer that reads cached members and normalizes
+new members directly from the input projection. The query branch combines the absorbed key
+product, BF16 rounding and saturating FP8 cast. At up to eight rows it prefetches 16 MiB of
+the output weight on the same stream. For seven or eight four-row verification windows with
+32-token pages, the scorer shares key tiles across each request's rows. Each row retains its
+own visible length, dot products and reduction order. The absorbed value product uses a
+16 by 64 output tile for up to 32 rows on GB300.
 
 ## Breakable prefill CUDA graphs
 

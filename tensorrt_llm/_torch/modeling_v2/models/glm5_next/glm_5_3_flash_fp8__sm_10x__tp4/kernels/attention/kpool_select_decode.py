@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Pool selection of GLM-5.3-Flash sparse MLA rows that each have their own block table, one CTA of 512 threads
+"""Pool selection of GLM-5.3-Flash sparse MLA rows that each have their own block table, one CTA of 512 or 1024 threads
 per row (CuTe DSL): ``kpool_select``'s output for these rows, bit for bit.
 
 Row ``r`` sees ``kv = kv_lens[r]`` positions, ``n = kv // 4`` complete pools:
@@ -10,11 +10,12 @@ Row ``r`` sees ``kv = kv_lens[r]`` positions, ``n = kv // 4`` complete pools:
   ``kpool_select``: larger float, larger key), the scores tied at the 512th highest going to the lower pool ids,
   in ascending pool order.
 
-Thread ``t`` holds the order keys of pools ``4 (t + 512 k) .. 4 (t + 512 k) + 3`` in registers (``k`` below the
-score width over 2048). The radix select fixes the 512th highest key below the high bits the row's smallest and
-largest key share, 11 bits per pass on a shared-memory histogram (two, alternating), until the threshold's bin
+Each thread holds four keys per group in registers. On GB300 with up to 32 rows and a
+score width of up to 18432, a 1024-thread block takes 12 bits per pass from the most significant
+bit down. Otherwise a 512-thread block skips the common high bits and takes 11 bits per pass.
+The radix passes alternate two shared-memory histograms until the threshold's bin
 holds exactly the scores still missing or every bit is fixed. Each warp then scans its counts of keys above and at
-the threshold per group of 2048 pools, one warp scans the (group, warp) totals in pool order, and every selected
+the threshold per group of pools, one warp scans the (group, warp) totals in pool order, and every selected
 pool gets its place: the keys above the threshold and the first ones equal to it.
 
 Each selected pool becomes its four latent-cache rows ``base_row + slot * rows_per_slot + p % tokens_per_block``
@@ -38,12 +39,10 @@ from cutlass import Int32, Int64
 SELECT_K = 512
 KPOOL = 4
 NUM_THREADS = 512
-NUM_WARPS = NUM_THREADS // 32
 #: Pools of one key group: four per thread.
 GROUP = 4 * NUM_THREADS
 #: Key bits a radix pass fixes, and its histogram.
 DIGIT_BITS = 11
-BINS = 1 << DIGIT_BITS
 #: Radix passes at most (32 key bits).
 PASSES = (32 + DIGIT_BITS - 1) // DIGIT_BITS
 #: Widest score row the kernel takes, in key groups held in registers.
@@ -286,19 +285,25 @@ def _kpool_select_decode_kernel(
     TPB: cutlass.Constexpr[int],
     GROUPS: cutlass.Constexpr[int],
     PAGES: cutlass.Constexpr[int],
+    WIDE: cutlass.Constexpr[bool],
 ):
+    num_threads = 1024 if WIDE else NUM_THREADS
+    num_warps = num_threads // 32
+    digit_bits = 12 if WIDE else DIGIT_BITS
+    bins = 1 << digit_bits
+    group_size = 4 * num_threads
     tidx, _, _ = cute.arch.thread_idx()
     bidx, _, _ = cute.arch.block_idx()
     lane = cute.arch.lane_idx()
     warp = cute.arch.make_warp_uniform(cute.arch.warp_idx())
-    page_iters = (PAGES + NUM_THREADS - 1) // NUM_THREADS
+    page_iters = (PAGES + num_threads - 1) // num_threads
 
     @cute.struct
     class SharedStorage:
-        hist: cute.struct.Align[cute.struct.MemRange[Int32, 2 * BINS], 16]
+        hist: cute.struct.Align[cute.struct.MemRange[Int32, 2 * bins], 16]
         sel: cute.struct.Align[cute.struct.MemRange[Int32, SELECT_K], 16]
-        page_rows: cute.struct.Align[cute.struct.MemRange[Int32, page_iters * NUM_THREADS], 16]
-        tab: cute.struct.Align[cute.struct.MemRange[Int32, GROUPS * NUM_WARPS + 32], 16]
+        page_rows: cute.struct.Align[cute.struct.MemRange[Int32, page_iters * num_threads], 16]
+        tab: cute.struct.Align[cute.struct.MemRange[Int32, GROUPS * num_warps + 32], 16]
         wa: cute.struct.MemRange[Int32, 32]
         wb: cute.struct.MemRange[Int32, 32]
 
@@ -321,17 +326,17 @@ def _kpool_select_decode_kernel(
     # the score row and the table), so they do not wait for it; the rest only as far as the row reaches.
     vals = []
     for k in cutlass.range_constexpr(min(GROUPS, EARLY_GROUPS)):
-        q = tidx + k * NUM_THREADS
+        q = tidx + k * num_threads
         vals.append(_ld_cg_v4_if(srow + Int64(q) * 16, Int32(q * 4 < score_width)))
     slots = [_ld_cg_s64_if(bt_row + Int64(tidx) * 8, Int32(tidx < PAGES))]
     num_cand = kv_len // KPOOL
     tail = kv_len - num_cand * KPOOL
     pages = (kv_len + TPB - 1) // TPB
     for k in cutlass.range_constexpr(min(GROUPS, EARLY_GROUPS), GROUPS):
-        q = tidx + k * NUM_THREADS
+        q = tidx + k * num_threads
         vals.append(_ld_cg_v4_if(srow + Int64(q) * 16, Int32(q * 4 < num_cand)))
     for j in cutlass.range_constexpr(1, page_iters):
-        p = tidx + j * NUM_THREADS
+        p = tidx + j * num_threads
         slots.append(_ld_cg_s64_if(bt_row + Int64(p) * 8, Int32(p < pages)))
     _st_shared_v4(s_hist + tidx * 16, Int32(0), Int32(0), Int32(0), Int32(0))
     # Values of the radix passes, defined on every path (the passes run in a loop of the long-row branch).
@@ -369,54 +374,62 @@ def _kpool_select_decode_kernel(
     if num_cand > SELECT_K:
         n_sel = Int32(SELECT_K)
         keys = []
-        kmin = Int32(-1)
-        kmax = Int32(0)
-        for k in cutlass.range_constexpr(GROUPS):
-            for m in cutlass.range_constexpr(4):
-                keys.append(_order_key(vals[k][m]))
-            if k * GROUP < num_cand:
+        if cutlass.const_expr(WIDE):
+            for k in cutlass.range_constexpr(GROUPS):
                 for m in cutlass.range_constexpr(4):
-                    live = Int32((tidx + k * NUM_THREADS) * 4 + m < num_cand)
-                    kmin = _min_u32(kmin, _selp(live, keys[4 * k + m], Int32(-1)))
-                    kmax = _max_u32(kmax, _selp(live, keys[4 * k + m], Int32(0)))
-        kmin = _redux_min_u32(kmin)
-        kmax = _redux_max_u32(kmax)
-        if lane == 0:
-            _st_shared(s_wa + warp * 4, kmin)
-            _st_shared(s_wb + warp * 4, kmax)
-        cute.arch.barrier()
-        in_range = lane < NUM_WARPS
-        gmin = _redux_min_u32(
-            _selp(Int32(in_range), _ld_shared_if(s_wa + lane * 4, Int32(in_range)), Int32(-1))
-        )
-        gmax = _redux_max_u32(
-            _selp(Int32(in_range), _ld_shared_if(s_wb + lane * 4, Int32(in_range)), Int32(0))
-        )
-        # The high key bits every key shares are the threshold's; 32 when all keys are equal.
-        bits = _clz(gmin ^ gmax)
-        prefix = _shr(gmax, 32 - bits)
+                    keys.append(_order_key(vals[k][m]))
+            cute.arch.barrier()
+            bits = Int32(0)
+            prefix = Int32(0)
+        else:
+            kmin = Int32(-1)
+            kmax = Int32(0)
+            for k in cutlass.range_constexpr(GROUPS):
+                for m in cutlass.range_constexpr(4):
+                    keys.append(_order_key(vals[k][m]))
+                if k * group_size < num_cand:
+                    for m in cutlass.range_constexpr(4):
+                        live = Int32((tidx + k * num_threads) * 4 + m < num_cand)
+                        kmin = _min_u32(kmin, _selp(live, keys[4 * k + m], Int32(-1)))
+                        kmax = _max_u32(kmax, _selp(live, keys[4 * k + m], Int32(0)))
+            kmin = _redux_min_u32(kmin)
+            kmax = _redux_max_u32(kmax)
+            if lane == 0:
+                _st_shared(s_wa + warp * 4, kmin)
+                _st_shared(s_wb + warp * 4, kmax)
+            cute.arch.barrier()
+            in_range = lane < num_warps
+            gmin = _redux_min_u32(
+                _selp(Int32(in_range), _ld_shared_if(s_wa + lane * 4, Int32(in_range)), Int32(-1))
+            )
+            gmax = _redux_max_u32(
+                _selp(Int32(in_range), _ld_shared_if(s_wb + lane * 4, Int32(in_range)), Int32(0))
+            )
+            # The high key bits every key shares are the threshold's; 32 when all keys are equal.
+            bits = _clz(gmin ^ gmax)
+            prefix = _shr(gmax, 32 - bits)
         need = Int32(SELECT_K)
         done = Int32(0)
         if bits == 32:
             done = Int32(1)
         for pi in cutlass.range(PASSES):
             if done == 0:
-                width = _min_s32(Int32(DIGIT_BITS), 32 - bits)
+                width = _min_s32(Int32(digit_bits), 32 - bits)
                 lo = 32 - bits - width
                 mask = _shl(Int32(1), width) - 1
-                hist = s_hist + (pi & 1) * (BINS * 4)
-                nxt = s_hist + ((pi + 1) & 1) * (BINS * 4)
+                hist = s_hist + (pi & 1) * (bins * 4)
+                nxt = s_hist + ((pi + 1) & 1) * (bins * 4)
                 for k in cutlass.range_constexpr(GROUPS):
-                    if k * GROUP < num_cand:
+                    if k * group_size < num_cand:
                         for m in cutlass.range_constexpr(4):
                             digit = _shr(keys[4 * k + m], lo) & mask
-                            hit = Int32((tidx + k * NUM_THREADS) * 4 + m < num_cand) & Int32(
+                            hit = Int32((tidx + k * num_threads) * 4 + m < num_cand) & Int32(
                                 _shr(keys[4 * k + m], 32 - bits) == prefix
                             )
                             _red_add_shared_if(hist + digit * 4, Int32(1), hit)
                 cute.arch.barrier()
-                # Thread t holds bins [BINS - 4 (t + 1), BINS - 4 t), so warp w the 128 bins below warp w - 1's.
-                top = BINS - tidx * 4
+                # Thread t holds bins [bins - 4 (t + 1), bins - 4 t), so warp w the 128 bins below warp w - 1's.
+                top = bins - tidx * 4
                 h0, h1, h2, h3 = _ld_shared_v4(hist + (top - 4) * 4)
                 count = h0 + h1 + h2 + h3
                 total = _redux_add(count)
@@ -426,18 +439,24 @@ def _kpool_select_decode_kernel(
                 _st_shared_v4(nxt + tidx * 16, Int32(0), Int32(0), Int32(0), Int32(0))
                 cute.arch.barrier()
                 # The warp whose bins hold the threshold, counting from the top; every warp finds it.
-                crossing = Int32(-1)
-                above = Int32(0)
-                acc = Int32(0)
-                for w4 in cutlass.range_constexpr(NUM_WARPS // 4):
-                    t0, t1, t2, t3 = _ld_shared_v4(s_wa + w4 * 16)
-                    for j, t in enumerate((t0, t1, t2, t3)):
-                        first = Int32(crossing < 0) & Int32(acc + t >= need)
-                        crossing = _selp(first, Int32(4 * w4 + j), crossing)
-                        above = _selp(first, acc, above)
-                        acc = acc + t
+                if cutlass.const_expr(WIDE):
+                    wc = _ld_shared(s_wa + lane * 4)
+                    incl = _warp_scan(wc)
+                    crossing = _bfind(_ballot(Int32(incl - wc < need) & Int32(incl >= need)))
+                    above = cute.arch.shuffle_sync(incl - wc, crossing)
+                else:
+                    crossing = Int32(-1)
+                    above = Int32(0)
+                    acc = Int32(0)
+                    for w4 in cutlass.range_constexpr(num_warps // 4):
+                        t0, t1, t2, t3 = _ld_shared_v4(s_wa + w4 * 16)
+                        for j, t in enumerate((t0, t1, t2, t3)):
+                            first = Int32(crossing < 0) & Int32(acc + t >= need)
+                            crossing = _selp(first, Int32(4 * w4 + j), crossing)
+                            above = _selp(first, acc, above)
+                            acc = acc + t
                 # Lane l reads the bins thread 32 crossing + l holds, top - 1 (g3) down to top - 4 (g0).
-                top = BINS - (crossing * 32 + lane) * 4
+                top = bins - (crossing * 32 + lane) * 4
                 g0, g1, g2, g3 = _ld_shared_v4(hist + (top - 4) * 4)
                 count = g0 + g1 + g2 + g3
                 incl = _warp_scan(count) + above
@@ -462,28 +481,28 @@ def _kpool_select_decode_kernel(
                     done = Int32(1)
         # Keys whose top ``bits`` bits exceed ``prefix`` are selected, and the first ``need`` equal to it.
         shift = 32 - bits
-        # Per group of 2048 pools: each lane's count above (low half) and at (high half) the threshold,
+        # Per group of pools, each lane's count above (low half) and at (high half) the threshold,
         # scanned over the warp.
-        entries = (num_cand + GROUP - 1) // GROUP * NUM_WARPS
+        entries = (num_cand + group_size - 1) // group_size * num_warps
         before = []
         for k in cutlass.range_constexpr(GROUPS):
             before_k = Int32(0)
-            if k * GROUP < num_cand:
+            if k * group_size < num_cand:
                 mine = Int32(0)
                 for m in cutlass.range_constexpr(4):
-                    live = Int32((tidx + k * NUM_THREADS) * 4 + m < num_cand)
+                    live = Int32((tidx + k * num_threads) * 4 + m < num_cand)
                     kp = _shr(keys[4 * k + m], shift)
                     mine = mine + (live & _gt_u32(kp, prefix))
                     mine = mine + _shl(live & Int32(kp == prefix), 16)
                 incl = _warp_scan(mine)
                 if lane == 31:
-                    _st_shared(s_tab + (k * NUM_WARPS + warp) * 4, incl)
+                    _st_shared(s_tab + (k * num_warps + warp) * 4, incl)
                 before_k = incl - mine
             before.append(before_k)
         cute.arch.barrier()
         # One warp turns the (group, warp) totals, in pool order, into exclusive offsets.
         if warp == 0:
-            per_lane = (GROUPS * NUM_WARPS + 31) // 32
+            per_lane = (GROUPS * num_warps + 31) // 32
             parts = []
             run = Int32(0)
             for j in cutlass.range_constexpr(per_lane):
@@ -497,12 +516,12 @@ def _kpool_select_decode_kernel(
                 off = off + parts[j]
         cute.arch.barrier()
         for k in cutlass.range_constexpr(GROUPS):
-            if k * GROUP < num_cand:
-                base = _ld_shared(s_tab + (k * NUM_WARPS + warp) * 4) + before[k]
+            if k * group_size < num_cand:
+                base = _ld_shared(s_tab + (k * num_warps + warp) * 4) + before[k]
                 gt_before = base & 0xFFFF
                 eq_before = _shr(base, 16)
                 for m in cutlass.range_constexpr(4):
-                    i = (tidx + k * NUM_THREADS) * 4 + m
+                    i = (tidx + k * num_threads) * 4 + m
                     live = Int32(i < num_cand)
                     kp = _shr(keys[4 * k + m], shift)
                     gt = live & _gt_u32(kp, prefix)
@@ -515,14 +534,14 @@ def _kpool_select_decode_kernel(
                     eq_before = eq_before + eq
     # The first row of each page, which the expansion reads; the slots have long arrived.
     for j in cutlass.range_constexpr(page_iters):
-        p = tidx + j * NUM_THREADS
+        p = tidx + j * num_threads
         first = Int32(Int64(base_row) + slots[j] * Int64(rows_per_slot))
         _st_shared_if(s_page + p * 4, first, Int32(p < pages))
     cute.arch.barrier()
 
     # Packed latent rows: selected pool c in columns [4 c, 4 c + 4), the trailing pool's rows after them.
     length = n_sel * KPOOL + tail
-    for c in cutlass.range(tidx, OUT_W // 4, NUM_THREADS):
+    for c in cutlass.range(tidx, OUT_W // 4, num_threads):
         v0 = Int32(-1)
         v1 = Int32(-1)
         v2 = Int32(-1)
@@ -573,6 +592,7 @@ def _launch(
     TPB: cutlass.Constexpr[int],
     GROUPS: cutlass.Constexpr[int],
     PAGES: cutlass.Constexpr[int],
+    WIDE: cutlass.Constexpr[bool],
     USE_PDL: cutlass.Constexpr[bool],
     stream: cuda.CUstream,
 ):
@@ -592,7 +612,13 @@ def _launch(
         TPB,
         GROUPS,
         PAGES,
-    ).launch(grid=(rows, 1, 1), block=(NUM_THREADS, 1, 1), stream=stream, use_pdl=USE_PDL)
+        WIDE,
+    ).launch(
+        grid=(rows, 1, 1),
+        block=(1024 if WIDE else NUM_THREADS, 1, 1),
+        stream=stream,
+        use_pdl=USE_PDL,
+    )
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -675,10 +701,16 @@ def kpool_select_decode(
         Int32(rows_per_slot),
         Int32(rows),
     )
-    groups = -(-scores.shape[1] // GROUP)
+    wide = (
+        rows <= 32
+        and scores.shape[1] <= 9 * GROUP
+        and torch.cuda.get_device_capability(device) == (10, 3)
+    )
+    group_size = GROUP * 2 if wide else GROUP
+    groups = -(-scores.shape[1] // group_size)
     pages = int(block_tables.shape[1])
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (width, int(tokens_per_block), groups, pages, bool(use_pdl))
+    key = (width, int(tokens_per_block), groups, pages, wide, bool(use_pdl))
     fn = _compiled.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
@@ -690,6 +722,7 @@ def kpool_select_decode(
             TPB=int(tokens_per_block),
             GROUPS=groups,
             PAGES=pages,
+            WIDE=wide,
             USE_PDL=bool(use_pdl),
             stream=stream,
         )

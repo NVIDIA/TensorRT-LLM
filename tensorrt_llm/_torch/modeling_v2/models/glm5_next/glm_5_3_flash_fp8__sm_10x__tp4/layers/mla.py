@@ -27,8 +27,9 @@ and ``kpool_select_decode``: top-k, expansion to latent rows and packing in one 
 (``q_b``, the absorbed key product, conversion to cache precision). In a CUDA graph capture the second input
 GEMM and the query branch run on the aux stream. On GB300 (``gb300_gemms``) the two input GEMMs are
 one GEMM over the BF16 copies (``inputs_bf16``; at 17-32 rows they stay two), and the selection is
-split: ``kpool_update`` runs on the aux stream beside the indexer query GEMM, then the scoring and
-selection beside the query branch. Then ``sparse_mla_decode`` with this rank's
+split. For up to 32 FP8-cache rows the prologue refreshes each touched pool, otherwise
+``kpool_update`` runs on the aux stream beside the indexer query GEMM. Scoring and selection run
+beside the query branch. Then ``sparse_mla_decode`` with this rank's
 heads, ``latent_values`` (zero for a row that selected nothing) and ``o_proj``'s row-parallel
 partial, which the caller reduces.
 
@@ -61,7 +62,7 @@ import torch
 
 from ..checkpoint import BLOCK, Checkpoint, dequantize_block_fp8, share
 from ..dims import Dims
-from ..ops.attention.head_major import quantize_1x128, saturate_fp8
+from ..ops.attention.head_major import absorb_query_fp8, quantize_1x128, saturate_fp8
 from ..ops.attention.kpool_score import kpool_score
 from ..ops.attention.kpool_score_fp8 import kpool_score_fp8
 from ..ops.attention.kpool_select import kpool_select
@@ -533,6 +534,8 @@ class MlaLayer:
                 lambda: _linear_fp8(x, w.qkv_a, w.qkv_a_scale, w.qkv_a_bf16),
                 lambda: low_m_bf16_gemm(x, w.index_kgw),
             )
+        small = num_rows <= 32 and gb300_gemms() and pools.latent.dtype == torch.float8_e4m3fn
+        refresh = small and tpb % 4 == 0 and self.kpool == 4 and self.index_head_dim == 128
         q_resid = mla_prologue(
             qkv,
             idx,
@@ -548,6 +551,7 @@ class MlaLayer:
             pools.index,
             tpb,
             scratch.kv_scale_inv,
+            pool_ape=w.index_ape if refresh else None,
         )
         index_weights = idx[:, 2 * self.index_head_dim :]
 
@@ -572,15 +576,31 @@ class MlaLayer:
         def query() -> torch.Tensor:
             q = _linear_fp8(q_resid, w.local.q_b, w.local.q_b_scale, w.q_b_bf16)
             q = q.view(num_rows, self.heads_local, self.qk_nope)
+            if (
+                small
+                and self.heads_local == 16
+                and self.qk_nope == 256
+                and w.local.w_k.is_contiguous()
+            ):
+                return absorb_query_fp8(q, w.local.w_k, w.o_bf16)
             return _query_rows(torch.bmm(q.transpose(0, 1), w.local.w_k), pools)
 
         if gb300_gemms():
-            # The pool refresh beside the indexer query GEMM, then the scoring and selection
-            # beside the query branch: the query GEMM does not run beside the indexer's.
-            q_index, _ = self.aux.fork_join(index_query, update)
+            # When the prologue leaves the pool refresh to a separate grid, it
+            # runs alongside the indexer GEMM. Both finish before scoring.
+            if refresh:
+                q_index = index_query()
+            else:
+                q_index, _ = self.aux.fork_join(index_query, update)
             (packed, lengths, nonempty), query_rows = self.aux.fork_join(
                 lambda: self._select_rows(
-                    pools, q_index, index_weights, rows.tables, rows.visible, decode=True
+                    pools,
+                    q_index,
+                    index_weights,
+                    rows.tables,
+                    rows.visible,
+                    decode=True,
+                    window=step.gen_tokens_per_request if small else 1,
                 ),
                 query,
             )
@@ -786,6 +806,7 @@ class MlaLayer:
         tables: torch.Tensor,
         visible: torch.Tensor,
         decode: bool = False,
+        window: int = 1,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Score and select each query's visible pools with a block table per row; generation rows
         (``decode``) select on ``kpool_select_decode``."""
@@ -803,6 +824,7 @@ class MlaLayer:
             kpool=self.kpool,
             q_scale=self.q_scale,
             w_scale=self.w_scale,
+            window=window,
         )
         if decode and self.decode_select:
             return kpool_select_decode(

@@ -95,7 +95,15 @@ def test_kpool_score_matches_reference(cell, certifying):  # noqa: F811
     the band."""
     certifying(kpool_score)
     args, kwargs = _args(cell.spec, zlib.crc32(cell.why.encode()) % 2**31)
+    if cell.spec["requests"] == 8 and cell.spec["tokens"] == 4:
+        q, w, pool, tables, visible, tpb = args
+        args = (q, w, pool.contiguous(), tables, visible, tpb)
+        per_row = kpool_score(*args, **kwargs)
+        kwargs["window"] = 4
     out = kpool_score(*args, **kwargs)
+    if "window" in kwargs:
+        live = torch.arange(out.shape[1], device=DEVICE) < visible[:, None] // KPOOL
+        assert torch.equal(per_row[live], out[live])
     _check(out, args, kwargs)
 
 

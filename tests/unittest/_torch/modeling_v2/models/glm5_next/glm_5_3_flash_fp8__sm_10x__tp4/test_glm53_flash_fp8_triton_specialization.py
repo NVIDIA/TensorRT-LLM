@@ -40,6 +40,7 @@ _KERNELS = (
     (sp_collectives._allgather_kernel, {"rows", "num_rows"}, set()),
     (sp_collectives._reducescatter_kernel, {"rows", "num_rows"}, set()),
     (sp_collectives._ffn_gather_kernel, {"rows", "num_rows"}, set()),
+    (head_major._absorb_query_kernel, {"rows"}, set()),
     (head_major._saturate_kernel, {"R"}, set()),
     (head_major._quantize_kernel, {"R"}, set()),
     (latent_values._latent_values_kernel, {"R"}, set()),
