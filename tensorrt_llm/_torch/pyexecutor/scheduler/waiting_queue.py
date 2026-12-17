@@ -186,9 +186,22 @@ class WaitingQueue(ABC):
     def mark_admitted(self, requests: Iterable[RequestQueueItem]) -> None:
         """Called with the popped requests that were admitted, not put back."""
 
-    @abstractmethod
     def remove_by_ids(self, request_ids: set[int]) -> None:
-        """Remove requests with the given IDs."""
+        """Remove the queued items of ``request_ids``; ids that are not queued are ignored.
+
+        Callers pass every pending cancel on each iteration, so this touches
+        the queue only when one of the ids is queued.
+        """
+        queued = self.queued_load.queued(request_ids)
+        if not queued:
+            return
+        self._remove_queued(queued)
+        for request_id in queued:
+            self.queued_load.discard(request_id, all_items=True)
+
+    @abstractmethod
+    def _remove_queued(self, request_ids: set[int]) -> None:
+        """Remove every item of ``request_ids``, each of which has a queued item."""
         pass
 
     queued_load: QueuedLoadTracker
@@ -276,14 +289,8 @@ class FCFSWaitingQueue(WaitingQueue):
         for request in requests:
             self.queued_load.add(request)
 
-    def remove_by_ids(self, request_ids: set[int]) -> None:
-        """Remove requests with the given IDs."""
-        request_ids = self.queued_load.queued(request_ids)
-        if not request_ids:
-            return
+    def _remove_queued(self, request_ids: set[int]) -> None:
         self._queue = deque(req for req in self._queue if req.id not in request_ids)
-        for request_id in request_ids:
-            self.queued_load.discard(request_id, all_items=True)
 
     def __bool__(self) -> bool:
         """Check if queue has any requests."""
@@ -313,7 +320,7 @@ class PriorityWaitingQueue(WaitingQueue):
         - add_request / add_requests: O(log n)
         - pop_request / peek_request: O(log n) / O(1)
         - peek_requests(k): O(k log k), without copying or sorting the heap
-        - remove_by_ids: O(n) rebuild + O(n) heapify
+        - remove_by_ids: O(len(ids)) when none is queued, else O(n) rebuild + O(n) heapify
         - __iter__: O(n log n) over a sorted copy (priority order)
     """
 
@@ -415,15 +422,9 @@ class PriorityWaitingQueue(WaitingQueue):
         for request in reversed(list(requests)):
             self._push_front(request)
 
-    def remove_by_ids(self, request_ids: set[int]) -> None:
-        """Remove requests with the given IDs."""
-        request_ids = self.queued_load.queued(request_ids)
-        if not request_ids:
-            return
+    def _remove_queued(self, request_ids: set[int]) -> None:
         self._heap = [e for e in self._heap if e[2].id not in request_ids]
         heapq.heapify(self._heap)
-        for request_id in request_ids:
-            self.queued_load.discard(request_id, all_items=True)
 
     def __bool__(self) -> bool:
         return len(self._heap) > 0
@@ -624,15 +625,15 @@ class AgingPriorityWaitingQueue(WaitingQueue):
             self._seq.pop(request.id, None)
 
     def remove_by_ids(self, request_ids: set[int]) -> None:
+        # A popped request keeps its arrival sequence until admitted or removed,
+        # so it is cleared even for an id that is no longer queued.
         for request_id in request_ids:
             self._seq.pop(request_id, None)
-        request_ids = self.queued_load.queued(request_ids)
-        if not request_ids:
-            return
+        super().remove_by_ids(request_ids)
+
+    def _remove_queued(self, request_ids: set[int]) -> None:
         self._items = {s: item for s, item in self._items.items() if item.id not in request_ids}
         self._aged &= self._items.keys()
-        for request_id in request_ids:
-            self.queued_load.discard(request_id, all_items=True)
         self._compact()
 
     def __bool__(self) -> bool:

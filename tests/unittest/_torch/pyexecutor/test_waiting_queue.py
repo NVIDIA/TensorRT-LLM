@@ -1016,6 +1016,8 @@ class TestAgingPriorityWaitingQueue:
         queue.add_requests([create_aging_request_item(i, 1.0 / i, 0.0) for i in range(1, 5)])
         queue.set_now(60.0)
         queue.remove_by_ids({2, 3})
+        assert queue._seq.keys() == {1, 4}
+        assert queue._aged == {queue._seq[1], queue._seq[4]}
         assert len(queue) == 2 and [item.id for item in queue] == [1, 4]
         assert [queue.pop_request().id for _ in range(2)] == [1, 4]
         assert not queue
