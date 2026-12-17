@@ -2786,9 +2786,7 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
 
         # Handle embedding bias (instantiated lazily on the first biased request;
         # each distinct active bias tuple allocates count * 8 bytes outside the KV budget).
-        if self._embedding_bias_cache is not None or any(
-            req.py_embedding_bias for req in sampling_requests
-        ):
+        if any(req.py_embedding_bias for req in sampling_requests):
             if self._embedding_bias_cache is None:
                 self._embedding_bias_cache = EmbeddingBiasCache(
                     vocab_size=logits_cuda.size(-1),

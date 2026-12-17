@@ -3590,6 +3590,7 @@ def test_embedding_bias():
             py_seq_slot=seq_slot,
             py_embedding_bias=bias,
             py_request_id=request_id,
+            is_finished=False,
         )
 
     requests = [
@@ -3712,6 +3713,12 @@ def test_embedding_bias():
     expected_oob = torch.zeros_like(oob_logits)
     expected_oob[1, 7] = 1.5
     torch.testing.assert_close(oob_logits, expected_oob)
+
+    # A finished request already released by the executor must not be re-cached.
+    requests[1].is_finished = True
+    cache.release_request(requests[1])
+    cache.apply_bias(logits_cuda[:1], [requests[1]], torch.tensor([1], dtype=torch.int32))
+    assert requests[1].py_seq_slot not in cache._slot_allocations
 
 
 @pytest.mark.cpu_only

@@ -694,7 +694,9 @@ class EmbeddingBiasCache:
         row_spans: list[tuple[int, int, int, int]] = []
         row_offset = 0
         for req, rows in zip(requests, rows_per_request_list):
-            if req.py_embedding_bias and rows > 0:
+            # The executor discards a finished request's tokens and can release it before this
+            # call (e.g. survivable error in overlap loop); skip it so freed slots keep no buffer.
+            if req.py_embedding_bias and rows > 0 and not req.is_finished:
                 seq_slot = req.py_seq_slot
                 assert seq_slot is not None
                 reqs_using_bias.append(req)
