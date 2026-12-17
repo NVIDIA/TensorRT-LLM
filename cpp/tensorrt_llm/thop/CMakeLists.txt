@@ -101,7 +101,7 @@ add_th_common_family(
   tllm::common_cublas
   tllm::common_sage_quant
   tllm::kernel_trtllm_gen_fmha
-  tllm::kernel_mmha
+  tllm::kernel_attention_decode
   tllm::kernel_unfused_attention
   tllm::kernel_attention_mask
   tllm::common_op_utils

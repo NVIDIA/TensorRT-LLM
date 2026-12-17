@@ -27,6 +27,7 @@ import time
 import warnings
 import zipfile
 from argparse import ArgumentParser, ArgumentTypeError
+from collections.abc import Callable
 from contextlib import contextmanager
 from functools import partial
 from multiprocessing import cpu_count
@@ -883,6 +884,26 @@ def has_sm90_or_newer(cuda_architectures: str) -> bool:
     return False
 
 
+def install_decoder_libs(build_dir: Path, lib_dir: Path, build_type: str,
+                         install_file: Callable[[Path, Path], object]) -> None:
+    """Stage the shared decoder artifacts published by their CMake owner."""
+    manifest = build_dir / f"tllm_decoder_libraries-{build_type}.txt"
+    if not manifest.is_file():
+        raise FileNotFoundError(
+            f"Missing decoder artifact manifest: {manifest}; reconfigure CMake")
+    libraries = [
+        Path(line) for line in manifest.read_text().splitlines() if line
+    ]
+    if not libraries or len({path.name
+                             for path in libraries}) != len(libraries):
+        raise ValueError(f"Invalid decoder artifact manifest: {manifest}")
+    for library in libraries:
+        if not library.is_file():
+            raise FileNotFoundError(f"Missing decoder artifact: {library}")
+    for library in libraries:
+        install_file(library, lib_dir / library.name)
+
+
 def install_modeling_v2_libs(mv2_build_dir: Path, lib_dir: Path,
                              install_file) -> None:
     """Install the modeling_v2 family libraries the way deep_ep and flash_mla are.
@@ -1522,14 +1543,7 @@ def main(*,
                 build_dir /
                 "tensorrt_llm/executor/cache_transmission/mooncake_utils/libtensorrt_llm_mooncake_wrapper.so",
                 lib_dir / "libtensorrt_llm_mooncake_wrapper.so")
-        install_file(
-            build_dir /
-            "tensorrt_llm/kernels/decoderMaskedMultiheadAttention/libdecoder_attention_0.so",
-            lib_dir / "libdecoder_attention_0.so")
-        install_file(
-            build_dir /
-            "tensorrt_llm/kernels/decoderMaskedMultiheadAttention/libdecoder_attention_1.so",
-            lib_dir / "libdecoder_attention_1.so")
+        install_decoder_libs(build_dir, lib_dir, build_type, install_file)
         install_file(build_dir / "tensorrt_llm/runtime/utils/libpg_utils.so",
                      lib_dir / "libpg_utils.so")
 

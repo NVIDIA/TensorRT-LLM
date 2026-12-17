@@ -129,11 +129,6 @@ if(ENABLE_NVSHMEM)
   include_directories(/usr/include/nvshmem/)
 endif()
 
-if(NOT WIN32)
-  set(DECODER_SHARED_TARGET_0 decoder_attention_0)
-  set(DECODER_SHARED_TARGET_1 decoder_attention_1)
-endif()
-
 # Build internal cutlass kernels as subproject
 if(INTERNAL_CUTLASS_KERNELS_PATH)
   set(BUILD_INTERNAL_CUTLASS_KERNELS ON)
@@ -245,9 +240,7 @@ set(TRTLLM_LINK_LIBS
     csa2_sm103_kernels_src
     engram_sm103_src
     fusedSamplingKernels_src
-    mhcKernels_src
-    ${DECODER_SHARED_TARGET_0}
-    ${DECODER_SHARED_TARGET_1})
+    mhcKernels_src)
 
 if(USING_OSS_CUTLASS_MOE_GEMM)
   set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} moe_gemm_src)
