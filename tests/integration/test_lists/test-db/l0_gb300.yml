@@ -74,6 +74,8 @@ l0_gb300:
   # PrimTS small generation steps: raw selections.
   - unittest/_torch/attention/sparse/csa2/test_backend.py::test_prims_ts_raw_selections_match_compacted
   - unittest/_torch/attention/sparse/csa2/test_module.py::test_prims_ts_context_runs_fused_kernel
+  - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_sm103_exact_softmax_spiky_snr_and_cuda_graph
+  - unittest/_torch/attention/sparse/csa2/test_fused_decode.py::test_sm103_gen_fmha_high_batch_queue_wrap_concurrent_and_pdl_graph
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_fp8_adp4_mtp3_trtllm_ple_offload
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_mtp3_trtllm
   - accuracy/test_llm_api_pytorch.py::TestQwen3_8_Flash_Next::test_nvfp4_adp4_megamoe_cutedsl_ple_offload
@@ -128,6 +130,8 @@ l0_gb300:
   # (gpu2 / gpu4, an MPI pool each) run post-merge on l0_gb300_multi_gpus.
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__tep -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_mxfp4__sm_103__dep -m "not gpu2 and not gpu4"
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__tep -m "not gpu2 and not gpu4"
+  - unittest/_torch/modeling_v2/models/kimi_k31/kimi_k31_pro_nvfp4__sm_103__dep -m "not gpu2 and not gpu4"
   # Kimi K3.1 family operations and borrowed kernels; multi-rank ones as above.
   - unittest/_torch/modeling_v2/models/kimi_k31/ops -m "not gpu2 and not gpu4"
   - unittest/_torch/modeling_v2/models/kimi_k31/kernels -m "not gpu2 and not gpu4"

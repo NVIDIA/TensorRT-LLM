@@ -884,6 +884,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._padding_drop_buckets: set[int] = set()
         # Buckets whose kernel's dispatch router maps and counts an adaptive balancer's routes.
         self._adaptive_router_buckets: set[int] = set()
+        self._bucket_tactics: Dict[int, Tuple] = {}
         # Lockstep per-chunk cross-rank max for the NEXT run_moe (set via
         # ``set_adaptive_launch_tokens``); ``None`` -> full bucket.
         self._active_launch_max_tokens: Optional[int] = None
@@ -1377,7 +1378,7 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
 
     def _decode_tactic(self, tokens: int) -> Optional[Tuple]:
         """The tactic of a decode step of ``tokens`` tokens per GPU: the one its bucket's last
-        launch ran, else the default tables', found without a launch; None when the autotuner
+        launch ran, else the default resolved at workspace sizing; None when the autotuner
         picks it and no launch has resolved it yet."""
         from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
@@ -1396,6 +1397,9 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         if launched is not None or self.tactic_autotune:
             self._decode_tactic_source = "a launch" if launched is not None else "no launch yet"
             return launched
+        if max_t in self._bucket_tactics:
+            self._decode_tactic_source = "workspace sizing"
+            return self._bucket_tactics[max_t]
         self._decode_tactic_source = "the default tables, no launch yet"
         return op._default_megamoe_tactic_for_problem(
             sm_version=get_sm_version(),
@@ -1959,11 +1963,14 @@ class TrtllmCutedslMegaMoeNvfp4Impl(MoEImplBase):
         self._genphase_direct_input_buckets.clear()
         self._padding_drop_buckets.clear()
         self._adaptive_router_buckets.clear()
+        self._bucket_tactics.clear()
         for max_T, bucket_properties in properties.items():
             self._record_bucket_kernel(max_T, bucket_properties)
 
     def _record_bucket_kernel(self, max_T: int, properties) -> None:
         """Keep what bucket ``max_T``'s kernel tells the launches (``MegaMoeKernelProperties``)."""
+        if properties.resolved_tactic is not None:
+            self._bucket_tactics[max_T] = properties.resolved_tactic
         if properties.supports_direct_inputs:
             self._genphase_direct_input_buckets.add(max_T)
         if properties.masks_invalid_routes:
