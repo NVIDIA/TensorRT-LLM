@@ -1421,8 +1421,11 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             beam_search_store = self.store.beam_search_store
             assert beam_search_store is not None
             # Allocate the CBA tensors on the first beam-search request: every
-            # early_stopping mode runs on that path.
-            beam_search_store.ensure_cba()
+            # early_stopping mode runs on that path. Per-token log-prob buffers
+            # stay unallocated until a request asks for log-probs.
+            beam_search_store.ensure_cba(
+                need_log_probs=any(req.py_return_log_probs for req in new_requests)
+            )
             prepare_beam_search(
                 beam_search_store,
                 self.store.log_probs_store,
@@ -2051,6 +2054,9 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                 if need_raw_logprobs[slot]:
                     reqs_indices_needing_raw_logprobs.append(req_idx)
                 if self._use_beam_search and request.py_beam_width != 1:
+                    if request.py_return_log_probs:
+                        assert self.store.beam_search_store is not None
+                        self.store.beam_search_store.ensure_cba(need_log_probs=True)
                     continue
                 if need_raw_logprobs[slot]:
                     reqs_indices_needing_raw_logits.append(req_idx)
