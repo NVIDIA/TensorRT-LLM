@@ -4679,9 +4679,19 @@ def test_deepgemm_empty_permutation_preserves_input_layout(monkeypatch: pytest.M
     assert permute.call_args.args[0] is ctx.x
     assert permute.call_args.args[1] is ctx.token_selected_experts
     assert permute.call_args.args[2] is ctx.token_final_scales
-    assert permute.call_args.kwargs["num_experts_on_rank"] == 2
-    assert permute.call_args.kwargs["ep_rank"] == 1
-    assert permute.call_args.kwargs["skip_data_expand"]
+    assert permute.call_args.kwargs == {
+        "input_sf": None,
+        "num_experts_on_rank": 2,
+        "tp_size": 1,
+        "tp_rank": 0,
+        "ep_size": 2,
+        "ep_rank": 1,
+        "cluster_size": 1,
+        "cluster_rank": 0,
+        "min_latency_mode": False,
+        "use_fp8_block_scaling": True,
+        "skip_data_expand": True,
+    }
     assert out.shape == ctx.x.shape
     assert out.dtype == ctx.x.dtype
 
