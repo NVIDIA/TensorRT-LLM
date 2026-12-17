@@ -40,7 +40,7 @@ from test_common.serve.middleware import middleware_snapshot
 from test_common.serve.routes import _records_conflict, compare, effective_routes, snapshot_routes
 
 import tensorrt_llm._utils
-from tensorrt_llm.executor.utils import RequestRejectedError
+from tensorrt_llm.executor.utils import RequestError, RequestRejectedError
 from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.llmapi.disagg_utils import ServerRole
 from tensorrt_llm.sampling_params import SamplingParams
@@ -478,6 +478,23 @@ _SECRET = "scripted failure TRTLLM_SH1"  # carries an opaque-state marker
             _CHAT_BODY,
             "scripted failure",
         ),
+        # Any other request error keeps its traceback on every route.
+        (RequestError, AggConfig(), "/v1/completions", _COMPLETION_BODY, "scripted failure"),
+        (RequestError, AggConfig(), "/v1/responses", _RESPONSES_BODY, "scripted failure"),
+        (
+            RequestError,
+            AggConfig(model_type="gpt_oss"),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
+        (
+            RequestError,
+            AggConfig(role=ServerRole.MM_ENCODER),
+            "/v1/chat/completions",
+            _CHAT_BODY,
+            "scripted failure",
+        ),
     ],
     ids=[
         "chat-error",
@@ -488,6 +505,10 @@ _SECRET = "scripted failure TRTLLM_SH1"  # carries an opaque-state marker
         "responses",
         "harmony",
         "mm_encoder",
+        "completions-error",
+        "responses-error",
+        "harmony-error",
+        "mm_encoder-error",
     ],
 )
 def test_raise_on_call_returns_400_and_records_the_call(
@@ -519,8 +540,14 @@ def test_raise_on_call_returns_400_and_records_the_call(
         assert logged == [("warning", f"Request rejected: {shown}")]
     elif message == _SECRET:
         assert ("error", "[REDACTED]") in logged
+    elif server.use_harmony:
+        # Harmony logs any other error as one line, its traceback at debug.
+        assert logged == [("error", f"Error in harmony chat completion: {message}")]
     else:
-        assert ("error", "Traceback") in [(level, msg[:9]) for level, msg in logged]
+        # Any other error keeps its whole traceback: frames, type and message.
+        ((level, msg),) = logged
+        assert level == "error" and msg.startswith("Traceback") and 'File "' in msg
+        assert msg.rstrip().endswith(f"{error_type.__name__}: {message}")
     assert not any("TRTLLM_SH1" in msg for _, msg in logged)
     call = server.generator.generate_calls[0]
     assert call.result is None  # recorded before the scripted exception fired

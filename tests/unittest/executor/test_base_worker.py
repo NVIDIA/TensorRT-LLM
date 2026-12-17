@@ -1239,12 +1239,22 @@ def test_enqueue_transfers_media_ownership(
     assert storage_ref.expired()
 
 
+class _RequestErrorWithField(RequestError):
+    """A request error that carries a field, as structured engine errors do."""
+
+    def __init__(self, message: str, field: str) -> None:
+        super().__init__(message)
+        self.field = field
+
+
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("request_error", [False, True])
 @pytest.mark.parametrize("accept_first", [False, True])
 def test_failed_enqueue_preserves_media_ownership(
     multimodal_enqueue_case: tuple[BaseWorker, GenerationRequest,
                                    ExecutorRequestQueue],
     accept_first: bool,
+    request_error: bool,
 ) -> None:
     worker, request, queue = multimodal_enqueue_case
     original_params = request.multimodal_params
@@ -1252,14 +1262,22 @@ def test_failed_enqueue_preserves_media_ownership(
     assert original_params.multimodal_data is not None
     assert worker.engine is not None
 
+    # A request error reaches the caller as it is; any other error is
+    # wrapped in one.
+    error = (_RequestErrorWithField("enqueue failed", "prompt")
+             if request_error else RuntimeError("enqueue failed"))
+
     def failing_enqueue(envelope: ExecutorRequest) -> None:
         if accept_first:
             queue.enqueue_request(envelope)
-        raise RuntimeError("enqueue failed")
+        raise error
 
     worker.engine.enqueue_request = failing_enqueue
-    with pytest.raises(RequestError, match="enqueue failed"):
+    with pytest.raises(RequestError, match="enqueue failed") as raised:
         worker._enqueue_request(request)
+    assert (raised.value is error) == request_error
+    if request_error:
+        assert raised.value.field == "prompt"
     assert request.multimodal_params is original_params
     assert torch.equal(
         original_params.multimodal_data["mrope_config"]
@@ -1333,12 +1351,15 @@ def test_worker_enqueues_serializable_python_input_envelope(
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("output", ["generation_logits", "logprobs"])
 @pytest.mark.parametrize("request_type", ["context_only", "generation_only"])
 @pytest.mark.parametrize("schedule_style",
                          ["GENERATION_FIRST", "CONTEXT_FIRST"])
-def test_generation_first_rejects_generation_logits(
-        request_type: str, schedule_style: str) -> None:
-    # The auxiliary transfer carries no first-token logits, whatever the prompt.
+def test_generation_first_rejects_generation_logits(request_type: str,
+                                                    schedule_style: str,
+                                                    output: str) -> None:
+    # The auxiliary transfer carries no first-token logits, whatever the
+    # prompt, and under one-model speculative decoding no first-token logprob.
     from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
     captured = []
@@ -1350,9 +1371,16 @@ def test_generation_first_rejects_generation_logits(
         is_generation_model=True,
         kv_cache_transceiver=object(),
         enqueue_request=lambda request: captured.append(request) or 42)
+    logits = output == "generation_logits"
+    if not logits:
+        worker.llm_args = SimpleNamespace(speculative_config=SimpleNamespace(
+            spec_dec_mode=SimpleNamespace(use_one_engine=lambda: True)))
     request = GenerationRequest(
         [1, 2, 3],
-        SamplingParams(max_tokens=2, return_generation_logits=True),
+        SamplingParams(max_tokens=2,
+                       return_generation_logits=logits,
+                       logprobs=None if logits else 0,
+                       logprobs_simple_format=not logits),
         disaggregated_params=DisaggregatedParams(
             request_type=request_type,
             first_gen_tokens=[4],
@@ -1364,7 +1392,8 @@ def test_generation_first_rejects_generation_logits(
 
     if schedule_style == "GENERATION_FIRST":
         with pytest.raises(RequestRejectedError,
-                           match="return_generation_logits"):
+                           match="return_generation_logits"
+                           if logits else "logprobs are not supported"):
             worker._enqueue_request(request)
         assert not captured
     else:
@@ -1467,6 +1496,8 @@ def _prompt_embeds_worker(torch_dtype: str,
 @pytest.mark.parametrize(
     "case, match",
     [
+        ("no_rows", "carries no rows"),
+        ("no_backend", "requires the PyTorch backend"),
         ("speculative_decoding", "with speculative decoding"),
         ("attention_dp", "with attention data parallelism"),
         ("context_parallel", "with context parallelism"),
@@ -1491,7 +1522,9 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     worker = _prompt_embeds_worker(
         "bfloat16" if case.endswith("bfloat16_limit") else "float16")
     rows, prompt_len = torch.ones(2, 4), 2
-    if case == "speculative_decoding":
+    if case == "no_backend":
+        worker.llm_args = None
+    elif case == "speculative_decoding":
         worker.llm_args.speculative_config = object()
     elif case == "attention_dp":
         worker.llm_args.parallel_config.enable_attention_dp = True
@@ -1517,6 +1550,8 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     request = GenerationRequest(list(range(prompt_len)),
                                 SamplingParams(max_tokens=1),
                                 prompt_embeds=embeds)
+    if case == "no_rows":
+        request.prompt_embeds = SimpleNamespace(embeds=None)
     if match is None:
         BaseWorker._check_prompt_embeds(worker, request)
     else:

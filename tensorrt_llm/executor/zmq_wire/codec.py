@@ -3624,7 +3624,7 @@ def _build_frame_rows(
     effective_max_tokens_by_client: Optional[Mapping[int, int]] = None,
     prior_token_counts: Optional[Mapping[tuple[int, int], int]] = None,
 ) -> list[wc.FrameRow]:
-    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.executor.utils import ErrorResponse, RequestRejectedError
 
     from . import disagg_codec
 
@@ -3672,9 +3672,15 @@ def _build_frame_rows(
             else:
                 err_msg = str(raw_err)
             err_meta = getattr(rsp, "error_info", None) or {}
+            # A client error keeps its kind, so the proxy can answer it as one.
+            default_code = (
+                pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT
+                if isinstance(raw_err, RequestRejectedError)
+                else pb.common_pb2.ERROR_CODE_INTERNAL
+            )
             extra = pb.output_pb2.RowExtra(
                 error=pb.common_pb2.ErrorInfo(
-                    code=int(err_meta.get("code", pb.common_pb2.ERROR_CODE_INTERNAL)),
+                    code=int(err_meta.get("code", default_code)),
                     retry_scope=int(err_meta.get("retry_scope", pb.common_pb2.RETRY_SCOPE_NONE)),
                     message=err_msg,
                     engine_fatal=bool(err_meta.get("engine_fatal", False)),

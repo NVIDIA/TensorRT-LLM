@@ -217,6 +217,18 @@ if TYPE_CHECKING:
     from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
 
 
+def _log_request_error(e: Exception) -> None:
+    """Log a failed request once, from inside its ``except`` block.
+
+    A rejected request is a client error, so it logs one line without a
+    traceback.
+    """
+    if isinstance(e, RequestRejectedError):
+        logger.warning(f"Request rejected: {sanitize_opaque_state_text(str(e))}")
+    else:
+        logger.error(sanitize_opaque_state_text(traceback.format_exc()))
+
+
 def _preprocess_in_conversation(
         routing_id: Optional[str],
         preprocess_fn: Callable[[], PreprocessedInputs]) -> PreprocessedInputs:
@@ -1646,19 +1658,6 @@ class OpenAIServer(_VideoRoutesMixin):
                                        code=code)
         return JSONResponse(content=error_response.model_dump(),
                             status_code=status_code.value)
-
-    def _request_error_response(self, e: Exception) -> Response:
-        """Log a failed request once and map it to an error response.
-
-        A rejected request is a client error, so it logs one line without a
-        traceback.
-        """
-        if isinstance(e, RequestRejectedError):
-            logger.warning(
-                f"Request rejected: {sanitize_opaque_state_text(str(e))}")
-        else:
-            logger.error(sanitize_opaque_state_text(traceback.format_exc()))
-        return self._create_error_response_for_exception(e)
 
     def _create_error_response_for_exception(
             self,
@@ -3456,7 +3455,8 @@ class OpenAIServer(_VideoRoutesMixin):
         except ValueError as e:
             return self._create_error_response_for_exception(e)
         except Exception as e:
-            return self._request_error_response(e)
+            _log_request_error(e)
+            return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -3909,7 +3909,8 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            return self._request_error_response(e)
+            _log_request_error(e)
+            return self._create_error_response_for_exception(e)
         finally:
             _record_input_processing("total", input_started)
 
@@ -4168,7 +4169,8 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            return self._request_error_response(e)
+            _log_request_error(e)
+            return self._create_error_response_for_exception(e)
         finally:
             # A later prompt can fail or be cancelled while earlier requests
             # are running. Keep them alive only once the response is ready.
@@ -4346,7 +4348,8 @@ class OpenAIServer(_VideoRoutesMixin):
         except ValueError as e:
             return self._create_error_response_for_exception(e)
         except RequestRejectedError as e:
-            return self._request_error_response(e)
+            _log_request_error(e)
+            return self._create_error_response_for_exception(e)
         except Exception as e:
             logger.error("Error in harmony chat completion: %s",
                          sanitize_opaque_state_text(str(e)))
@@ -4692,7 +4695,8 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except Exception as e:
-            return self._request_error_response(e)
+            _log_request_error(e)
+            return self._create_error_response_for_exception(e)
 
         finally:
             _record_input_processing("total", input_started)

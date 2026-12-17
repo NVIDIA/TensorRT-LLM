@@ -10377,6 +10377,52 @@ def test_empty_message_error_response_encodes_and_decodes_as_error_row() -> None
     assert dec_proxy.client_id == 2010
 
 
+def test_a_rejection_keeps_its_type_through_the_proxy_decoder() -> None:
+    """A RequestRejectedError crosses protobuf IPC as INVALID_ARGUMENT and is rebuilt.
+
+    Its frame also carries another request's error and a third request's
+    output, which keep their kinds.
+    """
+    from tensorrt_llm.executor.utils import ErrorResponse, RequestError, RequestRejectedError
+    from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame
+
+    done = ZmqStepResponse(
+        client_id=2013,
+        request_id=2013,
+        result=ZmqStepResult(
+            is_final=True,
+            is_request_done=True,
+            output_token_ids=[[5]],
+            finish_reasons=[ZmqFinishReason.LENGTH],
+        ),
+    )
+    smsg = encode_step_responses(
+        [
+            ErrorResponse(2011, RequestRejectedError("bad prompt"), 2011),
+            ErrorResponse(2012, RequestError("engine failed"), 2012),
+            done,
+        ],
+        frame_seq=1,
+    )
+    rows = wc.decode_frame(smsg.frame)
+    assert [require_row_extra(row).error.code for row in rows[:2]] == [
+        pb.common_pb2.ERROR_CODE_INVALID_ARGUMENT,
+        pb.common_pb2.ERROR_CODE_INTERNAL,
+    ]
+
+    key = os.urandom(32)
+    raw = pack_raw_frame(ChannelTag.SERVER_MESSAGE, 0, smsg.SerializeToString(), key)
+    rejected, failed, output = proxy_decode_raw_frame(raw, key)
+    assert isinstance(rejected, ErrorResponse) and isinstance(failed, ErrorResponse)
+    assert (rejected.client_id, rejected.request_id) == (2011, 2011)
+    assert type(rejected.error_msg) is RequestRejectedError
+    assert str(rejected.error_msg) == "bad prompt"
+    assert (failed.client_id, failed.request_id) == (2012, 2012)
+    assert failed.error_msg == "engine failed"
+    assert not isinstance(output, ErrorResponse)
+    assert output.client_id == 2013 and not output.has_error()
+
+
 def test_error_row_from_an_independent_protobuf_pool(monkeypatch: pytest.MonkeyPatch) -> None:
     from google.protobuf import descriptor_pool, message_factory
 

@@ -468,8 +468,10 @@ def test_submit_rejection_preserves_transport_error_route(
             # A client rejection logs at debug only; any other request error
             # keeps its error line.
             rejected = error_type is RequestRejectedError
-            assert logger.debug.called == rejected
-            assert logger.error.called != rejected
+            (logger.debug if rejected else logger.error).assert_called_once_with(
+                "Failed to submit request 17: request rejected"
+            )
+            (logger.error if rejected else logger.debug).assert_not_called()
             if error_type is RequestRejectedError:
                 # It keeps its type, so the server logs a client error, but
                 # carries no traceback that would keep the request alive.
@@ -738,3 +740,91 @@ def test_successful_submit_does_not_emit_error(rpc_enabled: bool) -> None:
         assert worker._response_queue.empty()
     else:
         assert worker._response_queue is None
+
+
+@pytest.mark.parametrize("error_type", [RequestError, RequestRejectedError])
+def test_worker_main_logs_a_rejected_submit_at_debug(
+    monkeypatch: pytest.MonkeyPatch, error_type: type[RequestError]
+) -> None:
+    """worker_main's IPC request loop answers a refused submit with an ErrorResponse."""
+    import tensorrt_llm.executor.worker as worker_mod
+    from tensorrt_llm.executor.utils import WorkerCommIpcAddrs
+
+    requests = Queue()
+    requests.put(_request(17))
+    requests.put(None)
+    errors = Queue()
+
+    class _Queue:
+        def __init__(self, *args: object, **kwargs: object) -> None:
+            self.hmac_key = b""
+
+        def get(self) -> object:
+            return requests.get_nowait()
+
+        def put(self, item: object) -> None:
+            pass
+
+        def notify_with_retry(self, message: object) -> bool:
+            return True
+
+    class _Worker:
+        def __init__(self, **kwargs: object) -> None:
+            self.engine = SimpleNamespace()
+            self._await_response_helper = SimpleNamespace(temp_error_responses=errors)
+
+        def __enter__(self) -> "_Worker":
+            return self
+
+        def __exit__(self, *exc_info: object) -> bool:
+            return False
+
+        def block_subordinates(self) -> None:
+            pass
+
+        def set_result_queue(self, queue: object) -> None:
+            pass
+
+        def submit(self, request: GenerationRequest) -> None:
+            raise error_type("request rejected")
+
+    comm = SimpleNamespace(barrier=lambda: None, allgather=lambda value: [value])
+    monkeypatch.delenv("TLLM_ENGINE_PROTO_MODE", raising=False)
+    monkeypatch.setattr(worker_mod, "mpi_comm", lambda: comm)
+    monkeypatch.setattr(worker_mod, "mpi_rank", lambda: 0)
+    monkeypatch.setattr(worker_mod, "set_mpi_session_cpp", lambda comm: None)
+    monkeypatch.setattr(worker_mod, "IpcQueue", _Queue)
+    monkeypatch.setattr(worker_mod, "FusedIpcQueue", _Queue)
+    logger = MagicMock()
+    monkeypatch.setattr(worker_mod, "logger", logger)
+
+    worker_mod.worker_main(
+        worker_queues=WorkerCommIpcAddrs(
+            request_queue_addr=("inproc://requests", b""),
+            worker_init_status_queue_addr=("inproc://status", b""),
+            result_queue_addr=("inproc://results", b""),
+        ),
+        log_level="error",
+        worker_cls=_Worker,
+        ready_signal="READY",
+    )
+
+    sent = errors.get_nowait()
+    assert (sent.client_id, sent.request_id) == (17, 17)
+    # The exception itself crosses to the proxy, so a rejection keeps its type.
+    assert type(sent.error_msg) is error_type
+    assert str(sent.error_msg) == "request rejected"
+    assert errors.empty()
+    # A client rejection logs at debug only; any other request error keeps
+    # its error line and traceback.
+    rejected = error_type is RequestRejectedError
+    assert logger.debug.called == rejected
+    if rejected:
+        logger.debug.assert_called_once_with("Request 17 rejected: request rejected")
+        logger.error.assert_not_called()
+    else:
+        first, second = logger.error.call_args_list
+        assert first.args == ("submit request failed: request rejected",)
+        traceback_text = second.args[0]
+        assert traceback_text.startswith("Traceback") and 'File "' in traceback_text
+        assert traceback_text.rstrip().endswith("RequestError: request rejected")
