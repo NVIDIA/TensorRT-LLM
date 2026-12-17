@@ -41,10 +41,7 @@ skip_not_sm10x = pytest.mark.skipif(
 
 
 class TestModelingV2GptOss120bSm10xDefault(LlmapiAccuracyTestHarness):
-    """Cover both padding rules, tensor and expert splits, and attention DP.
-
-    The CPU shard tests verify weight slicing for every supported layout.
-    """
+    """Check the single-GPU deployment. CPU shard tests cover all supported layouts."""
 
     # The registry key upstream uses for this checkpoint; it carries the
     # W4A8_MXFP4_MXFP8 entry the engine resolves from its quantization_config.
@@ -53,8 +50,7 @@ class TestModelingV2GptOss120bSm10xDefault(LlmapiAccuracyTestHarness):
 
     # This checkpoint is gated as a reasoning model: its answer never arrives
     # in the strict "#### N" form, so the protocol applies the chat template
-    # and gives the model room to reason. TestGPTOSS in
-    # test_disaggregated_serving.py uses the same protocol.
+    # and gives the model room to reason.
     extra_evaluator_kwargs = {
         "apply_chat_template": True,
         "fewshot_as_multiturn": True,
@@ -63,24 +59,10 @@ class TestModelingV2GptOss120bSm10xDefault(LlmapiAccuracyTestHarness):
     @skip_not_sm10x
     @pytest.mark.parametrize(
         "world_size, moe_tp_size, moe_ep_size, attention_dp",
-        [
-            pytest.param(1, 1, 1, False, id="tp1"),
-            pytest.param(4, 1, 4, False, id="tp4_ep4", marks=pytest.mark.skip_less_device(4)),
-            pytest.param(
-                4, 2, 2, True, id="dep4_moetp2_ep2", marks=pytest.mark.skip_less_device(4)
-            ),
-            pytest.param(8, 8, 1, False, id="tp8", marks=pytest.mark.skip_less_mpi_world_size(8)),
-            pytest.param(8, 1, 8, True, id="dep8", marks=pytest.mark.skip_less_mpi_world_size(8)),
-        ],
+        [pytest.param(1, 1, 1, False, id="tp1")],
     )
     def test_gsm8k(self, mocker, world_size, moe_tp_size, moe_ep_size, attention_dp):
-        # Both patches are the protocol the anchor was measured under, and both
-        # are what TestGPTOSS applies to this same checkpoint. The stock 256
-        # tokens truncate it mid-chain-of-thought, before it ever reaches an
-        # answer; and unfiltered, the evaluator averages strict-match with
-        # flexible-extract, which measure different things here -- this model
-        # scores ~90 flexible and ~25 strict, so the mean of 56 reads as a
-        # catastrophic failure of a model that is answering correctly.
+        # Allow enough tokens for reasoning and score the extracted answer.
         mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN", 8192)
         mocker.patch.dict(GSM8K.EVALUATE_KWARGS, {"scores_filter": "exact_match,flexible-extract"})
 

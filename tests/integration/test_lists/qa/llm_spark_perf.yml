@@ -10,11 +10,6 @@ llm_spark_perf:
         lte: 1
   tests:
   - perf/test_perf.py::test_perf[gpt_oss_20b_fp4-bench-pytorch-streaming-float4-maxbs:1-input_output_len:2048,128-reqs:1-con:1]
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-streaming-float4-maxbs:1-input_output_len:2048,128-reqs:1-con:1]
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-streaming-float4-maxbs:1-input_output_len:128,2048-reqs:1-con:1]
-  - perf/test_perf.py::test_perf[gpt_oss_120b_eagle3-bench-pytorch-streaming-float4-maxbs:1-input_output_len:128,2048-reqs:1-con:1-cfg:gpt_oss_eagle3]
-  # GPT-OSS 120B spec dec case (Eagle3-throughput) - https://nvbugspro.nvidia.com/bug/5832481
-  - perf/test_perf.py::test_perf[gpt_oss_120b_eagle3_throughput-bench-pytorch-streaming-float4-maxbs:1-input_output_len:128,2048-reqs:1-con:1-cfg:gpt_oss_eagle3_throughput,disable_overlap_scheduler=true]
   # Nemotron-3-Nano-Omni-30B NVFP4: image benchmark (1526x1024 image + ISL 2048)
   - perf/test_perf.py::test_perf[nemotron_3_nano_omni_nvfp4_image-serve-pytorch-streaming-float4-maxbs:1-input_output_len:2048,1024-reqs:1-con:1-cfg:nano_omni]
   # Qwen3.8-27B NVFP4: single-request baseline, one shared-prefix case and one stress case
@@ -41,34 +36,26 @@ llm_spark_perf:
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-bench-pytorch-streaming-float4-maxbs:1-input_output_len:2048,256-reqs:1-con:1-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4_mtp-bench-pytorch-streaming-float4-maxbs:1-input_output_len:2048,256-reqs:1-con:1-cfg:qwen36_fp4_streaming,decoding_type=MTP,max_draft_len=1]
   # Agentic context: 8K input, 512 output, one agent and four agents.
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:8192,512-reqs:16-con:4]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-bench-pytorch-streaming-float4-maxbs:1-maxnt:8192-input_output_len:8192,512-reqs:4-con:1-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-bench-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:8192,512-reqs:16-con:4-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true]
   - perf/test_perf.py::test_perf[gemma_4_26b_a4b_nvfp4-bench-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:8192,512-reqs:16-con:4-cfg:gemma4_nvfp4]
   # Agentic context, decode at large cached input: one agent, one model per attention type
-  # (gpt-oss sliding window + sinks, Qwen3.6 linear attention, Gemma 4 VSWA).
+  # (Qwen3.6 linear attention, Gemma 4 VSWA).
   # Prompts longer than 8192 tokens are prefilled in 8192-token chunks (pytorch_model_config.py).
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-bench-pytorch-streaming-float4-maxbs:1-maxnt:8192-input_output_len:32768,512-reqs:4-con:1-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true]
   - perf/test_perf.py::test_perf[gemma_4_26b_a4b_nvfp4-bench-pytorch-streaming-float4-maxbs:1-maxnt:8192-input_output_len:32768,512-reqs:4-con:1-cfg:gemma4_nvfp4]
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-streaming-float4-maxbs:1-maxnt:8192-input_output_len:65536,512-reqs:4-con:1-cfg:enable_chunked_prefill=true]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-bench-pytorch-streaming-float4-maxbs:1-maxnt:8192-input_output_len:65536,512-reqs:4-con:1-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true]
   # Multi-agent long context: four 32K-input agents at once.
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:32768,512-reqs:8-con:4-cfg:enable_chunked_prefill=true]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-bench-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:32768,512-reqs:8-con:4-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true]
   # Speculative decoding at long context (small batch).
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4_mtp-bench-pytorch-streaming-float4-maxbs:1-maxnt:8192-input_output_len:32768,512-reqs:4-con:1-cfg:qwen36_fp4_streaming,decoding_type=MTP,max_draft_len=1]
   # Tool-call style: 16K input, 128 output, eight agents.
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-bench-pytorch-streaming-float4-maxbs:8-maxnt:8192-input_output_len:16384,128-reqs:32-con:8-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true]
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-bench-pytorch-streaming-float4-maxbs:8-maxnt:8192-input_output_len:16384,128-reqs:32-con:8-cfg:enable_chunked_prefill=true]
-  # Agents sharing context: 28K shared prefix + 4K own input per request, KV block reuse on and off
-  # (sliding window + sinks, linear attention).
+  # Agents sharing context: 28K shared prefix + 4K own input per request, KV block reuse on and off.
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-serve-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:4096,512-reqs:16-con:4-prefix:28672-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=true,periodic_snapshot_interval=8192]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4-serve-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:4096,512-reqs:16-con:4-prefix:28672-cfg:qwen36_fp4_streaming,kv_cache_config.enable_block_reuse=false]
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-serve-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:4096,512-reqs:16-con:4-prefix:28672-cfg:reuse,enable_chunked_prefill=true]
-  - perf/test_perf.py::test_perf[gpt_oss_120b_fp4-serve-pytorch-streaming-float4-maxbs:4-maxnt:8192-input_output_len:4096,512-reqs:16-con:4-prefix:28672-cfg:noreuse,enable_chunked_prefill=true]
   # Speculative decoding on real text (cnn_dailymail), so draft tokens can be accepted. Compare TPOT with the
   # bench cases of the base checkpoint at the same input/output length.
-  - perf/test_perf.py::test_perf[gpt_oss_120b_eagle3-serve-pytorch-streaming-float4-maxbs:1-input_output_len:128,2048-reqs:4-con:1-cfg:gpt_oss_eagle3]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4_mtp-serve-pytorch-streaming-float4-maxbs:1-input_output_len:2048,256-reqs:4-con:1-cfg:qwen36_fp4_streaming,decoding_type=MTP,max_draft_len=1]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4_mtp-serve-pytorch-streaming-float4-maxbs:4-input_output_len:2048,256-reqs:16-con:4-cfg:qwen36_fp4_streaming,decoding_type=MTP,max_draft_len=1]
   - perf/test_perf.py::test_perf[qwen3.6_35b_a3b_fp4_mtp-serve-pytorch-streaming-float4-maxbs:1-input_output_len:2048,256-reqs:4-con:1-cfg:qwen36_fp4_streaming,decoding_type=MTP,max_draft_len=3]

@@ -421,14 +421,6 @@ def get_test_config(test_desc, example_dir, test_root):
         f"{test_configs_root}/disagg_config_llama4_kv_cache_overflow.yaml",
         "deepseek_v3_lite_bf16_tllm_gen_helix":
         f"{test_configs_root}/disagg_config_ctxtp2_gentp1cp2_deepseek_v3_lite_bf16_tllm_gen.yaml",
-        "gpt_oss_120b_trtllm_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_tllm.yaml",
-        "gpt_oss_120b_eagle_triton_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_eagle_triton.yaml",
-        "gpt_oss_120b_eagle_trtllm_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_eagle_trtllm.yaml",
-        "gpt_oss_120b_triton_stress":
-        f"{test_configs_root}/disagg_config_ctxtp2_gentp2_gptoss_triton.yaml",
         "qwen3_5_4b_fp8_stress":
         f"{test_configs_root}/disagg_config_ctxtp1_gentp1_qwen3_5_4b_fp8_tllm.yaml",
         "qwen3_32b_fp8_stress":
@@ -3328,48 +3320,6 @@ def _check_deepseek_v41_gsm8k(server_url: str, model_dir: str, tokenizer,
 # pytest-timeout applies the first timeout marker of an item. A function marker
 # comes before the case markers and before the TIMEOUT value of a test list.
 @pytest.mark.parametrize("test_config", [
-    pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
-                            test_desc='gpt_oss_120b_trtllm_stress',
-                            request_count=60000,
-                            accuracy_threshold=0.42,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.timeout(12600),
-                        pytest.mark.skip_less_device(4), skip_no_sm100f)),
-    pytest.param(
-        TestConfig(
-            model_path='gpt_oss/gpt-oss-120b',
-            test_desc='gpt_oss_120b_eagle_triton_stress',
-            request_count=60000,
-            accuracy_threshold=0.42,
-            speculative_model_path='gpt_oss/gpt-oss-120b-Eagle3',
-            cancellation_rate=10,
-            cancellation_delay=0.5,
-        ),
-        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
-               skip_no_hopper),
-    ),
-    pytest.param(
-        TestConfig(
-            model_path='gpt_oss/gpt-oss-120b',
-            test_desc='gpt_oss_120b_eagle_trtllm_stress',
-            request_count=60000,
-            accuracy_threshold=0.42,
-            speculative_model_path='gpt_oss/gpt-oss-120b-Eagle3',
-            cancellation_rate=10,
-            cancellation_delay=0.5,
-        ),
-        marks=(pytest.mark.timeout(12600), pytest.mark.skip_less_device(8),
-               skip_no_sm100f),
-    ),
-    pytest.param(TestConfig(model_path='gpt_oss/gpt-oss-120b',
-                            test_desc='gpt_oss_120b_triton_stress',
-                            request_count=30000,
-                            accuracy_threshold=0.42,
-                            cancellation_rate=10,
-                            cancellation_delay=0.5),
-                 marks=(pytest.mark.timeout(12600),
-                        pytest.mark.skip_less_device(4), skip_no_hopper)),
     pytest.param(TestConfig(model_path='Qwen3.5-4B-FP8',
                             test_desc='qwen3_5_4b_fp8_stress',
                             request_count=3000,

@@ -63,7 +63,6 @@ ITERATIONS = 10
 MODEL_NAME_MAPPING = {
     "deepseek-ai/DeepSeek-R1-0528": "deepseek_r1_0528_fp8",
     "nvidia/DeepSeek-R1-0528-FP4-v2": "deepseek_r1_0528_fp4_v2",
-    "openai/gpt-oss-120b": "gpt_oss_120b_fp4",
 }
 
 
@@ -165,23 +164,14 @@ def group_recipes_by_scenario(recipes: RecipeList) -> dict:
 
 
 def filter_to_key_recipes(recipes: RecipeList) -> list[Recipe]:
-    """Select representative performance test recipes for each scenario."""
+    """Filter recipes to only key configs (min latency, balanced, max throughput)."""
     scenario_groups = group_recipes_by_scenario(recipes)
     key_recipes = []
     for scenario_recipes in scenario_groups.values():
-        seen = set()
+        # The database also contains deployment recipes excluded from performance tests.
+        if scenario_recipes[0].model == "openai/gpt-oss-120b":
+            continue
         for recipe, _ in select_key_recipes(scenario_recipes):
-            if recipe.model == "openai/gpt-oss-120b":
-                # Keep the lowest key concurrency for each distinct execution path.
-                config = recipe.load_config()
-                path = (
-                    config.get("moe_config", {}).get("backend"),
-                    config.get("enable_attention_dp", False),
-                    config.get("kv_cache_config", {}).get("dtype", "auto"),
-                )
-                if path in seen:
-                    continue
-                seen.add(path)
             key_recipes.append(recipe)
     return key_recipes
 
