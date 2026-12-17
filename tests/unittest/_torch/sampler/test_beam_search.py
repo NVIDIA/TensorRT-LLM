@@ -33,16 +33,19 @@ from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams, TorchLlmArgs
 from tensorrt_llm._torch.models.checkpoints import HfCheckpointLoader
 from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
                                                         LlmRequestState,
+                                                        LlmRequestType,
                                                         SamplingConfig)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler import (BeamHistory,
+                                                    SampleStateTensorsHostTorch,
                                                     SampleStateTorch,
                                                     TorchSampler)
 from tensorrt_llm._torch.pyexecutor.sampler.beam_search import (
     BEAM_SEARCH_PAD_TOKEN, BeamSearchEarlyStop, BeamSearchMetadata,
-    BeamSearchParams, BeamSearchStep, CBAGroupHost, CBAState,
+    BeamSearchParams, BeamSearchStep, BeamSearchStore, CBAGroupHost, CBAState,
     _assemble_final_beams, _gather_beam_path, _prepare_beam_history_cba,
-    beam_search_sampling_batch_cba, finalize_beam)
+    apply_relayed_cache_indirection, beam_search_sampling_batch_cba,
+    finalize_beam)
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.bindings.executor import FinishReason
 from tensorrt_llm.bindings.internal.batch_manager import \
@@ -2697,6 +2700,298 @@ def test_use_beam_search_disabled_rejects_multiple_returns(
             match=
             "Greedy decoding in the LLM API does not allow multiple returns"):
         SamplingParams(**params)
+
+
+def _cpu_beam_search_store(max_num_sequences: int, max_beam_width: int,
+                           max_seq_len: int) -> BeamSearchStore:
+    """CPU-backed BeamSearchStore with sentinel-filled cache_indirection."""
+    shape = (max_num_sequences, max_beam_width, max_seq_len)
+    per_beam = (max_num_sequences, max_beam_width)
+    return BeamSearchStore(
+        cache_indirection=torch.full(shape, 77, dtype=torch.int32),
+        cache_indirection_buffer=torch.full(shape, 88, dtype=torch.int32),
+        cum_log_probs=torch.zeros(per_beam, dtype=torch.float32),
+        predecessor_beams=torch.zeros(per_beam, dtype=torch.int32),
+        original_tokens=torch.zeros(shape, dtype=torch.int32),
+        first_finish_reasons=torch.zeros(per_beam, dtype=torch.int32),
+        pending_harvest=torch.zeros(per_beam, dtype=torch.bool),
+        beam_idx_arange=torch.arange(max_beam_width, dtype=torch.int32),
+        prompt_lens=torch.zeros((max_num_sequences, ), dtype=torch.int32),
+        batch_dones=torch.zeros((max_num_sequences, ), dtype=torch.bool),
+    )
+
+
+@pytest.mark.cpu_only
+def test_apply_relayed_cache_indirection_tracks_multistep_and_vbws() -> None:
+    """Replaying predecessor_beams on a non-last PP rank matches the sampling rank.
+
+    Covers context initialization, multi-step beam reordering (including
+    duplicate parents), a widening beam_width_array step, and ensures
+    untouched slots and completed requests keep their prior entries.
+    """
+    max_slots, max_beam, max_seq = 4, 4, 12
+    store = _cpu_beam_search_store(max_slots, max_beam, max_seq)
+    untouched_slot = 3
+    untouched_before = store.cache_indirection[untouched_slot].clone()
+
+    req_fixed = make_beam_request(None, max_beam_width=3)
+    req_fixed.py_seq_slot = 0
+    req_vbws = make_beam_request([2, 3, 4], max_beam_width=4)
+    req_vbws.py_seq_slot = 1
+    req_done = make_beam_request(None, max_beam_width=3)
+    req_done.py_seq_slot = 2
+    req_done.state = LlmRequestState.GENERATION_COMPLETE
+    done_before = store.cache_indirection[2].clone()
+
+    # Step 0 (context): prompt_len=3, so first token lands at position 3.
+    pred_step0 = {0: [0, 0, 0], 1: [0, 0]}
+    apply_relayed_cache_indirection(store, [req_fixed, req_vbws, req_done],
+                                    pred_step0)
+    # Prompt region [0:3] is zeroed; emission pos 3 holds identity [0..w-1].
+    assert (store.cache_indirection[0, :3, :3] == 0).all()
+    assert store.cache_indirection[0, :3, 3].tolist() == [0, 1, 2]
+    assert (store.cache_indirection[1, :2, :3] == 0).all()
+    assert store.cache_indirection[1, :2, 3].tolist() == [0, 1]
+    assert torch.equal(store.cache_indirection[2], done_before)
+    assert torch.equal(store.cache_indirection[untouched_slot],
+                       untouched_before)
+
+    # Advance requests as update_requests does after step 0.
+    req_fixed.add_new_tokens([10, 11, 12])
+    set_beam_iteration(req_fixed, 1)
+    for b in range(2):
+        req_vbws.add_new_token(20 + b, b)
+    set_beam_iteration(req_vbws, 1)
+
+    # Step 1 (generation):
+    # - req_fixed (width 3 -> 3): parents [2, 0, 2] (beam 2 duplicated, beam 1 dropped)
+    # - req_vbws (width 2 -> 3): widens from 2 to 3 with parents [1, 0, 1]
+    pred_step1 = {0: [2, 0, 2], 1: [1, 0, 1]}
+    apply_relayed_cache_indirection(store, [req_fixed, req_vbws, req_done],
+                                    pred_step1)
+
+    assert store.cache_indirection[0, :3, 3].tolist() == [2, 0, 2]
+    assert store.cache_indirection[0, :3, 4].tolist() == [0, 1, 2]
+    assert store.cache_indirection[1, :3, 3].tolist() == [1, 0, 1]
+    assert store.cache_indirection[1, :3, 4].tolist() == [0, 1, 2]
+    assert torch.equal(store.cache_indirection[2], done_before)
+    assert torch.equal(store.cache_indirection[untouched_slot],
+                       untouched_before)
+
+
+@pytest.mark.cpu_only
+def test_pp_beam_broadcast_and_non_last_rank_update_requests() -> None:
+    """prepare_pp_broadcast + update_requests handles beam search across PP ranks.
+
+    Verifies:
+    1. Non-last PP rank (beam_history_builders=None) replays predecessor_beams
+       into its local cache_indirection and appends intermediate tokens.
+    2. On the terminal step, prepare_pp_broadcast materializes BeamHistory onto
+       state.host, and the non-last PP rank finalizes corrected tokens/logprobs.
+    3. Context-only (disagg prefill) beam requests relay cum_log_probs via
+       state.host.beam_first_gen_scores so non-last PP ranks populate
+       first_gen_log_probs without reading uninitialized local cum_log_probs.
+    """
+    max_slots, beam_width, max_seq = 3, 2, 10
+
+    def _bare_sampler(store: BeamSearchStore) -> TorchSampler:
+        s = object.__new__(TorchSampler)
+        s.max_beam_width = beam_width
+        s._batch_fastpath_eligible = False
+        s._track_pending_steps = False
+        s._use_speculative_beam_history_d2h = False
+        s.fail_nonfinite_logits = False
+        s.store = TorchSampler.Store(
+            new_tokens=torch.zeros((1, max_slots + 1, beam_width),
+                                   dtype=torch.int32),
+            beam_search_store=store,
+            log_probs_store=None,  # type: ignore[arg-type]
+        )
+        s._log_probs = types.SimpleNamespace(
+            handle_logprobs=lambda *a, **kw: None)
+        s._top_p_decay = types.SimpleNamespace(retire_slot=lambda req: None)
+        s._penalty_handler = types.SimpleNamespace(
+            update_token_counts=lambda x: None)
+        return s
+
+    last_store = _cpu_beam_search_store(max_slots, beam_width, max_seq)
+    last_store.cum_log_probs[2, :beam_width] = torch.tensor([-0.25, -0.75])
+    first_store = _cpu_beam_search_store(max_slots, beam_width, max_seq)
+    first_store.cum_log_probs[2, :beam_width] = torch.tensor([999.0, 999.0])
+
+    last_sampler = _bare_sampler(last_store)
+    first_sampler = _bare_sampler(first_store)
+
+    # Pair of mirrored requests on last rank and rank 0.
+    req_last = make_beam_request(None, max_beam_width=beam_width)
+    req_last.py_seq_slot = 0
+    req_first = make_beam_request(None, max_beam_width=beam_width)
+    req_first.py_seq_slot = 0
+
+    def _make_ctx_only(slot: int) -> LlmRequest:
+        sp = SamplingParams(n=beam_width,
+                            best_of=beam_width,
+                            use_beam_search=True)
+        return LlmRequest(
+            request_id=slot,
+            seq_slot=slot,
+            max_new_tokens=16,
+            input_tokens=[1, 2, 3],
+            end_id=-1,
+            sampling_config=SamplingConfig(sp._get_sampling_config()),
+            is_streaming=False,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        )
+
+    ctx_only_last = _make_ctx_only(2)
+    ctx_only_first = _make_ctx_only(2)
+
+    # Step 0: non-terminal step for req + context-only handoff for ctx_only.
+    last_store.predecessor_beams[0] = torch.tensor([0, 0], dtype=torch.int32)
+    last_store.predecessor_beams[2] = torch.tensor([0, 0], dtype=torch.int32)
+    new_tokens_0 = torch.zeros((1, max_slots, beam_width), dtype=torch.int32)
+    new_tokens_0[0, 0] = torch.tensor([10, 20], dtype=torch.int32)
+    new_tokens_0[0, 2] = torch.tensor([30, 40], dtype=torch.int32)
+    reasons_0 = torch.zeros((max_slots, beam_width), dtype=torch.int32)
+    reasons_0[2] = FinishReason.LENGTH.value
+
+    state_last_0 = SampleStateTorch(
+        requests=[req_last, ctx_only_last],
+        host=SampleStateTensorsHostTorch(
+            new_tokens=new_tokens_0,
+            finish_reasons=None,
+            first_finish_reasons=reasons_0,
+        ),
+        beam_history_builders=[lambda: None, lambda: None],
+    )
+    last_sampler.prepare_pp_broadcast(state_last_0)
+    assert state_last_0.host.beam_histories == [None, None]
+    assert state_last_0.host.beam_predecessor_beams == {0: [0, 0], 2: [0, 0]}
+    assert state_last_0.host.beam_first_gen_scores == {2: [-0.25, -0.75]}
+
+    # Non-last rank receives only state.host (beam_history_builders stays None).
+    state_first_0 = SampleStateTorch(
+        requests=[req_first, ctx_only_first],
+        host=deepcopy(state_last_0.host),
+        beam_history_builders=None,
+    )
+    first_sampler.update_requests(state_first_0)
+
+    assert req_first.get_tokens() == [[1, 2, 3, 10], [1, 2, 3, 20]]
+    assert first_store.cache_indirection[0, :, :3].eq(0).all()
+    assert first_store.cache_indirection[0, :, 3].tolist() == [0, 1]
+    assert ctx_only_first.py_result.first_gen_log_probs is not None
+    assert [
+        next(iter(entry.values())).logprob
+        for entry in ctx_only_first.py_result.first_gen_log_probs
+    ] == pytest.approx([-0.25, -0.75])
+
+    # Step 1: terminal step where beams swapped (beam 0 came from old beam 1).
+    last_sampler.update_requests(state_last_0)
+    final_history = BeamHistory(tokens=torch.tensor([[20, 21], [10, 11]],
+                                                    dtype=torch.int32), )
+    last_store.predecessor_beams[0] = torch.tensor([1, 0], dtype=torch.int32)
+    new_tokens_1 = torch.zeros((1, max_slots, beam_width), dtype=torch.int32)
+    new_tokens_1[0, 0] = torch.tensor([21, 11], dtype=torch.int32)
+    reasons_1 = torch.zeros((max_slots, beam_width), dtype=torch.int32)
+    reasons_1[0] = FinishReason.LENGTH.value
+
+    state_last_1 = SampleStateTorch(
+        requests=[req_last],
+        host=SampleStateTensorsHostTorch(
+            new_tokens=new_tokens_1,
+            finish_reasons=None,
+            first_finish_reasons=reasons_1,
+        ),
+        beam_history_builders=[lambda: final_history],
+    )
+    last_sampler.prepare_pp_broadcast(state_last_1)
+    assert state_last_1.host.beam_histories == [final_history]
+    assert state_last_1.host.beam_predecessor_beams == {0: [1, 0]}
+
+    state_first_1 = SampleStateTorch(
+        requests=[req_first],
+        host=deepcopy(state_last_1.host),
+        beam_history_builders=None,
+    )
+    first_sampler.update_requests(state_first_1)
+
+    assert req_first.state == LlmRequestState.GENERATION_COMPLETE
+    assert req_first.get_tokens() == [[1, 2, 3, 20, 21], [1, 2, 3, 10, 11]]
+    assert first_store.cache_indirection[0, :, 3].tolist() == [1, 0]
+    assert first_store.cache_indirection[0, :, 4].tolist() == [0, 1]
+
+
+@pytest.mark.gpu2
+def test_beam_search_pp2() -> None:
+    """Beam search with pipeline parallelism matches single-stage PP=1 output."""
+    from utils.llm_data import llm_models_root
+
+    model_path = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
+    prompts = [
+        "The future of artificial intelligence is",
+        "In a galaxy far far away, there lived",
+    ]
+    cases = [
+        SamplingParams(
+            max_tokens=16,
+            n=4,
+            best_of=4,
+            use_beam_search=True,
+            logprobs=0,
+            end_id=-1,
+        ),
+        SamplingParams(
+            max_tokens=12,
+            n=4,
+            best_of=4,
+            use_beam_search=True,
+            beam_width_array=[2, 3, 4],
+            length_penalty=1.0,
+            early_stopping=False,
+            logprobs=0,
+            end_id=-1,
+        ),
+    ]
+
+    def _run(
+            pp_size: int
+    ) -> list[list[list[tuple[list[int], float | None, int]]]]:
+        all_results = []
+        with LLM(
+                model=model_path,
+                pipeline_parallel_size=pp_size,
+                max_batch_size=8,
+                max_beam_width=4,
+                max_num_tokens=256,
+                max_seq_len=256,
+                kv_cache_config=KvCacheConfig(max_tokens=4096),
+        ) as llm_inst:
+            for sp in cases:
+                outputs = llm_inst.generate(prompts, sp)
+                all_results.append([[
+                    (b.token_ids, b.cumulative_logprob,
+                     len(b.logprobs) if b.logprobs is not None else 0)
+                    for b in out.outputs
+                ] for out in outputs])
+        return all_results
+
+    pp1_results = _run(1)
+    pp2_results = _run(2)
+    for case_idx, (case_pp1,
+                   case_pp2) in enumerate(zip(pp1_results, pp2_results)):
+        for prompt_idx, (out_pp1, out_pp2) in enumerate(zip(case_pp1,
+                                                            case_pp2)):
+            assert len(out_pp2) == len(out_pp1)
+            for beam_idx, ((tok1, clp1, lp_len1),
+                           (tok2, clp2,
+                            lp_len2)) in enumerate(zip(out_pp1, out_pp2)):
+                assert tok2 == tok1, (
+                    f"case {case_idx} prompt {prompt_idx} beam {beam_idx}: "
+                    f"PP=2 tokens {tok2} != PP=1 tokens {tok1}")
+                assert lp_len2 == lp_len1 == len(tok2)
+                assert clp1 is not None and clp2 is not None
+                assert abs(clp2 - clp1) < 1e-2
 
 
 if __name__ == "__main__":

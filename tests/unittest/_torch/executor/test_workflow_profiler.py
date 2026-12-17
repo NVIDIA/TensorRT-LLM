@@ -948,6 +948,7 @@ def test_executor_pp_loop_passes_consecutive_slots(
     owner.pp_multi_stream_sample = False
     owner.disable_overlap_scheduler = True
     owner.resource_manager = Mock()
+    owner.sampler = Mock()
     owner.perf_manager = SimpleNamespace(record_perf_events=lambda *args: nullcontext())
     owner._step_scope = lambda batch: nullcontext()
     owner._can_queue = Mock(return_value=(True, True))

@@ -383,6 +383,122 @@ def _update_cache_indirection_buffer(
     cache_indirection_input.index_copy_(0, seq_slots, cache_indirection_output[seq_slots])
 
 
+def _advance_cache_indirection(
+    cache_indirection: torch.Tensor,
+    cache_indirection_buffer: torch.Tensor,
+    beam_idx_arange: torch.Tensor,
+    *,
+    slots: torch.Tensor,
+    seq_lens: torch.Tensor,
+    predecessor_beams: torch.Tensor,
+    beam_width_in: int,
+    beam_width_out: int,
+) -> None:
+    """Gather prior indirection rows along ``predecessor_beams`` and stamp ``seq_lens``.
+
+    Caller must have snapshotted ``cache_indirection[slots]`` into
+    ``cache_indirection_buffer[slots]`` beforehand. Used both on the sampling
+    rank inside :func:`beam_search_sampling_batch_cba` and on non-last pipeline
+    ranks replaying the sampled predecessor map.
+    """
+    batch_size = slots.size(0)
+    updated = cache_indirection[slots, :beam_width_out]
+    prior = cache_indirection_buffer[slots, :beam_width_in]
+    torch.gather(
+        prior,
+        dim=1,
+        index=predecessor_beams.long().unsqueeze(2).expand(-1, -1, updated.size(2)),
+        out=updated,
+    )
+    index = seq_lens.long().view(-1, 1, 1).expand(-1, beam_width_out, 1)
+    src = (
+        beam_idx_arange[:beam_width_out]
+        .view(1, beam_width_out, 1)
+        .expand(batch_size, beam_width_out, 1)
+    )
+    updated.scatter_(2, index, src)
+    cache_indirection[slots, :beam_width_out] = updated
+
+
+def apply_relayed_cache_indirection(
+    store: BeamSearchStore,
+    requests: list[LlmRequest],
+    predecessor_beams_by_slot: dict[int, list[int]],
+) -> None:
+    """Mirror one sampled beam-search step into ``store.cache_indirection``.
+
+    Under pipeline parallelism only the last stage runs sampling; earlier stages
+    receive ``predecessor_beams_by_slot`` (mapping each sampled request's
+    ``py_seq_slot`` to its predecessor beam indices) through the PP sample-state
+    relay and replay the same gather + scatter step so their local attention
+    layers read the updated KV-cache indirection.
+    """
+    # Group requests by (beam_width_in, beam_width_out) so each group shares one
+    # gather/scatter shape. Context steps also initialize prompt positions to 0
+    # before replaying their first-token transition.
+    context_slots: list[int] = []
+    max_prompt_len = 0
+    groups: dict[tuple[int, int], list[tuple[int, int, list[int]]]] = {}
+    for req in requests:
+        if req.state == LlmRequestState.GENERATION_COMPLETE or req.py_beam_width <= 1:
+            continue
+        slot = req.py_seq_slot
+        assert slot is not None
+        pred_row = predecessor_beams_by_slot.get(slot)
+        if pred_row is None:
+            continue
+        is_first_step = req.py_decoding_iter == 0
+        if is_first_step:
+            context_slots.append(slot)
+            max_prompt_len = max(max_prompt_len, req.py_prompt_len)
+            beam_width_in = 1
+        else:
+            beam_width_in = req.get_beam_width_by_iter(for_next_iteration=False)
+        beam_width_out = _get_beam_width_out(req)
+        seq_len = req.max_beam_num_tokens
+        groups.setdefault((beam_width_in, beam_width_out), []).append(
+            (slot, seq_len, pred_row[:beam_width_out])
+        )
+
+    if not groups:
+        return
+
+    device = store.cache_indirection.device
+    pin = prefer_pinned() and device.type == "cuda"
+    if context_slots and max_prompt_len > 0:
+        ctx_slots_cuda = torch.tensor(context_slots, dtype=torch.int64, pin_memory=pin).to(
+            device=device, non_blocking=True
+        )
+        store.cache_indirection.narrow(2, 0, max_prompt_len).index_fill_(0, ctx_slots_cuda, 0)
+
+    for (beam_width_in, beam_width_out), items in groups.items():
+        slot_ids = [slot for slot, _, _ in items]
+        seq_len_vals = [seq_len for _, seq_len, _ in items]
+        pred_rows = [pred for _, _, pred in items]
+        slots_cuda = torch.tensor(slot_ids, dtype=torch.int64, pin_memory=pin).to(
+            device=device, non_blocking=True
+        )
+        seq_lens_cuda = torch.tensor(seq_len_vals, dtype=torch.int64, pin_memory=pin).to(
+            device=device, non_blocking=True
+        )
+        pred_cuda = torch.tensor(pred_rows, dtype=torch.int32, pin_memory=pin).to(
+            device=device, non_blocking=True
+        )
+        _update_cache_indirection_buffer(
+            store.cache_indirection_buffer, store.cache_indirection, slots_cuda
+        )
+        _advance_cache_indirection(
+            store.cache_indirection,
+            store.cache_indirection_buffer,
+            store.beam_idx_arange,
+            slots=slots_cuda,
+            seq_lens=seq_lens_cuda,
+            predecessor_beams=pred_cuda,
+            beam_width_in=beam_width_in,
+            beam_width_out=beam_width_out,
+        )
+
+
 def _beam_step_preprocess(
     logits: torch.Tensor,
     *,
@@ -1019,18 +1135,16 @@ def beam_search_sampling_batch_cba(
 
     # --- Beam-slot state updates (same contract as beam_search_sampling_batch_cba).
     args.predecessor_beams[slots, :num_beams] = slot_pred
-    cache_indirection = args.cache_indirection[slots, :num_beams]
-    cache_indirection_buffer = args.cache_indirection_buffer[slots, :beam_width_in]
-    torch.gather(
-        cache_indirection_buffer,
-        dim=1,
-        index=slot_pred.long().unsqueeze(2).expand(-1, -1, cache_indirection.size(2)),
-        out=cache_indirection,
+    _advance_cache_indirection(
+        args.cache_indirection,
+        args.cache_indirection_buffer,
+        args.beam_idx_arange,
+        slots=slots,
+        seq_lens=args.seq_lens,
+        predecessor_beams=slot_pred,
+        beam_width_in=beam_width_in,
+        beam_width_out=num_beams,
     )
-    index = args.seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1)
-    src = args.beam_idx_arange[:num_beams].view(1, num_beams, 1).expand(batch_size, num_beams, 1)
-    cache_indirection.scatter_(2, index, src)
-    args.cache_indirection[slots, :num_beams] = cache_indirection
 
     args.new_log_probs[slots, :num_beams] = step_log_probs
     # Record this step's per-slot log-prob at the emission position so path

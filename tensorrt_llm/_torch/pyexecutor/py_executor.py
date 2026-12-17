@@ -6033,6 +6033,9 @@ class PyExecutor:
                                           offset) % self.num_micro_batches
                 executed_batch = self.micro_batches[executed_microbatch_id]
                 if executed_batch is not None:
+                    if self.dist.is_last_pp_rank:
+                        self.sampler.prepare_pp_broadcast(
+                            executed_batch.sample_state)
                     if self.pp_async_broadcast_sample_state:
                         self.executed_batch_queue.put(executed_batch)
                     else:

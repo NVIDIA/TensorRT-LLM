@@ -53,6 +53,7 @@ from .beam_search import (
     BeamSearchStep,
     BeamSearchStore,
     PendingBeamHistories,
+    apply_relayed_cache_indirection,
     finalize_beam,
     prepare_beam_search,
 )
@@ -283,6 +284,16 @@ class Sampler(ABC, Generic[GenericSampleState]):
     def get_cache_indirection(self) -> torch.Tensor | None:
         return None
 
+    def prepare_pp_broadcast(self, state: GenericSampleState) -> None:
+        """Prepare a synchronized sample state for pipeline-parallel ring relay.
+
+        Called on the last pipeline stage after ``state.sampler_event`` has
+        synchronized and before ``state.host`` is serialized onto the PP ring.
+        Samplers whose ``update_requests`` needs host state beyond the tensors
+        already copied in ``sample_async`` (e.g. finalized beam histories) can
+        materialize that state onto ``state.host`` here.
+        """
+
     @abstractmethod
     def sample_async(
         self,
@@ -377,6 +388,22 @@ class SampleStateTensorsHostTorch(SampleStateTensors):
     than on `SampleStateTorch`: under pipeline parallelism only this object crosses
     the ring hand-off, and a receiving rank would otherwise pair the compact buffer
     with an outer flag left at its default."""
+    beam_predecessor_beams: dict[int, list[int]] | None = None
+    """Per-slot predecessor beam indices for the sampled step, keyed by
+    ``py_seq_slot``. Populated by :meth:`TorchSampler.prepare_pp_broadcast`
+    only for the batch's active beam slots so non-last pipeline ranks can
+    replay the step into their local ``cache_indirection`` without adding a
+    per-step D2H copy on PP=1 or reading concurrent microbatches' slots."""
+    beam_histories: list[BeamHistory | None] | None = None
+    """Materialized per-request final :class:`BeamHistory` entries produced by
+    :meth:`TorchSampler.prepare_pp_broadcast` for pipeline-parallel relay.
+    ``None`` outside PP relay; when present, non-last ranks consume these
+    directly in ``update_requests`` instead of local ``beam_history_builders``."""
+    beam_first_gen_scores: dict[int, list[float]] | None = None
+    """Per-request cumulative log-probs for context-only (disaggregated
+    prefill) beam requests, keyed by ``py_seq_slot``. Populated by
+    :meth:`TorchSampler.prepare_pp_broadcast` so non-last PP ranks do not read
+    an uninitialized local ``beam_search_store.cum_log_probs``."""
 
     def finish_reasons_list(self) -> FinishReasonsList:
         """`(num_seq_slots, num_steps)`"""
@@ -412,6 +439,81 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
         if (beam_search_store := self.store.beam_search_store) is not None:
             return beam_search_store.cache_indirection
         return None
+
+    @override
+    def prepare_pp_broadcast(self, state: SampleStateTorch) -> None:
+        """Materialize beam-search host state needed by non-last PP ranks.
+
+        Runs on the last PP stage after ``state.sampler_event`` has completed
+        and before ``state.host`` is pickled onto the PP ring. Only finishing
+        beam requests materialize a :class:`BeamHistory`, and only context-only
+        (disaggregated prefill) beam requests copy their initial beam scores.
+        """
+        if not self._use_beam_search or state.host is None or not state.requests:
+            return
+
+        host = state.host
+        first_finish_reasons_host = host.first_finish_reasons
+        finished_beam_prefix_lengths = (
+            self._finished_beam_prefix_lengths(first_finish_reasons_host)
+            if first_finish_reasons_host is not None
+            else []
+        )
+        builders = state.beam_history_builders
+        beam_histories: list[BeamHistory | None] = [None] * len(state.requests)
+        first_gen_scores: dict[int, list[float]] | None = None
+        active_beam_slots: list[int] = []
+        beam_search_store = self.store.beam_search_store
+        nonfinite_req_indices = (
+            set(host.nonfinite_rows.request_indices())
+            if host.nonfinite_rows is not None and self.fail_nonfinite_logits
+            else set()
+        )
+
+        for req_idx, req in enumerate(state.requests):
+            if (
+                req.state == LlmRequestState.GENERATION_COMPLETE
+                or req.py_beam_width <= 1
+                or (req_idx in nonfinite_req_indices and not req.is_dummy)
+            ):
+                continue
+            slot = req.py_seq_slot
+            assert slot is not None
+            active_beam_slots.append(slot)
+            request_finishing = bool(finished_beam_prefix_lengths) and (
+                finished_beam_prefix_lengths[slot] >= req.py_beam_width
+            )
+            if (
+                not req.is_context_only_request
+                and request_finishing
+                and builders is not None
+                and (builder := builders[req_idx]) is not None
+            ):
+                beam_histories[req_idx] = builder()
+            if req.is_context_only_request and beam_search_store is not None:
+                if first_gen_scores is None:
+                    first_gen_scores = {}
+                first_gen_scores[slot] = (
+                    beam_search_store.cum_log_probs[slot, : req.py_beam_width]
+                    .detach()
+                    .cpu()
+                    .tolist()
+                )
+
+        if active_beam_slots and beam_search_store is not None:
+            # Index only this batch's slots (disjoint from any next microbatch
+            # sampling concurrently on sample_stream under pp_multi_stream_sample).
+            slots_tensor = torch.tensor(
+                active_beam_slots,
+                dtype=torch.int64,
+                device=beam_search_store.predecessor_beams.device,
+            )
+            pred_rows = beam_search_store.predecessor_beams[slots_tensor].detach().cpu().tolist()
+            host.beam_predecessor_beams = dict(zip(active_beam_slots, pred_rows))
+        else:
+            host.beam_predecessor_beams = None
+        host.beam_histories = beam_histories
+        host.beam_first_gen_scores = first_gen_scores
 
     def start_beam_histories(self, requests: list[LlmRequest]) -> PendingBeamHistories:
         """Start copying the generated tokens of each live beam of each beam-search request.
@@ -1497,16 +1599,33 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
             finish_reasons = state.host.finish_reasons_list()
 
         beam_history_builders = state.beam_history_builders
-        assert (beam_history_builders is not None) == self._use_beam_search
+        relayed_beam_histories = state.host.beam_histories
+        # Non-last PP ranks receive materialized beam_histories via state.host
+        # instead of local beam_history_builders, and must mirror the sampled
+        # predecessor map into their local cache_indirection store before
+        # request token counts / py_decoding_iter advance below.
+        is_pp_relayed_beam = self._use_beam_search and beam_history_builders is None
+        assert (
+            beam_history_builders is not None or relayed_beam_histories is not None
+        ) == self._use_beam_search
+        if is_pp_relayed_beam and state.host.beam_predecessor_beams is not None:
+            beam_search_store = self.store.beam_search_store
+            assert beam_search_store is not None
+            apply_relayed_cache_indirection(
+                beam_search_store,
+                state.requests,
+                state.host.beam_predecessor_beams,
+            )
 
         def _maybe_build_beam_history(req_idx: int) -> BeamHistory | None:
+            if relayed_beam_histories is not None:
+                return relayed_beam_histories[req_idx]
             if (
                 beam_history_builders is not None
                 and (beam_history_builder := beam_history_builders[req_idx]) is not None
             ):
                 return beam_history_builder()
-            else:
-                return None
+            return None
 
         finalized_token_updates: list[tuple[int, list[int]]] = []
         # Fast-path (batched pybind): when the batch is greedy with no beam
@@ -1612,16 +1731,20 @@ class TorchSampler(Sampler[SampleStateTorch], AsyncWorkerMixin):
                         req.py_seq_slot, first_finish_reasons_host[req.py_seq_slot]
                     )
                 if req.is_context_only_request:
-                    beam_search_store = self.store.beam_search_store
-                    assert beam_search_store is not None
                     assert req.py_seq_slot is not None
                     beam_width = req.py_beam_width
-                    first_gen_scores = (
-                        beam_search_store.cum_log_probs[req.py_seq_slot, :beam_width]
-                        .detach()
-                        .cpu()
-                        .tolist()
-                    )
+                    relayed_scores = state.host.beam_first_gen_scores
+                    if relayed_scores is not None and req.py_seq_slot in relayed_scores:
+                        first_gen_scores = relayed_scores[req.py_seq_slot]
+                    else:
+                        beam_search_store = self.store.beam_search_store
+                        assert beam_search_store is not None
+                        first_gen_scores = (
+                            beam_search_store.cum_log_probs[req.py_seq_slot, :beam_width]
+                            .detach()
+                            .cpu()
+                            .tolist()
+                        )
                     first_gen_tokens = [
                         new_tokens_list[0][req.py_seq_slot][beam_idx]
                         for beam_idx in range(beam_width)
