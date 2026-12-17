@@ -5528,6 +5528,14 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
 
     monkeypatch.setattr(_FakeChannel, "flush", flush_then_release_rank_2)
     monkeypatch.setattr(_FakeChannel, "close", close_after_the_leaders_flush)
+    # Each meeting's time left at its start, by rank.
+    meet, left = runtime._meet, {}
+
+    def timed_meet(comm, until):
+        left[_RANK.value] = until - time.monotonic()
+        return meet(comm, until)
+
+    monkeypatch.setattr(runtime, "_meet", timed_meet)
 
     def run(rank):
         _RANK.value = rank
@@ -5557,11 +5565,35 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
     assert all(channel.closed for channel in fabric.channels)
     assert fabric.peer_dead == 0
     assert waits[0] >= 0.2 and waits[1] >= 0.2
+    # Only the two ranks that meet call the meeting, each with no more than the bound left.
+    assert sorted(left) == [0, 1] and all(0 < bound <= 0.2 for bound in left.values())
     assert len(runtime._UNMET_MEETINGS) == 2
     assert [call.args[0] for call in warning.call_args_list] == [
         "MPI idle notification: not every rank reached teardown within 0.2 s; "
         "closing without waiting further"
     ] * 2
+
+
+def test_a_meeting_returns_at_the_first_reading_at_or_past_its_deadline(monkeypatch) -> None:
+    """_meet tests its barrier between sleeps and, on a test clock, returns the barrier's request at
+    the first reading at or past its deadline: no sleep after it. A meeting that waited past its
+    deadline, or doubled it, would read the clock later."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+
+    now, sleeps = [100.0], []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        now[0] += seconds
+
+    monkeypatch.setattr(runtime, "time", SimpleNamespace(monotonic=lambda: now[0], sleep=sleep))
+    monkeypatch.setattr(runtime, "_REMOTE_MEET_POLL_S", 0.25)  # exact in binary: no rounding
+    request = Mock()
+    request.Test.return_value = False
+    comm = Mock()
+    comm.Ibarrier.return_value = request
+    assert runtime._meet(comm, 101.25) is request
+    assert now[0] == 101.25 and sleeps == [0.25] * 5 and request.Test.call_count == 6
 
 
 @pytest.mark.parametrize("confirmed, met", [(False, False), (False, True), (True, False)])

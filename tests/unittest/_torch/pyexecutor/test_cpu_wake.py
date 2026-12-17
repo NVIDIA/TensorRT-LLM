@@ -288,6 +288,37 @@ def test_publish_wakes_a_parked_waiter_once(make_group, futex_calls, impl) -> No
         _close_after(waiter, follower)
 
 
+@needs_node_wake
+@pytest.mark.parametrize("impl", IMPLS)
+def test_publish_wakes_every_parked_waiter_with_one_call(make_group, futex_calls, impl) -> None:
+    # Two followers, each parked on its own mapping of the word: one publication must wake both. A
+    # publication that woke one waiter leaves the other parked past its join below.
+    group = make_group(impl)
+    followers = [NodeWakeGroup.attach(group.name, group.nonce, impl=impl) for _ in range(2)]
+    results = [[], []]
+    waiters = [
+        threading.Thread(
+            target=lambda i=i: results[i].append(followers[i].wait(0, timeout=_WAIT_S))
+        )
+        for i in range(2)
+    ]
+    try:
+        before = futex_calls()
+        for waiter, follower in zip(waiters, followers):
+            waiter.start()
+            _wait_until_parked(waiter, follower)
+        group.publish(9)
+        for waiter in waiters:
+            waiter.join(5)
+        assert not any(waiter.is_alive() for waiter in waiters) and results == [[9], [9]]
+        calls = _delta(before, futex_calls())
+        assert calls["wake"] == 1 and calls["wait"] >= 2
+        assert group._waiters.value == 0
+    finally:
+        for waiter, follower in zip(waiters, followers):
+            _close_after(waiter, follower)
+
+
 def _holds_the_gil(function) -> bool:
     """Whether ctypes calls ``function`` with the GIL held, as it does a ``ctypes.PyDLL`` function."""
     return bool(function._flags_ & _ctypes.FUNCFLAG_PYTHONAPI)
