@@ -533,7 +533,7 @@ def nonfinite_logit_rows(logits_cuda: torch.Tensor) -> torch.Tensor:
     return nonfinite_row_max(logits_cuda.amax(dim=-1))
 
 
-@dataclass(frozen=True, slots=True, weakref_slot=True)
+@dataclass(frozen=True)
 class _SparseBiasAllocation:
     """Packed device buffer for one distinct sparse embedding bias.
 
