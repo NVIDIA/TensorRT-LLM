@@ -28,13 +28,7 @@ from typing import Iterable, Optional, Set
 
 import torch
 
-from tensorrt_llm._torch.pyexecutor.device_copy import (
-    CopyPlan,
-    CopySite,
-    CopySiteEnum,
-    Direction,
-    InGraph,
-)
+from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan, CopySite, InGraph
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import DEFAULT_RUNTIME_HOOKS, RuntimeHooks
 from tensorrt_llm.logger import logger
 
@@ -48,13 +42,7 @@ GIL_SWITCH_US = 200
 PIN_REFRESH_ITERS = 512
 
 
-class KimiK3UllCopySite(CopySiteEnum):
-    """Kimi K3 ULL model-specific per-step host-to-device copy sites."""
-
-    MAMBA_STATE_INDICES = ("k3_ull.mamba_state_indices", Direction.H2D)
-
-
-_ULL_MERGED_SITES: frozenset[CopySiteEnum] = frozenset(
+_ULL_MERGED_SITES: frozenset[CopySite] = frozenset(
     {
         CopySite.GRAPH_INPUT_IDS,
         CopySite.GRAPH_POSITION_IDS,
@@ -71,7 +59,6 @@ _ULL_MERGED_SITES: frozenset[CopySiteEnum] = frozenset(
         CopySite.SPEC_RNG_SEEDS,
         CopySite.SPEC_RNG_OFFSETS,
         CopySite.SPEC_BATCH_SLOT_IDS,
-        KimiK3UllCopySite.MAMBA_STATE_INDICES,
     }
 )
 
@@ -287,7 +274,6 @@ __all__ = [
     "GIL_SWITCH_US",
     "PIN_REFRESH_ITERS",
     "ExecutorThreadPin",
-    "KimiK3UllCopySite",
     "StepShellEvents",
     "make_copy_plan",
     "make_runtime_hooks",

@@ -58,7 +58,6 @@ def test_make_runtime_hooks_and_copy_plan_declare_the_served_shell():
         CopySite.SPEC_RNG_SEEDS,
         CopySite.SPEC_RNG_OFFSETS,
         CopySite.SPEC_BATCH_SLOT_IDS,
-        runtime.KimiK3UllCopySite.MAMBA_STATE_INDICES,
     ):
         assert site in plan.merge, site
     # Legacy step-input pack hooks stay off so check_one_copy_path accepts the CopyPlan.

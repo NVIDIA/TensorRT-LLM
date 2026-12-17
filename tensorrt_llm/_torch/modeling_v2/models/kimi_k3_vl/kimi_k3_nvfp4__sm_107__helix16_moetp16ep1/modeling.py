@@ -131,7 +131,6 @@ from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KimiK3HybridCacheManager,
 )
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
-from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.pyexecutor.config_utils import is_mla
 from tensorrt_llm._torch.pyexecutor.device_copy import CopyPlan
@@ -222,7 +221,7 @@ from ..ops.chain.k3_ull_decode_chain import ull_chain_moe, ull_chained_layer, ul
 from ..ops.comm.k3_attn_res_lamport_ull import k3_attn_res_lamport
 from ..ops.common.k3_ull_features import PROFILE, K3Features
 from ..ops.common.k3_ull_features import active as _features
-from ..ops.common.k3_ull_runtime import KimiK3UllCopySite, make_copy_plan, make_runtime_hooks
+from ..ops.common.k3_ull_runtime import make_copy_plan, make_runtime_hooks
 from ..ops.common.sm107_launch import USE_PDL, log_constants
 from ..ops.gemm.k3_fp8w_lowm_gemm_push import k3_fp8w_lowm_gemm_push as k3_fp8w_lowm_gemm_push_op
 from ..ops.gemm.k3_fp8w_lowm_gemm_ull import k3_fp8w_lowm_gemm as k3_fp8w_lowm_gemm_op
@@ -4735,16 +4734,7 @@ class K3UllMambaMetadata(Mamba2Metadata):
         ):
             aligned = self._generation_state_indices[: indices.shape[0]]
             if self._state_indices_aliased_ptr is None:
-                # The indices came from the host (``state_indices_cpu``): upload the same values,
-                # staged into the step's copy plan when active (it lands at the graph replay).
-                if device_copy.current() is not None:
-                    device_copy.copy(
-                        KimiK3UllCopySite.MAMBA_STATE_INDICES,
-                        aligned,
-                        self.state_indices_cpu[lo:batch_size],
-                    )
-                else:
-                    aligned.copy_(self.state_indices_cpu[lo:batch_size], non_blocking=True)
+                aligned.copy_(self.state_indices_cpu[lo:batch_size], non_blocking=True)
             else:
                 aligned.copy_(indices)
             indices = aligned

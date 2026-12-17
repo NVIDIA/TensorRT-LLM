@@ -23,7 +23,6 @@ import tensorrt_llm._torch.pyexecutor.engine.model_call as model_call_module
 import tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner as decoder_runner_module
 from tensorrt_llm._torch.models.checkpoints.hf.weight_mapper import HfWeightMapper
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-from tensorrt_llm._torch.pyexecutor import step_inputs
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 from tensorrt_llm._torch.pyexecutor.engine.model_call import ModelCaller
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
@@ -135,11 +134,10 @@ def _make_decoder_runner(
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("mode", ["disabled", "stock", "early"])
+@pytest.mark.parametrize("mode", ["disabled", "stock", "factory"])
 def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
-    early = mode == "early"
+    custom = mode == "factory"
     pack = Mock(
-        issue_after_prepare=early or step_inputs.StepInputPack.issue_after_prepare,
         parallel_scatter=False,
         in_graph=False,
         early_copy=False,
@@ -149,7 +147,7 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
     factory = Mock(return_value=pack)
     hooks = RuntimeHooks(
         pack_step_inputs=mode != "disabled",
-        step_input_pack_factory=None if mode == "stock" else factory,
+        step_input_pack_factory=factory if custom else None,
     )
     with (
         patch.object(torch.cuda, "current_device", return_value=0) as current_device,
@@ -159,7 +157,7 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
             KeyType(batch_size=1, draft_len=0), runtime_hooks=hooks
         )
     assert current_device.call_count == int(mode != "disabled")
-    assert factory.call_count == int(early)
+    assert factory.call_count == int(custom)
     assert stock.call_count == int(mode == "stock")
     assert engine._step_pack is (None if mode == "disabled" else pack)
 
@@ -172,11 +170,11 @@ def test_step_pack_is_issued_at_the_declared_point(mode: str) -> None:
 
     def record_input_copy() -> None:
         engine._inputs.prepare_inputs.assert_called_once()
-        assert pack.flush.call_count == int(early)
+        pack.flush.assert_not_called()
 
     def replay(*args: object, **kwargs: object) -> dict[str, object]:
         engine._inputs.record_input_copy.assert_called_once()
-        assert pack.flush.call_count == int(early)
+        pack.flush.assert_not_called()
         return outputs
 
     engine._inputs.prepare_inputs.side_effect = prepare

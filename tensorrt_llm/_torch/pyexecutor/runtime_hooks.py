@@ -304,7 +304,7 @@ class RuntimeHooks:
     # With pack_step_inputs, factory(device) supplies a StepInputPack once per engine.
     # The factory owns its pack options. A subclass that skips the stock initializer
     # must implement begin, stage, flush(in_graph=...) and discard. The runner also
-    # reads open, issue_after_prepare, parallel_scatter, in_graph, early_copy, epoch
+    # reads open, parallel_scatter, in_graph, early_copy, epoch
     # and prologue_op, and can call capture_prologue, quiesce_graph_window and on_graph_replay.
     step_input_pack_factory: Optional[Callable[[torch.device], StepInputPack]] = field(
         default=None, kw_only=True

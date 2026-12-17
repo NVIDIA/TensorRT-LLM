@@ -24,7 +24,6 @@ def _dev() -> torch.device:
 def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch) -> None:
     """Replay all K3 ULL H2D/D2D/RNG sites, cross-warp H2D->D2D barrier, unaligned tail, and empty replay."""
     from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.common.k3_ull_runtime import (
-        KimiK3UllCopySite,
         make_copy_plan,
     )
 
@@ -93,7 +92,7 @@ def test_copy_plan_prologue_cuda_graph_replay_and_empty_step(monkeypatch) -> Non
             device_copy.copy(CopySite.SPEC_BATCH_SLOT_IDS, d_slot, h_slot)
             device_copy.copy(CopySite.SPEC_RNG_REQUEST_SEEDS, d_rng_seed, h_rng_seed)
             device_copy.copy(CopySite.SPEC_RNG_REQUEST_OFFSETS, d_rng_off, h_rng_off)
-            device_copy.copy(KimiK3UllCopySite.MAMBA_STATE_INDICES, d_unaligned, h_unaligned)
+            device_copy.copy(CopySite.INPUT_POSITION_IDS, d_unaligned, h_unaligned)
             # D2D desc 0 (warp 0) reads H2D desc 1 (warp 1): exercises the cross-warp CTA barrier.
             device_copy.copy(CopySite.GRAPH_INPUT_IDS, d_graph_draft, d_draft)
             device_copy.flush(in_graph=True)

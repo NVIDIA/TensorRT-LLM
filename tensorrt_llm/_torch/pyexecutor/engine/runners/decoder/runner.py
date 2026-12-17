@@ -1017,9 +1017,6 @@ class DecoderRunner(ScheduledModelRunner):
                         tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
                         execution_tokens=prepared.kwargs["input_ids"].size(dim=0),
                     )
-                if self._step_pack is not None and self._step_pack.issue_after_prepare:
-                    # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
-                    step_inputs.flush()
                 inputs = prepared.kwargs
                 runtime_draft_len = prepared.runtime_draft_len
                 if moe_warmup_placement.active() and not torch.cuda.is_current_stream_capturing():
