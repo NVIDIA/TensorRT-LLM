@@ -27,7 +27,7 @@ from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.models.convert_utils import split_matrix_tp
 
 from ...logger import logger
-from ...models.modeling_utils import QuantConfig
+from ...models.modeling_utils import QuantAlgo, QuantConfig
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
 from ..distributed.communicator import pp_recv_tensors, pp_send_tensors
@@ -551,12 +551,9 @@ def apply_layerwise_kv_cache_quant_config(
         unresolved.difference_update(aliases)
         for component in (module, module.qkv_proj):
             quant_config = component.quant_config or QuantConfig()
-            # A fresh QuantConfig recomputes the cached quantization modes.
-            component.quant_config = QuantConfig.model_validate({
-                **quant_config.model_dump(exclude_unset=True),
-                "kv_cache_quant_algo":
-                recipe[aliases[0]],
-            })
+            config = quant_config._copy_for_kv_cache()
+            config.kv_cache_quant_algo = QuantAlgo(recipe[aliases[0]])
+            component.quant_config = config
     if unresolved:
         raise ValueError(
             f"ModelOpt KV-cache recipe names unknown attention layers: {sorted(unresolved)}"
