@@ -56,6 +56,7 @@ def flashinfer_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[dict[str, str]]:
     # A caller can put pytest's --basetemp under a path that Ninja cannot use.
     with tempfile.TemporaryDirectory(dir="/tmp") as root:
         env = {
+            "HOME": root,
             "TRTLLM_FLASHINFER_CCACHE": "1",
             "TRTLLM_CACHE_DIR": root,
             "FLASHINFER_EXTRA_CUDAFLAGS": "-lineinfo",
