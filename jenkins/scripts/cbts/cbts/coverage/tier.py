@@ -16,11 +16,10 @@
 from __future__ import annotations
 
 import math
-import re
 import shutil
-import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import yaml
@@ -45,7 +44,6 @@ from cbts.coverage.selection.selector import (  # noqa: F401
 )
 from cbts.coverage.selection.touch_db import TouchDB, db_key, stage_family
 from cbts.repository_reference import RepositoryReferenceIndex
-from cbts.rules._helpers import reconstruct_diff_pre_image
 from cbts.rules.base import PRInputs, RuleResult
 
 
@@ -191,64 +189,6 @@ def coverage_preflight(
     return residual, ""
 
 
-def _removed_modules(repo: Path, paths: list[str], patches: dict[str, str]) -> set[str]:
-    """Identify complete deletions and paired forge rename patches in the package."""
-    modules = {p for p in paths if p.startswith("tensorrt_llm/") and p.endswith(".py")}
-    removed = set()
-    for path in modules:
-        patch = patches.get(path)
-        if not patch or (repo / path).exists() or (repo / path).is_symlink():
-            continue
-        if re.search(
-            r"^@@ -1(?:,\d+)? \+0,0 @@", patch, re.MULTILINE
-        ) and reconstruct_diff_pre_image("", patch):
-            removed.add(path)
-            continue
-        # Jenkins can supply the same patch for both sides of a rename.
-        destinations = [p for p in modules if patches.get(p) == patch and (repo / p).is_file()]
-        if len(destinations) != 1:
-            continue
-        destination = destinations[0]
-        try:
-            source = (repo / destination).read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            continue
-        if reconstruct_diff_pre_image(source, patch) is not None:
-            removed.update((path, destination))
-    return removed
-
-
-def _previous_paths(repo: Path, commit: str | None, missing: set[str]) -> dict[str, str]:
-    """Look for paths renamed since collection when the checkout has both Git trees."""
-    if not missing or not commit or not re.fullmatch(r"[0-9a-fA-F]{7,64}", commit):
-        return {}
-    try:
-        output = subprocess.run(
-            [
-                "git",
-                "diff",
-                "--no-ext-diff",
-                "--find-renames",
-                "--diff-filter=R",
-                "--name-status",
-                "-z",
-                commit,
-                "HEAD",
-                "--",
-                "*.py",
-            ],
-            cwd=repo,
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            timeout=15,
-        ).stdout
-    except (OSError, subprocess.SubprocessError):
-        return {}
-    fields = output.decode("utf-8", errors="surrogateescape").split("\0")
-    return {new: old for old, new in zip(fields[1::3], fields[2::3]) if new in missing}
-
-
 def apply_coverage_tier(
     pr: PRInputs,
     pairs: list[tuple[object, RuleResult]],
@@ -258,7 +198,8 @@ def apply_coverage_tier(
     repo_root: Path,
     db: TouchDB,
     no_data_policy: str = DEFAULT_NO_DATA_POLICY,
-    coverage_commit: str | None = None,
+    collection_paths: dict | None = None,
+    require_collection_paths: bool = False,
 ) -> tuple[CoverageTierResult | None, str]:
     """Return (narrowing, note); narrowing is None when the tier keeps the Tier-1 result."""
     residual, note = coverage_preflight(pr, pairs, handled)
@@ -270,11 +211,7 @@ def apply_coverage_tier(
         repo_root,
         no_data_policy=no_data_policy,
         allow_shared_state_sanity=True,
-        import_sanity_files={
-            path
-            for _, rule in pairs
-            for path in rule.import_sanity_files | rule.import_coverage_files
-        },
+        allow_import_sanity=True,
     )
     vendors = {pair for _, rule in pairs for pair in rule.vendor_scopes}
     whole_files: set[str] = set()
@@ -292,17 +229,29 @@ def apply_coverage_tier(
         managed = {
             p for p in pr.changed_files if p.endswith(".py") and any(s.matches(p) for s in scopes)
         }
+        missing_managed = sorted(p for p in managed if not (repo_root / p).is_file())
+        if missing_managed:
+            return None, f"coverage tier declined: no usable diff: {missing_managed[0]}"
         vendor_tests = RepositoryReferenceIndex(repo_root).test_importers(managed)
         python_files = [p for p in residual if p.endswith(".py") and p not in managed]
-    patches = pr.raw_diffs or pr.diffs
-    removed_modules = _removed_modules(repo_root, python_files, patches)
-    python_files = [p for p in python_files if p not in removed_modules]
-    if not coverage_commit and isinstance(db, TouchDB):
-        coverage_commit = db.collection_commit()
-    missing = {p for p in python_files if coverage_commit and not db.file_has_touch_rows(p)}
-    renamed = _previous_paths(repo_root, coverage_commit, missing)
-    moved = removed_modules | set(renamed) | set(renamed.values())
-    importers = RepositoryReferenceIndex(repo_root).test_importers(moved) if moved else set()
+
+    renamed: dict[str, str] = {}
+    missing = {p for p in python_files if not db.file_has_touch_rows(p)}
+    if missing and (require_collection_paths or collection_paths is not None):
+        if not collection_paths or not isinstance(collection_paths.get("renames"), dict):
+            return None, "coverage tier declined: missing collection path metadata"
+        patterns = collection_paths.get("include")
+        if not isinstance(patterns, list) or not patterns:
+            return None, "coverage tier declined: incomplete collection path metadata"
+        for path in sorted(missing):
+            old = collection_paths["renames"].get(path, path)
+            if not any(fnmatchcase(old, pattern) for pattern in patterns):
+                return None, f"coverage tier declined: outside coverage collection: {old}"
+            if old != path:
+                renamed[path] = old
+    moved = set(renamed) | set(renamed.values())
+    # Imports during test collection can precede the first attributed test context.
+    importers = RepositoryReferenceIndex(repo_root).test_importers(missing | moved)
     cov = selector.decide(
         python_files,
         pr.raw_diffs or pr.diffs,
@@ -338,9 +287,6 @@ def apply_coverage_tier(
             bounds.append(f"{fallback_count} {bound}")
         nd = f"; new/uncovered function(s), {', '.join(bounds)}: {shown}{more}"
 
-    sanity_files = cov.import_sanity_files | {
-        path for _, rule in pairs for path in rule.import_sanity_files
-    }
     known = db.known_by_family()
     untrusted = selector.untrusted_families()
     removed, dropped, must_run_reasons = _build_narrowing(
@@ -360,9 +306,6 @@ def apply_coverage_tier(
             f"coverage: {len(residual)} core file(s), {n_impacted} impacted test(s), "
             f"{cov.n_untrusted} untrusted; nothing removable (all impacted / untrusted / not-in-DB){nd}"
         )
-    has_import_rule = any(
-        rule.import_sanity_files or rule.import_coverage_files for _, rule in pairs
-    )
     result = CoverageTierResult(
         affected_stages=(set(stages) - dropped)
         | {stage for _, rule in pairs for stage in rule.affected_stages},
@@ -373,13 +316,12 @@ def apply_coverage_tier(
         detail={
             "source": "coverage",
             **(
-                {"import_sanity_files": sorted(sanity_files)}
-                if has_import_rule or sanity_files
+                {"import_sanity_files": sorted(cov.import_sanity_files)}
+                if cov.import_sanity_files
                 else {}
             ),
             **({"shared_state_sanity": cov.shared_state_sanity} if cov.shared_state_sanity else {}),
             "files": len(residual),
-            **({"removed_or_renamed_modules": sorted(removed_modules)} if removed_modules else {}),
             **({"coverage_previous_paths": renamed} if renamed else {}),
             **({"module_test_importers": sorted(importers)} if importers else {}),
             **({"vendor_coverage_files": sorted(whole_files)} if vendors else {}),

@@ -92,10 +92,15 @@ def _collection_patterns() -> tuple[str, ...]:
     return tuple(line.strip() for line in include.splitlines() if line.strip())
 
 
+class _UnboundedTestReference(Exception):
+    """A test reference cannot be mapped to a registered entry."""
+
+
 class CoverageSelector:
     """Select runtime hits and independently identified test consumers.
 
-    `import_sanity_files` identifies import edits eligible for package sanity.
+    Enable `allow_import_sanity` to retain runtime hits and sanity for eligible package edits.
+    Standalone callers can restrict this option to specific `import_sanity_files`.
     Enable `allow_shared_state_sanity` when the caller can request package sanity.
     """
 
@@ -114,10 +119,12 @@ class CoverageSelector:
         external_reference_paths: Callable[[str, set[str]], dict[str, set[str]]] | None = None,
         import_sanity_files: set[str] | frozenset[str] = frozenset(),
         allow_shared_state_sanity: bool = False,
+        allow_import_sanity: bool = False,
     ) -> None:
         self.db = db
         self.repo_root = Path(repo_root)
         self._import_sanity_files = import_sanity_files
+        self._allow_import_sanity = allow_import_sanity
         self._allow_shared_state_sanity = allow_shared_state_sanity
         self._shared_state_sanity: dict[str, str] = {}
         self._sanity_fallbacks: set[str] = set()
@@ -187,8 +194,6 @@ class CoverageSelector:
                 if patterns and not any(fnmatchcase(cf, pattern) for pattern in patterns):
                     return set(), [], [], [], f"outside coverage collection: {path}"
                 self._zero_touch_files.add(path)
-                if path in self._import_sanity_files:
-                    self._sanity_fallbacks.add(path)
             diff = diffs.get(path) or ""
             source = self._read_source(path)
             if not diff.strip() or source is None:
@@ -219,26 +224,43 @@ class CoverageSelector:
             import_executed = import_executed_qualnames(source)
             previous = reconstruct_diff_pre_image(source, diff)
             phases = analyze_execution_phases(source, previous)
-            if path in self._import_sanity_files:
-                if phases.limitation:
-                    return (
-                        impacted,
-                        sorted(no_data),
-                        sorted(caller_bounded),
-                        no_diff,
-                        phases.limitation,
-                    )
+            use_phases = path in self._import_sanity_files or (
+                self._allow_import_sanity
+                and path.startswith("tensorrt_llm/")
+                and not is_pytest_module(path, source)
+                and not is_pytest_module(path, previous or "")
+            )
+            if use_phases and phases.limitation:
+                why = f"import phase unknown: {path}: {phases.limitation}"
+                return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+            if use_phases and phases.import_qualnames:
                 qualnames = phases.import_qualnames | phases.runtime_qualnames
-            elif not phases.limitation:
+            else:
                 qualnames.update(phases.runtime_qualnames)
-            for method in phases.local_methods:
-                impacted.update(self.db.tests_touching_func(cf, method))
             dependencies = analyze_python_changes(
                 source,
                 lines,
                 iter_diff_deleted_post_lines(selection_diff),
                 pre_source=previous,
             )
+            local_classes = phases.changed_local_classes | {
+                name
+                for name, loads in phases.local_class_loads.items()
+                if loads & dependencies.changed_bindings
+            }
+            if local_classes:
+                why = f"function-local class change: {path}::{min(local_classes)}"
+                return impacted, sorted(no_data), sorted(caller_bounded), no_diff, why
+            allow_sanity = (
+                use_phases
+                and bool(phases.import_qualnames)
+                and (
+                    not dependencies.limitation
+                    or (bool(phases.runtime_qualnames) and not phases.changed_import_effects)
+                )
+            )
+            if allow_sanity and (phases.changed_signature or path in self._zero_touch_files):
+                self._sanity_fallbacks.add(path)
             pytest_reason = self._pytest_impact.shared_state_reason(
                 path,
                 source,
@@ -282,13 +304,10 @@ class CoverageSelector:
                     ):
                         # Ordinary test helpers can have import-time consumers without rows.
                         impacted.update(self.db.tests_touching_file(cf))
-                        index = RepositoryReferenceIndex(self.repo_root, module_prefixes=("tests",))
                         self._helper_importers.update(
-                            item
-                            for item in index.static_importer_paths(path)
-                            if item.startswith(("tests/unittest/", "tests/integration/defs/"))
+                            self._pytest_impact.helper_test_importers(path)
                         )
-                    elif path not in self._import_sanity_files:
+                    elif not allow_sanity:
                         why = f"import-executed change, no sound bound: {path}::{min(imports)} ({limitation})"
                         if limitation.startswith("import-"):
                             why = limitation
@@ -305,7 +324,7 @@ class CoverageSelector:
                     allow_caller_bound=qualname in dependencies.binding_consumers,
                 )
                 if limitation:
-                    if path not in self._import_sanity_files:
+                    if not allow_sanity:
                         return (
                             impacted,
                             sorted(no_data),
@@ -369,7 +388,7 @@ class CoverageSelector:
         return set()
 
     def _external_test_impact(self, references: dict[str, set[str]]) -> tuple[set[str], str | None]:
-        """Bound external references when every path is a registered unit test."""
+        """Keep registered unit and integration tests. Decline unbounded test helpers."""
         paths = {path for binding_paths in references.values() for path in binding_paths}
         if not paths:
             return set(), "reference locations unavailable"
@@ -378,27 +397,29 @@ class CoverageSelector:
         known = self.db.known_by_family()
         error = None
         for path in sorted(paths):
-            relative = path.removeprefix("tests/")
-            if (
-                relative == path
-                or not relative.startswith("unittest/")
-                or not Path(relative).name.startswith("test_")
-                or not relative.endswith(".py")
-            ):
+            if not path.startswith("tests/"):
                 error = error or f"non-test external reference: {path}"
                 continue
-
+            relative = path.removeprefix("tests/")
+            unit = relative.startswith("unittest/")
+            if not (unit or relative.startswith("integration/defs/")) or not Path(
+                path
+            ).name.startswith(("test_", "_test_")):
+                raise _UnboundedTestReference(path)
+            anchor = relative.removeprefix("integration/defs/")
             matched = False
             for family, nodeids in known.items():
                 for nodeid in nodeids:
-                    entry = unwrap_unittest(nodeid)
-                    if entry is None:
-                        continue
-                    if self._unittest_entry_covers(entry, relative):
+                    if unit:
+                        entry = unwrap_unittest(nodeid)
+                        covers = entry is not None and self._unittest_entry_covers(entry, anchor)
+                    else:
+                        covers = _entry_matches_filter(nodeid, anchor)
+                    if covers:
                         impacted.add(f"{family}/{nodeid}")
                         matched = True
             if not matched:
-                error = error or f"unregistered external test reference: {path}"
+                raise _UnboundedTestReference(f"unregistered external test reference: {path}")
         return impacted, error
 
     @staticmethod
@@ -553,19 +574,32 @@ class CoverageSelector:
             return None, None
         visiting = visiting | {qualname}
         bound: set[str] = set()
-        for caller in callers[qualname]:
+        incomplete = False
+        error = None
+        for caller in sorted(callers[qualname]):
             tests = self.db.tests_touching_func(cf, caller)
             if tests:
                 bound |= tests
                 continue
-            if self._external_reference_names(cf, {caller}):
-                return None, f"import-derived caller has external reference(s): {cf}::{caller}"
+            if self._external_reference_paths is not None:
+                locations = self._external_reference_paths(cf, {caller})
+                if any(p.startswith("tests/") for paths in locations.values() for p in paths):
+                    raise _UnboundedTestReference(f"import-derived caller: {cf}::{caller}")
+                external = bool(locations)
+            else:
+                external = bool(self._external_reference_names(cf, {caller}))
+            if external:
+                error = error or f"import-derived caller has external reference(s): {cf}::{caller}"
             transitive, limitation = self._caller_bound(
                 cf, caller, callers, caller_escapes, visiting
             )
             if transitive is None:
-                return None, limitation
-            bound |= transitive
+                incomplete = True
+                error = error or limitation
+            else:
+                bound |= transitive
+        if error or incomplete:
+            return None, error
         return bound or None, None
 
     def _no_data_fallback(self, cf: str) -> set[str]:
@@ -599,6 +633,10 @@ class CoverageSelector:
         try:
             impacted_tests, no_data_funcs, caller_bounded_funcs, no_diff_files, decline = (
                 self._impacted_tests(residual_files, diffs, selection_diffs)
+            )
+        except _UnboundedTestReference as exc:
+            return CoverageResult(
+                ok=False, reason=f"unbounded test reference for external binding: {exc}"
             )
         except PytestDependencyError as exc:
             return CoverageResult(ok=False, reason=f"shared test infrastructure change: {exc}")

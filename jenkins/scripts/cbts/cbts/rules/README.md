@@ -22,7 +22,6 @@ for the overall CBTS architecture.
 | `agent_flow.py` | `AgentFlowRule` | `agentflowonly` | `agent-flow/**` (excl. docs and out-of-scope metadata) → the single `CPU-AgentFlow-UnitTest` stage; not test-db-driven |
 | `openengine.py` | `OpenEngineRule` | `openengineonly` | `tensorrt_llm/grpc/openengine/**` (excl. docs) → the `l0_cpu` block containing `unittest/grpc/openengine/` |
 | `docs.py` | `DocsRule` | `docsonly` | Outside noop paths: `docs/**` and verified Python docstring edits → `CPU-Build_Docs` plus documentation-related CPU tests; other `**/*.md` / `**/*.rst` → `CPU-Build_Docs` only |
-| `import_sanity.py` | `ImportSanityRule` | `importsanityonly` | Unresolved import effects keep package sanity and all eligible CPU tests. Mixed files retain runtime coverage. |
 | `out_of_scope.py` | `OutOfScopeRule` | `noop` / `testsonly` | Reviewed metadata paths, root issue-template, developer-assistant, and agent-skill (`skills/`) folders, `.gitignore` at any depth, conventional clang filenames under `cpp/`, verified static-check-only `pyproject.toml` edits, QA/dev lists, timing caches, microbenchmarks, and CBTS infrastructure |
 
 ## VendorRule
@@ -44,18 +43,8 @@ Each vendor needs at least
 one test-attributed row across its two scopes. Unknown patches, missing lock images,
 changes to the vendor key set, and ambiguous mappings leave metadata unclaimed.
 
-## ImportSanityRule
-
-The rule examines unclaimed package modules under `tensorrt_llm/` after the other rules run.
-It excludes test infrastructure, unreadable files, and repeated rename patches.
-An unsupported pure import edit can use `importsanityonly` without a touch DB.
-Supported imports and mixed edits remain in the coverage residual.
-Changes to signatures, defaults, decorators, and method bodies retain runtime tests.
-The selector keeps known consumers even if another reference has no reliable bound.
-
-Every coverage decision keeps all eligible CPU and package sanity tests.
-Ordinary shared fixtures retain direct hits. Changes reaching global pytest hooks require a full run.
-See [selection policy](../coverage/selection/SELECTION.md#4-import-and-definition-time-sanity-policy) for the limits of this analysis.
+A missing changed Python module requires the baseline pipeline, including a missing managed source.
+Tier 2 analyzes residual imports with runtime changes. See the [selection policy](../coverage/selection/SELECTION.md#4-import-and-definition-time-sanity-policy).
 
 ## PythonFormattingRule
 
@@ -568,7 +557,7 @@ Claims changes outside product-test selection, including reviewed metadata, issu
 templates, developer-assistant configuration, QA/dev lists, timing caches,
 microbenchmarks, and verified static-check-only pyproject edits. These contribute
 `scope=noop` without CPU stages. A noop contribution does not change another rule's CPU selection.
-Import sanity and coverage selection preserve all eligible CPU tests. Fallback uses the baseline pipeline.
+Coverage selection preserves all eligible CPU tests. Fallback uses the baseline pipeline.
 
 CBTS infrastructure changes contribute `scope=testsonly` with the registered
 `unittest/scripts` CPU suite, including CBTS regression tests. Missing CPU scripts

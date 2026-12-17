@@ -36,7 +36,7 @@ Precision comes down to which qualname a changed line lands on. The shared
 | A closure body | `outer.<locals>.inner` | also precise: recorded under its own qualname, same as any function |
 | A module-level statement | `<module>` | module body, executed once at import |
 | A class body outside a function | `ClassName` or `Outer.Inner` | runs at import |
-| A class body inside a function | the enclosing function and recorded method hits | A cached instance can reach a method without calling the factory again. |
+| A class body inside a function | the enclosing function | Changes to existing local class definitions require a full run. |
 | **A signature or decorator line** | **the enclosing scope and the function** | The selector compares each declaration in both images. |
 | A lambda or genexpr body | **the nearest enclosing named def** | `_collect_scopes` only discovers named `def`/`class` statements; changing a lambda in `def outer(): f = lambda: ...` lands on `outer` |
 
@@ -64,7 +64,7 @@ of:
 
 For mapped [vendor updates](../../rules/README.md#vendorrule), Tier 2 checks metadata paths for
 compatibility but does not pass them to Python analysis. It selects whole files from the
-DB across the old and new include sets. The selection includes files absent from the checkout.
+DB across the old and new include sets. A missing changed managed module requires a full run.
 Tier 2 also keeps registered tests that directly import a changed managed module.
 This includes imports before a test context exists. It does not trace arbitrary runtime imports or transitive dependencies.
 Other Python changes still use symbol analysis. A vendor without any test-attributed row
@@ -73,20 +73,19 @@ across both sets causes a full run.
 Python paths in `examples/`, `scripts/`, and other repository directories use the same
 coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test helpers.
 
-With a usable DB, a file with no test-attributed rows contributes no local runtime cases
-only if its repository-relative path matches the collection scope in
-[`coveragerc.template`](../collection/coveragerc.template). The decision lists these files
-in `zero_touch_files`. A missing row outside that scope cannot distinguish a used helper
-from an unused one, so the selector declines with `outside_collection`. The template
-describes the current collection policy and may differ from that of an older DB.
-For a missing path, the selector checks Git renames from the collection commit to HEAD.
-It keeps whole-file hits from the previous path and direct test imports of either path.
-A shallow checkout, missing metadata, or a low similarity score can prevent rename detection.
-Collection-time execution can also lack a named test context.
-Zero local cases describe the available records, not the absence of consumers.
-Independent import targets, package sanity and tests selected by other files or rules are
-retained. A missing function in a file with attributed rows still uses the configured
-no-data policy.
+A file without attributed rows can contribute zero local runtime cases within the collection scope.
+The selector checks the current [collector configuration](../collection/coveragerc.template).
+In CI, the patch check reads the include patterns at the DB revision.
+It also compares the DB and PR trees for Git renames in its temporary repository.
+It passes both results through `collection_paths` in `--coverage-db-meta`.
+A missing map, an incomplete configuration, or an excluded historical path prevents selection for files without rows.
+The CI checkout needs no additional history.
+
+The decision records paths without rows in `zero_touch_files` and detected moves in `coverage_previous_paths`.
+The selector retains previous whole-file hits and direct test imports of either path.
+It also keeps direct test imports of files without rows, even without a detected move.
+Low similarity can hide a rename. Dynamic imports and indirect collection dependencies can escape static analysis.
+A function without rows in a partially covered file still uses the configured no-data policy.
 
 A pytest session or collection hook can change the test inventory before a test context exists.
 If an edit reaches a global hook, CBTS declines coverage selection.
@@ -114,32 +113,31 @@ changed-scope checks below.
 
 ## 4. Import and definition-time sanity policy
 
-The import rule examines unclaimed Python modules under `tensorrt_llm/` after other rules run.
-It excludes test support directories, conftest files, and modules that import pytest in either source image.
-It skips unreadable files and repeated patches. These files remain eligible for normal coverage checks.
-For complete package deletions and paired rename patches, Tier 2 keeps whole-file hits and direct test importers.
-Missing source without evidence of a deletion or move still causes a full run.
+Tier 2 analyzes unclaimed package modules under `tensorrt_llm/`.
+The package sanity policy excludes test support directories, conftest files, and modules that import pytest in either image.
+A missing post-image or an unusable patch requires a full run. This includes deleted modules and missing rename sources.
+An unbounded module statement or class definition requires a full run, even with an independent runtime change.
+This protects GPU stages that package sanity and CPU tests cannot exercise.
+Mixed edits can add new functions to a literal export list or add private fields with constant defaults and simple annotations.
+They retain runtime hits and package sanity.
 
-For unresolved imports in ordinary `tests/test_common/` helpers, Tier 2 keeps whole-file hits and direct test importers.
-This requires both source images and excludes pytest code, conftest files, and package initializers.
+The selector compares every function declaration in both images, including repeated names.
+Signature, decorator, and body changes retain runtime hits. Moving code between methods keeps tests for both methods.
+For supported bindings, the selector combines import targets, local consumers, and registered unit and integration tests.
+An unresolved production reference can add package sanity without discarding known hits.
+Unregistered test references, test helpers, and conftest references to a changed binding require a full run.
 
-The selector compares all definitions in both source images, including repeated names.
-A signature, decorator, or function body change keeps the runtime tests for that function.
-Moving code between methods keeps tests for both methods.
-A local class edit keeps the enclosing factory and recorded method hits, including calls that use a cached class.
+For unresolved changes in ordinary `tests/test_common/` helpers, the selector keeps whole-file hits and follows static imports through other helpers.
+It keeps importing tests and declines if an importer defines a global pytest hook.
+This requires both source images and excludes pytest code, conftest files, and package initializers as changed helpers.
 
-Tier 1 can handle an unsupported pure import edit without a coverage DB.
-It keeps package sanity and all eligible `l0_cpu` tests.
-Supported imports and mixed runtime edits require the normal coverage checks.
-The selector combines known import targets, external test references, local consumers, and runtime hits.
-An unresolved reference cannot discard the other hits.
-The configured no-data policy still applies to unknown functions in partially covered files.
+Changing or removing an existing function-local class definition requires a full run.
+The same applies when the definition reads a changed binding. New local classes and docstring-only changes avoid this restriction.
+Compile-time code outside the class definition, including method bodies, can record only the first compilation.
 
 Every coverage decision sets `sanity_required=True`.
 Jenkins keeps all eligible PackageSanityCheck jobs, including jobs outside the static stage map.
 Other rules and coverage cannot narrow their shared `l0_sanity_check.yml` list.
-Pure import sanity does not require performance sanity.
-These suites check basic functionality and API contracts. A changed constant can affect GPU consumers even if sanity passes.
 
 ## 5. Full impact resolution
 
@@ -155,7 +153,7 @@ for each residual file:
        ├ supported module binding/declaration
        │    ├ unresolved reference → package sanity if eligible, otherwise decline
        │    └ local consumers → rows / local caller bound / no-data fallback
-       ├ other import-executed change → package sanity if eligible, otherwise decline
+       ├ unbounded module or class effect → decline
        ├ no attributed rows in file → no local runtime cases
        ├ has DB rows     → tests_touching_func(cf, q)       precise (includes closures, §2)
        └ no DB rows      → no_data_policy fallback (file by default)
@@ -204,8 +202,7 @@ covers, so it runs. `taint_rows` carries the kind, the reason and the process fo
 map by hand.
 
 The coverage tier excludes CPU families (`ALWAYS_RUN_STAGE_PREFIX`) from `instrumented`.
-This preserves all eligible CPU stages and their test blocks. Tier 1 import sanity also
-keeps the full `l0_cpu` list and its original splits when other rules select individual tests.
+This preserves all eligible CPU stages, test blocks, and original splits.
 
 ## 7. From test sets to a narrowed test-db
 

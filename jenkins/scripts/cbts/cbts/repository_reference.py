@@ -270,12 +270,17 @@ class RepositoryReferenceIndex:
     def test_importers(self, defining_paths: set[str]) -> set[str]:
         """Find direct test imports in one pass, including modules absent from the checkout."""
         targets = {_module_name(path)[0] for path in defining_paths}
+        targets.update(
+            name.removeprefix("tests.") for name in tuple(targets) if name.startswith("tests.")
+        )
         if not targets:
             return set()
         # A vendor update can change hundreds of modules. Parse each candidate only once.
         prefixes = {name.rpartition(".")[0] or name for name in targets}
         importers: set[str] = set()
-        for path in (self.repo_root / "tests").rglob("test_*.py"):
+        for path in (self.repo_root / "tests").rglob("*.py"):
+            if not path.name.startswith(("test_", "_test_")):
+                continue
             relative = path.relative_to(self.repo_root).as_posix()
             try:
                 source = path.read_text(encoding="utf-8")
