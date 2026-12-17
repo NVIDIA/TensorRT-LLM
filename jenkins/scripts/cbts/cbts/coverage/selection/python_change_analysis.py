@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import ast
+import copy
 import difflib
 import sys
 import textwrap
@@ -66,6 +67,7 @@ class PythonExecutionImpact:
     limitation: str = ""
     changed_signature: bool = False
     changed_import_effects: bool = False
+    forwards_cache_methods: bool = False
     changed_local_classes: set[str] = field(default_factory=set)
     local_class_loads: dict[str, set[str]] = field(default_factory=dict)
 
@@ -414,6 +416,129 @@ def _new_private_field(node: ast.stmt, old: ast.ClassDef, tree: ast.Module) -> b
     return _safe_annotation(node.annotation, loads, generics, modules)
 
 
+def _unique_binding(tree: ast.Module, name: str) -> ast.stmt | None:
+    bindings = [stmt for stmt in tree.body if name in _direct_scope_bindings([stmt])]
+    return bindings[0] if len(bindings) == 1 else None
+
+
+def _stdlib_cache(tree: ast.Module, func: ast.FunctionDef) -> bool:
+    """Verify a single functools cache decorator with literal options."""
+    if len(func.decorator_list) != 1:
+        return False
+    decorator = func.decorator_list[0]
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    if isinstance(target, ast.Attribute) and isinstance(target.value, ast.Name):
+        binding = _unique_binding(tree, target.value.id)
+        if not isinstance(binding, ast.Import) or [
+            a.name
+            for a in binding.names
+            if (a.asname or a.name.partition(".")[0]) == target.value.id
+        ] != ["functools"]:
+            return False
+        method = target.attr
+    elif isinstance(target, ast.Name):
+        binding = _unique_binding(tree, target.id)
+        imports = _import_from_bindings(binding) if binding is not None else None
+        if not imports or target.id not in imports:
+            return False
+        source = imports[target.id]
+        if source.module != "functools" or source.level:
+            return False
+        method = source.name
+    else:
+        return False
+    if binding is None or binding.lineno >= decorator.lineno:
+        return False
+    if not isinstance(decorator, ast.Call):
+        return method in {"cache", "lru_cache"}
+    return (
+        method == "lru_cache"
+        and len(decorator.args) <= 2
+        and all(isinstance(arg, ast.Constant) for arg in decorator.args)
+        and all(
+            k.arg in {"maxsize", "typed"} and isinstance(k.value, ast.Constant)
+            for k in decorator.keywords
+        )
+    )
+
+
+def _cache_forwarding(node: ast.stmt, before: ast.Module, after: ast.Module) -> bool:
+    """Check that a wrapper preserves a previously cached function's management method."""
+    if not isinstance(node, ast.Assign) or len(node.targets) != 1:
+        return False
+    left, right = node.targets[0], node.value
+    if not (
+        isinstance(left, ast.Attribute)
+        and isinstance(left.value, ast.Name)
+        and isinstance(right, ast.Attribute)
+        and isinstance(right.value, ast.Name)
+        and left.attr == right.attr
+        and left.attr in {"cache_clear", "cache_info", "cache_parameters"}
+    ):
+        return False
+    name, delegate = left.value.id, right.value.id
+    old = _unique_binding(before, name)
+    wrapper = _unique_binding(after, name)
+    cached = _unique_binding(after, delegate)
+    if not (
+        isinstance(old, ast.FunctionDef)
+        and isinstance(wrapper, ast.FunctionDef)
+        and isinstance(cached, ast.FunctionDef)
+        and max(wrapper.lineno, cached.lineno) < node.lineno
+        and not wrapper.decorator_list
+        and _same_ast(wrapper.args, old.args)
+        and _same_ast(wrapper.returns, old.returns)
+        and _same_ast(cached.returns, old.returns)
+        and not getattr(cached, "type_params", ())
+        and not getattr(wrapper, "type_params", ())
+        and _stdlib_cache(before, old)
+        and _stdlib_cache(after, cached)
+        and _same_ast(old.decorator_list[0], cached.decorator_list[0])
+    ):
+        return False
+    # The decorator is verified separately. Check the new signature for import effects.
+    signature = copy.copy(cached)
+    signature.decorator_list = []
+    loads, generics, modules = _trusted_annotation_bindings(after, cached.lineno)
+    if not _safe_added_function(
+        signature,
+        future_annotations=False,
+        annotation_load_names=loads,
+        annotation_generic_names=generics,
+        annotation_modules=modules,
+        trusted_decorators=set(),
+    ):
+        return False
+    body = wrapper.body[1:] if ast.get_docstring(wrapper) is not None else wrapper.body
+    if not (
+        len(body) == 1
+        and isinstance(body[0], ast.Return)
+        and isinstance(body[0].value, ast.Call)
+        and isinstance(body[0].value.func, ast.Name)
+        and body[0].value.func.id == delegate
+    ):
+        return False
+    if any(
+        (isinstance(n, ast.arg) and n.arg == delegate) or isinstance(n, ast.NamedExpr)
+        for n in ast.walk(wrapper)
+    ):
+        return False
+    decorator = cached.decorator_list[0]
+    target = decorator.func if isinstance(decorator, ast.Call) else decorator
+    for tree in (before, after):
+        changes = _AnnotationScopeChanges()
+        for stmt in tree.body:
+            if stmt is not node:
+                changes.visit(stmt)
+        if "*" in changes.names or changes.attributes & {
+            f"{name}.{left.attr}",
+            f"{delegate}.{left.attr}",
+            ast.unparse(target),
+        }:
+            return False
+    return True
+
+
 def _import_effects(
     tree: ast.Module, previous: ast.Module | None = None, *, added_exports: bool = False
 ) -> list[str]:
@@ -509,6 +634,9 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
                 )
                 target.add(qualname)
 
+    # Inspect the wrapper before the declaration comparison removes function bodies.
+    forwards = [node for node in trees[1].body if _cache_forwarding(node, *trees)]
+
     # Diff alignment can match a block that moved between two methods.
     # Compare bodies independently of headers and line positions.
     (old, old_classes, old_loads), (new, new_classes, _) = [
@@ -537,11 +665,14 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
     }
     result.local_class_loads = old_loads
     if result.import_qualnames and result.runtime_qualnames:
+        if forwards:
+            trees[1].body = [node for node in trees[1].body if node not in forwards]
         added_exports = _added_exports(*trees)
         after = _import_effects(trees[1], trees[0], added_exports=added_exports)
         result.changed_import_effects = after != _import_effects(
             trees[0], added_exports=added_exports
         )
+        result.forwards_cache_methods = bool(forwards) and not result.changed_import_effects
     return result
 
 
