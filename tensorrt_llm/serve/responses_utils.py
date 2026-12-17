@@ -9,7 +9,7 @@ import time
 import uuid
 # yapf: disable
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 from copy import copy
 from dataclasses import dataclass
 from typing import (Any, Callable, List, Literal, Optional, OrderedDict, Tuple,
@@ -3408,25 +3408,58 @@ def stream_error_event(cause: str, detail: str,
     ]
 
 
-async def note_stream_termination(
+class _NoteStreamTermination:
+    """Pass a stream through, report producer failures, and propagate aclose()."""
+
+    def __init__(
+        self,
+        stream: AsyncGenerator[Any, None],
+        on_termination: Callable[[str, str], None],
+    ) -> None:
+        self._stream = stream
+        self._on_termination = on_termination
+        self._closed = False
+
+    def __aiter__(self) -> "_NoteStreamTermination":
+        return self
+
+    async def __anext__(self) -> Any:
+        if self._closed:
+            raise StopAsyncIteration
+        try:
+            return await self._stream.__anext__()
+        except StopAsyncIteration:
+            await self.aclose()
+            raise
+        except Exception as exc:
+            cause = classify_stream_termination(exc)
+            self._on_termination(cause, describe_stream_termination(exc, cause))
+            await self.aclose()
+            raise
+
+    async def aclose(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        close = getattr(self._stream, "aclose", None)
+        if close is not None:
+            await close()
+
+
+def note_stream_termination(
     stream: AsyncGenerator[Any, None],
     on_termination: Callable[[str, str], None],
-) -> AsyncGenerator[Any, None]:
+) -> AsyncIterator[Any]:
     """Pass a stream through and report why it failed, if it does.
 
     ``on_termination(cause, detail)`` is called once with the classified cause
     (``classify_stream_termination``) when the producer raises; the exception
     is re-raised unchanged and nothing is added to the stream. A client hangup
     (CancelledError or GeneratorExit) is not a producer failure and is not
-    reported.
+    reported. Closing the returned iterator always closes ``stream`` as well,
+    even if iteration has not started.
     """
-    try:
-        async for chunk in stream:
-            yield chunk
-    except Exception as exc:
-        cause = classify_stream_termination(exc)
-        on_termination(cause, describe_stream_termination(exc, cause))
-        raise
+    return _NoteStreamTermination(stream, on_termination)
 
 
 async def guard_responses_stream(

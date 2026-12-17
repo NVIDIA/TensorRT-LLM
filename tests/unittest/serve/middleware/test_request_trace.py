@@ -19,14 +19,18 @@ ASGI level for endings a TestClient cannot produce (mid-stream send failure, cli
 disconnect, cancelled task).
 """
 
+import array
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import os
+import sys
 import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import msgspec
 import pytest
@@ -50,6 +54,7 @@ from tensorrt_llm.serve.middleware.request_trace import (
     RequestTraceWriter,
     classify_ending,
     load_identity_plugin,
+    prompt_token_digest,
     redact_headers,
     sanitize_session_key,
     summarize_reply,
@@ -1179,3 +1184,64 @@ def test_a_failure_in_recording_costs_the_line_not_the_request(
         == 1
     )
     assert trace._failures == 3
+
+
+@pytest.mark.parametrize("bad_type", [[], {"k": "v"}, 123])
+def test_non_string_disagg_request_type_still_records_request(tmp_path, bad_type):
+    trace = make_trace(tmp_path)
+    app = traced_app(trace)
+
+    @app.post(CHAT)
+    async def chat(request: Request):
+        return {"ok": True}
+
+    body = {"model": "m", "disaggregated_params": {"request_type": bad_type}}
+    with TestClient(app) as client:
+        assert client.post(CHAT, json=body).status_code == 200
+    (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert req["body"] == body
+    assert resp["status"] == "completed"
+
+
+@pytest.mark.parametrize(
+    "secret_msg",
+    [
+        "handoff failed: TRTLLM_SH1 secret payload",
+        "bad encoded_opaque_state=abc123",
+        f"prefix {base64.b64encode(b'\x00TRTLLM_SH1\x00').decode('ascii')}xyz",
+    ],
+)
+def test_response_error_redacts_opaque_state_markers(tmp_path, secret_msg):
+    trace = make_trace(tmp_path)
+    app = traced_app(trace)
+
+    @app.post(CHAT)
+    async def chat(request: Request):
+        raise RuntimeError(secret_msg)
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        client.post(CHAT, json={"model": "m"})
+    (resp,) = lines(tmp_path, "responses")
+    assert resp["status"] == "error"
+    assert resp["error"] == "RuntimeError: [REDACTED]"
+    assert "TRTLLM_SH1" not in resp["error"] and "opaque_state" not in resp["error"]
+
+
+def test_prompt_token_digest_accepts_int32_buffer_without_iterating():
+    ids = [11, 22, 33, 44]
+    raw = array.array("i", ids)
+    if sys.byteorder != "little":
+        raw.byteswap()
+    raw_bytes = raw.tobytes()
+
+    class _LazyInt32Buf:
+        dtype = SimpleNamespace(kind="i", itemsize=4, byteorder="<")
+        ndim = 1
+
+        def tobytes(self) -> bytes:
+            return raw_bytes
+
+        def __iter__(self):
+            raise AssertionError("buffer should not be iterated")
+
+    assert prompt_token_digest(_LazyInt32Buf()) == prompt_token_digest(ids)

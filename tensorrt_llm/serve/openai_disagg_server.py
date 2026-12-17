@@ -139,6 +139,24 @@ class _ClientDisconnected(Exception):
     """The client closed its connection before the response started."""
 
 
+def _ctx_request_id_from_response(response: Any) -> Optional[int]:
+    """Extract ctx_request_id from a context worker's reply (Responses or chat/completions)."""
+    params = getattr(response, "disaggregated_params", None)
+    if params is not None:
+        ctx_id = getattr(params, "ctx_request_id", None)
+        if ctx_id is not None:
+            return ctx_id
+    choices = getattr(response, "choices", None)
+    if choices:
+        for choice in choices:
+            c_params = getattr(choice, "disaggregated_params", None)
+            if c_params is not None:
+                ctx_id = getattr(c_params, "ctx_request_id", None)
+                if ctx_id is not None:
+                    return ctx_id
+    return None
+
+
 class RawRequestResponseHooks(ResponseHooks):
     def __init__(self, raw_req: Request, queue_latency_metric,
                  collect_perf_metrics: bool):
@@ -201,7 +219,9 @@ class RawRequestResponseHooks(ResponseHooks):
         # never hands them to the client. The trace digests them on its
         # writer's thread; only the digest reaches the line.
         try:
-            self.trace_facts.note_disaggregated(ctx_server=ctx_server)
+            self.trace_facts.note_disaggregated(
+                ctx_server=ctx_server,
+                ctx_request_id=_ctx_request_id_from_response(response))
             self.trace_facts.set_context_prompt_tokens(
                 getattr(response, "prompt_token_ids", None),
                 b64=getattr(response, "prompt_token_ids_b64", None))

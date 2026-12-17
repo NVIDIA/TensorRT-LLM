@@ -50,8 +50,8 @@ from tensorrt_llm.serve.middleware.request_trace import (
     RequestTraceWriter,
     prompt_token_digest,
 )
-from tensorrt_llm.serve.openai_disagg_server import RawRequestResponseHooks
-from tensorrt_llm.serve.openai_server import _trace_facts
+from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer, RawRequestResponseHooks
+from tensorrt_llm.serve.openai_server import _note_engine_request, _trace_facts
 from tensorrt_llm.serve.responses_utils import (
     STREAM_TERMINATION_INTERNAL_ERROR,
     STREAM_TERMINATION_UPSTREAM_ERROR,
@@ -350,6 +350,79 @@ async def test_note_stream_termination_classifications(exc, expected_reports):
 
 
 @pytest.mark.asyncio
+async def test_note_stream_termination_propagates_aclose():
+    # 1. Closing before first iteration still closes the underlying generator.
+    closed_unstarted = []
+
+    async def unstarted_source():
+        try:
+            yield b"a"
+        finally:
+            closed_unstarted.append(True)
+
+    src = unstarted_source()
+    # Prime src so its finally block is armed before wrapping (like _yield_from_queue).
+    assert await src.__anext__() == b"a"
+    wrapped = note_stream_termination(src, lambda c, d: None)
+    await wrapped.aclose()
+    assert closed_unstarted == [True]
+
+    # 2. Closing a _start_stream relay after the first chunk closes the producer deterministically.
+    closed_started = []
+
+    async def started_source():
+        try:
+            yield b"first"
+            yield b"second"
+        finally:
+            closed_started.append(True)
+
+    class _IdleRequest:
+        async def receive(self):
+            await asyncio.Event().wait()
+
+    wrapped2 = note_stream_termination(started_source(), lambda c, d: None)
+    relay = await OpenAIDisaggServer._start_stream(wrapped2, _IdleRequest())
+    await relay.aclose()
+    assert closed_started == [True]
+
+
+def test_note_engine_request_uses_lazy_int32_buffer_without_materializing_list():
+    ids = [101, 102, 103]
+    raw = int32le(ids)
+
+    class _LazyBuf:
+        dtype = SimpleNamespace(kind="i", itemsize=4, byteorder="<")
+        ndim = 1
+
+        def tobytes(self) -> bytes:
+            return raw
+
+    class _LazyGenReq:
+        def __init__(self):
+            self._prompt_token_ids_i32 = _LazyBuf()
+            self._prompt_token_ids = None
+            self._prompt_trimmed_prefix = 0
+
+    class _LazyPromise:
+        request_id = 42
+
+        def __init__(self):
+            self._generation_request = _LazyGenReq()
+
+        @property
+        def prompt_token_ids(self):
+            raise AssertionError("event loop must not materialize prompt_token_ids list")
+
+    facts = RequestTraceFacts()
+    _note_engine_request(facts, _LazyPromise(), "fake-model")
+    fields = facts.as_fields()
+    assert fields["engine_requests"] == [
+        {"request_id": 42, "prompt_tokens": prompt_token_digest(ids)}
+    ]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fail", [False, True], ids=["completed", "failed"])
 async def test_guard_responses_stream_reporting(fail):
     reports = []
@@ -460,6 +533,33 @@ def test_disaggregated_hooks_record_facts_and_noop_without_trace():
     assert facts2.as_fields()["disaggregated"]["prompt_tokens"] == prompt_token_digest([1, 2])
     hooks2.on_resp_done("", SimpleNamespace(), None)
     assert "gen_server" not in facts2.as_fields()["disaggregated"]
+
+    # Context-first lifecycle without client disaggregated_params: ctx_request_id comes from
+    # the context worker's reply (chat/completions choice or Responses top-level) and updates
+    # on context retry.
+    facts_ctx = RequestTraceFacts()
+    hooks_ctx = _hooks(facts_ctx)
+    hooks_ctx.on_req_begin(SimpleNamespace(disaggregated_params=None))
+    hooks_ctx.on_disagg_request_id(77)
+    hooks_ctx.on_ctx_resp(
+        "ctx-1",
+        SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            prompt_token_ids_b64=None,
+            choices=[SimpleNamespace(disaggregated_params=SimpleNamespace(ctx_request_id=101))],
+        ),
+    )
+    assert facts_ctx.as_fields()["disaggregated"]["ctx_request_id"] == 101
+    hooks_ctx.on_ctx_resp(
+        "ctx-2",
+        SimpleNamespace(
+            prompt_token_ids=[1, 2],
+            prompt_token_ids_b64=None,
+            disaggregated_params=SimpleNamespace(ctx_request_id=202),
+        ),
+    )
+    assert facts_ctx.as_fields()["disaggregated"]["ctx_request_id"] == 202
+    assert facts_ctx.as_fields()["disaggregated"]["ctx_server"] == "ctx-2"
 
     # Untraced request: hooks are a safe no-op
     hooks_off = _hooks(None)

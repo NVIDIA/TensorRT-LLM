@@ -271,16 +271,37 @@ def _trace_facts(raw_request: Optional[Request]):
     return getattr(raw_request.state, "request_trace", None)
 
 
+def _prompt_token_source(promise: Any) -> Any:
+    """Return prompt tokens without forcing a lazy int32 buffer into a Python list."""
+    gen_req = getattr(promise, "_generation_request", None)
+    if gen_req is None:
+        gen_res = getattr(promise, "_generation_result", None)
+        gen_req = getattr(gen_res, "_generation_request", None)
+    if gen_req is not None:
+        req_dict = getattr(gen_req, "__dict__", None)
+        if isinstance(req_dict, dict):
+            if getattr(gen_req, "_prompt_trimmed_prefix", 0):
+                return None
+            buf = req_dict.get("_prompt_token_ids_i32")
+            if buf is not None:
+                return buf
+            ptids = req_dict.get("_prompt_token_ids")
+            if ptids is not None:
+                return ptids
+    return getattr(promise, "prompt_token_ids", None)
+
+
 def _note_engine_request(facts, promise, served_model: str) -> None:
     """Record the engine request behind a reply and the prompt it was given.
 
-    The promise's prompt token ids are held by reference and digested on the
-    trace writer's thread. A failure here costs the facts, never the reply.
+    The promise's prompt token ids (or lazy int32 buffer) are held by reference
+    and digested on the trace writer's thread. A failure here costs the facts,
+    never the reply.
     """
     try:
         facts.served_model = served_model
         facts.add_engine_request(promise.request_id,
-                                 getattr(promise, "prompt_token_ids", None))
+                                 _prompt_token_source(promise))
     except Exception as error:  # noqa: BLE001 - a trace must not break serving
         logger.warning(
             f"Request trace: cannot record the engine request: {error}")

@@ -48,6 +48,7 @@ import json
 import re
 import sys
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -164,7 +165,36 @@ def _utc_now() -> str:
 # -- facts only a handler knows -------------------------------------------------------
 
 
-def _int32le_bytes(ids: Iterable[int]) -> bytes:
+_SIGNED_HANDOFF_B64_PREFIX = base64.b64encode(b"\x00TRTLLM_SH1\x00").decode("ascii")
+_OPAQUE_STATE_FALLBACK_MARKERS = (_SIGNED_HANDOFF_B64_PREFIX, "TRTLLM_SH1", "opaque_state")
+
+
+def _sanitize_error_text(text: str) -> str:
+    """Redact opaque-state / SignedHandoff secrets before writing exception text."""
+    try:
+        from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+    except ImportError:
+        if any(marker in text for marker in _OPAQUE_STATE_FALLBACK_MARKERS):
+            return "[REDACTED]"
+        return text
+    return sanitize_opaque_state_text(text)
+
+
+def _int32le_bytes(ids: Any) -> bytes:
+    dtype = getattr(ids, "dtype", None)
+    tobytes = getattr(ids, "tobytes", None)
+    if (
+        dtype is not None
+        and getattr(dtype, "kind", None) == "i"
+        and getattr(dtype, "itemsize", None) == 4
+        and callable(tobytes)
+    ):
+        if getattr(ids, "ndim", 1) != 1:
+            raise ValueError("prompt token id buffer must be 1D")
+        byteorder = getattr(dtype, "byteorder", "=")
+        if byteorder == ">" or (byteorder in ("=", "|") and sys.byteorder != "little"):
+            return ids.byteswap().tobytes()
+        return tobytes()
     buffer = array.array("i", ids)
     if buffer.itemsize != 4:  # pragma: no cover - no supported platform
         buffer = array.array("l", ids)
@@ -365,7 +395,8 @@ def is_internal_disaggregated_hop(body: Any) -> bool:
     params = body.get("disaggregated_params")
     if not isinstance(params, dict):
         return False
-    return params.get("request_type") in _INTERNAL_DISAGG_REQUEST_TYPES
+    request_type = params.get("request_type")
+    return isinstance(request_type, str) and request_type in _INTERNAL_DISAGG_REQUEST_TYPES
 
 
 def decode_request_body(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, Optional[str]]:
@@ -999,7 +1030,7 @@ class RequestTrace:
         if disconnected:
             record["disconnected"] = True
         if error is not None:
-            record["error"] = f"{type(error).__name__}: {error}"
+            record["error"] = f"{type(error).__name__}: {_sanitize_error_text(str(error))}"
         if headers is not None or facts is not None:
             record[_DEFERRED_FIELDS] = functools.partial(
                 _response_fields, trace_id, route, headers, chunks, facts
@@ -1184,11 +1215,11 @@ class RequestTraceMiddleware:
             await self.app(scope, receive, send)
             return
         traced = _TracedRequest(self._trace, scope)
-        replay: list[Message] = []
+        replay: deque[Message] = deque()
 
         async def receive_traced() -> Message:
             if replay:
-                return replay.pop(0)
+                return replay.popleft()
             message = await receive()
             traced.on_received(message)
             return message
