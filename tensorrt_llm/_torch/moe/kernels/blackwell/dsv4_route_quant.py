@@ -47,8 +47,7 @@ ROUTING_TABLE_TILES = (8, 16, 32)
 # Bucket rows past the tokens that one CTA clears when the launch writes into a launch bucket.
 TAIL_ROWS_PER_CTA = 32
 
-# A token's CTA scores its experts with every warp only for a bank of at least 256 experts and up to
-# 1280 tokens (b320 x 4), where it shortens the launch; otherwise one warp per token costs less.
+# Default limits for scoring a token with every warp in its CTA.
 CTA_SCORING_MIN_EXPERTS = 256
 CTA_SCORING_MAX_TOKENS = 1280
 
@@ -1378,10 +1377,6 @@ def dsv4_route_nvfp4_quant(
     ``mxfp8`` = (E4M3 rows [>= tokens, hidden], UE8M0 scales in 128x4 atoms) also gets each token as
     MXFP8, exactly as ``mxfp8_quantize_megamoe`` writes it.
 
-    ``native_sm103`` enables eligible table-less native launches, including high-M V4 at 1281–1536
-    rows with E=384, H=5120 and top-k 6. Dense logits support optional MXFP8 output. Two Split-K
-    partials use V4 only for NVFP4 alone.
-
     ``router_logits`` may be ``RouterLogitPartials`` (the launch routes on their sum,
     s = 0 .. S-1, bitwise to ``routing.apply``) or ``DeferredRouterGemm`` (on SM103 for supported
     shapes, the router GEMM, approximate sqrt-softplus top-k routing, and bitwise ``fp4_quantize``
@@ -1469,6 +1464,12 @@ def dsv4_route_nvfp4_quant(
         else None
     )
     routing_tiles = routing_tiles if with_routing_tables else ()
+    # Dense DeepSeek-V4.1 Flash RouteQuant on SM103 benefits from CTA scoring even at large M.
+    # Use the same specialization for eager fallback warmup and graph capture.
+    cta_scoring = _cta_scoring(num_tokens, num_experts) or (
+        (num_experts, hidden_size, top_k, splits) == (384, 5120, 6, 1)
+        and _cuda_sm_version(device) == 103
+    )
     if deferred_router is not None:
         from .dsv4_fused_router_quant import _is_stream_capturing, fused_router_gemm_quant_route
 
@@ -1521,7 +1522,7 @@ def dsv4_route_nvfp4_quant(
                     pdl=bool(TRTLLM_ENABLE_PDL)
                     and not with_routing_tables
                     and _cuda_sm_version(device) == 103,
-                    cta_scoring=_cta_scoring(num_tokens, num_experts),
+                    cta_scoring=cta_scoring,
                     splits=splits,
                     dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
                     drop_rows=live_row_word is not None,
@@ -1557,38 +1558,11 @@ def dsv4_route_nvfp4_quant(
     ):
         return ids, weights, x_fp4.view(torch.uint8), x_sf, tables
     if num_tokens > 0:
-        # CuTe's CTA-wide scoring wins at M=1280 for both dense and split logits.
-        # Use V4 above that boundary, where CuTe switches to one scoring warp per token.
-        split_stride = logits.stride(0) if logits.ndim == 3 else 0
-        row_stride = logits.stride(-2)
-        high_sm103 = (
-            native_sm103
-            and CTA_SCORING_MAX_TOKENS < num_tokens <= 1536
-            and (num_experts, hidden_size, top_k) == (384, 5120, 6)
-            and (splits == 1 or (splits == 2 and mxfp8 is None))
-            and logits.stride(-1) == 1
-            and split_stride % 4 == row_stride % 4 == 0
-            and logits.data_ptr() % 16 == 0
-            and selection_bias.data_ptr() % 16 == 0
-            and (
-                mxfp8 is None
-                or (
-                    mxfp8[0].dtype == torch.float8_e4m3fn
-                    and mxfp8[0].data_ptr() % 16 == 0
-                    and mxfp8[1].is_contiguous()
-                    and mxfp8[1].element_size() == 1
-                    and mxfp8[1].data_ptr() % 4 == 0
-                )
-            )
-            and all(t.is_contiguous() for t in (weights, x_fp4, x_sf))
-            and (
-                staged_ids is None or (staged_ids.is_contiguous() and staged_ids.shape[1] == top_k)
-            )
-            and (slot_of_expert is None or slot_of_expert.is_contiguous())
-        )
         if (
-            (high_sm103 or (native_sm103 and mxfp8 is None and num_tokens <= 256))
+            native_sm103
             and not with_routing_tables
+            and mxfp8 is None
+            and num_tokens <= 256
             and splits in (1, 2, 4, 8, 10)
             and 32 <= num_experts <= 1024
             and num_experts % 32 == 0
@@ -1604,6 +1578,8 @@ def dsv4_route_nvfp4_quant(
             )
 
             if sm103_lowm_moe_supported(device):
+                split_stride = logits.stride(0) if splits > 1 else 0
+                row_stride = logits.stride(1) if splits > 1 else logits.stride(0)
                 if (
                     logits.dtype == torch.float32
                     and logits.stride(-1) == 1
@@ -1639,9 +1615,6 @@ def dsv4_route_nvfp4_quant(
                         float(routed_scaling_factor),
                         bool(replicas),
                         bool(TRTLLM_ENABLE_PDL),
-                        high_sm103,
-                        mxfp8[0] if mxfp8 is not None else None,
-                        mxfp8[1] if mxfp8 is not None else None,
                     )
                     if staged is not None:
                         rows = slice(0, num_tokens)
@@ -1670,7 +1643,7 @@ def dsv4_route_nvfp4_quant(
             pdl=bool(TRTLLM_ENABLE_PDL)
             and not with_routing_tables
             and _cuda_sm_version(device) == 103,
-            cta_scoring=_cta_scoring(num_tokens, num_experts),
+            cta_scoring=cta_scoring,
             splits=splits,
             dynamic_ep=tuple(dynamic_ep) if dynamic_ep else (0, 0),
             drop_rows=live_row_word is not None,

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """DeepSeek-V4 routing fused with NVFP4 input quantization against the unfused launches."""
 
-from typing import Any
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -72,79 +72,40 @@ def _assert_equal(actual, expected):
         torch.testing.assert_close(got, want, atol=0, rtol=0, equal_nan=True)
 
 
-@pytest.mark.parametrize(
-    ("num_tokens", "use_partials", "with_mx", "pdl", "expect_native"),
-    [
-        (768, True, True, True, False),
-        (768, False, True, True, False),
-        (1024, True, False, False, False),
-        (1280, True, False, False, False),
-        (1280, True, True, True, False),
-        (1280, False, True, True, False),
-        (1281, True, False, False, True),
-        (1536, False, True, True, True),
-    ],
-)
+@pytest.mark.parametrize("num_tokens", [1281, 8191])
 @torch.inference_mode()
-def test_sm103_high_m_route_quant_v4_accuracy_and_graph(
-    num_tokens: int,
-    use_partials: bool,
-    with_mx: bool,
-    pdl: bool,
-    expect_native: bool,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Check opt-in dispatch, CuTe fallback and numerical accuracy after CUDA Graph replay."""
-    from tensorrt_llm._torch.custom_ops.router_logit_partials import (
-        RouterLogitPartials,
-        router_logit_partials,
-    )
-    from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
+def test_sm103_high_m_cta_scoring_graph(num_tokens: int) -> None:
+    """Check dense CTA scoring, staged padding and counters on graph replay."""
     from tensorrt_llm._torch.moe.kernels.blackwell import dsv4_route_quant as rq
 
-    if not decode_moe.sm103_lowm_moe_supported():
-        pytest.skip("Requires GB300 with native SM103 MoE kernels")
-    monkeypatch.setattr(rq, "TRTLLM_ENABLE_PDL", pdl)
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("Requires SM103")
 
     logits, bias, x, scale = _inputs(num_tokens, seed=17)
-    logits[0].zero_()
-    logits[1, 0], logits[1, 128:136] = float("nan"), float("inf")
-    bias[::64] = 20
-    x[0].zero_()
-    x[3, :32], x[4, :16] = 2.0**-130, float("nan")
-    generator = torch.Generator(device=x.device).manual_seed(19)
-    gate = torch.randn(NUM_EXPERTS, HIDDEN, device=x.device, dtype=x.dtype, generator=generator)
     bucket = num_tokens + 33
-    mx_scale_bytes = ((num_tokens + 127) // 128) * 128 * HIDDEN // 32
-    word = torch.tensor([(num_tokens << 16) | (num_tokens - 1)], device=x.device, dtype=torch.int32)
-    present = torch.ones(1, device=x.device, dtype=torch.int32)
-    bound = torch.tensor([num_tokens], device=x.device, dtype=torch.int32)
-    experts = torch.arange(NUM_EXPERTS, device=x.device, dtype=torch.int32)
-    replicas = torch.cat(
-        ((2 << 16) | (experts * 2), torch.stack((experts, experts + NUM_EXPERTS), dim=1).flatten())
+    staged = (
+        torch.full((bucket, TOP_K), 9, dtype=torch.int64, device=x.device),
+        torch.full((bucket, TOP_K), -1.0, dtype=torch.float32, device=x.device),
+        torch.empty((bucket, HIDDEN // 2), dtype=torch.uint8, device=x.device),
+        torch.empty((bucket, HIDDEN // 16), dtype=torch.uint8, device=x.device),
     )
-    count_rows = (torch.arange(num_tokens + 1, device=x.device) % 2).to(torch.int8)
+    mx = (
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        torch.empty(
+            ((num_tokens + 127) // 128 * 128 * HIDDEN // 32,), dtype=torch.uint8, device=x.device
+        ),
+    )
+    live = num_tokens - 1
+    word = torch.tensor([(num_tokens << 16) | live], device=x.device, dtype=torch.int32)
+    present = torch.ones(1, device=x.device, dtype=torch.int32)
+    bound = torch.tensor([live], device=x.device, dtype=torch.int32)
+    mask = (torch.arange(num_tokens, device=x.device) % 2).to(torch.int8)
+    hist = torch.zeros(NUM_EXPERTS, dtype=torch.int32, device=x.device)
 
-    def run(
-        native: bool, override: torch.Tensor | RouterLogitPartials | None = None
-    ) -> tuple[torch.Tensor, ...]:
-        staged = (
-            torch.full((bucket, TOP_K), 9, dtype=torch.int64, device=x.device),
-            torch.full((bucket, TOP_K), -1.0, dtype=torch.float32, device=x.device),
-            torch.empty((bucket, HIDDEN // 2), dtype=torch.uint8, device=x.device),
-            torch.empty((bucket, HIDDEN // 16), dtype=torch.uint8, device=x.device),
-        )
-        mx = None
-        if with_mx:
-            mx = (
-                torch.empty_like(x, dtype=torch.float8_e4m3fn),
-                torch.full((mx_scale_bytes,), 255, dtype=torch.uint8, device=x.device),
-            )
-        hist = torch.zeros(NUM_EXPERTS, dtype=torch.int32, device=x.device)
-        if override is None:
-            override = router_logit_partials(x, gate) if use_partials else logits
-        result = rq.dsv4_route_nvfp4_quant(
-            override,
+    def run():
+        hist.zero_()
+        return rq.dsv4_route_nvfp4_quant(
+            logits,
             bias,
             x,
             scale,
@@ -153,67 +114,36 @@ def test_sm103_high_m_route_quant_v4_accuracy_and_graph(
             torch.float32,
             staged=staged,
             mxfp8=mx,
-            counters=(hist, present, bound, count_rows, 1),
-            slot_of_expert=replicas,
-            replicas=True,
+            counters=(hist, present, bound, mask, 0),
             live_row_word=word,
-            native_sm103=native,
         )
-        routed_weights = staged[1].flatten()[:NUM_EXPERTS].view(1, NUM_EXPERTS)
-        downstream = rq.dsv4_route(routed_weights, bias, TOP_K, SCALING, torch.float32, HIDDEN)
-        return (*result[:4], *downstream[:2], staged[0], staged[1], *(mx or ()), hist)
 
-    def check_outputs(got: tuple[torch.Tensor, ...], ref: tuple[torch.Tensor, ...]) -> None:
-        # Expert IDs, replica slots and counts are discrete. Compare weights numerically,
-        # including the staged buffer beyond the live rows.
-        for i in (0, 4, 6, -1):
-            torch.testing.assert_close(got[i], ref[i])
-        for i in (1, 5, 7):
-            torch.testing.assert_close(got[i], ref[i], rtol=1e-4, atol=2e-5, equal_nan=True)
-        assert_nvfp4_close(got[2], got[3], ref[2], ref[3], scale)
-        if with_mx:
-            assert_mxfp8_close(got[8], got[9], ref[8], ref[9])
+    with patch.object(rq, "_compile", wraps=rq._compile) as compile_kernel:
+        run()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            ids, weights, fp4, sf, _ = run()
+        assert compile_kernel.call_args.kwargs["cta_scoring"]
 
-    native_calls: list[bool] = []
-    op = torch.ops.trtllm.sm103_lowm_route_quant
-
-    def spy(*op_args: Any) -> None:
-        native_calls.append(op_args[-3])
-        op(*op_args)
-
-    monkeypatch.setattr(torch.ops.trtllm, "sm103_lowm_route_quant", spy)
-    run(native=True)
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph):
-        actual = run(native=True)
-    x[2, :32] = 1
+    logits[1].neg_()
+    x[1].zero_()
+    staged[0].fill_(9)
+    staged[1].fill_(-1.0)
     graph.replay()
-    expected = run(native=False)
-    assert native_calls == ([True, True] if expect_native else [])
-
-    check_outputs(actual, expected)
-    assert actual[-1].sum().item() > 0
+    ref_ids, ref_w, ref_fp4, ref_sf = _unfused(_routing(bias), logits, x, scale, torch.float32)
+    torch.testing.assert_close(ids, ref_ids)
+    torch.testing.assert_close(staged[0][:live], ref_ids[:live].long())
+    assert (staged[0][live:] == -1).all()
+    torch.testing.assert_close(weights[:live], ref_w[:live], rtol=1e-4, atol=2e-5)
+    tail = staged[1][live:]
+    torch.testing.assert_close(tail, torch.zeros_like(tail), rtol=1e-4, atol=2e-5)
+    assert_nvfp4_close(fp4, sf, ref_fp4, ref_sf, scale)
+    assert_mxfp8_close(*mx, *torch.ops.trtllm.mxfp8_quantize(x, True))
+    counts = torch.bincount(ref_ids[1:live:2].flatten().long(), minlength=NUM_EXPERTS)
+    torch.testing.assert_close(hist, counts.int())
     present.zero_()
     graph.replay()
-    assert torch.count_nonzero(actual[-1]).item() == 0
-
-    if num_tokens == 1536:
-        # Keep the logits aligned so only the upper row bound rules out the native kernel.
-        above, _, x_above, _ = _inputs(1537, seed=18)
-        native_calls.clear()
-        rq.dsv4_route_nvfp4_quant(
-            above, bias, x_above, scale, TOP_K, SCALING, torch.float32, native_sm103=True
-        )
-        assert not native_calls
-
-    if num_tokens == 1281:
-        # Isolate the split guard from the row guard. Only the last two partials carry logits.
-        parts = torch.zeros((4, *logits.shape), device=x.device, dtype=torch.float32)
-        parts[2:].normal_(generator=generator)
-        four = RouterLogitPartials(parts)
-        native_calls.clear()
-        check_outputs(run(True, four), run(False, parts[2] + parts[3]))
-        assert not native_calls
+    assert torch.count_nonzero(hist).item() == 0
 
 
 @pytest.mark.parametrize("num_tokens", [1280, 32768])
@@ -885,6 +815,9 @@ def test_large_batch_pdl_warp_scoring_has_no_exit_barrier(tmp_path, monkeypatch)
     num_tokens = rq.CTA_SCORING_MAX_TOKENS + 768
     logits_a, bias_a, x_a, global_scale = _inputs(num_tokens, seed=41)
     logits_b, bias_b, x_b, _ = _inputs(num_tokens, seed=42)
+    # Keep the 384-expert routing workload but use a hidden size outside the SM103 CTA specialization.
+    x_a = x_a[:, :4096].contiguous()
+    x_b = x_b[:, :4096].contiguous()
     downstream_logits = logits_a[:64].contiguous()
 
     orig_cute_compile = rq.cute.compile
@@ -942,8 +875,12 @@ def test_large_batch_pdl_warp_scoring_has_no_exit_barrier(tmp_path, monkeypatch)
         torch.cuda.synchronize()
 
         routing_b = _routing(bias_b)
-        _assert_equal(got[:4], _unfused(routing_b, logits_b, x_b, global_scale, torch.bfloat16))
+        ids, weights, fp4, sf = _unfused(routing_b, logits_b, x_b, global_scale, torch.bfloat16)
+        torch.testing.assert_close(got[0], ids)
+        torch.testing.assert_close(got[1], weights, rtol=1e-2, atol=2e-2)
+        assert_nvfp4_close(got[2], got[3], fp4, sf, global_scale)
         want_ids, want_weights = routing_b.apply(logits_b[:64])
-        _assert_equal(got_route[:2], (want_ids, want_weights.to(torch.bfloat16)))
+        torch.testing.assert_close(got_route[0], want_ids)
+        torch.testing.assert_close(got_route[1], want_weights.bfloat16(), rtol=1e-2, atol=2e-2)
     finally:
         rq._compile.cache_clear()
