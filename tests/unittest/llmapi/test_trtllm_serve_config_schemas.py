@@ -1700,6 +1700,13 @@ _GIB = 1 << 30
                 ({"level": {"size": _GIB}}, True),
                 ({"donor": {"size": _GIB}}, True),
                 ({}, False),
+                ({"donor": {"size_per_node": [0, _GIB]}}, True),
+                ({"donor": {"size_per_rank": {"2": _GIB}}}, True),
+                ({"donor": {"size": _GIB, "size_per_rank": {"0": 0}}}, True),
+                ({"donor": {"size_per_node": [0], "size_per_rank": {"0": 0}}}, False),
+                ({"donor": {"size_per_node": []}}, False),
+                ({"donor": {"size_per_node": [1, _GIB]}}, False),
+                ({"donor": {"size_per_rank": {"-1": _GIB}}}, False),
                 ({"donor": {"size": 1}}, False),
                 ({"level": {"size": 0}}, False),
                 ({"cache_size": _GIB}, False),
@@ -1737,6 +1744,12 @@ _GIB = 1 << 30
                 ({"donor": {"size": _GIB}, "transport": {"kind": "rdma"}}, False),
             )
         ),
+        ("kv_cache_config", {"proactive_evict_pct": 50, "cold_prefetch_num_reqs": 2}, True),
+        ("kv_cache_config", {"proactive_evict_pct": 50.1}, False),
+        ("kv_cache_config", {"proactive_evict_pct": -1}, False),
+        ("kv_cache_config", {"cold_prefetch_num_reqs": -1}, False),
+        ("kv_cache_config", {"cold_prefetch_num_reqs": 1.5}, False),
+        ("kv_cache_config", {"cold_prefetch_num_reqs": 1, "use_kv_cache_manager_v2": False}, False),
         # KvCacheConfig
         (
             "kv_cache_config",

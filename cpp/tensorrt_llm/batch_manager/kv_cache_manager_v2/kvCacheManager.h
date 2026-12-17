@@ -219,6 +219,9 @@ public:
     //! Restore expired, unreferenced pages to the default retention priority.
     void refreshRetention();
 
+    //! Start bounded migrations to maintain a percentage of free slots in each hot pool.
+    void proactiveEvict(double freePercent);
+
     // Move reuse-matched pages without claiming or extending their request retention policy.
     bool prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest);
 

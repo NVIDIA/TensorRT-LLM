@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     from cuda.bindings.driver import CUmemAllocationProp, CUmemGenericAllocationHandle
 
     from tensorrt_llm.llmapi.llm_args import RemoteCacheConfig
+    from tensorrt_llm.mapping import Mapping
     from tensorrt_llm.tensorrt_llm_transfer_agent_binding import (
         BaseTransferAgent,
         NixlTransferAgent,
@@ -1179,6 +1180,35 @@ def make_donor(
         device=device,
         prefer_gpu_numa_node=prefer_gpu_numa_node,
     )
+
+
+def donation_for_rank(
+    config: "RemoteCacheConfig", mapping: "Mapping"
+) -> Optional["RemoteCacheConfig"]:
+    """Resolve the donation for startup and failure reporting without changing the shared config."""
+    donor = config.donor
+    if donor is None:
+        return None
+    size = donor.size_for_rank(mapping.rank, mapping.gpus_per_node)
+    if not size:
+        return None
+    if size == donor.size:
+        return config
+    return config.model_copy(update={"donor": donor.model_copy(update={"size": size})})
+
+
+def node_donation_bytes(config: "RemoteCacheConfig", mapping: "Mapping", local_ranks: int) -> int:
+    """Count whole chunks that local ranks will allocate after automatic host sizing."""
+    donor = config.donor
+    if donor is None:
+        return 0
+    stride = mapping.gpus_per_node
+    first = mapping.rank // stride * stride
+    end = min(first + local_ranks, mapping.world_size)
+    chunks = sum(
+        donor.size_for_rank(rank, stride) // REMOTE_CACHE_CHUNK_BYTES for rank in range(first, end)
+    )
+    return chunks * REMOTE_CACHE_CHUNK_BYTES
 
 
 def _donor_for(

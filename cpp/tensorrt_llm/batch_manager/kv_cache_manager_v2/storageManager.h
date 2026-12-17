@@ -736,6 +736,7 @@ private:
     void recordDroppedPage(Page const& page, bool belowPriorityThreshold = false);
 
     bool mEnableStats;
+    bool const mUsesDefaultConcatCodec;
     std::map<std::pair<CacheLevel, PoolGroupIndex>, StorageMovementStatistics> mMovementStats;
     LifeCycleRegistry const& mLifeCycles;
     std::shared_ptr<EventSink> mEventSink;

@@ -1345,6 +1345,7 @@ class KvCacheCreator:
     # estimation so that clients do not wait out the warmup; the final target
     # manager takes it over.
     _remote_donor: Optional["RemoteMemDonor"] = None
+    _skipped_early_donation: bool = False
     # The donation handed to the final target manager (close_remote_donor).
     _handed_remote_donor: Optional["RemoteMemDonor"] = None
 
@@ -4923,6 +4924,15 @@ class KvCacheCreator:
             if not self._skip_est:
                 self._start_remote_donation()
 
+        elif self._skipped_early_donation:
+            # Peer donations preceded estimation. Do not subtract them again on a non-donating rank.
+            remote = self_kv_cache_config.remote_cache_config
+            assert remote is not None
+            claim = (remote.model_copy(
+                update={"donor": None}) if remote.level is not None else None)
+            self_kv_cache_config = self_kv_cache_config.model_copy(
+                update={"remote_cache_config": claim})
+
         # Split combined KV cache budgets before creating managers.
         draft_kv_cache_config = None
         if has_separate_one_model_draft:
@@ -5055,12 +5065,16 @@ class KvCacheCreator:
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
             return
-        from .kv_cache.remote_donor import start_donation
+        from .kv_cache.remote_donor import donation_for_rank, start_donation
+        donation = donation_for_rank(remote_config, self._mapping)
+        if donation is None:
+            self._skipped_early_donation = True
+            return
         kv_config = self._kv_cache_config
         strict_host_tier = (kv_config.host_cache_bind_to_gpu_numa_node
                             and kv_config.host_cache_size != 0)
         self._remote_donor = start_donation(
-            remote_config,
+            donation,
             torch.cuda.current_device(),
             prefer_gpu_numa_node=not strict_host_tier,
         )

@@ -17,6 +17,7 @@
 
 #include "kv_cache_manager_v2/storage/remoteTransferFabric.h"
 #include "kv_cache_manager_v2/exceptions.h"
+#include "kv_cache_manager_v2/storage/remoteMem.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
 
 #include "tensorrt_llm/common/assert.h"
@@ -41,6 +42,63 @@ std::string cuErrorName(CUresult result)
         return "CUresult " + std::to_string(static_cast<int>(result));
     }
     return name;
+}
+
+#if CUDA_VERSION >= 12080
+//! Resolve the ABI that matches the headers. CUDA 13 removed the failure index parameter.
+auto resolveBatchCopy() noexcept
+{
+#if CUDA_VERSION >= 13000
+    constexpr int kApiVersion = 13000;
+#else
+    constexpr int kApiVersion = 12080;
+#endif
+    void* entry = nullptr;
+    CUdriverProcAddressQueryResult status{};
+    if (cuGetProcAddress("cuMemcpyBatchAsync", &entry, kApiVersion, CU_GET_PROC_ADDRESS_DEFAULT, &status)
+            != CUDA_SUCCESS
+        || status != CU_GET_PROC_ADDRESS_SUCCESS)
+    {
+        entry = nullptr;
+    }
+    return reinterpret_cast<decltype(&cuMemcpyBatchAsync)>(entry);
+}
+#endif
+
+CUresult copyBatch(CUdeviceptr* dst, CUdeviceptr* src, size_t* bytes, size_t count, CUstream stream) noexcept
+{
+#if CUDA_VERSION >= 12080
+    static auto const copy = resolveBatchCopy();
+    if (copy != nullptr && stream != nullptr && stream != CU_STREAM_LEGACY)
+    {
+        CUmemcpyAttributes attributes{};
+        attributes.srcAccessOrder = CU_MEMCPY_SRC_ACCESS_ORDER_STREAM;
+#if CUDA_VERSION >= 13000
+        attributes.flags = CU_MEMCPY_FLAG_PREFER_OVERLAP_WITH_COMPUTE;
+#endif
+        size_t first = 0;
+#if CUDA_VERSION >= 13000
+        CUresult const result = copy(dst, src, bytes, count, &attributes, &first, 1, stream);
+#else
+        size_t failed = 0;
+        CUresult const result = copy(dst, src, bytes, count, &attributes, &first, 1, &failed, stream);
+#endif
+        if (result != CUDA_ERROR_NOT_SUPPORTED && result != CUDA_ERROR_INVALID_VALUE)
+        {
+            return result;
+        }
+    }
+#endif
+    // Only retry this slice. Its sources remain immutable and its destinations are disjoint.
+    for (size_t i = 0; i < count; ++i)
+    {
+        CUresult const result = cuMemcpyAsync(dst[i], src[i], bytes[i], stream);
+        if (result != CUDA_SUCCESS)
+        {
+            return result;
+        }
+    }
+    return CUDA_SUCCESS;
 }
 
 //! A submission's copies, enqueued on the caller's stream: concluded at once with the enqueue's outcome.
@@ -77,6 +135,31 @@ private:
 };
 
 } // namespace
+
+void FabricCopyBatch::add(CUdeviceptr dst, CUdeviceptr src, size_t bytes)
+{
+    mDst[mCount] = dst;
+    mSrc[mCount] = src;
+    mBytes[mCount] = bytes;
+    if (++mCount == kCapacity)
+    {
+        flush();
+    }
+}
+
+void FabricCopyBatch::flush()
+{
+    if (mCount == 0)
+    {
+        return;
+    }
+    auto const result = copyBatch(mDst.data(), mSrc.data(), mBytes.data(), mCount, mStream);
+    mCount = 0;
+    if (result != CUDA_SUCCESS)
+    {
+        mClient.fail("KVCM2 remote level: direct fabric copy failed: " + cuErrorName(result));
+    }
+}
 
 FabricTransferBackend::FabricTransferBackend()
 {

@@ -753,6 +753,11 @@
       "path": "kv_cache_config.block_reuse_config.swa_endpoint_rewind_tokens"
     },
     {
+      "capture_policy": "int",
+      "kind": "value",
+      "path": "kv_cache_config.cold_prefetch_num_reqs"
+    },
+    {
       "capture_policy": "int|none",
       "kind": "value",
       "path": "kv_cache_config.cold_tier_offload_min_priority"
@@ -1017,9 +1022,19 @@
       "path": "kv_cache_config.pool_ratio"
     },
     {
+      "capture_policy": "float",
+      "kind": "value",
+      "path": "kv_cache_config.proactive_evict_pct"
+    },
+    {
       "capture_policy": "int",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.donor.size"
+    },
+    {
+      "capture_policy": "list[int]|none",
+      "kind": "value",
+      "path": "kv_cache_config.remote_cache_config.donor.size_per_node"
     },
     {
       "capture_policy": "float",

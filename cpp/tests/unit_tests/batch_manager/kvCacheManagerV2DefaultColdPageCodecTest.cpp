@@ -16,6 +16,9 @@
  */
 
 #include "tensorrt_llm/batch_manager/kv_cache_manager_v2/coldPageCodec.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/remoteMem.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/storage/remoteTransferFabric.h"
+#include "tensorrt_llm/batch_manager/kv_cache_manager_v2/utils/funcGuard.h"
 
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
@@ -24,8 +27,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 namespace
@@ -120,6 +125,52 @@ std::vector<uint8_t> makePattern(size_t slotBytes, size_t numSlots, uint8_t salt
         }
     }
     return result;
+}
+
+TEST(KvCacheManagerV2DefaultColdPageCodecTest, FabricCopiesFullBatchAndTailOnRegularAndLegacyStreams)
+{
+    // Local device buffers exercise the copy descriptors without requiring a second node or an IMEX channel.
+    constexpr size_t kPages = 1025;
+    constexpr size_t kBytes = 16;
+    auto const input = makePattern(kBytes, kPages, 37);
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    auto src = allocateCuda(input.size());
+    auto dst = allocateCuda(input.size());
+    ASSERT_NE(src, nullptr);
+    ASSERT_NE(dst, nullptr);
+    ASSERT_EQ(cudaMemcpy(src.get(), input.data(), input.size(), cudaMemcpyHostToDevice), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(nullptr), cudaSuccess);
+
+    char directory[] = "/tmp/kvcm2-fabric-XXXXXX";
+    ASSERT_NE(::mkdtemp(directory), nullptr);
+    auto const cleanup = FuncGuard([&]() { ::rmdir(directory); });
+    RemoteTransferConfig config;
+    config.transport = RemoteTransport::kFabric;
+    auto client = makeRemoteMemClient(RemoteMemOptions{directory}, config);
+    CUstream stream{};
+    ASSERT_EQ(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
+    auto const release = FuncGuard([&]() { cuStreamDestroy(stream); });
+
+    for (CUstream const current : {stream, CU_STREAM_LEGACY})
+    {
+        ASSERT_EQ(cuMemsetD8Async(reinterpret_cast<CUdeviceptr>(dst.get()), 0, input.size(), current), CUDA_SUCCESS);
+        FabricCopyBatch batch(*client, current);
+        for (size_t i = 0; i < kPages; ++i)
+        {
+            batch.add(reinterpret_cast<CUdeviceptr>(dst.get()) + (kPages - 1 - i) * kBytes,
+                reinterpret_cast<CUdeviceptr>(src.get()) + i * kBytes, kBytes);
+        }
+        batch.flush();
+        batch.flush(); // An empty flush must leave the stream usable.
+        ASSERT_EQ(cuStreamSynchronize(current), CUDA_SUCCESS);
+        std::vector<uint8_t> result(input.size());
+        ASSERT_EQ(cudaMemcpy(result.data(), dst.get(), result.size(), cudaMemcpyDeviceToHost), cudaSuccess);
+        for (size_t i = 0; i < kPages; ++i)
+        {
+            ASSERT_TRUE(std::equal(
+                input.data() + i * kBytes, input.data() + (i + 1) * kBytes, result.data() + (kPages - 1 - i) * kBytes));
+        }
+    }
 }
 
 TEST(KvCacheManagerV2DefaultColdPageCodecTest, ConfiguresAllPoolGroupsAtomically)

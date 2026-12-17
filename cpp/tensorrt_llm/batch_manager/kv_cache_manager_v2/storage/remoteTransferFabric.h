@@ -19,12 +19,40 @@
 
 #include "kv_cache_manager_v2/storage/remoteTransfer.h"
 
+#include <array>
 #include <cuda.h>
 #include <map>
 #include <vector>
 
 namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 {
+
+class RemoteMemClient;
+
+//! Collect independent copies on the migration stream. Call flush() before publishing the destination slots.
+class FabricCopyBatch
+{
+public:
+    FabricCopyBatch(RemoteMemClient& client, CUstream stream)
+        : mClient(client)
+        , mStream(stream)
+    {
+    }
+
+    //! Each descriptor covers one pool in one page, so neither address crosses an allocation boundary.
+    void add(CUdeviceptr dst, CUdeviceptr src, size_t bytes);
+    //! Submit pending copies. A failed enqueue retires the remote level.
+    void flush();
+
+private:
+    static constexpr size_t kCapacity = 1024;
+    RemoteMemClient& mClient;
+    CUstream mStream;
+    size_t mCount = 0;
+    std::array<CUdeviceptr, kCapacity> mDst;
+    std::array<CUdeviceptr, kCapacity> mSrc;
+    std::array<size_t, kCapacity> mBytes;
+};
 
 //! The NVLink fabric transport: each claimed chunk (one fabric allocation of the donor) is imported and mapped into
 //! this process's device, and pages are copied on the caller's stream. Donors publish one CUmemFabricHandle per chunk

@@ -15,6 +15,7 @@
 import array
 import functools
 import hashlib
+import itertools
 import math
 import os
 import sys
@@ -2847,7 +2848,9 @@ class KVCacheManagerV2(BaseResourceManager):
         if not is_draft:
             self._remote_donor = remote_donor
             if remote_config is not None and remote_config.donor is not None:
-                self._planned_donation = remote_config
+                from .remote_donor import donation_for_rank
+
+                self._planned_donation = donation_for_rank(remote_config, mapping)
         self.mapping = mapping
         # Standalone-drafter opt-ins of this manager (see DRAFT_KV_OPT_IN_KWARGS).
         self._draft_kv_reserve_guard = draft_kv_reserve_guard
@@ -3594,11 +3597,12 @@ class KVCacheManagerV2(BaseResourceManager):
                 and remote_config.donor is not None
                 and not donation_started
             ):
-                # Every co-located rank donates this much more, faulted in after this sizing.
-                donated = local_ranks * remote_config.donor.size
-                if donated >= mem_available:
+                from .remote_donor import node_donation_bytes
+
+                donated = node_donation_bytes(remote_config, mapping, local_ranks)
+                if donated and donated >= mem_available:
                     remote_init_error = ValueError(
-                        f"remote_cache_config.donor.size x {local_ranks} rank(s) leaves none of the "
+                        f"remote_cache_config.donor ({donated} bytes on this node) leaves none of the "
                         f"{mem_available / (1 << 30):.2f}GiB available host memory to the automatic "
                         "host tier; set kv_cache_config.host_cache_size."
                     )
@@ -3974,6 +3978,8 @@ class KVCacheManagerV2(BaseResourceManager):
         # extents it keeps across steps by it.
         self.enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         self.disk_prefetch_num_reqs = kv_cache_config.disk_prefetch_num_reqs
+        self.proactive_evict_pct = kv_cache_config.proactive_evict_pct
+        self.cold_prefetch_num_reqs = kv_cache_config.cold_prefetch_num_reqs
         # With no eviction tier and a connector or the configuration asking for
         # it, an admitted full-attention request must keep the pages it needs
         # to finish: decode its output growth, a connector prefill its
@@ -11828,6 +11834,7 @@ class KVCacheManagerV2(BaseResourceManager):
             return
         from .remote_donor import (
             check_remote_capacity,
+            donation_for_rank,
             ensure_rendezvous_directory,
             nixl_ucx_backend_params,
             resolve_rendezvous_directory,
@@ -11843,12 +11850,14 @@ class KVCacheManagerV2(BaseResourceManager):
             nixl_ucx_backend_params(resolve_ucx_devices(transport.ucx_devices)) if nixl else {}
         )
         if remote_config.donor is not None and self._remote_donor is None:
-            # This rank's memory joins the pool before its own cache exists: clients wait for donors.
-            self._remote_donor = start_donation(
-                remote_config,
-                torch.cuda.current_device(),
-                prefer_gpu_numa_node=self._donation_prefers_gpu_node,
-            )
+            donation = donation_for_rank(remote_config, self.mapping)
+            if donation is not None:
+                # Publish before this rank creates its own cache. Clients wait for donors.
+                self._remote_donor = start_donation(
+                    donation,
+                    torch.cuda.current_device(),
+                    prefer_gpu_numa_node=self._donation_prefers_gpu_node,
+                )
         level = remote_config.level
         if level is not None:
             if level.expected is not None:
@@ -13669,6 +13678,54 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
         scope = ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt))
         return self.impl.probe_first_new_block_key(scope, tokens)
+
+    def maintain_hot_tier(self, candidates: Iterable[LlmRequest]) -> list[int]:
+        """Queue bounded migrations on the storage manager's streams after forward."""
+        if (
+            not self.can_evict
+            or self.num_locality_domains > 1
+            or self._host_history_reservations is not None
+            or self._cold_page_codec_provider is not None
+            or self._guaranteed_no_evict
+        ):
+            return []
+        prefetched: list[int] = []
+        try:
+            if self.proactive_evict_pct:
+                self.impl.proactive_evict(self.proactive_evict_pct)
+            if not self.cold_prefetch_num_reqs or not self.enable_block_reuse:
+                return []
+            # Reserve 15% for admission and limit each pass to a quarter of every pool.
+            groups = self._gpu_slots_per_block()
+            stats = self._get_storage_statistics(GPU_LEVEL)
+            budgets = []
+            for group, slots in groups.items():
+                pool = stats[group]
+                reserve = max(slots, math.ceil(pool.total * 0.15))
+                available = pool.free + pool.evictable - reserve
+                budgets.append(min(available, pool.total // 4) // slots)
+            budget = min(budgets, default=0)
+            for req in itertools.islice(candidates, self.cold_prefetch_num_reqs):
+                if budget <= 0:
+                    break
+                tokens = self._context_reuse_tokens(req)
+                if len(tokens) == 0:
+                    continue
+                scope = ReuseScope(
+                    lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)
+                )
+                matched = self.impl.probe_reuse(scope, tokens)
+                blocks = (matched + self.tokens_per_block - 1) // self.tokens_per_block
+                if not 0 < blocks <= budget:
+                    continue
+                if not self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL):
+                    break
+                prefetched.append(req.py_request_id)
+                budget -= blocks
+        except RemoteMemError as error:
+            # Admission re-matches the prefix after the storage manager retires the failed level.
+            logger.warning("KV cache background migration failed: %s", error)
+        return prefetched
 
     def prefetch_for_context_tokens(self, requests: list) -> bool:
         """Prefetch radix-tree blocks from a cold level (disk or remote) to the host for upcoming context requests.

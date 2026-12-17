@@ -1073,6 +1073,7 @@ class PyExecutor:
     _benchmark_gate_rearm_pending = False
     # Whether the KV cache manager is a KVCacheManagerV2; set at construction.
     _is_kv_manager_v2 = False
+    _maintain_hot_tier = False
     # Device memory in use as read for the last measured record, or at startup
     # before the first one. Zero-duration records (idle heartbeats, queue
     # snapshots) report it instead of querying CUDA, which can be unavailable
@@ -1609,6 +1610,10 @@ class PyExecutor:
         # context resources before transfer or response handling can terminate
         # a request.
         self._prefetched_request_ids: set[int] = set()
+        self._hot_prefetched_ids: set[int] = set()
+        self._maintain_hot_tier = self._is_kv_manager_v2 and bool(
+            self.kv_cache_manager.proactive_evict_pct
+            or self.kv_cache_manager.cold_prefetch_num_reqs)
         self.enable_kv_cache_events = (
             self.kv_cache_manager.event_buffer_max_size > 0 or getattr(
                 self.kv_cache_manager, "streaming_kv_events_enabled", False))
@@ -7380,6 +7385,26 @@ class PyExecutor:
                 if self.enable_joint_kv_cache_reuse:
                     self.draft_kv_cache_manager.free_resources(req)
 
+    def _maintain_kv_hot_tier(self, scheduled: ScheduledRequests) -> None:
+        """Exclude both in-flight batches from the queue for hot-tier prefetch."""
+        manager = self.kv_cache_manager
+        if not manager.cold_prefetch_num_reqs:
+            manager.maintain_hot_tier(())
+            return
+        excluded = {req.py_request_id for req in scheduled.all_requests()}
+        if self.previous_batch is not None:
+            excluded.update(
+                req.py_request_id for req in
+                self.previous_batch.scheduled_requests.all_requests())
+        candidates = (
+            req for req in self.active_requests
+            if req.is_first_context_chunk and not req.is_dummy
+            and not req.is_dummy_request and not req.is_generation_only_request
+            and req.py_request_id not in excluded
+            and req.py_request_id not in manager.kv_cache_map
+            and req.py_request_id not in self._hot_prefetched_ids)
+        self._hot_prefetched_ids.update(manager.maintain_hot_tier(candidates))
+
     @nvtx_range("_prefetch_for_context_requests")
     def _prefetch_for_context_requests(self) -> None:
         """Pre-stage disk blocks to host for upcoming context requests with block reuse."""
@@ -10209,6 +10234,8 @@ class PyExecutor:
                     else:
                         self._maybe_prefetch_next_iter_mm_encoders(
                             scheduled_batch)
+                        if self._maintain_hot_tier:
+                            self._maintain_kv_hot_tier(scheduled_batch)
 
                 if defer_kv_close:
                     # Closes left by the previous iteration's terminations.
@@ -15368,6 +15395,8 @@ class PyExecutor:
                         source_kv_request_owned=False,
                     )
         self._prefetched_request_ids.discard(request.py_request_id)
+        if self._maintain_hot_tier:
+            self._hot_prefetched_ids.discard(request.py_request_id)
         self.disagg.forget_request(request)
         for engine in (self.model_engine, self.draft_model_engine):
             release = getattr(getattr(engine, "model", None),

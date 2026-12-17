@@ -6094,6 +6094,48 @@
         {
           "if": {
             "properties": {
+              "proactive_evict_pct": {
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "proactive_evict_pct"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "cold_prefetch_num_reqs": {
+                "exclusiveMinimum": 0
+              }
+            },
+            "required": [
+              "cold_prefetch_num_reqs"
+            ]
+          },
+          "then": {
+            "properties": {
+              "use_kv_cache_manager_v2": {
+                "not": {
+                  "const": false
+                }
+              }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": {
               "defer_generation_only_release": {
                 "const": true
               }
@@ -6174,6 +6216,14 @@
           "$ref": "#/$defs/BlockReuseConfig",
           "description": "KV cache manager v2 configuration for block reuse policies.",
           "status": "prototype"
+        },
+        "cold_prefetch_num_reqs": {
+          "default": 0,
+          "description": "Maximum queued context requests to prefetch into the V2 hot tier per overlap iteration. Zero disables prefetch.",
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Cold Prefetch Num Reqs",
+          "type": "integer"
         },
         "cold_tier_offload_min_priority": {
           "anyOf": [
@@ -6565,6 +6615,15 @@
           "description": "Initial hot-tier byte ratios by layer group for KV cache manager v2. Values map to KVCacheManagerV2 layer-group ID order and must sum to 1.0. Cold tiers preserve the implied slot-count ratios. Hybrid Mamba models and DeepSeek-V4 use this directly, so avg_seq_len does not take effect when this is set.",
           "status": "prototype",
           "title": "Pool Ratio"
+        },
+        "proactive_evict_pct": {
+          "default": 0.0,
+          "description": "Target free percentage of each KV cache manager V2 hot pool after forward. Zero disables proactive eviction.",
+          "maximum": 50,
+          "minimum": 0,
+          "status": "prototype",
+          "title": "Proactive Evict Pct",
+          "type": "number"
         },
         "remote_cache_config": {
           "anyOf": [
@@ -9774,19 +9833,124 @@
     },
     "RemoteDonorConfig": {
       "additionalProperties": false,
+      "anyOf": [
+        {
+          "properties": {
+            "size": {
+              "exclusiveMinimum": 0
+            }
+          },
+          "required": [
+            "size"
+          ]
+        },
+        {
+          "properties": {
+            "size_per_node": {
+              "contains": {
+                "exclusiveMinimum": 0
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "size_per_node"
+          ]
+        },
+        {
+          "properties": {
+            "size_per_rank": {
+              "not": {
+                "additionalProperties": {
+                  "const": 0
+                }
+              },
+              "type": "object"
+            }
+          },
+          "required": [
+            "size_per_rank"
+          ]
+        }
+      ],
       "description": "Host memory this rank donates to remote cache levels.",
       "properties": {
         "size": {
-          "description": "Bytes donated for the lifetime of the process, in whole 1 GiB chunks (a remainder below one chunk is not donated; the rank logs the size it donates).",
-          "minimum": 1073741824,
+          "anyOf": [
+            {
+              "maximum": 0,
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "minimum": 1073741824,
+              "type": "integer"
+            }
+          ],
+          "default": 0,
+          "description": "Default bytes per rank. Zero skips donation. Each donor publishes whole 1 GiB chunks.",
           "status": "prototype",
-          "title": "Size",
-          "type": "integer"
+          "title": "Size"
+        },
+        "size_per_node": {
+          "anyOf": [
+            {
+              "items": {
+                "anyOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "minimum": 1073741824,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Bytes per rank on each node, indexed by rank // gpus_per_node. Missing nodes use size.",
+          "status": "prototype",
+          "title": "Size Per Node"
+        },
+        "size_per_rank": {
+          "anyOf": [
+            {
+              "additionalProperties": {
+                "anyOf": [
+                  {
+                    "maximum": 0,
+                    "minimum": 0,
+                    "type": "integer"
+                  },
+                  {
+                    "minimum": 1073741824,
+                    "type": "integer"
+                  }
+                ]
+              },
+              "type": "object"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Bytes by global rank. These values override size_per_node and size. Zero skips this rank.",
+          "propertyNames": {
+            "pattern": "^[0-9]+$"
+          },
+          "status": "prototype",
+          "title": "Size Per Rank"
         }
       },
-      "required": [
-        "size"
-      ],
       "title": "RemoteDonorConfig",
       "type": "object"
     },

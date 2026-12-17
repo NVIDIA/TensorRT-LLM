@@ -1284,6 +1284,23 @@ class TestBuildManagersBudgetGates:
         )
         return c, donor, events
 
+    def test_skipped_donor_keeps_claims_without_charging_peers_twice(
+        self, tmp_path, monkeypatch
+    ) -> None:
+        creator, _, events = self._gen_style_donation(tmp_path, monkeypatch)
+        creator._mapping = Mapping(world_size=2, tp_size=2, rank=0, gpus_per_node=2)
+        creator._kv_cache_config.remote_cache_config = RemoteCacheConfig(
+            directory=str(tmp_path), level={"size": GB}, donor={"size": GB, "size_per_rank": {0: 0}}
+        )
+        creator.build_managers({}, estimating_kv_cache=True)
+        creator.build_managers({}, estimating_kv_cache=False)
+        assert events == [("target", None), ("target", None)]
+        target, draft = self._configs_passed_to_managers(creator)
+        for config in (target, draft):
+            assert config.remote_cache_config.level.size == GB
+            assert config.remote_cache_config.donor is None
+        assert creator._kv_cache_config.remote_cache_config.donor is not None
+
     def test_donation_starts_before_the_estimation_and_moves_to_the_final_manager(
         self, tmp_path, monkeypatch
     ):
@@ -1632,6 +1649,23 @@ class TestRemoteLevelOwnership:
         tiers = []
         manager._add_remote_level(config, tiers)
         return manager, tiers, donor_cls
+
+    def test_donor_overrides_and_partial_last_node(self, tmp_path) -> None:
+        remote = RemoteCacheConfig(
+            directory=str(tmp_path),
+            donor={"size": GB, "size_per_node": [0, 2 * GB + 7], "size_per_rank": {0: GB, 3: 0}},
+        )
+        for rank, expected in enumerate((GB, 0, 2 * GB + 7, 0, GB)):
+            mapping = Mapping(world_size=5, tp_size=5, rank=rank, gpus_per_node=2)
+            donation = remote_donor.donation_for_rank(remote, mapping)
+            if expected:
+                assert donation is not None and donation.donor is not None
+                assert donation.donor.size == expected
+            else:
+                assert donation is None
+            assert (
+                remote_donor.node_donation_bytes(remote, mapping, 2) == (GB, 2 * GB, GB)[rank // 2]
+            )
 
     def test_target_claims_and_donates(self, tmp_path, monkeypatch):
         manager, tiers, donor_cls = self._add_remote_level(False, tmp_path, monkeypatch)

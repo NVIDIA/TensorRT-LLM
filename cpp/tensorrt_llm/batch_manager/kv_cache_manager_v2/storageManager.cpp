@@ -25,6 +25,7 @@
 #include "kv_cache_manager_v2/page.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/remoteMem.h"
+#include "kv_cache_manager_v2/storage/remoteTransferFabric.h"
 #include "kv_cache_manager_v2/utils/copyUtils.h"
 #include "kv_cache_manager_v2/utils/cudaContextScope.h"
 #include "kv_cache_manager_v2/utils/funcGuard.h"
@@ -302,6 +303,7 @@ StorageManager::StorageManager(LifeCycleRegistry const& lifeCycles, StorageConfi
     float maxUtilForResume, Priority coldTierOffloadMinPriority, std::optional<BatchDesc> const& coldTypicalBatch,
     bool enableStats)
     : mEnableStats(enableStats)
+    , mUsesDefaultConcatCodec(coldPageCodec == nullptr)
     , mLifeCycles(lifeCycles)
     , mEventSink(std::move(eventSink))
     , mColdTierOffloadMinPriority(coldTierOffloadMinPriority)
@@ -1870,6 +1872,29 @@ void StorageManager::submitRemoteHotMigration(CacheLevel dstLevel, CacheLevel sr
     // Before any staging lease: a failed level's unquiesced transfer may hold all of it, and the lease would then fail
     // with a plain exception instead of the RemoteMemError that costs only this request.
     client.checkUsable();
+    if (mUsesDefaultConcatCodec && client.transferConfig().transport == RemoteTransport::kFabric)
+    {
+        // Mirror the default codec's concatenation order. A custom codec can change bytes even at equal sizes.
+        auto const hotGroup = getPoolGroupIndex(kHotLevel, batchingLayerGroupId);
+        auto const& sizes = slotSize(kHotLevel, hotGroup);
+        TLLM_CHECK(std::accumulate(sizes.begin(), sizes.end(), size_t{0}) == coldPageBytes);
+        FabricCopyBatch batch(client, stream);
+        for (size_t i = 0; i < numPages; ++i)
+        {
+            auto const& pair = pageIndices[i];
+            auto cold = range.locate(toSlotId(srcIsHot ? pair.dst : pair.src)).second;
+            auto const hotSlot = static_cast<size_t>(srcIsHot ? pair.src : pair.dst);
+            for (PoolIndex pool{0}; pool < sizes.size(); ++pool)
+            {
+                size_t const bytes = sizes.at(pool);
+                auto const hot = getMemPoolBaseAddress(hotGroup, pool) + hotSlot * bytes;
+                batch.add(srcIsHot ? cold : hot, srcIsHot ? hot : cold, bytes);
+                cold += bytes;
+            }
+        }
+        batch.flush();
+        return;
+    }
     bool const streamOrdered = client.streamOrdered();
     std::vector<RemoteIo> ios;
     while (remaining > 0)
@@ -1975,6 +2000,22 @@ void StorageManager::submitRemoteColdMigration(CacheLevel dstLevel, CacheLevel s
             {
                 remoteRange->client().checkUsable();
             }
+        }
+        auto const mapped = [](RemoteRange const* range)
+        { return range == nullptr || range->client().transferConfig().transport == RemoteTransport::kFabric; };
+        if (mapped(srcRange) && mapped(dstRange))
+        {
+            // Cold pages are already encoded. Copy the complete representation between mapped slots.
+            auto const address = [poolIdx](RemoteRange const* range, auto& group, SlotId slot) -> CUdeviceptr
+            { return range ? range->locate(slot).second : std::get<MemAddress>(group.slotAddress(slot).at(poolIdx)); };
+            FabricCopyBatch batch((dstRange ? dstRange : srcRange)->client(), stream);
+            for (size_t i = 0; i < numPages; ++i)
+            {
+                batch.add(address(dstRange, dstGroup, toSlotId(pageIndices[i].dst)),
+                    address(srcRange, srcGroup, toSlotId(pageIndices[i].src)), pageBytes);
+            }
+            batch.flush();
+            continue;
         }
         std::vector<RemoteIo> ios;
         std::vector<Task<MemAddress, MemAddress>> tasks;

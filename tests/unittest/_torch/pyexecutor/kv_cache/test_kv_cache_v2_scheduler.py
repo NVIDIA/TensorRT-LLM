@@ -736,6 +736,60 @@ def ids(reqs):
 # ===========================================================================
 
 
+def test_hot_prefetch_excludes_busy_requests_and_respects_pool_budgets() -> None:
+    manager = object.__new__(KVCacheManagerV2)
+    manager.impl = Mock()
+    manager._can_evict = True
+    manager._only_remote_below_gpu = False
+    manager._host_history_reservations = None
+    manager._cold_page_codec_provider = None
+    manager._guaranteed_no_evict = False
+    manager.enable_block_reuse = True
+    manager.tokens_per_block = 4
+    manager.proactive_evict_pct = 0
+    manager.cold_prefetch_num_reqs = 0
+    manager.kv_cache_map = {2: Mock()}
+    manager.impl.get_life_cycle_pool_group_indices.return_value = [0, 1, 1]
+    manager.impl.get_storage_statistics.return_value = [
+        SimpleNamespace(total=100, free=65, evictable=0),
+        SimpleNamespace(total=40, free=8, evictable=2),
+    ]
+    # Pool 1 needs two slots per block. After reserving six slots, only two blocks fit.
+    manager.impl.probe_reuse.side_effect = [9, 8]
+    manager.impl.prefetch_reuse.return_value = True
+    requests = [
+        SimpleNamespace(
+            py_request_id=i,
+            is_first_context_chunk=True,
+            is_dummy=i == 3,
+            is_dummy_request=False,
+            is_generation_only_request=i == 4,
+            lora_task_id=None,
+            cache_salt="tenant",
+        )
+        for i in range(8)
+    ]
+    executor = object.__new__(PyExecutor)
+    executor.kv_cache_manager = manager
+    executor.active_requests = requests
+    executor.previous_batch = Mock()
+    executor.previous_batch.scheduled_requests.all_requests.return_value = requests[1:2]
+    executor._hot_prefetched_ids = {5}
+    scheduled = Mock()
+    scheduled.all_requests.return_value = requests[:1]
+    executor._maintain_kv_hot_tier(scheduled)
+    assert not manager.impl.method_calls
+
+    manager.proactive_evict_pct = 10
+    manager.cold_prefetch_num_reqs = 2
+    with patch.object(manager, "_context_reuse_tokens", return_value=list(range(9))) as tokens:
+        executor._maintain_kv_hot_tier(scheduled)
+    assert tokens.call_args_list == [call(requests[6]), call(requests[7])]
+    manager.impl.proactive_evict.assert_called_once_with(10)
+    manager.impl.prefetch_reuse.assert_called_once()
+    assert executor._hot_prefetched_ids == {5, 7}
+
+
 class TestConstruction:
     def test_valid_construction(self):
         mgr = make_kv_cache_manager()
