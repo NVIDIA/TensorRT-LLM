@@ -1305,8 +1305,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         mappings, from a device snapshot of the host base rows of every pool.
         ``batch_page_table`` and ``batch_pages_allocated`` read the result. With
         ``swa_out`` (int32 ``[SWA tables, requests, width]``, unit column stride),
-        the leading SWA tables go there instead, and ``batch_page_table`` must not
-        read them. A generation-only batch with unchanged conversion inputs and
+        the converter writes the leading SWA tables there. ``batch_page_table``
+        can read them only when the destination aliases the manager's SWA prefix.
+        A generation-only batch with unchanged conversion inputs and
         ``swa_out`` keeps the previous tables (returns None), and one whose inputs changed
         for a few rows only converts those rows. Each row converts only the columns that
         may hold a page before or after the call, the rest stays BAD_PAGE_INDEX, and the
@@ -2166,28 +2167,29 @@ class CSA2CacheManager(KVCacheManagerV2):
             track_overlaps=True, allow_same_view=self._use_delta_tables
         )
 
-    def _csa2_block_offsets_view(self, sequences: int) -> torch.Tensor:
-        """Share one destination across eager and graph prepares of this manager.
+    def _csa2_block_offsets_view(self, sequences: int) -> torch.Tensor | None:
+        """Return the manager's SWA prefix for eager and graph prepares.
 
-        The converter writes only plane zero. Keep the physical layer stride when
-        the index mapper has extra rows. Owner and optional draft tables follow
-        the SWA prefix and must never be cleared as offset padding.
+        Args:
+            sequences: Number of sequence rows required in every local layer.
+
+        Returns:
+            A one-plane view with the manager's layer stride, or None if the
+            manager cannot supply all layers and rows without block reuse.
         """
         tables = self._device_batch_page_tables
+        layers = self._batch_swa_layers
+        if not (
+            not self.enable_block_reuse
+            and 0 < layers == self.num_attention_op_pools
+            and 0 < sequences <= tables.shape[1]
+            and tables.shape[2] == self.max_blocks_per_seq
+        ):
+            return None
         offsets = self._shared_kv_block_offsets
         if offsets is None or offsets.shape[1] != sequences:
-            layers = self._batch_swa_layers
-            if (
-                0 < layers <= tables.shape[0]
-                and 0 < sequences <= tables.shape[1]
-                and tables.shape[2] == self.max_blocks_per_seq
-            ):
-                offsets = tables[:layers, :sequences].unsqueeze(2)
-            else:
-                offsets = tables.new_zeros(
-                    (self.num_attention_op_pools, sequences, 2, self.max_blocks_per_seq)
-                )
-            self._shared_kv_block_offsets = offsets
+            # Owner and draft tables follow the SWA prefix. Exclude them from padding.
+            offsets = self._shared_kv_block_offsets = tables[:layers, :sequences].unsqueeze(2)
         return offsets
 
     def batch_block_table_key(self, request_ids) -> None:

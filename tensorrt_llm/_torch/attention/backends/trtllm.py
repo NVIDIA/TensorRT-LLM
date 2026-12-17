@@ -711,7 +711,11 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 "kv_cache_config.enable_swa_scratch_reuse=False.")
 
     def _shared_block_offsets(self) -> Optional[torch.Tensor]:
-        """Return backend-owned offset storage when its lifetime covers graph replay."""
+        """Return shared offsets for all local layers, or None for the default allocation.
+
+        The cache manager can write a single plane with its own layer stride.
+        Eager and graph metadata may share it. Its address must stay fixed for replay.
+        """
         return None
 
     def _post_init_with_buffers(self, buffers) -> None:

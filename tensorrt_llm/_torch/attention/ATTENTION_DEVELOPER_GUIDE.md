@@ -523,6 +523,14 @@ visibility and SWA read/write slots. Live accepted-length updates refresh
 captured buffers in place. Graph clones share reserved index arenas and query
 tiles; eager shape eviction must preserve every graph-owned allocation.
 
+With block reuse off and `max_num_tokens <= 4096`, CSA2 eager and graph
+metadata can use the manager's SWA tables as `kv_cache_block_offsets` of
+shape `[local_layers, sequences, 1, blocks]` if all layers and rows fit.
+Decode buckets share page tables up to the request limit and token buffers,
+staging pools and scratch up to `_decode_capacity()` (the smaller of the
+token budget and the request limit times the verification width).
+Serialize access to the manager and prepare each bucket immediately before its own replay.
+
 Context workers seed the draft pages from captured target hidden states, and
 generation uses the draft page table. Native transfer carries these pages
 unless remote-tail generation rebuilds the draft KV locally.
