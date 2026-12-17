@@ -2290,7 +2290,7 @@ def test_disaggregated_deepseek_v3_lite_fp8_attention_dp_one_mtp(
 
 
 @skip_no_hopper
-@pytest.mark.skip_less_device(2)
+@pytest.mark.skip_less_device(4)
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-fp8'],
                          indirect=True)
 def test_disaggregated_deepseek_v3_lite_fp8_tp1_attention_dp_overlap_one_mtp(
@@ -4069,6 +4069,7 @@ async def _warmup_requests(server_url: str, profiles: list, count: int,
 def run_disaggregated_mixed_stress(example_dir: str,
                                    config_file: str,
                                    model_path: str,
+                                   test_desc: str,
                                    total_requests: int = 10000,
                                    concurrency: int = 512,
                                    accuracy_threshold: float = 0.42,
@@ -4087,7 +4088,7 @@ def run_disaggregated_mixed_stress(example_dir: str,
     Spins up a disaggregated cluster, drives total_requests heterogeneous
     requests (free-text, structured output, varied length, cancellations) at
     the given concurrency, checks accuracy_score >= accuracy_threshold, then
-    verifies server health via disagg_client.py.
+    runs the client tests for test_desc once on the same servers.
 
     Mirrors run_disaggregated_cancel_test for cluster setup/teardown.
 
@@ -4222,9 +4223,8 @@ def run_disaggregated_mixed_stress(example_dir: str,
                 f"server_rejected={summary['server_rejected']} "
                 f"details={summary['rejection_details']})")
 
-        # Verify server still healthy after the stress run.
-        # Probe /v1/chat/completions (not /v1/models) — the known failure mode
-        # is the event loop dying while /v1/models keeps returning 200.
+        # The server can keep /v1/models healthy after its event loop stops.
+        # Send completion requests to the warm cluster and check their text.
         client_config = config.copy()
         client_config["port"] = server_port
         client_config["hostname"] = server_host
@@ -4233,17 +4233,20 @@ def run_disaggregated_mixed_stress(example_dir: str,
         with os.fdopen(temp_fd, 'w') as f:
             yaml.dump(client_config, f)
 
-        client_dir = f"{example_dir}/clients"
-        client_cmd = [
-            'python3', f'{client_dir}/disagg_client.py', '-c',
-            client_config_file, '-p', f'{client_dir}/prompts.json',
-            '--ignore-eos', '--server-start-timeout',
-            str(server_start_timeout)
-        ]
-        all_worker_procs = [w.process for w in ctx_workers + gen_workers]
-        check_call(client_cmd,
-                   env=run_env,
-                   poll_procs=all_worker_procs + [disagg_server.process])
+        run_client_tests(
+            example_dir,
+            client_config_file,
+            test_desc,
+            num_iters=1,
+            env=run_env,
+            server_start_timeout=server_start_timeout,
+            prompt_file="prompts.json",
+            extra_endpoints_test=None,
+            server_url=server_url,
+            workers_proc=[w.process for w in ctx_workers + gen_workers],
+            server_proc=disagg_server.process,
+            client_output_dir=work_dir,
+            use_ray=True)
 
     except Exception:
         logger.error("Mixed stress test failed")
@@ -4617,6 +4620,7 @@ def test_disaggregated_mixed_stress_test(disaggregated_test_root,
         example_dir=disaggregated_example_root,
         config_file=config_file,
         model_path=model_dir,
+        test_desc=test_desc,
         total_requests=test_config.request_count,
         concurrency=test_config.concurrency,
         accuracy_threshold=test_config.accuracy_threshold,
