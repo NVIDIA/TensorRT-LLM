@@ -38,6 +38,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 from .ops.markov_sampling import _BLOCK, _PHILOX_TAG, _draw_lane
 
 KMAX = 8  # capacity: positions per call
@@ -71,7 +73,7 @@ def _pdl_kwargs() -> dict:
 @triton.jit
 def _pdl_prologue(USE_PDL: tl.constexpr):
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
 
 

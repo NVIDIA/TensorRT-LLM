@@ -46,6 +46,7 @@ import triton.language as tl
 from triton.language.extra import libdevice
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import markov_sampling
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 KMAX = 8  # capacity: positions per call
 BMAX = 8  # capacity: rows (requests) per call
@@ -65,7 +66,7 @@ _PHILOX_TAG = 0x9E3779B9
 
 @triton.jit
 def _pdl_prologue():
-    tl.extra.cuda.gdc_wait()
+    gdc_wait_with_memory_clobber()
     tl.extra.cuda.gdc_launch_dependents()
 
 

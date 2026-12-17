@@ -34,6 +34,8 @@ import triton.language as tl
 from torch._inductor.runtime.triton_helpers import libdevice
 from torch._inductor.runtime.triton_helpers import math as tl_math
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 HEAD_DIM = 128
 # The compiled reference's reduction layout on sm_103: heads per program, warps.
 HEADS_PER_PROGRAM = 8
@@ -90,7 +92,7 @@ def _merge_kernel(
 ):
     if USE_PDL:
         # Nothing is read or written before the predecessor grid (the attention, its LSE) completes.
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     NUM_HEADS: tl.constexpr = NUM_KV_HEADS * GROUP
     HEAD_TILES: tl.constexpr = NUM_HEADS // HEADS

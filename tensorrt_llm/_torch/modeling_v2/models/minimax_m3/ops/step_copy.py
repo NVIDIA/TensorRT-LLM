@@ -17,6 +17,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 _INT_VIEW = {1: torch.uint8, 2: torch.int16, 4: torch.int32, 8: torch.int64}
 COPY_BLOCK = 1024
 
@@ -36,7 +38,7 @@ def _rows_copy_kernel(
     if EARLY_RELEASE:
         tl.extra.cuda.gdc_launch_dependents()
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
     if not EARLY_RELEASE:
         tl.extra.cuda.gdc_launch_dependents()
     r = tl.program_id(0).to(tl.int64)

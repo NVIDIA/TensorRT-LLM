@@ -28,6 +28,8 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 from . import launch_pdl_kwargs
 
 
@@ -54,7 +56,7 @@ def _indices_kernel(
     USE_PDL: tl.constexpr = False,
 ):
     if USE_PDL:
-        tl.extra.cuda.gdc_wait()
+        gdc_wait_with_memory_clobber()
         tl.extra.cuda.gdc_launch_dependents()
     b = tl.arange(0, BLOCK_B)
     mb = b < B
