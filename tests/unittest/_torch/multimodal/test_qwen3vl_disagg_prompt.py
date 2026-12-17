@@ -489,6 +489,34 @@ def test_prefill_consumes_encoder_layout_and_rejects_stale_positions(video_hando
 
 
 @pytest.mark.parametrize(
+    "identity, match",
+    [
+        ("v1:other", "multimodal embedding 1 was encoded by another"),
+        ("", "multimodal embedding 1 was encoded by another"),
+        (0, "multimodal embedding 1: encoder_identity must be a string"),
+        (None, "multimodal embedding 1: encoder_identity must be a string"),
+    ],
+)
+def test_prefill_checks_the_identity_of_every_handoff_item(video_handoff, identity, match):
+    """A foreign or malformed handoff identity is rejected wherever its item sits."""
+    processor, _, _ = video_handoff
+    processor.__dict__["encoder_identity"] = "v1:own"
+    llm = object.__new__(LLM)
+    llm.input_processor = processor
+    llm._is_encoder_decoder_model = Mock(return_value=False)
+    handoff = DisaggregatedParams(
+        request_type="context_and_generation",
+        multimodal_embedding_handles=[
+            {"tensor_size": [4, 16], "metadata": {"encoder_identity": "v1:own"}},
+            {"tensor_size": [4, 16], "metadata": {"encoder_identity": identity}},
+        ],
+        multimodal_hashes=[[1] * 8, [2] * 8],
+    )
+    with pytest.raises(ValueError, match=match):
+        llm._preprocess({"prompt": "video prompt"}, SamplingParams(max_tokens=1), handoff)
+
+
+@pytest.mark.parametrize(
     "shape,error,match",
     [
         ([4], ValueError, "rank 2"),
@@ -658,10 +686,23 @@ def test_invalid_layout_is_rejected_at_deserialization(invalid_layout):
         DisaggregatedParams(multimodal_input_layout=invalid_layout)
 
 
+@pytest.mark.parametrize("identity", ["no metadata", None, "v1:own"])
 @pytest.mark.parametrize("existing_params", [False, True])
-def test_encoder_submits_layout_without_mutating_caller_params(video_handoff, existing_params):
-    """Attach the layout to submitted parameters without modifying the caller's copy."""
+def test_encoder_submits_layout_without_mutating_caller_params(
+    video_handoff, existing_params, identity
+):
+    """Attach the layout to submitted parameters without modifying the caller's copy.
+
+    Exported item metadata names the encoder when the checkpoint has an identity.
+    """
     processor, token_ids, params = video_handoff
+    if identity != "no metadata":
+        params.multimodal_data["multimodal_embedding_metadata"] = [
+            {"video_grid_thw": [2, 4, 4]},
+            {"video_grid_thw": [1, 4, 4]},
+        ]
+        # Shadows the cached property, which would read the checkpoint.
+        processor.__dict__["encoder_identity"] = identity
     encoder = object.__new__(LLM)
     encoder.shutdown = Mock()
     encoder._encode_only = False
@@ -687,6 +728,12 @@ def test_encoder_submits_layout_without_mutating_caller_params(video_handoff, ex
         assert submitted.disagg_request_id == 7
         assert submitted is not original
         assert original.multimodal_input_layout is None
+    if identity != "no metadata":
+        stamped = {"encoder_identity": identity} if identity else {}
+        assert params.multimodal_data["multimodal_embedding_metadata"] == [
+            {"video_grid_thw": [2, 4, 4], **stamped},
+            {"video_grid_thw": [1, 4, 4], **stamped},
+        ]
 
 
 @pytest.mark.parametrize("preprocessed", [False, True])
@@ -746,6 +793,8 @@ def test_prefill_drops_consumed_layout_before_executor(video_handoff, preprocess
         ("preprocessed_token_only", "shutdown"),
         ("cpu_duplicate_raw", "shutdown"),
         ("cpu_shared_prepared_and_raw", "too_long"),
+        ("generate_async", "foreign_identity"),
+        ("preprocess", "foreign_identity"),
         ("generate_async", None),
     ],
 )
@@ -832,6 +881,9 @@ def test_prefill_releases_each_handoff_export_it_does_not_submit(
         handoff.mrope_position_ids_handle,
         handoff.mrope_position_deltas_handle,
     ]
+    if rejection == "foreign_identity":
+        processor.__dict__["encoder_identity"] = "v1:own"
+        handoff.multimodal_embedding_handles[0]["metadata"] = {"encoder_identity": "v1:other"}
     released = Mock()
     monkeypatch.setattr(SharedTensorContainer, "release_dict", released)
     inputs = {"prompt": "video prompt"}
@@ -842,7 +894,8 @@ def test_prefill_releases_each_handoff_export_it_does_not_submit(
     run = llm.preprocess if entry == "preprocess" else llm.generate_async
 
     with pytest.raises(
-        (ValueError, RuntimeError), match="too long|hidden size|shutting down|submitted"
+        (ValueError, RuntimeError),
+        match="too long|hidden size|shutting down|another vision encoder|submitted",
     ):
         run(inputs, disaggregated_params=handoff)
 

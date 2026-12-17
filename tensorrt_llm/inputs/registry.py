@@ -16,6 +16,7 @@
 """Input processor registry and multimodal preprocessing helpers."""
 
 import enum
+import functools
 import importlib
 import threading
 import traceback
@@ -43,6 +44,7 @@ from ..sampling_params import SamplingParams
 from . import multimodal
 from .content_format import ContentFormat
 from .data import TextPrompt
+from .encoded_media import compute_encoder_identity, pop_encoder_identities
 from .model_config import resolve_top_level_model_type
 # yapf: disable
 from .multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalInput,
@@ -268,6 +270,42 @@ class BaseMultimodalInputProcessor(ABC):
     # (num_serve_frontends > 1) start with no visible GPU.
     runs_without_gpu: ClassVar[bool] = False
 
+    # Name prefixes of the vision encoder's tensors in the checkpoint, from
+    # which `encoder_identity` is computed. Empty: the processor has none.
+    vision_weight_prefixes: ClassVar[Tuple[str, ...]] = ()
+
+    # Whether `multimodal_embedding_metadata` holds, for every item, all
+    # metadata that `attach_multimodal_embeddings` needs besides the rows, so
+    # that `MultimodalEncoder.encode_media` returns attachable items.
+    exports_embedding_metadata: ClassVar[bool] = False
+
+    def media_rescale(self, multi_modal_data: Mapping[str,
+                                                      Any]) -> Dict[str, bool]:
+        """Per modality, the `do_rescale` one request with all these items uses.
+
+        Only for processors that decide it from the items together:
+        `MultimodalEncoder.encode_media` pins it on items it sends one by one.
+        """
+        del multi_modal_data
+        return {}
+
+    @functools.cached_property
+    def encoder_identity(self) -> Optional[str]:
+        """Fingerprint of this checkpoint's vision encoder, or None.
+
+        See `compute_encoder_identity`. Computed once per processor on first
+        use, since it reads about 16 MB of a large checkpoint.
+        """
+        if not self.vision_weight_prefixes:
+            return None
+        identity = compute_encoder_identity(self._model_path,
+                                            self.vision_weight_prefixes)
+        if identity is None:
+            logger.warning(
+                f"No local safetensors vision weights found in {self._model_path}: "
+                "encoder_identity is neither produced nor checked")
+        return identity
+
     # Set by `_init_tokenization_cache`; None (no cache) for a processor that
     # never calls it.
     _prefix_token_cache: Optional[PrefixTokenCache] = None
@@ -412,7 +450,15 @@ class BaseMultimodalInputProcessor(ABC):
         of its embedding rows and of any metadata passed with them, as
         `apply_mm_hashes` keys media items, so KV-cache reuse matches only
         identical embeddings.
+
+        An item dict may carry `encoder_identity`, as
+        `MultimodalEncoder.encode_media` returns it; an item stamped by another
+        checkpoint's vision encoder is rejected.
         """
+        # Checked and dropped here, so neither the model hook nor the KV
+        # cache key sees the identity.
+        multimodal_embedding = pop_encoder_identities(
+            multimodal_embedding, lambda: self.encoder_identity)
         if (inputs.get("prompt_token_ids") is not None
                 and inputs.get("prompt") is None
                 and not self.supports_token_id_mm_expansion):
@@ -1668,33 +1714,43 @@ class _InputProcessorCallable(Protocol):
         ...
 
 
-def _validate_media_representations(modality: str, items: list | tuple) -> None:
+def validate_media_representations(modality: str, items: list | tuple) -> None:
     from .multimodal_data import VideoData
 
     float_kind = None
     byte_kind = None
-    for item in items:
-        if modality == "video":
-            if isinstance(item, VideoData):
-                item = item.frames
-            if isinstance(item, list) and item:
-                item = item[0]
-        if isinstance(item, Image.Image):
-            byte_kind = "PIL image"
-        elif isinstance(item, torch.Tensor):
-            if item.is_floating_point():
-                float_kind = "float tensor"
-            elif item.dtype == torch.uint8:
-                byte_kind = "uint8 tensor"
-        elif isinstance(item, np.ndarray):
-            if np.issubdtype(item.dtype, np.floating):
-                float_kind = "float array"
-            elif item.dtype == np.uint8:
-                byte_kind = "uint8 array"
-        if float_kind and byte_kind:
-            raise ValueError(
-                f"{modality} inputs in one request must use one representation; "
-                f"got {float_kind} and {byte_kind}")
+    for entry in items:
+        if modality == "video" and isinstance(entry, VideoData):
+            entry = entry.frames
+        # A clip given as frames is checked frame by frame.
+        frames = entry if modality == "video" and isinstance(entry, list) else [
+            entry
+        ]
+        for item in frames:
+            float_kind, byte_kind = _media_kind(item, float_kind, byte_kind)
+            if float_kind and byte_kind:
+                raise ValueError(
+                    f"{modality} inputs in one request must use one representation; "
+                    f"got {float_kind} and {byte_kind}")
+
+
+def _media_kind(
+        item: object, float_kind: Optional[str],
+        byte_kind: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """Note whether `item` holds float values or bytes."""
+    if isinstance(item, Image.Image):
+        byte_kind = "PIL image"
+    elif isinstance(item, torch.Tensor):
+        if item.is_floating_point():
+            float_kind = "float tensor"
+        elif item.dtype == torch.uint8:
+            byte_kind = "uint8 tensor"
+    elif isinstance(item, np.ndarray):
+        if np.issubdtype(item.dtype, np.floating):
+            float_kind = "float array"
+        elif item.dtype == np.uint8:
+            byte_kind = "uint8 array"
+    return float_kind, byte_kind
 
 
 def _apply_video_processing_hashes(
@@ -1924,7 +1980,7 @@ def create_input_processor_with_hash(
         for modality in ("image", "video"):
             items = mm_data.get(modality)
             if isinstance(items, (list, tuple)) and len(items) > 1:
-                _validate_media_representations(modality, items)
+                validate_media_representations(modality, items)
         # Any subset of the supported modalities is eligible for hashing.
         # ``None`` and empty-container payloads are skipped so an empty bucket
         # doesn't gate off hashing for the modalities that are actually present.

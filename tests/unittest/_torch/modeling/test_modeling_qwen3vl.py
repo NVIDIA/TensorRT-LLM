@@ -1897,7 +1897,10 @@ def test_qwen2_5_forged_fps_respects_rotary_table_at_admission() -> None:
 
 
 @pytest.mark.cpu_only
-def test_qwen3_mixed_video_timestamps_use_explicit_source_indices() -> None:
+@pytest.mark.parametrize("return_metadata", [None, False, True])
+def test_qwen3_mixed_video_timestamps_use_explicit_source_indices(
+    return_metadata: Optional[bool],
+) -> None:
     from tensorrt_llm.inputs.multimodal_data import VideoData
 
     processor = _make_qwen_media_processor("qwen3")
@@ -1909,6 +1912,8 @@ def test_qwen3_mixed_video_timestamps_use_explicit_source_indices() -> None:
         "videos_kwargs": {"video_metadata": copy.deepcopy(records), "do_resize": False},
         "num_frames": 3,
     }
+    if return_metadata is not None:
+        options["videos_kwargs"]["return_metadata"] = return_metadata
     tokenizer = processor.processor.tokenizer
     with patch.object(type(tokenizer), "__call__", wraps=tokenizer.__call__) as tokenize:
         result = processor._preprocess(
@@ -1917,6 +1922,7 @@ def test_qwen3_mixed_video_timestamps_use_explicit_source_indices() -> None:
     assert result.video_grid_thw[:, 0].tolist() == [3, 2]
     (prompt,) = tokenize.call_args.args[0]
     assert re.findall(r"<([\d.]+) seconds>", prompt) == ["1.0", "7.5", "10.0", "0.5", "1.9"]
+    assert len(processor._video_embedding_timing(result)) == 2
     assert options["videos_kwargs"]["video_metadata"] == records
 
 
@@ -2010,6 +2016,62 @@ def test_qwen_mixed_media_rescale(model, image_kind, video_kind):
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
+def test_byte_tensors_are_rescaled_like_byte_arrays(model):
+    """Byte tensors hold raw pixels: they match HF's rescaled byte arrays."""
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor(model)
+    generator = np.random.default_rng(0)
+    image = generator.integers(0, 256, (64, 64, 3), dtype=np.uint8)
+    frames = generator.integers(0, 256, (4, 64, 64, 3), dtype=np.uint8)
+    metadata = {"total_num_frames": 4, "fps": 2.0, "duration": 2.0, "frames_indices": [0, 1, 2, 3]}
+    prompt = (
+        "<|vision_start|><|image_pad|><|vision_end|><|vision_start|><|video_pad|><|vision_end|>"
+    )
+    actual = processor._preprocess(
+        prompt,
+        {
+            "image": [torch.from_numpy(image).permute(2, 0, 1)],
+            "video": [
+                VideoData([torch.from_numpy(f).permute(2, 0, 1) for f in frames], dict(metadata))
+            ],
+        },
+        {},
+    )
+    reference = {"video_metadata": [dict(metadata)]} if model == "qwen3" else {}
+    expected = processor.processor(
+        text=[prompt],
+        images=[image],
+        videos=[list(frames)],
+        padding=True,
+        return_tensors="pt",
+        do_rescale=True,
+        **reference,
+    )
+    for key in ("pixel_values", "pixel_values_videos"):
+        assert torch.equal(actual[key], expected[key])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
+def test_image_rescale_option_leaves_a_video_request_as_is(model):
+    """`do_rescale` set for images, which HF refuses next to a direct one, leaves videos alone."""
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    processor = _make_qwen_media_processor(model)
+    prompt = "<|vision_start|><|video_pad|><|vision_end|>"
+    metadata = {"total_num_frames": 4, "fps": 2.0, "duration": 2.0, "frames_indices": [0, 1, 2, 3]}
+    clip = np.full((4, 64, 64, 3), 0.5, np.float32)
+
+    def video_pixels(options):
+        media = {"video": [VideoData(clip, dict(metadata))]}
+        return processor._preprocess(prompt, media, options)["pixel_values_videos"]
+
+    assert torch.equal(video_pixels({"images_kwargs": {"do_rescale": False}}), video_pixels({}))
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("dark_image_first", [True, False])
 def test_qwen_raw_float_array_batch_rescale(dark_image_first):
     from tensorrt_llm.inputs.multimodal_data import VideoData
@@ -2040,6 +2102,98 @@ def test_qwen_raw_float_array_batch_rescale(dark_image_first):
         "input_ids",
     ):
         assert torch.equal(actual[key], expected[key])
+
+
+def _scaled_and_raw_arrays():
+    return [np.full((64, 64, 3), 0.5, np.float32), np.full((64, 64, 3), 255, np.float32)]
+
+
+def _scaled_and_raw_clips():
+    from tensorrt_llm.inputs.multimodal_data import VideoData
+
+    metadata = {"total_num_frames": 4, "fps": 2.0, "duration": 2.0, "frames_indices": [0, 1, 2, 3]}
+    return [
+        VideoData(np.full((4, 64, 64, 3), value, np.float32), dict(metadata))
+        for value in (0.5, 255)
+    ]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("model", ["qwen2.5", "qwen3"])
+@pytest.mark.parametrize(
+    "modality, items, options",
+    [
+        # Scaled 0.5 pixels next to raw 255 ones: the request rescales both.
+        ("image", _scaled_and_raw_arrays, {}),
+        # A tensor first: the request rescales neither, set in images_kwargs.
+        (
+            "image",
+            lambda: [torch.full((3, 64, 64), 0.5), np.full((64, 64, 3), 255, np.float32)],
+            {"images_kwargs": {"do_resize": False}},
+        ),
+        # Pinned directly next to a video do_rescale, which HF refuses.
+        ("image", _scaled_and_raw_arrays, {"videos_kwargs": {"do_rescale": True}}),
+        ("video", _scaled_and_raw_clips, {}),
+        (
+            "image",
+            lambda: [torch.full((3, 64, 64), value, dtype=torch.uint8) for value in (0, 255)],
+            {},
+        ),
+    ],
+    ids=[
+        "rescale_scaled_array",
+        "keep_raw_array_in_scope",
+        "rescale_beside_video_option",
+        "rescale_scaled_clip",
+        "rescale_byte_tensors",
+    ],
+)
+def test_encode_media_items_get_the_pixels_of_one_request(
+    model, modality, items, options, monkeypatch
+):
+    """Items sent one by one get the pixels one request with all of them gets."""
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm.llmapi import mm_encoder
+    from tensorrt_llm.llmapi.mm_encoder import MultimodalEncoder
+
+    processor = _make_qwen_media_processor(model)
+    pad = "<|image_pad|>" if modality == "image" else "<|video_pad|>"
+    placeholder = f"<|vision_start|>{pad}<|vision_end|>"
+    key = "pixel_values" if modality == "image" else "pixel_values_videos"
+    media = items()
+    request = processor._preprocess(
+        placeholder * len(media), {modality: copy.deepcopy(media)}, copy.deepcopy(options)
+    )
+    pixels = []
+
+    def generate_async(inputs):
+        processed = processor._preprocess(
+            inputs["prompt"], inputs["multi_modal_data"], inputs.get("mm_processor_kwargs") or {}
+        )
+        pixels.append(processed[key])
+        handle = SharedTensorContainer.from_tensor(torch.zeros(1), local=True).dump_to_dict()
+        handle["metadata"] = {}
+        params = SimpleNamespace(
+            multimodal_embedding_handles=[handle],
+            mrope_position_ids_handle=None,
+            mrope_position_deltas_handle=None,
+        )
+        output = SimpleNamespace(disaggregated_params=params, result=lambda: output)
+        return output
+
+    encoder = object.__new__(MultimodalEncoder)
+    encoder.input_processor = processor
+    encoder.args = SimpleNamespace(
+        max_batch_size=8, multimodal_config=SimpleNamespace(video_pruning_rate=None)
+    )
+    encoder.generate_async = generate_async
+    monkeypatch.setattr(
+        mm_encoder,
+        "MULTIMODAL_PLACEHOLDER_REGISTRY",
+        SimpleNamespace(get_placeholder=lambda model_type, modality: placeholder),
+    )
+    encoder.encode_media({modality: media}, options)
+    assert torch.equal(torch.cat(pixels), request[key])
 
 
 @pytest.mark.cpu_only
@@ -2266,7 +2420,7 @@ _QWEN_VL_ENCODERS = pytest.mark.parametrize(
 )
 
 
-def _qwen_vl_item_grid_case(encoder_cls, expected=None):
+def _qwen_vl_item_grid_case(encoder_cls, expected=None, video_timing=None, builds=1):
     """Return one request's processed data, a stub encoder and the expected grids.
 
     The input processor records each item's grid in prompt order (the runner
@@ -2295,7 +2449,11 @@ def _qwen_vl_item_grid_case(encoder_cls, expected=None):
             ]
             data[modality] = {pixel_key: torch.cat(pixels), grid_key: torch.tensor(grids)}
     processor, _ = _make_qwen_vl_embedding_processor(model, prompt)
-    data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = processor.get_mm_item_metadata(prompt, data)
+    if video_timing is not None:
+        data[processor._VIDEO_TIMING_STASH] = video_timing
+    # Multimodal hashing builds the metadata once before the final build.
+    for _ in range(builds):
+        data[MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = processor.get_mm_item_metadata(prompt, data)
     lengths = [int(np.prod(grid)) // 4 for item in expected for grid in item.values()]
 
     grid_devices = []
@@ -2375,6 +2533,160 @@ def test_prepared_media_requires_processor_item_metadata(fields, hashed, error):
         assert llm._executor.generate_async.call_args.kwargs["multimodal_params"] is params
 
 
+def _prepared_inputs_llm(identity):
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = MagicMock()
+    llm._encode_only = False
+    llm._executor = MagicMock()
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params = MagicMock(return_value=SamplingParams(max_tokens=1))
+    llm._check_arguments = MagicMock()
+    llm._tokenizer = llm._post_processor_hook = None
+    llm.args = SimpleNamespace(mm_encoder_only=False, return_perf_metrics=False)
+    llm.input_processor = SimpleNamespace(encoder_identity=identity)
+    return llm
+
+
+def _item(identity: Optional[str]) -> dict:
+    item = {"mm_embeddings": torch.zeros(4, 8), "image_grid_thw": [1, 4, 4]}
+    return {**item, "encoder_identity": identity} if identity else item
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("own", ["v1:a", None], ids=["preparing_identity", "no_preparing_identity"])
+@pytest.mark.parametrize(
+    "attached, handoff, carried",
+    [
+        ({"image": [_item(None), _item("v1:a")]}, None, "v1:a"),
+        ({"image": (_item(None), _item("v1:a"))}, None, "v1:a"),
+        ({"image": _item("v1:a")}, None, "v1:a"),
+        ({"image": [_item(None), _item(None)]}, None, None),
+        (None, [{}, {"encoder_identity": "v1:a"}], "v1:a"),
+        (None, [{}, {}], None),
+        (None, None, None),
+    ],
+    ids=[
+        "second_item_stamped",
+        "tuple",
+        "single_item",
+        "unstamped_items",
+        "second_handle_stamped",
+        "unstamped_handoff",
+        "raw",
+    ],
+)
+def test_preprocess_carries_the_identity_of_stamped_items(attached, handoff, carried, own):
+    """Prepared inputs carry the identity of stamped items, also from an LLM without one.
+
+    Submitted to an LLM with another identity, a stamped result is rejected.
+    """
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    preparing = _prepared_inputs_llm(own)
+    preparing._preprocess = MagicMock(return_value=([11], None, None, None))
+    inputs = {"prompt": "p"}
+    if attached is not None:
+        inputs["multi_modal_embeddings"] = attached
+    params = None
+    if handoff is not None:
+        params = DisaggregatedParams(
+            request_type="context_and_generation",
+            multimodal_embedding_handles=[
+                {"tensor_size": [4, 8], "metadata": metadata} for metadata in handoff
+            ],
+        )
+
+    prepared = preparing.preprocess(inputs, disaggregated_params=params)
+
+    assert prepared.encoder_identity == carried
+    receiving = _prepared_inputs_llm("v1:b")
+    if carried is None:
+        receiving.generate_async(prepared)
+        receiving._executor.generate_async.assert_called_once()
+        return
+    with pytest.raises(ValueError, match="another vision encoder"):
+        receiving.generate_async(prepared)
+    receiving._executor.generate_async.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("entry", ["preprocess", "generate_async"])
+@pytest.mark.parametrize("handoff", [False, True], ids=["attached", "handoff"])
+def test_llm_without_identity_rejects_items_of_different_encoders(entry, handoff):
+    """Without its own identity to check them against, the LLM requires the items to agree."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+
+    llm = _prepared_inputs_llm(None)
+    inputs = {"prompt": "p", "multi_modal_embeddings": {"image": [_item("v1:a")]}}
+    params = None
+    if handoff:
+        params = DisaggregatedParams(
+            request_type="context_and_generation",
+            multimodal_embedding_handles=[
+                {"tensor_size": [4, 8], "metadata": {"encoder_identity": "v1:b"}}
+            ],
+        )
+    else:
+        inputs["multi_modal_embeddings"]["image"].append(_item("v1:b"))
+
+    with pytest.raises(ValueError, match="different vision encoders"):
+        getattr(llm, entry)(inputs, disaggregated_params=params)
+    llm._executor.generate_async.assert_not_called()
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("handoff", [False, True], ids=["attached", "handoff"])
+def test_items_of_one_encoder_agree(handoff):
+    """Several items stamped by the same encoder pass the agreement check."""
+    from tensorrt_llm.disaggregated_params import DisaggregatedParams
+    from tensorrt_llm.llmapi.llm import _check_encoder_identities_agree
+
+    inputs = {"prompt": "p", "multi_modal_embeddings": {"image": [_item("v1:a")]}}
+    params = None
+    if handoff:
+        params = DisaggregatedParams(
+            request_type="context_and_generation",
+            multimodal_embedding_handles=[
+                {"tensor_size": [4, 8], "metadata": {"encoder_identity": "v1:a"}}
+            ],
+        )
+    else:
+        inputs["multi_modal_embeddings"]["image"].append(_item("v1:a"))
+
+    _check_encoder_identities_agree(inputs, params, lambda: None)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "carried, own, error",
+    [
+        ("v1:a", "v1:a", None),
+        ("v1:a", "v1:b", "Prepared inputs was encoded by another vision encoder"),
+        ("v1:a", None, None),
+        (None, "v1:b", None),
+    ],
+    ids=["same_encoder", "other_encoder", "llm_without_identity", "not_stamped"],
+)
+def test_prepared_inputs_from_another_vision_encoder_are_rejected(carried, own, error):
+    llm = _prepared_inputs_llm(own)
+    params = MultimodalParams(
+        multimodal_input=MultimodalInput([[0] * 8], [0], [1]),
+        multimodal_data={"multimodal_embedding": [torch.zeros(1, 1)]},
+    )
+    prepared = PreprocessedInputs([11], params, encoder_identity=carried)
+
+    if error:
+        with pytest.raises(ValueError, match=error):
+            llm.generate_async(prepared)
+        llm._executor.generate_async.assert_not_called()
+    else:
+        llm.generate_async(prepared)
+        # The rows reach the executor with the prompt.
+        submitted = llm._executor.generate_async.call_args
+        assert submitted.args[0] == [11]
+        assert submitted.kwargs["multimodal_params"] is params
+
+
 @pytest.mark.cpu_only
 @_QWEN_VL_ENCODERS
 def test_qwen_vl_processor_item_grids_match_encoder_row_order(encoder_cls):
@@ -2388,6 +2700,51 @@ def test_qwen_vl_processor_item_grids_match_encoder_row_order(encoder_cls):
     _assert_rows_hold_item_grids(
         torch.cat(encoder.forward([MultimodalParams(multimodal_data=data)])), lengths, expected
     )
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("builds", [1, 2])
+def test_qwen_vl_video_timing_travels_with_its_grid(builds):
+    """Each video's timing goes with its own grid, in prompt order, and attaches back."""
+    first = {"fps": 2.0, "frames_indices": [0, 5, 9, 14]}
+    second = {"fps": 1.0, "frames_indices": [0, 2, 4, 6]}
+    # As the processor records it from HF's resolved video metadata.
+    timing = Qwen3VLInputProcessorBase._video_embedding_timing(
+        None, {"video_metadata": [SimpleNamespace(**first), SimpleNamespace(**second)]}
+    )
+    assert timing == [first, second]
+    items = [
+        {"video_grid_thw": [2, 4, 4]},
+        {"image_grid_thw": [1, 4, 6]},
+        {"video_grid_thw": [2, 4, 6]},
+    ]
+    data, _, expected, _, _ = _qwen_vl_item_grid_case(
+        Qwen3VisionModelBase, expected=items, video_timing=timing, builds=builds
+    )
+    exported = data["multimodal_embedding_metadata"]
+    assert exported == [{**expected[0], **first}, expected[1], {**expected[2], **second}]
+    assert "_video_embedding_timing" not in data
+    # Each exported video resolves to its own timestamps when attached.
+    processor, _ = _make_qwen_vl_embedding_processor("qwen3", [11])
+    resolved = [
+        processor._resolve_external_video_timing("video", tuple(item["video_grid_thw"]), item)
+        for item in (exported[0], exported[2])
+    ]
+    assert resolved == [{"timestamps": [1.25, 5.75]}, {"timestamps": [1.0, 5.0]}]
+    with pytest.raises(ValueError):
+        _qwen_vl_item_grid_case(Qwen3VisionModelBase, video_timing=[first, second])
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "seconds, expected", [(None, [{}]), ([0.5], [{"second_per_grid_ts": 0.5}])]
+)
+def test_qwen2_5_vl_video_timing(seconds, expected):
+    processed = {"video_grid_thw": torch.tensor([[2, 4, 4]])}
+    if seconds is not None:
+        processed["second_per_grid_ts"] = torch.tensor(seconds)
+    timing = modeling_qwen2vl.Qwen2VLInputProcessorBase._video_embedding_timing
+    assert timing(object(), processed) == expected
 
 
 @pytest.mark.cpu_only
@@ -3359,6 +3716,7 @@ def test_normalization_metadata_survives_processor_output(
         "image_grid_thw": torch.tensor([[1, 2, 2]]),
         "pixel_values_videos": torch.zeros((4, 1536), dtype=torch.uint8),
         "video_grid_thw": torch.tensor([[1, 2, 2]]),
+        "video_metadata": [SimpleNamespace(fps=2.0, frames_indices=[0, 1])],
         "vision_normalization": {"image": spec, "video": spec},
     }
     monkeypatch.setattr(processor, "_preprocess", lambda *args: processed)
@@ -3371,6 +3729,10 @@ def test_normalization_metadata_survives_processor_output(
         bucket = extra["multimodal_data"][modality]
         assert bucket[pixel_key].dtype == torch.uint8
         assert bucket["vision_normalization"] == spec
+    # The video timing rides along for the item's exported metadata.
+    assert extra["multimodal_data"]["_video_embedding_timing"] == [
+        {"fps": 2.0, "frames_indices": [0, 1]}
+    ]
 
 
 @pytest.mark.cpu_only

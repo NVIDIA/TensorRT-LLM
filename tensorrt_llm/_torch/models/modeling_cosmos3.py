@@ -58,6 +58,9 @@ PLACEHOLDER_METADATA = MultimodalPlaceholderMetadata(
 
 
 class Cosmos3InputProcessor(Qwen3VLInputProcessorBase):
+    # MultimodalEncoder.encode_media is not yet verified against this model.
+    exports_embedding_metadata = False
+
     # Keep the frames of an already sampled clip unless the request asks for sampling.
     video_frame_sampler = VideoFrameSampler(default_enabled=False)
 

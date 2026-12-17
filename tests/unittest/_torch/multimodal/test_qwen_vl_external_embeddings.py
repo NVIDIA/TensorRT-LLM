@@ -433,3 +433,27 @@ def test_embeddings_without_a_local_encoder_or_handoff_are_rejected_at_admission
     model.mm_encoder_groups = _qwen_vision_groups(torch.cat)
     with pytest.raises(ValueError, match="per-item output lengths"):
         model.validate_multimodal_request_data({"image": {}})
+
+
+@pytest.mark.parametrize("own", ["v1:own", None], ids=["checkpoint_identity", "no_identity"])
+@pytest.mark.parametrize("identity", ["v1:own", "v1:other", "", None, 7])
+def test_encoder_identity_is_checked_and_left_out_of_the_cache_key(
+    identity: object, own: Optional[str]
+) -> None:
+    """An item from another vision encoder is rejected; a matching one attaches as if unstamped.
+
+    A checkpoint without an identity takes any string identity.
+    """
+    processor = _make_processor(Qwen3VLInputProcessorBase)
+    processor.encoder_identity = own
+    video = _video(2, 4, 2, video_timestamps=[0.25, 1.25])
+    stamped = {"video": [{**video, "encoder_identity": identity}]}
+    if not isinstance(identity, str) or own not in (None, identity):
+        with pytest.raises(ValueError, match="another vision encoder|must be a string"):
+            _attach(processor, _FRAMED_VIDEO, stamped)
+        return
+    assert _hashes(processor, _FRAMED_VIDEO, stamped) == _hashes(
+        processor, _FRAMED_VIDEO, {"video": [video]}
+    )
+    # The caller's item keeps its identity.
+    assert stamped["video"][0]["encoder_identity"] == identity
