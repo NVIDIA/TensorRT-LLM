@@ -30,6 +30,7 @@ class TestModelingV2KimiK31ProMxfp4Sm103Dep(_K31Target):
     """kimi-k3.1-pro-mxfp4 / sm_103 / dep, the language model."""
 
     pytestmark = skip_not_sm103
+    REQUIRES_MULTICAST = True
     DEPLOYMENTS = {
         "test_gsm8k": ("dep16",),
         "test_gsm8k_dflash2": ("dep16",),
