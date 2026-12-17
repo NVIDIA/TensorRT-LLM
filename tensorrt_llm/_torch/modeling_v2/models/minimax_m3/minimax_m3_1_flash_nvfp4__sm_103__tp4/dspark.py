@@ -95,6 +95,24 @@ from .ops.gemm.m31_fc_shard import FcShard
 # capacity: fixed: allgather_cast.MAX_ROWS, the verify rows of 8 requests at draft length 7.
 A1_MAX_ROWS = 64
 
+# The engine DSpark worker's optional drafter hooks that prebuild arms; without any of them prebuild arms nothing and the
+# engine's DSpark paths run.
+_WORKER_HOOKS = (
+    "enable_lean_glue",
+    "enable_fused_drafter_inputs",
+    "enable_fused_ctx_advance",
+    "enable_fused_block_refresh",
+    "enable_fused_forward_indices",
+    "enable_fused_qk_norm_rope",
+    "enable_fused_qk_norm_rope_append",
+    "enable_attention_pdl",
+    "enable_fused_ar_norm",
+    "enable_fused_ar_norm_op",
+    "enable_fused_kv_rewind",
+    "enable_fused_ctx_store",
+    "enable_ancestral_override",
+)
+
 
 def is_standalone_dspark(spec_config) -> bool:
     """Whether the deployment runs a standalone DSpark drafter (its own checkpoint, `decoding_type: DSpark`)."""
@@ -373,6 +391,13 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
     def prebuild(self, lm_head: nn.Module, draft_model) -> None:
         """Arm the drafter hooks and set up every fused path (see the module docstring), outside capture, on every rank
         in this order (the set-ups that agree across ranks are collective)."""
+        missing = [name for name in _WORKER_HOOKS if not hasattr(self, name)]
+        if missing:
+            logger.info(
+                f"M3.1 DSpark: prebuild skipped: the DSpark worker has no {missing[0]} hook "
+                f"({len(missing)} of {len(_WORKER_HOOKS)} missing); the engine's DSpark paths run"
+            )
+            return
         device = lm_head.weight.device
         k = int(self.max_draft_len)
         _step_nodes.warm_up(device, int(lm_head.weight.shape[-1]), 1)
