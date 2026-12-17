@@ -996,7 +996,7 @@ def _gather_beam_histories_kernel(
         mask=mask,
         other=0,
     )
-    out_base = (req * out_beams + beam) * max_generated + offsets
+    out_base = (req.to(tl.int64) * out_beams + beam) * max_generated + offsets.to(tl.int64)
     tl.store(out_tokens_ptr + out_base, tok, mask=mask)
     if HAS_LOG_PROBS:
         lp = tl.load(

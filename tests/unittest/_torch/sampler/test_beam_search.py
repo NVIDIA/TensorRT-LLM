@@ -2655,6 +2655,9 @@ def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
     assert cba_group.active_tokens.shape == (2, num_beams, short_gen)
     assert cba_group.active_log_probs is not None
     assert cba_group.active_log_probs.shape == (2, num_beams, short_gen)
+    for copied in copied_tensors:
+        if copied.ndim == 3:
+            assert copied.shape[-1] <= short_gen
 
     b_short = _prepare_beam_history_cba(req_short, cba_group=cba_group)
     b_long = _prepare_beam_history_cba(req_long, cba_group=cba_group)
@@ -2671,9 +2674,12 @@ def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
         torch.tensor([[-0.4, -0.5, -0.3], [-0.1, -0.2, -0.6]]))
     torch.testing.assert_close(
         h_long.tokens, torch.tensor([[31, 32], [41, 42]], dtype=torch.int32))
+    assert h_long.logprobs is None
+    assert h_long.logprobs_indices is None
 
     # Context-only requests never finalize on the context server, so
-    # prepare_beam_histories must skip all D2H copies for them.
+    # prepare_beam_histories must skip all D2H copies for them, and in a mixed
+    # batch skipped requests keep their None slot aligned with eligible ones.
     copied_tensors.clear()
     ctx_only = _make_req(2, 0, long_prompt, 1, return_log_probs=False)
     ctx_only_stub = types.SimpleNamespace(
@@ -2687,6 +2693,18 @@ def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
     assert builders == [None]
     assert side_event is None
     assert copied_tensors == []
+
+    mixed_builders, _ = handler.prepare_beam_histories(
+        [cast(LlmRequest, ctx_only_stub), req_long],
+        store.first_finish_reasons,
+    )
+    assert len(mixed_builders) == 2
+    assert mixed_builders[0] is None
+    assert mixed_builders[1] is not None
+    h_mixed = mixed_builders[1]()
+    assert h_mixed is not None
+    torch.testing.assert_close(
+        h_mixed.tokens, torch.tensor([[31, 32], [41, 42]], dtype=torch.int32))
 
 
 @pytest.mark.cpu_only

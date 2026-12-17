@@ -302,8 +302,10 @@ class BeamSearchStore:
                 ),
             )
         elif need_log_probs and self.cba.original_log_probs is None:
-            self.cba.original_log_probs = torch.zeros(shape, device=device, dtype=torch.float32)
-            self.cba.cba_log_probs = torch.zeros(shape, device=device, dtype=torch.float32)
+            orig_lp = torch.zeros(shape, device=device, dtype=torch.float32)
+            cba_lp = torch.zeros(shape, device=device, dtype=torch.float32)
+            self.cba.original_log_probs = orig_lp
+            self.cba.cba_log_probs = cba_lp
         return self.cba
 
 
