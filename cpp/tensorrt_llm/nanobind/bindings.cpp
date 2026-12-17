@@ -32,7 +32,7 @@
 #include <torch/extension.h>
 #include <vector>
 
-#include "direct_grpc/ring_bridge.h"
+#include "direct_grpc/ringBridge.h"
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"

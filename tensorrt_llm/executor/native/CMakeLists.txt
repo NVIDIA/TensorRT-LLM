@@ -109,9 +109,7 @@ add_custom_target(engine_wire_proto DEPENDS ${ENGINE_WIRE_PB_OUTPUTS}
                                             ${ENGINE_WIRE_PY_OUTPUTS})
 
 set(ENGINE_WIRE_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/engineWire.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/direct_grpc/ring_bridge.cpp
-    ${ENGINE_WIRE_PB_SOURCES}
+    ${CMAKE_CURRENT_SOURCE_DIR}/engineWire.cpp ${ENGINE_WIRE_PB_SOURCES}
     PARENT_SCOPE)
 set(ENGINE_WIRE_INCLUDE_DIRS
     ${CMAKE_CURRENT_SOURCE_DIR} ${ENGINE_WIRE_GENERATED_DIR}
