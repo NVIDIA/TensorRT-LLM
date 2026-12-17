@@ -2567,12 +2567,14 @@ class DFlashWorker(SpecWorkerBase):
         out)` (query [B, block_size, num_heads, head_dim]; block_key / block_value [B, block_size, num_kv_heads,
         head_dim], already appended to `layer_cache`) must write `out` [B * block_size, num_heads, head_dim] as the
         stock decode followed by the installed later-key merge would (for example with a decode launcher that writes
-        the softmax statistics the merge reads) and return True, or return False having written nothing, decided by
-        shapes and layouts only.
+        the softmax statistics the merge reads), except for the rounding noted below, and return True, or return False
+        having written nothing, decided by shapes and layouts only.
 
         `block_key` / `block_value` are the block's K / V as computed, in the drafter's activation dtype, even when
         `layer_cache` holds another dtype (a declared FP8 draft pool, whose append still converts them). The caller
-        never converts them: the hook owns any conversion to the pool dtype, and may merge them as computed."""
+        never converts them: the hook owns any conversion to the pool dtype, and may merge them as computed. The stock
+        merge takes them converted to the pool dtype, so on such a pool the two outputs may differ by that rounding
+        (and by the saturation of values past the pool dtype's range)."""
         if not hasattr(draft_model, "_dflash_decode_merge"):
             return False
         draft_model._dflash_decode_merge = decode_merge
