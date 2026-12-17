@@ -18,8 +18,10 @@ from tensorrt_llm._torch.moe.fused_moe.adaptive_eplb.policy import (
     agreed_timings,
     choose_layers_to_install,
     evaluate_gains,
+    evaluate_window_gains,
     fixed_install_ms,
     plan_layout,
+    price_window_launches,
     slot_rows,
     solve_shares,
 )
@@ -346,6 +348,136 @@ def test_a_step_takes_the_costs_of_the_bucket_it_pads_to():
         own.trusted
         and not TimeModel(1, 2, 3, 4, 1, 8, ((40, 1, 5, 0, True, 8, False),)).at(1).trusted
     )
+
+
+@pytest.mark.parametrize(
+    ("launches", "bounds", "launch_rows", "second_trusted", "want_reason", "want_buckets"),
+    [
+        (
+            [(40.0, 6.0), (160.0, 2.0)],
+            (40.0, 160.0),
+            ((0.0, 64.0), (64.0, 256.0)),
+            True,
+            None,
+            [0, 1],
+        ),
+        (
+            [(72.0, 4.0)],
+            (72.0, 72.0),
+            ((0.0, 64.0), (96.0, 256.0)),
+            True,
+            "no_kernel_calibration",
+            [],
+        ),
+        (
+            [(40.0, 3.0), (160.0, 1.0)],
+            (40.0, 160.0),
+            ((0.0, 64.0), (64.0, 256.0)),
+            False,
+            "untrusted_calibration",
+            [],
+        ),
+        (
+            [(300.0, 2.0)],
+            (300.0, 300.0),
+            ((0.0, 64.0), (64.0, 256.0)),
+            True,
+            "beyond_calibration",
+            [],
+        ),
+        ([], (40.0, 160.0), ((0.0, 64.0), (64.0, 256.0)), True, "mixed_buckets", []),
+        ([(40.0, 4.0)], (40.0, 40.0), ((0.0, 64.0), (64.0, 256.0)), True, None, [0]),
+        ([(256.0, 4.0)], (256.0, 256.0), ((0.0, 64.0), (64.0, 256.0)), True, None, [1]),
+    ],
+)
+def test_price_window_launches_and_weighted_gains(
+    launches, bounds, launch_rows, second_trusted, want_reason, want_buckets
+):
+    """Per-forward launch counts weight calibrated buckets when all active buckets are trusted,
+    distinguish an uncalibrated kernel from a failed hold-out check, and price a full-bucket launch
+    (attention TP) on the bucket calibrated on that kernel."""
+    scales = (
+        (40.0, 1.0, 5.0, 0.0, False, 256, True),
+        (160.0, 3.0, 5.0, 0.0, False, 256, second_trusted),
+    )
+    model = replace(MODEL, scales=scales, launch_rows=launch_rows)
+    pricing = price_window_launches(launches, bounds, 40.0, model)
+    assert pricing.reason == want_reason
+    assert [b for b, *_ in pricing.buckets] == want_buckets
+    if want_reason is not None:
+        return
+    home = GEOMETRY.home_layout()[None]
+    replicated = home.copy()
+    replicated[0, [4, 10]] = 0
+    load = np.full((1, 16), 80.0)
+    load[0, 0] = 1600.0
+    sh_h, sh_r = even_shares(home), even_shares(replicated)
+    got = evaluate_window_gains(load, home, sh_h, replicated, sh_r, pricing.buckets, GEOMETRY)
+    if len(want_buckets) == 1:
+        (b_idx,) = want_buckets
+        assert pricing.buckets[0][2] == 1.0 and pricing.primary_bucket == b_idx
+        assert pricing.primary_scale == 1.0
+        ref = evaluate_gains(
+            load, home, sh_h, replicated, sh_r, model.bucket_model(b_idx), GEOMETRY
+        )
+        assert got.tobytes() == ref.tobytes()
+    else:
+        assert [w for _, _, w, *_ in pricing.buckets] == pytest.approx([0.75, 0.25])
+        assert [s for *_, s in pricing.buckets] == pytest.approx([40.0 / 70.0, 160.0 / 70.0])
+        assert pricing.primary_bucket == 0 and pricing.primary_scale == pytest.approx(40.0 / 70.0)
+        g0 = evaluate_gains(
+            load * (40.0 / 70.0), home, sh_h, replicated, sh_r, model.bucket_model(0), GEOMETRY
+        )
+        g1 = evaluate_gains(
+            load * (160.0 / 70.0), home, sh_h, replicated, sh_r, model.bucket_model(1), GEOMETRY
+        )
+        assert got == pytest.approx(0.75 * g0 + 0.25 * g1)
+
+
+def test_mixed_bucket_load_scaling_prevents_sign_reversal_and_unhinted_picks_trusted_fit():
+    ep32 = ExpertGeometry(384, 512, 32)
+    home = ep32.home_layout()[None]
+    plan = plan_layout(np.r_[80.0, np.full(383, 4.0)], ep32, home[0], home[0], 385)
+    rep = plan.layout[None]
+    sh_h, sh_r = even_shares(home), even_shares(rep)
+    tm = TimeModel(
+        per_active_slot_us=3.0,
+        per_extra_tile_us=3.0,
+        per_row_us=0.0,
+        hot_slot_extra_tile_us=2.0,
+        scale=1.0,
+        tile_rows=64,
+        scales=(
+            (32.0, 1.0, 3.0, 0.25, False, 64, True),
+            (128.0, 1.0, 3.0, 0.25, False, 64, True),
+        ),
+        launch_rows=((0.0, 64.0), (64.0, 256.0)),
+    )
+    load_4 = np.r_[40.0, np.full(383, 2.0)][None]
+    load_12 = 3.0 * load_4
+    load_mean = 0.5 * (load_4 + load_12)
+    g4 = evaluate_gains(load_4, home, sh_h, rep, sh_r, tm.bucket_model(0), ep32)[0] * 1e3
+    g12 = evaluate_gains(load_12, home, sh_h, rep, sh_r, tm.bucket_model(1), ep32)[0] * 1e3
+    assert (g4, g12) == pytest.approx((-3.25, 1.75))
+    pricing = price_window_launches([(32.0, 10.0), (96.0, 10.0)], (32.0, 96.0), 64.0, tm)
+    got_us = evaluate_window_gains(load_mean, home, sh_h, rep, sh_r, pricing.buckets, ep32)[0] * 1e3
+    assert got_us == pytest.approx(-0.75)
+
+    # Unhinted Attention TP on a shared 256-token rung (1536 max rows): selects fit by actual rows.
+    tp_tm = replace(
+        tm,
+        scales=(
+            (96.0, 1.0, 3.0, 0.0, False, 64, True),
+            (768.0, 2.0, 3.0, 0.0, False, 64, False),
+        ),
+        launch_rows=((0.0, 1536.0), (0.0, 1536.0)),
+    )
+    ok_16 = price_window_launches([(1536.0, 8.0)], (1536.0, 1536.0), 96.0, tp_tm, unhinted=True)
+    assert ok_16.reason is None and ok_16.primary_bucket == 0
+    bad_128 = price_window_launches([(1536.0, 8.0)], (1536.0, 1536.0), 768.0, tp_tm, unhinted=True)
+    assert bad_128.reason == "untrusted_calibration"
+    split = price_window_launches([(1536.0, 8.0)], (1536.0, 1536.0), 3072.0, tp_tm, unhinted=True)
+    assert split.reason == "beyond_calibration"
 
 
 # ------ Share solver (was test_adaptive_eplb_shares.py) -------------------------------------------

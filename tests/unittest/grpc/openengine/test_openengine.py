@@ -16,11 +16,13 @@
 
 import asyncio
 import gc
+import os
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
@@ -60,7 +62,9 @@ def test_format_bind_address_brackets_ipv6() -> None:
 
 
 @pytest.mark.parametrize("option", ["enable_kv_cache_events", "openengine-enable-load-metrics"])
-def test_remote_openengine_rejects_local_kv_hooks_before_binding(monkeypatch, option):
+def test_remote_openengine_rejects_local_kv_hooks_before_binding(
+    monkeypatch: pytest.MonkeyPatch, option: str
+) -> None:
     from tensorrt_llm.llmapi import KVEventsConfig
     from tensorrt_llm.llmapi.engine_client.grpc.capabilities import CapabilityCache
 
@@ -73,7 +77,7 @@ def test_remote_openengine_rejects_local_kv_hooks_before_binding(monkeypatch, op
             ),
             _enable_routing_load=option == "openengine-enable-load-metrics",
         ),
-        _executor=SimpleNamespace(capabilities=CapabilityCache()),
+        _executor=SimpleNamespace(is_external_grpc_engine=True, capabilities=CapabilityCache()),
     )
     monkeypatch.setattr(grpc.aio, "server", lambda *a, **kw: pytest.fail("gRPC server created"))
     with pytest.raises(ValueError, match=option):
@@ -776,30 +780,35 @@ def test_metrics_cli_rejects_incompatible_server_options(
     ids=["endpoint-only", "matching-override", "conflicting-override", "override-only"],
 )
 def test_cli_dispatches_remote_engine_to_openengine(
-    monkeypatch, tmp_path, endpoint, override, accepted
-):
-    import os
-
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    endpoint: str | None,
+    override: str | None,
+    accepted: bool,
+) -> None:
     from click.testing import CliRunner
 
     import tensorrt_llm.commands.serve as serve_mod
     import tensorrt_llm.grpc.openengine.server as oe_server
 
-    captured = {}
-
-    def launch_server(**kwargs):
-        captured.update(kwargs)
-        captured["endpoint"] = os.environ["TLLM_ENGINE_ENDPOINT"]
-
+    launch_endpoints: list[str | None] = []
+    launch_server = Mock(
+        side_effect=lambda **_: launch_endpoints.append(os.getenv("TLLM_ENGINE_ENDPOINT"))
+    )
+    provision = Mock(wraps=serve_mod._provision_kv_cache_pool)
+    monkeypatch.delenv("TLLM_EXECUTOR_ATTACH_INFO", raising=False)
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    monkeypatch.setattr(serve_mod, "_provision_kv_cache_pool", provision)
     monkeypatch.setattr(oe_server, "launch_server", launch_server)
     args = [str(tmp_path), "--grpc", "--grpc-protocol", "openengine"]
     if override is not None:
         config = tmp_path / "openengine.yaml"
         config.write_text(
-            f"env_overrides:\n  TLLM_ENGINE_ENDPOINT: '{override}'\n", encoding="utf-8"
+            f"num_serve_frontends: '1'\nenv_overrides:\n  TLLM_ENGINE_ENDPOINT: '{override}'\n",
+            encoding="utf-8",
         )
         args.extend(["--config", str(config)])
+        args.extend(["--set", "kv_cache_config.kv_events_config.enable_kv_cache_events='false'"])
     result = CliRunner().invoke(
         serve_mod.serve,
         args,
@@ -808,11 +817,15 @@ def test_cli_dispatches_remote_engine_to_openengine(
     if not accepted:
         assert result.exit_code == 2, result.exception or result.output
         assert "does not allow env_overrides to change it" in result.output
-        assert not captured
+        provision.assert_not_called()
+        launch_server.assert_not_called()
         return
     assert result.exit_code == 0, result.exception or result.output
-    assert captured["endpoint"] == endpoint
-    assert captured["llm_args"]["num_serve_frontends"] == 1
+    assert launch_endpoints == [endpoint]
+    llm_args = launch_server.call_args.kwargs["llm_args"]
+    provision.assert_called_once()
+    assert provision.call_args.kwargs["owns_engine"] is False
+    assert llm_args["num_serve_frontends"] == 1
 
 
 @pytest.mark.parametrize(

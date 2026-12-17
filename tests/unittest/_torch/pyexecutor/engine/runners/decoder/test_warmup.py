@@ -30,6 +30,7 @@ from _torch.pyexecutor.engine_test_utils import (
     DummyModel,
     _agreement,
     _capture_tllm_logs,
+    _create_request,
     kv_cache_manager,
 )
 from test_common.interface_checks import mock_target
@@ -42,6 +43,8 @@ from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadat
 from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.custom_ops.torch_custom_ops import MXFP8GemmRunner
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM, remove_weights
+from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
 from tensorrt_llm._torch.modules.linear import MXFP8LinearMethod
 from tensorrt_llm._torch.moe.fused_moe.per_layer_dynamic_eplb import PerLayerDynamicMoeLoadBalancer
 from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
@@ -286,25 +289,31 @@ def _general_warmup_engine(*, world_size: int, dwdp_size: int) -> DecoderWarmup:
 _KV_ALLOC_ERROR = "Can't allocate new blocks for window size 8"
 
 
-def _mamba_engine(*, world_size: int = 1, dwdp_size: int = 0) -> tuple[DecoderWarmup, object]:
+def _mamba_engine(
+    *, world_size: int = 1, dwdp_size: int = 0, budget: int = 8, draft_len: int = 0
+) -> tuple[DecoderWarmup, object]:
     engine = _engine(
         world_size=world_size,
         dwdp_size=dwdp_size,
         config=decoder_config(
-            max_num_tokens=8, max_batch_size=4, max_seq_len=8, enable_autotuner=False
+            max_num_tokens=8192,
+            max_batch_size=32,
+            max_seq_len=512,
+            max_total_draft_tokens=draft_len,
+            enable_autotuner=False,
         ),
     )
     engine._graphs = SimpleNamespace(no_cuda_graph=contextlib.nullcontext)
     # The warmup resolves its chunk-alignment variant off the model's Mamba
     # metadata class; a model declaring none takes the ``Mamba2Metadata``
     # default, i.e. no alignment rewrite.
-    engine.model = SimpleNamespace(modules=lambda: iter(()))
+    engine.model = SimpleNamespace()
     batch = object()
     engine._dummy_requests = SimpleNamespace(
         release_batch_context=lambda *_a, **_kw: _released_batch(batch)
     )
 
-    cache_manager = _StandInMambaCacheManager()
+    cache_manager = _StandInMambaCacheManager(available_tokens=budget)
     resource_manager = SimpleNamespace(
         get_resource_manager=lambda key: (
             cache_manager if key == ResourceManagerType.KV_CACHE_MANAGER else None
@@ -314,14 +323,7 @@ def _mamba_engine(*, world_size: int = 1, dwdp_size: int = 0) -> tuple[DecoderWa
 
 
 def _run_mamba_warmup(engine: DecoderWarmup, resource_manager: object) -> None:
-    with (
-        mock.patch.object(
-            warmup_module.Mamba2Metadata,
-            "force_initial_states_for_warmup",
-            side_effect=contextlib.nullcontext,
-        ),
-        mock.patch.object(warmup_module, "clear_memory_buffers"),
-    ):
+    with mock.patch.object(warmup_module, "clear_memory_buffers"):
         engine._run_mamba_hybrid_warmup(resource_manager)
 
 
@@ -1126,6 +1128,160 @@ def test_warmup_phases_pass_configured_speculation_state(phase: str) -> None:
 
 
 @pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("draft_len", "budget", "mixed", "extra", "budget_votes", "peer_votes"),
+    [
+        (
+            0,
+            32,
+            [(32, 16)],
+            [(17, 1), (28, 1), (18, 2), (27, 16), (2, 1), (3, 2), (17, 16)],
+            [1] * 8,
+            [],
+        ),
+        # The peer's 32 tokens rule out the 16-request batches that fit locally.
+        (
+            3,
+            96,
+            [],
+            [(84, 1), (95, 1), (88, 2), (5, 1), (9, 2)],
+            [1, 1, 1, 1, 0, 1, 1, 1],
+            [0, 1, 1, 1, 0, 1, 1, 0],
+        ),
+        (7, 32, [], [(24, 1), (9, 1), (25, 3)], [0, 1, 0, 0, 0, 1, 1, 0], []),
+        # Both sides of a 144/128 split must agree on the same passes.
+        (
+            7,
+            144,
+            [],
+            [(136, 1), (9, 1), (25, 3)],
+            [1, 1, 0, 0, 0, 1, 1, 1],
+            [0, 1, 0, 0, 0, 1, 1, 0],
+        ),
+        (
+            7,
+            128,
+            [],
+            [(120, 1), (9, 1), (25, 3)],
+            [0, 1, 0, 0, 0, 1, 1, 0],
+            [1, 1, 0, 0, 0, 1, 1, 1],
+        ),
+    ],
+)
+def test_gdn_warmup_proposes_shapes_in_order_across_ranks(
+    draft_len: int,
+    budget: int,
+    mixed: list[tuple[int, int]],
+    extra: list[tuple[int, int]],
+    budget_votes: list[int],
+    peer_votes: list[int],
+) -> None:
+    """A pipeline stage with no local state still participates in the model's warmup."""
+    engine, resources = _mamba_engine(world_size=2, budget=budget, draft_len=draft_len)
+    engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
+    cache = resources.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+    cache.local_num_mamba_layers = 0
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    initial_states = []
+    engine._forward_warmup = lambda *a, **kw: initial_states.append(
+        GDNMambaMetadata._warmup_force_initial_states
+    )
+    peer = iter([1, 1, *peer_votes])
+    gather = engine.dist.allgather = Mock(side_effect=lambda value: [value, next(peer, value)])
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+
+    shapes = [(budget, 0)] * 2 + [(budget - 4, 0), *mixed, (budget - 4, 2), (1, 0), *extra]
+    assert [c.args[1:] for c in create.call_args_list] == shapes
+    assert initial_states == [False, True] + [False] * (len(shapes) - 2)
+    assert [c.args[0] for c in gather.call_args_list] == [1, 1, *budget_votes] + [1] * len(shapes)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(("budget", "prefill_tokens"), [(129, 1), (144, 16)])
+def test_gdn_warmup_builds_mixed_batch_with_seven_drafts(budget: int, prefill_tokens: int) -> None:
+    engine, resources = _mamba_engine(budget=budget, draft_len=7)
+    engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    engine._forward_warmup = Mock()
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+    mixed = [c.args[1] for c in create.call_args_list if c.args[2] == 16]
+    # The (1, 16) cross term also fits, even when the two candidates coincide.
+    assert mixed == [budget, 129]
+
+    config = decoder_config(
+        max_batch_size=32, max_num_tokens=budget, spec_config=MTPDecodingConfig(max_draft_len=7)
+    )
+    factory = decoder_warmup(config)._dummy_requests
+    cache = SimpleNamespace(
+        is_context_only_cache=False,
+        tokens_per_block=16,
+        get_num_available_tokens=lambda **_: config.max_num_tokens,
+        get_num_free_blocks=lambda: config.max_batch_size,
+        add_dummy_requests=lambda ids, token_nums, **_: [
+            _create_request(n, i) for i, n in zip(ids, token_nums, strict=True)
+        ],
+    )
+    resources = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache})
+    batch = factory.create_warmup_request(resources, mixed[0], 16, least_requests=False)
+
+    assert batch is not None
+    assert len(batch.generation_requests) == 16
+    assert all(len(req.py_draft_tokens) == 7 for req in batch.generation_requests)
+    assert sum(req.py_prompt_len for req in batch.context_requests) == prefill_tokens
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("metadata_cls", "budget", "alignment"),
+    [
+        (None, 4097, None),
+        (KimiK3MambaMetadata, 32, 16),
+        (GDNMambaMetadata, 31, None),
+        (GDNMambaMetadata, 4, None),
+        (GDNMambaMetadata, 3, None),
+    ],
+)
+def test_mamba_warmup_without_extra_shapes(
+    metadata_cls: type | None, budget: int, alignment: int | None
+) -> None:
+    """Sharing a GDN manager does not opt a target into the GDN mixer's prefill kernels."""
+    engine, resources = _mamba_engine(budget=budget)
+    engine.model = SimpleNamespace(mamba_metadata_cls=metadata_cls)
+    cache = resources.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
+    cache.mamba_metadata_cls = GDNMambaMetadata
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+
+    if budget == 3:
+        create.assert_not_called()
+        return
+    assert [c.args[1:] for c in create.call_args_list] == [(min(budget, 4096), 0)] * 2
+    assert [c.kwargs["chunk_alignment"] for c in create.call_args_list] == [alignment] * 2
+    assert [c.kwargs["chunk_aligned"] for c in create.call_args_list] == [False, True]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enabled", [False, True])
+def test_gdn_warmup_respects_switch_and_peer_budget(
+    monkeypatch: pytest.MonkeyPatch, enabled: bool
+) -> None:
+    monkeypatch.setenv("TLLM_MAMBA_MULTISEQ_WARMUP", "1" if enabled else "0")
+    engine, resources = _mamba_engine(world_size=2, budget=4096)
+    engine.model = SimpleNamespace(mamba_metadata_cls=GDNMambaMetadata)
+    create = engine._dummy_requests.create_warmup_request = Mock()
+    # The peer has space for the two base passes only.
+    gather = engine.dist.allgather = Mock(side_effect=[[1, 1], [1, 0], [1, 1], [1, 1]])
+    with _no_cuda_side_effects():
+        _run_mamba_warmup(engine, resources)
+
+    assert gather.call_count == (4 if enabled else 0)
+    assert [c.args[1:] for c in create.call_args_list] == ([(4096, 0)] * 2 if enabled else [])
+
+
+@pytest.mark.cpu_only
 def test_mamba_hybrid_warmup_returns_early_without_recurrent_state() -> None:
     """A cache manager that declares no recurrent state exits ``_run_mamba_hybrid_warmup`` early."""
     requests = Mock()
@@ -1759,7 +1915,8 @@ class TestWarmupCleanup(unittest.TestCase):
         calls = []
 
         @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
+        def flashinfer_autotune(**kwargs) -> Iterator[None]:
+            assert kwargs == {"skip_ops": {"trtllm_batch_decode_mla"}}
             calls.append("flashinfer_autotune_enter")
             yield
             calls.append("flashinfer_autotune_exit")
@@ -1823,7 +1980,8 @@ class TestWarmupCleanup(unittest.TestCase):
             calls.append("trtllm_autotune_exit")
 
         @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
+        def flashinfer_autotune(**kwargs) -> Iterator[None]:
+            assert kwargs == {"skip_ops": {"trtllm_batch_decode_mla"}}
             calls.append("flashinfer_autotune_enter")
             yield
             calls.append("flashinfer_autotune_exit")
@@ -1951,7 +2109,8 @@ class TestWarmupCleanup(unittest.TestCase):
             calls.append("autotune_exit")
 
         @contextlib.contextmanager
-        def flashinfer_autotune() -> Iterator[None]:
+        def flashinfer_autotune(**kwargs) -> Iterator[None]:
+            assert kwargs == {"skip_ops": {"trtllm_batch_decode_mla"}}
             calls.append("flashinfer_autotune_enter")
             yield
             calls.append("flashinfer_autotune_exit")

@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import subprocess
 import sys
 import textwrap
@@ -39,6 +40,54 @@ from tensorrt_llm.serve.runtime_control_auth import build_runtime_control_auth_h
 pytestmark = [pytest.mark.cpu_only, pytest.mark.threadleak(enabled=False)]
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+@pytest.mark.parametrize(
+    ("openengine", "option", "use_override"),
+    [
+        (False, "kv_connector_config", False),
+        (True, "kv_connector_config", False),
+        (False, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", False),
+        (True, "enable_kv_cache_events", True),
+    ],
+)
+def test_remote_frontend_rejects_local_kv_config_before_launch(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    openengine: bool,
+    option: str,
+    use_override: bool,
+) -> None:
+    """Reject engine-only settings before either frontend can wait for a connection."""
+    config = tmp_path / "frontend.yaml"
+    args = [str(tmp_path), "--config", str(config)]
+    launch = Mock()
+    monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
+    if openengine:
+        from tensorrt_llm.grpc.openengine import server as oe_server
+
+        monkeypatch.setattr(oe_server, "launch_server", launch)
+        args.extend(["--grpc", "--grpc-protocol", "openengine"])
+    else:
+        monkeypatch.setattr(serve_mod, "launch_server", launch)
+    if option == "kv_connector_config":
+        config.write_text("kv_connector_config: {connector: mooncake-store}\n", encoding="utf-8")
+    else:
+        config.write_text(
+            "kv_cache_config:\n  kv_events_config:\n    enable_kv_cache_events: true\n",
+            encoding="utf-8",
+        )
+        if use_override:
+            # A nested override turns the validated KvCacheConfig back into a mapping.
+            args.extend(["--set", "kv_cache_config.kv_events_config.hwm=100"])
+    result = CliRunner().invoke(
+        serve_mod.serve, args, env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"}
+    )
+    assert result.exit_code == 2, result.exception or result.output
+    assert "TLLM_ENGINE_ENDPOINT does not support" in result.output
+    assert option in result.output
+    launch.assert_not_called()
 
 
 def test_serve_env_endpoint_validation_and_dispatch(
@@ -1139,26 +1188,36 @@ def test_external_custom_engine_subprocess_openai_asgi_e2e(
                         await asyncio.sleep(0.05)
                     assert cancelled, "Expected CancelBatch handle on external engine"
 
-                    # 7b. Unsupported control endpoints return HTTP 501; /memory_report keeps auth dep
+                    # 7b. Unsupported control endpoints return HTTP 501; auth-protected routes keep auth dep
+                    r_501 = await client.get("/v1/data_transceiver_state")
+                    assert r_501.status_code == 501, (
+                        "GET",
+                        "/v1/data_transceiver_state",
+                        r_501.status_code,
+                        r_501.text,
+                    )
                     for method, path in (
-                        ("GET", "/v1/data_transceiver_state"),
+                        ("GET", "/memory_report"),
                         ("POST", "/start_profile"),
                         ("POST", "/stop_profile"),
                     ):
-                        r_501 = await client.request(method, path)
-                        assert r_501.status_code == 501, (
+                        r_unauth = await client.request(method, path)
+                        assert r_unauth.status_code == 401, (
                             method,
                             path,
-                            r_501.status_code,
-                            r_501.text,
+                            r_unauth.status_code,
+                            r_unauth.text,
                         )
-                    r_mem_unauth = await client.get("/memory_report")
-                    assert r_mem_unauth.status_code == 401, r_mem_unauth.text
-                    auth_headers = build_runtime_control_auth_headers(
-                        runtime_control_key, "GET", "/memory_report", b""
-                    )
-                    r_mem_auth = await client.get("/memory_report", headers=auth_headers)
-                    assert r_mem_auth.status_code == 501, r_mem_auth.text
+                        auth_headers = build_runtime_control_auth_headers(
+                            runtime_control_key, method, path, b""
+                        )
+                        r_auth = await client.request(method, path, headers=auth_headers)
+                        assert r_auth.status_code == 501, (
+                            method,
+                            path,
+                            r_auth.status_code,
+                            r_auth.text,
+                        )
 
                     # 8. /server_info reflects live session disconnected state and /health flips to 503
                     assert proxy._session is not None
@@ -1670,6 +1729,125 @@ def test_llm_construction_via_env_endpoint_on_cpu(
             llm.shutdown()
 
 
+@pytest.mark.parametrize(
+    ("name", "process_value", "override_value"),
+    [
+        ("TLLM_ENGINE_ENDPOINT", "localhost:50051", "localhost:1234"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0", "1"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "1"),
+        ("TLLM_ENGINE_READY_TIMEOUT", None, "15"),
+        ("TLLM_ENGINE_CONTROL_TIMEOUT", "5", "2"),
+    ],
+)
+def test_llm_rejects_engine_overrides_before_mutating_env(
+    monkeypatch: pytest.MonkeyPatch,
+    name: str,
+    process_value: str | None,
+    override_value: str,
+) -> None:
+    """Reject a conflicting option before applying any part of the mapping."""
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    monkeypatch.setenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "0")
+    if process_value is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, process_value)
+    monkeypatch.delenv("OTHER_SETTING", raising=False)
+    before = os.getenv(name)
+    with pytest.raises(ValueError, match=f"{name} .*env_overrides"):
+        LLM(model="org/model", env_overrides={"OTHER_SETTING": "x", name: override_value})
+    assert "OTHER_SETTING" not in os.environ
+    assert os.getenv(name) == before
+
+
+@pytest.mark.parametrize(
+    ("name", "process_value", "override_value"),
+    [
+        ("TLLM_ENGINE_ENDPOINT", "localhost:50051", " localhost:50051 "),
+        ("TLLM_ENGINE_READY_TIMEOUT", "15", "15.0"),
+        ("TLLM_ENGINE_CONTROL_TIMEOUT", "5.0", "5"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "1", True),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "false", "0"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "0"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, "false"),
+        ("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", None, False),
+    ],
+)
+def test_llm_accepts_matching_engine_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    name: str,
+    process_value: str | None,
+    override_value: object,
+) -> None:
+    """Accept overrides that repeat the active process setting semantically."""
+    from tensorrt_llm.llmapi.engine_client._endpoint_config import (
+        ENGINE_SERVER_INFO_DEBUG_ENV,
+        validate_engine_env_overrides,
+    )
+
+    connect = Mock(side_effect=RuntimeError("stop at connection"))
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    if process_value is None:
+        # Register an undo entry before deleting so LLM(env_overrides=...) does not leak into os.environ.
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, process_value)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.utils.download_hf_partial", Mock(side_effect=OSError("offline"))
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.llm_args.tokenizer_factory", Mock(return_value=_WrappedChatTokenizer())
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy", connect
+    )
+    with pytest.raises(RuntimeError, match="stop at connection"):
+        LLM(model=str(_make_minimal_model_dir(tmp_path)), env_overrides={name: override_value})
+    assert connect.call_count == 1
+    if name == ENGINE_SERVER_INFO_DEBUG_ENV and process_value is None:
+        # Local-engine startup (no TLLM_ENGINE_ENDPOINT) must also accept a falsy debug override.
+        validate_engine_env_overrides({name: override_value}, process_endpoint=None, environ={})
+
+
+@pytest.mark.parametrize("simulate_missing_httpx", [True, False])
+def test_llm_does_not_retry_failed_tokenizer_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    simulate_missing_httpx: bool,
+) -> None:
+    """The executor must use the in-memory fingerprint after a failed metadata lookup."""
+    from huggingface_hub.errors import HfHubHTTPError
+
+    class _FakeHubHTTPError(HfHubHTTPError):
+        def __init__(self) -> None:
+            Exception.__init__(self, "hub unavailable")
+
+    if simulate_missing_httpx:
+        monkeypatch.setitem(sys.modules, "httpx", None)
+        download_exc: Exception = _FakeHubHTTPError()
+    else:
+        download_exc = httpx.ConnectError("transport offline")
+    download = Mock(side_effect=download_exc)
+    connect = Mock(side_effect=RuntimeError("stop at connection"))
+    monkeypatch.setenv("TLLM_ENGINE_ENDPOINT", "localhost:50051")
+    monkeypatch.setattr("tensorrt_llm.llmapi.utils.download_hf_partial", download)
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.llm_args.tokenizer_factory", Mock(return_value=_WrappedChatTokenizer())
+    )
+    monkeypatch.setattr(
+        "tensorrt_llm.llmapi.engine_client.grpc_proxy.GenerationExecutorGrpcProxy", connect
+    )
+    with pytest.raises(RuntimeError, match="stop at connection"):
+        LLM(model=str(_make_minimal_model_dir(tmp_path)), tokenizer="org/separate")
+    download.assert_called_once()
+    assert download.call_args.args == ("org/separate",)
+    connect.assert_called_once()
+    assert connect.call_args.kwargs["tokenizer_dir"] is None
+    assert connect.call_args.kwargs["verify_tokenizer_files"] is False
+
+
 def test_llm_rejects_malformed_env_endpoint_before_downloads(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2051,6 +2229,11 @@ def test_remote_tokenizer_revision_resolved_before_llm_args(
     assert download_calls == [("org/separate-tokenizer", None)]
     assert factory_inputs == [tok_snap_dir]
 
+    download_calls.clear()
+    with pytest.raises(_StopAfterArgs):
+        LLM(model="org/model", revision="pinned", tokenizer="org/model/")
+    assert download_calls == [("org/model", "pinned")]
+
     # 3. tokenizer=None + explicit tokenizer_revision resolves model repo at tokenizer_revision.
     download_calls.clear()
     factory_inputs.clear()
@@ -2131,9 +2314,9 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Prometheus request metrics populate via frontend steady clock when engine omits metrics.perf."""
-    import queue as stdlib_queue
-    import threading
     from datetime import timedelta
+
+    from test_common.engine_client import make_stub_proxy
 
     from tensorrt_llm.contracts.engine.v1 import wire_codec
     from tensorrt_llm.executor import GenerationRequest, GenerationResult
@@ -2141,23 +2324,7 @@ def test_external_engine_frontend_prometheus_metrics_without_engine_perf(
     from tensorrt_llm.metrics.collector import FINISH_REASON_LABEL
     from tensorrt_llm.metrics.enums import MetricNames
 
-    proxy = object.__new__(GenerationExecutorGrpcProxy)
-    proxy._error_queue = stdlib_queue.Queue()
-    proxy._results = {}
-    proxy._results_lock = threading.Lock()
-    proxy._client_to_handle = {}
-    proxy._handle_to_client = {}
-    proxy._client_session_gen = {}
-    proxy._stop_entries_by_client = {}
-    proxy._frag_states = {}
-    proxy._wire_decode_logged_handles = set()
-    proxy._session_gen = 1
-    proxy._session = None
-    proxy._llm_args = None
-    proxy._max_queued_responses = 64
-    proxy._loop = None
-    proxy._thread = None
-    proxy.endpoint = "127.0.0.1:50051"
+    proxy = make_stub_proxy(endpoint="127.0.0.1:50051", max_queued_responses=64)
 
     clock_ticks = iter([100.25, 100.75])
     monkeypatch.setattr(

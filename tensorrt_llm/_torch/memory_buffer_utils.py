@@ -4,12 +4,46 @@
 import contextlib
 import functools
 import math
+import sys
+import threading
 from dataclasses import dataclass
-from typing import Optional
+from typing import Callable, Optional
 
 import torch
 
 from tensorrt_llm.logger import logger
+
+#: Synchronizes report-time storage pointer walks in the GPU memory monitor
+#: against paths that drop the last Python reference to a cached buffer or
+#: attention workspace before allocating a replacement. Never hold it across a
+#: GPU allocation, because PyTorch's OOM observer captures a report
+#: synchronously on the allocating thread. Take it only through
+#: :func:`release_guard`.
+_release_lock = threading.RLock()
+
+
+def release_guard(
+    _is_finalizing: Callable[[], bool] = sys.is_finalizing,
+    _noop: contextlib.AbstractContextManager = contextlib.nullcontext(),
+) -> contextlib.AbstractContextManager:
+    """Return ``_release_lock``, or a no-op once the interpreter is finalizing.
+
+    At exit a daemon report thread frozen in its walk can own the lock forever,
+    and nothing allocated afterwards needs the pinning guard. Returning the raw
+    C ``threading.RLock`` avoids Python-level ``__enter__``/``__exit__``
+    overhead and matches standard ``with threading.RLock():`` signal semantics
+    (Ctrl-C safe on CPython 3.12; CPython 3.14's general ``with lock:`` signal
+    caveat applies as with any Python lock).
+
+    Args:
+        _is_finalizing: Bound to ``sys.is_finalizing``, because module teardown
+            can clear this module's globals before late finalizers run.
+        _noop: The context returned while finalizing, bound for the same reason.
+
+    Returns:
+        The context manager to enter around the drop or report walk.
+    """
+    return _noop if _is_finalizing() else _release_lock
 
 
 def get_size_in_byte(target_shape: list[int], target_dtype: torch.dtype):
@@ -69,20 +103,21 @@ class Buffers:
         Returns the total bytes of blocks released from the pool.
         """
         released_bytes = 0
-        for name, blocks in list(self.buffers.items()):
-            remaining: list[BufferBlock] = []
-            for block in blocks:
-                if (not block.is_reserved
-                        and (device_index is None
-                             or block.buffer.get_device() == device_index)):
-                    released_bytes += block.buffer.numel()
-                    del block.buffer
+        with release_guard():
+            for name, blocks in list(self.buffers.items()):
+                remaining: list[BufferBlock] = []
+                for block in blocks:
+                    if (not block.is_reserved
+                            and (device_index is None
+                                 or block.buffer.get_device() == device_index)):
+                        released_bytes += block.buffer.numel()
+                        del block.buffer
+                    else:
+                        remaining.append(block)
+                if remaining:
+                    self.buffers[name] = remaining
                 else:
-                    remaining.append(block)
-            if remaining:
-                self.buffers[name] = remaining
-            else:
-                del self.buffers[name]
+                    del self.buffers[name]
         return released_bytes
 
     @staticmethod
@@ -150,17 +185,18 @@ class Buffers:
 
         is_capturing = torch.cuda.is_current_stream_capturing()
         if not is_capturing:
-            for block in list(candidate_blocks):
-                if (not block.is_reserved
-                        and (target_device is None
-                             or block.buffer.get_device() == target_device)):
-                    # Need to call del BufferBlock.buffer, otherwise memory isn't
-                    # released and OOM may happen.
-                    buffer_size = block.buffer.numel()
-                    del block.buffer
-                    if buffer_size >= 1024 * 1024 * 1024:
-                        torch.cuda.empty_cache()
-                    candidate_blocks.remove(block)
+            with release_guard():
+                for block in list(candidate_blocks):
+                    if (not block.is_reserved and
+                        (target_device is None
+                         or block.buffer.get_device() == target_device)):
+                        # Need to call del BufferBlock.buffer, otherwise memory isn't
+                        # released and OOM may happen.
+                        buffer_size = block.buffer.numel()
+                        del block.buffer
+                        if buffer_size >= 1024 * 1024 * 1024:
+                            torch.cuda.empty_cache()
+                        candidate_blocks.remove(block)
 
         # No suitable buffer was found, so allocate a new one.
         # The new buffer is created with uint8 to represent raw bytes.
