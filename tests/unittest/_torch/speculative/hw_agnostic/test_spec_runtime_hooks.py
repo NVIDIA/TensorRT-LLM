@@ -44,23 +44,33 @@ DUMMY_ROW = 9
 @pytest.fixture
 def plain_widen(monkeypatch):
     monkeypatch.setattr(logits_processor, "_LOGITS_WIDEN_OVERRIDE", lambda x: x.float())
-    monkeypatch.setattr(logits_processor, "_LM_HEAD_OVERRIDE", None)
 
 
 def test_lm_head_override_replaces_the_head_and_a_declined_call_keeps_it(plain_widen):
     hidden = torch.randn(3, 4, dtype=torch.bfloat16)
     lm_head = Mock(side_effect=lambda h: h * 2)
     processor = logits_processor.LogitsProcessor()
-    logits_processor.set_lm_head_override(lambda proc, h, head, md: h * 3)
-    try:
-        out = processor(hidden, lm_head, None, return_context_logits=True)
-        assert torch.equal(out, (hidden * 3).float())
-        lm_head.assert_not_called()
-        logits_processor.set_lm_head_override(lambda proc, h, head, md: None)
-        out = processor(hidden, lm_head, None, return_context_logits=True)
-        assert torch.equal(out, (hidden * 2).float())
-    finally:
-        logits_processor.set_lm_head_override(None)
+    logits_processor.install_lm_head_override(processor, lambda proc, h, head, md: h * 3)
+    out = processor(hidden, lm_head, None, return_context_logits=True)
+    assert torch.equal(out, (hidden * 3).float())
+    lm_head.assert_not_called()
+    logits_processor.install_lm_head_override(processor, lambda proc, h, head, md: None)
+    out = processor(hidden, lm_head, None, return_context_logits=True)
+    assert torch.equal(out, (hidden * 2).float())
+
+
+def test_lm_head_override_stays_with_its_model(plain_widen):
+    """A later model's processor runs its own head, not the override of a model built before it."""
+    hidden = torch.randn(3, 4, dtype=torch.bfloat16)
+    earlier = logits_processor.LogitsProcessor()
+    earlier_override = Mock(return_value=hidden * 3)
+    logits_processor.install_lm_head_override(earlier, earlier_override)
+    later = logits_processor.LogitsProcessor()
+    lm_head = Mock(side_effect=lambda h: h * 2)
+    out = later(hidden, lm_head, None, return_context_logits=True)
+    assert torch.equal(out, (hidden * 2).float())
+    earlier_override.assert_not_called()
+    lm_head.assert_called_once()
 
 
 def test_logits_keep_returns_the_head_dtype_only_for_its_processor(plain_widen):

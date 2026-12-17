@@ -76,6 +76,29 @@ def test_close_stops_the_writer_after_writing_out_the_queue():
     assert out.dropped == 1 and stream.lines() == ["last line"]
 
 
+def test_close_on_a_stalled_full_queue_stops_the_writer_once_the_stream_drains():
+    gate = threading.Event()
+    stream = _Stream([], "out", gate)
+    out = AsyncOutput(max_lines=2)
+    proxy = _AsyncStream(stream, out)
+    print("line 0", file=proxy)
+    deadline = time.monotonic() + 5.0
+    while not out._queue.empty():
+        assert time.monotonic() < deadline, "the writer never took the first line"
+        time.sleep(0.001)
+    # The writer is blocked on line 0; lines 1 and 2 fill the queue.
+    print("line 1", file=proxy)
+    print("line 2", file=proxy)
+    assert out._queue.full()
+    assert not out.close(0.1)
+    assert out._thread.is_alive()
+    gate.set()
+    out._thread.join(5.0)
+    assert not out._thread.is_alive()
+    assert out.close(5.0)
+    assert stream.lines() == ["line 0", "line 1", "line 2"]
+
+
 def test_blocked_stream_never_blocks_the_writer_and_counts_drops():
     gate = threading.Event()
     stream = _Stream([], "out", gate)

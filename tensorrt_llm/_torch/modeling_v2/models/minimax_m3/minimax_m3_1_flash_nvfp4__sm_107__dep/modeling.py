@@ -518,7 +518,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         # over the node group (also a collective).
         vp_head = _vph.install(self)
         if vp_head:
-            _logits_processor.set_lm_head_override(_vph.lm_head_override)
+            self._install_head_override(draft, _vph.lm_head_override)
         _vph.install_fc(draft)
         # NATIVE_ADD_RMSNORM: the target model's remaining FlashInfer fused add + RMSNorm calls (the norms no
         # hand-off install took; tail.py's own check, so DEP_TAIL's form (b) still finds FlashInfer's kernel form).
@@ -564,11 +564,11 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
         early = _dce.install(worker, draft, self._rank)
         self._dce = getattr(worker, "_dep_draft_ctx_early", None) if worker is not None else None
         if self._dce is not None:
-            _logits_processor.set_lm_head_override(
+            self._install_head_override(
+                draft,
                 self._dce.head_override(
-                    getattr(self, "logits_processor", None),
-                    _vph.lm_head_override if vp_head else None,
-                )
+                    self.logits_processor, _vph.lm_head_override if vp_head else None
+                ),
             )
         logger.info(
             f"[M3.1 DEP] rank {self._rank}: DEP_DRAFT_CTX_EARLY context projection beside sampling {early}"
@@ -749,6 +749,14 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
             _rej.prebuild(device)
             _sfp.prebuild(device)
             _fv.prebuild(device)
+
+    def _install_head_override(self, draft, fn) -> None:
+        """Install ``fn`` as the head override of this model's logits processor and of the drafter's own processor,
+        so the override lives and dies with this model."""
+        _logits_processor.install_lm_head_override(self.logits_processor, fn)
+        own = draft.logits_processor if draft is not None else None
+        if own is not None and own is not self.logits_processor:
+            _logits_processor.install_lm_head_override(own, fn)
 
     def _verify_hidden_states(self, hidden_states, attn_metadata, spec_metadata):
         """The verify rows for the logits processor, without the identity gather copy where it is the identity

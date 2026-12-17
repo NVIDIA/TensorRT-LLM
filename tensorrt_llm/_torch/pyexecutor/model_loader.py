@@ -256,11 +256,7 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
 
     effective_kv_cache_quant = (kv_cache_quant if pyt_kv_cache_dtype == "auto"
                                 else mapped_pyt_quant)
-    # MiniMax-M3 MSA keeps NVFP4 only on its sparse layers, which MSA and
-    # Triton serve; its dense and draft layers stay FP8 for trtllm-gen.
     sparse_config = model_config.sparse_attention_config
-    uses_minimax_m3_msa = (is_minimax_m3(sparse_config)
-                           and sparse_config.implementation == "msa")
     # DSA never hands trtllm-gen its NVFP4 latent cache: attention reads FP8
     # rows gathered from it, or PrimTS reads its records in place.
     uses_dsa_nvfp4_latent = (sparse_config is not None
@@ -269,11 +265,10 @@ def validate_and_set_kv_cache_quant(model_config: ModelConfig,
     if (effective_kv_cache_quant in (QuantAlgo.NVFP4, QuantAlgo.NVFP4.value)
             and not supports_fp4_mla_attention(model_config)
             # MiniMax-M3 sparse attention decodes NVFP4 KV with its own kernels.
-            and getattr(model_config.sparse_attention_config, "algorithm",
-                        None) != "minimax_m3" and
+            and not is_minimax_m3(sparse_config) and
             not getattr(getattr(model_config, "modeling_v2_target", None),
                         "supports_nvfp4_kv_cache", False) and
-            not uses_minimax_m3_msa and not uses_dsa_nvfp4_latent and
+            not uses_dsa_nvfp4_latent and
             torch.cuda.is_available() and get_sm_version() == 107):
         if pyt_kv_cache_dtype.startswith("mixed_"):
             raise ValueError(

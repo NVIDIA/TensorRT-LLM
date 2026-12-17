@@ -44,21 +44,20 @@ def set_logits_widen_override(fn: Optional[_LogitsWidenOverride]) -> None:
     _LOGITS_WIDEN_OVERRIDE = fn
 
 
-# A model's replacement of the head GEMM, installed at load time:
+# A model's replacement of the head GEMM, installed on its own LogitsProcessor
+# instances at load time, so it lives and dies with that model:
 # fn(processor, hidden_states, lm_head, attn_metadata) returns exactly
 # ``lm_head(hidden_states)`` (the same values, dtype and layout) or None, and
 # the head then runs. None (the default) keeps the head.
 _LmHeadOverride = Callable[
     ["LogitsProcessor", torch.Tensor, Linear, Optional[AttentionMetadata]],
     Optional[torch.Tensor]]
-_LM_HEAD_OVERRIDE: Optional[_LmHeadOverride] = None
 
 
-def set_lm_head_override(fn: Optional[_LmHeadOverride]) -> None:
-    """Install (or, with None, remove) the head override used by
-    ``LogitsProcessor.forward``."""
-    global _LM_HEAD_OVERRIDE
-    _LM_HEAD_OVERRIDE = fn
+def install_lm_head_override(processor: "LogitsProcessor",
+                             fn: Optional[_LmHeadOverride]) -> None:
+    """Install (or, with None, remove) the head override of ``processor``."""
+    processor.lm_head_override = fn
 
 
 # A model's choice to keep its lm_head output in the head's own dtype,
@@ -112,6 +111,7 @@ class LogitsProcessor(nn.Module):
         super().__init__()
         self.allow_context_logits_plan = allow_context_logits_plan
         self.logits_keep: Optional[_LogitsKeep] = None
+        self.lm_head_override: Optional[_LmHeadOverride] = None
 
     @nvtx_range("LogitsProcessor")
     def forward(self,
@@ -141,8 +141,10 @@ class LogitsProcessor(nn.Module):
             else:
                 hidden_states = hidden_states[-1]
 
-        logits = None if _LM_HEAD_OVERRIDE is None else _LM_HEAD_OVERRIDE(
-            self, hidden_states, lm_head, attn_metadata)
+        logits = None
+        if self.lm_head_override is not None:
+            logits = self.lm_head_override(self, hidden_states, lm_head,
+                                           attn_metadata)
         if logits is None:
             logits = lm_head(hidden_states)
         if keep_lm_head_dtype:

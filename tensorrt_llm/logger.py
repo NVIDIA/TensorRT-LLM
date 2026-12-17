@@ -156,12 +156,13 @@ def _parse_module_levels(env_value: str) -> Dict[str, int]:
     return result
 
 
-# Queued by ``AsyncOutput.close``: the writer thread returns when it takes it.
-_ASYNC_OUTPUT_STOP = object()
-
-
 class AsyncOutput:
-    """Non-blocking line output for executor processes.
+    """Non-blocking line output for the ranks of a multi-rank executor.
+
+    ``Logger.set_rank`` turns it on. Each rank of a multi-rank MPI executor
+    calls ``set_rank``, and a Ray executor calls it on ranks 2 and up only.
+    Other processes keep blocking output unless they call
+    ``Logger.enable_async_output``.
 
     One rank of a multi-rank executor must never block on its stdout or
     stderr: when the output relay stops draining (e.g. the single
@@ -175,6 +176,8 @@ class AsyncOutput:
     """
 
     DEFAULT_MAX_LINES = 8192
+    # How often (s) an idle writer checks whether ``close`` asked it to stop.
+    _STOP_POLL = 0.05
     # A partial line longer than this is queued without waiting for its newline.
     _MAX_PARTIAL = 1 << 16
 
@@ -196,6 +199,7 @@ class AsyncOutput:
     def _start(self):
         # Also the fork child hook: the parent's writer thread does not exist there.
         self._queue = queue.Queue(maxsize=self.max_lines)
+        self._stop = threading.Event()
         self._partial = threading.local()
         self._thread = threading.Thread(target=self._run, name="trtllm-async-output", daemon=True)
         self._thread.start()
@@ -236,17 +240,19 @@ class AsyncOutput:
             self.dropped += text.count("\n") or 1
 
     def _run(self):
-        q = self._queue
-        stop = False
-        while not stop:
-            item = q.get()
+        # Returns once ``close`` set the stop event and the queue is empty, so it always exits after the stream drains.
+        q, stop = self._queue, self._stop
+        while True:
+            try:
+                item = q.get(timeout=self._STOP_POLL)
+            except queue.Empty:
+                if stop.is_set():
+                    return
+                continue
             touched = {}
             batch = 1
             try:
                 while True:
-                    if item is _ASYNC_OUTPUT_STOP:
-                        stop = True
-                        break
                     stream, text = item
                     touched[id(stream)] = stream
                     stream.write(text)
@@ -285,17 +291,15 @@ class AsyncOutput:
         """Write out what is queued (up to ``timeout`` s), then stop and join the writer thread.
 
         Lines put after ``close`` are dropped and counted. Returns whether every line was written and the writer
-        stopped; a writer blocked on a stalled stream is left behind (it is a daemon thread).
+        stopped. A writer blocked on a stalled stream is left behind (it is a daemon thread). It writes the lines
+        still queued when the stream drains again, and then stops.
         """
         if self._closed:
             return not self._thread.is_alive()
         drained = self.drain(timeout)
         self._closed = True
         atexit.unregister(self.drain)
-        try:
-            self._queue.put(_ASYNC_OUTPUT_STOP, timeout=timeout)
-        except queue.Full:
-            return False
+        self._stop.set()
         self._thread.join(timeout)
         return drained and not self._thread.is_alive()
 
@@ -423,7 +427,7 @@ class Logger(metaclass=Singleton):
         return msg_level >= self._global_numeric_level
 
     def set_rank(self, rank: int):
-        """Tag lines with ``rank``; a rank of a multi-rank executor also switches to non-blocking output."""
+        """Tag lines with ``rank`` and switch to non-blocking output (``AsyncOutput``)."""
         self.rank = rank
         self.enable_async_output()
 

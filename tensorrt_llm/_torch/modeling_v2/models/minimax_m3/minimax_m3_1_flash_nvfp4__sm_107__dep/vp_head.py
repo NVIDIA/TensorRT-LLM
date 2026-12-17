@@ -297,7 +297,7 @@ def logits(
 def lm_head_override(
     processor, hidden: torch.Tensor, head, attn_metadata, after_gemm=None
 ) -> Optional[torch.Tensor]:
-    """The logits processor's head override (``modules/logits_processor.set_lm_head_override``)."""
+    """The logits processor's head override (``modules/logits_processor.install_lm_head_override``)."""
     role = "target" if processor is _STATE.get("target_processor") else "draft"
     return logits(hidden, head, attn_metadata, role, after_gemm=after_gemm)
 
