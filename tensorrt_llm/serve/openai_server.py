@@ -1163,111 +1163,146 @@ class OpenAIServer(_VideoRoutesMixin):
 
         @asynccontextmanager
         async def lifespan(app: FastAPI):
-            await self._perf_metrics_writer.start()
-            if self._request_trace is not None:
-                await self._request_trace.start()
-            self._register_server()
-
-            # VisualGen has no args
-            if not self._is_visual_gen:
-                # Start energy monitoring if enabled
-                if getattr(self.generator.args, "enable_energy_metrics", False):
-                    try:
-                        world_size = self.generator.args.parallel_config.world_size
-                        self.energy_monitor = EnergyMonitor(world_size)
-                        logger.info("Initialized GPU energy monitoring")
-                    except Exception as e:
-                        logger.warning(
-                            f"Failed to initialize GPU energy monitoring: {e}")
-                        self.energy_monitor = None
-
-                # Start background iteration stats collector if metrics are enabled
-                # The PyTorch backend args include `enable_iter_perf_stats`.
-                # Attached frontends leave the engine queue to the launcher.
-                if self._launcher_watchdog is not None:
-                    self._launcher_watchdog_task = asyncio.create_task(
-                        self._launcher_watchdog.run())
-                    self._clock_offset_task = asyncio.create_task(
-                        follow_clock_offset(self._shared_clock_offset,
-                                            self._apply_shared_clock_offset))
-                    logger.info(
-                        "Attached frontend: forwarding launcher-owned routes "
-                        f"to {self._multi_frontend.launcher_uds}")
-                elif self.metrics_collector and getattr(
-                        self.generator.args, "enable_iter_perf_stats", True):
-                    # The background loop becomes the sole consumer of the
-                    # engine stats queue; /metrics reads from a tee buffer
-                    # bounded by iter_stats_max_iterations to avoid racing
-                    # the loop for the queue (nvbug 6102381).
-                    # One shared buffer is sufficient while this collector task
-                    # is the only consumer of the engine iteration-stats queue.
-                    # Other consumers can read it through get_iteration_stats(),
-                    # which clears the buffer. Adding another queue consumer
-                    # requires revisiting the buffering and clearing ownership.
-                    max_buf = self._iteration_stats_buffer_maxlen(
-                        getattr(self.generator.args,
-                                "iter_stats_max_iterations", 1000))
-                    self._iteration_stats_buffer = deque(maxlen=max_buf)
-                    self._iteration_stats_collector_task = asyncio.create_task(
-                        self._iteration_stats_collector_loop())
-                    # Wake up the collector immediately so it processes the
-                    # initial stats emitted by the executor at startup (e.g.
-                    # cache_config_info).
-                    self._iteration_stats_wakeup_event.set()
-                    logger.info(
-                        "Started background iteration stats collector task")
-
-            # The encode batcher must start inside the running event loop,
-            # hence here rather than __init__.
-            if self.encode_batcher is not None:
-                await self.encode_batcher.start()
-                logger.info("Started encode dynamic batcher")
-
-            yield
-
-            if self._registration_task is not None:
-                self._registration_task.cancel()
-                await asyncio.gather(self._registration_task,
-                                     return_exceptions=True)
-            if self._request_trace is not None:
-                await self._request_trace.close()
-            await self._perf_metrics_writer.close()
-            for task in (self._launcher_watchdog_task, self._clock_offset_task):
-                if task is not None:
-                    task.cancel()
-                    try:
-                        await task
-                    except asyncio.CancelledError:
-                        pass
-            if self._launcher_forwarder is not None:
-                await self._launcher_forwarder.close()
-            if self._tokenization_owners is not None:
-                await asyncio.to_thread(self._tokenization_owners.close)
-            if self.encode_batcher is not None:
-                await self.encode_batcher.shutdown()
-                logger.info("Stopped encode dynamic batcher")
-
-            # Stop background iteration stats collector
-            if self._iteration_stats_collector_task is not None:
-                self._iteration_stats_collector_task.cancel()
+            trace_closed = False
+            metrics_closed = False
+            try:
+                await self._perf_metrics_writer.start()
                 try:
-                    await self._iteration_stats_collector_task
-                except asyncio.CancelledError:
-                    pass
-                logger.info("Stopped background iteration stats collector task")
+                    if self._request_trace is not None:
+                        await self._request_trace.start()
+                    encode_batcher_starting = False
+                    try:
+                        self._register_server()
 
-            await self._deregister_server()
-            if self.resource_governor is not None:
-                self.resource_governor.close()
-            if self._is_visual_gen:
-                await self._shutdown_image_edit_tasks()
-            self.generator.shutdown()
-            # A stats read still in flight fails fast now that the executor is
-            # down; the /metrics handler already treats that as no stats.
-            self._metrics_stats_executor.shutdown(wait=False,
-                                                  cancel_futures=True)
-            BaseMediaIO.clear_executor(self._media_load_executor)
-            self._media_load_executor.shutdown(wait=False, cancel_futures=True)
+                        # VisualGen has no args
+                        if not self._is_visual_gen:
+                            # Start energy monitoring if enabled
+                            if getattr(self.generator.args,
+                                       "enable_energy_metrics", False):
+                                try:
+                                    world_size = self.generator.args.parallel_config.world_size
+                                    self.energy_monitor = EnergyMonitor(
+                                        world_size)
+                                    logger.info(
+                                        "Initialized GPU energy monitoring")
+                                except Exception as e:
+                                    logger.warning(
+                                        f"Failed to initialize GPU energy monitoring: {e}"
+                                    )
+                                    self.energy_monitor = None
+
+                            # Start background iteration stats collector if metrics are enabled
+                            # The PyTorch backend args include `enable_iter_perf_stats`.
+                            # Attached frontends leave the engine queue to the launcher.
+                            if self._launcher_watchdog is not None:
+                                self._launcher_watchdog_task = asyncio.create_task(
+                                    self._launcher_watchdog.run())
+                                self._clock_offset_task = asyncio.create_task(
+                                    follow_clock_offset(
+                                        self._shared_clock_offset,
+                                        self._apply_shared_clock_offset))
+                                logger.info(
+                                    "Attached frontend: forwarding launcher-owned routes "
+                                    f"to {self._multi_frontend.launcher_uds}")
+                            elif self.metrics_collector and getattr(
+                                    self.generator.args,
+                                    "enable_iter_perf_stats", True):
+                                # The background loop becomes the sole consumer of the
+                                # engine stats queue; /metrics reads from a tee buffer
+                                # bounded by iter_stats_max_iterations to avoid racing
+                                # the loop for the queue (nvbug 6102381).
+                                # One shared buffer is sufficient while this collector task
+                                # is the only consumer of the engine iteration-stats queue.
+                                # Other consumers can read it through get_iteration_stats(),
+                                # which clears the buffer. Adding another queue consumer
+                                # requires revisiting the buffering and clearing ownership.
+                                max_buf = self._iteration_stats_buffer_maxlen(
+                                    getattr(self.generator.args,
+                                            "iter_stats_max_iterations", 1000))
+                                self._iteration_stats_buffer = deque(
+                                    maxlen=max_buf)
+                                self._iteration_stats_collector_task = asyncio.create_task(
+                                    self._iteration_stats_collector_loop())
+                                # Wake up the collector immediately so it processes the
+                                # initial stats emitted by the executor at startup (e.g.
+                                # cache_config_info).
+                                self._iteration_stats_wakeup_event.set()
+                                logger.info(
+                                    "Started background iteration stats collector task"
+                                )
+
+                        # The encode batcher must start inside the running event loop,
+                        # hence here rather than __init__.
+                        if self.encode_batcher is not None:
+                            encode_batcher_starting = True
+                            await self.encode_batcher.start()
+                            logger.info("Started encode dynamic batcher")
+
+                        yield
+                    finally:
+                        if self._registration_task is not None:
+                            self._registration_task.cancel()
+                            await asyncio.gather(self._registration_task,
+                                                 return_exceptions=True)
+                        try:
+                            if self._request_trace is not None:
+                                trace_closed = True
+                                await self._request_trace.close()
+                        finally:
+                            try:
+                                metrics_closed = True
+                                await self._perf_metrics_writer.close()
+                            finally:
+                                for task in (self._launcher_watchdog_task,
+                                             self._clock_offset_task):
+                                    if task is not None:
+                                        task.cancel()
+                                        try:
+                                            await task
+                                        except asyncio.CancelledError:
+                                            pass
+                                if self._launcher_forwarder is not None:
+                                    await self._launcher_forwarder.close()
+                                if self._tokenization_owners is not None:
+                                    await asyncio.to_thread(
+                                        self._tokenization_owners.close)
+                                if encode_batcher_starting and self.encode_batcher is not None:
+                                    await self.encode_batcher.shutdown()
+                                    logger.info(
+                                        "Stopped encode dynamic batcher")
+
+                                # Stop background iteration stats collector
+                                if self._iteration_stats_collector_task is not None:
+                                    self._iteration_stats_collector_task.cancel(
+                                    )
+                                    try:
+                                        await self._iteration_stats_collector_task
+                                    except asyncio.CancelledError:
+                                        pass
+                                    logger.info(
+                                        "Stopped background iteration stats collector task"
+                                    )
+
+                                await self._deregister_server()
+                                if self.resource_governor is not None:
+                                    self.resource_governor.close()
+                                if self._is_visual_gen:
+                                    await self._shutdown_image_edit_tasks()
+                                self.generator.shutdown()
+                                # A stats read still in flight fails fast now that the executor is
+                                # down; the /metrics handler already treats that as no stats.
+                                self._metrics_stats_executor.shutdown(
+                                    wait=False, cancel_futures=True)
+                                BaseMediaIO.clear_executor(
+                                    self._media_load_executor)
+                                self._media_load_executor.shutdown(
+                                    wait=False, cancel_futures=True)
+                finally:
+                    if not trace_closed and self._request_trace is not None:
+                        await self._request_trace.close()
+            finally:
+                if not metrics_closed:
+                    await self._perf_metrics_writer.close()
 
         self.app = FastAPI(lifespan=lifespan)
         self.app.router.route_class = _MsgspecRoute

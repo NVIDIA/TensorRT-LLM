@@ -41,6 +41,7 @@ worker thread.
 import array
 import asyncio
 import base64
+import copy
 import functools
 import hashlib
 import importlib
@@ -163,7 +164,7 @@ _WRITER_SHUTDOWN_TIMEOUT_SECONDS = 5
 #: header -- the buffer a context worker relays as ``prompt_token_ids_b64``, so the digest
 #: of a relayed buffer is the digest of its bytes. A reader reproduces it with
 #: ``hashlib.sha256(numpy.asarray(ids, dtype="<i4").tobytes())``.
-PROMPT_TOKEN_DIGEST_ENCODING = "int32le"
+PROMPT_TOKEN_DIGEST_ENCODING = "int32le"  # nosec B105
 
 _msgpack_decoder = msgspec.msgpack.Decoder()
 
@@ -304,14 +305,22 @@ class RequestTraceFacts:
             self.disaggregated = {**(self.disaggregated or {}), **known}
 
     def set_context_prompt_tokens(
-        self, ids: Optional[Iterable[int]] = None, *, b64: Optional[str] = None
+        self,
+        ids: Optional[Iterable[int]] = None,
+        *,
+        b64: Optional[str] = None,
+        replace: bool = False,
     ) -> None:
         """Record the prompt the context worker tokenized; a later report replaces it.
 
         A disaggregated server may run the prefill again on another context worker
         when a generation reservation falls through; the recorded stream was produced
-        from the later prefill. Nothing is decoded or hashed here.
+        from the later prefill. When ``replace=True``, any earlier context worker's
+        reports are cleared so an unreadable retry never inherits a stale digest.
+        Nothing is decoded or hashed here.
         """
+        if replace:
+            self.context_prompts.clear()
         if ids is not None or b64:
             self.context_prompts.append((ids, b64))
 
@@ -1128,7 +1137,7 @@ class RequestTrace:
         if self._identity is None:
             return
         try:
-            fields = self._identity(headers, body, route)
+            fields = self._identity(headers, copy.deepcopy(body), route)
             accepted = {
                 str(key): value
                 for key, value in (fields or {}).items()

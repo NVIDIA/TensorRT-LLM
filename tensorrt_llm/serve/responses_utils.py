@@ -9,7 +9,7 @@ import time
 import uuid
 # yapf: disable
 from abc import ABC, abstractmethod
-from collections.abc import AsyncGenerator, AsyncIterator, Mapping
+from collections.abc import AsyncGenerator, Mapping
 from copy import copy
 from dataclasses import dataclass
 from typing import (Any, Callable, List, Literal, Optional, OrderedDict, Tuple,
@@ -3449,7 +3449,7 @@ class _NoteStreamTermination:
 def note_stream_termination(
     stream: AsyncGenerator[Any, None],
     on_termination: Callable[[str, str], None],
-) -> AsyncIterator[Any]:
+) -> _NoteStreamTermination:
     """Pass a stream through and report why it failed, if it does.
 
     ``on_termination(cause, detail)`` is called once with the classified cause

@@ -140,7 +140,7 @@ class _ClientDisconnected(Exception):
     """The client closed its connection before the response started."""
 
 
-def _ctx_request_id_from_response(response: Any) -> Optional[int]:
+def _ctx_request_id_from_response(response: UCompletionResponse) -> Optional[int]:
     """Extract ctx_request_id from a context worker's reply (Responses or chat/completions)."""
     params = getattr(response, "disaggregated_params", None)
     if params is not None:
@@ -225,7 +225,8 @@ class RawRequestResponseHooks(ResponseHooks):
                 ctx_request_id=_ctx_request_id_from_response(response))
             self.trace_facts.set_context_prompt_tokens(
                 getattr(response, "prompt_token_ids", None),
-                b64=getattr(response, "prompt_token_ids_b64", None))
+                b64=getattr(response, "prompt_token_ids_b64", None),
+                replace=True)
         except Exception as error:  # noqa: BLE001 - a trace must not break serving
             logger.warning("Request trace: cannot record the context "
                            f"worker's prompt digest: {error}")
@@ -389,15 +390,21 @@ class OpenAIDisaggServer:
         @asynccontextmanager
         async def lifespan(app) -> None:
             # The cluster manager (via setup) owns server preparation + monitoring.
-            await self._perf_metrics_writer.start()
-            if self._request_trace is not None:
-                await self._request_trace.start()
-            await self._service.setup()
-            yield
-            await self._service.teardown()
-            if self._request_trace is not None:
-                await self._request_trace.close()
-            await self._perf_metrics_writer.close()
+            try:
+                await self._perf_metrics_writer.start()
+                try:
+                    if self._request_trace is not None:
+                        await self._request_trace.start()
+                    await self._service.setup()
+                    try:
+                        yield
+                    finally:
+                        await self._service.teardown()
+                finally:
+                    if self._request_trace is not None:
+                        await self._request_trace.close()
+            finally:
+                await self._perf_metrics_writer.close()
 
         self.app = FastAPI(lifespan=lifespan)
         self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS

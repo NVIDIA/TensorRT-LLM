@@ -26,7 +26,6 @@ import base64
 import hashlib
 import json
 import threading
-import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -571,16 +570,31 @@ def test_disaggregated_hooks_record_facts_and_noop_without_trace():
         ),
     )
     assert facts_ctx.as_fields()["disaggregated"]["ctx_request_id"] == 101
+    assert facts_ctx.as_fields()["disaggregated"]["prompt_tokens"] == prompt_token_digest([1, 2])
     hooks_ctx.on_ctx_resp(
         "ctx-2",
         SimpleNamespace(
-            prompt_token_ids=[1, 2],
+            prompt_token_ids=[3, 4, 5],
             prompt_token_ids_b64=None,
             disaggregated_params=SimpleNamespace(ctx_request_id=202),
         ),
     )
     assert facts_ctx.as_fields()["disaggregated"]["ctx_request_id"] == 202
     assert facts_ctx.as_fields()["disaggregated"]["ctx_server"] == "ctx-2"
+    assert facts_ctx.as_fields()["disaggregated"]["prompt_tokens"] == prompt_token_digest([3, 4, 5])
+    # A subsequent retry with unreadable prompt tokens must not carry ctx-2's stale digest.
+    hooks_ctx.on_ctx_resp(
+        "ctx-3",
+        SimpleNamespace(
+            prompt_token_ids=None,
+            prompt_token_ids_b64="not-base64!!",
+            disaggregated_params=SimpleNamespace(ctx_request_id=303),
+        ),
+    )
+    retry_disagg = facts_ctx.as_fields()["disaggregated"]
+    assert retry_disagg["ctx_request_id"] == 303
+    assert retry_disagg["ctx_server"] == "ctx-3"
+    assert "prompt_tokens" not in retry_disagg
 
     # Untraced request: hooks are a safe no-op
     hooks_off = _hooks(None)
@@ -594,16 +608,6 @@ def test_disaggregated_hooks_record_facts_and_noop_without_trace():
 
 
 # -- aggregated server, through the real handlers ----------------------------------
-
-
-def _wait_for_lines(directory, kind, count, timeout=5.0):
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        records = lines(directory, kind)
-        if len(records) >= count:
-            return records
-        time.sleep(0.02)
-    raise AssertionError(f"{kind}: expected {count} lines, found {len(lines(directory, kind))}")
 
 
 def _server_with_trace(serve_env, model_type="llama"):
@@ -663,11 +667,11 @@ def test_every_aggregated_handler_records_its_engine_request(serve_env, model_ty
     if model_type == "gpt_oss":
         assert server.use_harmony
     server.generator.script(reply)
-    client = serve_env.client(server.app)
-    response = client.post(path, json=body)
-    assert response.status_code == 200, response.text
+    with TestClient(server.app) as client:
+        response = client.post(path, json=body)
+        assert response.status_code == 200, response.text
 
-    (resp,) = _wait_for_lines(trace_dir, "responses", 1)
+    (resp,) = lines(trace_dir, "responses")
     promise = server.generator.generate_calls[-1].result
     assert resp["engine_requests"] == [
         {
@@ -703,18 +707,20 @@ def test_a_stream_the_engine_fails_records_why_it_stopped(serve_env, model_type,
             hold_after_steps=True,
         )
     )
-    client = serve_env.client(server.app)
-    if path == "/v1/completions":
-        with client.stream("POST", path, json=body) as response:
-            frames = [line for line in response.iter_lines() if line]
-        assert any('"server_error"' in frame for frame in frames) and frames[-1] == "data: [DONE]"
-    else:
-        with pytest.raises(RequestError, match="engine said no"):
+    with TestClient(server.app) as client:
+        if path == "/v1/completions":
             with client.stream("POST", path, json=body) as response:
-                for _ in response.iter_lines():
-                    pass
+                frames = [line for line in response.iter_lines() if line]
+            assert (
+                any('"server_error"' in frame for frame in frames) and frames[-1] == "data: [DONE]"
+            )
+        else:
+            with pytest.raises(RequestError, match="engine said no"):
+                with client.stream("POST", path, json=body) as response:
+                    for _ in response.iter_lines():
+                        pass
 
-    (resp,) = _wait_for_lines(trace_dir, "responses", 1)
+    (resp,) = lines(trace_dir, "responses")
     assert resp["termination"] == {
         "cause": "engine_error",
         "detail": "RequestError: engine said no",
@@ -770,3 +776,114 @@ async def test_openai_http_client_post_json_stamps_internal_disagg_hop_header():
     )
     assert resp.input_tokens == 7
     assert seen_headers.get(INTERNAL_DISAGG_HOP_HEADER) == "1"
+
+
+@through_the_server
+def test_startup_failure_after_trace_start_closes_writer(serve_env, monkeypatch):
+    server, _ = _server_with_trace(serve_env)
+    closed = []
+    orig_close = server._request_trace.close
+
+    async def _recording_close():
+        closed.append(True)
+        await orig_close()
+
+    monkeypatch.setattr(server._request_trace, "close", _recording_close)
+    monkeypatch.setattr(
+        server, "_register_server", lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with TestClient(server.app):
+            pass
+    assert closed == [True]
+
+
+@through_the_server
+@pytest.mark.asyncio
+async def test_trace_start_cancellation_closes_writer(serve_env, monkeypatch):
+    server, _ = _server_with_trace(serve_env)
+    closed = []
+    orig_close = server._request_trace.close
+
+    async def _cancelled_start():
+        raise asyncio.CancelledError()
+
+    async def _recording_close():
+        closed.append(True)
+        await orig_close()
+
+    monkeypatch.setattr(server._request_trace, "start", _cancelled_start)
+    monkeypatch.setattr(server._request_trace, "close", _recording_close)
+
+    with pytest.raises(asyncio.CancelledError):
+        async with server.app.router.lifespan_context(server.app):
+            pass
+    assert closed == [True]
+
+
+@pytest.mark.asyncio
+async def test_openai_http_client_send_request_stamps_internal_disagg_hop_header():
+    from tensorrt_llm.serve.openai_client import ServerRole
+    from tensorrt_llm.serve.openai_protocol.chat import ChatCompletionRequest
+
+    seen_headers = {}
+    finished = []
+
+    class _FakeResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return {
+                "id": "chatcmpl-1",
+                "object": "chat.completion",
+                "created": 0,
+                "model": "m",
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "hi"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 1,
+                    "completion_tokens": 1,
+                    "total_tokens": 2,
+                },
+            }
+
+    class _FakeSession:
+        def post(self, url, *, data=None, headers=None, timeout=None):
+            seen_headers.update(headers or {})
+            return _FakeResponse()
+
+    class _FakeRouter:
+        async def get_next_server(self, request, req_id=None):
+            return "127.0.0.1:8001", {}
+
+        async def finish_request(self, request, session, success=True, req_id=None):
+            finished.append((request, success, req_id))
+
+    client = OpenAIHttpClient(
+        router=_FakeRouter(),
+        role=ServerRole.GENERATION,
+        max_retries=0,
+        session=_FakeSession(),
+    )
+    req = ChatCompletionRequest(
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        disaggregated_params=None,
+    )
+    resp = await client.send_request(req)
+    assert resp.id == "chatcmpl-1"
+    assert seen_headers.get(INTERNAL_DISAGG_HOP_HEADER) == "1"
+    assert len(finished) == 1 and finished[0][1] is True

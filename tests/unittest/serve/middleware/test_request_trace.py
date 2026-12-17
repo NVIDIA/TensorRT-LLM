@@ -170,7 +170,9 @@ async def wait_for_disconnect(receive):
 async def run_asgi(trace, app, scope, receive, send):
     await trace.start()
     try:
-        await RequestTraceMiddleware(app, trace)(scope, receive, send)
+        await asyncio.wait_for(
+            RequestTraceMiddleware(app, trace)(scope, receive, send), timeout=10.0
+        )
     finally:
         await trace.close()
 
@@ -887,9 +889,18 @@ async def test_disconnect_scenarios(tmp_path, scenario):
     ],
 )
 def test_classify_ending(observed, expected):
-    flags = dict(disconnected=False, send_failed=False, cancelled=False, failed=False)
-    flags.update(observed)
-    assert classify_ending(**flags) == expected
+    assert (
+        classify_ending(
+            started=observed["started"],
+            completed=observed["completed"],
+            http_status=observed["http_status"],
+            disconnected=observed.get("disconnected", False),
+            send_failed=observed.get("send_failed", False),
+            cancelled=observed.get("cancelled", False),
+            failed=observed.get("failed", False),
+        )
+        == expected
+    )
 
 
 # -- reply summarization & writer-thread offload ------------------------------------
@@ -977,6 +988,14 @@ def test_the_reply_is_joined_decoded_and_summarized_on_the_writer_thread(tmp_pat
         summary_thread.append(threading.get_ident())
         return real_summarize(payload, route)
 
+    payload_thread = []
+    real_response_payload = trace_module.response_payload
+
+    def spying_response_payload(*args, **kwargs):
+        payload_thread.append(threading.get_ident())
+        return real_response_payload(*args, **kwargs)
+
+    monkeypatch.setattr(trace_module, "response_payload", spying_response_payload)
     monkeypatch.setattr(trace_module, "summarize_reply", spying_summarize)
 
     @app.post(CHAT)
@@ -989,6 +1008,7 @@ def test_the_reply_is_joined_decoded_and_summarized_on_the_writer_thread(tmp_pat
     (resp,) = lines(tmp_path, "responses")
     assert resp["finish_reasons"] == ["stop"] and resp["response"]["kind"] == "sse_text"
     assert summary_thread and loop_thread and summary_thread[0] != loop_thread[0]
+    assert payload_thread and payload_thread[0] != loop_thread[0]
 
 
 # -- identity plugin & configuration ------------------------------------------------
@@ -1004,6 +1024,12 @@ def identity_with_reserved_keys(headers, body, route):
 
 def failing_identity(headers, body, route):
     raise RuntimeError("plugin bug")
+
+
+def mutating_failing_identity(headers, body, route):
+    if isinstance(body, dict) and isinstance(body.get("nested"), dict):
+        body["nested"]["prompt"] = "tampered"
+    raise RuntimeError("mutated before failing")
 
 
 def unserializable_identity(headers, body, route):
@@ -1045,7 +1071,9 @@ def test_identity_plugin_fields_and_reserved_keys(tmp_path, logged):
     assert [m for m in logged if "returned 2 reserved key(s), refused" in m]
 
 
-@pytest.mark.parametrize("plugin", ["failing_identity", "unserializable_identity"])
+@pytest.mark.parametrize(
+    "plugin", ["failing_identity", "mutating_failing_identity", "unserializable_identity"]
+)
 def test_a_failing_plugin_costs_its_fields_not_the_line(tmp_path, logged, plugin):
     trace = make_trace(tmp_path, identity=load_identity_plugin(f"{__name__}:{plugin}"))
     app = traced_app(trace)
@@ -1054,11 +1082,20 @@ def test_a_failing_plugin_costs_its_fields_not_the_line(tmp_path, logged, plugin
     async def chat(request: Request):
         return {}
 
+    raw_first = json.dumps({"a": 1, "nested": {"prompt": "orig"}}).encode()
+    raw_second = json.dumps({"a": 2, "nested": {"prompt": "orig2"}}).encode()
     with TestClient(app) as client:
-        client.post(CHAT, json={"a": 1})
-        client.post(CHAT, json={"a": 2})
+        client.post(CHAT, content=raw_first, headers={"content-type": "application/json"})
+        client.post(CHAT, content=raw_second, headers={"content-type": "application/json"})
     reqs = lines(tmp_path, "requests")
-    assert [line["body"] for line in reqs] == [{"a": 1}, {"a": 2}]
+    assert [line["body"] for line in reqs] == [
+        {"a": 1, "nested": {"prompt": "orig"}},
+        {"a": 2, "nested": {"prompt": "orig2"}},
+    ]
+    assert [line["body_sha256"] for line in reqs] == [
+        hashlib.sha256(raw_first).hexdigest(),
+        hashlib.sha256(raw_second).hexdigest(),
+    ]
     assert all("tenant" not in line for line in reqs)
     assert len([m for m in logged if "identity plugin failed 1 time(s)" in m]) == 1
 
@@ -1134,8 +1171,10 @@ def test_env_configuration_and_middleware_order(tmp_path, monkeypatch):
         RequestTrace.from_env()
 
 
-def test_hour_bucket_and_uncreatable_directory(tmp_path):
-    # Normal write lands in hour bucket of recorded_at without reading env
+def test_hour_bucket_and_uncreatable_directory(tmp_path, monkeypatch):
+    # Normal write lands in hour bucket of each line's own timestamp without reading env
+    stamps = iter(["2026-11-10T12:59:59+00:00", "2026-11-10T13:00:01+00:00"])
+    monkeypatch.setattr(trace_module, "_utc_now", lambda: next(stamps))
     trace = make_trace(tmp_path / "ok")
     app = traced_app(trace)
 
@@ -1148,7 +1187,9 @@ def test_hour_bucket_and_uncreatable_directory(tmp_path):
     (req_path,) = (tmp_path / "ok").glob("*/requests-w.jsonl")
     (resp_path,) = (tmp_path / "ok").glob("*/responses-w.jsonl")
     (req,) = lines(tmp_path / "ok", "requests")
-    assert req_path.parent.name == req["recorded_at"][:13] == resp_path.parent.name
+    (resp,) = lines(tmp_path / "ok", "responses")
+    assert req_path.parent.name == req["recorded_at"][:13] == "2026-11-10T12"
+    assert resp_path.parent.name == resp["finished_at"][:13] == "2026-11-10T13"
     assert (tmp_path / "ok" / "_writer").is_dir()
     assert os.environ.get(REQUEST_TRACE_DIR_ENV) is None
 
@@ -1238,7 +1279,7 @@ def test_a_failure_in_recording_costs_the_line_not_the_request(
 
 @pytest.mark.parametrize("bad_type", [[], {"k": "v"}, 123])
 def test_non_string_disagg_request_type_still_records_request(tmp_path, bad_type):
-    trace = make_trace(tmp_path)
+    trace = make_trace(tmp_path, skip_internal_disagg_hops=True)
     app = traced_app(trace)
 
     @app.post(CHAT)
@@ -1258,7 +1299,7 @@ def test_non_string_disagg_request_type_still_records_request(tmp_path, bad_type
     [
         "handoff failed: TRTLLM_SH1 secret payload",
         "bad encoded_opaque_state=abc123",
-        f"prefix {base64.b64encode(b'\x00TRTLLM_SH1\x00').decode('ascii')}xyz",
+        "prefix " + base64.b64encode(b"\x00TRTLLM_SH1\x00").decode("ascii") + "xyz",
     ],
 )
 def test_response_error_redacts_opaque_state_markers(tmp_path, secret_msg):

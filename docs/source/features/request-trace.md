@@ -66,8 +66,9 @@ directories. The two lines of one request share a `trace_id`.
 
 ## The request line
 
-Written when the request body has been received, before the handler runs, so a request
-the process does not survive is still on disk.
+Queued when the request body has been received, before the handler runs; persistence
+remains best-effort (records are batched asynchronously and dropped if the writer queue
+is full).
 
 | Field | Meaning |
 |-------|---------|
