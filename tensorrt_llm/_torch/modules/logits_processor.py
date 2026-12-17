@@ -66,9 +66,9 @@ def install_lm_head_override(processor: "LogitsProcessor",
 # reads the dtype with the same values as its exact float32 widening (each
 # widens on load), and the logits are then returned unwidened.
 _LogitsKeep = Callable[[torch.Tensor], bool]
-# Whether the model of the engine built last has a logits keep predicate, so
-# consumers that only read float32 widen first. The engine sets it on every
-# build (sync_logits_keep), so it never outlives that model.
+# Whether the model of the running engine has a logits keep predicate, so
+# consumers that only read float32 widen first. Each engine sets it from its own
+# model before it runs a forward step or samples (set_logits_keep_installed).
 LOGITS_KEEP_INSTALLED = False
 
 
@@ -78,14 +78,17 @@ def install_logits_keep(processor: "LogitsProcessor",
     processor.logits_keep = fn
 
 
-def sync_logits_keep(model: nn.Module) -> bool:
-    """Set LOGITS_KEEP_INSTALLED from ``model``'s own logits processor; the
-    engine calls it on every build. Returns the value set."""
-    global LOGITS_KEEP_INSTALLED
+def has_logits_keep(model: nn.Module) -> bool:
+    """Whether ``model``'s own logits processor has a logits keep predicate."""
     processor = getattr(model, "logits_processor", None)
-    LOGITS_KEEP_INSTALLED = (isinstance(processor, LogitsProcessor)
-                             and processor.logits_keep is not None)
-    return LOGITS_KEEP_INSTALLED
+    return (isinstance(processor, LogitsProcessor)
+            and processor.logits_keep is not None)
+
+
+def set_logits_keep_installed(installed: bool) -> None:
+    """Set LOGITS_KEEP_INSTALLED for the engine that runs next."""
+    global LOGITS_KEEP_INSTALLED
+    LOGITS_KEEP_INSTALLED = installed
 
 
 def scale_and_soft_cap_logits(logits: torch.Tensor, multiplier: float,

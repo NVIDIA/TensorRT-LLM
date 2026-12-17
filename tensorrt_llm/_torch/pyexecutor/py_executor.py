@@ -15390,6 +15390,9 @@ class PyExecutor:
                                           batch_outputs, beam_width,
                                           num_context_tokens)
 
+                # Another engine in this process may have run since this
+                # engine's forward step.
+                self.model_engine.apply_sampling_settings()
                 sample_state = self.sampler.sample_async(
                     scheduled_batch, batch_outputs,
                     num_context_logits_prefix_sum)

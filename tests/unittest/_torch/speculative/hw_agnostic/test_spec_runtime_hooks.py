@@ -32,6 +32,11 @@ import torch.nn.functional as F
 
 from tensorrt_llm._torch.models import modeling_dflash
 from tensorrt_llm._torch.modules import logits_processor
+from tensorrt_llm._torch.pyexecutor import model_engine as model_engine_mod
+from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as flashinfer_ops
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.speculative import dflash, dspark, interface
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
@@ -88,35 +93,73 @@ def test_logits_keep_returns_the_head_dtype_only_for_its_processor(plain_widen):
     assert other(hidden, head, None, return_context_logits=True).dtype == torch.float32
 
 
-def test_logits_keep_flag_follows_each_engine_build(monkeypatch):
-    """The flag follows the model of each build: a later model without a keep predicate gets its
-    spec sampler's float32 widening back."""
+def _engine_with_sampling_settings(*, top_p_det: bool, keep: bool) -> ModelEngine:
+    """A ModelEngine that holds only the sampling settings it took from its model."""
+    engine = ModelEngine.__new__(ModelEngine)
+    engine._top_p_renorm_deterministic = top_p_det
+    engine._logits_keep_installed = keep
+    engine._warmup_depth = 0
+    return engine
+
+
+def test_sampling_settings_follow_the_engine_that_runs(monkeypatch):
+    """Two live engines in one process: each forward step and each sampling call of the executor
+    uses the settings of its own engine, also when the other engine ran in between."""
     monkeypatch.setattr(logits_processor, "LOGITS_KEEP_INSTALLED", False)
+    monkeypatch.setattr(flashinfer_ops, "TOP_P_RENORM_DETERMINISTIC", False)
+    monkeypatch.setattr(
+        model_engine_mod, "make_scheduled_inputs", Mock(spec_set=[], return_value=object())
+    )
     seen = []
 
-    def compute_probs(logits, temperatures, top_ks, top_ps):
-        seen.append(logits.dtype)
-        return logits
+    def current_settings():
+        return (flashinfer_ops.TOP_P_RENORM_DETERMINISTIC, logits_processor.LOGITS_KEEP_INSTALLED)
 
-    monkeypatch.setattr(interface.flashinfer_sampling, "compute_probs_from_logits", compute_probs)
+    def probs_dtype():
+        logits = torch.randn(2, 5, dtype=torch.bfloat16)
+        compute = Mock(spec_set=[], side_effect=lambda logits, *args: logits)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(interface.flashinfer_sampling, "compute_probs_from_logits", compute)
+            SpecWorkerBase._compute_probs_from_logits(
+                AdvancedSamplingMode.NO_TOPK_NO_TOPP, logits, torch.ones(2), None, None, None
+            )
+        return compute.call_args.args[0].dtype
 
-    def probs(logits):
-        return SpecWorkerBase._compute_probs_from_logits(
-            AdvancedSamplingMode.NO_TOPK_NO_TOPP, logits, torch.ones(2), None, None, None
+    def run_forward(engine, name):
+        engine._forward_scheduled = Mock(
+            spec_set=[], side_effect=lambda *args, **kwargs: seen.append((name, current_settings()))
         )
+        engine.forward(ScheduledRequests(), resource_manager=Mock(spec_set=[]))
+        return probs_dtype()
 
-    keeping_model, plain_model = torch.nn.Module(), torch.nn.Module()
-    keeping_model.logits_processor = logits_processor.LogitsProcessor()
-    plain_model.logits_processor = logits_processor.LogitsProcessor()
-    logits_processor.install_logits_keep(keeping_model.logits_processor, lambda logits: True)
-    logits = torch.randn(2, 5, dtype=torch.bfloat16)
+    def run_sample(engine, name):
+        executor = PyExecutor.__new__(PyExecutor)
+        executor._hang_diagnostics = None
+        executor._handle_errors = Mock(spec_set=[])
+        executor.model_engine = engine
+        executor.sampler = Mock(spec_set=["beam_width", "sample_async"])
+        executor.sampler.beam_width.return_value = 1
+        executor.sampler.sample_async.side_effect = lambda *args: seen.append(
+            (name, current_settings())
+        )
+        executor._sample_async(ScheduledRequests(), {"logits": torch.zeros(0, 4)})
+        executor._handle_errors.assert_not_called()
 
-    assert logits_processor.sync_logits_keep(keeping_model)
-    probs(logits)
-    assert not logits_processor.sync_logits_keep(plain_model)
-    probs(logits)
-    assert not logits_processor.sync_logits_keep(torch.nn.Module())
-    assert seen == [torch.bfloat16, torch.float32]
+    keeping = _engine_with_sampling_settings(top_p_det=True, keep=True)
+    plain = _engine_with_sampling_settings(top_p_det=False, keep=False)
+
+    assert run_forward(keeping, "keeping") == torch.bfloat16
+    assert run_forward(plain, "plain") == torch.float32
+    run_sample(keeping, "keeping")
+    assert run_forward(keeping, "keeping") == torch.bfloat16
+    run_sample(plain, "plain")
+    assert seen == [
+        ("keeping", (True, True)),
+        ("plain", (False, False)),
+        ("keeping", (True, True)),
+        ("keeping", (True, True)),
+        ("plain", (False, False)),
+    ]
 
 
 # ---- padding rows ----

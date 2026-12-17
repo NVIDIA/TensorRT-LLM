@@ -119,7 +119,8 @@ def set_sampling_from_probs_override(
 # Deterministic top-p renorm (RuntimeHooks.top_p_renorm_deterministic, off by default): every TP rank runs this
 # sampler on its own and gets bit-identical probs (the default mode aggregates with order-dependent float atomics, so
 # near-threshold accept/sample decisions can differ across ranks). Only a model that requests it takes it; every
-# other model keeps FlashInfer's default mode. The engine sets it from the model's hooks when it loads the model.
+# other model keeps FlashInfer's default mode. Each engine sets it from its model's hooks before it runs a forward step
+# or samples, so two engines in one process each use their own value.
 TOP_P_RENORM_DETERMINISTIC = False
 
 

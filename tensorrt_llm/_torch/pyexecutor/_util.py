@@ -1888,7 +1888,7 @@ class KvCacheCreator:
             int(available_kv_mem), int(before_fraction),
             ctx_kv_free_memory if is_context_only_server(
                 self._model_engine, self._kv_connector_manager) else None)
-        if ctx_kv_mem < available_kv_mem:
+        if ctx_kv_mem < int(available_kv_mem):
             logger.info(
                 f"Context-only server: KV cache memory lowered from {available_kv_mem / (GB):.2f} "
                 f"to {ctx_kv_mem / (GB):.2f} GiB to keep {(before_fraction - ctx_kv_mem) / (GB):.2f} GiB "
