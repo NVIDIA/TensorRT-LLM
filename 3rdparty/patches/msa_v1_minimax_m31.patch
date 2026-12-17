@@ -318,7 +318,7 @@ index 54398bb..219f433 100644
    // Kernel tiles per item (one per page) and per plan tile.
    int const kernel_tile = 128;
    int const tiles_per_plan_tile = kv_tile_size / kernel_tile;
-@@ -192,15 +213,17 @@ static StreamKSchedule build_stream_k_schedule(
+@@ -192,15 +213,17 @@ static StreamKSchedule build_stream_k_schedule(const std::vector<int32_t> &packe
    std::vector<int> segments(tail_items, 0);
    int const pieces =
        tail_items > 0
@@ -2383,6 +2383,48 @@ index 41da08b..96a282b 100644
      BatchDecodeIndexerWithPagedKVCacheWrapper,
  )
  
+diff --git a/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp b/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp
+index b47f591..1c00721 100644
+--- a/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp
++++ b/inference/msa_v1/indexer/decode/q8kv4/csrc/include/sm100/device/indexer_gemm.hpp
+@@ -78,18 +78,27 @@ template <class Traits> struct IndexerGemmRunner {
+                       scale_strides, scale_box, CU_TENSOR_MAP_SWIZZLE_NONE);
+   }
+ 
++  // The dynamic shared memory limit is a per-device function attribute: every device a process
++  // launches on opts in once.
++  static constexpr int kMaxDevices = 64;
++
+   static cudaError_t initialize() {
+-    static std::once_flag attribute_once;
+-    static cudaError_t attribute_status = cudaSuccess;
+-    std::call_once(attribute_once, [] {
+-      attribute_status = cudaFuncSetAttribute(indexer_gemm_kernel<Traits>,
+-                                              cudaFuncAttributeMaxDynamicSharedMemorySize,
+-                                              Kernel::kSharedStorageBytes);
+-    });
+-    if (attribute_status != cudaSuccess) {
+-      return attribute_status;
++    int device = 0;
++    cudaError_t const device_status = cudaGetDevice(&device);
++    if (device_status != cudaSuccess) {
++      return device_status;
+     }
+-    return cudaSuccess;
++    if (device < 0 || device >= kMaxDevices) {
++      return cudaErrorInvalidDevice;
++    }
++    static std::once_flag attribute_once[kMaxDevices];
++    static cudaError_t attribute_status[kMaxDevices];
++    std::call_once(attribute_once[device], [device] {
++      attribute_status[device] = cudaFuncSetAttribute(indexer_gemm_kernel<Traits>,
++                                                      cudaFuncAttributeMaxDynamicSharedMemorySize,
++                                                      Kernel::kSharedStorageBytes);
++    });
++    return attribute_status[device];
+   }
+ 
+   static cudaError_t run(IndexerGemmParams const &params, cudaStream_t stream) {
 diff --git a/inference/msa_v1/indexer/decode/q8kv4/interface.py b/inference/msa_v1/indexer/decode/q8kv4/interface.py
 index 4850a0f..c2e91ac 100644
 --- a/inference/msa_v1/indexer/decode/q8kv4/interface.py
