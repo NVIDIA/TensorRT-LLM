@@ -9,7 +9,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.gdp_replay import (
     _warmup_row_counts,
-    decay_logit_bound,
+    prepare_replay_weights,
 )
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.ssm.gdp_chunked import (
     gather_state_to_fp32,
@@ -56,14 +56,15 @@ def test_gdp_ops_cells_and_cpu_contracts():
     buckets = _warmup_row_counts(2048, batch_sizes=[1, 4, 16, 48])
     assert len(buckets) <= 12 and 48 in buckets and 2048 in buckets
 
-    # decay_logit_bound enforces -exp(a_log) * softplus(a + dt_bias) >= -clamp.
-    a_log = torch.tensor([-1.0, 0.0, 0.5], dtype=torch.float32)
-    dt_bias = torch.tensor([0.1, -0.2, 0.3], dtype=torch.float32)
-    bound = decay_logit_bound(a_log, dt_bias, 5.0)
-    log_alpha = -torch.exp(a_log.double()) * torch.nn.functional.softplus(
-        bound.double() + dt_bias.double()
-    )
-    assert (log_alpha >= -5.0 - 1e-6).all()
+    # prepare_replay_weights packs (a_log, dt_bias) into contiguous FP32 [2, H].
+    layer = {
+        "gdp_a_log": torch.tensor([-1.0, 0.0, 0.5], dtype=torch.bfloat16),
+        "gdp_dt_bias": torch.tensor([0.1, -0.2, 0.3], dtype=torch.bfloat16),
+    }
+    prepare_replay_weights(layer)
+    assert layer["gdp_gate_params"].shape == (2, 3)
+    assert layer["gdp_gate_params"].dtype == torch.float32
+    assert layer["gdp_gate_params"].is_contiguous()
 
     # CPU rejection + aliasing / bad conv_ring shape rejection.
     raw = torch.zeros((4, 64), dtype=torch.bfloat16)

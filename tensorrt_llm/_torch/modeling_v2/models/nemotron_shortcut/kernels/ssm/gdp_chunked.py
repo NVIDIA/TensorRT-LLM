@@ -1,11 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""cuDNN chunked GDP prefill, optional FlashInfer Cake prefill, and FP16/FP32 state kernels."""
+"""cuDNN chunked GDP prefill and FP16/FP32 state transfer kernels."""
 
 from __future__ import annotations
-
-import inspect
-import os
 
 import torch
 import triton
@@ -13,19 +10,8 @@ import triton.language as tl
 
 from tensorrt_llm.logger import logger
 
-# - TRTLLM_NEMOTRON_SHORTCUT_GDP_CHUNKED_PREFILL: exists to allow forcing the ordered recurrent
-#   prefill path for A/B debugging; default "1" (enabled); set "0" to force ordered recurrence.
-# - TRTLLM_NEMOTRON_SHORTCUT_GDP_CAKE_PREFILL: exists to opt in to FlashInfer Cake SM100/SM103
-#   GDP prefill for long context chunks (>= 4096 tokens); default "0" (off); set "1" to enable.
-CHUNKED_PREFILL_ENV = "TRTLLM_NEMOTRON_SHORTCUT_GDP_CHUNKED_PREFILL"
-CAKE_PREFILL_ENV = "TRTLLM_NEMOTRON_SHORTCUT_GDP_CAKE_PREFILL"
-_ENABLE_CHUNKED = os.environ.get(CHUNKED_PREFILL_ENV, "1") != "0"
-_ENABLE_CAKE = os.environ.get(CAKE_PREFILL_ENV, "0") == "1"
-
 MIN_CONTEXT_TOKENS = 1536
 MIN_CONTEXT_TOKENS_DEP = 256
-CAKE_MIN_SEQ_DEP = 4096
-CAKE_MIN_SEQ_TP = 4096
 
 _WARM_UP_LENGTHS = (
     (1,),
@@ -45,8 +31,6 @@ _WARM_UP_LENGTHS = (
 
 
 def _resolve_cudnn_gdp_fwd():
-    if not _ENABLE_CHUNKED:
-        return None
     try:
         from cudnn.linear_attention.ops.gdp import gdp_fwd_overwrite_state
 
@@ -56,30 +40,8 @@ def _resolve_cudnn_gdp_fwd():
         return None
 
 
-def _resolve_cake_gdp_fn():
-    if not _ENABLE_CAKE or not torch.cuda.is_available():
-        return None
-    try:
-        from flashinfer.cake_gdp_backend import is_cake_gdp_supported
-        from flashinfer.gdp_prefill import chunk_gated_delta_product
-
-        sig = inspect.signature(chunk_gated_delta_product)
-        if "output_state_indices" not in sig.parameters:
-            return None
-        sig_sup = inspect.signature(is_cake_gdp_supported)
-        ok = (
-            is_cake_gdp_supported(torch.device("cuda", torch.cuda.current_device()))
-            if len(sig_sup.parameters) >= 1
-            else is_cake_gdp_supported()
-        )
-        return chunk_gated_delta_product if ok else None
-    except ImportError:
-        return None
-
-
 _CUDNN_GDP_FWD = _resolve_cudnn_gdp_fwd()
-_CAKE_GDP_FN = _resolve_cake_gdp_fn()
-_WARM_STATE = {"cudnn_warm": False, "cake_warm": False}
+_WARM_STATE = {"cudnn_warm": False}
 
 
 @triton.jit
@@ -161,40 +123,6 @@ def _zero_fresh_states_kernel(
     zero = tl.zeros((BLOCK,), dtype=pool_ptr.dtype.element_ty)
     for off in tl.static_range(0, ELEMS, BLOCK):
         tl.store(base + off + tl.arange(0, BLOCK), zero)
-
-
-@triton.jit
-def _unpack_qkv_for_cake_kernel(
-    src_ptr,
-    v_ptr,
-    k_ptr,
-    q_ptr,
-    T,
-    src_stride0,
-    V_LEN: tl.constexpr,
-    K_LEN: tl.constexpr,
-    Q_LEN: tl.constexpr,
-    BLOCK_T: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    t0 = tl.program_id(0).to(tl.int64) * BLOCK_T
-    blk = tl.program_id(1)
-    col = blk * BLOCK + tl.arange(0, BLOCK)
-    t_lim = tl.minimum(t0 + BLOCK_T, T)
-    if blk < (V_LEN // BLOCK):
-        for t in range(t0, t_lim):
-            vals = tl.load(src_ptr + t * src_stride0 + col)
-            tl.store(v_ptr + t * V_LEN + col, vals)
-    elif blk < ((V_LEN + K_LEN) // BLOCK):
-        dst_col = col - V_LEN
-        for t in range(t0, t_lim):
-            vals = tl.load(src_ptr + t * src_stride0 + col)
-            tl.store(k_ptr + t * K_LEN + dst_col, vals)
-    else:
-        dst_col = col - V_LEN - K_LEN
-        for t in range(t0, t_lim):
-            vals = tl.load(src_ptr + t * src_stride0 + col)
-            tl.store(q_ptr + t * Q_LEN + dst_col, vals)
 
 
 def zero_fresh_states(
@@ -313,60 +241,6 @@ def scatter_fp32_to_state(
     if active.any():
         idx = torch.nonzero(active, as_tuple=False).squeeze(-1)
         dst_pool[slots[idx].long()] = src_fp32[idx].to(dst_pool.dtype)
-
-
-def _pack_qkv_for_cake(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
-    t_len, h, k_dim = q.shape
-    m_hh = k.shape[1]
-    v_dim = v.shape[-1]
-    v_len = m_hh * h * v_dim
-    k_len = m_hh * h * k_dim
-    q_len = h * k_dim
-    elem = q.element_size()
-    if (
-        q.is_cuda
-        and q.dtype == k.dtype == v.dtype
-        and q.stride(0) == k.stride(0) == v.stride(0)
-        and v.stride(1) == h * v_dim
-        and v.stride(2) == v_dim
-        and v.stride(3) == 1
-        and k.stride(1) == h * k_dim
-        and k.stride(2) == k_dim
-        and k.stride(3) == 1
-        and q.stride(1) == k_dim
-        and q.stride(2) == 1
-        and k.data_ptr() == v.data_ptr() + v_len * elem
-        and q.data_ptr() == k.data_ptr() + k_len * elem
-        and v_len % 1024 == 0
-        and k_len % 1024 == 0
-        and q_len % 1024 == 0
-    ):
-        dev = q.device
-        v_flat = torch.empty((t_len * m_hh, h, v_dim), dtype=v.dtype, device=dev)
-        k_flat = torch.empty((t_len * m_hh, h, k_dim), dtype=k.dtype, device=dev)
-        q_out = torch.empty((t_len, h, k_dim), dtype=q.dtype, device=dev)
-        n_blks = (v_len + k_len + q_len) // 1024
-        block_t = 8
-        _unpack_qkv_for_cake_kernel[(triton.cdiv(t_len, block_t), n_blks)](
-            v,
-            v_flat,
-            k_flat,
-            q_out,
-            t_len,
-            v.stride(0),
-            V_LEN=v_len,
-            K_LEN=k_len,
-            Q_LEN=q_len,
-            BLOCK_T=block_t,
-            BLOCK=1024,
-            num_warps=4,
-        )
-        return q_out, k_flat, v_flat
-    return (
-        q.contiguous(),
-        k.contiguous().view(t_len * m_hh, h, k_dim),
-        v.contiguous().view(t_len * m_hh, h, v_dim),
-    )
 
 
 def _tma_ready(t: torch.Tensor) -> bool:
@@ -495,167 +369,6 @@ def warm_up_chunked_prefill(q, k, v, log_decay, beta, pool) -> None:
     _WARM_STATE["cudnn_warm"] = True
 
 
-def _cake_warm_up(q, k, v, pool) -> None:
-    if _WARM_STATE["cake_warm"] or _CAKE_GDP_FN is None:
-        return
-    _WARM_STATE["cake_warm"] = True
-    _, h, k_dim = q.shape
-    m_hh = k.shape[1]
-    v_dim = v.shape[-1]
-    if m_hh != 3 or k_dim != 128 or v_dim != 64 or q.dtype != torch.bfloat16:
-        return
-    min_seq = CAKE_MIN_SEQ_DEP if h >= 32 else CAKE_MIN_SEQ_TP
-    shapes = (
-        ((4096,), (8192,), (8192, 8192), (16384,))
-        if min_seq <= 4096
-        else ((8192,), (8192, 8192), (16384,))
-    )
-    max_t = max(sum(s) for s in shapes)
-    max_b = max(len(s) for s in shapes)
-    dev = q.device
-    wq = torch.zeros((max_t, h, k_dim), dtype=torch.bfloat16, device=dev)
-    wk = torch.zeros((max_t * m_hh, h, k_dim), dtype=torch.bfloat16, device=dev)
-    wv = torch.zeros((max_t * m_hh, h, v_dim), dtype=torch.bfloat16, device=dev)
-    wg = torch.ones((max_t, h), dtype=torch.float32, device=dev)
-    wb = torch.zeros((max_t * m_hh, h), dtype=torch.bfloat16, device=dev)
-    wpool = torch.zeros((max_b, h, v_dim, k_dim), dtype=pool.dtype, device=dev)
-    for lens in shapes:
-        tot = sum(lens)
-        b = len(lens)
-        cu_cpu = torch.tensor([0] + [sum(lens[: i + 1]) for i in range(b)], dtype=torch.int32)
-        cu = cu_cpu.to(dev)
-        slots = torch.arange(b, dtype=torch.int32, device=dev)
-        _CAKE_GDP_FN(
-            wq[:tot],
-            wk[: tot * m_hh],
-            wv[: tot * m_hh],
-            g=wg[:tot],
-            beta=wb[: tot * m_hh],
-            num_householder=m_hh,
-            scale=k_dim**-0.5,
-            initial_state=wpool,
-            output_state=wpool,
-            output_final_state=True,
-            cu_seqlens=cu,
-            cu_seqlens_cpu=cu_cpu,
-            use_qk_l2norm_in_kernel=True,
-            backend="cake",
-            state_indices=slots,
-            output_state_indices=slots,
-        )
-    torch.cuda.synchronize(dev)
-
-
-def _try_cake_call(
-    q,
-    k,
-    v,
-    log_decay,
-    beta,
-    pool,
-    slots,
-    cu_seqlens,
-    cu_seqlens_cpu=None,
-    longest=0,
-    g_lin=None,
-):
-    if _CAKE_GDP_FN is None:
-        return None
-    t_len, h, k_dim = q.shape
-    m_hh = k.shape[1]
-    v_dim = v.shape[-1]
-    min_seq = CAKE_MIN_SEQ_DEP if h >= 32 else CAKE_MIN_SEQ_TP
-    if (
-        m_hh != 3
-        or k_dim != 128
-        or v_dim != 64
-        or q.dtype != torch.bfloat16
-        or pool.dtype not in (torch.float32, torch.float16, torch.bfloat16)
-        or t_len < min_seq
-        or (longest > 0 and longest < min_seq)
-    ):
-        return None
-    cu_cpu = (
-        cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.to("cpu", dtype=torch.int32)
-    )
-    if cu_cpu.numel() < 2:
-        return None
-    max_len = longest if longest > 0 else int((cu_cpu[1:] - cu_cpu[:-1]).max().item())
-    if max_len < min_seq:
-        return None
-    if not _WARM_STATE["cake_warm"]:
-        _cake_warm_up(q, k, v, pool)
-    q_c, k_flat, v_flat = _pack_qkv_for_cake(q, k, v)
-    beta_flat = beta.contiguous().view(t_len * m_hh, h)
-    if g_lin is None:
-        g_lin = torch.exp(log_decay.float())
-    out, _ = _CAKE_GDP_FN(
-        q_c,
-        k_flat,
-        v_flat,
-        g=g_lin,
-        beta=beta_flat,
-        num_householder=m_hh,
-        scale=k_dim**-0.5,
-        initial_state=pool,
-        output_state=pool,
-        output_final_state=True,
-        cu_seqlens=cu_seqlens,
-        cu_seqlens_cpu=cu_cpu,
-        use_qk_l2norm_in_kernel=True,
-        backend="cake",
-        state_indices=slots,
-        output_state_indices=slots,
-    )
-    return out
-
-
-def try_cake_prefill_native(
-    q,
-    k,
-    v,
-    log_decay,
-    beta,
-    pool,
-    slots,
-    resumed,
-    cu_seqlens,
-    any_resumed,
-    cu_seqlens_cpu=None,
-    longest=0,
-    g_lin=None,
-):
-    """Run FlashInfer Cake directly on the native state pool when enabled and eligible."""
-    if _CAKE_GDP_FN is None:
-        return None
-    t_len, h, k_dim = q.shape
-    min_seq = CAKE_MIN_SEQ_DEP if h >= 32 else CAKE_MIN_SEQ_TP
-    if (
-        t_len < min_seq
-        or (longest > 0 and longest < min_seq)
-        or k.shape[1] != 3
-        or k_dim != 128
-        or v.shape[-1] != 64
-        or q.dtype != torch.bfloat16
-        or pool.dtype not in (torch.float32, torch.float16, torch.bfloat16)
-    ):
-        return None
-    zero_fresh_states(pool, slots, resumed, any_resumed)
-    return _try_cake_call(
-        q,
-        k,
-        v,
-        log_decay,
-        beta,
-        pool,
-        slots,
-        cu_seqlens,
-        cu_seqlens_cpu,
-        longest,
-        g_lin=g_lin,
-    )
-
-
 def chunked_prefill(
     q,
     k,
@@ -672,24 +385,10 @@ def chunked_prefill(
     g_lin=None,
     skip_zero: bool = False,
 ) -> torch.Tensor:
-    """Run cuDNN (or opt-in Cake) chunked GDP prefill, updating ``pool[slots]`` in place."""
+    """Run cuDNN chunked GDP prefill, updating ``pool[slots]`` in place."""
+    del cu_seqlens_cpu, longest, g_lin
     if not skip_zero:
         zero_fresh_states(pool, slots, resumed, any_resumed)
-    cake_out = _try_cake_call(
-        q,
-        k,
-        v,
-        log_decay,
-        beta,
-        pool,
-        slots,
-        cu_seqlens,
-        cu_seqlens_cpu,
-        longest,
-        g_lin=g_lin,
-    )
-    if cake_out is not None:
-        return cake_out
     if not _WARM_STATE["cudnn_warm"]:
         warm_up_chunked_prefill(q, k, v, log_decay, beta, pool)
     return _call_cudnn(q, k, v, log_decay, beta, pool, slots, cu_seqlens)

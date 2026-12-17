@@ -4,40 +4,20 @@
 
 from __future__ import annotations
 
-import os
 from collections.abc import Sequence
 
 import torch
 
 from .ops.ssm.gdp_replay_decode import gdp_replay_decode_op
 
-# - TLLM_SHORTCUT_GDP_INLINE_CLAMP: exists to keep the decay floor inside gdp_conv_replay via
-#   lower_bound=-clamp rather than mutating projection in place before the op; default "1" (inline);
-#   set "0" to clamp projection logits before the call for bit-level A/B debugging.
-_INLINE_CLAMP = os.environ.get("TLLM_SHORTCUT_GDP_INLINE_CLAMP", "1") == "1"
 _DEFAULT_WARMUP_BUCKETS = (1, 2, 4, 8, 16, 32, 64, 128, 256)
 
 
-def decay_logit_bound(a_log: torch.Tensor, dt_bias: torch.Tensor, clamp) -> torch.Tensor:
-    """Largest BF16 decay logit ``a`` with ``-exp(a_log) * softplus(a + dt_bias) >= -clamp``."""
-    if clamp is None:
-        return torch.full_like(a_log, float("inf"), dtype=torch.bfloat16)
-    target = float(clamp) * torch.exp(-a_log.double())
-    bound = target + torch.log(-torch.expm1(-target)) - dt_bias.double()
-    rounded = bound.to(torch.bfloat16)
-    bits = rounded.view(torch.int16)
-    value = rounded.double()
-    above = value > bound
-    step_down = torch.where(value > 0, bits - 1, bits + 1)
-    step_down = torch.where(value == 0, torch.full_like(bits, -32767), step_down)
-    return torch.where(above, step_down, bits).view(torch.bfloat16)
-
-
-def prepare_replay_weights(layer: dict, clamp) -> None:
+def prepare_replay_weights(layer: dict, clamp=None) -> None:
     """Pack per-layer gate parameters once at load."""
+    del clamp
     a_log, dt_bias = layer["gdp_a_log"], layer["gdp_dt_bias"]
     layer["gdp_gate_params"] = torch.stack((a_log.float(), dt_bias.float())).contiguous()
-    layer["gdp_a_max"] = decay_logit_bound(a_log, dt_bias, clamp)
 
 
 def _warmup_row_counts(capacity: int, batch_sizes: Sequence[int] | None = None) -> list[int]:
@@ -71,11 +51,7 @@ def _replay(core, layer, projection, cache, decodes, metadata, out_buf=None):
         and out_buf.dtype == projection.dtype
         else projection.new_empty((projection.shape[0], value))
     )
-    lower_bound = (
-        None
-        if not _INLINE_CLAMP or core.gdp_g_clamp_value is None
-        else -abs(float(core.gdp_g_clamp_value))
-    )
+    lower_bound = None if core.gdp_g_clamp_value is None else -abs(float(core.gdp_g_clamp_value))
     gdp_replay_decode_op(
         projection[:, value:conv_end],
         projection[:, conv_end : conv_end + (core.m + 1) * core.gdp_heads],
@@ -147,12 +123,6 @@ def gdp_replay_decode(core, layer, projection, cache, decodes, out_buf=None):
         )
     if not replay.compiled_rows and not torch.cuda.is_current_stream_capturing():
         warmup_replay_decode(core, layer, projection, cache)
-    if not _INLINE_CLAMP:
-        value = core.gdp_heads * core.gdp_dv
-        conv_end = value + core.gdp_conv
-        projection[
-            :, conv_end + core.m * core.gdp_heads : conv_end + (core.m + 1) * core.gdp_heads
-        ].clamp_(max=layer["gdp_a_max"])
     metadata = (replay.slots, replay.base, replay.hist_len, replay.ring_bank, replay.valid_len)
     return _replay(core, layer, projection, cache, decodes, metadata, out_buf=out_buf)
 

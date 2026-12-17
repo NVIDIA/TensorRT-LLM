@@ -9,17 +9,12 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.ssm.gdp_chunked import (
-    CAKE_MIN_SEQ_DEP,
-    CAKE_MIN_SEQ_TP,
-    CAKE_PREFILL_ENV,
-    CHUNKED_PREFILL_ENV,
     MIN_CONTEXT_TOKENS,
     MIN_CONTEXT_TOKENS_DEP,
     chunked_prefill,
     gather_state_to_fp32,
     scatter_fp32_to_state,
     supports_chunked_prefill,
-    try_cake_prefill_native,
     warm_up_chunked_prefill,
     zero_fresh_states,
 )
@@ -122,7 +117,7 @@ class GdpStateScatter(OpWrapper):
 
 
 class GdpChunkedPrefill(OpWrapper):
-    """Chunked GDP prefill via cuDNN (or opt-in FlashInfer Cake), updating ``pool`` in place."""
+    """Chunked GDP prefill via cuDNN, updating ``pool`` in place."""
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS = (
@@ -237,10 +232,6 @@ gdp_state_scatter = GdpStateScatter()
 gdp_chunked_prefill = GdpChunkedPrefill()
 
 __all__ = [
-    "CAKE_MIN_SEQ_DEP",
-    "CAKE_MIN_SEQ_TP",
-    "CAKE_PREFILL_ENV",
-    "CHUNKED_PREFILL_ENV",
     "GdpChunkedPrefill",
     "GdpStateGatherFp32",
     "GdpStateScatter",
@@ -253,7 +244,6 @@ __all__ = [
     "gdp_state_scatter",
     "scatter_fp32_to_state",
     "supports_chunked_prefill",
-    "try_cake_prefill_native",
     "warm_up_chunked_prefill",
     "zero_fresh_states",
 ]
