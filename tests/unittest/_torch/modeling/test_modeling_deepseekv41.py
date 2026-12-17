@@ -4588,5 +4588,6 @@ def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
     for rows in (64, 63):
         residual = torch.randn(rows, 4, 8)
         projected = object.__new__(Csa2ObPartials) if rows == 64 else residual[:, 0]
-        state = layer(torch.arange(rows), HCState.resolved(residual), None)
+        pre = layer.hc_attn.hc_coeffs(residual)[0]
+        state = layer(torch.arange(rows), HCState.resolved(residual, pre_mix=pre), None)
         torch.testing.assert_close(state.x_prev, residual[:, 0])
