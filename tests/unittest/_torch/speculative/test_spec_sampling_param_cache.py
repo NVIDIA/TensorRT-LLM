@@ -39,6 +39,9 @@ class _Request:
         self.py_request_id = next(_REQUEST_IDS)
         self.py_spec_sampling_params = None
         self.py_logits_post_processors = None
+        self.py_embedding_bias = None
+        self.py_bad_words = None
+        self.is_context_init_state = False
 
 
 def _batch(rng, n):
@@ -125,9 +128,6 @@ def test_logit_shift_flags_follow_the_sampler_temperatures():
                 # A new occupant, its sampling parameters not yet normalized.
                 temperature = rng.choice([None, 0.5, 1.0, 2.0, 3e38])
                 request = _Request(slot, temperature=temperature)
-                request.py_embedding_bias = None
-                request.py_bad_words = None
-                request.is_context_init_state = False
                 held[slot] = request
             requests.append(held[slot])
 
