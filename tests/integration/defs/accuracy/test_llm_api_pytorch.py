@@ -2232,6 +2232,8 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
     MODEL_PATH = f"{llm_models_root()}/DeepSeek-V4.1-Flash"
 
     # Checkpoint suffix: DeepSeek's MXFP4 experts, NVFP4 experts, and NVFP4 experts with MXFP4 Engram tables.
+    # A case that loads a suffixed checkpoint names it with prefetch_model_dir. Page-cache warming
+    # and the CI shard split read that marker before MODEL_PATH.
     # nvfp4-dp8 is the GB200 two-node gate: its GB200/GB300 mark overrides the class-level
     # GB300-only mark because the closest marker wins.
     @pytest.mark.parametrize("tp_size,attention_dp,checkpoint", [
@@ -2244,17 +2246,26 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                      False,
                      "-NVFP4",
                      id="nvfp4-tp4",
-                     marks=pytest.mark.skip_less_mpi_world_size(4)),
+                     marks=[
+                         pytest.mark.skip_less_mpi_world_size(4),
+                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
+                     ]),
         pytest.param(4,
                      True,
                      "-NVFP4",
                      id="nvfp4-dp4",
-                     marks=pytest.mark.skip_less_mpi_world_size(4)),
+                     marks=[
+                         pytest.mark.skip_less_mpi_world_size(4),
+                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
+                     ]),
         pytest.param(8,
                      False,
                      "-NVFP4",
                      id="nvfp4-tp8",
-                     marks=pytest.mark.skip_less_mpi_world_size(8)),
+                     marks=[
+                         pytest.mark.skip_less_mpi_world_size(8),
+                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
+                     ]),
         pytest.param(8,
                      True,
                      "-NVFP4",
@@ -2263,12 +2274,17 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
                          pytest.mark.skip_less_mpi_world_size(8),
                          pytest.mark.skip_device_not_contain(["GB200", "GB300"
                                                               ]),
+                         pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4"),
                      ]),
-        pytest.param(4,
-                     True,
-                     "-1017-NVFP4",
-                     id="nvfp4-1017-dp4",
-                     marks=pytest.mark.skip_less_mpi_world_size(4)),
+        pytest.param(
+            4,
+            True,
+            "-1017-NVFP4",
+            id="nvfp4-1017-dp4",
+            marks=[
+                pytest.mark.skip_less_mpi_world_size(4),
+                pytest.mark.prefetch_model_dir(MODEL_PATH + "-1017-NVFP4"),
+            ]),
     ])
     def test_gsm8k_dspark(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
                           tp_size: int, attention_dp: bool,
@@ -2322,6 +2338,7 @@ class TestDeepSeekV41(LlmapiAccuracyTestHarness):
 
     @pytest.mark.skip_less_device(4)
     @pytest.mark.threadleak(enabled=False)
+    @pytest.mark.prefetch_model_dir(MODEL_PATH + "-NVFP4")
     def test_breakable_prefill_cuda_graph(
             self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Breakable prefill graphs give eager prefill's greedy tokens on DEP4.
@@ -3175,7 +3192,14 @@ class TestDeepSeekV41FlashDSpark(LlmapiAccuracyTestHarness):
 
     @pytest.mark.skip_less_mpi_world_size(4)
     # nvfp4_1017: the 1017 NVFP4 export, with NVFP4 routed experts and MXFP4 Engram tables.
-    @parametrize_with_ids("nvfp4_1017", [False, True])
+    # prefetch_model_dir names that checkpoint, which page-cache warming and the CI shard split
+    # read before MODEL_PATH.
+    @parametrize_with_ids("nvfp4_1017", [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.prefetch_model_dir(MODEL_PATH + "-1017-NVFP4")),
+    ])
     @parametrize_with_ids("attention_dp", [False, True])
     @parametrize_with_ids("bounded_replay", [False, True])
     def test_gsm8k_tp4(self, bounded_replay: bool, attention_dp: bool,
