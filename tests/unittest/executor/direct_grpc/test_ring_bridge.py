@@ -8,6 +8,7 @@ import gc
 import importlib
 import threading
 import time
+from collections.abc import Sequence
 from types import ModuleType
 
 import numpy as np
@@ -443,3 +444,69 @@ def test_close_fence_multithreaded_no_lost_ok_items(ring_mod: ModuleType) -> Non
         assert ob.stats().pending_bytes == 0 and ob.stats().pending_count == 0
         total_spsc_ok += len(got_handles)
     assert total_spsc_ok > 0
+
+
+def test_push_step_rows_retains_python_references(ring_mod: ModuleType) -> None:
+    """Verify Sequence inputs and concurrent list.clear() do not cause UAF."""
+    m, st = ring_mod, ring_mod.PushStatus
+
+    class _LazyRowSeq(Sequence[object]):
+        def __init__(self, count: int) -> None:
+            self._count = count
+
+        def __len__(self) -> int:
+            return self._count
+
+        def __getitem__(self, idx: int | slice) -> object:
+            if isinstance(idx, slice):
+                return [self[i] for i in range(*idx.indices(self._count))]
+            if idx < 0:
+                idx += self._count
+            if not (0 <= idx < self._count):
+                raise IndexError(idx)
+            return m.StepRow(
+                idx + 1,
+                list(range(idx, idx + 12)),
+                row_extra=f"seq-row-{idx:04d}".encode() * 4,
+            )
+
+    ob = m.SessionOutbox(64, 1 << 20, 4 << 20)
+    with pytest.raises(TypeError):
+        ob.push_step_rows("not-a-row-seq")
+    with pytest.raises(TypeError):
+        ob.push_step_rows(b"bytes-not-rows")
+    with pytest.raises(TypeError):
+        ob.push_step_rows([123])
+
+    assert ob.push_step_rows(_LazyRowSeq(16), 5) == (16, st.OK)
+    drained = ob.drain_egress(64)
+    assert len(drained) == 16
+    for idx, row in enumerate(drained):
+        assert row.handle == idx + 1
+        assert row.tokens == list(range(idx, idx + 12))
+        assert row.row_extra == f"seq-row-{idx:04d}".encode() * 4
+        assert ob.ack_bytes(row.accounted_bytes)
+
+    # Concurrent list mutation after push_step_rows releases the GIL.
+    ob_mt = m.SessionOutbox(512, 1 << 22, 1 << 24)
+    for round_idx in range(20):
+        batch = [
+            m.StepRow(
+                i + 1,
+                list(range(i, i + 12)),
+                row_extra=f"r{round_idx:02d}-i{i:03d}".encode() * 4,
+            )
+            for i in range(128)
+        ]
+        mutator = threading.Thread(target=batch.clear, daemon=True)
+        mutator.start()
+        pushed, rc = ob_mt.push_step_rows(batch, round_idx)
+        mutator.join(timeout=5.0)
+        assert rc == st.OK
+        rows = ob_mt.drain_egress(512)
+        assert len(rows) == pushed
+        for i, row in enumerate(rows):
+            assert row.handle == i + 1
+            assert row.tokens == list(range(i, i + 12))
+            assert row.row_extra == f"r{round_idx:02d}-i{i:03d}".encode() * 4
+            assert ob_mt.ack_bytes(row.accounted_bytes)

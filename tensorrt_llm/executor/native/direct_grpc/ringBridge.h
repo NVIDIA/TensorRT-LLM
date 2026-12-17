@@ -182,13 +182,6 @@ private:
 #if !defined(TRTLLM_DIRECT_RING_NO_NANOBIND)
     friend struct tensorrt_llm::nanobind::direct_ring::DirectRingBindingAccess;
 #endif
-    struct SlotPayload
-    {
-        std::vector<int32_t> overflowTokens;
-        std::vector<uint8_t> rowExtra;
-        uint64_t accountedBytes = 0U;
-    };
-
     void popSlotUnchecked(uint64_t pos, EgressRow& out) noexcept;
     template <typename AllocFn>
     size_t drainCore(size_t maxRows, AllocFn&& allocTargets);
@@ -196,8 +189,7 @@ private:
     size_t mCapacity;
     uint64_t mSoftBytes;
     uint64_t mHardBytes;
-    std::vector<FrameRow> mRing;
-    std::vector<SlotPayload> mPayloads;
+    std::vector<EgressRow> mSlots;
     alignas(kCacheLineBytes) std::atomic<uint64_t> mWritePos{0U};
     std::atomic<bool> mPushBusy{false};
     alignas(kCacheLineBytes) std::atomic<uint64_t> mReadPos{0U};

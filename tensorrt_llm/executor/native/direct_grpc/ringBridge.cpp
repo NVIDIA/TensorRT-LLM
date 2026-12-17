@@ -115,9 +115,9 @@ SessionOutbox::SessionOutbox(size_t egressCap, uint64_t softBytes, uint64_t hard
     : mCapacity(checkPow2(egressCap, "egress_capacity"))
     , mSoftBytes(softBytes)
     , mHardBytes(hardBytes)
-    , mRing(mCapacity)
-    , mPayloads(mCapacity)
+    , mSlots(mCapacity)
 {
+    static_assert(alignof(EgressRow) == kCacheLineBytes, "EgressRow slots must be cache-line aligned");
     if (softBytes == 0U || softBytes >= hardBytes || hardBytes <= sizeof(FrameRow))
     {
         throw std::invalid_argument("watermark requires 0 < soft_bytes < hard_bytes and hard_bytes > FRAME_ROW_SIZE");
@@ -143,14 +143,9 @@ bool SessionOutbox::isDrained() const noexcept
 void SessionOutbox::popSlotUnchecked(uint64_t pos, EgressRow& out) noexcept
 {
     size_t const idx = static_cast<size_t>(pos & (mCapacity - 1U));
-    SlotPayload& p = mPayloads[idx];
-    out = EgressRow{.frame = mRing[idx],
-        .overflowTokens = std::move(p.overflowTokens),
-        .rowExtra = std::move(p.rowExtra),
-        .accountedBytes = p.accountedBytes};
-    p.overflowTokens = {};
-    p.rowExtra = {};
-    p.accountedBytes = 0U;
+    EgressRow& slot = mSlots[idx];
+    out = std::move(slot);
+    slot = EgressRow{};
 }
 
 template <typename AllocFn>
@@ -228,18 +223,12 @@ PushStatus SessionOutbox::tryPushRow(RowInput const& input)
         std::copy_n(input.tokens.data(), input.tokens.size(), frame.inlineTokens);
     }
     size_t const idx = static_cast<size_t>(wRaw & (mCapacity - 1U));
-    mRing[idx] = frame;
-    SlotPayload& p = mPayloads[idx];
-    p.overflowTokens = std::move(ovToks);
-    p.rowExtra = std::move(extra);
-    p.accountedBytes = rowBytes;
+    mSlots[idx] = EgressRow{
+        .frame = frame, .overflowTokens = std::move(ovToks), .rowExtra = std::move(extra), .accountedBytes = rowBytes};
     uint64_t expected = wRaw;
     if (!mWritePos.compare_exchange_strong(expected, wRaw + 1U, MO::acq_rel, MO::acquire))
     {
-        p.overflowTokens = {};
-        p.rowExtra = {};
-        p.accountedBytes = 0U;
-        mRing[idx] = FrameRow{};
+        mSlots[idx] = EgressRow{};
         releaseBytesClamped(mPendingBytes, rowBytes);
         return PushStatus::kClosed;
     }
@@ -437,20 +426,6 @@ struct StepRow
     int32_t stopIndex = kNoStopIndex;
 };
 
-template <typename T>
-std::vector<T*> allocPyList(nb::list& out, size_t count)
-{
-    std::vector<T*> ptrs;
-    ptrs.reserve(count);
-    for (size_t i = 0U; i < count; ++i)
-    {
-        nb::object obj = nb::cast(T{}, nb::rv_policy::move);
-        ptrs.push_back(nb::cast<T*>(obj));
-        out.append(std::move(obj));
-    }
-    return ptrs;
-}
-
 PromptArray promptArray(IngressItem const& item)
 {
     static int32_t const kEmpty = 0;
@@ -492,24 +467,42 @@ PushStatus pushIngressPy(RingBridge& self, IngressKind kind, uint64_t sessionId,
     return self.tryPushIngress(std::move(item));
 }
 
-std::pair<size_t, PushStatus> pushStepRowsPy(
-    SessionOutbox& self, std::vector<StepRow const*> const& rows, uint32_t stepSeq)
+std::pair<size_t, PushStatus> pushStepRowsPy(SessionOutbox& self, nb::sequence const& rows, uint32_t stepSeq)
 {
-    for (StepRow const* const r : rows)
+    if (nb::isinstance<nb::str>(rows) || nb::isinstance<nb::bytes>(rows))
     {
-        if (r == nullptr)
+        throw nb::type_error("rows must be a sequence of StepRow, not str or bytes");
+    }
+    size_t const len = nb::len(rows);
+    // Keep strong Python references alive across gil_scoped_release so neither temporary
+    // Sequence wrappers nor concurrent list mutations can destroy StepRow objects while read.
+    std::vector<nb::object> keepAlive;
+    std::vector<StepRow const*> ptrs;
+    keepAlive.reserve(len);
+    ptrs.reserve(len);
+    for (nb::handle h : rows)
+    {
+        if (h.is_none())
         {
             throw std::invalid_argument("rows must not contain None");
         }
+        nb::object obj = nb::borrow<nb::object>(h);
+        StepRow const* ptr = nullptr;
+        if (!nb::try_cast<StepRow const*>(obj, ptr) || ptr == nullptr)
+        {
+            throw nb::type_error("rows elements must be StepRow instances");
+        }
+        keepAlive.push_back(std::move(obj));
+        ptrs.push_back(ptr);
     }
     if (self.isClosed())
     {
         return {0U, PushStatus::kClosed};
     }
     nb::gil_scoped_release release;
-    for (size_t i = 0U; i < rows.size(); ++i)
+    for (size_t i = 0U; i < ptrs.size(); ++i)
     {
-        StepRow const& r = *rows[i];
+        StepRow const& r = *ptrs[i];
         RowInput const in{.handle = r.handle,
             .seq = r.seq,
             .stepSeq = stepSeq,
@@ -525,35 +518,29 @@ std::pair<size_t, PushStatus> pushStepRowsPy(
             return {i, st};
         }
     }
-    return {rows.size(), PushStatus::kOk};
+    return {ptrs.size(), PushStatus::kOk};
 }
 
 } // namespace
 
 struct DirectRingBindingAccess
 {
-    static nb::list drainIngressPy(RingBridge& self, size_t maxItems)
+    template <typename RowT, typename RingT>
+    static nb::list drainPy(RingT& self, size_t maxItems)
     {
         nb::list result;
-        std::vector<IngressItem*> targets;
         self.drainCore(maxItems,
-            [&](size_t count)
+            [&result](size_t count)
             {
-                targets = allocPyList<IngressItem>(result, count);
-                return [&targets](size_t i) noexcept -> IngressItem& { return *targets[i]; };
-            });
-        return result;
-    }
-
-    static nb::list drainEgressPy(SessionOutbox& self, size_t maxRows)
-    {
-        nb::list result;
-        std::vector<EgressRow*> targets;
-        self.drainCore(maxRows,
-            [&](size_t count)
-            {
-                targets = allocPyList<EgressRow>(result, count);
-                return [&targets](size_t i) noexcept -> EgressRow& { return *targets[i]; };
+                std::vector<RowT*> targets;
+                targets.reserve(count);
+                for (size_t i = 0U; i < count; ++i)
+                {
+                    nb::object obj = nb::cast(RowT{}, nb::rv_policy::move);
+                    targets.push_back(nb::cast<RowT*>(obj));
+                    result.append(std::move(obj));
+                }
+                return [targets = std::move(targets)](size_t i) noexcept -> RowT& { return *targets[i]; };
             });
         return result;
     }
@@ -653,7 +640,8 @@ void initDirectRingBindings(nb::module_& m)
         .def_prop_ro("is_drained", &SessionOutbox::isDrained)
         .def("push_step_rows", &pushStepRowsPy, nb::arg("rows"), nb::arg("step_seq") = 0U,
             "Push StepRow batch; returns (pushed, status). Raises RuntimeError on concurrent producer entry.")
-        .def("drain_egress", &DirectRingBindingAccess::drainEgressPy, nb::arg("max_rows") = kDefaultDrainBatch,
+        .def("drain_egress", &DirectRingBindingAccess::drainPy<EgressRow, SessionOutbox>,
+            nb::arg("max_rows") = kDefaultDrainBatch,
             "Pop up to min(max_rows, cap) EgressRows; call ack_bytes() later. Raises on concurrent consumer.")
         .def("ack_bytes", &SessionOutbox::ackBytes, nb::arg("n_bytes"),
             "Decrement pending_bytes after acknowledgment; returns False without mutation on underflow.")
@@ -667,7 +655,8 @@ void initDirectRingBindings(nb::module_& m)
         .def("push_ingress", &pushIngressPy, nb::arg("kind"), nb::arg("session_id"), nb::arg("handle"),
             nb::arg("prompt_tokens") = std::vector<int32_t>{}, nb::arg("aux") = 0U, nb::arg("payload") = nb::bytes(""),
             "Multi-producer push; returns OK, FULL (retryable), or CLOSED (terminal).")
-        .def("drain_ingress", &DirectRingBindingAccess::drainIngressPy, nb::arg("max_items") = kDefaultDrainBatch,
+        .def("drain_ingress", &DirectRingBindingAccess::drainPy<IngressItem, RingBridge>,
+            nb::arg("max_items") = kDefaultDrainBatch,
             "Pop up to min(max_items, cap) IngressItems in FIFO order. Raises on concurrent consumer.");
 }
 
