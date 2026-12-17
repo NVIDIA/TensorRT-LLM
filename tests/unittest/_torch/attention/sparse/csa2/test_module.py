@@ -4114,12 +4114,19 @@ def test_ratio2_compression_of_a_long_chunk(long_chunk_cache):
     assert not latent[length // 2 :].any()
 
 
-def _native_context_layers(layout, kv_cache_dtype="fp8_ds_mla", weights=None, sparse_options=None):
+def _native_context_layers(
+    layout, kv_cache_dtype="fp8_ds_mla", weights=None, sparse_options=None, q_lora_rank=128
+):
     """Native MXFP8 layers with 64 heads and grouped 128-block O-A, one per layout layer.
 
     Returns the layers and their checkpoint weights; ``weights`` loads given ones instead.
     ``sparse_options`` overrides CSA2 parameters, such as the compute backend.
+    Default prefill uses deterministic Top-K so output comparisons read the same KV rows.
     """
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.backend import CSA2TrtllmAttention
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+    from tensorrt_llm._torch.modules.top_k import TopK
+
     layers, checkpoints = [], []
     for layer_idx in range(len(layout.compress_ratios)):
         model, checkpoint = _native_model(
@@ -4132,10 +4139,36 @@ def _native_context_layers(layout, kv_cache_dtype="fp8_ds_mla", weights=None, sp
             max_positions=4096,
             hidden_size=256,
             sparse_options=sparse_options,
+            q_lora_rank=q_lora_rank,
         )
         if weights is not None:
             checkpoint = weights[layer_idx]
             model.load_hf_weights(checkpoint)
+        if model.layer.mode in (CSA2Mode.FULL, CSA2Mode.REINDEX):
+            backend = model.backend
+            assert isinstance(backend, CSA2TrtllmAttention)
+            indexer = CSA2Indexer(
+                layout,
+                layer_idx,
+                model.index_heads,
+                model.index_head_dim,
+                options=backend.sparse_params,
+            )
+            selector = indexer.top_k
+            indexer.top_k = TopK(
+                selector.top_k,
+                prefill_implementation=selector.prefill_implementation,
+                decode_implementation=selector.decode_implementation,
+                compress_ratio=selector.compress_ratio,
+                gvr_self_sampling=selector.gvr_self_sampling,
+                gvr_deterministic=True,
+                gvr_sorting=selector.gvr_sorting,
+                wide_fp32_rows=selector.wide_fp32_rows,
+                wide_cta_rows=selector.wide_cta_rows,
+                split_long_rows=selector.split_long_rows,
+            )
+            indexer.narrow_prefill_top_k = None
+            backend.indexer = indexer
         layers.append(model)
         checkpoints.append(checkpoint)
     return layers, checkpoints
@@ -4756,20 +4789,9 @@ def test_sm103_context_prefill_fused_swa_publication(
 
     manager, requests = fused_context_cache
     torch.manual_seed(91)
-    layers = []
-    for layer_idx in range(len(manager.layout.compress_ratios)):
-        model, _ = _native_model(
-            layout=manager.layout,
-            layer_idx=layer_idx,
-            attention_heads=64,
-            num_groups=8,
-            grouped_block=128,
-            kv_cache_dtype=kv_cache_dtype,
-            max_positions=4096,
-            hidden_size=256,
-            q_lora_rank=1280,
-        )
-        layers.append(model)
+    layers, _ = _native_context_layers(
+        manager.layout, kv_cache_dtype=kv_cache_dtype, q_lora_rank=1280
+    )
     hidden = torch.randn(
         sum(request.prompt_len for request in requests), 256, device="cuda", dtype=torch.bfloat16
     )
