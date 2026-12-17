@@ -95,9 +95,10 @@ IdentityPlugin = Callable[[Mapping[str, str], Any, str], Optional[Mapping[str, A
 _TRACED_METHODS = frozenset(("POST", "PUT", "PATCH"))
 # Internal cluster-storage mutation path with its own strict body cap; never client traffic.
 _UNTRACED_PATHS = frozenset(("/set",))
-# Upper bound on pre-reading a request body ahead of the app, matching route body limits so
-# oversized requests reach downstream 413 checks without buffering unbounded payloads.
+# Upper bounds on pre-reading a request body ahead of the app: byte cap matches route body
+# limits, and message cap prevents small/empty ASGI chunks from growing replay unboundedly.
 _MAX_PREREAD_BODY_BYTES = 32 * 1024 * 1024
+_MAX_PREREAD_MESSAGES = 4096
 # The request_type values the disaggregated server stamps on the hops it fans one client
 # request out to. "context_and_generation" rides on client-facing requests and stays traced.
 _INTERNAL_DISAGG_REQUEST_TYPES = frozenset(("context_only", "generation_only"))
@@ -1193,9 +1194,14 @@ class _TracedRequest:
             self._trace.note_failure("request line", error)
 
     def on_sent(self, message: Message) -> None:
+        if self._skipped:
+            return
         try:
             kind = message["type"]
             if kind == "http.response.start":
+                self._record_request()
+                if self._skipped:
+                    return
                 self._started = True
                 self._http_status = int(message["status"])
                 self._response_headers = [
@@ -1204,7 +1210,6 @@ class _TracedRequest:
                 if _response_kind(self._response_headers) == "binary":
                     self._binary_hasher = hashlib.sha256()
                     self._binary_bytes = 0
-                self._record_request()
             elif kind == "http.response.body":
                 chunk = bytes(message.get("body", b""))
                 if self._binary_hasher is not None:
@@ -1234,6 +1239,7 @@ class _TracedRequest:
         headers = Headers(scope=self._scope)
         if self._trace.skip_internal_disagg_hops and headers.get(INTERNAL_DISAGG_HOP_HEADER) == "1":
             self._skipped = True
+            self._body = bytearray()
             return
         if self._body_truncated:
             try:
@@ -1260,6 +1266,7 @@ class _TracedRequest:
             # A body-less POST (the disaggregated router's polls, a profiler switch) has
             # nothing to record.
             self._skipped = True
+            self._body = bytearray()
             return
         try:
             body, parse_error = decode_request_body(raw_body, headers)
@@ -1267,6 +1274,7 @@ class _TracedRequest:
                 body, headers
             ):
                 self._skipped = True
+                self._body = bytearray()
                 return
             self._session = self._trace.record_request(
                 trace_id=self.trace_id,
@@ -1360,16 +1368,22 @@ class RequestTraceMiddleware:
         trace: RequestTrace,
         *,
         max_preread_bytes: int = _MAX_PREREAD_BODY_BYTES,
+        max_preread_messages: int = _MAX_PREREAD_MESSAGES,
     ) -> None:
         self.app = app
         self._trace = trace
         self._max_preread_bytes = max_preread_bytes
+        self._max_preread_messages = max_preread_messages
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
             scope["type"] != "http"
             or str(scope.get("method", "")).upper() not in _TRACED_METHODS
             or scope.get("path") in _UNTRACED_PATHS
+            or (
+                self._trace.skip_internal_disagg_hops
+                and Headers(scope=scope).get(INTERNAL_DISAGG_HOP_HEADER) == "1"
+            )
         ):
             await self.app(scope, receive, send)
             return
@@ -1397,12 +1411,17 @@ class RequestTraceMiddleware:
                 traced.on_body_limit_exceeded(declared_bytes=declared_length)
             else:
                 buffered_bytes = 0
+                buffered_messages = 0
                 while True:
                     message = await receive()
                     replay.append(message)
                     if message["type"] == "http.request":
                         buffered_bytes += len(message.get("body", b""))
-                        if buffered_bytes > self._max_preread_bytes:
+                        buffered_messages += 1
+                        if (
+                            buffered_bytes > self._max_preread_bytes
+                            or buffered_messages > self._max_preread_messages
+                        ):
                             traced.on_body_limit_exceeded(
                                 observed_bytes=buffered_bytes,
                                 complete=not message.get("more_body", False),

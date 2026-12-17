@@ -527,6 +527,7 @@ class OpenAIHttpClient(OpenAIClient):
         # it covers every route rather than just the completion ones.
         body = _encode_request_body(request)
         headers = dict(MSGPACK_HEADERS)
+        headers[INTERNAL_DISAGG_HOP_HEADER] = "1"
         async with self._session.post(url, data=body, headers=headers) as response:
             if response.status >= 400:
                 error_body = await response.text()

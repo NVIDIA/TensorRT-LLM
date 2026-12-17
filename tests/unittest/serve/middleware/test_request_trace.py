@@ -1419,3 +1419,101 @@ async def test_send_failure_on_response_start_classified_as_client_disconnected(
     assert resp["status"] == "client_disconnected"
     assert resp["http_status"] is None
     assert resp["error"].startswith("OSError:")
+
+
+@pytest.mark.asyncio
+async def test_many_tiny_or_empty_chunks_hit_preread_message_cap_and_replay_intact(tmp_path):
+    trace = make_trace(tmp_path)
+    chunks = [
+        body_message(b"", more_body=True),
+        body_message(b"{", more_body=True),
+        body_message(b"", more_body=True),
+        body_message(b'"a":', more_body=True),
+        body_message(b"1}", more_body=False),
+    ]
+    reads = 0
+
+    async def receive():
+        nonlocal reads
+        msg = chunks[reads]
+        reads += 1
+        return msg
+
+    reads_before_app = []
+    received_by_app = []
+
+    async def app(scope, app_receive, app_send):
+        reads_before_app.append(reads)
+        while True:
+            msg = await app_receive()
+            received_by_app.append(msg.get("body", b""))
+            if not msg.get("more_body", False):
+                break
+        await app_send(start_message(status=200, content_type=b"application/json"))
+        await app_send(chunk_message(b'{"ok":true}', more_body=False))
+
+    send, _ = collecting_send()
+    await trace.start()
+    try:
+        await RequestTraceMiddleware(app, trace, max_preread_bytes=1024, max_preread_messages=2)(
+            http_scope(), receive, send
+        )
+    finally:
+        await trace.close()
+
+    # Stopped pre-reading at message 3 (> 2); downstream still received the full body intact.
+    assert reads_before_app == [3]
+    assert b"".join(received_by_app) == b'{"a":1}'
+    (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert req["body"] is None
+    assert req["body_truncated"] is True
+    assert req["body_complete"] is False
+    assert resp["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_skipped_worker_hop_retains_no_body_or_response_chunks(tmp_path):
+    trace = make_trace(tmp_path, skip_internal_disagg_hops=True)
+    captured_traced = []
+    orig_init = trace_module._TracedRequest.__init__
+
+    def spy_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        captured_traced.append(self)
+
+    async def app(scope, receive, send):
+        await receive()
+        await send(start_message(status=200, content_type=b"text/event-stream"))
+        for i in range(25):
+            await send(chunk_message(b"data: frame\n\n", more_body=i < 24))
+
+    send, _ = collecting_send()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(trace_module._TracedRequest, "__init__", spy_init)
+        # 1. Header-marked internal hop bypasses middleware completely (no _TracedRequest created).
+        await run_asgi(
+            trace,
+            app,
+            http_scope(headers=[(INTERNAL_DISAGG_HOP_HEADER, "1")]),
+            queued_receive(body_message(b'{"messages":[]}')),
+            send,
+        )
+        assert captured_traced == []
+
+        # 2. Body-detected internal hop skips cleanly, releases _body, and keeps 0 _chunks.
+        await run_asgi(
+            trace,
+            app,
+            http_scope(),
+            queued_receive(
+                body_message(b'{"disaggregated_params":{"request_type":"context_only"}}')
+            ),
+            send,
+        )
+        assert len(captured_traced) == 1
+        assert captured_traced[0]._skipped is True
+        assert captured_traced[0]._body == bytearray()
+        assert captured_traced[0]._chunks == []
+
+    assert lines(tmp_path, "requests") == []
+    assert lines(tmp_path, "responses") == []

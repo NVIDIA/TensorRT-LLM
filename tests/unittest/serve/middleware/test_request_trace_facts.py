@@ -44,12 +44,14 @@ from tensorrt_llm.executor import RequestError
 from tensorrt_llm.serve.middleware import request_trace as request_trace_module
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.middleware.request_trace import (
+    INTERNAL_DISAGG_HOP_HEADER,
     PROMPT_TOKEN_DIGEST_ENCODING,
     RequestTrace,
     RequestTraceFacts,
     RequestTraceWriter,
     prompt_token_digest,
 )
+from tensorrt_llm.serve.openai_client import OpenAIHttpClient
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer, RawRequestResponseHooks
 from tensorrt_llm.serve.openai_server import _note_engine_request, _trace_facts
 from tensorrt_llm.serve.responses_utils import (
@@ -92,8 +94,11 @@ def int32le(ids):
     return array.array("i", ids).tobytes()
 
 
-def make_trace(tmp_path):
-    return RequestTrace(RequestTraceWriter(str(tmp_path), shard_suffix="-w"))
+def make_trace(tmp_path, *, skip_internal_disagg_hops=False):
+    return RequestTrace(
+        RequestTraceWriter(str(tmp_path), shard_suffix="-w"),
+        skip_internal_disagg_hops=skip_internal_disagg_hops,
+    )
 
 
 def lines(directory, kind):
@@ -270,25 +275,41 @@ def test_middleware_facts_plumbing_empty_noop_and_writer_thread_digest(tmp_path,
 
 
 def test_untraced_requests_and_lookup_produce_no_facts(tmp_path):
-    # 1. Skipped routes/hops with trace enabled
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
+    # 1. Skipped routes/hops with trace enabled on a disaggregated worker
+    worker_dir = tmp_path / "worker"
+    worker_trace = make_trace(worker_dir, skip_internal_disagg_hops=True)
+    worker_app = traced_app(worker_trace)
     seen = []
 
-    @app.post(CHAT)
+    @worker_app.post(CHAT)
     async def chat(request: Request):
         seen.append(getattr(request.state, "request_trace", None))
         return {}
 
-    @app.get("/health")
+    @worker_app.get("/health")
     async def health(request: Request):
         seen.append(getattr(request.state, "request_trace", None))
         return {}
 
-    with TestClient(app) as client:
+    with TestClient(worker_app) as client:
         client.post(CHAT, json={"disaggregated_params": {"request_type": "context_only"}})
         client.get("/health")
-    assert seen == [None, None] and lines(tmp_path, "responses") == []
+    assert seen == [None, None] and lines(worker_dir, "responses") == []
+
+    # Client-facing trace (default skip_internal_disagg_hops=False) still traces context_only.
+    client_dir = tmp_path / "client"
+    client_app = traced_app(make_trace(client_dir))
+    seen_client = []
+
+    @client_app.post(CHAT)
+    async def client_chat(request: Request):
+        seen_client.append(getattr(request.state, "request_trace", None))
+        return {}
+
+    with TestClient(client_app) as client:
+        client.post(CHAT, json={"disaggregated_params": {"request_type": "context_only"}})
+    assert len(seen_client) == 1 and isinstance(seen_client[0], RequestTraceFacts)
+    assert len(lines(client_dir, "responses")) == 1
 
     # 2. Trace middleware disabled
     app_off = FastAPI()
@@ -712,3 +733,40 @@ def test_a_handler_records_no_facts_when_the_trace_is_off(serve_env):
     client = serve_env.client(server.app)
     assert client.post(CHAT, json=_CHAT_BODY).status_code == 200
     assert server._request_trace is None and not list(serve_env.tmp_dir.glob("**/*.jsonl"))
+
+
+@pytest.mark.asyncio
+async def test_openai_http_client_post_json_stamps_internal_disagg_hop_header():
+    seen_headers = {}
+
+    class _FakeResponse:
+        status = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def json(self):
+            return {"input_tokens": 7}
+
+    class _FakeSession:
+        def post(self, url, *, data=None, headers=None):
+            seen_headers.update(headers or {})
+            return _FakeResponse()
+
+    class _FakeReq:
+        def model_dump(self, mode="json", exclude_none=True):
+            return {"model": "m", "messages": []}
+
+    class _FakeResp:
+        def __init__(self, input_tokens: int):
+            self.input_tokens = input_tokens
+
+    client = SimpleNamespace(_session=_FakeSession())
+    resp = await OpenAIHttpClient.post_json(
+        client, "v1/messages/count_tokens", _FakeReq(), _FakeResp, "127.0.0.1:8001"
+    )
+    assert resp.input_tokens == 7
+    assert seen_headers.get(INTERNAL_DISAGG_HOP_HEADER) == "1"
