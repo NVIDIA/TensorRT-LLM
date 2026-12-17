@@ -390,6 +390,7 @@ def test_every_layout_is_admitted_on_every_served_gpu(on_sm103, monkeypatch, gpu
         "draft8",
         "max-total-draft",
         "runtime-draft-length",
+        "draft-length-schedule",
         "pp2",
         "two-nodes",
         "dep4-lm-head-tp",
