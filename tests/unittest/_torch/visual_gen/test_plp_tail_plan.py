@@ -24,10 +24,10 @@ The consumers, all under `cute_dsl_kernels/blackwell/plp/` (restated below as `_
   asks for the linear work indices `c`, `c + plan.grid`, `c + 2 * plan.grid`, ...
 - C2, the loops over work items, `while work.is_valid_tile` in every warp role of the three
   kernels: a CTA stops at its first invalid item.
-- C3, `key_tile_range` of the kernel classes in `kernels/fp8_short.py`, `kernels/fp8_long.py`
+- C3, `key_tile_range` of the kernel classes in `kernels/fp8.py`, `kernels/fp6.py`
   and `kernels/nvfp4_attention.py` (the same code in the three): the key tiles of a work item
   from its partial slot and the number of key tiles, which is the `key_tiles` the launchers
-  (`fp8.py`, `nvfp4.py`) build the plan with.
+  (`fp6_fp8.py`, `nvfp4.py`) build the plan with.
 - C4, the store of partial rows, `store_tiles` of the FP8 kernels and `finish_tile` of the NVFP4
   kernel: a work item with a positive partial slot writes one 256-row tile of the buffer of
   partial rows, tile `slot - 1`, or in STREAM tile `2 * stream_fragment_index(slot - 1) +
@@ -98,21 +98,21 @@ TailPlan = tail_plan.TailPlan
 
 # (plan, CTAs per cluster of the kernel)
 REAL_PLANS = [
-    # fp8_short.tail_config(148, 1, 20, 16, 16, 54, False): 2 of the 74 clusters idle.
-    pytest.param(TailPlan(148, 296, 24, 6, 0, 54, 1, 144, -1), 2, id="slices-fp8_short"),
-    # fp8_long.tail_config(148, 1, 20, 16, 16, 40, False): 1 of the 37 clusters idle.
-    pytest.param(TailPlan(148, 296, 24, 6, 0, 40, 1, 144, -1), 4, id="slices-fp8_long"),
+    # fp8.tail_config(148, 1, 20, 16, 16, 54, False): 2 of the 74 clusters idle.
+    pytest.param(TailPlan(148, 296, 24, 6, 0, 54, 1, 144, -1), 2, id="slices-fp8"),
+    # fp6.tail_config(148, 1, 20, 16, 16, 40, False): 1 of the 37 clusters idle.
+    pytest.param(TailPlan(148, 296, 24, 6, 0, 40, 1, 144, -1), 4, id="slices-fp6"),
     # nvfp4_attention.tail_config(148, 1, 20, 16, 16, 40, False): 14 of the 74 clusters idle.
     pytest.param(TailPlan(148, 296, 24, 5, 0, 40, 1, 120, -1), 2, id="slices-nvfp4"),
     # nvfp4_attention.tail_config(148, 1, 3, 64, 8, 40, True)
     pytest.param(TailPlan(148, 148, 52, 2, 0, 40, 1, 104, -1), 2, id="slices-nvfp4-packed"),
-    # fp8_short.tail_config(148, 1, 14, 16, 16, 54, False)
+    # fp8.tail_config(148, 1, 14, 16, 16, 54, False)
     pytest.param(TailPlan(148, 148, 76, 2, 0, 54, 1, 152, 34), 2, id="helpers-34-single"),
-    # fp8_short.tail_config(148, 1, 10, 24, 24, 54, False)
+    # fp8.tail_config(148, 1, 10, 24, 24, 54, False)
     pytest.param(TailPlan(148, 148, 92, 2, 0, 54, 1, 184, 10), 2, id="helpers-10-single"),
-    # fp8_short.tail_config(148, 1, 41, 6, 3, 30, False)
+    # fp8.tail_config(148, 1, 41, 6, 3, 30, False)
     pytest.param(TailPlan(148, 148, 98, 2, 0, 30, 1, 196, 1), 2, id="helpers-1-single"),
-    # fp8_short.tail_config(12, 1, 10, 2, 2, 16, False)
+    # fp8.tail_config(12, 1, 10, 2, 2, 16, False)
     pytest.param(TailPlan(12, 12, 8, 2, 0, 16, 1, 16, 0), 2, id="helpers-0-single"),
 ]
 # 8 clusters of 8 key tiles over 3 output clusters of 20: the fragments begin at key tiles 0, 8,

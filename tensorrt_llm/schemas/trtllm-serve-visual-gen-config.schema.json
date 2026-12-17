@@ -793,7 +793,7 @@
     },
     "PlpQuantAttentionConfig": {
       "additionalProperties": false,
-      "description": "PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).\n\nFull attention on Q, K and V quantized inside the call. nvfp4 stores every Q and K row as\ntwo NVFP4 blocks, the second correcting the rounding error of the first, and computes the\nscores in one product of twice the width. fp8 stores rotated Q and K as 8-bit codes, or as\n6-bit codes on large calls. V is fp8. A call with an attention mask or a key padding mask\nand a layer of another head dimension run unquantized.",
+      "description": "PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).\n\nFull attention on Q, K and V quantized inside the call, on one kernel per Q/K format.\nnvfp4 stores every Q and K row as two NVFP4 blocks, the second correcting the rounding error\nof the first, and computes the scores in one product of twice the width. fp6 stores rotated\nQ and K as E2M3 and fp8 as E4M3. V is fp8. A call with an attention mask or a key padding\nmask and a layer of another head dimension run unquantized.",
       "properties": {
         "algorithm": {
           "const": "plp_attention",
@@ -823,9 +823,10 @@
           "type": "array"
         },
         "qk_dtype": {
-          "description": "Q/K quantization format; required. nvfp4 is a block-scaled format; fp8 is the 8-bit floating-point element format, replaced by 6-bit codes on large calls.",
+          "description": "Q/K quantization format, which names the kernel; required. nvfp4 is a block-scaled format; fp6 is the 6-bit floating-point element format E2M3; fp8 is the 8-bit floating-point element format E4M3.",
           "enum": [
             "nvfp4",
+            "fp6",
             "fp8"
           ],
           "status": "prototype",

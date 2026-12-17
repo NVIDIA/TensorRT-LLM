@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Short FP8 PLP attention kernel: two-stage Blackwell attention on rotated E4M3 queries and
+"""FP8 PLP attention kernel: two-stage Blackwell attention on rotated E4M3 queries and
 centered keys, 96-key tiles."""
 
 from dataclasses import replace

@@ -78,12 +78,13 @@ class BaseQuantAttentionConfig(StrictBaseModel):
     """
 
     algorithm: str
-    qk_dtype: Literal["bf16", "int8", "fp8", "mxfp8", "nvfp4"] = Field(
+    qk_dtype: Literal["bf16", "int8", "fp6", "fp8", "mxfp8", "nvfp4"] = Field(
         "bf16",
         status="prototype",
         description=(
             "Q/K quantization format. bf16 leaves Q/K unquantized; int8 and fp8 use 8-bit "
-            "integer and floating-point element formats; mxfp8 and nvfp4 are block-scaled formats."
+            "integer and floating-point element formats; fp6 is the 6-bit floating-point element "
+            "format; mxfp8 and nvfp4 are block-scaled formats."
         ),
     )
     v_dtype: Literal["fp8", "mxfp8", "nvfp4"] = Field(
@@ -404,11 +405,11 @@ class DeCoQuantAttentionConfig(BaseQuantAttentionConfig):
 class PlpQuantAttentionConfig(BaseQuantAttentionConfig):
     """PLP attention recipe of the CUTEDSL backend (``algorithm: plp_attention``).
 
-    Full attention on Q, K and V quantized inside the call. nvfp4 stores every Q and K row as
-    two NVFP4 blocks, the second correcting the rounding error of the first, and computes the
-    scores in one product of twice the width. fp8 stores rotated Q and K as 8-bit codes, or as
-    6-bit codes on large calls. V is fp8. A call with an attention mask or a key padding mask
-    and a layer of another head dimension run unquantized.
+    Full attention on Q, K and V quantized inside the call, on one kernel per Q/K format.
+    nvfp4 stores every Q and K row as two NVFP4 blocks, the second correcting the rounding error
+    of the first, and computes the scores in one product of twice the width. fp6 stores rotated
+    Q and K as E2M3 and fp8 as E4M3. V is fp8. A call with an attention mask or a key padding
+    mask and a layer of another head dimension run unquantized.
     """
 
     algorithm: Literal["plp_attention"] = Field(
@@ -416,11 +417,12 @@ class PlpQuantAttentionConfig(BaseQuantAttentionConfig):
         status="prototype",
         description="Quantized attention algorithm discriminator.",
     )
-    qk_dtype: Literal["nvfp4", "fp8"] = Field(
+    qk_dtype: Literal["nvfp4", "fp6", "fp8"] = Field(
         status="prototype",
         description=(
-            "Q/K quantization format; required. nvfp4 is a block-scaled format; fp8 is the "
-            "8-bit floating-point element format, replaced by 6-bit codes on large calls."
+            "Q/K quantization format, which names the kernel; required. nvfp4 is a block-scaled "
+            "format; fp6 is the 6-bit floating-point element format E2M3; fp8 is the 8-bit "
+            "floating-point element format E4M3."
         ),
     )
     v_dtype: Literal["fp8"] = Field(

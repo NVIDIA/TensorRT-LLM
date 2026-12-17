@@ -12,22 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FP8 PLP attention on raw BF16 Q, K and V: launcher of two CuTe DSL kernels.
+"""FP6 and FP8 PLP attention on raw BF16 Q, K and V: launchers of two CuTe DSL kernels.
 
-short  E4M3 queries and keys with a 16-channel rotation, 96-key tiles. The cheaper preparation.
-long   E2M3 (6-bit) queries and keys with a 128-channel rotation, FP16 scores, 160-key tiles,
-       K/V tiles shared by clusters of four CTAs that work on one K/V head. A dearer
-       preparation and less work per score.
+fp6  E2M3 queries and keys with a 128-channel rotation, FP16 scores, 160-key tiles, K/V tiles
+     shared by clusters of four CTAs that work on one K/V head. The dearer preparation and
+     less work per score.
+fp8  E4M3 queries and keys with a 16-channel rotation, 96-key tiles. The cheaper preparation.
 
 Both quantize the operands inside the call: statistics of K and V, packing of Q on the caller's
 stream and of K and V on a second stream, then the attention kernel and, when the last wave of
 work tiles is split among the CTAs, the merge of its partial rows.
-
-A call that names no kernel runs the short one below a work (query heads x queries x keys of a
-batch entry) that depends on the GPU architecture, and the long one from there on.
 """
 
 from dataclasses import dataclass
+from functools import cache
 from types import ModuleType
 
 import torch
@@ -35,9 +33,10 @@ import torch
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
     _check_cute_runtime_available,
     _cute_dsl_import_error,
-    _get_gpu_arch,
 )
 from tensorrt_llm.logger import logger
+
+from . import HEAD_DIM
 
 if _cute_dsl_import_error is None:
     import cutlass
@@ -45,22 +44,18 @@ if _cute_dsl_import_error is None:
     from cutlass import cute
     from cutlass.cute.runtime import from_dlpack
 
-    from .kernels import fp8_long, fp8_long_prepare, fp8_short, fp8_short_prepare
-
-HEAD_DIM = 128
-# Query heads x queries x keys of one batch entry from which the long kernel is the faster of
-# the two: on SM103_ARCH, and on the other architectures.
-SM103_ARCH = "sm_103a"
-LONG_MIN_WORK_SM103 = 4.0e9
-LONG_MIN_WORK = 1.65e10
+    from .kernels import fp6, fp6_prepare, fp8, fp8_prepare
 
 
 @dataclass(frozen=True)
 class _Kernel:
     """One of the two kernels: its modules and how its launches differ from the other's."""
 
+    qk_dtype: str
     attention: ModuleType
     prepare: ModuleType
+    # The CuTe DSL class of the attention kernel.
+    forward: type
     # The kernels take a center per K/V head and channel: one for the keys, one for the values.
     key_center: bool
     value_center: bool
@@ -73,23 +68,37 @@ class _Kernel:
 
 _COMPILED: dict[tuple, tuple] = {}
 _SIDE_STREAMS: dict[torch.device, torch.cuda.Stream] = {}
-_LONG_MIN_WORK: dict[torch.device, float] = {}
 
 
-def _kernel(long: bool) -> "_Kernel":
-    if long:
-        return _Kernel(fp8_long, fp8_long_prepare, True, True, True, True, 4)
-    return _Kernel(fp8_short, fp8_short_prepare, True, False, False, False, 6)
-
-
-def _long_min_work(device: torch.device) -> float:
-    """Query heads x queries x keys of one batch entry from which the long kernel runs on
-    `device`; its GPU architecture is read once."""
-    work = _LONG_MIN_WORK.get(device)
-    if work is None:
-        work = LONG_MIN_WORK_SM103 if _get_gpu_arch(device) == SM103_ARCH else LONG_MIN_WORK
-        _LONG_MIN_WORK[device] = work
-    return work
+@cache
+def _kernel(qk_dtype: str) -> "_Kernel":
+    """The kernel that stores Q and K as `qk_dtype`."""
+    match qk_dtype:
+        case "fp6":
+            return _Kernel(
+                qk_dtype,
+                fp6,
+                fp6_prepare,
+                fp6.BlackwellRotatedFp6Attention,
+                key_center=True,
+                value_center=True,
+                statistics_on_side_stream=True,
+                shares_kv_tiles=True,
+                kv_stages=4,
+            )
+        case "fp8":
+            return _Kernel(
+                qk_dtype,
+                fp8,
+                fp8_prepare,
+                fp8.BlackwellRotatedFp8Attention,
+                key_center=True,
+                value_center=False,
+                statistics_on_side_stream=False,
+                shares_kv_tiles=False,
+                kv_stages=6,
+            )
+    raise ValueError(f"No PLP kernel stores Q and K as {qk_dtype!r} here.")
 
 
 def _view(tensor: torch.Tensor, dtype=None):
@@ -180,11 +189,11 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     key = (kernel, device, queries, keys, heads, kv_heads)
     compiled = _COMPILED.get(key)
     if compiled is None:
-        logger.info(f"Compiling the CuTe DSL FP8 PLP kernels for {key[2:]} ...")
+        logger.info(f"Compiling the CuTe DSL {kernel.qk_dtype} PLP kernels for {key[2:]} ...")
         shares = (
             kernel.shares_kv_tiles and (q_tiles * (heads // kv_heads)) % attention.MC_CLUSTER == 0
         )
-        launcher = attention.BlackwellRotatedFp8Attention(
+        launcher = kernel.forward(
             queries,
             keys,
             heads,
@@ -207,7 +216,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
                 kv_heads,
                 *tail[1:7],
                 False,
-                # The long kernel's merge adds the value centers.
+                # A merge of centered values adds the value centers.
                 *((True,) if kernel.value_center else ()),
             )
             if merge is not None
@@ -229,19 +238,9 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
         merge_tail(*merge)
 
 
-@torch.compiler.disable
-def cute_dsl_fmha_plp_fp8_fwd(
-    q: torch.Tensor,
-    k: torch.Tensor,
-    v: torch.Tensor,
-    out: torch.Tensor,
-    long: bool | None = None,
+def _attend(
+    kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor
 ) -> None:
-    """Full attention of q [B, S_q, H, 128] over k, v [B, S_k, H_kv, 128] into out (the shape of
-    q), all contiguous BF16 on one CUDA device; query head h reads K/V head h // (H / H_kv).
-    `long` names the kernel: True the long one, False the short one. None runs the long kernel
-    when H x S_q x S_k reaches the work from which it is the faster one on the GPU of `q`, and
-    the short kernel below that."""
     _check_cute_runtime_available()
     if q.dim() != 4 or k.dim() != 4 or v.shape != k.shape or out.shape != q.shape:
         raise ValueError(
@@ -258,8 +257,25 @@ def cute_dsl_fmha_plp_fp8_fwd(
     for name, tensor in (("q", q), ("k", k), ("v", v), ("out", out)):
         if tensor.dtype != torch.bfloat16 or not tensor.is_contiguous():
             raise ValueError(f"{name} must be a contiguous BF16 tensor, got {tensor.dtype}.")
-    if long is None:
-        long = q.shape[2] * q.shape[1] * k.shape[1] >= _long_min_work(q.device)
-    kernel = _kernel(long)
     for b in range(q.shape[0]):
         _run(kernel, q[b], k[b], v[b], out[b])
+
+
+@torch.compiler.disable
+def cute_dsl_fmha_plp_fp6_fwd(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Full attention of q [B, S_q, H, 128] over k, v [B, S_k, H_kv, 128] into out (the shape of
+    q), all contiguous BF16 on one CUDA device, with Q and K stored as E2M3 and V as E4M3; query
+    head h reads K/V head h // (H / H_kv)."""
+    _attend(_kernel("fp6"), q, k, v, out)
+
+
+@torch.compiler.disable
+def cute_dsl_fmha_plp_fp8_fwd(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Full attention of q [B, S_q, H, 128] over k, v [B, S_k, H_kv, 128] into out (the shape of
+    q), all contiguous BF16 on one CUDA device, with Q, K and V stored as E4M3; query head h
+    reads K/V head h // (H / H_kv)."""
+    _attend(_kernel("fp8"), q, k, v, out)

@@ -16,8 +16,9 @@
 
 `plp_prepare` turns BF16 (B, S, H, D) queries, keys and values into the operands of the
 attention kernel with GPU kernels, and `cute_dsl_fmha_plp_fwd` compiles the attention kernel
-once per problem and launches it. `plp_quantize`, `plp_pack` and `plp_repack` produce the
-same operands in Torch, up to rounding in the statistics.
+once per problem and launches it; `cute_dsl_fmha_plp_nvfp4_fwd` does both. `plp_quantize`,
+`plp_pack` and `plp_repack` produce the same operands in Torch, up to rounding in the
+statistics.
 
 Every operand of the score product is two NVFP4 blocks side by side along the contracted
 dimension, and one product of twice the width computes x0 * y0 + x1 * y1:
@@ -42,6 +43,8 @@ from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl.fmha import (
 )
 from tensorrt_llm.logger import logger
 
+from . import HEAD_DIM
+
 if _cute_dsl_import_error is None:
     import cutlass
     from cuda.bindings import driver as cuda_driver
@@ -65,7 +68,6 @@ if _cute_dsl_import_error is None:
         raise ImportError("The PLP preparation and attention kernels disagree on the K/V slot.")
 
 TILE = 128
-HEAD_DIM = 128
 SF_VEC = 16
 # Stored scale factor = true scale factor * SF_UNIT: a block of magnitude 1 uses the top of
 # the E4M3 range (448) and of the E2M1 range (6).
@@ -1314,3 +1316,13 @@ def plp_prepare(
         )
     main_stream.wait_stream(side)
     return prepared
+
+
+@torch.compiler.disable
+def cute_dsl_fmha_plp_nvfp4_fwd(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor
+) -> None:
+    """Full attention of q [B, S_q, H, 128] over k, v [B, S_k, H_kv, 128] into out (the shape of
+    q), all contiguous BF16 on one CUDA device, with Q and K stored as pairs of NVFP4 blocks and
+    V as E4M3; query head h reads K/V head h // (H / H_kv)."""
+    cute_dsl_fmha_plp_fwd(plp_prepare(q, k, v), out)

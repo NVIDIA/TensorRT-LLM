@@ -26,7 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Long FP8 PLP attention kernel: two-stage Blackwell attention on rotated 6-bit queries and
+"""FP6 PLP attention kernel: two-stage Blackwell attention on rotated E2M3 queries and
 centered keys, 160-key tiles that clusters of CTAs share."""
 
 from dataclasses import replace
@@ -369,7 +369,7 @@ def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
     return cute.make_tensor(aligned, cute.make_layout(size))
 
 
-class BlackwellRotatedFp8Attention:
+class BlackwellRotatedFp6Attention:
     arch_str = "sm_100"
     head_dim = TILE
     acc_dtype = Float32

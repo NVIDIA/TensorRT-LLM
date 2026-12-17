@@ -12,18 +12,20 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FP8 PLP attention, short and long kernel: the CuTe DSL kernels against FP64 attention on the
-same BF16 operands, and the choice between the two kernels."""
+"""FP6 and FP8 PLP attention: the CuTe DSL kernels against FP64 attention on the same BF16
+operands."""
 
 import math
 
 import pytest
 import torch
 
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as plp_fp8
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.fp8 import (
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.fp6_fp8 import (
+    cute_dsl_fmha_plp_fp6_fwd,
     cute_dsl_fmha_plp_fp8_fwd,
 )
+
+LAUNCHERS = {"fp6": cute_dsl_fmha_plp_fp6_fwd, "fp8": cute_dsl_fmha_plp_fp8_fwd}
 
 
 def _require_blackwell() -> None:
@@ -31,7 +33,7 @@ def _require_blackwell() -> None:
         pytest.skip("CUDA is required for CuTe DSL kernels.")
     major, minor = torch.cuda.get_device_capability()
     if f"sm_{major}{minor}a" not in ("sm_100a", "sm_103a"):
-        pytest.skip("The FP8 PLP attention kernels require a Blackwell GPU.")
+        pytest.skip("The FP6 and FP8 PLP attention kernels require a Blackwell GPU.")
 
 
 def _inputs(kind: str, batch: int, queries: int, keys: int, heads_q: int, heads_k: int, seed: int):
@@ -75,12 +77,12 @@ def _reference(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tenso
     return (scores.softmax(-1) @ values).transpose(1, 2)
 
 
-def compare(kind: str, shape: tuple[int, int, int, int, int], long: bool, seed: int = 5) -> dict:
+def compare(kind: str, shape: tuple[int, int, int, int, int], qk_dtype: str, seed: int = 5) -> dict:
     """Errors of one kernel against FP64 attention: relative L2 of the whole output and of its
     worst row, and whether every output value is finite."""
     q, k, v = _inputs(kind, *shape, seed=seed)
     out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-    cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=long)
+    LAUNCHERS[qk_dtype](q, k, v, out)
     torch.cuda.synchronize()
     want = _reference(q, k, v)
     got = out.double()
@@ -107,138 +109,83 @@ SHAPES = [
     (1, 2048, 4000, 16, 2),
     (1, 1100, 200, 64, 8),
 ]
-# Largest relative L2 error of the whole output against FP64 attention, (short, long) kernel.
+# Largest relative L2 error of the whole output against FP64 attention, per kernel.
 ERROR_BOUNDS = {
-    "gaussian": (0.1, 0.1),
-    "peaked": (0.11, 0.11),
-    "outliers": (0.14, 0.14),
-    "dynamic_range": (0.11, 0.3),
-    "zero_rows": (0.09, 0.09),
-    "offset": (0.1, 0.12),
+    "gaussian": {"fp8": 0.1, "fp6": 0.1},
+    "peaked": {"fp8": 0.11, "fp6": 0.11},
+    "outliers": {"fp8": 0.14, "fp6": 0.14},
+    "dynamic_range": {"fp8": 0.11, "fp6": 0.3},
+    "zero_rows": {"fp8": 0.09, "fp6": 0.09},
+    "offset": {"fp8": 0.1, "fp6": 0.12},
 }
 # Query counts up to one row past the 32 rows of one output store box.
 FEW_QUERIES = list(range(2, 34))
-KERNELS = [False, True]
+KERNELS = ["fp8", "fp6"]
 
 
-def _kernel_id(long: bool) -> str:
-    return "long" if long else "short"
-
-
-def _assert_close(kind: str, shape, long: bool) -> None:
-    stats = compare(kind, shape, long)
+def _assert_close(kind: str, shape, qk_dtype: str) -> None:
+    stats = compare(kind, shape, qk_dtype)
     assert stats["finite"], stats
-    assert stats["total"] <= ERROR_BOUNDS[kind][long], stats
+    assert stats["total"] <= ERROR_BOUNDS[kind][qk_dtype], stats
 
 
-@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
+@pytest.mark.parametrize("qk_dtype", KERNELS)
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda s: "x".join(map(str, s)))
-def test_kernel_matches_fp64_shapes(shape, long) -> None:
+def test_kernel_matches_fp64_shapes(shape, qk_dtype) -> None:
     _require_blackwell()
-    _assert_close("gaussian", shape, long)
+    _assert_close("gaussian", shape, qk_dtype)
 
 
-@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
+@pytest.mark.parametrize("qk_dtype", KERNELS)
 @pytest.mark.parametrize("queries", FEW_QUERIES)
-def test_kernel_matches_fp64_few_queries(queries, long) -> None:
+def test_kernel_matches_fp64_few_queries(queries, qk_dtype) -> None:
     _require_blackwell()
-    _assert_close("gaussian", (1, queries, 64, 2, 1), long)
+    _assert_close("gaussian", (1, queries, 64, 2, 1), qk_dtype)
 
 
-@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
+@pytest.mark.parametrize("qk_dtype", KERNELS)
 @pytest.mark.parametrize("queries", FEW_QUERIES)
-def test_few_queries_repeat_bit_identical(queries, long) -> None:
+def test_few_queries_repeat_bit_identical(queries, qk_dtype) -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, queries, 64, 2, 1, seed=5)
     outputs = []
     for _ in range(4):
         out = torch.zeros(q.shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=long)
+        LAUNCHERS[qk_dtype](q, k, v, out)
         torch.cuda.synchronize()
         outputs.append(out)
     assert all(torch.equal(outputs[0], other) for other in outputs[1:])
 
 
-@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
+@pytest.mark.parametrize("qk_dtype", KERNELS)
 @pytest.mark.parametrize("kind", [kind for kind in ERROR_BOUNDS if kind != "gaussian"])
-def test_kernel_matches_fp64_inputs(kind, long) -> None:
+def test_kernel_matches_fp64_inputs(kind, qk_dtype) -> None:
     _require_blackwell()
-    _assert_close(kind, (2, 200, 330, 4, 2), long)
+    _assert_close(kind, (2, 200, 330, 4, 2), qk_dtype)
 
 
-@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
-def test_batch_entries_are_independent(long) -> None:
+@pytest.mark.parametrize("qk_dtype", KERNELS)
+def test_batch_entries_are_independent(qk_dtype) -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 3, 257, 129, 6, 2, seed=11)
     out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-    cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=long)
+    LAUNCHERS[qk_dtype](q, k, v, out)
     for b in range(q.shape[0]):
         single = torch.empty(q[b : b + 1].shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plp_fp8_fwd(q[b : b + 1], k[b : b + 1], v[b : b + 1], single, long=long)
+        LAUNCHERS[qk_dtype](q[b : b + 1], k[b : b + 1], v[b : b + 1], single)
         torch.cuda.synchronize()
         assert torch.equal(single[0], out[b])
 
 
-@pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "arch, min_work",
-    [
-        ("sm_103a", plp_fp8.LONG_MIN_WORK_SM103),
-        ("sm_100a", plp_fp8.LONG_MIN_WORK),
-        ("sm_107a", plp_fp8.LONG_MIN_WORK),
-    ],
-)
-def test_long_kernel_starts_at_the_work_of_the_architecture(monkeypatch, arch, min_work) -> None:
-    """The work from which the long kernel runs follows the GPU architecture, which is read
-    once per device."""
-    queried = []
-
-    def gpu_arch(device):
-        queried.append(device)
-        return arch
-
-    monkeypatch.setattr(plp_fp8, "_get_gpu_arch", gpu_arch)
-    monkeypatch.setattr(plp_fp8, "_LONG_MIN_WORK", {})
-    device = torch.device("cuda", 0)
-    assert plp_fp8._long_min_work(device) == min_work
-    assert plp_fp8._long_min_work(device) == min_work
-    assert queried == [device]
-
-
-@pytest.mark.parametrize("long", KERNELS, ids=_kernel_id)
-def test_unnamed_kernel_follows_the_work(long, monkeypatch) -> None:
-    """A call that names no kernel runs the long one when the work of a batch entry (query
-    heads x queries x keys) reaches the start of the long kernel on its GPU, and the short one
-    below that."""
-    _require_blackwell()
-    q, k, v = _inputs("gaussian", 3, 257, 129, 6, 2, seed=11)
-    work = q.shape[2] * q.shape[1] * k.shape[1]
-    monkeypatch.setattr(plp_fp8, "_LONG_MIN_WORK", {q.device: work if long else work + 1})
-    picked = []
-    kernel = plp_fp8._kernel
-
-    def recording(long):
-        picked.append(long)
-        return kernel(long)
-
-    monkeypatch.setattr(plp_fp8, "_kernel", recording)
-    outputs = []
-    for named in (None, long):
-        out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, long=named)
-        torch.cuda.synchronize()
-        outputs.append(out)
-    assert picked == [long, long]
-    assert torch.equal(outputs[0], outputs[1])
-
-
-def test_runs_inside_a_compiled_function() -> None:
+@pytest.mark.parametrize("qk_dtype", KERNELS)
+def test_runs_inside_a_compiled_function(qk_dtype) -> None:
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 300, 200, 4, 2, seed=3)
+    launcher = LAUNCHERS[qk_dtype]
 
     def attend(q, k, v):
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-        cute_dsl_fmha_plp_fp8_fwd(q, k, v, out, False)
+        launcher(q, k, v, out)
         return out
 
     expected = attend(q, k, v)
@@ -249,12 +196,14 @@ def test_runs_inside_a_compiled_function() -> None:
 
 
 def test_rejects_operands_it_would_have_to_copy() -> None:
+    """The two launchers share these checks."""
     _require_blackwell()
     q, k, v = _inputs("gaussian", 1, 64, 64, 4, 2, seed=3)
     out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
+    launcher = cute_dsl_fmha_plp_fp8_fwd
     with pytest.raises(ValueError, match="contiguous BF16"):
-        cute_dsl_fmha_plp_fp8_fwd(q[:, ::2], k, v, out[:, ::2], False)
+        launcher(q[:, ::2], k, v, out[:, ::2])
     with pytest.raises(ValueError, match="contiguous BF16"):
-        cute_dsl_fmha_plp_fp8_fwd(q.float(), k, v, out, False)
+        launcher(q.float(), k, v, out)
     with pytest.raises(ValueError, match="K/V heads"):
-        cute_dsl_fmha_plp_fp8_fwd(q[:, :, :3].contiguous(), k, v, out[:, :, :3].contiguous(), False)
+        launcher(q[:, :, :3].contiguous(), k, v, out[:, :, :3].contiguous())

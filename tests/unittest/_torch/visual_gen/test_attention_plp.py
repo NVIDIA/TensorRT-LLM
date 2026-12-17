@@ -18,7 +18,7 @@ launchers.
 
 The tests marked ``cpu_only`` replace the launchers by recorders (``launches``) and run no
 kernel; the others need a Blackwell GPU. The kernels themselves are covered by
-test_attention_cute_dsl_plp.py and test_attention_cute_dsl_plp_fp8.py.
+test_attention_cute_dsl_plp.py and test_attention_cute_dsl_plp_fp6_fp8.py.
 """
 
 from types import SimpleNamespace
@@ -40,7 +40,11 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import (
     get_quant_algorithm,
 )
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8, nvfp4
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import (
+    fp6_fp8,
+    nvfp4,
+    plp_attention_launcher,
+)
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
 from tensorrt_llm.visual_gen.args import (
@@ -50,7 +54,7 @@ from tensorrt_llm.visual_gen.args import (
 )
 
 HEAD_DIM = 128
-QK_DTYPES = ("nvfp4", "fp8")
+QK_DTYPES = ("nvfp4", "fp6", "fp8")
 NUM_HEADS = 4
 HIDDEN_SIZE = NUM_HEADS * HEAD_DIM
 
@@ -60,8 +64,6 @@ class _Launches:
 
     def __init__(self) -> None:
         self.calls: list = []
-        # What the recorder of ``plp_prepare`` returns in place of the operands of the kernel.
-        self.prepared = object()
 
 
 @pytest.fixture
@@ -69,19 +71,15 @@ def launches(monkeypatch: pytest.MonkeyPatch) -> _Launches:
     """Replace the kernel launchers by recorders that run no kernel."""
     recorded = _Launches()
 
-    def prepare(q, k, v):
-        recorded.calls.append(("plp_prepare", (q, k, v)))
-        return recorded.prepared
+    def recorder(name):
+        def attend(q, k, v, out):
+            recorded.calls.append((name, (q, k, v, out)))
 
-    def attend(inputs, out):
-        recorded.calls.append(("cute_dsl_fmha_plp_fwd", (inputs, out)))
+        return attend
 
-    def attend_fp8(q, k, v, out, long=None):
-        recorded.calls.append(("cute_dsl_fmha_plp_fp8_fwd", (q, k, v, out, long)))
-
-    monkeypatch.setattr(nvfp4, "plp_prepare", prepare)
-    monkeypatch.setattr(nvfp4, "cute_dsl_fmha_plp_fwd", attend)
-    monkeypatch.setattr(fp8, "cute_dsl_fmha_plp_fp8_fwd", attend_fp8)
+    for module, qk_dtype in ((nvfp4, "nvfp4"), (fp6_fp8, "fp6"), (fp6_fp8, "fp8")):
+        name = f"cute_dsl_fmha_plp_{qk_dtype}_fwd"
+        monkeypatch.setattr(module, name, recorder(name))
     return recorded
 
 
@@ -201,11 +199,24 @@ def test_plp_layer_construction(qk_dtype: str) -> None:
 
 
 @pytest.mark.cpu_only
+def test_plp_has_one_launcher_per_format() -> None:
+    """Every Q/K format of the config names its own launcher, and a format without a kernel
+    raises."""
+    launchers = {qk_dtype: plp_attention_launcher(qk_dtype) for qk_dtype in QK_DTYPES}
+    assert launchers == {
+        "nvfp4": nvfp4.cute_dsl_fmha_plp_nvfp4_fwd,
+        "fp6": fp6_fp8.cute_dsl_fmha_plp_fp6_fwd,
+        "fp8": fp6_fp8.cute_dsl_fmha_plp_fp8_fwd,
+    }
+    with pytest.raises(ValueError, match="no kernel that stores Q and K as 'int8'"):
+        plp_attention_launcher("int8")
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("qk_dtype", QK_DTYPES)
 def test_plp_hands_the_call_to_the_launchers(launches: _Launches, qk_dtype: str) -> None:
-    """A call reaches the launchers of its Q/K format with the tensors of the caller, not
-    copies, and a BF16 output of the shape of Q that the backend returns. The FP8 launcher
-    gets no kernel name, so it picks the short or the long kernel itself."""
+    """A call reaches the launcher of its Q/K format, and no other, with the tensors of the
+    caller, not copies, and a BF16 output of the shape of Q that the backend returns."""
     attn = _backend(qk_dtype, num_kv_heads=2)
     q, k, v = _random_qkv(6, 10, num_kv_heads=2)
     out = attn.forward(
@@ -220,14 +231,9 @@ def test_plp_hands_the_call_to_the_launchers(launches: _Launches, qk_dtype: str)
     )
 
     assert out.shape == q.shape and out.dtype == torch.bfloat16 and out.device == q.device
-    if qk_dtype == "nvfp4":
-        (prepare, operands), (attend, (inputs, written)) = launches.calls
-        assert (prepare, attend) == ("plp_prepare", "cute_dsl_fmha_plp_fwd")
-        assert inputs is launches.prepared
-    else:
-        ((attend, (*operands, written, long)),) = launches.calls
-        assert attend == "cute_dsl_fmha_plp_fp8_fwd"
-        assert long is None
+    ((attend, (*operands, written)),) = launches.calls
+    assert attend == f"cute_dsl_fmha_plp_{qk_dtype}_fwd"
+    assert attn.qk_dtype == qk_dtype
     assert all(got is given for got, given in zip(operands, (q, k, v), strict=True))
     assert written is out
 
@@ -357,7 +363,7 @@ def test_plp_attention_module_passes_its_tensors_through(
 
     arguments = launches.calls[0][1]
     assert all(_same_memory(got, x) for got, x in zip(arguments[:3], (q, k, v), strict=True))
-    written = launches.calls[-1][1][1 if qk_dtype == "nvfp4" else 3]
+    written = launches.calls[-1][1][3]
     assert written.shape == q.shape and written.dtype == torch.bfloat16
     assert out.shape == (1, 6, HIDDEN_SIZE) and out.data_ptr() == written.data_ptr()
 
@@ -404,8 +410,10 @@ def test_plp_backend_runs_the_kernels_of_the_launchers(qk_dtype: str) -> None:
     expected = torch.empty(q.shape, dtype=torch.bfloat16, device=device)
     if qk_dtype == "nvfp4":
         nvfp4.cute_dsl_fmha_plp_fwd(nvfp4.plp_prepare(q, k, v), expected)
+    elif qk_dtype == "fp6":
+        fp6_fp8.cute_dsl_fmha_plp_fp6_fwd(q, k, v, expected)
     else:
-        fp8.cute_dsl_fmha_plp_fp8_fwd(q, k, v, expected)
+        fp6_fp8.cute_dsl_fmha_plp_fp8_fwd(q, k, v, expected)
     torch.cuda.synchronize()
     assert torch.isfinite(out.float()).all()
     assert torch.equal(out, expected)

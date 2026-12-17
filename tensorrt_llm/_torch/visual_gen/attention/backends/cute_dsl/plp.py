@@ -12,11 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""PLP attention for VisualGen: full attention on NVFP4 or FP8 queries and keys.
+"""PLP attention for VisualGen: full attention on NVFP4, FP6 or FP8 queries and keys.
 
-The CuTe DSL kernels take contiguous BF16 Q [B, S_q, H, 128] and K/V [B, S_k, H_kv, 128] and
-quantize them inside the call. The backend hands them the tensors of the call as they are and
-allocates the output; it neither copies nor casts an operand.
+There is one kernel per Q/K format, and a layer runs the one its config names. The CuTe DSL
+kernels take contiguous BF16 Q [B, S_q, H, 128] and K/V [B, S_k, H_kv, 128] and quantize them
+inside the call. The backend hands them the tensors of the call as they are and allocates the
+output; it neither copies nor casts an operand.
 
 A call the kernels do not take runs unquantized on another backend. A call with an attention
 mask, and every call of a layer with another head dimension, runs on the dense CUTEDSL
@@ -25,6 +26,10 @@ kernels. A call with a key padding mask runs on VANILLA, which honours the mask.
 
 import torch
 
+from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import (
+    HEAD_DIM,
+    plp_attention_launcher,
+)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import PlpQuantAttentionConfig
 
@@ -55,27 +60,22 @@ class PlpAttention(AttentionBackend):
             )
         if kwargs.get("sparse_params") is not None:
             raise ValueError("PLP attention takes no sparse attention parameters.")
+        self.qk_dtype = quant_attention_config.qk_dtype
         # The kernel modules import this package for its CuTe DSL runtime checks, so they load
         # with the first layer instead of with this module.
-        self._nvfp4 = quant_attention_config.qk_dtype == "nvfp4"
-        if self._nvfp4:
-            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import (
-                nvfp4 as kernels,
-            )
-        else:
-            from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as kernels
+        self._attend = plp_attention_launcher(self.qk_dtype)
         num_kv_heads = num_kv_heads or num_heads
         if num_heads % num_kv_heads:
             raise ValueError(
                 "Attention takes a number of query heads that is a multiple of the K/V heads, "
                 f"got {num_heads} and {num_kv_heads} in layer {layer_idx}."
             )
-        self._has_kernel_head_dim = head_dim == kernels.HEAD_DIM
+        self._has_kernel_head_dim = head_dim == HEAD_DIM
         if not self._has_kernel_head_dim:
             logger.warning_once(
                 f"PLP attention runs the attention layers with head_dim {head_dim} unquantized "
                 f"on the dense CUTEDSL kernels (first seen in layer {layer_idx}); its kernels "
-                f"take head_dim {kernels.HEAD_DIM}.",
+                f"take head_dim {HEAD_DIM}.",
                 key=f"plp_attention_head_dim_{head_dim}",
             )
         self.layer_idx = layer_idx
@@ -84,7 +84,6 @@ class PlpAttention(AttentionBackend):
         self.num_kv_heads = num_kv_heads
         self.dtype = dtype
         self.quant_attention_config = quant_attention_config
-        self._kernels = kernels
         self._noted_unquantized = False
         self._dense = CuTeDSLAttention(
             layer_idx=layer_idx,
@@ -145,12 +144,8 @@ class PlpAttention(AttentionBackend):
             if not self._noted_unquantized:
                 self._note_unquantized("an attention mask", "the dense CUTEDSL kernels")
             return self._dense.forward(q, k, v, attention_mask=attention_mask, **kwargs)
-        kernels = self._kernels
         out = torch.empty(q.shape, dtype=torch.bfloat16, device=q.device)
-        if self._nvfp4:
-            kernels.cute_dsl_fmha_plp_fwd(kernels.plp_prepare(q, k, v), out)
-        else:
-            kernels.cute_dsl_fmha_plp_fp8_fwd(q, k, v, out)
+        self._attend(q, k, v, out)
         return out
 
     @torch.compiler.disable

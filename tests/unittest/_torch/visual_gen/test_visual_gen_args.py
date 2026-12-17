@@ -486,7 +486,7 @@ class TestAttentionConfigQuantValidation:
                 100,
                 dict(algorithm="plp_attention", qk_dtype="mxfp8"),
                 None,
-                "Input should be 'nvfp4' or 'fp8'",
+                "Input should be 'nvfp4', 'fp6' or 'fp8'",
             ),
             (
                 "CUTEDSL",
@@ -649,6 +649,7 @@ class TestAttentionConfigQuantValidation:
         "recipe",
         [
             pytest.param(dict(qk_dtype="nvfp4"), id="nvfp4"),
+            pytest.param(dict(qk_dtype="fp6"), id="fp6"),
             pytest.param(dict(qk_dtype="fp8", v_dtype="fp8", ignore=["*.self_attn"]), id="fp8"),
         ],
     )

@@ -12,9 +12,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Operands of the long FP8 PLP attention kernel from raw BF16 Q, K and V: centers and extents
-of K and V, queries and centered keys with a 128-channel rotation stored as 6-bit codes, values
-per key tile."""
+"""Operands of the FP8 PLP attention kernel from raw BF16 Q, K and V: key centers, extents
+of K and V, queries and centered keys rotated in 16-channel groups and stored as E4M3, values per
+key tile."""
 
 import math
 
@@ -24,18 +24,13 @@ import cutlass.utils as utils
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64
 
-from .fp8_long import K_FORMAT, K_MAX, KEY_TILE, PACKED_KV_SLOT, PACKED_V_OFFSET, Q_FORMAT, Q_MAX
+from .fp8 import KEY_TILE, PACKED_KV_SLOT, PACKED_V_OFFSET
 
 SCAN_ROWS = 256
 DIM = 128
 TILE = 128
 V_ROWS = 136
 LOG2_SCORE_STEPS = math.log2(math.e) * 1024.0 / math.sqrt(DIM)
-# Unnormalized 128-channel Walsh transform of Q and centered K: q.k = (Hq).(Hk) / 128, split as
-# 1/8 on the query scale and 1/16 on the key scale. Rotated keys are bounded by 128 times the
-# largest centered magnitude, so a key gain of 3.5 / extent never exceeds 448.
-Q_NORM = 8.0
-K_GAIN = K_MAX
 
 
 def vector(ptr, length):
@@ -82,76 +77,14 @@ def rotate_channels(row):
     return values
 
 
-def round_fp6_word(a, b, c, d, fmt="e2m3"):
-    """Four FP32 values rounded to a 6-bit format, one per byte (two zero MSBs), first value in
-    the low byte."""
-    return cute.arch.inline_ptx(
-        "{ .reg .b16 lo, hi;\n"
-        f"cvt.rn.satfinite.{fmt}x2.f32 lo, {{$r1}}, {{$r0}};\n"
-        f"cvt.rn.satfinite.{fmt}x2.f32 hi, {{$r3}}, {{$r2}};\n"
-        "mov.b32 {$w0}, {lo, hi}; }",
-        write_only_types=[Int32],
-        read_only_args=[a, b, c, d],
-    )
-
-
-def _compact_fp6(w0, w1, w2, w3):
-    """Sixteen byte-padded 6-bit codes packed contiguously into 96 bits, first code in the low bits."""
-    body = ""
-    for i in range(4):
-        body += (
-            f"and.b32 c{i}, {{$r{i}}}, 63; shr.b32 t, {{$r{i}}}, 2; and.b32 t, t, 4032; or.b32 c{i}, c{i}, t;\n"
-            f"shr.b32 t, {{$r{i}}}, 4; and.b32 t, t, 258048; or.b32 c{i}, c{i}, t;\n"
-            f"shr.b32 t, {{$r{i}}}, 6; and.b32 t, t, 16515072; or.b32 c{i}, c{i}, t;\n"
-        )
-    return cute.arch.inline_ptx(
-        "{ .reg .b32 c0, c1, c2, c3, t;\n" + body + "shl.b32 t, c1, 24; or.b32 {$w0}, c0, t;\n"
-        "shr.b32 c1, c1, 8; shl.b32 t, c2, 16; or.b32 {$w1}, c1, t;\n"
-        "shr.b32 c2, c2, 16; shl.b32 t, c3, 8; or.b32 {$w2}, c2, t; }",
-        write_only_types=[Int32] * 3,
-        read_only_args=[w0, w1, w2, w3],
-    )
-
-
-def encode_rotation_fp6(dst, values, gain, fmt):
-    """One 16-channel group as E2M3 in the tensor-core 6-bit layout: 12 packed bytes, 4 zero bytes."""
-    padded = []
+def encode_rotation(dst, values, gain):
+    words = cute.make_rmem_tensor(ROTATION // 4, Int32)
     for word in range(ROTATION // 4):
         i = 4 * word
         low = cute.arch.mul_packed_f32x2((values[i], values[i + 1]), (gain, gain))
         high = cute.arch.mul_packed_f32x2((values[i + 2], values[i + 3]), (gain, gain))
-        padded.append(round_fp6_word(low[0], low[1], high[0], high[1], fmt))
-    words = cute.make_rmem_tensor(ROTATION // 4, Int32)
-    words[0], words[1], words[2] = _compact_fp6(*padded)
-    words[3] = Int32(0)
+        words[word] = round_fp8_word(low[0], low[1], high[0], high[1])
     vector(dst, ROTATION // 4).store(words.load())
-
-
-def rotate_across_threads(values, group):
-    """Complete a 128-channel Walsh transform: butterflies between the 8 threads of a row
-    (consecutive lanes), each holding one 16-channel group already transformed in place."""
-    return _lane_butterflies(values, group, 3)
-
-
-def _lane_butterflies(values, lane, stages):
-    """Walsh butterflies across `stages` lane bits: the lower lane of each pair keeps own +
-    partner, the upper lane partner - own, as one packed FMA with a per-lane sign."""
-    for shift in range(stages):
-        partner = [cute.arch.shuffle_sync_bfly(v, offset=1 << shift) for v in values]
-        sign = Float32(1.0) - Float32(2.0) * Float32((lane >> shift) & 1)
-        nxt = []
-        for i in range(0, len(values), 2):
-            nxt.extend(
-                cute.arch.fma_packed_f32x2(
-                    (values[i], values[i + 1]), (sign, sign), (partner[i], partner[i + 1])
-                )
-            )
-        values = nxt
-    return values
-
-
-def _select_f32(cond, a, b):
-    return Float32(cutlass.select_(cond, Float32(a), Float32(b)))
 
 
 @cute.jit
@@ -167,7 +100,6 @@ def compute_centers(
     k,
     v,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     peaks_out,
@@ -179,7 +111,7 @@ def compute_centers(
     channel = tid % DIM
     index = head * DIM + channel
     first_sample = tid // DIM * 16
-    key, value = Float32(0.0), Float32(0.0)
+    key = Float32(0.0)
     k_low, k_high = Float32.inf, -Float32.inf
     v_low, v_high = Float32.inf, -Float32.inf
     for j in cutlass.range_constexpr(16):
@@ -187,30 +119,27 @@ def compute_centers(
         offset = Int64(row) * (kv_heads * DIM) + index
         k_item, v_item = Float32(k[offset]), Float32(v[offset])
         key = key + k_item * Float32(1.0 / 64.0)
-        value = value + v_item * Float32(1.0 / 64.0)
         k_low, k_high = cute.arch.fmin(k_low, k_item), cute.arch.fmax(k_high, k_item)
         v_low, v_high = cute.arch.fmin(v_low, v_item), cute.arch.fmax(v_high, v_item)
     smem = utils.SmemAllocator()
-    scratch = smem.allocate_tensor(Float32, cute.make_layout((4 * DIM, 6)), byte_alignment=16)
+    scratch = smem.allocate_tensor(Float32, cute.make_layout((4 * DIM, 5)), byte_alignment=16)
     peaks = smem.allocate_tensor(Float32, cute.make_layout(8), byte_alignment=16)
-    scratch[tid, 0], scratch[tid, 1] = key, value
-    scratch[tid, 2], scratch[tid, 3] = k_low, k_high
-    scratch[tid, 4], scratch[tid, 5] = v_low, v_high
+    scratch[tid, 0] = key
+    scratch[tid, 1], scratch[tid, 2] = k_low, k_high
+    scratch[tid, 3], scratch[tid, 4] = v_low, v_high
     cute.arch.sync_threads()
     if tid < DIM:
-        key, value = scratch[tid, 0], scratch[tid, 1]
-        k_low, k_high = scratch[tid, 2], scratch[tid, 3]
-        v_low, v_high = scratch[tid, 4], scratch[tid, 5]
+        key = scratch[tid, 0]
+        k_low, k_high = scratch[tid, 1], scratch[tid, 2]
+        v_low, v_high = scratch[tid, 3], scratch[tid, 4]
         for group in cutlass.range_constexpr(1, 4):
             peer = tid + group * DIM
             key = key + scratch[peer, 0]
-            value = value + scratch[peer, 1]
-            k_low = cute.arch.fmin(k_low, scratch[peer, 2])
-            k_high = cute.arch.fmax(k_high, scratch[peer, 3])
-            v_low = cute.arch.fmin(v_low, scratch[peer, 4])
-            v_high = cute.arch.fmax(v_high, scratch[peer, 5])
-        # Values are not centered: an attention-sink key with a near-zero value keeps it.
-        k_center[index], v_center[index] = key, Float32(0.0)
+            k_low = cute.arch.fmin(k_low, scratch[peer, 1])
+            k_high = cute.arch.fmax(k_high, scratch[peer, 2])
+            v_low = cute.arch.fmin(v_low, scratch[peer, 3])
+            v_high = cute.arch.fmax(v_high, scratch[peer, 4])
+        k_center[index] = key
         v_peak = cute.arch.fmax(v_high, Float32(0.0) - v_low)
         k_peak = cute.arch.fmax(k_high - key, key - k_low)
         warp_peak = cute.arch.warp_redux_sync(k_peak, "fmax")
@@ -244,45 +173,26 @@ def _bits_float(x):
     )
 
 
-def rotate_row_of_16_lanes(values, lane):
-    """Unnormalized 128-channel Walsh transform of a row held as 8 channels per lane on 16 lanes."""
-    for span in (1, 2, 4):
-        nxt = list(values)
-        for start in range(0, 8, 2 * span):
-            for i in range(start, start + span):
-                nxt[i], nxt[i + span] = values[i] + values[i + span], values[i] - values[i + span]
-        values = nxt
-    return _lane_butterflies(values, lane, 4)
-
-
 @cute.kernel
-def scan_peaks(k, v, k_center, v_center, peaks_out, rows: Int32, kv_heads: cutlass.Constexpr[int]):
-    """Largest centered key and value magnitude of each K/V head, over every row."""
+def scan_peaks(k, v, k_center, peaks_out, rows: Int32, kv_heads: cutlass.Constexpr[int]):
+    """Largest centered key magnitude and largest value magnitude of each K/V head, over every
+    row."""
     block, head, _ = cute.arch.block_idx()
     tid, _, _ = cute.arch.thread_idx()
     channel = (tid % 16) * 8
     index = head * DIM + channel
     kc = cute.make_rmem_tensor(8, Float32)
-    vc = cute.make_rmem_tensor(8, Float32)
     kc.store(vector(k_center.iterator + cute.assume(index, divby=8), 8).load())
-    vc.store(vector(v_center.iterator + cute.assume(index, divby=8), 8).load())
     key_peak, value_peak = Float32(0.0), Float32(0.0)
     for step in cutlass.range_constexpr(SCAN_ROWS // 16):
         row = block * SCAN_ROWS + step * 16 + tid // 16
-        valid = row < rows
-        at = Int64(cutlass.min(row, rows - 1)) * (kv_heads * DIM) + index
-        keys = vector(k.iterator + cute.assume(at, divby=8), 8).load().to(Float32)
-        values = vector(v.iterator + cute.assume(at, divby=8), 8).load().to(Float32)
-        # The keys are scaled by their largest element after the same 128-channel Walsh transform
-        # the packing applies (8 channels per lane, 16 lanes per row).
-        rotated = rotate_row_of_16_lanes([keys[c] - kc[c] for c in range(8)], tid % 16)
-        top = Float32(0.0)
-        for c in cutlass.range_constexpr(8):
-            top = cute.arch.fmax(top, abs(rotated[c]))
-            value_peak = cute.arch.fmax(
-                value_peak, _select_f32(valid, abs(values[c] - vc[c]), Float32(0.0))
-            )
-        key_peak = cute.arch.fmax(key_peak, _select_f32(valid, top, Float32(0.0)))
+        if row < rows:
+            at = Int64(row) * (kv_heads * DIM) + index
+            keys = vector(k.iterator + cute.assume(at, divby=8), 8).load().to(Float32)
+            values = vector(v.iterator + cute.assume(at, divby=8), 8).load().to(Float32)
+            for c in cutlass.range_constexpr(8):
+                key_peak = cute.arch.fmax(key_peak, abs(keys[c] - kc[c]))
+                value_peak = cute.arch.fmax(value_peak, abs(values[c]))
     key_peak = cute.arch.warp_redux_sync(key_peak, "fmax")
     value_peak = cute.arch.warp_redux_sync(value_peak, "fmax")
     if tid % 32 == 0:
@@ -303,8 +213,7 @@ def scan_peaks(k, v, k_center, v_center, peaks_out, rows: Int32, kv_heads: cutla
 @cute.kernel
 def widen_extents(k_extent, v_extent, peaks_out):
     head, _, _ = cute.arch.thread_idx()
-    # Keys are packed against their largest rotated element (scanned), not a bound.
-    k_extent[head] = cute.arch.fmax(_bits_float(peaks_out[2 * head]), Float32(1e-30))
+    k_extent[head] = cute.arch.fmax(k_extent[head], _bits_float(peaks_out[2 * head]))
     v_extent[head] = cute.arch.fmax(v_extent[head], _bits_float(peaks_out[2 * head + 1]))
 
 
@@ -313,7 +222,6 @@ def launch_centers(
     k,
     v,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     peaks_out,
@@ -321,10 +229,10 @@ def launch_centers(
     stream: CUstream,
     kv_heads: cutlass.Constexpr[int],
 ):
-    compute_centers(k, v, k_center, v_center, k_extent, v_extent, peaks_out, rows, kv_heads).launch(
+    compute_centers(k, v, k_center, k_extent, v_extent, peaks_out, rows, kv_heads).launch(
         grid=[kv_heads, 1, 1], block=[4 * DIM, 1, 1], stream=stream
     )
-    scan_peaks(k, v, k_center, v_center, peaks_out, rows, kv_heads).launch(
+    scan_peaks(k, v, k_center, peaks_out, rows, kv_heads).launch(
         grid=[cute.ceil_div(rows, SCAN_ROWS), kv_heads, 1], block=[256, 1, 1], stream=stream
     )
     widen_extents(k_extent, v_extent, peaks_out).launch(
@@ -341,17 +249,15 @@ def pack_query(q, codes, scales, rows: Int32, heads: cutlass.Constexpr[int]):
     if row_head < Int64(rows) * heads:
         offset = row_head * DIM + group * ROTATION
         vals = vector(q.iterator + cute.assume(offset, divby=8), ROTATION).load().to(Float32)
-        rotated = rotate_across_threads(rotate_channels(vals), group)
+        rotated = rotate_channels(vals)
         top = fragment_max(rotated)
         for shift in cutlass.range_constexpr(3):
             top = cute.arch.fmax(top, cute.arch.shuffle_sync_bfly(top, offset=1 << shift))
         top = cute.arch.fmax(top, Float32(4e-30))
-        to_fp6 = Float32(Q_MAX) / top
-        encode_rotation_fp6(
-            codes.iterator + cute.assume(offset // 4, divby=4), rotated, to_fp6, Q_FORMAT
-        )
+        to_fp8 = Float32(448.0) / top
+        encode_rotation(codes.iterator + cute.assume(offset // 4, divby=4), rotated, to_fp8)
         if group == 0:
-            scales[row_head] = top * Float32(LOG2_SCORE_STEPS / (Q_MAX * Q_NORM))
+            scales[row_head] = top * Float32(LOG2_SCORE_STEPS / (448.0 * 4.0))
 
 
 @cute.jit
@@ -423,7 +329,6 @@ def _select_i32(cond, a, b):
 def pack_value_tile(
     raw,
     dst,
-    v_center,
     v_extent,
     first,
     segment,
@@ -440,13 +345,9 @@ def pack_value_tile(
     packed = smem.allocate_tensor(Int32, cute.make_layout(4 * 256), byte_alignment=128)
     output_panel = smem.allocate_tensor(Int32, cute.make_layout(V_ROWS * 8), byte_alignment=128)
     raw = staged_value_rows(raw, thread)
-    head_offset = head * DIM
     gain = Float32(448.0) / cute.arch.fmax(v_extent[head], Float32(1e-30))
 
     sector = lane % 4
-    channel = warp * 32 + sector * 8
-    centers = cute.make_rmem_tensor(8, Float32)
-    centers.store(vector(v_center.iterator + cute.assume(head_offset + channel, divby=8), 8).load())
     value_overflow = cutlass.Boolean(False)
     for iteration in cutlass.range_constexpr(4):
         local_key = lane // 4 + 8 * iteration
@@ -460,10 +361,9 @@ def pack_value_tile(
             )
             normalized = []
             for c in cutlass.range_constexpr(0, 8, 2):
-                centered = cute.arch.add_packed_f32x2(
-                    (value[c], value[c + 1]), (-centers[c], -centers[c + 1])
+                normalized.extend(
+                    cute.arch.mul_packed_f32x2((value[c], value[c + 1]), (gain, gain))
                 )
-                normalized.extend(cute.arch.mul_packed_f32x2(centered, (gain, gain)))
             p0, p1 = round_fp8_word(*normalized[:4]), round_fp8_word(*normalized[4:])
             if cutlass.const_expr(check_range):
                 peak0 = cute.arch.fmax(
@@ -533,7 +433,6 @@ def _pack_key_value(
     v,
     packed,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     repairs,
@@ -564,7 +463,7 @@ def _pack_key_value(
             )
     k_zero = cute.make_rmem_tensor(ROTATION, Float32)
     k_zero.store(vector(k_center.iterator + k_offset, ROTATION).load())
-    k_gain = Float32(K_GAIN) / cute.arch.fmax(k_extent[head], Float32(1e-30))
+    k_gain = Float32(28.0) / cute.arch.fmax(k_extent[head], Float32(1e-30))
     key_overflow = cutlass.Boolean(False)
     for band in cutlass.range_constexpr(2):
         in_group = band * (DIM // ROW_THREADS) + thread // ROW_THREADS
@@ -574,19 +473,16 @@ def _pack_key_value(
         sector = ((k_channel >> 4) & 1) ^ ((local >> 2) & 1)
         word = (k_channel // 32) * (KEY_TILE * 8) + local * 8 + sector * 4
         target = dst + cute.assume(word, divby=4)
-        # Every lane takes part in the cross-thread butterflies; rows past the end are not stored.
-        x = (
-            cute.make_tensor(raw_keys.iterator + ROTATION * band, cute.make_layout(ROTATION))
-            .load()
-            .to(Float32)
-        )
-        values = rotate_across_threads(
-            rotate_channels([x[i] - k_zero[i] for i in range(ROTATION)]), thread % ROW_THREADS
-        )
         if row < rows:
+            x = (
+                cute.make_tensor(raw_keys.iterator + ROTATION * band, cute.make_layout(ROTATION))
+                .load()
+                .to(Float32)
+            )
+            values = rotate_channels([x[i] - k_zero[i] for i in range(ROTATION)])
             if cutlass.const_expr(check_range):
                 key_overflow = key_overflow | (fragment_max(values) * k_gain > Float32(448.0))
-            encode_rotation_fp6(target, values, k_gain, K_FORMAT)
+            encode_rotation(target, values, k_gain)
         else:
             for w in cutlass.range_constexpr(ROTATION // 4):
                 target[w] = Int32(0)
@@ -596,7 +492,6 @@ def _pack_key_value(
     pack_value_tile(
         value_staging,
         dst,
-        v_center,
         v_extent,
         first,
         group,
@@ -614,7 +509,6 @@ def pack_key_value(
     v,
     packed,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     repairs,
@@ -627,7 +521,6 @@ def pack_key_value(
         v,
         packed,
         k_center,
-        v_center,
         k_extent,
         v_extent,
         repairs,
@@ -645,7 +538,6 @@ def launch_key_value(
     v,
     packed,
     k_center,
-    v_center,
     k_extent,
     v_extent,
     repairs,
@@ -653,9 +545,7 @@ def launch_key_value(
     stream: CUstream,
     kv_heads: cutlass.Constexpr[int],
 ):
-    pack_key_value(
-        k, v, packed, k_center, v_center, k_extent, v_extent, repairs, rows, kv_heads
-    ).launch(
+    pack_key_value(k, v, packed, k_center, k_extent, v_extent, repairs, rows, kv_heads).launch(
         grid=[cute.ceil_div(rows, KEY_TILE) * (KEY_TILE // 32), kv_heads, 1],
         block=[DIM, 1, 1],
         stream=stream,

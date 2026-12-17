@@ -27,8 +27,6 @@ from tensorrt_llm._torch.attention.backends.interface import PredefinedAttention
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.attention.backends.cute_dsl import PlpAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import fp8 as plp_fp8
-from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import nvfp4 as plp_nvfp4
 from tensorrt_llm._torch.visual_gen.models.cosmos3.parameter_resolver import fill_pretrained_config
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     Cosmos3VFMTransformer,
@@ -785,7 +783,7 @@ class TestCosmos3PlpAttention:
             pytest.skip("The PLP attention kernels require an SM100 or SM103 GPU.")
 
     @pytest.mark.high_cuda_memory
-    @pytest.mark.parametrize("qk_dtype", ["nvfp4", "fp8"])
+    @pytest.mark.parametrize("qk_dtype", ["nvfp4", "fp6", "fp8"])
     def test_generation_attention_runs_on_plp(self, qk_dtype, monkeypatch):
         recipe = PlpQuantAttentionConfig(qk_dtype=qk_dtype)
         model_config = _load_model_config(
@@ -808,20 +806,17 @@ class TestCosmos3PlpAttention:
 
             monkeypatch.setattr(attn._dense, "forward", recording_dense)
 
-        # The first launcher of a generation attention call, recorded with its Q and K shapes.
-        kernels, name = (
-            (plp_nvfp4, "plp_prepare")
-            if qk_dtype == "nvfp4"
-            else (plp_fp8, "cute_dsl_fmha_plp_fp8_fwd")
-        )
-        launcher = getattr(kernels, name)
+        # The kernel launches of the generation attention, recorded with their Q and K shapes.
         launched = []
+        for layer in model.gen_layers:
+            attn = layer.cross_attention.attn
+            assert attn.qk_dtype == qk_dtype
 
-        def recording(q, k, v, *args, **kwargs):
-            launched.append((tuple(q.shape), tuple(k.shape)))
-            return launcher(q, k, v, *args, **kwargs)
+            def recording(q, k, v, out, _attend=attn._attend):
+                launched.append((tuple(q.shape), tuple(k.shape)))
+                return _attend(q, k, v, out)
 
-        monkeypatch.setattr(kernels, name, recording)
+            monkeypatch.setattr(attn, "_attend", recording)
         hs, ts, text_ids, text_mask, video_shape = _cosmos3_inputs(
             DEVICE, channels=cfg.latent_channel
         )
