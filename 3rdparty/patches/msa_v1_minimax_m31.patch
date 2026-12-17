@@ -2481,7 +2481,7 @@ index 37c495e..994c825 100644
 -__all__ = ["BatchDecodeIndexerPlan", "q8kv4", "q8kv8"]
 +__all__ = ["BatchDecodeIndexerPlan", "q8kv4"]
 diff --git a/inference/msa_v1/indexer/decode/plan.py b/inference/msa_v1/indexer/decode/plan.py
-index 345f929..18dae45 100644
+index 345f929..e271ebe 100644
 --- a/inference/msa_v1/indexer/decode/plan.py
 +++ b/inference/msa_v1/indexer/decode/plan.py
 @@ -9,10 +9,12 @@ import cutlass.cute as cute  # noqa: PLR0402
@@ -2499,6 +2499,43 @@ index 345f929..18dae45 100644
  try:
      import tvm_ffi
  except ImportError:
+@@ -133,7 +135,10 @@ class BatchDecodeIndexerPlan:
+                 )
+             logger.info("Compiled decode plan in %.3fs", time.perf_counter() - started)
+         self._compiled = _COMPILE_CACHE[key]
++        # Ready for eager consumers once an update ran outside capture; an update recorded in a capture
++        # only serves the consumers recorded after it in a capture.
+         self._initialized = False
++        self._recorded = False
+ 
+     @staticmethod
+     def workspace_size(batch_size, *, num_index_heads=1, query_length=8, device=None):
+@@ -156,11 +161,22 @@ class BatchDecodeIndexerPlan:
+         context = tvm_ffi.use_torch_stream() if tvm_ffi is not None else nullcontext()
+         with torch.cuda.device(self.device), context:
+             self._compiled(*self._tensors, *self._args)
+-        self._initialized = True
++            if not self._initialized:
++                if torch.cuda.is_current_stream_capturing():
++                    self._recorded = True
++                else:
++                    self._initialized = True
+ 
+     def _require_updated(self):
+-        if not self._initialized:
+-            raise RuntimeError("shared_plan.update() must precede run()")
++        if self._initialized:
++            return
++        with torch.cuda.device(self.device):
++            capturing = torch.cuda.is_current_stream_capturing()
++        if not (capturing and self._recorded):
++            raise RuntimeError(
++                "shared_plan.update() must precede run(): outside CUDA Graph capture, an update "
++                "that ran outside capture"
++            )
+ 
+     def _check_binding(self, seq_lens, *, max_pages, num_index_heads, query_length):
+         if (
 diff --git a/inference/msa_v1/indexer/decode/q8kv4/__init__.py b/inference/msa_v1/indexer/decode/q8kv4/__init__.py
 index 41da08b..96a282b 100644
 --- a/inference/msa_v1/indexer/decode/q8kv4/__init__.py
