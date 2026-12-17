@@ -45,18 +45,23 @@ if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 12:
     # before the target import, which loads the sm_120 native library
     pytest.skip("the sm_120 target's native router and MoE decode kernels", allow_module_level=True)
 
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.kernels.moe import (  # noqa: E402,E501
-    routed_decode,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe import (  # noqa: E402,E501
-    moe_decode,
-)
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe.moe_decode import (  # noqa: E402,E501
-    dsv4_fused_router_sm12x_moe,
-    routed_scratch,
-    shared_counters,
-    shared_decode_fp8_1x128,
-)
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget  # noqa: E402
+
+try:
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.kernels.moe import (  # noqa: E501
+        routed_decode,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe import (  # noqa: E501
+        moe_decode,
+    )
+    from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_mxfp4__sm_120__tp4_moe_tp2_ep2.ops.moe.moe_decode import (  # noqa: E501
+        dsv4_fused_router_sm12x_moe,
+        routed_scratch,
+        shared_counters,
+        shared_decode_fp8_1x128,
+    )
+except NoTarget as error:  # an SM120 build without this target's library; a broken one still fails
+    pytest.skip(str(error), allow_module_level=True)
 
 _ROUTED = dsv4_fused_router_sm12x_moe
 _SHARED = shared_decode_fp8_1x128
