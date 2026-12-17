@@ -41,7 +41,17 @@ skip_not_sm10x = pytest.mark.skipif(
 
 
 class TestModelingV2GptOss120bSm10xDefault(LlmapiAccuracyTestHarness):
-    """Check the single-GPU deployment. CPU shard tests cover all supported layouts."""
+    """gpt-oss-120b / sm_10x / default, one case per layout its routing admits.
+
+    Each layout cuts the weights differently (heads, expert windows, the two
+    intermediate padding rules) or crosses ranks differently (none at one GPU,
+    fused allreduce, or allgather + reduce-scatter under attention DP), and a
+    wrong cut still produces fluent text, so every layout was measured before
+    routing admitted it. CI runs a representative subset (the l0_b300 and
+    l0_gb300 test lists): one GPU, each residual-norm path, each expert split
+    and both padding rules. The cut of every layout is pinned on the CPU by
+    test_modeling_v2_gpt_oss_default_shards.py.
+    """
 
     # The registry key upstream uses for this checkpoint; it carries the
     # W4A8_MXFP4_MXFP8 entry the engine resolves from its quantization_config.
@@ -50,7 +60,8 @@ class TestModelingV2GptOss120bSm10xDefault(LlmapiAccuracyTestHarness):
 
     # This checkpoint is gated as a reasoning model: its answer never arrives
     # in the strict "#### N" form, so the protocol applies the chat template
-    # and gives the model room to reason.
+    # and gives the model room to reason. Same protocol as TestGPTOSS in
+    # test_llm_api_pytorch.py, which gates this exact checkpoint.
     extra_evaluator_kwargs = {
         "apply_chat_template": True,
         "fewshot_as_multiturn": True,
@@ -59,10 +70,35 @@ class TestModelingV2GptOss120bSm10xDefault(LlmapiAccuracyTestHarness):
     @skip_not_sm10x
     @pytest.mark.parametrize(
         "world_size, moe_tp_size, moe_ep_size, attention_dp",
-        [pytest.param(1, 1, 1, False, id="tp1")],
+        [
+            pytest.param(1, 1, 1, False, id="tp1"),
+            pytest.param(2, 2, 1, False, id="tp2", marks=pytest.mark.skip_less_device(2)),
+            pytest.param(2, 1, 2, False, id="tp2_ep2", marks=pytest.mark.skip_less_device(2)),
+            pytest.param(4, 4, 1, False, id="tp4", marks=pytest.mark.skip_less_device(4)),
+            pytest.param(4, 1, 4, False, id="tp4_ep4", marks=pytest.mark.skip_less_device(4)),
+            pytest.param(
+                4, 2, 2, False, id="tp4_moetp2_ep2", marks=pytest.mark.skip_less_device(4)
+            ),
+            pytest.param(2, 1, 2, True, id="dep2", marks=pytest.mark.skip_less_device(2)),
+            pytest.param(4, 1, 4, True, id="dep4", marks=pytest.mark.skip_less_device(4)),
+            pytest.param(
+                4, 2, 2, True, id="dep4_moetp2_ep2", marks=pytest.mark.skip_less_device(4)
+            ),
+            pytest.param(8, 8, 1, False, id="tp8", marks=pytest.mark.skip_less_mpi_world_size(8)),
+            pytest.param(
+                8, 1, 8, False, id="tp8_ep8", marks=pytest.mark.skip_less_mpi_world_size(8)
+            ),
+            pytest.param(8, 1, 8, True, id="dep8", marks=pytest.mark.skip_less_mpi_world_size(8)),
+        ],
     )
     def test_gsm8k(self, mocker, world_size, moe_tp_size, moe_ep_size, attention_dp):
-        # Allow enough tokens for reasoning and score the extracted answer.
+        # Both patches are the protocol the anchor was measured under, and both
+        # are what TestGPTOSS applies to this same checkpoint. The stock 256
+        # tokens truncate it mid-chain-of-thought, before it ever reaches an
+        # answer; and unfiltered, the evaluator averages strict-match with
+        # flexible-extract, which measure different things here -- this model
+        # scores ~90 flexible and ~25 strict, so the mean of 56 reads as a
+        # catastrophic failure of a model that is answering correctly.
         mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN", 8192)
         mocker.patch.dict(GSM8K.EVALUATE_KWARGS, {"scores_filter": "exact_match,flexible-extract"})
 
