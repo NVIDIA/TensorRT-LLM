@@ -6,6 +6,11 @@
 Ranks get about the same routed prefill load, and a rank's slots are in ascending load order, so the MegaMoE kernel,
 which visits local experts in slot order, reaches the heaviest last.
 
+The placement comes from the routed prefill traffic of 128 agentic requests (about 7.8M prompt tokens) on MoE layers
+3-59. Per layer, experts go to the ranks longest-processing-time first by routed token count, refined by pairwise
+swaps; inside a rank, slots are in ascending mean routed token count per expert, with that traffic replayed as
+2048-token blocks packed into 16384-row steps.
+
 `permute_expert_weights` applies the placement at weight load. It changes which slot holds an expert, never what a
 token computes.
 """
