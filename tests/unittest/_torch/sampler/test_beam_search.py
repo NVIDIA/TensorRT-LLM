@@ -37,6 +37,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (LlmRequest,
                                                         SamplingConfig)
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.sampler import (BeamHistory,
+                                                    NonfiniteLogitRows,
                                                     SampleStateTensorsHostTorch,
                                                     SampleStateTorch,
                                                     TorchSampler)
@@ -2800,7 +2801,7 @@ def test_pp_beam_broadcast_and_non_last_rank_update_requests() -> None:
         s._batch_fastpath_eligible = False
         s._track_pending_steps = False
         s._use_speculative_beam_history_d2h = False
-        s.fail_nonfinite_logits = False
+        s.fail_nonfinite_logits = True
         s.store = TorchSampler.Store(
             new_tokens=torch.zeros((1, max_slots + 1, beam_width),
                                    dtype=torch.int32),
@@ -2886,31 +2887,46 @@ def test_pp_beam_broadcast_and_non_last_rank_update_requests() -> None:
         for entry in ctx_only_first.py_result.first_gen_log_probs
     ] == pytest.approx([-0.25, -0.75])
 
-    # Step 1: terminal step where beams swapped (beam 0 came from old beam 1).
+    # Step 1: terminal step where beams swapped (beam 0 came from old beam 1),
+    # paired with a non-finite request at request index 1 / slot 2 (distinct
+    # from request index so request-index vs slot-index mix-ups are caught).
     last_sampler.update_requests(state_last_0)
+    bad_last = make_beam_request(None, max_beam_width=beam_width)
+    bad_last.py_seq_slot = 2
+    bad_first = make_beam_request(None, max_beam_width=beam_width)
+    bad_first.py_seq_slot = 2
+    bad_first_tokens_before = bad_first.get_tokens()
+    bad_first_state_before = bad_first.state
+    bad_first_indirection_before = first_store.cache_indirection[2].clone()
+
     final_history = BeamHistory(tokens=torch.tensor([[20, 21], [10, 11]],
                                                     dtype=torch.int32), )
     last_store.predecessor_beams[0] = torch.tensor([1, 0], dtype=torch.int32)
+    last_store.predecessor_beams[2] = torch.tensor([1, 1], dtype=torch.int32)
     new_tokens_1 = torch.zeros((1, max_slots, beam_width), dtype=torch.int32)
     new_tokens_1[0, 0] = torch.tensor([21, 11], dtype=torch.int32)
+    new_tokens_1[0, 2] = torch.tensor([99, 98], dtype=torch.int32)
     reasons_1 = torch.zeros((max_slots, beam_width), dtype=torch.int32)
     reasons_1[0] = FinishReason.LENGTH.value
+    reasons_1[2] = FinishReason.LENGTH.value
 
     state_last_1 = SampleStateTorch(
-        requests=[req_last],
+        requests=[req_last, bad_last],
         host=SampleStateTensorsHostTorch(
             new_tokens=new_tokens_1,
             finish_reasons=None,
             first_finish_reasons=reasons_1,
+            nonfinite_rows=NonfiniteLogitRows(
+                flags=torch.tensor([False, True], dtype=torch.bool)),
         ),
-        beam_history_builders=[lambda: final_history],
+        beam_history_builders=[lambda: final_history, lambda: final_history],
     )
     last_sampler.prepare_pp_broadcast(state_last_1)
-    assert state_last_1.host.beam_histories == [final_history]
+    assert state_last_1.host.beam_histories == [final_history, None]
     assert state_last_1.host.beam_predecessor_beams == {0: [1, 0]}
 
     state_first_1 = SampleStateTorch(
-        requests=[req_first],
+        requests=[req_first, bad_first],
         host=deepcopy(state_last_1.host),
         beam_history_builders=None,
     )
@@ -2920,6 +2936,11 @@ def test_pp_beam_broadcast_and_non_last_rank_update_requests() -> None:
     assert req_first.get_tokens() == [[1, 2, 3, 20, 21], [1, 2, 3, 10, 11]]
     assert first_store.cache_indirection[0, :, 3].tolist() == [1, 0]
     assert first_store.cache_indirection[0, :, 4].tolist() == [0, 1]
+    assert state_first_1.nonfinite_requests == [bad_first]
+    assert bad_first.state == bad_first_state_before
+    assert bad_first.get_tokens() == bad_first_tokens_before
+    assert torch.equal(first_store.cache_indirection[2],
+                       bad_first_indirection_before)
 
 
 @pytest.mark.gpu2
@@ -2978,8 +2999,10 @@ def test_beam_search_pp2() -> None:
 
     pp1_results = _run(1)
     pp2_results = _run(2)
+    assert len(pp1_results) == len(pp2_results) == len(cases)
     for case_idx, (case_pp1,
                    case_pp2) in enumerate(zip(pp1_results, pp2_results)):
+        assert len(case_pp1) == len(case_pp2) == len(prompts)
         for prompt_idx, (out_pp1, out_pp2) in enumerate(zip(case_pp1,
                                                             case_pp2)):
             assert len(out_pp2) == len(out_pp1)
