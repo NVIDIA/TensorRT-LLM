@@ -6,6 +6,9 @@
 accumulation), and zero for rows that selected no key: one launch in place of a batched GEMM
 that returns head-major ``[H, R, V]``, a transposing copy and a select over the result. The
 target runs it on its generation rows with a rank's 16 heads (``MlaLayer.generation_partial``).
+Calls of up to ``_PREFETCH_MAX_ROWS`` rows launch with programmatic dependent launch
+(``TRTLLM_ENABLE_PDL``): a program reads its head's weight tile before the grid-dependency wait and
+the latent rows after it, with the same products in the same order.
 """
 
 from __future__ import annotations
@@ -14,7 +17,12 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+
+#: Calls of at most this many rows read their weight tiles before the grid-dependency wait; more rows
+#: run more programs than the registers of the prefetched tiles leave room for.
+_PREFETCH_MAX_ROWS = 32
 
 
 @triton.jit(do_not_specialize=["R"])
@@ -30,17 +38,37 @@ def _latent_values_kernel(
     BR: tl.constexpr,
     BN: tl.constexpr,
     BK: tl.constexpr,
+    PREFETCH: tl.constexpr,
 ):
     h = tl.program_id(0)
     n = tl.program_id(1) * BN + tl.arange(0, BN)
     r = tl.program_id(2) * BR + tl.arange(0, BR)
     rm = r < R
     acc = tl.zeros((BR, BN), tl.float32)
-    for k0 in range(0, L, BK):
-        k = k0 + tl.arange(0, BK)
-        a = tl.load(lat_ptr + (r[:, None] * H + h) * L + k[None, :], mask=rm[:, None], other=0.0)
-        b = tl.load(w_ptr + (h * L + k[:, None]) * V + n[None, :])
-        acc += tl.dot(a, b)
+    if PREFETCH:
+        tl.static_assert(L == 4 * BK, "the weight tile is read as four K steps")
+        k = tl.arange(0, BK)
+        # The head's weight tile before the grid-dependency wait, the latent rows after it.
+        w_rows = w_ptr + (h * L + k[:, None]) * V + n[None, :]
+        b0 = tl.load(w_rows)
+        b1 = tl.load(w_rows + BK * V)
+        b2 = tl.load(w_rows + 2 * BK * V)
+        b3 = tl.load(w_rows + 3 * BK * V)
+        tl.extra.cuda.gdc_wait()
+        tl.extra.cuda.gdc_launch_dependents()
+        lat_rows = lat_ptr + (r[:, None] * H + h) * L + k[None, :]
+        acc += tl.dot(tl.load(lat_rows, mask=rm[:, None], other=0.0), b0)
+        acc += tl.dot(tl.load(lat_rows + BK, mask=rm[:, None], other=0.0), b1)
+        acc += tl.dot(tl.load(lat_rows + 2 * BK, mask=rm[:, None], other=0.0), b2)
+        acc += tl.dot(tl.load(lat_rows + 3 * BK, mask=rm[:, None], other=0.0), b3)
+    else:
+        for k0 in range(0, L, BK):
+            k = k0 + tl.arange(0, BK)
+            a = tl.load(
+                lat_ptr + (r[:, None] * H + h) * L + k[None, :], mask=rm[:, None], other=0.0
+            )
+            b = tl.load(w_ptr + (h * L + k[:, None]) * V + n[None, :])
+            acc += tl.dot(a, b)
     keep = tl.load(keep_ptr + r, mask=rm, other=0) != 0
     acc = tl.where(keep[:, None], acc, 0.0)
     tl.store(
@@ -64,8 +92,23 @@ class LatentValues(OpWrapper):
         rows, heads, lat = latent.shape
         v = w_v_t.shape[2]
         out = torch.empty((rows, heads * v), dtype=torch.bfloat16, device=latent.device)
+        prefetch = rows <= _PREFETCH_MAX_ROWS
         _latent_values_kernel[(heads, v // 32, triton.cdiv(rows, 16))](
-            latent, w_v_t, keep, out, rows, heads, lat, v, 16, 32, 128, num_warps=4, num_stages=4
+            latent,
+            w_v_t,
+            keep,
+            out,
+            rows,
+            heads,
+            lat,
+            v,
+            16,
+            32,
+            lat // 4 if prefetch else 128,
+            prefetch,
+            num_warps=4,
+            num_stages=4,
+            launch_pdl=prefetch and get_env_enable_pdl(),
         )
         return out
 
@@ -88,8 +131,10 @@ class LatentValues(OpWrapper):
             f"got {tuple(w_v_t.shape)}"
         )
         assert keep.dtype == torch.bool and keep.shape == (rows,)
-        # Whole 32-column tiles of V and 128-wide K steps, with no masks on either.
+        # Whole 32-column tiles of V and 128-wide K steps (four with the prefetch), with no masks
+        # on either.
         assert w_v_t.shape[2] % 32 == 0 and lat % 128 == 0
+        assert rows > _PREFETCH_MAX_ROWS or lat == 512, "the prefetch reads four 128-wide K steps"
 
 
 latent_values = LatentValues()

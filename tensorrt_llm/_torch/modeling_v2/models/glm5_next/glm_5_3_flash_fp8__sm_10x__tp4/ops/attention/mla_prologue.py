@@ -7,7 +7,9 @@ output, the LayerNorm of the indexer key, and the paged-cache writes of the norm
 latent (BF16 or scaled, saturated E4M3) and of the indexer row ``[k | gate]``.
 It returns the normalized q_a rows (``q_resid``) for the q_b and
 indexer query projections: one launch in place of RMSNorm, RMSNorm, LayerNorm, cat and a
-cache append.
+cache append. The kernel reads the norm weights before its grid-dependency wait and everything
+else after it; calls of up to ``_PDL_MAX_ROWS`` rows launch with programmatic dependent launch
+(``TRTLLM_ENABLE_PDL``).
 """
 
 from __future__ import annotations
@@ -16,7 +18,11 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+#: Rows up to which the prologue launches with programmatic dependent launch.
+_PDL_MAX_ROWS = 32
 
 
 @triton.jit
@@ -50,18 +56,26 @@ def _prologue_kernel(
     HEAD_DIM: tl.constexpr,
 ):
     r = tl.program_id(0)
-    # q_a RMSNorm
     qd = tl.arange(0, Q_PAD)
     qm = qd < Q_DIM
+    kd = tl.arange(0, KV_DIM)
+    hd = tl.arange(0, HEAD_DIM)
+    # The norm weights before the grid-dependency wait; the rows and the schedule after it.
+    q_w = tl.load(qw_ptr + qd, mask=qm, other=0.0).to(tl.float32)
+    kv_w = tl.load(kvw_ptr + kd).to(tl.float32)
+    ln_w = tl.load(lnw_ptr + hd).to(tl.float32)
+    ln_b = tl.load(lnb_ptr + hd).to(tl.float32)
+    tl.extra.cuda.gdc_wait()
+    tl.extra.cuda.gdc_launch_dependents()
+    # q_a RMSNorm
     q = tl.load(qkv_ptr + r * qkv_stride + qd, mask=qm, other=0.0).to(tl.float32)
     q = q * tl.rsqrt(tl.sum(q * q, axis=0) / Q_DIM + rms_eps)
-    q = q * tl.load(qw_ptr + qd, mask=qm, other=0.0).to(tl.float32)
+    q = q * q_w
     tl.store(q_out_ptr + r * Q_DIM + qd, q.to(tl.bfloat16), mask=qm)
     # kv_a RMSNorm -> latent cache
-    kd = tl.arange(0, KV_DIM)
     kv = tl.load(qkv_ptr + r * qkv_stride + Q_DIM + kd).to(tl.float32)
     kv = kv * tl.rsqrt(tl.sum(kv * kv, axis=0) / KV_DIM + rms_eps)
-    kv = (kv * tl.load(kvw_ptr + kd).to(tl.float32)).to(tl.bfloat16)
+    kv = (kv * kv_w).to(tl.bfloat16)
     tbl = (r // ROWS_PER_TABLE).to(tl.int64)
     pos = tl.load(pos_ptr + r).to(tl.int64)
     page = pos // tpb
@@ -74,14 +88,11 @@ def _prologue_kernel(
         scaled = kv.to(tl.float32) * tl.load(scale_ptr)
         tl.store(latent_dst, tl.clamp(scaled, -448.0, 448.0).to(latent_pool_ptr.dtype.element_ty))
     # indexer key LayerNorm and gate -> index cache
-    hd = tl.arange(0, HEAD_DIM)
     k = tl.load(idx_ptr + r * idx_stride + hd).to(tl.float32)
     mean = tl.sum(k, axis=0) / HEAD_DIM
     diff = k - mean
     var = tl.sum(diff * diff, axis=0) / HEAD_DIM
-    k = diff * tl.rsqrt(var + ln_eps) * tl.load(lnw_ptr + hd).to(tl.float32) + tl.load(
-        lnb_ptr + hd
-    ).to(tl.float32)
+    k = diff * tl.rsqrt(var + ln_eps) * ln_w + ln_b
     gate = tl.load(idx_ptr + r * idx_stride + HEAD_DIM + hd)
     index_dst = index_pool_ptr + slot * index_slot_stride + off * index_row_stride
     tl.store(index_dst + hd, k.to(tl.bfloat16).to(index_pool_ptr.dtype.element_ty))
@@ -161,6 +172,7 @@ class MlaPrologue(OpWrapper):
             KV_DIM=kv_dim,
             HEAD_DIM=head_dim,
             num_warps=4,
+            launch_pdl=rows <= _PDL_MAX_ROWS and get_env_enable_pdl(),
         )
         return q_resid
 

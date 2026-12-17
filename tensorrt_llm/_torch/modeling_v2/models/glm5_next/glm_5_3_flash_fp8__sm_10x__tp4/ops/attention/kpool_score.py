@@ -11,6 +11,11 @@ where ``key_j`` is the pool key cached in the last ``head_dim`` columns of the i
 pool's first member (``kpool_update`` maintains it). BF16 x BF16 products are exact in FP32, so
 each dot is an FP32 accumulation of exact products. Columns of pools a row cannot see yet are
 not written: ``kpool_select`` reads a row's complete pools only.
+
+A program scores tiles of 64 pools at multiples of 64, so every score is the same whatever the
+grid; calls of few rows spread a row over more programs. Calls of up to ``_PDL_MAX_ROWS`` rows
+launch with programmatic dependent launch (``TRTLLM_ENABLE_PDL``); the kernel reads nothing before
+its grid-dependency wait and lets its dependents launch once a program has scored its tiles.
 """
 
 from __future__ import annotations
@@ -19,10 +24,15 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 #: The score of a pool a row cannot see.
 FP32_MIN = torch.finfo(torch.float32).min
+#: Programs a call of few rows spreads its rows over (at most one per tile of 64 pools).
+_LANE_PROGRAMS = 1024
+#: Calls of up to this many rows launch with programmatic dependent launch.
+_PDL_MAX_ROWS = 32
 
 
 @triton.jit
@@ -49,6 +59,7 @@ def _kpool_score_kernel(
     BP: tl.constexpr,
 ):
     """Score strided tiles of BP visible pools for row r; the other columns are not written."""
+    tl.extra.cuda.gdc_wait()
     r = tl.program_id(0).to(tl.int64)
     lane = tl.program_id(1)
     lanes = tl.num_programs(1)
@@ -76,6 +87,8 @@ def _kpool_score_kernel(
         w = tl.load(W + r * w_row_stride + h * w_head_stride, mask=hmask, other=0.0)
         mixed = tl.sum(scores * (w.to(tl.float32) * w_scale)[:, None], axis=0)
         tl.store(out_row + j, mixed, mask=valid)
+    # Dependents launch as the last programs finish: a waiting selection CTA holds a whole SM.
+    tl.extra.cuda.gdc_launch_dependents()
 
 
 class KpoolScore(OpWrapper):
@@ -151,7 +164,10 @@ class KpoolScore(OpWrapper):
             return out
         bp = 64
         # Small batches need more concurrent tiles per row to fill the GPU.
-        lanes = min(triton.cdiv(num_pools_max, bp), 64 if n <= 32 else 16)
+        lanes = min(
+            triton.cdiv(num_pools_max, bp),
+            max(64 if n <= 32 else 16, triton.cdiv(_LANE_PROGRAMS, n)),
+        )
         _kpool_score_kernel[(n, lanes)](
             q,
             weights,
@@ -174,6 +190,7 @@ class KpoolScore(OpWrapper):
             HP=max(16, triton.next_power_of_2(num_heads)),
             BP=bp,
             num_warps=2,
+            launch_pdl=n <= _PDL_MAX_ROWS and get_env_enable_pdl(),
         )
         return out
 

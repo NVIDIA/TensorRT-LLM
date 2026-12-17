@@ -208,9 +208,10 @@ the target's CuTe DSL kernel (`kernels/attention/kpool_select_decode.py`): one C
 per row holds the row's pool scores in registers, an exact radix select on shared-memory histograms
 finds the 512th highest pool below the bits the row's smallest and largest scores share, and the
 selected pools are expanded to latent-cache rows with the row's page slots read once. The packed
-rows, lengths and masks are `kpool_select`'s bit for bit, ties included.
-`TRTLLM_GLM53_DECODE_SELECT=0` keeps `kpool_select`. The kernel compiles once per table width, in
-the engine's warmup.
+rows, lengths and masks are `kpool_select`'s bit for bit, ties included. The selection, and in
+calls of up to 32 rows the prologue, the scorer and the value projection, launch with programmatic
+dependent launch. `TRTLLM_GLM53_DECODE_SELECT=0` keeps `kpool_select`. The kernel compiles once per
+table width, in the engine's warmup.
 
 ## Breakable prefill CUDA graphs
 
