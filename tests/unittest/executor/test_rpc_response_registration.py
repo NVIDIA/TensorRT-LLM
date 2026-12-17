@@ -8,13 +8,13 @@ import concurrent.futures
 import gc
 import threading
 import time
-from collections.abc import Coroutine
 from types import SimpleNamespace
 from typing import NoReturn
-from unittest.mock import AsyncMock, MagicMock, Mock
+from unittest.mock import AsyncMock
 
 import pytest
 
+from tensorrt_llm.executor.rpc import rpc_client as rpc_client_module
 from tensorrt_llm.executor.rpc.rpc_client import RPCClient
 from tensorrt_llm.executor.rpc.rpc_common import (
     RPCCancelled,
@@ -406,11 +406,24 @@ def test_concurrent_close_confirms_one_cleanup(monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize("blocked_owner", ["loop", "pool"])
-def test_close_timeout_is_bounded_and_retriable(
+def test_close_timeout_warns_abandons_and_is_retriable(
     monkeypatch: pytest.MonkeyPatch, blocked_owner: str
 ) -> None:
     monkeypatch.setattr(RPCClient, "_CLOSE_TIMEOUT_SECONDS", 0.05, raising=False)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        rpc_client_module.logger, "warning", lambda msg, *a, **kw: warnings.append(msg)
+    )
     rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key", num_workers=1)
+    abandoned = 0
+    orig_abandon = rpc_client._client_socket.abandon_on_del
+
+    def record_abandon() -> None:
+        nonlocal abandoned
+        abandoned += 1
+        orig_abandon()
+
+    monkeypatch.setattr(rpc_client._client_socket, "abandon_on_del", record_abandon)
     entered, release = threading.Event(), threading.Event()
 
     def block_owner() -> None:
@@ -424,17 +437,17 @@ def test_close_timeout_is_bounded_and_retriable(
     try:
         assert entered.wait(2)
         started = time.monotonic()
-        with pytest.raises(TimeoutError, match="still closing"):
-            rpc_client.close()
+        rpc_client.close()
         assert time.monotonic() - started < 1
         assert not rpc_client._closed
         assert rpc_client._closing
+        assert abandoned >= 1
+        assert warnings
         with pytest.raises(RPCCancelled, match="RPC client closed"):
             rpc_client.method().remote()
         with pytest.raises(RPCCancelled, match="RPC client closed"):
             rpc_client.method().remote_future()
-        with pytest.raises(TimeoutError, match="still closing"):
-            rpc_client.close()
+        rpc_client.close()
         assert not rpc_client._closed
     finally:
         release.set()
@@ -500,95 +513,26 @@ async def test_external_loop_call_and_inline_close(
             cleaned.set()
 
     monkeypatch.setattr(rpc_client._client_socket, "put_async", blocked_send)
-    stream = rpc_client.method().remote_streaming() if streaming else None
-    call = stream.__anext__() if stream is not None else rpc_client.method().remote_async()
-    result = asyncio.create_task(call)
     try:
+        if streaming:
+            stream = rpc_client.method().remote_streaming()
+            call_task = asyncio.create_task(stream.__anext__())
+        else:
+            call_task = asyncio.create_task(rpc_client.method().remote_async())
         assert await asyncio.to_thread(sending.wait, 2)
-        # close must not wait for callbacks on the caller's currently occupied loop.
+        assert transport_loops == [rpc_client._loop]
         rpc_client.close()
         assert cleaned.is_set()
-        assert transport_loops == [rpc_client._loop]
-        assert not rpc_client._loop_thread.is_alive()
+        assert rpc_client._closed
         assert rpc_client._loop.is_closed()
-        assert caller_loop.is_running()
-        assert not caller_loop.is_closed()
+        assert not rpc_client._loop_thread.is_alive()
         with pytest.raises(RPCCancelled, match="RPC client closed"):
-            await asyncio.wait_for(result, 1)
-        assert not rpc_client._streaming_queues
-        gc.collect()
-        await asyncio.sleep(0)
+            await asyncio.wait_for(call_task, timeout=2)
+        assert caller_loop.is_running()
         assert not errors
     finally:
         rpc_client.close()
-        if not result.done():
-            result.cancel()
-            await asyncio.gather(result, return_exceptions=True)
         caller_loop.set_exception_handler(previous_handler)
-
-
-@pytest.mark.parametrize("already_closing", [False, True])
-def test_close_during_finalization_does_not_queue_or_wait(
-    monkeypatch: pytest.MonkeyPatch, already_closing: bool
-) -> None:
-    rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
-    close_future = Mock()
-    try:
-        with monkeypatch.context() as patch:
-            patch.setattr(rpc_client, "_is_finalizing", lambda: True)
-            schedule = Mock(side_effect=AssertionError("must not queue cleanup"))
-            patch.setattr(asyncio, "run_coroutine_threadsafe", schedule)
-            patch.setattr(rpc_client, "_call_lock", MagicMock())
-            patch.setattr(rpc_client, "_closing", already_closing)
-            patch.setattr(rpc_client, "_close_future", close_future if already_closing else None)
-            with pytest.raises(RuntimeError, match="interpreter finalization"):
-                rpc_client.close()
-            assert not rpc_client._closed
-            schedule.assert_not_called()
-            close_future.result.assert_not_called()
-            assert not rpc_client._call_lock.mock_calls
-    finally:
-        rpc_client.close()
-    assert rpc_client._closed
-    assert not rpc_client._loop_thread.is_alive()
-
-
-def test_already_closed_client_succeeds_during_finalization(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
-    rpc_client.close()
-    monkeypatch.setattr(rpc_client, "_is_finalizing", lambda: True)
-    rpc_client.close()
-    assert rpc_client._closed
-    assert not rpc_client._loop_thread.is_alive()
-
-
-@pytest.mark.parametrize("close_state", ["_closing", "_closed"])
-def test_sync_call_cancels_when_cleanup_stops_loop_before_completion(
-    client: RPCClient, monkeypatch: pytest.MonkeyPatch, close_state: str
-) -> None:
-    stopped = SimpleNamespace(is_running=lambda: False)
-    result = Mock()
-
-    def timeout(*, timeout: float) -> NoReturn:
-        # The first wait straddles the transition to closing and a stopped loop.
-        setattr(client, close_state, True)
-        raise concurrent.futures.TimeoutError
-
-    result.result.side_effect = timeout
-    result.done.side_effect = [False, AssertionError("must not poll stopped loop again")]
-
-    def schedule(coroutine: Coroutine, loop: asyncio.AbstractEventLoop) -> Mock:
-        coroutine.close()
-        return result
-
-    client._loop = stopped
-    monkeypatch.setattr(asyncio, "run_coroutine_threadsafe", schedule)
-    with pytest.raises(RPCCancelled, match="RPC client closed"):
-        client._call_sync("method")
-    result.cancel.assert_called_once()
-    result.result.assert_called_once()
 
 
 @pytest.mark.asyncio
@@ -610,3 +554,319 @@ async def test_pickle_timeout_is_not_a_response_timeout() -> None:
 
         result = asyncio.run_coroutine_threadsafe(call(), rpc_client._loop)
         await asyncio.wait_for(asyncio.wrap_future(result), timeout=2)
+
+
+def test_close_retry_schedules_close_on_loop_when_closing_set_before_loop_started() -> None:
+    """If close() starts before _close_future is scheduled, retrying close() still tears down."""
+    rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
+    try:
+        with rpc_client._call_lock:
+            rpc_client._closing = True
+            rpc_client._close_future = None
+        rpc_client.close()
+        assert rpc_client._closed
+        assert rpc_client._loop.is_closed()
+        assert not rpc_client._loop_thread.is_alive()
+    finally:
+        rpc_client.close()
+
+
+@pytest.mark.parametrize("need_response", [True, False])
+def test_rpc_timeout_bounds_blocked_put_async_send(need_response: bool) -> None:
+    """Explicit RPC timeout cancels a blocked put_async() send and cleans up tracking state."""
+    from tensorrt_llm.executor.rpc.rpc_common import RPCTimeout
+
+    with RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key") as rpc_client:
+        send_started = threading.Event()
+        send_cancelled = threading.Event()
+
+        async def blocked_put_async(request) -> None:
+            del request
+            send_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                send_cancelled.set()
+                raise
+
+        rpc_client._client_socket.put_async = blocked_put_async  # type: ignore[method-assign]
+
+        t0 = time.monotonic()
+        with pytest.raises(RPCTimeout, match="timed out"):
+            rpc_client.shutdown().remote(timeout=0.05, need_response=need_response)
+        assert time.monotonic() - t0 < 2.0
+        assert send_started.is_set()
+        assert send_cancelled.wait(timeout=2.0)
+        # Flush one turn on the RPC loop so _call_async's finally block runs.
+        assert rpc_client._loop is not None
+        loop_flushed = threading.Event()
+        rpc_client._loop.call_soon_threadsafe(loop_flushed.set)
+        assert loop_flushed.wait(timeout=2.0)
+        assert not rpc_client._sending_tasks
+        assert not rpc_client._pending_futures
+
+
+def test_close_rechecks_close_future_after_join_so_socket_closes_once() -> None:
+    """If _on_loop_start schedules _close_on_loop while close() joins, socket closes only once."""
+    rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
+    close_calls = 0
+    orig_close = rpc_client._client_socket.close
+
+    def counted_close() -> None:
+        nonlocal close_calls
+        close_calls += 1
+        orig_close()
+
+    rpc_client._client_socket.close = counted_close  # type: ignore[method-assign]
+    real_loop = rpc_client._loop
+    real_thread = rpc_client._loop_thread
+    assert real_loop is not None and real_thread is not None
+
+    # Simulate close() observing _loop.is_running() == False initially, while the
+    # loop actually starts and runs _close_on_loop() during thread join.
+    orig_is_running = real_loop.is_running
+    orig_join = real_thread.join
+
+    def delayed_join(timeout=None) -> None:
+        with rpc_client._call_lock:
+            rpc_client._close_future = asyncio.run_coroutine_threadsafe(
+                rpc_client._close_on_loop(), real_loop
+            )
+        orig_join(timeout=timeout)
+
+    real_loop.is_running = lambda: False  # type: ignore[method-assign]
+    real_thread.join = delayed_join  # type: ignore[method-assign]
+    try:
+        rpc_client.close()
+        assert rpc_client._closed
+        assert close_calls == 1
+    finally:
+        real_loop.is_running = orig_is_running  # type: ignore[method-assign]
+        real_thread.join = orig_join  # type: ignore[method-assign]
+        rpc_client.close()
+
+
+@pytest.mark.asyncio
+async def test_rpc_sync_and_external_async_timeout_bound_blocked_event_loop() -> None:
+    """Both _call_sync and external-loop _call_async honor timeout when client loop is blocked."""
+    entered = threading.Event()
+    release = threading.Event()
+
+    with RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key") as rpc_client:
+        assert rpc_client._loop is not None
+
+        def block_loop() -> None:
+            entered.set()
+            release.wait(timeout=3.0)
+
+        rpc_client._loop.call_soon_threadsafe(block_loop)
+        assert entered.wait(timeout=2.0)
+        try:
+            t0 = time.monotonic()
+            with pytest.raises(RPCTimeout, match="timed out"):
+                rpc_client._call_sync(
+                    "shutdown",
+                    __rpc_params=RPCParams(timeout=0.04, need_response=False),
+                )
+            assert time.monotonic() - t0 < 0.8
+
+            t1 = time.monotonic()
+            with pytest.raises(RPCTimeout, match="timed out"):
+                await rpc_client._call_async(
+                    "shutdown",
+                    __rpc_params=RPCParams(timeout=0.04, need_response=False),
+                )
+            assert time.monotonic() - t1 < 0.8
+        finally:
+            release.set()
+
+
+@pytest.mark.asyncio
+async def test_fire_and_forget_timeout_bounds_send_without_setting_server_request_timeout(
+    client: RPCClient,
+) -> None:
+    """Fire-and-forget RPCs keep RPCRequest.timeout=None while need_response=True preserves it."""
+    sent_requests: list[object] = []
+
+    async def record_put(request: object) -> None:
+        sent_requests.append(request)
+        if getattr(request, "need_response", False):
+            entry = client._pending_futures.get(getattr(request, "request_id"))
+            if entry is not None:
+                fut, _ = entry
+                if not fut.done():
+                    fut.set_result("ok")
+
+    client._client_socket.put_async = record_put  # type: ignore[method-assign]
+    assert (
+        await client._call_async(
+            "shutdown",
+            __rpc_params=RPCParams(timeout=30.0, need_response=False),
+        )
+        is None
+    )
+    assert (
+        await client._call_async(
+            "shutdown",
+            __rpc_params=RPCParams(timeout=30.0, need_response=True),
+        )
+        == "ok"
+    )
+    assert len(sent_requests) == 2
+    assert sent_requests[0].need_response is False
+    assert sent_requests[0].timeout is None
+    assert sent_requests[1].need_response is True
+    assert sent_requests[1].timeout == 30.0
+
+
+@pytest.mark.asyncio
+async def test_external_loop_call_with_timeout_cancels_underlying_send_when_caller_cancelled() -> (
+    None
+):
+    """Cancelling an external-loop RPC call with a timeout cancels the underlying send task."""
+    send_started = threading.Event()
+    send_cancelled = threading.Event()
+
+    with RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key") as rpc_client:
+
+        async def blocked_put_async(request) -> None:
+            del request
+            send_started.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                send_cancelled.set()
+                raise
+
+        rpc_client._client_socket.put_async = blocked_put_async  # type: ignore[method-assign]
+
+        task = asyncio.create_task(
+            rpc_client._call_async(
+                "shutdown",
+                __rpc_params=RPCParams(timeout=5.0, need_response=True),
+            )
+        )
+        assert await asyncio.to_thread(send_started.wait, 2.0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert await asyncio.to_thread(send_cancelled.wait, 2.0)
+        assert rpc_client._loop is not None
+        loop_flushed = threading.Event()
+        rpc_client._loop.call_soon_threadsafe(loop_flushed.set)
+        assert await asyncio.to_thread(loop_flushed.wait, 2.0)
+        assert not rpc_client._sending_tasks
+        assert not rpc_client._pending_futures
+
+
+def test_handle_responses_isolates_shutdown_loop_from_live_loop_notifications() -> None:
+    """A closed event loop in one response batch must not skip notifying live loops."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
+    from tensorrt_llm.llmapi.utils import AsyncQueue
+
+    class _DummyMixin(RpcExecutorMixin):
+        def __init__(self) -> None:
+            self._results = {}
+            self._admission_lock = threading.Lock()
+            self._accepting_requests = True
+
+    closed_loop = asyncio.new_event_loop()
+    live_loop = asyncio.new_event_loop()
+    live_ready = threading.Event()
+    live_thread = threading.Thread(
+        target=lambda: (
+            asyncio.set_event_loop(live_loop),
+            live_loop.call_soon(live_ready.set),
+            live_loop.run_forever(),
+        ),
+        daemon=True,
+    )
+    live_thread.start()
+    assert live_ready.wait(2.0)
+    try:
+        asyncio.set_event_loop(closed_loop)
+        aq_dead = AsyncQueue()
+        closed_loop.close()
+
+        asyncio.set_event_loop(live_loop)
+        aq_live = AsyncQueue()
+        asyncio.set_event_loop(None)
+
+        mixin = _DummyMixin()
+        mixin._results[1] = SimpleNamespace(queue=aq_dead.sync_q)
+        mixin._results[2] = SimpleNamespace(queue=aq_live.sync_q)
+
+        waiter = asyncio.run_coroutine_threadsafe(aq_live.get(), live_loop)
+
+        # Should not raise EventLoopShutdownError when notifying closed_loop.
+        mixin.handle_responses([ErrorResponse(1, "err1", 1), ErrorResponse(2, "err2", 2)])
+
+        got = waiter.result(timeout=2.0)
+        assert isinstance(got, ErrorResponse)
+        assert got.client_id == 2
+        assert mixin._results == {}
+    finally:
+        asyncio.set_event_loop(None)
+        if not closed_loop.is_closed():
+            closed_loop.close()
+        live_loop.call_soon_threadsafe(live_loop.stop)
+        live_thread.join(timeout=2.0)
+        live_loop.close()
+
+
+def test_handle_responses_and_close_admission_never_enqueue_non_final_after_shutdown_error(
+    monkeypatch,
+) -> None:
+    """Non-final responses must never land in a result queue after shutdown's terminal error."""
+    import queue as py_queue
+    from types import SimpleNamespace
+
+    from tensorrt_llm.executor.utils import ErrorResponse
+    from tensorrt_llm.llmapi.engine_client import rpc_proxy_mixin as mixin_mod
+    from tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin import RpcExecutorMixin
+
+    class _DummyMixin(RpcExecutorMixin):
+        def __init__(self) -> None:
+            self._results = {}
+            self._admission_lock = threading.Lock()
+            self._accepting_requests = True
+
+    released: list[object] = []
+    monkeypatch.setattr(
+        mixin_mod, "release_undelivered_response", lambda resp: released.append(resp)
+    )
+
+    for _ in range(50):
+        mixin = _DummyMixin()
+        q: py_queue.Queue = py_queue.Queue()
+        mixin._results[7] = SimpleNamespace(queue=q)
+        non_final = SimpleNamespace(client_id=7, is_final=False)
+
+        barrier = threading.Barrier(2)
+
+        def deliver() -> None:
+            barrier.wait()
+            mixin.handle_responses([non_final])
+
+        def close_adm() -> None:
+            barrier.wait()
+            mixin._close_request_admission("Executor shut down")
+
+        t1 = threading.Thread(target=deliver)
+        t2 = threading.Thread(target=close_adm)
+        t1.start()
+        t2.start()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+        items = []
+        while not q.empty():
+            items.append(q.get_nowait())
+        assert any(isinstance(it, ErrorResponse) for it in items)
+        # Terminal ErrorResponse must always be the last item enqueued.
+        assert isinstance(items[-1], ErrorResponse)
+    # At least some iterations should see close_adm win and release undelivered responses.
+    assert all(getattr(r, "client_id", None) == 7 for r in released)

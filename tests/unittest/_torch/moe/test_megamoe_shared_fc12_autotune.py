@@ -9,6 +9,7 @@ import inspect
 import os
 import unittest
 import weakref
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from itertools import product
@@ -64,6 +65,8 @@ class TuningConfig(SimpleNamespace):
 
 
 class TunableRunner:
+    forward: Callable[..., Tensor | None]
+
     def __call__(self, inputs, **kwargs):
         return self.forward(inputs, **kwargs)
 
@@ -502,6 +505,26 @@ class CpuContractTests(unittest.TestCase):
             profile.get_opt_shapes()[0][0]
         )
         self.tuner._primed_cached_tactics = set()
+        # No name-keyed bundle is loaded, so the lookup is the plain cache search.
+        self.tuner._search_cache_resolving_bundles = (
+            lambda op,
+            runners,
+            shapes,
+            config,
+            *,
+            apply_map_to_tuning_buckets,
+            inputs,
+            profile,
+            **kwargs: (
+                self.tuner.profiling_cache.search_cache(
+                    op,
+                    runners,
+                    shapes,
+                    config,
+                    apply_map_to_tuning_buckets=apply_map_to_tuning_buckets,
+                )
+            )
+        )
         self.tuner.is_tuning_mode = True
         r.tuning_config.inputs_pre_hook = None
         with patch.dict(os.environ, {"TLLM_AUTOTUNER_PRIME_CACHED_TACTICS": "1"}):

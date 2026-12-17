@@ -104,9 +104,14 @@ def entry_point(name: str) -> str:
     return shutil.which(name) or name
 
 
-def server_argv(spec: dict[str, Any], port: int) -> list[str]:
+def server_argv(spec: dict[str, Any], port: int, *, single_process: bool = False) -> list[str]:
     """The server's command line: its ranks' launch, ``trtllm-serve``, the checkpoint and flags."""
     world = max(1, int(spec.get("world_size", 1)))
+    args = [str(arg) for arg in spec.get("serve_args") or ()]
+    # trtllm-serve defaults to multi-frontend, which requires the IPC executor proxy absent in
+    # single-process TP1 worker mode.
+    if single_process and not any(a.split("=", 1)[0] == "--num_serve_frontends" for a in args):
+        args.extend(["--num_serve_frontends", "1"])
     return [
         *runtime.rank_launch(world, entry_point("trtllm-llmapi-launch")),
         entry_point("trtllm-serve"),
@@ -115,7 +120,7 @@ def server_argv(spec: dict[str, Any], port: int) -> list[str]:
         "127.0.0.1",
         "--port",
         str(port),
-        *(str(arg) for arg in spec.get("serve_args") or ()),
+        *args,
     ]
 
 
@@ -261,8 +266,10 @@ def run(spec: dict[str, Any]) -> dict[str, Any]:
     if spec.get("attach"):
         return run_attached(spec, log_path)
     port = runtime.free_port()
-    argv = server_argv(spec, port)
     env = {"TLLM_WORKER_USE_SINGLE_PROCESS": "1"} | dict(os.environ)
+    argv = server_argv(
+        spec, port, single_process=world == 1 and env.get("TLLM_WORKER_USE_SINGLE_PROCESS") == "1"
+    )
     report: dict[str, Any] = {"healthy": False, "argv": argv, "log": str(log_path)}
     before = _holders(world)
     try:

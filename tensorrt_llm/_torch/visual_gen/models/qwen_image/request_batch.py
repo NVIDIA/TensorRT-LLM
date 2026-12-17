@@ -16,6 +16,13 @@ class QwenImageBatchLayout:
     SDPA and small GEMMs can select different BF16 arithmetic for a different
     shape or mask. Keep these calls at their original request shapes while the
     large image projections and image MLPs operate on the combined batch.
+
+    On B200 (PyTorch 2.14 / CUDA 13.4), ``txt_in``, ``txt_mlp``, and ``proj_out``
+    use per-request shapes, whereas model-level ``img_in`` and sampled block-0
+    projections (``img_mod``, ``txt_mod``, ``add_q_proj``, ``to_add_out``,
+    ``to_q``, ``to_out``, ``img_mlp``) matched across representative batch sizes
+    and remain merged. Re-check merged projections when porting to another GPU
+    or cuBLAS version.
     """
 
     sample_counts: tuple[int, ...]

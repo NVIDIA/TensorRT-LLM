@@ -53,7 +53,9 @@ def _make_executor() -> PyExecutor:
 def _phase_request(
     request_id: int, state: LlmRequestState, *, dummy: bool = False
 ) -> SimpleNamespace:
-    return SimpleNamespace(request_id=request_id, state=state, is_dummy=dummy)
+    return SimpleNamespace(
+        request_id=request_id, py_request_id=request_id, state=state, is_dummy=dummy
+    )
 
 
 def _make_generation_request(request_id: int) -> LlmRequest:
@@ -132,7 +134,9 @@ def test_deadlock_guard_preserves_inflight_and_complete_exclusions(
 
 
 @pytest.mark.parametrize("phase", [None, RemoteTailPhase.DECODE])
-def test_eligible_generation_kv_exhaustion_still_raises(phase: RemoteTailPhase | None) -> None:
+def test_eligible_generation_kv_exhaustion_fails_stalled_request(
+    phase: RemoteTailPhase | None,
+) -> None:
     manager = make_kv_cache_manager(try_allocate_generation_fn=lambda request: False)
     scheduler = make_scheduler(manager, enable_recompute_pause=False)
     scheduler._DEADLOCK_STALL_ITERS = 2
@@ -152,13 +156,10 @@ def test_eligible_generation_kv_exhaustion_still_raises(phase: RemoteTailPhase |
     assert scheduler._stalled_schedules == 1
     manager.try_allocate_generation.assert_called_once_with(generation)
 
-    with pytest.raises(
-        RuntimeError,
-        match=r"V2 scheduler deadlock: 1 generation and 0 context request\(s\)",
-    ):
-        scheduler.schedule_request(active, set())
+    second = scheduler.schedule_request(active, set())
 
-    assert scheduler._stalled_schedules == 2
+    assert second.failed_requests == [generation]
+    assert scheduler._stalled_schedules == 0
     assert manager.try_allocate_generation.call_count == 2
     manager.try_allocate_generation.assert_called_with(generation)
     manager.suspend_request.assert_not_called()
@@ -248,12 +249,14 @@ def test_category_changes_and_late_transfer_activation_wait_for_next_vote() -> N
         make_ctx_request(2, context_remaining_length=128),
         make_ctx_request(3, context_remaining_length=128),
     ]
-    for phase in (RemoteTailPhase.CONTEXT, RemoteTailPhase.DECODE, RemoteTailPhase.MIXED):
+    phases = (RemoteTailPhase.CONTEXT, RemoteTailPhase.DECODE, RemoteTailPhase.MIXED)
+    for phase in phases:
         scheduler.set_remote_tail_phase(phase, context_ids, generation_ids)
         result = scheduler.schedule_request(active, set())
         assert not result.context_requests
         assert not result.generation_requests
-    assert not manager.mock_calls
+    # Each scheduling pass releases the completion gate once and touches no cache.
+    assert manager.mock_calls == [call.begin_completion_admission(active)] * len(phases)
 
 
 def test_disabled_phase_preserves_existing_request_selection() -> None:
@@ -297,6 +300,7 @@ def test_phase_consensus_admits_busy_categories_including_idle_ranks() -> None:
         for executor, (context_ids, generation_ids) in zip(executors, local_ids):
             executor._select_remote_tail_phase(states, context_ids, generation_ids)
             assert executor._remote_tail_phase is RemoteTailPhase.MIXED
+            assert isinstance(executor.scheduler, Mock)
             executor.scheduler.set_remote_tail_phase.assert_called_with(
                 RemoteTailPhase.MIXED, context_ids, generation_ids
             )
@@ -581,7 +585,11 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
     )
     scheduler = make_scheduler(make_kv_cache_manager())
     transceiver = (
-        SimpleNamespace(get_status_dump=Mock(), reads_unique_tokens=False)
+        SimpleNamespace(
+            get_status_dump=Mock(),
+            reads_unique_tokens=False,
+            set_execution_stream=lambda stream: False,
+        )
         if has_transceiver
         else None
     )
@@ -594,6 +602,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         cp_size=1,
         mapping=object(),
         barrier=Mock(),
+        allgather=Mock(return_value=[None] * 4),
     )
     dummy = object()
     runner = SimpleNamespace(enabled=False, padding_enabled=True, padding_dummy_requests={})
@@ -620,6 +629,7 @@ def test_constructor_initializes_remote_tail_adp_before_starting_worker(
         mm_encoder_item_scheduling_enabled=False,
         spec_decode_fast_paths=False,
         uses_torch_compile=False,
+        moe_load_balancer=None,
         cuda_graph_runner=runner,
         model=SimpleNamespace(
             model=SimpleNamespace(

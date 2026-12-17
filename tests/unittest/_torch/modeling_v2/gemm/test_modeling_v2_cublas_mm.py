@@ -119,7 +119,7 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
             spec=dict(m=16, k=2880, n=5120, dtype=torch.bfloat16, bias=True, out_dtype=None),
         ),
     ),
-    "qwen4_exp/qwen3_8_flash_next_fp8__sm_103__unified": (
+    "qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default": (
         Cell(
             why="qwen fp8 attn in-proj tp2 7424 wide, the largest captured decode batch 128",
             spec=dict(m=128, k=2560, n=7424, dtype=torch.bfloat16, bias=False, out_dtype=None),
@@ -156,6 +156,30 @@ TARGET_CELLS: dict[str, tuple[Cell, ...]] = {
         Cell(
             why="qwen fp8 vision qkv 1152 -> 3456 with bias, 5580 patches",
             spec=dict(m=5580, k=1152, n=3456, dtype=torch.bfloat16, bias=True, out_dtype=None),
+        ),
+    ),
+    "mistral_large4/mistral_large_4_nvfp4__sm_103__tep": (
+        Cell(
+            why="ML4 router: bf16 in, fp32 logits out, 128 experts",
+            spec=dict(
+                m=16, k=6144, n=128, dtype=torch.bfloat16, bias=False, out_dtype=torch.float32
+            ),
+        ),
+        Cell(
+            why="ML4 wkv_a: hidden 6144 -> kv_lora 512 + rope 64",
+            spec=dict(m=16, k=6144, n=576, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+    ),
+    # qwen3_5 (Qwen3.8-27B) runs its Gated-DeltaNet in_proj_ba here above the
+    # small-N GEMV's 16 rows: hidden 5120 -> [b | a], 2 x 48 value heads.
+    "qwen3_5/qwen3_8_27b_nvfp4__sm_120__tp1": (
+        Cell(
+            why="qwen3.8-27b in_proj_ba, 17 rows: hidden 5120 -> 96",
+            spec=dict(m=17, k=5120, n=96, dtype=torch.bfloat16, bias=False, out_dtype=None),
+        ),
+        Cell(
+            why="qwen3.8-27b in_proj_ba, a prefill step of 8192 rows: hidden 5120 -> 96",
+            spec=dict(m=8192, k=5120, n=96, dtype=torch.bfloat16, bias=False, out_dtype=None),
         ),
     ),
 }

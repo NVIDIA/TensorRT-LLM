@@ -15,10 +15,12 @@
 """GPU memory monitor: where did the device memory go?
 
 ``memory_monitor_config`` in the LLM arguments, or ``TLLM_MEM_MONITOR``,
-selects a mode (see :func:`mode`). By default only an out-of-memory error
-that reaches the executor's error handling produces a report, and nothing
-is recorded or hooked in the meantime; full mode also records startup,
-reports when it completes and watches the whole process for out-of-memory
+selects a mode (see :func:`mode`). By default an out-of-memory error that
+reaches the executor's error handling — or a matching PyTorch allocator failure
+escaping executor startup — produces a report, and a PyTorch observer captures
+allocation failures during monitored startup and serving when snapshots are
+enabled; full mode also records startup tags and live-block Python stacks,
+reports when startup completes and watches the whole process for out-of-memory
 errors. The monitor follows one executor per process.
 
 Usage::

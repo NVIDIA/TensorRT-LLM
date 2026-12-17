@@ -16,7 +16,7 @@
 
 import contextlib
 import types
-from typing import Optional
+from typing import Optional, Sequence
 
 import pytest
 import torch
@@ -25,7 +25,11 @@ from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.sampler import penalties as penalty_ops
 from tensorrt_llm._torch.speculative import interface as interface_ops
 from tensorrt_llm._torch.speculative import spec_sampler_base as sampler_ops
-from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
+from tensorrt_llm._torch.speculative.interface import (
+    SpecMetadata,
+    SpeculativeDecodingMode,
+    SpecWorkerBase,
+)
 from tensorrt_llm._torch.speculative.spec_sampler_base import SpecSampler
 
 pytestmark = pytest.mark.cpu_only
@@ -158,7 +162,7 @@ def test_occurrence_penalty_applies_to_ragged_packed_rows(monkeypatch):
     logits = torch.zeros((7, 3))
     draft_tokens = torch.tensor([[11, 12, 13, 14], [21, 22, 23, 24]])
 
-    penalized = _make_worker()._apply_occurrence_penalties(
+    penalized = _make_worker()._edit_target_logits(
         logits, draft_tokens, num_contexts=1, batch_size=3, spec_metadata=metadata
     )
 
@@ -205,6 +209,69 @@ def test_ragged_strict_acceptance_stops_at_each_request_window(force_accept):
     )
 
     assert accepted.tolist() == ([2, 4] if force_accept == 3.0 else [2, 2])
+
+
+@pytest.mark.parametrize(
+    "mode,first_count",
+    [(SpeculativeDecodingMode.DFLASH, 1), (SpeculativeDecodingMode.MTP, 3)],
+    ids=["parallel-draft", "draft-on-prefill"],
+)
+def test_forced_acceptance_follows_draft_availability(
+    mode: SpeculativeDecodingMode, first_count: int
+) -> None:
+    """Follow a request from prefill through a step that produces no drafts."""
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
+        DecoderInputPreparer,
+        HostLists,
+    )
+
+    worker = _make_worker(2.0)
+    request = types.SimpleNamespace()
+    steady = types.SimpleNamespace(py_real_draft_len=3)
+    arriving = types.SimpleNamespace()
+    config = types.SimpleNamespace(spec_dec_mode=mode)
+
+    def prepare(
+        draft_len: int,
+        *,
+        context: Sequence[types.SimpleNamespace] = (),
+        extend: Sequence[types.SimpleNamespace] = (),
+        generation: Sequence[types.SimpleNamespace] = (),
+    ) -> torch.Tensor:
+        host = types.SimpleNamespace(
+            lists=HostLists(extend_requests=list(extend), generation_requests=list(generation))
+        )
+        DecoderInputPreparer._mark_real_draft_rows(
+            host, types.SimpleNamespace(context_requests=context), config, draft_len
+        )
+        return torch.tensor(host.lists.real_draft_rows, dtype=torch.bool)
+
+    prepare(3, context=[request])
+    attn = types.SimpleNamespace(num_contexts=0, num_seqs=3)
+    spec = SpecMetadata(
+        max_num_requests=3,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        runtime_draft_len=3,
+        verify_lens=torch.tensor([3, 4, 3], dtype=torch.int32),
+        qo_indptr=torch.tensor([0, 3, 7, 10], dtype=torch.int32),
+        total_verify_tokens=10,
+        draft_tokens=torch.zeros(7, dtype=torch.int32),
+    )
+    # The same zero token can be a placeholder or a real draft. The rows match 0, 3, and 1 tokens.
+    target = torch.tensor([1, 1, 1, 0, 0, 0, 1, 0, 1, 1])
+    logits = torch.nn.functional.one_hot(target, num_classes=2).float()
+
+    def counts() -> list[int]:
+        spec.real_draft_rows = prepare(3, extend=[request, steady], generation=[arriving])
+        return worker.sample_and_accept_draft_tokens(logits, attn, spec)[1].tolist()
+
+    assert counts() == [first_count, 3, 2]
+    assert counts() == [3, 3, 3]
+    for width in (0, 1):
+        prepare(width, extend=[request, steady, arriving])
+        assert counts() == [1, 4, 2]
+        assert counts() == [3, 3, 3]
 
 
 @pytest.mark.parametrize(
@@ -308,6 +375,7 @@ def test_sampling_parameter_rows_follow_metadata_not_stale_request_windows(ragge
         shard_temperature_only_graphs=True,
         use_rejection_sampling=False,
         enable_penalty=False,
+        _logprob_state=[None, None],
     )
     normalized, slots = SpecMetadata._scan_one_model_sampling(metadata, requests)
     assert [row[-1] for row in normalized] == ([1, 2, 4] if ragged else [1, 6, 6])
@@ -461,6 +529,68 @@ def _reference_rejection(
         lengths = torch.where(rejected, pos + 1, lengths)
         active = accept
     return output, lengths
+
+
+@pytest.mark.parametrize("reduced_vocab", [False, True])
+def test_rejection_uses_submitted_ids_for_missing_proposals(
+    monkeypatch: pytest.MonkeyPatch, reduced_vocab: bool
+) -> None:
+    """Verify a received row and a widened row, then exchange their roles."""
+    worker = _make_worker(3.0)
+    worker._compute_probs_from_logits = lambda mode, scores, *params: scores.softmax(-1)
+    worker._rng_state_per_request = lambda *args, slot: (None, None)
+    vocab = 8
+    stored = 2 if reduced_vocab else vocab
+    slots = torch.zeros(3, 3, stored)
+    slots[..., 1] = 0.75
+    slots[..., 0 if reduced_vocab else 7] = 0.25
+    if reduced_vocab:
+        # The draft vocabulary maps to target IDs 7 and 1. It cannot encode 0.
+        worker._d2t = torch.tensor([7, 0])
+    scratch = torch.zeros(2, 3, vocab)
+    before = slots.clone()
+    attn = types.SimpleNamespace(num_contexts=0, num_seqs=2)
+    spec = SpecMetadata(
+        max_num_requests=2,
+        max_draft_len=3,
+        max_total_draft_tokens=3,
+        runtime_draft_len=3,
+        draft_tokens=torch.tensor([[7, 0, 0], [7, 0, 0]], dtype=torch.int32),
+        batch_slot_ids=torch.tensor([1, 0]),
+        use_rejection_sampling=True,
+        is_all_greedy_sample=False,
+        real_draft_rows=torch.zeros(2, dtype=torch.bool),
+        draft_prob_lens=torch.tensor([0, 1], dtype=torch.int32),
+        draft_probs=slots,
+        draft_probs_vocab_size=stored,
+        draft_probs_last_dim=stored,
+        full_draft_probs=scratch,
+        temperatures=torch.ones(8),
+        top_ks=torch.full((8,), vocab, dtype=torch.int32),
+        top_ps=torch.ones(8),
+        min_ps=torch.zeros(8),
+    )
+    # At draw 0.5, p(7) = 0.25 accepts and a fixed 7 rejects. A fixed 0 also rejects.
+    target = torch.zeros(4, vocab)
+    target[:, 2] = 0.8
+    target[0, 7] = 0.2
+    target[1:, 0] = 0.2
+    logits = target.repeat(2, 1).log()
+
+    def rejection(**kwargs: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        draws = torch.full((2,), 0.5)
+        return _reference_rejection(
+            kwargs["draft_probs"], kwargs["draft_token_ids"], kwargs["target_probs"], draws, draws
+        )
+
+    monkeypatch.setattr(interface_ops, "rejection_sampling_one_model", rejection)
+    for received, widened in [(0, 1), (1, 0)]:
+        tokens, counts = worker.sample_and_accept_draft_tokens(logits, attn, spec)
+        assert counts[received] == 1 and tokens[received, 0] == 2
+        assert counts[widened] == 2 and tokens[widened, :2].tolist() == [7, 2]
+        assert torch.equal(slots, before)
+        assert not scratch[..., 0].any()
+        spec.draft_prob_lens.copy_(spec.draft_prob_lens.flip(0))
 
 
 @pytest.mark.parametrize(

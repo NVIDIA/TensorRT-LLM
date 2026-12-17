@@ -44,6 +44,8 @@ from tensorrt_llm.mapping import Mapping
 
 
 @pytest.mark.skipif(getSMVersion() < 100, reason="RocketKV requires SM100 (Blackwell)")
+# The LLM sizes its KV cache from the GPU's free memory, which other xdist workers would share.
+@pytest.mark.no_xdist
 @pytest.mark.parametrize("backend", ["pytorch"])
 @pytest.mark.parametrize("model_name", ["llama-3.1-model/Llama-3.1-8B-Instruct"])
 @pytest.mark.parametrize("attention_backend", ["VANILLA", "TRTLLM"])

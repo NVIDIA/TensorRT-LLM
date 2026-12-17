@@ -165,7 +165,9 @@ class TestModelInfo:
         [
             "LlamaForCausalLM",
             "Cosmos3EdgeForConditionalGeneration",
+            "Inkling2ForConditionalGeneration",
             "MuseSparkForConditionalGeneration",
+            "NemotronShortcutForCausalLM",
         ],
     )
     def test_public_architecture_is_reported_by_name(self, architecture: str) -> None:

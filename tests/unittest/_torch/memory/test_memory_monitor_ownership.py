@@ -18,6 +18,8 @@ KV pool readings, the registered KV caches and the startup plan.
 CPU only: the allocator and the managers are faked.
 """
 
+from unittest.mock import Mock
+
 import pytest
 import torch
 from memory_monitor_test_utils import GIB, MB, FakeKvManager, capability, kv_stats
@@ -25,7 +27,11 @@ from memory_monitor_test_utils import GIB, MB, FakeKvManager, capability, kv_sta
 from tensorrt_llm._torch.memory.monitor import pools, providers, startup, tagging, triggers
 from tensorrt_llm._torch.memory.monitor.capture import _run_checks
 from tensorrt_llm._torch.memory.monitor.frame import DeviceReading, TorchReading, build_frame
-from tensorrt_llm._torch.memory.monitor.providers.kv_cache import KvCacheProvider
+from tensorrt_llm._torch.memory.monitor.providers.kv_cache import (
+    KvCacheProvider,
+    KvCacheProviderV1,
+    KvCacheProviderV2,
+)
 from tensorrt_llm._torch.memory.monitor.report import render
 from tensorrt_llm._torch.memory.monitor.schema import Basis, Category, Entry, Placement, Source
 
@@ -155,11 +161,14 @@ def test_stack_recording_follows_only_a_completed_startup(monkeypatch):
         tagging.forget_startup_of(tagging._startup_executor)
 
 
-def test_pool_check_runs_on_the_reading_it_came_from():
+def test_pool_check_runs_on_the_reading_it_came_from(monkeypatch):
     manager = FakeKvManager(kv_stats(100, 30, 20))
-    provider = KvCacheProvider(manager)
+    provider = KvCacheProviderV2(manager)
+    read = Mock(wraps=manager.get_storage_statistics)
+    monkeypatch.setattr(manager, "get_storage_statistics", read)
     rows = {}
     providers.collect_all([provider], pool_rows=rows)
+    read.assert_called_once()
     assert list(rows) == ["kv_cache.main"]
 
     # Another report reads the pool while it is inconsistent ...
@@ -188,8 +197,8 @@ def test_released_kv_cache_stops_being_reported(monkeypatch):
     try:
         sizing, other = _V1(), _V1()
         providers.begin_executor()
-        providers.register_provider(KvCacheProvider(sizing, "main"))
-        providers.register_provider(KvCacheProvider(other, "draft"))
+        providers.register_provider(KvCacheProviderV1(sizing, "main"))
+        providers.register_provider(KvCacheProviderV1(other, "draft"))
         resources = {
             ResourceManagerType.KV_CACHE_MANAGER: sizing,
             ResourceManagerType.DRAFT_KV_CACHE_MANAGER: None,
@@ -210,7 +219,7 @@ def test_sleep_release_lasts_as_long_as_the_monitored_executor(monkeypatch):
     try:
         manager = FakeKvManager(kv_stats(10, 10, 0))
         monitored = providers.begin_executor()
-        providers.register_provider(KvCacheProvider(manager))
+        providers.register_provider(KvCacheProviderV2(manager))
         pools.register_pool((7, 1), "sleep: kv_cache", sleep_tag="kv_cache")
         other = providers.begin_executor()
 
@@ -235,7 +244,7 @@ def test_another_executors_sleep_does_not_release_the_monitored_kv_cache():
     try:
         manager = FakeKvManager(kv_stats(10, 10, 0))  # the provider holds it weakly
         monitored = providers.begin_executor()
-        providers.register_provider(KvCacheProvider(manager))
+        providers.register_provider(KvCacheProviderV2(manager))
         other = providers.begin_executor()
         # Only the other executor runs with sleep_config.
         pools.register_pool((7, 2), "sleep: kv_cache", sleep_tag="kv_cache")
@@ -290,7 +299,8 @@ def test_plan_compares_against_the_kv_pools_only():
 
 
 def test_a_failure_not_about_memory_gets_no_advice():
-    from tensorrt_llm._torch.memory.monitor.capture import MonitorCapture, render_capture
+    from tensorrt_llm._torch.memory.monitor.capture import MonitorCapture, _advice, render_capture
+    from tensorrt_llm._torch.memory.monitor.summary import group_totals
 
     pool = Entry(
         Category.KV_CACHE_POOL,
@@ -314,11 +324,14 @@ def test_a_failure_not_about_memory_gets_no_advice():
                     frame=frame,
                     capability=capability(),
                     tag="startup_failed",
+                    timestamp_ns=1,
+                    totals=group_totals(frame),
+                    startup_tagging_supported=False,
                     pid=1,
                     rank=0,
                     device_index=0,
                     headline="STARTUP FAILED while creating: KV cache.",
-                    advise=advise,
+                    advice=_advice() if advise else {},
                 )
             )
             for advise in (True, False)
@@ -378,3 +391,521 @@ def test_a_block_with_frames_never_takes_a_frozen_startup_label():
     assert "SAMPLER" not in totals, "allocated after the freeze, so not the startup buffer"
     assert totals["untagged"] == size
     assert sum(sites.values()) == size
+
+
+def test_runtime_claims_attribute_buffers_and_attention_workspaces(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Buffer pools and attention workspaces are attributed in default pool without double counting."""
+    import gc
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch import memory_buffer_utils as mbu
+    from tensorrt_llm._torch.memory.monitor import claims as claims_mod
+    from tensorrt_llm._torch.memory.monitor.capture import _tag_entries
+    from tensorrt_llm._torch.memory.monitor.claims import (
+        claim_attention_metadata,
+        claim_buffer_pool,
+        claimed_runtime_storages,
+    )
+    from tensorrt_llm._torch.memory.monitor.names import (
+        ATTENTION_WORKSPACE,
+        CUDA_GRAPHS,
+        MEMORY_BUFFERS,
+    )
+    from tensorrt_llm._torch.memory.monitor.summary import GROUP_OF, Group
+    from tensorrt_llm._torch.memory.monitor.tagging import TagSnapshot, live_attribution
+
+    class _FakeStorage:
+        def __init__(self, ptr: int, nbytes: int) -> None:
+            self._ptr = ptr
+            self._nbytes = nbytes
+
+        def data_ptr(self) -> int:
+            return self._ptr
+
+        def nbytes(self) -> int:
+            return self._nbytes
+
+    class _FakeCudaTensor(torch.Tensor):
+        pass
+
+    size = 16 * MB
+
+    def _fake_cuda(ptr: int, dev_idx: int = 0, nbytes: int = size) -> torch.Tensor:
+        tensor = torch.empty(1, dtype=torch.uint8).as_subclass(_FakeCudaTensor)
+        tensor._fake_dev_idx = dev_idx
+        monkeypatch.setattr(
+            tensor, "untyped_storage", lambda: _FakeStorage(ptr, nbytes), raising=False
+        )
+        return tensor
+
+    monkeypatch.setattr(_FakeCudaTensor, "is_cuda", property(lambda self: True))
+    monkeypatch.setattr(
+        _FakeCudaTensor,
+        "device",
+        property(lambda self: torch.device("cuda", getattr(self, "_fake_dev_idx", 0))),
+    )
+
+    step = size * 2
+    ws_addr = 0x1000_0000
+    cg_ws_addr = ws_addr + step
+    fi_ws_addr = cg_ws_addr + step
+    ld_ws_addr = fi_ws_addr + step
+    ld_cg_ws_addr = ld_ws_addr + step
+    buf_addr = ld_cg_ws_addr + step
+    global_buf_addr = buf_addr + step
+    cross_addr = global_buf_addr + step
+    graph_addr = cross_addr + step
+    other_addr = graph_addr + step
+    dev1_addr = other_addr + step
+
+    class _FakeMetadata:
+        def __init__(self, *, is_cuda_graph: bool) -> None:
+            self.is_cuda_graph = is_cuda_graph
+            self.workspace = _fake_cuda(ws_addr)
+            self.cuda_graph_workspace = _fake_cuda(cg_ws_addr) if is_cuda_graph else None
+            self.workspace_buffer = _fake_cuda(fi_ws_addr) if is_cuda_graph else None
+            self.locality_domain_workspaces = [_fake_cuda(ld_ws_addr)] if not is_cuda_graph else []
+            self.locality_domain_cuda_graph_workspaces = (
+                [_fake_cuda(ld_cg_ws_addr)] if is_cuda_graph else []
+            )
+            self.cross = SimpleNamespace(
+                cuda_graph_buffers=SimpleNamespace(
+                    buffers={"cross": [SimpleNamespace(buffer=_fake_cuda(cross_addr))]}
+                )
+            )
+
+    class _FakeBuffers:
+        def __init__(self) -> None:
+            self.buffers = {
+                "scratch": [SimpleNamespace(buffer=_fake_cuda(buf_addr))],
+                "in_graph": [SimpleNamespace(buffer=_fake_cuda(graph_addr))],
+                "other_device": [SimpleNamespace(buffer=_fake_cuda(dev1_addr, dev_idx=1))],
+            }
+
+    # 1. Eager metadata registers only the workspace extractor (does not walk cross pool).
+    eager_md = _FakeMetadata(is_cuda_graph=False)
+    assert claim_attention_metadata(eager_md) is True
+    assert len(claims_mod._claimed_owners) == 1
+    eager_claims = claimed_runtime_storages(device_index=0)
+    assert (ws_addr, ATTENTION_WORKSPACE) in eager_claims
+    assert (ld_ws_addr, ATTENTION_WORKSPACE) in eager_claims
+    assert (cross_addr, MEMORY_BUFFERS) not in eager_claims
+
+    # 2. Graph metadata registers both workspace and cross-pool extractors; workspace
+    #    claims take precedence over generic buffer-pool claims and startup tags.
+    md = _FakeMetadata(is_cuda_graph=True)
+    pool = _FakeBuffers()
+    pool.buffers["shared_ws"] = [SimpleNamespace(buffer=_fake_cuda(ws_addr))]
+    assert claim_buffer_pool(pool) is True
+    assert claim_attention_metadata(md) is True
+    monkeypatch.setitem(
+        mbu.get_memory_buffers().buffers,
+        "global_scratch",
+        [SimpleNamespace(buffer=_fake_cuda(global_buf_addr))],
+    )
+
+    def _blk(addr: int) -> dict[str, object]:
+        return {
+            "address": addr,
+            "size": size,
+            "requested_size": size,
+            "state": "active_allocated",
+        }
+
+    segments = [
+        {
+            "segment_pool_id": (0, 0),
+            "blocks": [
+                _blk(ws_addr),
+                _blk(cg_ws_addr),
+                _blk(fi_ws_addr),
+                _blk(ld_ws_addr),
+                _blk(ld_cg_ws_addr),
+                _blk(buf_addr),
+                _blk(global_buf_addr),
+                _blk(cross_addr),
+                _blk(other_addr),
+            ],
+        },
+        {
+            "segment_pool_id": (0, 99),
+            "blocks": [_blk(graph_addr)],
+        },
+    ]
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.memory.monitor.tagging.classify_all",
+        lambda ids: {
+            (0, 0): ("default", "default"),
+            (0, 99): ("graph", "graph"),
+        },
+    )
+    # Startup snapshot tags ws_addr and buf_addr with owners + sizes; without runtime
+    # claims the same blocks resolve to "executor_extra", and with runtime claims the
+    # runtime labels supersede the startup label.
+    startup_snapshot = TagSnapshot(
+        supported=True,
+        owners={
+            ws_addr: "executor_extra",
+            buf_addr: "executor_extra",
+        },
+        sizes={
+            ws_addr: size,
+            buf_addr: size,
+        },
+    )
+    totals, _ = live_attribution(startup_snapshot, segments, device_index=0)
+    assert totals[ATTENTION_WORKSPACE] == 5 * size
+    assert totals[MEMORY_BUFFERS] == 3 * size
+    assert totals[CUDA_GRAPHS] == size
+    assert totals["untagged"] == size
+    assert "executor_extra" not in totals
+
+    # Without runtime claims, ws_addr and buf_addr resolve to their startup label.
+    saved_owners = dict(claims_mod._claimed_owners)
+    claims_mod._claimed_owners.clear()
+    try:
+        unclaimed_totals, _ = live_attribution(startup_snapshot, segments, device_index=0)
+        assert unclaimed_totals["executor_extra"] == 2 * size
+    finally:
+        claims_mod._claimed_owners.update(saved_owners)
+
+    # 2b. Size-mismatch guard: a smaller buffer reusing a 1 GiB activation's address
+    #     between the allocator snapshot and pointer walk must NOT claim the stale block
+    #     or hide its allocation site.
+    reused_addr = 0x5000_0000
+    reused_pool = _FakeBuffers()
+    reused_pool.buffers = {
+        "small_reuse": [SimpleNamespace(buffer=_fake_cuda(reused_addr, nbytes=64 * MB))]
+    }
+    assert claim_buffer_pool(reused_pool) is True
+    act_frames = [{"filename": "/app/model_activations.py", "line": 42, "name": "forward"}]
+    stale_segments = [
+        {
+            "segment_pool_id": (0, 0),
+            "blocks": [
+                {
+                    "address": reused_addr,
+                    "size": GIB,
+                    "requested_size": GIB,
+                    "state": "active_allocated",
+                    "frames": act_frames,
+                }
+            ],
+        }
+    ]
+    stale_totals, stale_sites = live_attribution(
+        TagSnapshot(supported=True), stale_segments, device_index=0
+    )
+    assert stale_totals["untagged"] == GIB
+    assert MEMORY_BUFFERS not in stale_totals
+    assert any("model_activations.py" in site and b == GIB for site, b in stale_sites.items())
+    del reused_pool
+    gc.collect()
+
+    # 2c. Backend claims: FlashInfer per-device XQA cache and CSA2 tile/family workspaces
+    #     are attributed under ATTENTION_WORKSPACE.
+    from tensorrt_llm._torch.attention.backends import flashinfer as fi_backend_mod
+
+    class _WeakObj:
+        def __init__(self, **kwargs: object) -> None:
+            self.__dict__.update(kwargs)
+
+    xqa_addr = 0x6000_0000
+    csa2_tile_addr = 0x6200_0000
+    csa2_family_addr = 0x6400_0000
+    monkeypatch.setitem(fi_backend_mod._xqa_workspaces, 0, _fake_cuda(xqa_addr, nbytes=128 * MB))
+    csa2_md = _WeakObj(
+        _csa2_query_tiles={
+            ("k",): SimpleNamespace(workspace=_fake_cuda(csa2_tile_addr, nbytes=size))
+        },
+        _csa2_family_workspaces={("f",): _fake_cuda(csa2_family_addr, nbytes=size)},
+    )
+    assert claim_attention_metadata(csa2_md) is True
+    backend_claims = claimed_runtime_storages(device_index=0)
+    assert (xqa_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (csa2_tile_addr, ATTENTION_WORKSPACE) in backend_claims
+    assert (csa2_family_addr, ATTENTION_WORKSPACE) in backend_claims
+    del csa2_md
+    gc.collect()
+
+    entries = {e.category: e for e in _tag_entries(totals)}
+    assert GROUP_OF[Category.ATTENTION_WORKSPACE] is Group.WORKSPACE
+    assert GROUP_OF[Category.MEMORY_BUFFERS] is Group.WORKSPACE
+    assert entries[Category.ATTENTION_WORKSPACE].owner == "attention workspace"
+    assert entries[Category.MEMORY_BUFFERS].owner == "reusable memory buffers"
+
+    # 3. Device filtering isolates per-device claims.
+    dev0_ptrs = {p for p, _ in claimed_runtime_storages(device_index=0)}
+    dev1_ptrs = {p for p, _ in claimed_runtime_storages(device_index=1)}
+    assert dev1_addr in dev1_ptrs
+    assert dev1_addr not in dev0_ptrs
+    assert not (dev1_ptrs & {ws_addr, buf_addr, global_buf_addr, cross_addr, graph_addr})
+
+    # 4. Walk holds memory_buffer_utils.release_guard() while extracting storage pointers
+    #    so release paths cannot race with it.
+    lock_state = {"active": False, "extracted_under_lock": 0}
+    orig_release_lock = mbu._release_lock
+
+    class _TrackingLock:
+        def __enter__(self) -> None:
+            orig_release_lock.acquire()
+            lock_state["active"] = True
+
+        def __exit__(self, *args: object) -> None:
+            lock_state["active"] = False
+            orig_release_lock.release()
+
+    checked_tensor = _fake_cuda(ws_addr)
+    orig_untyped_storage = checked_tensor.untyped_storage
+
+    def _checked_storage() -> _FakeStorage:
+        assert lock_state["active"], "pointer extraction must run while release_guard() is held"
+        lock_state["extracted_under_lock"] += 1
+        return orig_untyped_storage()
+
+    monkeypatch.setattr(checked_tensor, "untyped_storage", _checked_storage, raising=False)
+    md.workspace = checked_tensor
+    monkeypatch.setattr(mbu, "_release_lock", _TrackingLock())
+    claimed_runtime_storages(device_index=0)
+    assert lock_state["extracted_under_lock"] >= 1
+    assert not lock_state["active"]
+    monkeypatch.setattr(mbu, "_release_lock", orig_release_lock)
+
+    # 5. Lazy resolution: replacing workspace storage and adding a pool block updates
+    #    attribution without re-registering.
+    ws_addr_new = dev1_addr + step
+    added_buf_addr = ws_addr_new + step
+    md.workspace = _fake_cuda(ws_addr_new)
+    md.cuda_graph_workspace = None
+    md.workspace_buffer = None
+    md.locality_domain_cuda_graph_workspaces = []
+    eager_md.workspace = None
+    eager_md.locality_domain_workspaces = []
+    pool.buffers["added"] = [SimpleNamespace(buffer=_fake_cuda(added_buf_addr))]
+    updated_claims = claimed_runtime_storages(device_index=0)
+    assert (ws_addr_new, ATTENTION_WORKSPACE) in updated_claims
+    assert (added_buf_addr, MEMORY_BUFFERS) in updated_claims
+    assert (ws_addr, ATTENTION_WORKSPACE) not in updated_claims
+    assert (ws_addr, MEMORY_BUFFERS) in updated_claims
+
+    # 6. O(1) registry pruning: allocating fresh owners before dropping old ones crosses
+    #    the prune watermark, shrinks the registry, and preserves every live claim.
+    class _DummyOwner:
+        def __init__(self, ptr: int) -> None:
+            self.workspace = _fake_cuda(ptr)
+
+    batch_a = [_DummyOwner(added_buf_addr + (i + 1) * step) for i in range(40)]
+    for obj in batch_a:
+        assert claim_attention_metadata(obj) is True
+    live_addr = added_buf_addr + 100 * step
+    survivor = _DummyOwner(live_addr)
+    assert claim_attention_metadata(survivor) is True
+    # Allocate replacement owners before dropping batch_a so CPython cannot reuse their ids.
+    batch_b = [_DummyOwner(live_addr + (i + 1) * step) for i in range(90)]
+    del batch_a
+    gc.collect()
+    peak_before_prune = len(claims_mod._claimed_owners)
+    for obj in batch_b:
+        assert claim_attention_metadata(obj) is True
+    # Claiming batch_b crosses the doubling prune watermark inside _claim_owner itself,
+    # dropping dead batch_a entries without needing a report walk.
+    assert len(claims_mod._claimed_owners) == len(batch_b) + 5
+    assert peak_before_prune == 45
+    del batch_b, obj
+    gc.collect()
+    pruned_claims = claimed_runtime_storages(device_index=0)
+    assert (live_addr, ATTENTION_WORKSPACE) in pruned_claims
+    assert len(claims_mod._claimed_owners) == 5
+
+    # 7. Full-mode OOM leak check deducts post-warmup runtime-claimed buffer growth
+    #    from the profiled activation allowance so held memory is not mislabeled,
+    #    while excluding separately budgeted FP8 context-MLA staging workspace growth.
+    from tensorrt_llm._torch.memory.monitor.capture import MonitorCapture, render_capture
+    from tensorrt_llm._torch.memory.monitor.frame import DeviceReading, TorchReading, build_frame
+    from tensorrt_llm._torch.memory.monitor.schema import Basis, Entry, Placement, Source
+    from tensorrt_llm._torch.memory.monitor.startup import KvSizingBudget, MemoryPlan, StartupReport
+    from tensorrt_llm._torch.memory.monitor.summary import group_totals, render_summary
+
+    frame = build_frame(
+        DeviceReading(total=80 * GIB, free=60 * GIB, process_used=20 * GIB),
+        TorchReading(reserved=20 * GIB, live=20 * GIB),
+        [
+            Entry(
+                category=Category.MEMORY_BUFFERS,
+                size_bytes=2 * GIB,
+                source=Source.TAG,
+                basis=Basis.LOGICAL,
+                owner="reusable memory buffers",
+                placement=Placement.TORCH_DEFAULT,
+            ),
+            Entry(
+                category=Category.ATTENTION_WORKSPACE,
+                size_bytes=1 * GIB,
+                source=Source.TAG,
+                basis=Basis.LOGICAL,
+                owner="attention workspace",
+                placement=Placement.TORCH_DEFAULT,
+            ),
+        ],
+    )
+    # Unattributed live is 17 GiB (up 4 GiB from 13 GiB baseline). Profiled activation
+    # was 5 GiB, but 3 GiB of regrown buffers moved to Runtime buffers, leaving a 2 GiB
+    # activation allowance and 2 GiB excess flagged as held memory.
+    summary_text = "\n".join(
+        render_summary(
+            frame,
+            group_totals(frame),
+            baseline={Group.TORCH_UNATTRIBUTED: 13 * GIB, Group.WORKSPACE: 0},
+            baseline_runtime_claimed={Category.MEMORY_BUFFERS: 0, Category.ATTENTION_WORKSPACE: 0},
+            headline="OOM",
+            startup_report=StartupReport(
+                plan=MemoryPlan(non_kv_peak=10 * GIB, activation=5 * GIB),
+                steps=None,
+                failed=None,
+            ),
+        )
+    )
+    assert "2.00 GiB more than the 2.00 GiB remaining of the profiled forward pass" in summary_text
+    assert "3.00 GiB set aside as buffers now under Runtime buffers" in summary_text
+    assert "holding on to memory" in summary_text
+
+    # Regression: 5 GiB profiled activation, 2 GiB of separately budgeted context-MLA
+    # workspace growth, and 4 GiB of activations must NOT trigger a false 1 GiB leak warning.
+    ctx_mla_frame = build_frame(
+        DeviceReading(total=80 * GIB, free=60 * GIB, process_used=20 * GIB),
+        TorchReading(reserved=20 * GIB, live=20 * GIB),
+        [
+            Entry(
+                category=Category.ATTENTION_WORKSPACE,
+                size_bytes=2 * GIB,
+                source=Source.TAG,
+                basis=Basis.LOGICAL,
+                owner="attention workspace",
+                placement=Placement.TORCH_DEFAULT,
+            ),
+        ],
+    )
+    ctx_mla_budget = KvSizingBudget(
+        device_total=80 * GIB,
+        torch_peak=10 * GIB,
+        outside_torch=0,
+        temporary_kv=0,
+        encoder=0,
+        attention=0,
+        penalty=0,
+        fraction=0.9,
+        before_fraction=70 * GIB,
+        fraction_budget=63 * GIB,
+        drafter=0,
+        indexer=0,
+        context_mla=2 * GIB,
+        before_limits=61 * GIB,
+        final_budget=61 * GIB,
+    )
+    ctx_mla_summary = "\n".join(
+        render_summary(
+            ctx_mla_frame,
+            group_totals(ctx_mla_frame),
+            baseline={Group.TORCH_UNATTRIBUTED: 14 * GIB, Group.WORKSPACE: 0},
+            baseline_runtime_claimed={Category.MEMORY_BUFFERS: 0, Category.ATTENTION_WORKSPACE: 0},
+            headline="OOM",
+            startup_report=StartupReport(
+                plan=MemoryPlan(non_kv_peak=10 * GIB, activation=5 * GIB, budget=ctx_mla_budget),
+                steps=None,
+                failed=None,
+            ),
+        )
+    )
+    assert "within the 5.00 GiB the profiled forward pass allocated" in ctx_mla_summary
+    assert "holding on to memory" not in ctx_mla_summary
+
+    # Positional compatibility: MonitorCapture preserves the positional slot for suggestion
+    # (baseline_runtime_claimed is appended at the end).
+    cap_positional = MonitorCapture(
+        frame,
+        capability(),
+        "test",
+        1,
+        0,
+        0,
+        1,
+        group_totals(frame),
+        False,
+        StartupReport(None, None, None),
+        (),
+        "OOM",
+        {Group.TORCH_UNATTRIBUTED: 13 * GIB},
+        None,
+        "custom suggestion",
+    )
+    assert "Suggestion: custom suggestion." in render_capture(cap_positional)
+
+    # 7b. Executor scoping: starting a second (unmonitored) executor on the same GPU
+    #     must not register its private buffer/workspace claims into the monitored
+    #     executor's reports while the shared singleton remains process-wide.
+    from tensorrt_llm._torch.memory.monitor import providers as monitor_providers
+
+    tok1 = monitor_providers.begin_executor()
+    try:
+        mon_addr = 0x7000_0000
+        unmon_addr = 0x7200_0000
+        mon_md = _WeakObj(workspace=_fake_cuda(mon_addr))
+        assert claim_attention_metadata(mon_md) is True
+
+        tok2 = monitor_providers.begin_executor()
+        try:
+            with monitor_providers.building_executor(tok2):
+                unmon_md = _WeakObj(workspace=_fake_cuda(unmon_addr))
+                assert claim_attention_metadata(unmon_md) is False
+        finally:
+            monitor_providers.end_executor(tok2)
+
+        scoped_claims = claimed_runtime_storages(device_index=0)
+        assert (mon_addr, ATTENTION_WORKSPACE) in scoped_claims
+        assert (unmon_addr, ATTENTION_WORKSPACE) not in scoped_claims
+        assert (global_buf_addr, MEMORY_BUFFERS) in scoped_claims
+    finally:
+        monitor_providers.end_executor(tok1)
+    del mon_md, unmon_md
+
+    # 7c. Eager FlashInfer metadata registers itself as soon as workspace_buffer is
+    #     allocated, so an OOM on the immediately following page-table allocation still
+    #     attributes workspace_buffer before __init__ returns.
+    fi_oom_addr = 0x7400_0000
+    fi_oom_ws = _fake_cuda(fi_oom_addr, nbytes=320 * MB)
+    observed_on_oom: list[tuple[int, str]] = []
+
+    fi_meta = object.__new__(fi_backend_mod.FlashInferAttentionMetadata)
+    fi_meta.is_cuda_graph = False
+    fi_meta.workspace_buffer = None
+    fi_meta.max_num_requests = 4
+    fi_meta.get_empty = lambda *_a, **_k: fi_oom_ws
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _dev: SimpleNamespace(multi_processor_count=148),
+    )
+
+    def _oom_on_page_table(*_a: object, **_k: object) -> torch.Tensor:
+        observed_on_oom.extend(claimed_runtime_storages(device_index=0))
+        raise torch.OutOfMemoryError("simulated page-table OOM")
+
+    monkeypatch.setattr(fi_backend_mod.torch, "empty", _oom_on_page_table)
+    with pytest.raises(torch.OutOfMemoryError, match="simulated page-table OOM"):
+        fi_meta._post_init_with_buffers(None)
+    assert (fi_oom_addr, ATTENTION_WORKSPACE) in observed_on_oom
+    del fi_meta
+    gc.collect()
+
+    # 8. Weak references: dropping remaining owners removes their claims cleanly.
+    del eager_md, md, pool, survivor
+    gc.collect()
+    assert not [
+        p
+        for p, _ in claimed_runtime_storages(device_index=0)
+        if p in (ws_addr, ws_addr_new, buf_addr, cross_addr, added_buf_addr, graph_addr, live_addr)
+    ]
+    assert not claims_mod._claimed_owners

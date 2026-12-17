@@ -152,7 +152,6 @@ def _make_runtime(
     cache._lora_config = config
     worker = object.__new__(BaseWorker)
     worker.doing_shutdown = True
-    worker._runtime_model_config = None
     worker._lora_model_config = model_config
     worker._lora_manager = manager
     worker._lora_adapter_identities = {}

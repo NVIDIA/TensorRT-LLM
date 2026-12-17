@@ -7,11 +7,12 @@ import weakref
 from collections import namedtuple
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
-from typing import (TYPE_CHECKING, Any, Callable, Dict, Generic, List, Literal,
-                    NamedTuple, Optional, Protocol, Sequence, Tuple, Type,
-                    TypeVar, Union)
+from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, Generic, List,
+                    Literal, NamedTuple, Optional, Protocol, Sequence, Tuple,
+                    Type, TypeVar, Union)
 
 import torch
+from transformers import configuration_utils
 from typing_extensions import Self
 
 if TYPE_CHECKING:
@@ -36,7 +37,6 @@ from tensorrt_llm.models.modeling_utils import QuantConfig
 from ...memory_buffer_utils import Buffers, get_memory_buffers
 from ...metadata import KVCacheParams
 from ...pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from ...pyexecutor.kv_cache.mamba_cache_manager import BaseMambaCacheManager
 from ...pyexecutor.resource_manager import KVCacheManager
 from ...pyexecutor.trace_log_utils import log_tensor_size
 from ...utils import get_model_extra_attrs
@@ -44,13 +44,14 @@ from .cpp_schema import cpp_field
 from .sparse.params import (SparseBackendForwardArgs, SparseMetadataParams,
                             SparseRuntimeParams)
 
-try:
-    # Transformers v5
-    from transformers.configuration_utils import ALLOWED_ATTENTION_LAYER_TYPES
-except ImportError:
-    # Transformers v4
-    from transformers.configuration_utils import \
-        ALLOWED_LAYER_TYPES as ALLOWED_ATTENTION_LAYER_TYPES
+if hasattr(configuration_utils, "ALLOWED_ATTENTION_LAYER_TYPES"):
+    ALLOWED_ATTENTION_LAYER_TYPES = configuration_utils.ALLOWED_ATTENTION_LAYER_TYPES
+elif hasattr(configuration_utils, "ALLOWED_LAYER_TYPES"):
+    ALLOWED_ATTENTION_LAYER_TYPES = configuration_utils.ALLOWED_LAYER_TYPES
+else:
+    raise ImportError(
+        "Expected ALLOWED_ATTENTION_LAYER_TYPES or ALLOWED_LAYER_TYPES "
+        "in transformers.configuration_utils")
 
 
 @dataclass
@@ -411,9 +412,9 @@ class AttentionMetadata:
 
     def _has_mixed_precision_staging(self) -> bool:
         """Whether this backend runs attention on a staging copy of the mixed-precision layers."""
-        # isinstance guards against mocks and against V1 managers, which have
-        # no mixed-precision layers.
         manager = self.kv_cache_manager
+        if manager is None or isinstance(manager, KVCacheManager):
+            return False
         high_layers = getattr(manager, "mixed_precision_high_layers", None)
         # The cold-page window keeps the history at the high precision and reads
         # the high rows through the page tables instead of a staging copy.
@@ -542,7 +543,8 @@ class AttentionMetadata:
             return
 
         if self.mamba_metadata is None:
-            if isinstance(self.kv_cache_manager, BaseMambaCacheManager):
+            if (self.kv_cache_manager is not None
+                    and self.kv_cache_manager.keeps_recurrent_state):
                 metadata_cls = self.mamba_metadata_cls or getattr(
                     self.kv_cache_manager, "mamba_metadata_cls", None)
                 if metadata_cls is None:
@@ -705,7 +707,19 @@ class AttentionMetadata:
     ) -> None:
         """
         Hook to be called when using helix parallelism.
+
+        Args:
+            helix_position_offsets: Position offsets for helix parallelism with shape (num_tokens,).
+            helix_is_inactive_rank: Whether the current rank is inactive with shape (batch_size,).
+            helix_owned_new_tokens: Per-sequence count of this step's new
+                tokens owned by this rank (speculative verify groups). None on
+                the single-token path, where the boolean flag carries it.
         """
+        if helix_owned_new_tokens is not None:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not consume helix_owned_new_tokens; "
+                "helix speculative decode requires a backend whose "
+                "update_helix_param override handles the owned counts.")
 
     def create_cross_metadata(
         self,
@@ -946,7 +960,12 @@ class RopeParams:
         if not isinstance(head_dim, int):
             head_dim = hidden_size // num_attention_heads
         rope_scaling = getattr(config, 'rope_scaling', None)
-        if rope_scaling is None and normalized_rope_parameters is not None:
+        # In transformers 5.x ``rope_scaling`` is an alias of
+        # ``rope_parameters``, so for a per-layer-type config it is the dict
+        # keyed by layer type. Read the scaling from the selected entry, or the
+        # full-attention scaling (e.g. Gemma 3's linear factor 8) is dropped.
+        if normalized_rope_parameters is not None and (
+                rope_scaling is None or rope_scaling is hf_rope_parameters):
             rope_scaling = normalized_rope_parameters
         rope_params.max_positions = config.max_position_embeddings
         rope_params.theta = get_hf_rope_theta(config, 10000.0)
@@ -1002,8 +1021,9 @@ class RopeParams:
 
         RopeConstParams = namedtuple("RopeConstParams", ["inv_freq", "cos_sin"])
         extra_attrs = get_model_extra_attrs()
-        if extra_attrs is not None:
-            cache = extra_attrs.setdefault("rope_const_params", {})
+        cache = (extra_attrs.setdefault("rope_const_params", {})
+                 if extra_attrs is not None else None)
+        if cache is not None:
             rope_const_params = cache.get((self, interleave), None)
             if rope_const_params is not None and rope_const_params.cos_sin(
             ) is not None:
@@ -1069,7 +1089,7 @@ class RopeParams:
             dtype=torch.float32,
             device='cuda',
         )
-        if extra_attrs is not None:
+        if cache is not None:
             cache[(self, interleave)] = RopeConstParams(
                 weakref.ref(rope_inv_freq)
                 if rope_inv_freq is not None else None,
@@ -1258,6 +1278,8 @@ class AttentionForwardArgs:
             return int(AttentionMaskType.causal)
         if self.attention_mask == PredefinedAttentionMask.FULL:
             return int(AttentionMaskType.padding)
+        if self.attention_mask == CustomAttentionMask.CUSTOM:
+            return int(AttentionMaskType.custom_mask)
         raise ValueError(
             f"Unexpected attention mask type: {self.attention_mask!r}")
 
@@ -1296,7 +1318,7 @@ class AttentionBackend(Generic[TMetadata]):
     """
     Base class for attention backends.
     """
-    Metadata: Type[TMetadata] = AttentionMetadata
+    Metadata: ClassVar[Type[AttentionMetadata]] = AttentionMetadata
 
     def __init__(
         self,
@@ -1359,8 +1381,21 @@ class AttentionBackend(Generic[TMetadata]):
         """
         raise NotImplementedError
 
+    def supports_variable_window(self, metadata: AttentionMetadata) -> bool:
+        """Whether this backend can consume per-context-query inclusive KV bounds.
+
+        This request-time probe must reflect mutable quantization and metadata.
+        Backends with a separate native kernel probe may retain that richer probe.
+        """
+        return False
+
     @classmethod
     def support_fused_rope(cls) -> bool:
+        return False
+
+    def supports_mla_rope_mixing(self) -> bool:
+        """Whether this layer's MLA RoPE kernels mix the RoPE part of Q and K under
+        ``TRTLLM_MLA_ROPE_HADAMARD=1`` (``attention/mla_rope_hadamard.py``)."""
         return False
 
     @classmethod

@@ -287,6 +287,7 @@ class TestDSparkTailResolution:
         args = TorchLlmArgs(
             model="/tmp/dummy_model", skip_tokenizer_init=True, speculative_config=spec
         )
+        assert isinstance(args.speculative_config, DSparkDecodingConfig)
         assert args.speculative_config.context_recompute_tail == expected
 
     def test_an_unreadable_checkpoint_waits_for_the_download(self, tmp_path: Path) -> None:
@@ -383,6 +384,7 @@ class TestDSparkTailResolution:
             speculative_config=spec,
         )
         assert sentinel.exists()
+        assert isinstance(args.speculative_config, DSparkDecodingConfig)
         assert args.speculative_config.context_recompute_tail == 256
 
 

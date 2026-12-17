@@ -72,7 +72,11 @@ from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
 )
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm.visual_gen import SolAttentionConfig
-from tensorrt_llm.visual_gen.args import AttentionConfig, QuantAttentionConfig
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    QuantAttentionConfig,
+    SageQuantAttentionConfig,
+)
 
 _CPU_ONLY = pytest.mark.cpu_only
 _REQUIRES_CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
@@ -935,7 +939,7 @@ def test_sol_and_attention_quantization_compose_only_on_trtllm() -> None:
     """TRTLLM runs SOL with its Sage recipe; CUTEDSL rejects a recipe it accepts on its own."""
 
     with patch("tensorrt_llm.visual_gen.args.get_sm_version", return_value=100):
-        sage = QuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1, v_block_size=1)
+        sage = SageQuantAttentionConfig(qk_dtype="fp8", q_block_size=1, k_block_size=1)
         attention = AttentionConfig(
             backend="TRTLLM",
             quant_attention_config=sage,

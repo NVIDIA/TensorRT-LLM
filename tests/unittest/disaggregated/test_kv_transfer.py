@@ -121,6 +121,9 @@ class KvCacheConfigV2:
     # Mirrors KvCacheConfig.remote_cache_config; read by KVCacheManagerV2.__init__.
     remote_cache_config: Optional[RemoteCacheConfig] = None
     enable_kv_pool_rebalance: bool = False
+    # Stand-in for KvCacheConfig.enable_disagg_completion_reservation, which
+    # KVCacheManagerV2.__init__() reads.
+    enable_disagg_completion_reservation: bool = False
 
 
 _THIS_DIR = Path(__file__).resolve().parent
@@ -158,7 +161,11 @@ def _config_attrs_read_by_manager() -> set:
 def _stub_fields(path: Path) -> set:
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.ClassDef) and node.name == "KvCacheConfigV2":
-            return {stmt.target.id for stmt in node.body if isinstance(stmt, ast.AnnAssign)}
+            return {
+                stmt.target.id
+                for stmt in node.body
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+            }
     raise AssertionError(f"no KvCacheConfigV2 class found in {path}")
 
 
@@ -2325,13 +2332,13 @@ def _helix_kv_write_meta_block_pairs(src_table, dst_table, cp_rank, cp_size, pro
         _unique_rid=1,
         slice_id=0,
     )
-    req_info = SimpleNamespace(
+    req_info = transfer_mod.RecvReqInfo(
+        sender_req_id=task._unique_rid,
         instance_name="gen",
         instance_rank=cp_rank,
-        block_ids_per_layer_groups={0: np.asarray(dst_table, dtype=np.int64)},
-        dst_start_token=None,
+        block_ids_per_layer_groups=[np.asarray(dst_table, dtype=np.int64)],
+        unique_rid=task._unique_rid,
         slice_id=0,
-        kv_result_report_token=b"",
     )
     meta = transfer_mod.Sender._build_kv_write_meta(
         SimpleNamespace(_registrar=registrar), task, req_info
@@ -2421,13 +2428,13 @@ def _helix_ring_write_meta(
         _unique_rid=1,
         slice_id=0,
     )
-    req_info = SimpleNamespace(
+    req_info = transfer_mod.RecvReqInfo(
+        sender_req_id=task._unique_rid,
         instance_name="gen",
         instance_rank=cp_rank,
-        block_ids_per_layer_groups={0: np.asarray(dst_table, dtype=np.int64)},
-        dst_start_token=None,
+        block_ids_per_layer_groups=[np.asarray(dst_table, dtype=np.int64)],
+        unique_rid=task._unique_rid,
         slice_id=0,
-        kv_result_report_token=b"",
     )
     return transfer_mod.Sender._build_kv_write_meta(
         SimpleNamespace(_registrar=registrar), task, req_info
