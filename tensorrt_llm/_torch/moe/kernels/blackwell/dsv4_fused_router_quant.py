@@ -1003,14 +1003,16 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                     for kt in cutlass.range(K_TILES, unroll=1):
                         cute.arch.mbarrier_wait(full_a_mbar + st, ph)
                         cute.arch.mbarrier_wait(full_b_local_mbar + st, ph)
-                        # Acquire the peer's completed TMA writes before the two-CTA MMA.
+                        # Only the peer's shared A/B tiles cross this barrier. Acquire them
+                        # once after the successful cluster wait, before issuing the MMA.
                         while not prims.mbarrier_try_wait_parity(
                             peer_b_ready + st,
                             ph,
                             scope=prims.MBarrierScope.CLUSTER,
-                            order=prims.MemOrder.ACQUIRE,
+                            order=prims.MemOrder.RELAXED,
                         ):
                             pass
+                        prims.fence_sync_restrict(prims.MemOrder.ACQUIRE)
                         for kb in cutlass.range_constexpr(self.BK // mma_inst_k):
                             cute.gemm(
                                 tiled_mma0,
@@ -1043,9 +1045,11 @@ class DSv4FusedRouterGemmQuantRouteV4Kernel:
                         cute.arch.mbarrier_wait(full_a_mbar + st, ph)
                         cute.arch.mbarrier_wait(full_b_local_mbar + st, ph)
                         with cute.arch.elect_one():
-                            # Remote addressing alone does not give the release cluster scope.
+                            # Pair a cluster-scope shared-memory release with the relaxed
+                            # arrival. A full release also drains global stores every K tile.
+                            prims.fence_sync_restrict(prims.MemOrder.RELEASE)
                             cute.arch.mbarrier_arrive(
-                                peer_b_ready + st, 0, scope=nvvm.MemScopeKind.CLUSTER
+                                peer_b_ready + st, 0, relaxed=True, scope=nvvm.MemScopeKind.CLUSTER
                             )
                         st = st + Int32(1)
                         if st == Int32(STAGES):
