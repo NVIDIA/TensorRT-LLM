@@ -658,38 +658,3 @@ def test_context_params_skips_host_sum_for_fused_qkv(
     else:
         host_sum.assert_not_called()
         assert params.key_input is None and params.value_input is None
-
-
-@pytest.mark.cpu_only
-def test_forward_args_and_sparse_runtime_shallow_copy() -> None:
-    import dataclasses
-
-    from tensorrt_llm._torch.attention.backends.sparse.params import SparseRuntimeParams
-
-    sparse_orig = SparseRuntimeParams()
-    sparse_sentinels = {}
-    for index, fld in enumerate(dataclasses.fields(SparseRuntimeParams)):
-        val = f"sparse_val_{index}"
-        setattr(sparse_orig, fld.name, val)
-        sparse_sentinels[fld.name] = val
-
-    sparse_copy = sparse_orig.shallow_copy()
-    assert sparse_copy is not sparse_orig
-    for name, expected in sparse_sentinels.items():
-        assert getattr(sparse_copy, name) == expected
-    sparse_copy.aux_kv_cache_pool_ptr = 12345
-    assert sparse_orig.aux_kv_cache_pool_ptr == sparse_sentinels["aux_kv_cache_pool_ptr"]
-
-    fwd_orig = AttentionForwardArgs()
-    fwd_sentinels = {}
-    for index, fld in enumerate(dataclasses.fields(AttentionForwardArgs)):
-        val = sparse_orig if fld.name == "sparse_runtime_params" else f"fwd_val_{index}"
-        setattr(fwd_orig, fld.name, val)
-        fwd_sentinels[fld.name] = val
-
-    fwd_copy = fwd_orig.shallow_copy()
-    assert fwd_copy is not fwd_orig
-    for name, expected in fwd_sentinels.items():
-        assert getattr(fwd_copy, name) is expected
-    fwd_copy.attention_sinks = None
-    assert fwd_orig.attention_sinks == fwd_sentinels["attention_sinks"]

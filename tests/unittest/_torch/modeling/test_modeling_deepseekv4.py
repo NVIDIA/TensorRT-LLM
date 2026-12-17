@@ -629,8 +629,8 @@ def test_deepseek_v4_attention_forward_injects_attn_sink(monkeypatch):
         == "ok"
     )
     assert "attention_sinks" not in captured
-    assert captured["forward_args"].attention_sinks.data_ptr() == sink.data_ptr()
-    assert forward_args.attention_sinks is None
+    assert captured["forward_args"] is forward_args
+    assert forward_args.attention_sinks.data_ptr() == sink.data_ptr()
 
 
 def test_deepseek_v4_moe_auto_backend_on_blackwell(monkeypatch):

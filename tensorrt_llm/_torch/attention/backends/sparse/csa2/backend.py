@@ -58,11 +58,6 @@ _GEN_FMHA_MIN_ROWS = 1024  # 1K rows per rank
 _GEN_FMHA_COMPRESS_RATIO = 2
 
 
-def _fresh_forward_args(args: AttentionForwardArgs) -> AttentionForwardArgs:
-    """``dataclasses.replace(args)`` without re-running its init."""
-    return args.shallow_copy()
-
-
 @functools.cache
 def _fused_context_supported(device: int) -> bool:
     if not hasattr(torch.ops.trtllm, "csa2_sparse_context"):
@@ -446,10 +441,6 @@ class CSA2TrtllmAttention(TrtllmAttention):
         if args.attention_input_type == AttentionInputType.context_only:
             if args.quant_scale_qkv is not None or args.quant_q_buffer is not None:
                 raise ValueError("CSA2 FP8 context expects unquantized BF16 Q")
-            # The sparse hook derives the live Q/KV scale and resolves an
-            # optional projection epilogue's FP8 Q after parent admission.
-            # A fresh carrier keeps repeated caller args safe, including errors.
-            args = _fresh_forward_args(args)
             if self.runs_fused_context(metadata):
                 return self.forward_fused_context(q, metadata, args)
         return super().forward(q, k, v, metadata, forward_args=args)
