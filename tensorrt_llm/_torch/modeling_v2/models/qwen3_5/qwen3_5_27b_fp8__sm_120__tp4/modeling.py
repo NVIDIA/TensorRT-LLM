@@ -65,6 +65,7 @@ from .ops.ssm.causal_conv1d_fwd import causal_conv1d_fwd
 from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
 from .ops.ssm.gdn_decode import gdn_decode
+from .ops.ssm.gdn_post_conv import gdn_post_conv
 from .ops.ssm.gdn_prefill import gdn_prefill
 from .ops.ssm.gdn_prefill_flashinfer import (
     gdn_prefill_flashinfer,
@@ -248,8 +249,8 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         )
         self._layer_caches: dict | None = None
         self._arange: torch.Tensor | None = None
-        # The GDN prefill op; `finalize_load` fixes it (FlashInfer or Triton) before the first step.
-        self._gdn_prefill = gdn_prefill
+        # The GDN context-row sequence; `finalize_load` fixes it (FlashInfer or Triton) before the first step.
+        self._gdn_context = self._context_triton
         self._gdn_prefill_flashinfer = False
         self._gdn_state_workspace: tuple[torch.Tensor, torch.Tensor] | None = None
 
@@ -346,7 +347,9 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         )
         self._ar_args = allreduce_group_args(self.mapping)
         self._gdn_prefill_flashinfer = use_flashinfer_gdn_prefill()
-        self._gdn_prefill = gdn_prefill_flashinfer if self._gdn_prefill_flashinfer else gdn_prefill
+        self._gdn_context = (
+            self._context_flashinfer if self._gdn_prefill_flashinfer else self._context_triton
+        )
         if self.mapping.tp_rank == 0:
             backend = "FlashInfer" if self._gdn_prefill_flashinfer else "Triton"
             logger.info(f"qwen3_5 fp8 sm120 tp4: GDN prefill backend: {backend}")
@@ -614,34 +617,7 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
                 # A context carrying nothing starts from a zeroed slot.
                 keep = st.hi_p.view(-1, 1, 1, 1)
                 ssm[st.si_p.long()] = torch.where(keep, ssm[st.si_p.long()], 0.0)
-            conv_buf = torch.empty(P, self.conv_dim, dtype=x.dtype, device=x.device)
-            causal_conv1d_fwd(
-                mixed[:P].contiguous().t(),
-                conv_w,
-                None,
-                conv,
-                st.qsl_p,
-                st.si_p,
-                st.hi_p,
-                True,
-                _PAD_SLOT_ID,
-                conv_buf.t(),
-            )
-            c = conv_buf
-            q, k, v = self._split_qkv(c, 1, P)
-            o = self._gdn_prefill(
-                A_log,
-                a[:P].unsqueeze(0),
-                dt_bias,
-                q,
-                k,
-                v,
-                b[:P].unsqueeze(0),
-                ssm,
-                st.si_p,
-                st.qsl_long_p,
-                **st.prefill_kwargs,
-            )
+            o = self._gdn_context(mixed[:P], a[:P], b[:P], conv, conv_w, A_log, dt_bias, ssm, st)
             out[:P] = o[0]
         if st.num_gen_seqs > 0:
             n, t = st.num_gen_seqs, st.gen_rows_per_seq
@@ -672,6 +648,70 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
             self.eps,
         )
         return self._fp8(y.reshape(rows, self.value_dim), f"{p}.out_proj")
+
+    def _context_triton(self, mixed, a, b, conv, conv_w, A_log, dt_bias, ssm, st: _Step):
+        """The context rows on the Triton chunk kernels: conv, then the scan, which gates and normalizes itself."""
+        P = mixed.shape[0]
+        conv_buf = torch.empty(P, self.conv_dim, dtype=mixed.dtype, device=mixed.device)
+        causal_conv1d_fwd(
+            mixed.contiguous().t(),
+            conv_w,
+            None,
+            conv,
+            st.qsl_p,
+            st.si_p,
+            st.hi_p,
+            True,
+            _PAD_SLOT_ID,
+            conv_buf.t(),
+        )
+        q, k, v = self._split_qkv(conv_buf, 1, P)
+        return gdn_prefill(
+            A_log,
+            a.unsqueeze(0),
+            dt_bias,
+            q,
+            k,
+            v,
+            b.unsqueeze(0),
+            ssm,
+            st.si_p,
+            st.qsl_long_p,
+            **st.prefill_kwargs,
+        )
+
+    def _context_flashinfer(self, mixed, a, b, conv, conv_w, A_log, dt_bias, ssm, st: _Step):
+        """The context rows on FlashInfer, as Modeling V1 runs them: the conv reads the strided projection and writes
+        token-major, one launch splits the output and prepares q, k, alpha and beta, then the scan."""
+        conv_buf = torch.empty(
+            mixed.shape[0], self.conv_dim, dtype=mixed.dtype, device=mixed.device
+        )
+        causal_conv1d_fwd(
+            mixed.t(),
+            conv_w,
+            None,
+            conv,
+            st.qsl_p,
+            st.si_p,
+            st.hi_p,
+            True,
+            _PAD_SLOT_ID,
+            conv_buf.t(),
+        )
+        q, k, v, alpha, beta = gdn_post_conv(
+            conv_buf.t(),
+            a,
+            b,
+            A_log,
+            dt_bias,
+            self.num_k_heads,
+            self.head_k_dim,
+            self.num_v_heads,
+            self.head_v_dim,
+        )
+        return gdn_prefill_flashinfer(
+            q, k, v, alpha, beta, ssm, st.si_p, st.qsl_long_p, **st.prefill_kwargs
+        )
 
     def _gdn_verify(self, i: int, mq, a, b, conv, ssm, conv_w, A_log, dt_bias, st: _Step):
         """MTP verify rows (`t = draft_len + 1` per request): the conv over all rows with the per-row

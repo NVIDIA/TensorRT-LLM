@@ -12,6 +12,9 @@ import torch
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4 import (
     runtime_options as ro,
 )
+from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.gdn_post_conv import (  # noqa: E501
+    gdn_post_conv,
+)
 from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4.ops.ssm.gdn_prefill import (
     gdn_prefill,
 )
@@ -103,6 +106,84 @@ def test_cells_cover_the_triton_cells_and_the_groups():
     )
 
 
+def _context_stub(monkeypatch):
+    """The target's two context-row sequences over stub ops that record their calls."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modeling_v2.models.qwen3_5.qwen3_5_27b_fp8__sm_120__tp4 import modeling
+
+    calls = []
+
+    def fake(name, result=None):
+        def run(*args, **kwargs):
+            calls.append((name, args, kwargs))
+            return result
+
+        return run
+
+    conv_dim = 640
+    monkeypatch.setattr(modeling, "causal_conv1d_fwd", fake("conv"))
+    monkeypatch.setattr(
+        modeling, "gdn_post_conv", fake("post_conv", ("q", "k", "v", "alpha", "beta"))
+    )
+    monkeypatch.setattr(modeling, "gdn_prefill_flashinfer", fake("fi_scan", "fi_out"))
+    monkeypatch.setattr(modeling, "gdn_prefill", fake("triton_scan", "tr_out"))
+    stub = SimpleNamespace(
+        conv_dim=conv_dim,
+        num_k_heads=4,
+        head_k_dim=128,
+        num_v_heads=12,
+        head_v_dim=128,
+        key_dim=512,
+        value_dim=1536,
+    )
+    stub._split_qkv = lambda c, n, t: ("q", "k", "v")
+    step = SimpleNamespace(
+        qsl_p="qsl",
+        si_p="si",
+        hi_p="hi",
+        qsl_long_p="qsl_long",
+        prefill_kwargs={"state_workspace": "ws"},
+    )
+    proj = torch.zeros(9, conv_dim + 32, dtype=torch.bfloat16)
+    mixed = proj[:, :conv_dim]  # a row-strided slice of the projection, as in the model
+    a, b = torch.zeros(9, 12), torch.zeros(9, 12)
+    return modeling, calls, stub, step, mixed, a, b
+
+
+@pytest.mark.cpu_only
+def test_flashinfer_context_sequence_reads_the_strided_projection_and_fuses_the_post_conv(
+    monkeypatch,
+):
+    modeling, calls, stub, step, mixed, a, b = _context_stub(monkeypatch)
+    out = modeling.Qwen3527BTp4ModelingV2._context_flashinfer(
+        stub, mixed, a, b, "conv", "conv_w", "A_log", "dt_bias", "ssm", step
+    )
+    assert out == "fi_out"
+    assert [c[0] for c in calls] == ["conv", "post_conv", "fi_scan"]
+    x_t = calls[0][1][0]
+    assert x_t.data_ptr() == mixed.t().data_ptr() and x_t.stride() == mixed.t().stride()  # no copy
+    assert not x_t.is_contiguous()
+    conv_out_t = calls[1][1][0]
+    assert tuple(conv_out_t.shape) == (stub.conv_dim, 9) and conv_out_t.stride(0) == 1
+    assert calls[1][1][1] is a and calls[1][1][2] is b  # the raw gate inputs, no unsqueeze or copy
+    assert calls[2][1][:5] == ("q", "k", "v", "alpha", "beta")
+    assert calls[2][2] == {"state_workspace": "ws"}
+
+
+@pytest.mark.cpu_only
+def test_triton_context_sequence_is_unchanged(monkeypatch):
+    modeling, calls, stub, step, mixed, a, b = _context_stub(monkeypatch)
+    out = modeling.Qwen3527BTp4ModelingV2._context_triton(
+        stub, mixed, a, b, "conv", "conv_w", "A_log", "dt_bias", "ssm", step
+    )
+    assert out == "tr_out"
+    assert [c[0] for c in calls] == ["conv", "triton_scan"]
+    assert calls[0][1][0].is_contiguous() is False  # the transpose of the contiguous copy
+    assert calls[0][1][0].t().is_contiguous()
+    assert calls[1][1][1].shape == (1, 9, 12)  # a with the batch dimension, as before
+
+
 # ------------------------------------------------------------------ GPU ---
 
 
@@ -122,19 +203,20 @@ gpu = pytest.mark.skipif(not _gpu_ready(), reason="needs sm_120 and FlashInfer")
 
 
 def _make(seed, total, h, hv, k, v, prior):
+    """Random conv output (token-major ``[T, 2 * H * K + HV * V]``, the channel-last view is what the ops read),
+    raw gate inputs and a state pool."""
     g = torch.Generator(device=DEV).manual_seed(seed)
 
     def rnd(*s, scale=1.0, dtype=torch.bfloat16):
         return (torch.randn(*s, generator=g, device=DEV) * scale).to(dtype)
 
     d = dict(
-        q=rnd(1, total, h, k),
-        k=rnd(1, total, h, k),
-        v=rnd(1, total, hv, v),
-        a=rnd(1, total, hv),
-        b=rnd(1, total, hv),
+        conv=rnd(total, 2 * h * k + hv * v),
+        a=rnd(total, hv),
+        b=rnd(total, hv),
         A_log=(torch.rand(hv, generator=g, device=DEV) * 2).float().log(),
         dt_bias=rnd(hv, scale=0.5, dtype=torch.float32),
+        dims=(h, k, hv, v),
     )
     d["pool"] = (
         rnd(SLOTS, hv, v, k, scale=0.05, dtype=torch.float32)
@@ -144,26 +226,48 @@ def _make(seed, total, h, hv, k, v, prior):
     return d
 
 
+def _prepared(d):
+    """What the model feeds the FlashInfer op: the outputs of `gdn_post_conv` over the conv output."""
+    h, k, hv, v = d["dims"]
+    return gdn_post_conv(d["conv"].t(), d["a"], d["b"], d["A_log"], d["dt_bias"], h, k, hv, v)
+
+
+def _raw(d):
+    """What the Triton op takes: the un-normalized q, k, v and the raw gate inputs, batch dimension 1."""
+    h, k, hv, v = d["dims"]
+    kd = h * k
+    q, kk, vv = d["conv"][:, :kd], d["conv"][:, kd : 2 * kd], d["conv"][:, 2 * kd :]
+    return (
+        d["A_log"],
+        d["a"].unsqueeze(0),
+        d["dt_bias"],
+        q.reshape(1, -1, h, k),
+        kk.reshape(1, -1, h, k),
+        vv.reshape(1, -1, hv, v),
+        d["b"].unsqueeze(0),
+    )
+
+
 def _inputs(cell):
     s = cell.spec
     seqlens = s["seqlens"]
     d = _make(2, sum(seqlens), s["h"], s["hv"], s["k"], s["v"], bool(s.get("prior")))
     cu = torch.tensor([0, *torch.tensor(seqlens).cumsum(0).tolist()], dtype=torch.int64, device=DEV)
     idx = torch.randperm(SLOTS, device=DEV)[: len(seqlens)].to(torch.int32)
-    args = (d["A_log"], d["a"], d["dt_bias"], d["q"], d["k"], d["v"], d["b"])
     kwargs = {}
     if "workspace" in s:
         kwargs["state_workspace"] = make_state_workspace(
             (s["hv"], s["v"], s["k"]), torch.device(DEV), s["workspace"]
         )
         kwargs["cu_seqlens_cpu"] = cu.cpu()
-    return d, args, idx, cu, kwargs
+    return d, idx, cu, kwargs
 
 
 @gpu
 @pytest.mark.parametrize("cell", gdn_prefill_flashinfer.CELLS, ids=lambda c: c.why)
 def test_flashinfer_prefill_matches_reference(cell):
-    d, args, idx, cu, kwargs = _inputs(cell)
+    d, idx, cu, kwargs = _inputs(cell)
+    args = _prepared(d)
     gdn_prefill_flashinfer.is_valid(*args, d["pool"], idx, cu, **kwargs)
     want_o, want_pool = gdn_prefill_flashinfer.reference(*args, d["pool"], idx, cu)
     pool = d["pool"].clone()
@@ -174,22 +278,22 @@ def test_flashinfer_prefill_matches_reference(cell):
 
 @gpu
 @pytest.mark.parametrize("cell", gdn_prefill_flashinfer.CELLS, ids=lambda c: c.why)
-def test_flashinfer_prefill_agrees_with_triton_prefill(cell):
-    """The two backends read the same operands and keep the same pool: they differ only in rounding."""
-    d, args, idx, cu, kwargs = _inputs(cell)
+def test_flashinfer_chain_agrees_with_triton_prefill(cell):
+    """The model's FlashInfer sequence (post-conv op, then the scan) and the Triton scan over the same conv output
+    differ only in rounding: same band as the cells above."""
+    d, idx, cu, kwargs = _inputs(cell)
     pool_fi, pool_tr = d["pool"].clone(), d["pool"].clone()
-    o_fi = gdn_prefill_flashinfer(*args, pool_fi, idx, cu, **kwargs)
-    o_tr = gdn_prefill(*args, pool_tr, idx, cu)
+    o_fi = gdn_prefill_flashinfer(*_prepared(d), pool_fi, idx, cu, **kwargs)
+    o_tr = gdn_prefill(*_raw(d), pool_tr, idx, cu)
     torch.testing.assert_close(o_fi.float(), o_tr.float(), rtol=3e-2, atol=3e-2)
     torch.testing.assert_close(pool_fi, pool_tr, rtol=2e-2, atol=2e-2)
 
 
 @gpu
 def test_flashinfer_prefill_leaves_other_slots_alone():
-    cell = gdn_prefill_flashinfer.CELLS[1]
-    d, args, idx, cu, _ = _inputs(cell)
+    d, idx, cu, _ = _inputs(gdn_prefill_flashinfer.CELLS[1])
     pool = d["pool"].clone()
-    gdn_prefill_flashinfer(*args, pool, idx, cu)
+    gdn_prefill_flashinfer(*_prepared(d), pool, idx, cu)
     untouched = torch.ones(SLOTS, dtype=torch.bool, device=DEV)
     untouched[idx.long()] = False
     assert torch.equal(pool[untouched], d["pool"][untouched])
@@ -197,8 +301,8 @@ def test_flashinfer_prefill_leaves_other_slots_alone():
 
 @gpu
 def test_groups_give_the_same_result_as_one_batch():
-    cell = gdn_prefill_flashinfer.CELLS[-1]
-    d, args, idx, cu, kwargs = _inputs(cell)
+    d, idx, cu, kwargs = _inputs(gdn_prefill_flashinfer.CELLS[-1])
+    args = _prepared(d)
     grouped, whole = d["pool"].clone(), d["pool"].clone()
     o_grouped = gdn_prefill_flashinfer(*args, grouped, idx, cu, **kwargs)
     o_whole = gdn_prefill_flashinfer(*args, whole, idx, cu)
