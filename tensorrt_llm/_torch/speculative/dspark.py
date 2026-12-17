@@ -1690,8 +1690,9 @@ class DSv4DSparkWorker(DSparkConfidenceMixin, SpecWorkerBase):
     ):
         """The base class's result, in one launch (``dspark_next_new_tokens``) for drafts one warp
         covers."""
-        if self._spec_tail is not None:
-            tail_tokens = self._spec_tail.prepare_next_new_tokens(
+        spec_tail = getattr(self, "_spec_tail", None)
+        if spec_tail is not None:
+            tail_tokens = spec_tail.prepare_next_new_tokens(
                 self,
                 accepted_tokens,
                 next_draft_tokens,

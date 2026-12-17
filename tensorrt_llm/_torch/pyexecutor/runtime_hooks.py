@@ -642,13 +642,14 @@ class RuntimeHooks:
     spec_slot_ids_changed_only: bool = False
     # The KV cache estimation pass builds its probe managers (target and draft) with no host tier (host_cache_size
     # 0) instead of the automatic one, whose host memory stays resident after the probe; the final managers keep
-    # the configured tiers. Read by the KV cache creator.
+    # the configured tiers. Passed to the KV cache creator by the executor creator.
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_estimation_without_host_tier: the estimation probes' tier
     # layout; the probes are built by the KV cache creator before the model serves.
     kv_estimation_without_host_tier: bool = False
     # Largest GPU physical piece, in MiB (a power of two from 2 to 512), the KV cache manager V2 maps its GPU tier in;
     # the piece grows with the quota up to it. Fewer, larger mappings for a large pool. None keeps the native default
-    # (32 MiB). Set process-wide by the KV cache creator before any sizing (set_gpu_phys_piece_max_mib).
+    # (32 MiB). Set process-wide by the executor creator, for every model, before any sizing
+    # (set_gpu_phys_piece_max_mib).
     # MV2-EXCEPTION(modelcore): engine KV cache manager - kv_gpu_phys_piece_max_mib: the GPU tier's mapping unit; set
     # before any pool is sized.
     kv_gpu_phys_piece_max_mib: Optional[int] = None

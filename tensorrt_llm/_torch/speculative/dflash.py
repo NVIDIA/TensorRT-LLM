@@ -2744,7 +2744,8 @@ class DFlashWorker(SpecWorkerBase):
     def _apply_kv_rewind_after_draft(self, attn_metadata, spec_metadata):
         """Apply the deferred kv_lens rewind after the draft forward."""
         self._kv_rewind_pending = False
-        if self._spec_tail is not None and self._spec_tail.apply_kv_rewind_after_draft(
+        spec_tail = getattr(self, "_spec_tail", None)
+        if spec_tail is not None and spec_tail.apply_kv_rewind_after_draft(
             self, attn_metadata, spec_metadata
         ):
             return
@@ -2825,7 +2826,7 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_base_host[slot] = value
 
         pinned = prefer_pinned()
-        if self._batch_slot_writes:
+        if getattr(self, "_batch_slot_writes", False):
             # Per buffer its slot ids then its values, in one int64 upload.
             words = []
             spans = []
