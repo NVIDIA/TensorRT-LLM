@@ -419,6 +419,11 @@ def test_connector_transport():
     assert store_bytes == 210 * GIB
     assert (egm.protocol, egm.device_name, egm.global_segment_size) == ("nvlink", "", 0)
     assert not egm.stage_through_host and egm.local_buffer_size == config.local_buffer_size
+    # The donor's clients carry no tenant, so a tenant-scoped segment is refused.
+    with pytest.raises(ValueError, match="tenant_id"):
+        connector_config(tenant_id="team-a").with_store_transport(
+            0, environ={shd.STORE_EGM_ENV: "1"}
+        )
 
 
 def test_ranks_must_agree_on_the_transport(monkeypatch):
@@ -429,8 +434,10 @@ def test_ranks_must_agree_on_the_transport(monkeypatch):
 
         def __init__(self, answers):
             self.answers = list(answers)
+            self.sent = []
 
         def allgather(self, obj):
+            self.sent.append(obj)
             return [obj, *self.answers.pop(0)[1:]]
 
     monkeypatch.setattr(creator, "start_store_host_donor", lambda config, **kw: "donor")
@@ -444,6 +451,14 @@ def test_ranks_must_agree_on_the_transport(monkeypatch):
     mixed = Dist([[None, (host, None, False, False)], [None, None]])
     with pytest.raises(ValueError, match=f"{shd.STORE_EGM_ENV} differs across ranks"):
         creator._start_store_host_donor(fixed, mixed, 0)
+    # An unreadable switch fails inside the vote, not as EGM off.
+    monkeypatch.setenv(shd.STORE_EGM_ENV, "egm")
+    invalid = Dist([[None, (host, None, False, False)], [None, None]])
+    with pytest.raises(ValueError, match="must be 1/on or 0/off"):
+        creator._start_store_host_donor(fixed, invalid, 0)
+    # The rank still voted, and its failure reached the peers.
+    assert invalid.answers == [] and "must be 1/on or 0/off" in str(invalid.sent[1])
+    monkeypatch.setenv(shd.STORE_EGM_ENV, "1")
     monkeypatch.setenv(shd.DISABLE_ENV, "1")
     with pytest.raises(ValueError, match="without memory"):
         creator._start_store_host_donor(fixed, Dist([[None, (host, None, True, True)]]), 0)

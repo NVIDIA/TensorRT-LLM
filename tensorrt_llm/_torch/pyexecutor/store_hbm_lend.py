@@ -63,6 +63,7 @@ class CudaBuffer:
 
         self._cudart, self._device = cudart, device
         (error,) = cudart.cudaSetDevice(device)
+        pointer = 0
         if error == cudart.cudaError_t.cudaSuccess:
             error, pointer = cudart.cudaMalloc(size)
         if error != cudart.cudaError_t.cudaSuccess:

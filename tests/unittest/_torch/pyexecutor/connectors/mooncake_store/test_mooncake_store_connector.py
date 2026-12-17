@@ -3424,6 +3424,8 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
+        #: The `record_stats` of each query, in order.
+        self.recorded = []
         #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
@@ -3433,6 +3435,7 @@ class FakeWorker:
 
     def count_prefix_hit(self, block_hashes, record_stats=True):
         self.queries.append(list(block_hashes))
+        self.recorded.append(record_stats)
         return min(self.hit_blocks, len(block_hashes))
 
     def take_submitted_saves(self):
@@ -4539,6 +4542,9 @@ def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config,
     offered, _ = looked_up.get_num_new_matched_tokens(make_request(1, tokens), local)
     assert probed.probe_num_matched_tokens(make_request(1, tokens), local) == offered > 0
     assert probed._worker.queries == looked_up._worker.queries
+    # The probe leaves the hit statistics alone; the lookup counts its hit.
+    assert set(probed._worker.recorded) == {False}
+    assert set(looked_up._worker.recorded) == {True}
     assert probed._requests == {}
 
 
@@ -5734,7 +5740,7 @@ def test_store_transport_must_agree_across_ranks(monkeypatch):
     monkeypatch.setattr(
         worker_module, "mpi_allgather", lambda answer: [("rdma", None), (None, "half-switched")]
     )
-    with pytest.raises(ValueError, match="rank 1: half-switched"):
+    with pytest.raises(RuntimeError, match="rank 1: half-switched"):
         worker_module._agreed_store_transport(resolve("rdma"), 0, 2)
     # The failing rank itself still joins before it raises (an environment
     # latch refusal is a RuntimeError).
@@ -5750,7 +5756,14 @@ def test_store_transport_must_agree_across_ranks(monkeypatch):
         worker_module._agreed_store_transport(
             SimpleNamespace(with_store_transport=latch_refused), 0, 2
         )
-    assert gathered == [(None, "latched")]
+    assert gathered == [(None, "RuntimeError: latched")]
+    # Segment adoption reports through the same exchange, so a rank whose donor
+    # cannot provide its segment fails the healthy ranks too.
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: [answer, (None, "MemoryError: no room")]
+    )
+    with pytest.raises(RuntimeError, match="EGM store setup failed on other ranks"):
+        worker_module._exchange_startup_outcome(2, None, None, "EGM store setup")
 
 
 @contextlib.contextmanager
@@ -5774,6 +5787,28 @@ def _load_parked(worker, request_id, hashes):
     wait_async_idle(worker)
     _saving, finished = worker.get_finished([], [request_id])
     return finished
+
+
+def test_worker_over_egm_shares_a_failed_setup_before_raising(
+    store_config, fake_store, monkeypatch, egm_env
+):
+    # A rank whose node budget refuses the segment still joins the setup
+    # exchange, so the ranks that passed fail with it instead of waiting.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+
+    def refuse(config, **_kw):
+        raise ValueError("node cannot afford the segment")
+
+    monkeypatch.setattr(worker_module, "validate_node_budget", refuse)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+    with pytest.raises(ValueError, match="cannot afford"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, "ValueError: node cannot afford the segment")
 
 
 def test_worker_over_egm_moves_its_segment_to_the_donor(
@@ -5853,18 +5888,29 @@ def test_egm_fanout_retires_every_range_before_raising(
         _put_pages(worker, fake_store, hashes)
         broken_key = worker._namespaces[0].key(hashes[0])
 
+        failed, release = threading.Event(), threading.Event()
+
         def get(keys, addresses, sizes, *grouped):
             calls.append(list(keys))
             if broken_key in keys:
+                failed.set()
                 raise RuntimeError("transport lost")
+            # The healthy range still writes its pages after its sibling failed.
+            assert release.wait(10)
             return [sum(size) for size in sizes]
 
         fake_store.batch_get_into_multi_buffers = get
-        queue_async(
-            worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
-        )
+        try:
+            queue_async(
+                worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
+            )
+            assert failed.wait(10)
+            time.sleep(0.05)  # give the failed range time to retire
+            # Its sibling still owns pages, so neither the error nor the request surfaces.
+            assert 7 not in worker.get_finished([], [7])[1]
+        finally:
+            release.set()
         wait_async_idle(worker)
-        # Both ranges were issued and returned before the error surfaced.
         assert sorted(len(keys) for keys in calls) == [2, 2]
         with pytest.raises(RuntimeError, match="background load failed"):
             worker.get_finished([], [7])

@@ -346,29 +346,22 @@ def _store_statuses(count: int, call, *args) -> List[Optional[int]]:
     ]
 
 
-def _agreed_store_transport(
-    config: MooncakeStoreConnectorConfig, rank: int, world_size: int
-) -> Tuple[MooncakeStoreConnectorConfig, int]:
-    """`MooncakeStoreConnectorConfig.with_store_transport`, agreed by every rank.
+def _exchange_startup_outcome(
+    world_size: int, value: Any, error: Optional[BaseException], step: str
+) -> List[Any]:
+    """Exchange one startup step's outcome with every rank, then raise any failure.
 
-    Ranks that speak different protocols to one pool place pages where their
-    peers cannot read them, and a rank that fails alone would leave its peers in
-    the next startup collective. Every rank resolves, then all exchange their
-    protocol or error before any of them raises.
+    A rank that fails a step alone would leave its peers in the next startup
+    collective, so every rank joins this exchange before any of them raises.
+
+    Returns:
+        Every rank's value, in rank order.
     """
-    resolved, error = None, None
-    try:
-        resolved = config.with_store_transport(rank)
-    except (ValueError, RuntimeError) as exc:
-        error = exc
     if world_size <= 1:
         if error is not None:
             raise error
-        return resolved
-    answer = (
-        None if error is not None else resolved[0].protocol,
-        None if error is None else str(error),
-    )
+        return [value]
+    answer = (value, None if error is None else f"{type(error).__name__}: {error}")
     answers = mpi_allgather(answer)
     if not isinstance(answers, list):
         # A build without multi-device support gathers nothing.
@@ -377,11 +370,30 @@ def _agreed_store_transport(
         raise error
     failed = [f"rank {peer}: {message}" for peer, (_, message) in enumerate(answers) if message]
     if failed:
-        raise ValueError("Mooncake store transport failed on other ranks: " + "; ".join(failed))
-    protocols = sorted({protocol for protocol, _ in answers})
-    if len(protocols) > 1:
+        raise RuntimeError(f"Mooncake store {step} failed on other ranks: " + "; ".join(failed))
+    return [peer_value for peer_value, _ in answers]
+
+
+def _agreed_store_transport(
+    config: MooncakeStoreConnectorConfig, rank: int, world_size: int
+) -> Tuple[MooncakeStoreConnectorConfig, int]:
+    """`MooncakeStoreConnectorConfig.with_store_transport`, agreed by every rank.
+
+    Ranks that speak different protocols to one pool place pages where their
+    peers cannot read them.
+    """
+    resolved, error = None, None
+    try:
+        resolved = config.with_store_transport(rank)
+    except (ValueError, RuntimeError) as exc:
+        error = exc
+    protocols = _exchange_startup_outcome(
+        world_size, None if resolved is None else resolved[0].protocol, error, "transport"
+    )
+    if len(set(protocols)) > 1:
         raise ValueError(
-            f"Mooncake store ranks disagree on the store protocol ({', '.join(protocols)}); "
+            f"Mooncake store ranks disagree on the store protocol "
+            f"({', '.join(sorted(set(protocols)))}); "
             "set TLLM_MOONCAKE_STORE_EGM the same on every rank"
         )
     return resolved
@@ -889,44 +901,61 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         host_tier_bytes = (
             llm_args.kv_cache_config.host_cache_size if self.accepts_cache_tiers_below_gpu else None
         )
-        self._node_available_bytes = validate_node_budget(
-            dataclasses.replace(self._config, global_segment_size=store_bytes),
-            may_encode_pages=may_encode_pages,
-            chain_bytes_per_rank=self._chain_ring_bytes,
-            host_tier_bytes_per_rank=host_tier_bytes or 0,
-        )
-
-        # Every role selects, since the first client in the process fixes the
-        # path for all of them.
-        if select_registration_path(
-            self._config.protocol,
-            registers_device_memory=not (
-                self._config.capacity_only or self._config.stage_through_host or may_encode_pages
-            ),
-        ):
-            logger.warning(
-                "mooncake-store: no peer-memory module is loaded and every visible "
-                f"device supports dma-buf, so {PEERMEM_ENV}=0 is set to register the "
-                "KV pools through dma-buf. Set it explicitly to choose otherwise."
+        # Under EGM every rank joins one exchange after adoption, so a rank that
+        # fails anywhere from here up to its adoption fails every rank instead
+        # of leaving the others in the exchange.
+        egm = self._config.protocol == EGM_PROTOCOL
+        setup_error: Optional[BaseException] = None
+        try:
+            self._node_available_bytes = validate_node_budget(
+                dataclasses.replace(self._config, global_segment_size=store_bytes),
+                may_encode_pages=may_encode_pages,
+                chain_bytes_per_rank=self._chain_ring_bytes,
+                host_tier_bytes_per_rank=host_tier_bytes or 0,
             )
 
-        # Write options exist only for a role that writes, so consumer and
-        # capacity roles build nothing and need no particular binding.
-        saves = self._config.role.saves
-        self._soft_pin_ttl_ms = self._config.soft_pin_ttl_ms if saves else None
-        self._group_blocks = self._config.group_blocks and saves
-        # Shared by every put; None keeps the store's defaults. Grouped puts
-        # need one group per key and build their own per call, and building a
-        # probe here proves the binding supports them before a segment is
-        # mounted.
-        self._put_config = _replicate_config(
-            self._soft_pin_ttl_ms, ["probe"] if self._group_blocks else None
-        )
+            # Every role selects, since the first client in the process fixes the
+            # path for all of them.
+            if select_registration_path(
+                self._config.protocol,
+                registers_device_memory=not (
+                    self._config.capacity_only
+                    or self._config.stage_through_host
+                    or may_encode_pages
+                ),
+            ):
+                logger.warning(
+                    "mooncake-store: no peer-memory module is loaded and every visible "
+                    f"device supports dma-buf, so {PEERMEM_ENV}=0 is set to register the "
+                    "KV pools through dma-buf. Set it explicitly to choose otherwise."
+                )
 
-        if self._config.protocol == EGM_PROTOCOL and store_bytes > 0:
-            store_bytes = adopt_store_segment(
-                store_bytes, self._config.master_server_address, self._config.metadata_server
+            # Write options exist only for a role that writes, so consumer and
+            # capacity roles build nothing and need no particular binding.
+            saves = self._config.role.saves
+            self._soft_pin_ttl_ms = self._config.soft_pin_ttl_ms if saves else None
+            self._group_blocks = self._config.group_blocks and saves
+            # Shared by every put; None keeps the store's defaults. Grouped puts
+            # need one group per key and build their own per call, and building a
+            # probe here proves the binding supports them before a segment is
+            # mounted.
+            self._put_config = _replicate_config(
+                self._soft_pin_ttl_ms, ["probe"] if self._group_blocks else None
             )
+
+            if egm and store_bytes > 0:
+                store_bytes = adopt_store_segment(
+                    store_bytes,
+                    self._config.master_server_address,
+                    self._config.metadata_server,
+                )
+        except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
+            if not egm:
+                raise
+            setup_error = exc
+        if egm:
+            _exchange_startup_outcome(self._world_size, None, setup_error, "EGM store setup")
+
         self._store, self._segment_host = _open_store(self._config)
         try:
             record_segment(

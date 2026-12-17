@@ -24,6 +24,7 @@ from test_kv_connector_v2_prefix import FakeKvCache, FakeRequest, make_manager
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import KvCacheConnectorManager
 from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm.llmapi.llm_args import ContextChunkingPolicy
 
 pytestmark = pytest.mark.cpu_only
 
@@ -36,9 +37,13 @@ UNIT = 64
 # ---- scheduler ----
 
 
-def _scheduler(parks, can_park=True):
+def _scheduler(
+    parks, can_park=True, max_num_tokens=STEP, ctx_chunk_config=(None, UNIT), **manager_fields
+):
     """A scheduler whose manager parks the requests in ``parks`` on their first query."""
     mgr = make_kv_cache_manager(tokens_per_block=UNIT)
+    for name, value in manager_fields.items():
+        setattr(mgr, name, value)
     mgr.can_park_for_connector_load.return_value = can_park
     queried = set()
 
@@ -53,7 +58,7 @@ def _scheduler(parks, can_park=True):
 
     mgr.park_for_async_connector_load.side_effect = park
     sched = make_scheduler(
-        mgr, max_batch_size=2, max_num_tokens=STEP, ctx_chunk_config=(None, UNIT)
+        mgr, max_batch_size=2, max_num_tokens=max_num_tokens, ctx_chunk_config=ctx_chunk_config
     )
     return mgr, sched
 
@@ -81,6 +86,37 @@ def test_scheduler_never_parks_unless_the_manager_allows_it(can_park):
     out = sched.schedule_request([make_ctx_request(0, 900), make_ctx_request(1, 600)], set())
     assert ids(out.context_requests) == [0, 1]
     mgr.park_for_async_connector_load.assert_not_called()
+
+
+def test_parked_request_returns_its_snapshot_row():
+    # One in-forward snapshot row: the parked request gives it back to the next one.
+    _, sched = _scheduler(
+        parks={0},
+        max_num_tokens=8 * STEP,
+        ctx_chunk_config=(ContextChunkingPolicy.FORCE_CHUNK, 256),
+        inforward_snapshot_rows=1,
+        inforward_snapshot_max_tail=512,
+        inforward_snapshot_min_main=1,
+    )
+    parked, runs = make_ctx_request(0, 4400), make_ctx_request(1, 4400)
+    for req in (parked, runs):
+        req.expect_snapshot_points = [4096]
+        req.py_mamba_inforward_snapshot_point = None
+    out = sched.schedule_request([parked, runs], set())
+    assert ids(out.context_requests) == [1]
+    assert parked.py_mamba_inforward_snapshot_point is None
+    assert runs.py_mamba_inforward_snapshot_point == 4096
+
+
+@pytest.mark.parametrize("excluded", ["cross_kv_cache_manager", "peft_cache_manager", "helix"])
+def test_early_admission_stays_off_beside_an_excluded_feature(excluded):
+    _, sched = _scheduler(parks={0})
+    assert sched._resolve_early_admission()
+    if excluded == "helix":
+        sched.has_cp_helix = True
+    else:
+        setattr(sched, excluded, MagicMock())
+    assert not sched._resolve_early_admission()
 
 
 def test_a_pass_that_only_parks_is_not_a_stall():
@@ -117,8 +153,9 @@ def _admitted(connector):
     """A first chunk the scheduler has just given one chunk of pages."""
     manager = make_manager(connector)
     req = FakeRequest(request_id=0, prompt_len=PROMPT)
-    req.is_dummy_request = False
-    req.state = LlmRequestState.CONTEXT_INIT
+    # The fields a scheduled request carries beyond the chunk arithmetic.
+    setattr(req, "is_dummy_request", False)
+    setattr(req, "state", LlmRequestState.CONTEXT_INIT)
     req.context_chunk_size = CHUNK
     manager.kv_cache_map[0] = FakeKvCache(committed=0, capacity=CHUNK)
     return manager, req

@@ -510,6 +510,11 @@ class MooncakeStoreConnectorConfig:
                     "with mixed protocols places pages where readers cannot reach them"
                 )
             return self, self.global_segment_size
+        if self.tenant_id:
+            raise ValueError(
+                f"{STORE_EGM_ENV}=1 serves the pool from store host donor clients, "
+                "which carry no tenant_id; drop tenant_id"
+            )
         latched = latch_egm_environment(None if environ is None else dict(environ))
         overrides = {
             "protocol": EGM_PROTOCOL,

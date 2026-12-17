@@ -151,6 +151,16 @@ def test_a_release_without_mount_buffer_lends_nothing(logs):
     assert "mount_buffer" in record["reason"]
 
 
+def test_the_protocol_picks_the_buffer_kind(monkeypatch):
+    # nvlink needs a FABRIC allocation; rdma registers a plain device allocation.
+    built = []
+    for name in ("FabricBuffer", "CudaBuffer"):
+        monkeypatch.setattr(lend_mod, name, lambda size, device, name=name: built.append(name))
+    lend_mod._default_allocate(GIB, 0, "nvlink")
+    lend_mod._default_allocate(GIB, 0, "rdma")
+    assert built == ["FabricBuffer", "CudaBuffer"]
+
+
 def test_failures_take_nothing_or_release_what_they_took():
     journal = []
     with pytest.raises(RuntimeError, match="free_gpu_memory_fraction"):
