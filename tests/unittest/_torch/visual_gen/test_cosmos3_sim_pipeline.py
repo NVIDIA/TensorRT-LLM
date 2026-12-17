@@ -1841,8 +1841,9 @@ def _chunk_pipe():
     pipe._profiler = SimpleNamespace(enabled=False)
     pipe._is_warmup = False
     pipe.denoise_progress = []
-    pipe._tf = Mock()
-    pipe._tf.forward_causal.side_effect = lambda x, t, **kw: SimpleNamespace(
+    # Read through the real ``_tf`` property.
+    pipe.transformer = Mock()
+    pipe.transformer.forward_causal.side_effect = lambda x, t, **kw: SimpleNamespace(
         video=torch.ones_like(x)
     )
     return pipe
