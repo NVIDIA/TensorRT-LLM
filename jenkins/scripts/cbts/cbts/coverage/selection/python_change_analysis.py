@@ -118,57 +118,27 @@ def qualnames_for_lines(source: str, lines: set[int]) -> tuple[set[str], bool]:
     return {_attribute(ln, scopes) for ln in lines}, True
 
 
-def execution_qualnames(source: str) -> tuple[set[str], set[str]]:
-    """Identify import-time bodies and kernels that may run without a Python frame.
-
-    Args:
-        source: Post-image Python source, including conditional definitions.
-    """
-    imports = {"<module>"}
-    kernels: set[str] = set()
-    try:
-        tree = ast.parse(source)
-    except SyntaxError:
-        return imports, kernels
-
-    # Match decorator leaves conservatively, including module aliases (tr.jit,
-    # ct.kernel), and aliases of directly imported decorators.
-    decorators = {"jit", "autotune", "heuristics", "kernel"}
-    aliases = {
-        alias.asname
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-        for alias in node.names
-        if alias.name in decorators and alias.asname
-    }
-
-    def is_kernel(expr: ast.expr) -> bool:
-        target = expr.func if isinstance(expr, ast.Call) else expr
-        return (isinstance(target, ast.Attribute) and target.attr in decorators) or (
-            isinstance(target, ast.Name) and target.id in decorators | aliases
-        )
+def import_executed_qualnames(source: str) -> set[str]:
+    """Qualnames whose code runs once at import: `<module>` and every class body."""
+    out = {"<module>"}
 
     def walk(stmts, prefix: str) -> None:
         for node in stmts:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 qual = prefix + node.name
                 if isinstance(node, ast.ClassDef):
-                    imports.add(qual)
+                    out.add(qual)
                     walk(node.body, qual + ".")
                 else:
-                    if any(is_kernel(expr) for expr in node.decorator_list):
-                        kernels.add(qual)
                     walk(node.body, qual + ".<locals>.")
             else:
                 walk(list(_substatements(node)), prefix)
 
-    walk(tree.body, "")
-    return imports, kernels
-
-
-def import_executed_qualnames(source: str) -> set[str]:
-    """Return the module and class bodies in the given Python source."""
-    return execution_qualnames(source)[0]
+    try:
+        walk(ast.parse(source).body, "")
+    except SyntaxError:
+        pass
+    return out
 
 
 def _is_literal_expression(node: ast.expr) -> bool:

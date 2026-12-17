@@ -177,7 +177,7 @@ def test_model_path_case_survives_coverage_of_another_core_change(
         def tests_touching_func(self, _path: str, _qualname: str) -> set[str]:
             return {f"l0_perf/{other}"}
 
-        def tests_touching_file(self, _path: str, *, exclude_qualnames: set[str]) -> set[str]:
+        def tests_touching_file(self, _path: str) -> set[str]:
             return {f"l0_perf/{other}"}
 
         def model_classes_by_family(

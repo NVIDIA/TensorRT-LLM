@@ -187,15 +187,8 @@ class TouchDB:
 
     # -- reverse lookup (the core of selection); always `test != ''` --
 
-    def tests_touching_file(
-        self, file: str, *, exclude_qualnames: set[str] | None = None
-    ) -> set[str]:
-        """Tests with at least one file touch outside the excluded symbols."""
-        excluded = sorted(exclude_qualnames or ())
-        predicate = ""
-        if excluded:
-            placeholders = ",".join("?" for _ in excluded)
-            predicate = f" AND symbol.qualname NOT IN ({placeholders})"
+    def tests_touching_file(self, file: str) -> set[str]:
+        """Stage-prefixed tests that entered any function in `file` (file-level)."""
         return {
             row[0]
             for row in self._conn.execute(
@@ -205,8 +198,8 @@ class TouchDB:
                 "JOIN touch ON touch.symbol_id=symbol.id "
                 "JOIN case_stage ON case_stage.id=touch.case_stage_id "
                 "JOIN stage ON stage.id=case_stage.stage_id "
-                "WHERE file.path=? AND case_stage.test!=''" + predicate,
-                (file, *excluded),
+                "WHERE file.path=? AND case_stage.test!=''",
+                (file,),
             )
         }
 

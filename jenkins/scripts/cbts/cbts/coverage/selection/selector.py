@@ -27,7 +27,7 @@ from cbts.coverage.selection.python_change_analysis import (
     ImportTarget,
     PythonChangeFacts,
     analyze_python_changes,
-    execution_qualnames,
+    import_executed_qualnames,
     qualnames_for_lines,
 )
 from cbts.coverage.selection.touch_db import (
@@ -80,7 +80,7 @@ class _ImpactEvidence:
     dependency_tests: set[str] = field(default_factory=set)
 
 
-# Fallback for a function with no DB rows: runtime file touches (all for compiled kernels) / importers / nothing.
+# The default fallback includes every test that touched the file.
 NO_DATA_POLICIES = ("file", "importers", "ignore")
 DEFAULT_NO_DATA_POLICY = "file"
 
@@ -180,7 +180,7 @@ class CoverageSelector:
                 )
             if not lines:
                 continue  # selection diff has no remaining executable edits
-            import_executed, kernels = execution_qualnames(source)
+            import_executed = import_executed_qualnames(source)
             dependencies = analyze_python_changes(
                 source,
                 lines,
@@ -319,8 +319,6 @@ class CoverageSelector:
                                 cf,
                                 consumer,
                                 dependencies,
-                                import_executed,
-                                kernels,
                                 allow_caller_bound=True,
                             )
                             if limitation:
@@ -350,8 +348,6 @@ class CoverageSelector:
                     cf,
                     qualname,
                     dependencies,
-                    import_executed,
-                    kernels,
                     allow_caller_bound=qualname in dependencies.binding_consumers,
                 )
                 if limitation:
@@ -526,18 +522,10 @@ class CoverageSelector:
         cf: str,
         qualname: str,
         dependencies: PythonChangeFacts,
-        import_executed: set[str],
-        kernels: set[str],
         *,
         allow_caller_bound: bool = False,
     ) -> tuple[set[str], bool, str | None]:
-        """Bound a symbol without direct rows and return tests, caller use and any decline.
-
-        Compilers can consume a decorated body as source. A Python caller or a
-        runtime-only file lookup cannot bound all users of that kernel.
-        """
-        if self._no_data_policy == "file" and qualname in kernels:
-            return self.db.tests_touching_file(cf, exclude_qualnames=set()), False, None
+        """Return tests for an uncovered symbol, the caller bound status and any decline reason."""
         if allow_caller_bound:
             caller_tests, limitation = self._caller_bound(
                 cf,
@@ -550,14 +538,7 @@ class CoverageSelector:
                 return set(), False, limitation
             if caller_tests is not None:
                 return caller_tests, True, None
-        tests = self._no_data_fallback(cf, import_executed)
-        if self._no_data_policy == "file" and not tests:
-            return (
-                set(),
-                False,
-                f"no runtime file coverage for uncovered function: {cf}::{qualname}",
-            )
-        return tests, False, None
+        return self._no_data_fallback(cf), False, None
 
     def _caller_bound(
         self,
@@ -587,10 +568,10 @@ class CoverageSelector:
             bound |= transitive
         return bound or None, None
 
-    def _no_data_fallback(self, cf: str, import_executed: set[str]) -> set[str]:
+    def _no_data_fallback(self, cf: str) -> set[str]:
         """Tests to force-run for a changed function the DB never captured."""
         if self._no_data_policy == "file":
-            return self.db.tests_touching_file(cf, exclude_qualnames=import_executed)
+            return self.db.tests_touching_file(cf)
         if self._no_data_policy == "importers":
             return self.db.tests_touching_func(cf, "<module>")
         return set()

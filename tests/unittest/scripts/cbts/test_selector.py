@@ -59,8 +59,7 @@ class _FakeDB:
     def tests_touching_func(self, _path: str, qualname: str) -> set[str]:
         return set(self.rows.get(qualname, set()))
 
-    def tests_touching_file(self, _path: str, *, exclude_qualnames: set[str]) -> set[str]:
-        assert "<module>" in exclude_qualnames
+    def tests_touching_file(self, _path: str) -> set[str]:
         return {
             "A10-PyTorch-1/test_caller",
             "A10-PyTorch-1/test_unrelated",

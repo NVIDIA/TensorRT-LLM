@@ -224,7 +224,12 @@ Being selective keeps CI turnaround fast and conserves hardware resources.
 
 ### Avoiding unnecessary `--disable-fail-fast` usage
 
-Avoid habitually using `--disable-fail-fast` as it wastes scarce hardware resources. The CI system automatically reuses successful test stages when commits remain unchanged, and subsequent `/bot run` commands only retry failed stages. Overusing `--disable-fail-fast` keeps failed pipelines consuming resources (like DGX-H100s), increasing queue backlogs and reducing team efficiency.
+Use `--disable-fail-fast` only when you need results from all stages.
+Continuing after a failure uses more GPU time and increases queue delays.
+
+For the same commit, CI normally reuses successful stages on subsequent `/bot run` commands.
+For Tier 2 coverage stages with the `-cbts` suffix, changes to merged waives can move tests between shards.
+CI repeats setup and collection for these shards and reuses individual passing test results.
 
 ## Experimental disaggregated QA timeout budgets
 

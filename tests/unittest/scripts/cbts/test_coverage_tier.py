@@ -70,8 +70,7 @@ def test_projection_distinguishes_file_bounds_from_runtime_consumers(
                 return fallback_tests.copy()
             return set()
 
-        def tests_touching_file(self, file: str, *, exclude_qualnames: set[str]) -> set[str]:
-            assert exclude_qualnames == {"<module>"}
+        def tests_touching_file(self, file: str) -> set[str]:
             return direct_tests.copy() if file == path else fallback_tests.copy()
 
         def known_by_family(self) -> dict[str, set[str]]:
