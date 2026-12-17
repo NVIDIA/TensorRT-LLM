@@ -306,7 +306,11 @@ def test_2fp4_context_only_requests_share_the_scratch_row() -> None:
         live.prepare(requests, {}, indices, indices, len(requests), skip_unchanged=False)
 
     def request(request_id, context_only):
-        return SimpleNamespace(py_request_id=request_id, is_context_only_request=context_only)
+        return SimpleNamespace(
+            py_request_id=request_id,
+            is_context_only_request=context_only,
+            is_disagg_generation_init_state=False,
+        )
 
     in_transfer = [request(i, True) for i in range(6)]
     prepare(in_transfer)
@@ -317,6 +321,56 @@ def test_2fp4_context_only_requests_share_the_scratch_row() -> None:
         live.release(transferred.py_request_id)
     with pytest.raises(RuntimeError, match="rows exhausted"):
         prepare([request(12, False)])
+
+
+def test_2fp4_cancelled_receives_do_not_hold_history_rows() -> None:
+    """A new batch can decode while cancelled receives still own their KV slots."""
+    from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDA2Fp4LiveHistory
+
+    lengths = torch.tensor([5, 9, 11], dtype=torch.int32)
+    state = SimpleNamespace(reset_replay_slots=lambda rows: lengths.index_fill_(0, rows, 0))
+    live = KDA2Fp4LiveHistory(state, None, capacity=2, scratch_row=True)
+    indices = torch.zeros(2, dtype=torch.int32)
+    live.bind(None, {}, (), batch_capacity=2, device=indices.device)
+
+    def receive(request_id: int) -> SimpleNamespace:
+        return SimpleNamespace(
+            py_request_id=request_id,
+            is_context_only_request=False,
+            is_disagg_generation_init_state=True,
+        )
+
+    cancelled = [receive(1), receive(2)]
+    replacements = [receive(3), receive(4)]
+    for batch in (cancelled, replacements):
+        live.prepare(batch, {}, indices, indices, num_contexts=2, skip_unchanged=True)
+        live.reset_context(2, indices, indices)
+    assert live.request_indices([1, 2, 3, 4]) == [2] * 4
+    live.seed_transferred_rows([3, 4])
+    assert lengths.tolist() == [5, 9, 11]
+
+    for request in replacements:
+        request.is_disagg_generation_init_state = False
+    live.prepare(replacements, {}, indices, indices, num_contexts=0, skip_unchanged=True)
+    rows = live.request_indices([3, 4])
+    assert sorted(rows) == [0, 1]
+    assert live.cuda_indices(indices).tolist() == rows
+    assert lengths[rows].tolist() == [0, 0]
+
+    lengths[rows] = torch.tensor([4, 7], dtype=torch.int32)
+    for request in cancelled:
+        live.release(request.py_request_id)
+    live.prepare(replacements, {}, indices, indices, num_contexts=0, skip_unchanged=True)
+    assert live.request_indices([3, 4]) == rows
+    assert lengths[rows].tolist() == [4, 7]
+
+    # A new receive joins a running batch and reuses one dirty row.
+    live.release(3)
+    incoming = receive(5)
+    live.prepare([incoming], {}, indices, indices, num_contexts=1, skip_unchanged=True)
+    incoming.is_disagg_generation_init_state = False
+    live.prepare([replacements[1], incoming], {}, indices, indices, 0, skip_unchanged=True)
+    assert lengths[live.request_indices([4, 5])].tolist() == [7, 0]
 
 
 @pytest.mark.parametrize("mtp", [False, True, "dspark"])

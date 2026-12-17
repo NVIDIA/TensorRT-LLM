@@ -2631,6 +2631,9 @@ class KDAReplayHost(_KDAReplayHostBase):
         if replay is None or replay.prev_num_accepted_tokens is None:
             return
         replay.unseeded_requests.difference_update(request_ids)
+        if isinstance(self._kda_replay_region, KDA2Fp4LiveHistory):
+            self._kda_replay_region.seed_transferred_rows(request_ids)
+            return
         self._seed_kda_replay_slots(request_ids)
 
     def seed_kda_replay_caches_for_disagg_gen(self, request_ids: list[int]) -> None:

@@ -188,25 +188,22 @@ class KDACopySite(device_copy.CopySiteEnum):
 class KDA2Fp4LiveHistory:
     """The 2FP4 histories of the resident requests, beside the KV cache pools.
 
-    A request gets a history row when it is first prepared and returns it when
-    it is suspended or released. Suspension first commits the row's pending
-    entries into the request's checkpoint (``KDA2Fp4ReplayState.flush``), so a
-    suspended request needs no history. With disaggregated pipeline parallelism
-    and block reuse, finished requests hold their rows until the pipeline
-    stages agree to release them. The table declares no region: the
+    A request returns its history row on suspension or release.
+    Suspension commits pending entries into the checkpoint before it frees the row.
+    With disaggregated pipeline parallelism and block reuse, finished requests
+    hold their rows until the pipeline stages agree to release them. The table declares no region: the
     table and the per-batch buffers are reserved from the device budget before
     the pools are sized.
 
-    A context-only request of disaggregated serving never decodes, yet it keeps
-    its KV cache, and so its place in the batch indices, through the KV transfer
-    after its prefill. Such requests share one scratch row past the live rows:
-    prefill only resets it, so they never hold a live row.
+    Context-only requests and pending generation receives share a scratch row.
+    A cancelled receive can retain its KV pages after it leaves the active batch.
+    KV transfers carry no history, so a receiver gets its private row at first decode.
 
     Args:
         state: The selected 2FP4 replay state.
         context: Rank-local recurrent geometry, before pool allocation.
         capacity: Rows for active, paused and retiring requests and reserved dummies.
-        scratch_row: Add the shared row for context-only requests.
+        scratch_row: Add the shared row for disaggregated transfers.
     """
 
     group_id: int | None = None
@@ -224,6 +221,7 @@ class KDA2Fp4LiveHistory:
         self.context = context
         self.capacity = capacity
         self._scratch_row = capacity if scratch_row else None
+        self._receive_only = False
         state.live_capacity = capacity + int(scratch_row)
         self._indices: device_copy.DeviceCopyBuffer | None = None
         self._host_indices: torch.Tensor | None = None
@@ -266,6 +264,16 @@ class KDA2Fp4LiveHistory:
     def request_indices(self, request_ids: Sequence[int]) -> list[int]:
         return [self._rows[rid] for rid in request_ids]
 
+    def seed_transferred_rows(self, request_ids: Sequence[int]) -> None:
+        """Clear only private rows. Pending receives get empty rows at first decode."""
+        rows = [
+            row
+            for rid in request_ids
+            if (row := self._rows.get(rid)) is not None and row != self._scratch_row
+        ]
+        if rows:
+            self.state.reset_replay_slots(_host_slots_to_device(rows, self._indices.tensor.device))
+
     def prepare(
         self,
         requests: Sequence[LlmRequest],
@@ -276,25 +284,48 @@ class KDA2Fp4LiveHistory:
         skip_unchanged: bool,
     ) -> None:
         """Hand rows to newly prepared requests and upload the batch's rows."""
+        request_ids = tuple(req.py_request_id for req in requests)
+        # GEN admission prepares a context batch without a forward pass.
+        # Keep the indices on the host until the first generation batch.
+        self._receive_only = False
+        if (
+            self._scratch_row is not None
+            and num_contexts == len(requests)
+            and num_contexts > 0
+            and all(request.is_disagg_generation_init_state for request in requests)
+        ):
+            self._receive_only = True
+            for request_id in request_ids:
+                self._rows.setdefault(request_id, self._scratch_row)
+            return
+
         rows = []
         fresh = []
-        for position, request in enumerate(requests):
-            row = self._rows.get(request.py_request_id)
-            if row is None and self._scratch_row is not None and request.is_context_only_request:
-                row = self._scratch_row
-                self._rows[request.py_request_id] = row
-            if row is None:
+        for position, request_id in enumerate(request_ids):
+            row = self._rows.get(request_id)
+            if row is None or row == self._scratch_row:
+                if (
+                    self._scratch_row is not None
+                    and position < num_contexts
+                    and (
+                        requests[position].is_context_only_request
+                        or requests[position].is_disagg_generation_init_state
+                    )
+                ):
+                    self._rows[request_id] = self._scratch_row
+                    rows.append(self._scratch_row)
+                    continue
                 if not self._free_rows:
                     raise RuntimeError(
                         f"KDA 2FP4 history rows exhausted: all {self.capacity} are held by "
                         "resident requests"
                     )
                 row = self._free_rows.pop()
-                self._rows[request.py_request_id] = row
+                self._rows[request_id] = row
                 if position >= num_contexts:
                     fresh.append(row)
             rows.append(row)
-        key = (tuple(req.py_request_id for req in requests), tuple(rows))
+        key = (request_ids, tuple(rows))
         if not (
             skip_unchanged
             and key == self._last_index_key
@@ -308,12 +339,17 @@ class KDA2Fp4LiveHistory:
             self._last_index_key = key
         # Context rows are reset separately, after both index vectors are ready.
         if fresh:
-            self.state.reset_replay_slots(_host_slots_to_device(fresh, state_indices.device))
+            slots = (
+                self._indices.tensor[: len(rows)].long()
+                if self._scratch_row is not None and len(fresh) == len(rows)
+                else _host_slots_to_device(fresh, state_indices.device)
+            )
+            self.state.reset_replay_slots(slots)
 
     def reset_context(
         self, num_contexts: int, state_indices: torch.Tensor, host_state_indices: torch.Tensor
     ) -> None:
-        if num_contexts:
+        if num_contexts and not self._receive_only:
             self.state.reset_slots(
                 state_indices[:num_contexts].long(),
                 host_state_indices[:num_contexts].tolist(),
