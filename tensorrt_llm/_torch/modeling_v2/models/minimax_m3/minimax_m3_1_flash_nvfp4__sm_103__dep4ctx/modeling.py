@@ -122,6 +122,12 @@ def _c1_attach(attn: "_Dep4ctxAttention", rows: int, lora_params: Optional[dict]
     _C1_STATE["rows"] = int(rows) if lora_params is None else None
 
 
+def _c1_detach() -> None:
+    """Drop the arm and the pair of a call that did not reach `_c1_offer`."""
+    _C1_STATE["pair"] = None
+    _C1_STATE["rows"] = None
+
+
 def _c1_offer(o_proj, o: torch.Tensor) -> bool:
     """Hand o_proj the combine's MXFP8 copy of `o`; True when the combine skipped `o` (o_proj must take it)."""
     _C1_STATE["rows"] = None
@@ -177,16 +183,19 @@ def _execute_in_parallel_ordered_free(
     """`maybe_execute_in_parallel` with fn1's output `out` owned by the calling stream.
 
     `out` is allocated before `event0.record()`, so it cannot reuse a block with calling-stream work still queued, and
-    it is freed to the calling stream's pool without `record_stream`. fn1's temporaries stay on `aux_stream`.
+    it is freed to the calling stream's pool without `record_stream`. fn1's temporaries stay on `aux_stream`. The
+    calling stream waits for `aux_stream` even when fn1 raises, so `out` and fn1's operands outlive its queued work.
     """
     out = torch.empty(out_shape, dtype=out_dtype, device="cuda")
     event0.record()
     result0 = fn0()
-    with torch.cuda.stream(aux_stream):
-        event0.wait()
-        result1 = fn1_into(out)
-        event1.record()
-    event1.wait()
+    try:
+        with torch.cuda.stream(aux_stream):
+            event0.wait()
+            result1 = fn1_into(out)
+    finally:
+        event1.record(aux_stream)
+        event1.wait()
     return result0, result1
 
 
@@ -292,7 +301,7 @@ class _Dep4ctxMoE(MiniMaxM3MoE):
                 alpha=float(mlp.swiglu_alpha),
                 beta=float(mlp.swiglu_beta),
                 limit=mlp.swiglu_limit,
-                enable_pdl=get_env_enable_pdl(),
+                enable_pdl=self._enable_pdl,
             )
             _mxfp8.offer_quantized_input(mlp.down_proj, h2, act_e4m3, act_sf)
         else:
@@ -303,9 +312,10 @@ class _Dep4ctxMoE(MiniMaxM3MoE):
 class _Dep4ctxDecoderLayer(MiniMaxM3DecoderLayer):
     """A decoder layer whose eager norms hand their consumers the quantized operands (see the module docstring)."""
 
-    def _dep4ctx_init(self, next_qkv_proj) -> None:
+    def _dep4ctx_init(self, next_qkv_proj, enable_pdl: bool) -> None:
         # The next layer's qkv_proj (None for the last layer), kept out of the registered child modules.
         object.__setattr__(self, "_next_qkv_proj", next_qkv_proj)
+        self._enable_pdl = enable_pdl
 
     def _boundary_quantizes(self, hidden_states: torch.Tensor, residual: torch.Tensor) -> bool:
         """Whether this layer's boundary norm writes the next qkv_proj's MXFP8 input on this (eager) call."""
@@ -331,7 +341,7 @@ class _Dep4ctxDecoderLayer(MiniMaxM3DecoderLayer):
             residual,
             norm.weight,
             norm.variance_epsilon,
-            enable_pdl=get_env_enable_pdl(),
+            enable_pdl=self._enable_pdl,
         )
         _mxfp8.offer_quantized_input(self._next_qkv_proj, hidden_states, act_e4m3, act_sf)
         return hidden_states, residual
@@ -357,7 +367,7 @@ class _Dep4ctxDecoderLayer(MiniMaxM3DecoderLayer):
             residual,
             norm.weight,
             norm.variance_epsilon,
-            enable_pdl=get_env_enable_pdl(),
+            enable_pdl=self._enable_pdl,
         )
         _mxfp8.offer_quantized_input(consumer, hidden_states, act_e4m3, act_sf)
         return hidden_states, residual
@@ -395,7 +405,7 @@ class _Dep4ctxDecoderLayer(MiniMaxM3DecoderLayer):
                 backend.fc31_input_scale,
                 out_q=out_q,
                 out_s=out_s,
-                enable_pdl=get_env_enable_pdl(),
+                enable_pdl=self._enable_pdl,
             )
             moe.gate.offer_replicated_input(hidden_states, rep)
         else:
@@ -407,7 +417,7 @@ class _Dep4ctxDecoderLayer(MiniMaxM3DecoderLayer):
                 backend.fc31_input_scale,
                 out_q=out_q,
                 out_s=out_s,
-                enable_pdl=get_env_enable_pdl(),
+                enable_pdl=self._enable_pdl,
             )
             _mxfp8.offer_quantized_input(
                 moe.shared_experts.gate_up_proj, hidden_states, act_e4m3, act_e8m0
@@ -456,7 +466,7 @@ class _Dep4ctxDecoderLayer(MiniMaxM3DecoderLayer):
         A `DeferredTopkReduce` `routed` is reduced in the same kernel.
         """
         norm, consumer = self.next_layer_layernorm, self._next_qkv_proj
-        enable_pdl = get_env_enable_pdl()
+        enable_pdl = self._enable_pdl
         if isinstance(routed, _moe_tail.DeferredTopkReduce):
             if not _moe_tail.rows_form_ok(routed.plane, routed.scores, shared, residual):
                 routed.add_into(shared, enable_pdl)
@@ -529,7 +539,11 @@ class _Dep4ctxAttention(MiniMaxM3Attention):
             )
         q, idx_q = produced
         _c1_attach(self, q.shape[0], kwargs.get("lora_params"))
-        o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
+        try:
+            o = self._forward_attention_core(q, None, None, idx_q, None, attn_metadata)
+        except BaseException:
+            _c1_detach()
+            raise
         c1_skipped = _c1_offer(self.o_proj, o)
         out = self.o_proj(o, all_reduce_params=all_reduce_params)
         if c1_skipped and _mxfp8.has_offered_input(self.o_proj):
@@ -580,17 +594,19 @@ class _Dep4ctxLogitsProcessor(LogitsProcessor):
         )
 
 
-def _install_layers(model: torch.nn.Module) -> None:
-    """Put this ModelCore's layer classes on the built-in layers (same state, this ModelCore's methods)."""
+def _install_layers(model: torch.nn.Module, enable_pdl: bool) -> None:
+    """Put this ModelCore's layer classes on the built-in layers (same state, this ModelCore's methods); their fused
+    kernels launch with programmatic dependent launch when `enable_pdl` is set."""
     layers = list(model.layers)
     for idx, layer in enumerate(layers):
         layer.__class__ = _Dep4ctxDecoderLayer
         next_qkv = layers[idx + 1].self_attn.qkv_proj if idx + 1 < len(layers) else None
-        layer._dep4ctx_init(next_qkv)
+        layer._dep4ctx_init(next_qkv, enable_pdl)
         layer.self_attn.__class__ = _Dep4ctxAttention
         moe = layer.block_sparse_moe
         if moe is not None:
             moe.__class__ = _Dep4ctxMoE
+            moe._enable_pdl = enable_pdl
             moe.gate.__class__ = _Dep4ctxGate
 
 
@@ -702,7 +718,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm103Dep4ctx(MiniMaxM3VLForConditionalGenera
         # Before any MoE layer sizes its workspaces.
         _megamoe.prepare()
         super().__init__(model_config)
-        _install_layers(self.model)
+        _install_layers(self.model, get_env_enable_pdl())
         self.logits_processor.__class__ = _Dep4ctxLogitsProcessor
         _msa_ctx.install_at_construction(self.model.layers)
         _megamoe.install_at_construction(self)
