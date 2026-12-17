@@ -66,6 +66,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     anthropic_sse,
 )
 from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.middleware.body_limit import RELAYED_REFUSAL_MESSAGE, is_relayed_refusal
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -115,10 +116,6 @@ def prompt_too_long_message(message: str) -> Optional[str]:
         return None
     max_context_length, num_prompt_tokens = counts
     return f"prompt is too long: {num_prompt_tokens} tokens > {max_context_length - 1} maximum"
-
-
-# What a stream reports when a server it relays refused the request body as too large.
-REQUEST_TOO_LARGE_MESSAGE = "Request body is over a server's size limit."
 
 
 def anthropic_error_type(status_code: int) -> AnthropicErrorType:
@@ -1526,9 +1523,10 @@ async def _reframe_openai_stream(
             for frame in closing_frames:
                 yield frame
             return
-        if getattr(e, "status", None) == 413:
-            # A disaggregated generation server's body limit, below the context server's.
-            frames = reframer.error(REQUEST_TOO_LARGE_MESSAGE, "request_too_large")
+        if is_relayed_refusal(e):
+            # A disaggregated generation server refused its request, which is larger than the
+            # context server's: it also carries the prompt token IDs and the context handoff.
+            frames = reframer.error(RELAYED_REFUSAL_MESSAGE, "request_too_large")
         else:
             frames = reframer.error("Internal server error")
         for frame in frames:

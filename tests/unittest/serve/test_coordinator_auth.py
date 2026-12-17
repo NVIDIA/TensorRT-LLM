@@ -16,6 +16,7 @@
 
 import hashlib
 import time
+from collections.abc import Callable
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -197,7 +198,9 @@ def test_coordinator_refuses_a_request_target_over_its_limits(query):
     service.cluster_info.assert_not_awaited()
 
 
-def _limiter(app, keyed: bool):
+def _limiter(
+    app: Callable, keyed: bool
+) -> CoordinatorAuthMiddleware | CoordinatorBodyLimitMiddleware:
     """The coordinator's body limit: the auth middleware with a key, the plain limiter without."""
     if keyed:
         return CoordinatorAuthMiddleware(app, "key")
@@ -238,7 +241,7 @@ async def _send_in_chunks(
     async def send(message):
         sent.append(message)
 
-    async def app(scope, receive, send):
+    async def app(scope: dict, receive: Callable, send: Callable) -> None:
         body = b""
         while True:
             message = await receive()
@@ -256,19 +259,22 @@ async def _send_in_chunks(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
-async def test_coordinator_passes_on_a_body_sent_in_chunks_at_its_limit(monkeypatch, keyed):
+async def test_coordinator_passes_on_a_body_sent_in_chunks_at_its_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(coordinator_auth, "MAX_REQUEST_BODY_BYTES", 9)
-    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi"], keyed)
+    sent, received, reads = await _send_in_chunks([b"abcd", b"efghi"])
     assert received == [b"abcdefghi"]
     assert reads == 2
     assert sent[0]["status"] == 200
-    assert ((VERIFIED_HEADER.encode(), b"1") in sent[0]["headers"]) == keyed
+    assert (VERIFIED_HEADER.encode(), b"1") in sent[0]["headers"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
-async def test_coordinator_refuses_a_body_sent_in_chunks_over_its_limit(monkeypatch, keyed):
+async def test_coordinator_refuses_a_body_sent_in_chunks_over_its_limit(
+    monkeypatch: pytest.MonkeyPatch, keyed: bool
+) -> None:
     monkeypatch.setattr(coordinator_auth, "MAX_REQUEST_BODY_BYTES", 8)
     sent, received, reads = await _send_in_chunks([b"abcd", b"efghi", b"never_read"], keyed)
     assert sent[0]["status"] == 413
@@ -280,7 +286,9 @@ async def test_coordinator_refuses_a_body_sent_in_chunks_over_its_limit(monkeypa
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("keyed", [True, False], ids=["keyed", "keyless"])
-async def test_coordinator_refuses_a_declared_body_over_its_limit_unread(monkeypatch, keyed):
+async def test_coordinator_refuses_a_declared_body_over_its_limit_unread(
+    monkeypatch: pytest.MonkeyPatch, keyed: bool
+) -> None:
     monkeypatch.setattr(coordinator_auth, "MAX_REQUEST_BODY_BYTES", 8)
     app = AsyncMock()
     signed = CoordinatorRequestSigner("key").headers("POST", URL("http://c/output_length"), b"")

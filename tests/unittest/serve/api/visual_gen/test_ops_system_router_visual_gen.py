@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Route provenance of the system endpoints for the VisualGen serving role.
+"""Route provenance of the system endpoints, and the request body limit, of the VisualGen role.
 
 Lives under a ``visual_gen/`` path so that VisualGen-only pull requests, whose
 CI keeps only test entries containing ``visual_gen/``, still run it.
@@ -23,6 +23,7 @@ from test_common.serve.app_factory import isolated_serve_env
 from test_common.serve.routes import VISUAL_GEN_CONFIGS, effective_routes
 
 from tensorrt_llm.serve._base.msgspec_route import _MsgspecRoute
+from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
 
 pytestmark = pytest.mark.cpu_only
 
@@ -31,9 +32,17 @@ SYSTEM_ROUTER_MODULE = "tensorrt_llm.serve.api.ops.system.api_router"
 
 
 @pytest.mark.parametrize("config", VISUAL_GEN_CONFIGS, ids=lambda config: config.name)
-def test_routes_come_from_ops_system_visual_gen(config, tmp_path):
+def test_routes_come_from_ops_system_visual_gen(config, tmp_path, monkeypatch):
+    monkeypatch.delenv("TRTLLM_MM_EMBEDS_MAX_BYTES", raising=False)
     with isolated_serve_env(tmp_path) as env:
         server = env.build_openai_server(config.build)
+        # VisualGen JSON and multipart bodies are under the default request body limit.
+        limits = [
+            m.kwargs["max_bytes"]
+            for m in server.app.user_middleware
+            if m.cls is RequestBodyLimitMiddleware
+        ]
+        assert limits == [448 << 20]
         by_path = {path: [] for path in SYSTEM_PATHS}
         for path, route in effective_routes(server.app):
             if path in by_path:

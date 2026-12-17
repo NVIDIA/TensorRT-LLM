@@ -46,7 +46,7 @@ def register_middlewares(
     The stack, outermost first, is ServerArrivalTimeMiddleware, then PerfMetricsMiddleware
     when perf metrics are collected, then RequestBodyLimitMiddleware. ``--middleware`` entries
     are added after the server is built (serve/middleware/user_middleware.py), so they end up
-    outside all three.
+    outside them all.
 
     Args:
         app: The app of OpenAIServer or OpenAIDisaggServer.

@@ -15,14 +15,10 @@
 """Refuse request bodies over a byte limit with 413, counting them as they are read."""
 
 import json
-from typing import Any, Awaitable, Callable
 
+import aiohttp
 from starlette.requests import ClientDisconnect
-
-_Message = dict[str, Any]
-_Receive = Callable[[], Awaitable[_Message]]
-_Send = Callable[[_Message], Awaitable[None]]
-_App = Callable[[_Message, _Receive, _Send], Awaitable[None]]
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 # Room for everything in a request besides its base64 embeddings: text, media URLs, options.
 _NON_EMBEDDING_BYTES = 64 << 20
@@ -42,7 +38,16 @@ def request_body_limit(embeds_max_bytes: int) -> int:
     return 3 * embeds_max_bytes // 2 + _NON_EMBEDDING_BYTES
 
 
-def _route_path(scope: _Message) -> str:
+# What a relaying server reports when a server behind it refused the request body.
+RELAYED_REFUSAL_MESSAGE = "Request body is over a server's request body limit."
+
+
+def is_relayed_refusal(error: BaseException) -> bool:
+    """Whether ``error`` is a relayed server's 413, as the disaggregated frontend's client raises it."""
+    return isinstance(error, aiohttp.ClientResponseError) and error.status == 413
+
+
+def _route_path(scope: Scope) -> str:
     """Return the request path relative to the app's mount point (``root_path``)."""
     path, root = scope["path"], scope.get("root_path", "")
     return path[len(root) :] if root and path.startswith(root) else path
@@ -52,9 +57,11 @@ class RequestBodyLimitMiddleware:
     """Answer 413 to a request whose body is over ``max_bytes`` (ASGI middleware).
 
     A declared Content-Length over the limit is refused before any byte is read. Otherwise the
-    body is counted as the app reads it, so the app is given at most ``max_bytes`` plus one chunk.
-    A body that the app never reads is never counted. The refusal uses the Anthropic error
-    envelope under ``/v1/messages`` and the OpenAI one elsewhere.
+    body is counted as the app reads it, until the response starts. The app is given at most
+    ``max_bytes``. The server reads at most one chunk past it. A body that the app never reads is
+    never counted. The refusal uses the Anthropic error envelope under ``/v1/messages`` and the
+    OpenAI one elsewhere. Starlette's own RequestBodyLimitMiddleware is not used. It answers a
+    declared over-limit body in plain text, outside the API's error envelopes.
 
     Args:
         app: The app to protect.
@@ -63,13 +70,13 @@ class RequestBodyLimitMiddleware:
     """
 
     def __init__(
-        self, app: _App, max_bytes: int, exempt_paths: frozenset[str] = frozenset()
+        self, app: ASGIApp, max_bytes: int, exempt_paths: frozenset[str] = frozenset()
     ) -> None:
         self.app = app
         self.max_bytes = max_bytes
         self.exempt_paths = exempt_paths
 
-    async def __call__(self, scope: _Message, receive: _Receive, send: _Send) -> None:
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http" or _route_path(scope) in self.exempt_paths:
             await self.app(scope, receive, send)
             return
@@ -81,12 +88,14 @@ class RequestBodyLimitMiddleware:
         over = False
         started = False
 
-        async def receive_within_limit() -> _Message:
+        async def receive_within_limit() -> Message:
             nonlocal received, over
             if over:
                 return {"type": "http.disconnect"}
             message = await receive()
-            if message["type"] == "http.request":
+            # After the response starts only a disconnect listener (Starlette's streaming and
+            # file responses) reads, discarding what it gets, so the rest is not counted.
+            if message["type"] == "http.request" and not started:
                 received += len(message.get("body", b""))
                 if received > self.max_bytes:
                     # The app sees a disconnect and stops reading; its answer is dropped.
@@ -94,7 +103,7 @@ class RequestBodyLimitMiddleware:
                     return {"type": "http.disconnect"}
             return message
 
-        async def send_unless_over(message: _Message) -> None:
+        async def send_unless_over(message: Message) -> None:
             nonlocal started
             if not over:
                 started = True
@@ -107,15 +116,9 @@ class RequestBodyLimitMiddleware:
             if not over:
                 raise
         if over:
-            if started:
-                # The server ends a response that the app leaves unfinished with an error.
-                raise RuntimeError(
-                    f"Request body went over the {self.max_bytes}-byte limit after the response "
-                    "started."
-                )
             await self._refuse(scope, send)
 
-    async def _refuse(self, scope: _Message, send: _Send) -> None:
+    async def _refuse(self, scope: Scope, send: Send) -> None:
         message = f"Request body is over the {self.max_bytes}-byte limit."
         if _route_path(scope).startswith("/v1/messages"):
             error = {"type": "error", "error": {"type": "request_too_large", "message": message}}
@@ -134,9 +137,9 @@ class RequestBodyLimitMiddleware:
                 "status": 413,
                 "headers": [
                     (b"content-type", b"application/json"),
+                    # No "connection: close": the server discards the rest of the body and keeps
+                    # the connection, while a client still uploading would get a reset instead.
                     (b"content-length", str(len(body)).encode()),
-                    # The rest of the body is never read, so the connection cannot be reused.
-                    (b"connection", b"close"),
                 ],
             }
         )

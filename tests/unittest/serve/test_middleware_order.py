@@ -22,6 +22,9 @@ listed: it takes the default code path without perf metrics, and no VisualGen
 path can change middleware registration.
 """
 
+from collections.abc import Iterator
+
+import msgpack
 import pytest
 from test_common.serve.app_factory import AggConfig, CoordinatorConfig, DisaggConfig
 from test_common.serve.middleware import middleware_snapshot
@@ -173,16 +176,23 @@ def test_user_middleware_is_outermost(serve_env):
         (AggConfig(), {}, 448 << 20),
         (AggConfig(enable_prompt_embeds=True), {}, 472 << 20),
         (AggConfig(), {"TRTLLM_MM_EMBEDS_MAX_BYTES": "1024"}, (64 << 20) + 1536),
+        # The float16 workaround in the docs, with prompt_embeds on: 64 MiB + 3/2 x 16 MiB + 1 B.
+        (
+            AggConfig(enable_prompt_embeds=True),
+            {"TRTLLM_MM_EMBEDS_MAX_BYTES": "1"},
+            (88 << 20) + 1,
+        ),
         (
             AggConfig(enable_prompt_embeds=True),
             {"TRTLLM_PROMPT_EMBEDS_MAX_BYTES": "2048"},
             (448 << 20) + 3072,
         ),
-        (DisaggConfig(), {}, 472 << 20),
+        (DisaggConfig(), {}, 448 << 20),
+        # The frontend refuses prompt_embeds, so their limit does not count.
         (
             DisaggConfig(),
             {"TRTLLM_MM_EMBEDS_MAX_BYTES": "1024", "TRTLLM_PROMPT_EMBEDS_MAX_BYTES": "2048"},
-            (64 << 20) + 4608,
+            (64 << 20) + 1536,
         ),
         # Odd totals pin the rounding down of 3/2.
         (
@@ -192,8 +202,8 @@ def test_user_middleware_is_outermost(serve_env):
         ),
         (
             DisaggConfig(return_perf_metrics=True),
-            {"TRTLLM_MM_EMBEDS_MAX_BYTES": "1001", "TRTLLM_PROMPT_EMBEDS_MAX_BYTES": "2000"},
-            (64 << 20) + 4501,
+            {"TRTLLM_MM_EMBEDS_MAX_BYTES": "1001"},
+            (64 << 20) + 1501,
         ),
         (CoordinatorConfig(), {}, 16 << 20),
     ],
@@ -201,6 +211,7 @@ def test_user_middleware_is_outermost(serve_env):
         "agg",
         "agg_prompt_embeds",
         "agg_mm_env",
+        "agg_mm_env_prompt_embeds",
         "agg_prompt_embeds_env",
         "disagg",
         "disagg_env",
@@ -210,12 +221,13 @@ def test_user_middleware_is_outermost(serve_env):
     ],
 )
 def test_body_limit_admits_the_embeddings_limits(
-    config, env: dict[str, str], limit: int, serve_env, monkeypatch: pytest.MonkeyPatch
+    config: AggConfig | DisaggConfig | CoordinatorConfig,
+    env: dict[str, str],
+    limit: int,
+    serve_env,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The body limit is 64 MiB plus 3/2 of the embeddings limits the server applies.
-
-    The disaggregated frontend counts both, since any of its servers may accept prompt_embeds.
-    """
+    """The body limit is 64 MiB plus 3/2 of the embeddings limits the server applies."""
     for name in ("TRTLLM_MM_EMBEDS_MAX_BYTES", "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
@@ -228,19 +240,73 @@ def test_body_limit_admits_the_embeddings_limits(
     assert [m.kwargs.get("exempt_paths", frozenset()) for m in limiters] == [exempt]
 
 
+@pytest.mark.parametrize("value", ["0", "256MiB"])
 @pytest.mark.parametrize(
     "config, name",
     [
         (AggConfig(), "TRTLLM_MM_EMBEDS_MAX_BYTES"),
+        (AggConfig(enable_prompt_embeds=True), "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"),
         (DisaggConfig(), "TRTLLM_MM_EMBEDS_MAX_BYTES"),
-        (DisaggConfig(), "TRTLLM_PROMPT_EMBEDS_MAX_BYTES"),
     ],
-    ids=["agg_mm", "disagg_mm", "disagg_prompt_embeds"],
+    ids=["agg_mm", "agg_prompt_embeds", "disagg_mm"],
 )
 def test_an_invalid_embeddings_limit_fails_startup(
-    config, name: str, serve_env, monkeypatch: pytest.MonkeyPatch
+    config: AggConfig | DisaggConfig,
+    name: str,
+    value: str,
+    serve_env,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The body limit is derived at startup, so an invalid embeddings limit stops the server there."""
-    monkeypatch.setenv(name, "0")
+    monkeypatch.setenv(name, value)
     with pytest.raises(ValueError, match=name):
         _build(serve_env, config)
+
+
+def _chunks(count: int) -> Iterator[bytes]:
+    """``count`` MiB of request body, sent in 1 MiB chunks without a declared length."""
+    for _ in range(count):
+        yield b" " * (1 << 20)
+
+
+@pytest.mark.parametrize("config", [AggConfig(), DisaggConfig()], ids=["agg", "disagg"])
+@pytest.mark.parametrize(
+    "path, error_type",
+    [("/v1/chat/completions", "RequestTooLargeError"), ("/v1/messages", "request_too_large")],
+    ids=["openai", "anthropic"],
+)
+@pytest.mark.parametrize("declared", [True, False], ids=["content_length", "chunked"])
+def test_a_server_refuses_a_body_over_its_limit(
+    config: AggConfig | DisaggConfig,
+    path: str,
+    error_type: str,
+    declared: bool,
+    serve_env,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typed route answers a body over the limit with 413 in its API's error envelope."""
+    # A body limit of 64 MiB + 1 B.
+    monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
+    client = serve_env.client(_build(serve_env, config), lifespan=False)
+    if declared:
+        headers = {"content-type": "application/json", "content-length": str((64 << 20) + 2)}
+        response = client.post(path, content=b"{}", headers=headers)
+    else:
+        response = client.post(
+            path, content=_chunks(65), headers={"content-type": "application/json"}
+        )
+    assert response.status_code == 413
+    body = response.json()
+    assert (body["error"]["type"] if path == "/v1/messages" else body["type"]) == error_type
+
+
+@pytest.mark.parametrize("declared", [True, False], ids=["content_length", "chunked"])
+def test_the_coordinator_refuses_a_body_over_its_limit(declared: bool, serve_env) -> None:
+    client = serve_env.client(_build(serve_env, CoordinatorConfig()), lifespan=False)
+    if declared:
+        headers = {"content-length": str((16 << 20) + 1)}
+        response = client.post("/select", content=b"{}", headers=headers)
+    else:
+        response = client.post("/select", content=_chunks(17))
+    assert response.status_code == 413
+    assert msgpack.unpackb(response.content) == {"error": "coordinator request body too large"}

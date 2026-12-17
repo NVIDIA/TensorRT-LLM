@@ -62,7 +62,7 @@ All published functionality in the Release Notes has been fully tested and verif
   A VisualGen reference sent over HTTP with `format="path"` is now read only when the server is
   started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>`, and only if it is a regular file inside
   that directory, of at most 200 MiB, with at most 512 MiB across the `path` references of one
-  request; send a larger file as a multipart upload. Chat requests follow the same variable.
+  request; send a larger file as a multipart upload. The whole request must fit the server's request body limit, 448 MiB by default. `TRTLLM_MM_EMBEDS_MAX_BYTES` raises it. Chat requests follow the same variable.
   `TRTLLM_MEDIA_ALLOWED_LOCAL_PATH` is renamed to `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`; the former
   name is no longer read, so local paths are refused until the new one is set.
   `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is renamed to `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE`, which

@@ -30,6 +30,7 @@ import asyncio
 import contextlib
 import json
 import signal
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -268,11 +269,11 @@ def test_upstream_error_keeps_its_status(tmp_path):
         )
 
 
-def test_body_limit_error_returns_the_worker_envelope(tmp_path):
+def test_body_limit_error_returns_the_worker_envelope(tmp_path: Path) -> None:
     """A worker's 413 reaches the client as the worker's own body limit answers it."""
     sent = []
 
-    async def send(message):
+    async def send(message: dict) -> None:
         sent.append(message)
 
     worker = RequestBodyLimitMiddleware(app=None, max_bytes=1)

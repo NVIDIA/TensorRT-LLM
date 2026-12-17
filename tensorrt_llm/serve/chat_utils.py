@@ -158,10 +158,14 @@ def mm_embeds_max_bytes() -> int:
     value = envs.TRTLLM_MM_EMBEDS_MAX_BYTES
     if value is None:
         return DEFAULT_MM_EMBEDS_MAX_BYTES
-    limit = int(value)
+    try:
+        limit = int(value)
+    except ValueError:
+        limit = 0
     if limit <= 0:
         raise ValueError(
-            f"{MM_EMBEDS_MAX_BYTES_ENV} must be positive, got {value!r}")
+            f"{MM_EMBEDS_MAX_BYTES_ENV} must be a positive integer byte count, "
+            f"got {value!r}")
     return limit
 
 

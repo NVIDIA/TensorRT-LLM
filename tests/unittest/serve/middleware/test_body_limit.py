@@ -14,14 +14,22 @@
 # limitations under the License.
 """RequestBodyLimitMiddleware refuses bodies over its limit with 413 and passes the rest on."""
 
+import asyncio
+import importlib.util
 import json
-from collections.abc import Callable
+import socket
+from collections.abc import AsyncIterator, Callable
 
+import httpx
 import pytest
+import uvicorn
 from fastapi import FastAPI, Request
+from pydantic import BaseModel
 from starlette.requests import ClientDisconnect
 
+from tensorrt_llm.serve.anthropic_adapter import anthropic_error_response
 from tensorrt_llm.serve.middleware.body_limit import RequestBodyLimitMiddleware
+from tensorrt_llm.serve.openai_protocol import ErrorResponse
 
 pytestmark = pytest.mark.cpu_only
 
@@ -54,13 +62,11 @@ async def _post(
     exempt: frozenset[str] = frozenset(),
     root_path: str = "",
     path_has_root: bool = True,
-    sent: list[dict] | None = None,
 ) -> tuple[list[dict], int]:
     """Send ``chunks`` through the middleware as one request to ``path`` under ``root_path``.
 
     ``declared`` sends the body's Content-Length, or the given header value when it is bytes.
     ``path_has_root`` puts ``root_path`` in the scope's path as well, as Starlette mounts do.
-    Messages sent back are also appended to ``sent`` when given, so they survive an error.
 
     Returns the messages sent back and how many times the middleware called ``receive``.
     """
@@ -80,7 +86,7 @@ async def _post(
         receives += 1
         return pending.pop(0) if pending else {"type": "http.disconnect"}
 
-    sent = [] if sent is None else sent
+    sent = []
 
     async def send(message: dict) -> None:
         # The ASGI response contract: one start, then bytes bodies until the last one.
@@ -116,28 +122,20 @@ async def _post(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "declared", [True, False, b"many"], ids=["content_length", "chunked", "bad_length"]
-)
 @pytest.mark.parametrize("path", _PATHS)
 @pytest.mark.parametrize(
     "root_path, path_has_root",
     [("", True), ("/api", True), ("/api", False)],
     ids=["root", "mounted", "root_path_only"],
 )
-# Over in total across chunks each under the limit, one byte over, and in a single chunk.
-@pytest.mark.parametrize(
-    "sizes", [[600, 600, 600], [512, 513], [1025]], ids=["over", "one_over", "one_chunk"]
-)
-async def test_body_over_the_limit_gets_413_in_the_route_envelope(
-    path: str, declared: bool | bytes, sizes: list[int], root_path: str, path_has_root: bool
+async def test_the_refusal_uses_the_route_envelope(
+    path: str, root_path: str, path_has_root: bool
 ) -> None:
-    read = []
-    sent, receives = await _post(
-        _reading_app(read),
+    sent, _ = await _post(
+        _reading_app([]),
         path,
-        [b"x" * size for size in sizes],
-        declared,
+        [b"x" * (_LIMIT + 1)],
+        True,
         root_path=root_path,
         path_has_root=path_has_root,
     )
@@ -147,19 +145,29 @@ async def test_body_over_the_limit_gets_413_in_the_route_envelope(
     headers = dict(start["headers"])
     assert headers[b"content-type"] == b"application/json"
     assert headers[b"content-length"] == str(len(body["body"])).encode()
-    assert headers[b"connection"] == b"close"
+    # The server discards the rest of the body and keeps the connection (see the uvicorn test).
+    assert b"connection" not in headers
     message = f"Request body is over the {_LIMIT}-byte limit."
     if path.startswith("/v1/messages"):
-        expected = {"type": "error", "error": {"type": "request_too_large", "message": message}}
+        expected = json.loads(anthropic_error_response(message, "request_too_large", 413).body)
     else:
-        expected = {
-            "object": "error",
-            "message": message,
-            "type": "RequestTooLargeError",
-            "param": None,
-            "code": 413,
-        }
+        expected = ErrorResponse(message=message, type="RequestTooLargeError", code=413)
+        expected = expected.model_dump()
     assert json.loads(body["body"]) == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "declared", [True, False, b"many"], ids=["content_length", "chunked", "bad_length"]
+)
+# Over in total across chunks each under the limit, one byte over, and in a single chunk.
+@pytest.mark.parametrize(
+    "sizes", [[600, 600, 600], [512, 513], [1025]], ids=["over", "one_over", "one_chunk"]
+)
+async def test_body_over_the_limit_gets_413(declared: bool | bytes, sizes: list[int]) -> None:
+    read = []
+    sent, receives = await _post(_reading_app(read), _PATHS[0], [b"x" * n for n in sizes], declared)
+    assert sent[0]["status"] == 413
     assert read == []
     # A declared size is refused unread; a chunked body is read until it is over the limit.
     assert receives == (0 if declared is True else min(len(sizes), 2))
@@ -209,18 +217,20 @@ async def test_errors_other_than_the_synthetic_disconnect_propagate(
 
 
 @pytest.mark.asyncio
-async def test_overflow_after_the_response_started_ends_it_with_an_error() -> None:
+async def test_a_body_read_after_the_response_started_is_not_counted() -> None:
+    """What a disconnect listener reads after the response starts passes on uncounted."""
+    seen = []
+
     async def app(scope: dict, receive: Callable, send: Callable) -> None:
         await send({"type": "http.response.start", "status": 200, "headers": []})
-        while (await receive())["type"] == "http.request":
-            pass
-        await send({"type": "http.response.body", "body": b"late"})
+        while (message := await receive())["type"] == "http.request":
+            seen.append(len(message.get("body", b"")))
+        await send({"type": "http.response.body", "body": b"done"})
 
-    sent = []
-    with pytest.raises(RuntimeError, match="after the response started"):
-        await _post(app, _PATHS[0], [b"x" * 600] * 2, declared=False, sent=sent)
-    # Only the start escaped: the client never sees the response complete.
-    assert sent == [{"type": "http.response.start", "status": 200, "headers": []}]
+    sent, _ = await _post(app, _PATHS[0], [b"x" * 600] * 3, declared=False)
+    assert seen == [600] * 3
+    assert [m["type"] for m in sent] == ["http.response.start", "http.response.body"]
+    assert sent[1]["body"] == b"done"
 
 
 @pytest.mark.asyncio
@@ -237,9 +247,8 @@ async def test_a_route_that_ignores_its_body_does_not_read_it() -> None:
     [("", True), ("/api", True), ("/api", False)],
     ids=["root", "mounted", "root_path_only"],
 )
-@pytest.mark.parametrize("exempted", [True, False], ids=["exempt", "other_path"])
 async def test_an_exempt_path_is_passed_on_unlimited(
-    declared: bool, root_path: str, path_has_root: bool, exempted: bool
+    declared: bool, root_path: str, path_has_root: bool
 ) -> None:
     read = []
     path = _PATHS[0]
@@ -248,12 +257,101 @@ async def test_an_exempt_path_is_passed_on_unlimited(
         path,
         [b"x" * 600] * 3,
         declared,
-        exempt=frozenset({path if exempted else "/v1/decisions"}),
+        exempt=frozenset({path}),
         root_path=root_path,
         path_has_root=path_has_root,
     )
-    if exempted:
-        assert sent[0]["status"] == 200
-        assert read == [1800]
-    else:
-        assert sent[0]["status"] == 413
+    assert sent[0]["status"] == 200
+    assert read == [1800]
+
+
+@pytest.mark.asyncio
+async def test_another_paths_exemption_does_not_pass_a_path_on() -> None:
+    sent, _ = await _post(
+        _reading_app([]), _PATHS[0], [b"x" * 600] * 3, False, exempt=frozenset({"/v1/decisions"})
+    )
+    assert sent[0]["status"] == 413
+
+
+class _Chat(BaseModel):
+    text: str
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "http",
+    [
+        # uvicorn uses httptools when it is installed; requirements.txt declares plain uvicorn.
+        pytest.param(
+            "httptools",
+            marks=pytest.mark.skipif(
+                importlib.util.find_spec("httptools") is None, reason="httptools not installed"
+            ),
+        ),
+        "h11",
+    ],
+)
+@pytest.mark.parametrize("declared", [True, False], ids=["content_length", "chunked"])
+async def test_a_client_still_uploading_gets_the_413_from_uvicorn(
+    http: str, declared: bool
+) -> None:
+    """An asyncio client writes the whole body before it reads, and still gets the 413.
+
+    The raw-ASGI tests above cannot see a connection reset, which a ``connection: close`` on the
+    refusal causes here.
+    """
+    app = FastAPI()
+
+    @app.post("/v1/chat/completions")
+    async def chat(request: _Chat) -> dict:
+        return {"length": len(request.text)}
+
+    app.add_middleware(RequestBodyLimitMiddleware, max_bytes=1 << 20)
+    client_ports = []
+
+    def record_connection(app: Callable) -> Callable:
+        """Record each request's client port, outside the limiter, to see connection reuse."""
+
+        async def recorded(scope: dict, receive: Callable, send: Callable) -> None:
+            if scope["type"] == "http":
+                client_ports.append(scope["client"][1])
+            await app(scope, receive, send)
+
+        return recorded
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    server = uvicorn.Server(uvicorn.Config(record_connection(app), http=http, log_level="error"))
+    serving = asyncio.create_task(server.serve(sockets=[sock]))
+    body = b'{"text": "' + b"x" * (16 << 20) + b'"}'
+
+    async def chunks() -> AsyncIterator[bytes]:
+        for i in range(0, len(body), 1 << 20):
+            yield body[i : i + (1 << 20)]
+
+    try:
+        async with asyncio.timeout(30):
+            while not server.started:
+                # Surfaces a server that failed to start instead of waiting for it.
+                assert not serving.done(), serving.result()
+                await asyncio.sleep(0.01)
+        async with httpx.AsyncClient(timeout=30) as client:
+            url = f"http://127.0.0.1:{port}/v1/chat/completions"
+            headers = {"content-type": "application/json"}
+            for _ in range(2):
+                response = await client.post(
+                    url, content=body if declared else chunks(), headers=headers
+                )
+                assert response.status_code == 413
+                assert response.json()["type"] == "RequestTooLargeError"
+            response = await client.post(url, content=b'{"text": "ok"}', headers=headers)
+            assert response.json() == {"length": 2}
+        # The server discarded each refused body and kept the connection for the next request.
+        assert len(client_ports) == 3 and len(set(client_ports)) == 1
+    finally:
+        server.should_exit = True
+        try:
+            await asyncio.wait_for(serving, 30)
+        finally:
+            sock.close()

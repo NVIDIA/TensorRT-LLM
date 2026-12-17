@@ -66,10 +66,15 @@ SELF_LIMITED_PATHS = frozenset({SYSTEMONE_PATH, DECISIONS_PATH})
 
 
 async def _read_bounded_body(request: Request, max_bytes: int) -> bytes:
+    too_large = _DecisionBodyError(413, f"The request body exceeds {max_bytes >> 20} MiB.")
+    declared = request.headers.get("content-length", "")
+    if declared.isdigit() and int(declared) > max_bytes:
+        # Refused unread, as the server-wide body limit refuses other routes.
+        raise too_large
     data = bytearray()
     async for chunk in request.stream():
         if len(data) + len(chunk) > max_bytes:
-            raise _DecisionBodyError(413, f"The request body exceeds {max_bytes >> 20} MiB.")
+            raise too_large
         data += chunk
     return bytes(data)
 
@@ -98,7 +103,7 @@ async def _read_openai_body(request: Request, encodings: list[str]) -> None:
 def decision_route_handler(route: APIRoute) -> Callable[[Request], Awaitable[Response]]:
     """Validate a public JSON request and format errors for its decision protocol."""
     handle = APIRoute.get_route_handler(route)
-    systemone_route = route.path == "/v1/systemone"
+    systemone_route = route.path == SYSTEMONE_PATH
 
     def error(
         request: Request,

@@ -18,7 +18,9 @@ import asyncio
 import json
 import re
 import time
+from collections.abc import AsyncIterator
 from http import HTTPStatus
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -1564,7 +1566,7 @@ def test_count_tokens_spreads_over_context_workers():
         (500, "api_error"),
     ],
 )
-def test_anthropic_error_type_follows_the_status(status, error_type):
+def test_anthropic_error_type_follows_the_status(status: int, error_type: str) -> None:
     assert anthropic_error_type(status) == error_type
 
 
@@ -1578,8 +1580,8 @@ def test_anthropic_error_type_follows_the_status(status, error_type):
     ids=["client_error", "body_limit", "no_status"],
 )
 def test_disagg_count_tokens_answers_a_worker_rejection(
-    worker_error, status, reply_status, error_type, tmp_path
-):
+    worker_error: dict[str, str], status: int, reply_status: int, error_type: str, tmp_path: Path
+) -> None:
     from tensorrt_llm.serve.anthropic_protocol import AnthropicCountTokensRequest
 
     body = json.dumps({"type": "error", "error": worker_error})
@@ -1606,16 +1608,21 @@ def test_disagg_count_tokens_answers_a_worker_rejection(
     [
         (
             413,
-            {"type": "request_too_large", "message": "Request body is over a server's size limit."},
+            {
+                "type": "request_too_large",
+                "message": "Request body is over a server's request body limit.",
+            },
         ),
         (400, {"type": "api_error", "message": "Internal server error"}),
     ],
     ids=["body_limit", "other_error"],
 )
-def test_disagg_stream_reports_a_generation_server_rejection(status, error, tmp_path):
+def test_disagg_stream_reports_a_generation_server_rejection(
+    status: int, error: dict[str, str], tmp_path: Path
+) -> None:
     """A generation server's rejection after the stream started ends it with one error event."""
 
-    async def generation():
+    async def generation() -> AsyncIterator[bytes]:
         raise aiohttp.ClientResponseError(
             request_info=Mock(), history=(), status=status, message="from 10.0.0.7:8001"
         )

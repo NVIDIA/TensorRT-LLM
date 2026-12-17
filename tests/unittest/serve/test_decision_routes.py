@@ -6,10 +6,12 @@ import asyncio
 import gzip
 import json
 import sys
+from collections.abc import Iterator
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 import torch
+from starlette.requests import Request
 from test_common.serve.app_factory import AggConfig
 from test_common.serve.fakes import ScriptedOutput
 from test_common.serve.routes import effective_routes
@@ -434,6 +436,45 @@ def _nested(depth):
     return value
 
 
+def _chunks(mib: int) -> Iterator[bytes]:
+    """``mib`` MiB of spaces in 1 MiB chunks, sent without a declared length."""
+    for _ in range(mib):
+        yield b" " * (1 << 20)
+
+
+@pytest.mark.parametrize(
+    "declared, chunks, refused",
+    [
+        (b"9", [], True),
+        (b"8", [b"abcdefgh"], False),
+        (None, [b"abcd", b"efgh"], False),
+        (None, [b"abcd", b"efghi"], True),
+    ],
+    ids=["declared_over_unread", "declared_at_limit", "chunked_at_limit", "chunked_one_over"],
+)
+def test_bounded_body_reader_refuses_over_its_limit(
+    declared: bytes | None, chunks: list[bytes], refused: bool
+) -> None:
+    """The decision routes' own reader: a declared length is refused before any read."""
+    messages = [
+        {"type": "http.request", "body": chunk, "more_body": i < len(chunks) - 1}
+        for i, chunk in enumerate(chunks)
+    ]
+
+    async def receive() -> dict:
+        assert declared is None or int(declared) <= 8, "a body declared over the limit was read"
+        return messages.pop(0)
+
+    headers = [(b"content-length", declared)] if declared is not None else []
+    request = Request({"type": "http", "method": "POST", "headers": headers}, receive)
+    if refused:
+        with pytest.raises(routes._DecisionBodyError) as error:
+            asyncio.run(routes._read_bounded_body(request, 8))
+        assert error.value.status == 413
+    else:
+        assert asyncio.run(routes._read_bounded_body(request, 8)) == b"abcdefgh"
+
+
 def test_systemone_applies_typesafe_request_rules(serve_env, scoring, monkeypatch):
     # A server-wide body limit of 64 MiB + 1 B, so one rejected body below is over it too.
     monkeypatch.setenv("TRTLLM_MM_EMBEDS_MAX_BYTES", "1")
@@ -497,6 +538,15 @@ def test_systemone_applies_typesafe_request_rules(serve_env, scoring, monkeypatc
         res = post(content, encoding)
         assert res.status_code == status, (encoding, content[:32], res.text)
         assert isinstance(res.json()["detail"], str)
+    # A declared length over 32 MiB is refused unread: the valid body sent is never parsed.
+    headers = {"content-type": "application/json", "content-length": str((32 << 20) + 1)}
+    res = client.post("/v1/systemone", content=wire, headers=headers)
+    assert res.status_code == 413 and "32 MiB" in res.json()["detail"]
+    # A body over 32 MiB sent in chunks, without a declared length, is counted.
+    res = client.post(
+        "/v1/systemone", content=_chunks(33), headers={"content-type": "application/json"}
+    )
+    assert res.status_code == 413 and "32 MiB" in res.json()["detail"]
     assert scoring.await_count == len(accepted)
 
 
@@ -801,6 +851,21 @@ def test_openai_enforces_body_cap_and_validates_off_event_loop(serve_env, monkey
         assert oversized.headers["x-request-id"]
         err = oversized.json()["error"]
         assert err["type"] == "invalid_request_error" and "32 MiB" in err["message"]
+
+    # A declared length over 32 MiB is refused unread: the short body sent is never parsed.
+    declared = client.post(
+        "/v1/decisions",
+        content=b"{}",
+        headers={"content-type": "application/json", "content-length": str((32 << 20) + 1)},
+    )
+    assert declared.status_code == 413
+    assert "32 MiB" in declared.json()["error"]["message"]
+    # A body over 32 MiB sent in chunks, without a declared length, is counted.
+    chunked = client.post(
+        "/v1/decisions", content=_chunks(33), headers={"content-type": "application/json"}
+    )
+    assert chunked.status_code == 413
+    assert "32 MiB" in chunked.json()["error"]["message"]
 
     # Unsupported encoding with oversized body is rejected with 415 before streaming.
     bad_encoding = client.post(

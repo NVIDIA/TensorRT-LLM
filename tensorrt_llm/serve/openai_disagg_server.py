@@ -67,7 +67,8 @@ from tensorrt_llm.serve.disagg_auth import (redact_opaque_state_detail,
 from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
-from tensorrt_llm.serve.middleware.body_limit import request_body_limit
+from tensorrt_llm.serve.middleware.body_limit import (is_relayed_refusal,
+                                                      request_body_limit)
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
@@ -81,7 +82,6 @@ from tensorrt_llm.serve.perf_metrics import (DisaggPerfMetricsCollector,
                                              PerfMetricsJsonlWriter,
                                              combine_disagg_metrics)
 from tensorrt_llm.serve.prompt_embeds import (has_prompt_embeds_parts,
-                                              prompt_embeds_max_bytes,
                                               raw_body_has_prompt_embeds)
 from tensorrt_llm.serve.responses_utils import (UCompletionResponseOrGenerator,
                                                 get_steady_clock_now_in_seconds,
@@ -350,9 +350,9 @@ class OpenAIDisaggServer:
         self.app.state.trust_kv_hints = envs.TRTLLM_TRUST_KV_HINTS
         self.app.router.route_class = KvHintsRoute
 
-        # Workers may enable prompt_embeds, so the proxy admits what any worker admits.
-        max_request_body_bytes = request_body_limit(mm_embeds_max_bytes() +
-                                                    prompt_embeds_max_bytes())
+        # Disaggregated serving refuses prompt_embeds, so only the multimodal
+        # embeddings limit counts, as on a worker without prompt_embeds.
+        max_request_body_bytes = request_body_limit(mm_embeds_max_bytes())
         if self._collect_perf_metrics:
             register_middlewares(self.app,
                                  max_request_body_bytes=max_request_body_bytes,
@@ -526,7 +526,8 @@ class OpenAIDisaggServer:
                 return Response(status_code=_CLIENT_CLOSED_REQUEST_STATUS)
             except Exception as e:
                 # Usually raises; returns a Response for worker errors that
-                # carry a machine-readable code (context_length_exceeded).
+                # carry a machine-readable code (context_length_exceeded) and
+                # for a worker's body limit refusal (413).
                 return self._finish_failed_request(e, req, hooks)
         return wrapper
 
@@ -606,8 +607,9 @@ class OpenAIDisaggServer:
 
         Must be called while ``error`` is being handled: _handle_exception logs
         with traceback.format_exc(). Raises HTTPException in most cases, returns
-        a JSONResponse for worker errors that carry a machine-readable code, and
-        returns None after an engine fatal error (SIGINT already sent).
+        a JSONResponse for worker errors that carry a machine-readable code and
+        for a worker's 413, and returns None after an engine fatal error
+        (SIGINT already sent).
         """
         return self._handle_exception(error)
 
@@ -831,10 +833,11 @@ class OpenAIDisaggServer:
                                         type="BadRequestError",
                                         code=CONTEXT_LENGTH_EXCEEDED_CODE,
                                     ).model_dump())
-            if status == 413:
-                # A worker's body limit can be below this server's, as for a
-                # worker without prompt_embeds. Answer as this server's own
-                # limit does (RequestBodyLimitMiddleware).
+            if is_relayed_refusal(exception):
+                # A worker's request can be over its body limit when this
+                # server's is not: a generation request is larger, and limits
+                # come from each server's environment. Answer as this server's
+                # own limit does (RequestBodyLimitMiddleware).
                 return JSONResponse(status_code=status,
                                     content=ErrorResponse(
                                         message=message,
