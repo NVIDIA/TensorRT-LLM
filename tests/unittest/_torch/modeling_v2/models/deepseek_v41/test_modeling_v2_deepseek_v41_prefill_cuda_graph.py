@@ -20,6 +20,7 @@ pytestmark = pytest.mark.cpu_only
     "mod_path",
     [
         "flash_nvfp4__sm_103__dep2.modeling",
+        "flash_nvfp4__sm_103__cep2.modeling",
         "flash_nvfp4__sm_103__dep.modeling",
         "flash_nvfp4__sm_103__tep8_moe_tp4_ep2.modeling",
         "flash_nvfp4__sm_103__default.attention_dp.core",

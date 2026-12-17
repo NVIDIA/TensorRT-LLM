@@ -16,6 +16,7 @@ from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, t
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.kernels.gemm.low_m_gemm import (
     LowMPlan,
     encode_choice,
+    is_full_sm103,
     k31_low_m_gemm,
     plan_choice,
 )
@@ -31,6 +32,7 @@ def low_m_choice(plan: Optional[LowMPlan], hidden_states: torch.Tensor, weight: 
         plan is None
         or hidden_states.dim() != 2
         or hidden_states.dtype != torch.bfloat16
+        or weight.dim() != 2
         or weight.dtype != torch.bfloat16
         or not hidden_states.is_contiguous()
         or not weight.is_contiguous()
@@ -38,7 +40,18 @@ def low_m_choice(plan: Optional[LowMPlan], hidden_states: torch.Tensor, weight: 
         or weight.data_ptr() % 32
     ):
         return None
-    return plan_choice(plan, hidden_states.shape[0], weight.shape[0], weight.shape[1])
+    choice = plan_choice(
+        plan, hidden_states.shape[0], weight.shape[0], weight.shape[1], local_weight=True
+    )
+    if choice is not None and choice[0] == "tgv_tma":
+        if (
+            not hidden_states.is_cuda
+            or hidden_states.shape[1] != weight.shape[1]
+            or hidden_states.device != weight.device
+            or not is_full_sm103(hidden_states.get_device())
+        ):
+            return None
+    return choice
 
 
 def _cell(why: str, m: int, n: int, k: int, layout: str, kind: str) -> Cell:
@@ -61,12 +74,12 @@ class K31LowMLinear(OpWrapper):
 
     CELLS: tuple[Cell, ...] = (
         _cell(
-            "TEP32 KDA [q|k|v|g] at a DFlash2 width-8 verify (8 rows): split-K",
+            "TEP32 KDA [q|k|v|g] at a DFlash2 width-8 verify (8 rows): chunked split-K",
             8,
             1536,
             7168,
             "tep32",
-            "splitk",
+            "splitkc",
         ),
         _cell(
             "TEP32 packed DSA hidden projection with the gate at 8 rows: split-K",
@@ -88,7 +101,14 @@ class K31LowMLinear(OpWrapper):
             "tep16",
             "splitkc",
         ),
-        _cell("TEP16 MLA q_b at 6 rows (one width-6 verify): TGV", 6, 1152, 1536, "tep16", "tgv"),
+        _cell(
+            "TEP16 MLA q_b at 6 rows (one width-6 verify): chunked split-K",
+            6,
+            1152,
+            1536,
+            "tep16",
+            "splitkc",
+        ),
         _cell(
             "TEP16 KDA [q|k|v|g] at 24 rows: chunked split-K (the general target's bits)",
             24,
@@ -139,6 +159,9 @@ class K31LowMLinear(OpWrapper):
             "dep16",
             "cublas",
         ),
+        _cell("GB300 MLA output at 150 rows", 150, 7168, 12288, "gb300_dep_output", "tgv_tma"),
+        _cell("GB300 MoE output at 168 rows", 168, 7168, 3584, "gb300_dep_output", "tgv_tma"),
+        _cell("GB300 MoE output at 210 rows", 210, 7168, 3584, "gb300_dep_output", "tgv_tma"),
     )
 
     note = """

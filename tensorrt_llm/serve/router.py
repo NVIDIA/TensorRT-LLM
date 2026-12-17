@@ -28,6 +28,7 @@ from tensorrt_llm.llmapi.disagg_utils import (MetadataServerConfig,
                                               RouterConfig, ServerRole)
 from tensorrt_llm.logger import logger
 from tensorrt_llm.serve.conversation_id import get_request_routing_id
+from tensorrt_llm.serve.coordinator_auth import CoordinatorSession
 from tensorrt_llm.serve.metadata_server import JsonDictionary
 from tensorrt_llm.serve.openai_protocol import (ChatCompletionRequest,
                                                 ResponsesRequest)
@@ -2649,11 +2650,14 @@ class CoordinatorDelegatingRouter(Router):
     service needs no worker-specific branching.
     """
 
-    def __init__(self,
-                 coordinator_url: str,
-                 local_router: "Router",
-                 role: str,
-                 request_timeout_s: float = 5.0):
+    def __init__(
+            self,
+            coordinator_url: str,
+            local_router: "Router",
+            role: str,
+            request_timeout_s: float = 5.0,
+            session_provider: Optional[Callable[[],
+                                                CoordinatorSession]] = None):
         # Intentionally NOT calling Router.__init__: this is a thin proxy whose
         # server-pool state lives on the wrapped local router (see __getattr__).
         # coordinator_url may be a TCP URL or unix:/path (UDS avoids the TCP
@@ -2672,7 +2676,11 @@ class CoordinatorDelegatingRouter(Router):
                                   if self.pooled else request_timeout_s)
         # Ask /select for the output-length prediction (output_length_prediction).
         self._predict_output_length = False
-        self._session: Optional[aiohttp.ClientSession] = None
+        self._session: Optional[CoordinatorSession] = None
+        # The coordinator session of the owner, which signs the requests with the
+        # owner's key and closes the session; without one this router opens and
+        # closes an unsigned session of its own.
+        self._session_provider = session_provider
         # A pooled seat is a hard admission cap released only by its /finish: the pooled
         # queue is unbounded, and each finish is retried until the coordinator would have
         # expired the reservation itself.
@@ -2706,7 +2714,9 @@ class CoordinatorDelegatingRouter(Router):
         return getattr(self._local, name)
 
     @property
-    def session(self) -> aiohttp.ClientSession:
+    def session(self) -> CoordinatorSession:
+        if self._session_provider is not None:
+            return self._session_provider()
         if self._session is None:
             from tensorrt_llm.serve.disagg_coordinator import \
                 make_coordinator_session
@@ -3111,10 +3121,12 @@ class CoordinatorDelegatingRouter(Router):
                 else:
                     delay = min(delay,
                                 COORDINATOR_POOLED_FINISH_MAX_RETRY_DELAY_S)
+                    # A malformed finish is never taken; a refused signature (401,
+                    # for example while clocks are apart) may be taken later.
                     give_up = (isinstance(e, _CoordinatorFinishError)
-                               and 400 <= e.status < 500) or (time.monotonic() +
-                                                              delay
-                                                              >= give_up_at)
+                               and 400 <= e.status < 500
+                               and e.status != 401) or (time.monotonic() + delay
+                                                        >= give_up_at)
                 if give_up:
                     logger.warning(
                         f"CoordinatorDelegatingRouter finish failed after "
