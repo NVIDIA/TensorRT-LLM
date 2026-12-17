@@ -25,7 +25,9 @@ DSpark drafter it ships with is not used.
   (`4 tanh(g / 4) sigmoid(g) * 25 tanh(u / 25)`). The checkpoint stores layers 0-39 in NVFP4 (with
   per-token 4/6 NVFP4 activations) and layers 40-47 in MXFP8.
 * **Images.** Never resized: an image is padded to 40x40-pixel tiles and each tile is one prompt
-  token. A 23-layer ViT (width 1024, 20-pixel patches, a learned 32x32 position grid
+  token. An image's side is at most 4,096 pixels (`MAX_IMAGE_SIDE`), the top of the range the
+  model card gives; the input processor and the admission check refuse a larger image. A
+  23-layer ViT (width 1024, 20-pixel patches, a learned 32x32 position grid
   interpolated to the image, 2-D rotary, a class token, layer scales) runs on each image alone; a
   merger turns each tile's 2x2 patches into one row of the text width, which replaces the
   normalized embedding of the tile's placeholder token (`<|unused_200054|>`).

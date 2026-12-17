@@ -7,12 +7,12 @@ forward in plain torch: at the small geometry with random weights, and on the re
 when the checkpoint is under `LLM_MODELS_ROOT`. The splice runs through the small model
 (`_inkling2_small_model.py`): a step's placeholder rows carry the tower's rows and every other
 row its token's embedding, and a prompt whose chunks split an image gives the logits of the
-prompt computed whole, to the rounding of steps of other sizes.
+prompt computed whole, to the rounding of steps of other sizes. The checks that need no GPU (the
+admission of a payload, the rows a step takes from the tower) are in `test_vision_shell.py`.
 """
 
 import json
 import os
-from types import SimpleNamespace
 
 import _inkling2_small_model as small
 import pytest
@@ -30,7 +30,6 @@ from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_1
     weights as w,
 )
 from tensorrt_llm._utils import get_sm_version
-from tensorrt_llm.inputs.multimodal import MultimodalParams, MultimodalRuntimeData
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or get_sm_version() != 103,
@@ -44,6 +43,9 @@ VOCAB = SMALL_TEXT["unpadded_vocab_size"]
 AFTER_IMAGE = 120
 DECODE_STEPS = 16
 CHECKPOINT = os.path.join(os.environ.get("LLM_MODELS_ROOT", ""), "Inkling-2-Small")
+#: Two tower calls that hold other images agree to the rounding of the tower's GEMMs, and not
+#: always bit for bit: cuBLASLt picks a GEMM's kernel by the call's row count (`cublas_mm`).
+ROW_COUNT_ROUNDING = dict(atol=2e-2, rtol=2e-2)
 
 
 def _tower(tensors: dict, dims: InklingVisionDims) -> vision.VisionTower:
@@ -81,15 +83,23 @@ def test_the_tower_gives_the_reference_rows(small_tower, sizes):
 
 
 @torch.inference_mode()
-def test_an_image_does_not_change_another_images_rows(small_tower):
-    """Attention stays within an image: a second image leaves the first one's rows as they are
-    alone."""
+def test_an_image_does_not_change_another_images_rows(
+    small_tower: tuple[vision.VisionTower, dict[str, torch.Tensor], InklingVisionDims],
+) -> None:
+    """Attention stays within an image. Other pixels in the second image leave the first one's
+    rows bit for bit as they were: the two calls have the same row counts. Without the second
+    image, the first one's rows are the same to the rounding of a call of another row count."""
     tower, _, _ = small_tower
     pair = small.random_images([(80, 120), (40, 80)], seed=5)
+    other = small.random_images([(80, 120), (40, 80)], seed=6)
     first_tiles = 2 * 3
-    alone = tower(pair["pixel_values"][:first_tiles], pair["image_grid_thw"][:1])
     both = tower(pair["pixel_values"], pair["image_grid_thw"])
-    torch.testing.assert_close(both[:first_tiles], alone, atol=0, rtol=0)
+    pixels = torch.cat([pair["pixel_values"][:first_tiles], other["pixel_values"][first_tiles:]])
+    changed = tower(pixels, pair["image_grid_thw"])
+    torch.testing.assert_close(changed[:first_tiles], both[:first_tiles], atol=0, rtol=0)
+    assert not torch.equal(changed[first_tiles:], both[first_tiles:])
+    alone = tower(pair["pixel_values"][:first_tiles], pair["image_grid_thw"][:1])
+    torch.testing.assert_close(both[:first_tiles].float(), alone.float(), **ROW_COUNT_ROUNDING)
 
 
 @pytest.mark.skipif(
@@ -195,17 +205,43 @@ def test_the_image_reaches_the_logits_after_it_and_not_before(model):
     assert (first[start:] - other[start:]).abs().mean() > 0.05
 
 
+_THREE = [(80, 120), (40, 80), (80, 40)]
+
+
 @pytest.mark.parametrize(
-    "chunks",
-    [[24, 15], [21, 3, 15], [20, 6, 13]],
-    ids=["image_split_in_two", "image_over_three_chunks", "image_its_own_chunk"],
+    "sizes, chunks",
+    [
+        ([(80, 120)], [24, 15]),
+        ([(80, 120)], [21, 3, 15]),
+        ([(80, 120)], [20, 6, 13]),
+        (_THREE, [24, 19]),
+        (_THREE, [28, 15]),
+        (_THREE, [21, 6, 2, 14]),
+    ],
+    ids=[
+        "image_split_in_two",
+        "image_over_three_chunks",
+        "image_its_own_chunk",
+        "first_of_three_images_split",
+        "split_between_images",
+        "three_images_over_four_chunks",
+    ],
 )
 @torch.inference_mode()
-def test_each_chunk_splices_its_slice_of_the_rows(model, monkeypatch, chunks):
+def test_each_chunk_splices_its_slice_of_the_rows(
+    model: small.SmallModel,
+    monkeypatch: pytest.MonkeyPatch,
+    sizes: list[tuple[int, int]],
+    chunks: list[int],
+) -> None:
     """A chunk's placeholder rows carry the tower's rows for the image tokens it holds, in
-    order, whichever way the chunks split the image."""
-    images = small.random_images([(80, 120)], seed=16)
-    prompt = _prompt(seed=17)
+    order, whichever way the chunks split the images. The rows are those of a tower call on all
+    the request's images: bit for bit when the request holds one image, and to the rounding of a
+    call of another row count when it holds three, since a chunk's call then takes only the
+    images it reads."""
+    rounding = dict(atol=0, rtol=0) if len(sizes) == 1 else ROW_COUNT_ROUNDING
+    images = small.random_images(sizes, seed=16)
+    prompt = _prompt(seed=17, tiles=images["pixel_values"].shape[0])
     rows = model.model.vision_tower(images["pixel_values"], images["image_grid_thw"])
     recorded = _recording_embeddings(model, monkeypatch)
     _run(model, prompt, chunks, images)
@@ -214,7 +250,8 @@ def test_each_chunk_splices_its_slice_of_the_rows(model, monkeypatch, chunks):
     for n, partial in zip(chunks, recorded):
         is_image = torch.tensor(prompt[start : start + n], device="cuda") == small.IMAGE_ID
         count = int(is_image.sum())
-        torch.testing.assert_close(partial[is_image], rows[done : done + count], atol=0, rtol=0)
+        expected = rows[done : done + count]
+        torch.testing.assert_close(partial[is_image].float(), expected.float(), **rounding)
         start, done = start + n, done + count
     assert done == rows.shape[0]
 
@@ -242,109 +279,3 @@ def test_chunks_through_an_image_give_the_whole_prompts_logits(model):
     whole = _run_and_decode(model, prompt, [len(prompt)], images, tokens)
     chunked = _run_and_decode(model, prompt, [24, len(prompt) - 24], images, tokens)
     small.assert_logits_agree(chunked[24:], whole[24:])
-
-
-def test_admission_refuses_a_malformed_payload(model):
-    tower = model.model.vision_tower
-    good = small.random_images([(80, 120)], seed=18)
-    request = SimpleNamespace(py_multimodal_data={"image": dict(good)})
-    vision.validate_request(tower, request)
-    request.py_multimodal_data = {"image": dict(good, pixel_values=good["pixel_values"][:5])}
-    with pytest.raises(ValueError, match="describes 6 tiles"):
-        vision.validate_request(tower, request)
-    request.py_multimodal_data = {"image": dict(good, image_grid_thw=torch.tensor([[1, 0, 3]]))}
-    with pytest.raises(ValueError, match="at least one row"):
-        vision.validate_request(tower, request)
-    request.py_multimodal_data = {
-        "image": dict(good),
-        "multimodal_embed_mask_cumsum": torch.tensor([3]),
-    }
-    with pytest.raises(ValueError, match="3 image placeholders"):
-        vision.validate_request(tower, request)
-    with pytest.raises(ValueError, match="without its vision tower"):
-        vision.validate_request(None, request)
-
-
-# ------------------------------------------- the placeholder id in a request without images ---
-
-
-def _step(requests) -> dict:
-    """What the engine hands the shell for a step of context requests. `requests` holds, per
-    request, its prompt, the chunk `[begin, end)` the step computes, and how it carries images:
-    None, "whole" (no `multimodal_runtime`) or "runtime". The tower of these tests returns
-    `pixel_values`, and a request's rows count up from 100 times its number in the step."""
-    params, ids = [], []
-    for number, (prompt, begin, end, images) in enumerate(requests):
-        if images is not None:
-            mask = torch.tensor(prompt) == small.IMAGE_ID
-            rows = 100.0 * number + torch.arange(int(mask.sum()), dtype=torch.float32)[:, None]
-            runtime = None
-            if images == "runtime":
-                runtime = MultimodalRuntimeData(
-                    past_seen_token_num=begin, chunk_end_pos=end, embed_mask_cumsum=mask.cumsum(0)
-                )
-            params.append(
-                MultimodalParams(
-                    multimodal_data={"image": {"pixel_values": rows, "image_grid_thw": None}},
-                    multimodal_runtime=runtime,
-                    input_ids_start_offset=len(ids),
-                )
-            )
-        ids.extend(prompt[begin:end])
-    placeholders = [row for row, token in enumerate(ids) if token == small.IMAGE_ID]
-    return dict(
-        multimodal_params=params,
-        mm_token_indices=torch.tensor(placeholders, dtype=torch.int64),
-    )
-
-
-def _pixel_values(pixel_values, image_grid_thw):
-    return pixel_values
-
-
-def test_a_placeholder_id_without_images_keeps_its_token_row():
-    """The step's indices name the placeholder id in every context request; the rows the shell
-    replaces are those of the requests with images, each request's own."""
-    image = small.IMAGE_ID
-    kwargs = _step(
-        [
-            ([5, image, 6, image, 7], 0, 5, None),
-            ([1, 2, image, image, image, 3, 4, 8, 9], 0, 9, "runtime"),
-            ([image, 9], 0, 2, None),
-            ([image, image, 3], 0, 3, "whole"),
-        ]
-    )
-    assert kwargs["mm_token_indices"].tolist() == [1, 3, 7, 8, 9, 14, 16, 17]
-    rows, indices = vision.multimodal_embeds(_pixel_values, kwargs)
-    assert indices.tolist() == [7, 8, 9, 16, 17]
-    assert indices.dtype == torch.int64
-    assert rows[:, 0].tolist() == [100, 101, 102, 300, 301]
-
-
-def test_a_chunk_keeps_its_own_rows_beside_another_requests_placeholder_ids():
-    image = small.IMAGE_ID
-    chunked = [1] * 8 + [image] * 5 + [2] * 4
-    kwargs = _step([([image, 5, image, 6], 0, 4, None), (chunked, 10, 16, "runtime")])
-    assert kwargs["mm_token_indices"].tolist() == [0, 2, 4, 5, 6]
-    rows, indices = vision.multimodal_embeds(_pixel_values, kwargs)
-    assert indices.tolist() == [4, 5, 6]
-    assert rows[:, 0].tolist() == [102, 103, 104]
-
-
-def test_a_step_of_requests_with_images_only_keeps_the_engines_indices():
-    image = small.IMAGE_ID
-    kwargs = _step([([1, image, image], 0, 3, "runtime"), ([image, 2], 0, 2, "whole")])
-    rows, indices = vision.multimodal_embeds(_pixel_values, kwargs)
-    assert indices is kwargs["mm_token_indices"]
-    assert rows[:, 0].tolist() == [0, 1, 100]
-
-
-def test_a_request_short_of_placeholder_rows_fails_the_step():
-    """A request's rows never land in the request after it."""
-    image = small.IMAGE_ID
-    kwargs = _step([([1, image, image, 2], 0, 4, "runtime"), ([image, 3, image], 0, 3, None)])
-    indices = kwargs["mm_token_indices"]
-    assert indices.tolist() == [1, 2, 4, 6]
-    kwargs["mm_token_indices"] = indices[indices != 2]
-    with pytest.raises(AssertionError, match="2 rows from the tower and 1 placeholder rows"):
-        vision.multimodal_embeds(_pixel_values, kwargs)
