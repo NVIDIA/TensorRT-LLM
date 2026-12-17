@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import cloudpickle
 import pytest
 import torch
-from _torch.moe.models.kimi_k3.shared_expert_test_utils import _make_aux_stream_dict, requires_cuda
 from mpi4py import MPI
 from torch import nn
 
@@ -21,6 +20,16 @@ from tensorrt_llm._torch.utils import AuxStreamType
 
 cloudpickle.register_pickle_by_value(sys.modules[__name__])
 MPI.pickle.__init__(cloudpickle.dumps, cloudpickle.loads, pickle.HIGHEST_PROTOCOL)
+
+
+def _make_aux_stream_dict() -> dict[AuxStreamType, object]:
+    return {
+        AuxStreamType.Attention: object(),
+        AuxStreamType.MoeShared: object(),
+        AuxStreamType.MoeChunkingOverlap: object(),
+        AuxStreamType.MoeBalancer: object(),
+        AuxStreamType.MoeOutputMemset: object(),
+    }
 
 
 def _runtime_config() -> SimpleNamespace:
@@ -431,7 +440,7 @@ def _run_kimi_k3_moe_multi_rank_worker(attention_dp):
             os.environ["TRTLLM_FORCE_COMM_METHOD"] = previous_comm_method
 
 
-@requires_cuda
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 @pytest.mark.parametrize(
     "case, num_tokens, expected",
     [
@@ -492,6 +501,10 @@ def test_kimi_k3_router_down_fusion_gate(
 @pytest.mark.parametrize("mpi_pool_executor", [2], indirect=True)
 @pytest.mark.parametrize("attention_dp", [False, True], ids=["attention_tp", "attention_dp"])
 def test_kimi_k3_moe_multi_rank_output(mpi_pool_executor, attention_dp):
+    """Check MoE outputs with two GPUs for attention TP and DP.
+
+    Run these cases manually. The CI stages that select this file provide only one GPU.
+    """
     results = mpi_pool_executor.map(
         _run_kimi_k3_moe_multi_rank_worker,
         [attention_dp] * mpi_pool_executor.num_workers,

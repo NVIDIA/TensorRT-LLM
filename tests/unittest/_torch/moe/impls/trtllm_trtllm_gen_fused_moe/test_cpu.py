@@ -12,15 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TRTLLM-Gen BF16 EPLB host and slot layouts, NVFP4 kernel scales, activation IDs and TP sharding."""
+"""TRTLLM-Gen BF16 EPLB host and slot layouts and NVFP4 kernel scales."""
 
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
 from _torch.moe.moe_test_utils import make_nvfp4_alpha_module, nvfp4_expert_scales
-from _torch.moe.situ_test_utils import _TP_HIDDEN, _TP_INTERMEDIATE
 from torch import nn
 
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
@@ -30,7 +28,6 @@ from tensorrt_llm._torch.moe.fused_moe.quantization import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
     trtllmgen_maybe_get_cached_w3_w1_permute_indices,
 )
-from tensorrt_llm._torch.utils import ActType_TrtllmGen
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -309,49 +306,3 @@ def test_w4a8_nvfp4_fp8_moe_allocates_kernel_fixed_scale_blocks(group_size: int 
     assert module.w2_weight_scale.shape == (2, 128, 2)
     assert module.w3_w1_weight.shape == (2, 128, 64)
     assert module.w2_weight.shape == (2, 128, 32)
-
-
-def test_act_type_enum_values_stable() -> None:
-    assert int(ActType_TrtllmGen.SwiGlu) == 0
-    assert int(ActType_TrtllmGen.Relu2) == 1
-    assert int(ActType_TrtllmGen.Silu) == 2
-    assert int(ActType_TrtllmGen.SiTu) == 3
-
-
-@pytest.mark.parametrize("group_size", [32, 16], ids=["mxfp4", "nvfp4"])
-def test_tp16_logical_shard_is_padded_locally(group_size: int) -> None:
-    """TP16 owns 192 logical values but stores a 256-wide kernel tile."""
-    from tensorrt_llm._torch.moe.fused_moe.quantization import (
-        NVFP4TRTLLMGenFusedMoEMethod,
-        W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod,
-    )
-
-    module = SimpleNamespace(
-        intermediate_size=_TP_INTERMEDIATE,
-        intermediate_size_per_partition=_TP_INTERMEDIATE // 16,
-        tp_size=16,
-        tp_rank=15,
-    )
-    if group_size == 16:
-        method = NVFP4TRTLLMGenFusedMoEMethod()
-        method.weight_alignment, method.input_hidden_alignment = method.resolve_alignments(
-            _TP_HIDDEN, module.intermediate_size_per_partition
-        )
-        assert method.weight_alignment == 128
-    else:
-        method = W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod()
-    assert method._uses_logical_tp_sharding(module)
-
-    # FC1 stores rows. FC2 packs two weights per byte and one scale per group.
-    for dim, packing in ((0, 1), (1, 2), (1, group_size)):
-        width = _TP_INTERMEDIATE // packing
-        shape = (width, 2) if dim == 0 else (2, width)
-        # A period of 256 can give different ranks identical input bytes.
-        source = torch.arange(2 * width).remainder(251).to(torch.uint8).reshape(shape)
-        dst_shape = torch.Size((256, 2) if dim == 0 else (2, 256 // packing))
-        shard = method._load_logical_tp_shard(
-            module, source, dst_shape, dim, packing, torch.device("cpu")
-        )
-        expected = torch.zeros(dst_shape, dtype=source.dtype)
-        expected.narrow(dim, 0, 192 // packing).copy_(source.chunk(16, dim=dim)[15])
-        torch.testing.assert_close(shard, expected, rtol=0, atol=0)

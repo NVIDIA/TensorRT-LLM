@@ -4,7 +4,7 @@
 
 import pytest
 import torch
-from _torch.moe.dsv4_router_test_utils import (
+from _torch.moe.models.deepseek_v41.routing.dsv4_router_test_utils import (
     HIDDEN_SIZE,
     NUM_EXPERTS,
     ROUTED_SCALING_FACTOR,

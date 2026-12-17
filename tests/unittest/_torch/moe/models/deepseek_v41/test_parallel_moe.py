@@ -31,7 +31,6 @@ import pytest
 import torch
 import torch.nn.functional as F
 from _torch.helpers import per_token_cast_to_fp8_e8m0
-from _torch.moe import deepseek_v41_test_utils as parallel_moe
 from _torch.moe.deepseek_v41_test_utils import (
     _CLAMP,
     _HIDDEN_SIZE,
@@ -39,9 +38,12 @@ from _torch.moe.deepseek_v41_test_utils import (
     _NUM_EXPERTS,
     _ROUTED_SCALE,
     _TOP_K,
-    _local_mpi_topology,
     _nvfp4_input,
     _ReferenceRouting,
+)
+from _torch.moe.models.deepseek_v41.test_mpi_fixtures import _local_mpi_topology
+from _torch.moe.models.deepseek_v41.test_mpi_fixtures import (
+    parallel_moe_executor as _parallel_moe_executor,
 )
 from _torch.moe.quantize_utils import (
     BaseQuantizeUtil,
@@ -80,7 +82,7 @@ from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
 
-parallel_moe_executor = parallel_moe.parallel_moe_executor
+parallel_moe_executor = _parallel_moe_executor
 
 
 class _RoutedExperts(NamedTuple):
@@ -197,7 +199,7 @@ def _run_shared_moe(
 
     rank = mpi_rank()
     world_size = mpi_world_size()
-    local_rank, local_size = parallel_moe._local_mpi_topology()
+    local_rank, local_size = _local_mpi_topology()
     torch.cuda.set_device(local_rank)
     if comm_method == "NVLINK_ONE_SIDED":
         supported = mpi_comm().allgather(NVLinkOneSided.is_platform_supported())
@@ -729,7 +731,11 @@ def _run_native_ep() -> None:
     indirect=True,
 )
 def test_deepseek_v41_native_ep(parallel_moe_executor: tuple[MPIPoolExecutor, int] | None) -> None:
-    """Pure EP on one NVLink fabric, including cross-node MNNVL for eight ranks."""
+    """Check native EP on one NVLink fabric, including cross-node MNNVL for eight ranks.
+
+    Run the two-rank and eight-rank cases manually.
+    CI runs only ``test_deepseek_v41_shared_moe`` in this file.
+    """
     if parallel_moe_executor is None:
         _run_native_ep()
         return

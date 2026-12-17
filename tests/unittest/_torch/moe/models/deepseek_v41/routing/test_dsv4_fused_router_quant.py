@@ -4,7 +4,7 @@
 
 import pytest
 import torch
-from _torch.moe.dsv4_router_test_utils import (
+from _torch.moe.models.deepseek_v41.routing.dsv4_router_test_utils import (
     HIDDEN_SIZE,
     NUM_EXPERTS,
     ROUTED_SCALING_FACTOR,
@@ -206,7 +206,7 @@ def test_fused_router_quant_parity_with_stock(
         )
 
         if num_tokens == 8192:
-            _check_staged_live_rows(x, weight, bias, global_scale, calls)
+            _check_staged_live_rows(x, weight, bias, global_scale, got_w, calls)
 
 
 def _check_staged_live_rows(
@@ -214,6 +214,7 @@ def _check_staged_live_rows(
     weight: torch.Tensor,
     bias: torch.Tensor,
     global_scale: torch.Tensor,
+    unstaged_w: torch.Tensor,
     calls: list[bool],
 ) -> None:
     """Mask the padding in staged routes and keep the original IDs in the return value."""
@@ -247,6 +248,8 @@ def _check_staged_live_rows(
     assert (got_ids[live_n:] >= 0).all()
     assert (staged_ids[:live_n] == got_ids[:live_n].to(torch.int64)).all()
     assert (staged_ids[live_n:] == -1).all()
+    torch.testing.assert_close(got_w[:live_n], unstaged_w[:live_n])
+    torch.testing.assert_close(staged_w[:live_n], unstaged_w[:live_n])
     assert (got_w[live_n:] == 0.0).all()
     assert (staged_w[live_n:] == 0.0).all()
 

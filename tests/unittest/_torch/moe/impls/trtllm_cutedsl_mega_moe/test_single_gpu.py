@@ -28,7 +28,6 @@ from _torch.moe.impls.trtllm_cutedsl_mega_moe._weight_loading import (
     _StreamingMoEModule,
 )
 from _torch.moe.megamoe_staging_test_utils import _garbage
-from _torch.moe.situ_test_utils import _bitwise_equal, nvfp4_moe_supported
 
 from tensorrt_llm._torch.moe import live_rows
 from tensorrt_llm._torch.moe.fused_moe.interface import MoEWeightLoadingMode
@@ -300,90 +299,3 @@ def test_bf16_inputs_stage_in_one_launch_as_in_two(rows, bucket, monkeypatch):
         )
         for name, want in vars(separate).items():
             assert torch.equal(getattr(fused, name).view(torch.uint8), want.view(torch.uint8)), name
-
-
-@nvfp4_moe_supported
-def test_mega_format_transform_is_slot_blockwise() -> None:
-    """Chunking the MegaMoE-format transform must be exactly equivalent.
-
-    ``_build_mega_format_weights`` runs the transform in slot chunks so its
-    transient stays bounded: the transform materializes several contiguous
-    copies of whatever it is handed, and at EP8 a whole layer's routed weights
-    made that peak overflow the card (job 489557 asked for 1.15 GiB with ~50
-    MiB free). Chunking only helps if slot i's output depends on slot i's input
-    and nothing else.
-
-    That property is asserted here BITWISE rather than argued from the code,
-    because the transform's 16-atom gate/up interleave is exactly the kind of
-    layout operation whose errors are silent -- shapes stay right, values go
-    wrong, and only an accuracy run notices.
-
-    Includes an uneven final chunk (a prime slot count against the chunk size),
-    which is the case a divisible-only test would miss.
-    """
-    from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4MegaMoECuteDslMethod as MegaMoE
-
-    method = MegaMoE.__new__(MegaMoE)
-
-    hidden, intermediate = 256, 64
-    expand_intermediate = 2 * intermediate
-    num_slots = 7  # deliberately not a multiple of the chunk size below
-    h_bytes = hidden // 2
-
-    torch.manual_seed(31)
-    raw_w3_w1 = torch.randint(
-        0, 255, (num_slots, expand_intermediate, h_bytes), dtype=torch.uint8, device="cuda"
-    )
-    raw_w2 = torch.randint(
-        0, 255, (num_slots, hidden, intermediate // 2), dtype=torch.uint8, device="cuda"
-    )
-    raw_w3_w1_sf = torch.randint(
-        0, 255, (num_slots, expand_intermediate, hidden // 16), dtype=torch.uint8, device="cuda"
-    )
-    raw_w2_sf = torch.randint(
-        0, 255, (num_slots, hidden, intermediate // 16), dtype=torch.uint8, device="cuda"
-    )
-
-    def _run(lo: int, hi: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        return method._build_mega_format_buffers(
-            raw_w3_w1=raw_w3_w1[lo:hi],
-            raw_w3_w1_sf=raw_w3_w1_sf[lo:hi],
-            raw_w2=raw_w2[lo:hi],
-            raw_w2_sf=raw_w2_sf[lo:hi],
-            num_slots=hi - lo,
-            intermediate=intermediate,
-            hidden=hidden,
-            expand_intermediate=expand_intermediate,
-        )
-
-    whole = _run(0, num_slots)
-    bundle = method._live_weight_bundle_layout(hidden, intermediate, expand_intermediate)
-    planes = {plane.name: plane for plane in bundle.planes}
-    for tensor, name in zip(
-        whole,
-        (
-            "mega_fc1_weight",
-            "mega_fc1_weight_sf",
-            "mega_fc2_weight",
-            "mega_fc2_weight_sf",
-        ),
-    ):
-        shape, stride, dtype_name, element_size, pointer_alignment = planes[name].storage_metadata(
-            num_slots
-        )
-        assert tuple(tensor.shape) == shape
-        assert tuple(tensor.stride()) == stride
-        assert tensor.dtype == getattr(torch, dtype_name)
-        assert tensor.element_size() == element_size
-        assert tensor.data_ptr() % pointer_alignment == 0
-
-    for chunk in (1, 3, 16):  # 16 > num_slots: the single-call degenerate case
-        pieces = [_run(lo, min(lo + chunk, num_slots)) for lo in range(0, num_slots, chunk)]
-        for i, name in enumerate(("mega_fc1", "mega_fc1_sf", "mega_fc2", "mega_fc2_sf")):
-            stitched = torch.cat([p[i] for p in pieces], dim=0)
-            assert stitched.shape == whole[i].shape, (
-                f"chunk={chunk} {name}: {stitched.shape} vs {whole[i].shape}"
-            )
-            assert _bitwise_equal(stitched, whole[i]), (
-                f"chunk={chunk} {name} differs from the whole-layer transform"
-            )

@@ -137,9 +137,9 @@ l0_gb300_multi_gpus:
   # runs them. multi_gpu/test_gqa_kv_replica.py runs in l0_gb300's pre_merge block instead;
   # --ignore arguments do not change the CSV key (test_unittests.py _parallel_config_key).
   - unittest/_torch/attention --ignore=unittest/_torch/attention/multi_gpu/test_gqa_kv_replica.py TIMEOUT (150)
-  - unittest/_torch/moe/kernels/parallel --ignore=unittest/_torch/moe/kernels/parallel/test_situ_and_mul.py --ignore=unittest/_torch/moe/kernels/parallel/test_noaux_tc_route_sort.py
+  - unittest/_torch/moe/kernels/parallel
   - unittest/_torch/kernels/parallel --ignore=unittest/_torch/kernels/parallel/test_noaux_tc_fp32_weight.py
-  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_dsv4_route_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_dsv4_fused_router_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_situ_moe.py --ignore=unittest/_torch/moe/kernels/serial/test_noaux_tc_mxfp8_quant.py --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
+  - unittest/_torch/moe/kernels/serial --ignore=unittest/_torch/moe/kernels/serial/test_megamoe_stage_routes.py
   - unittest/_torch/kernels/serial
   - unittest/_torch/pyexecutor
   - unittest/_torch/disaggregation

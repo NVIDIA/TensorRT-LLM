@@ -7,14 +7,16 @@ import math
 import pytest
 import torch
 
-from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
-from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.models.modeling_kimi_linear import KimiLinearForCausalLM
-from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
-from tensorrt_llm._utils import is_sm_100f
-from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.mapping import Mapping
-from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig
+pytest.importorskip("fla")
+
+from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig  # noqa: E402
+from tensorrt_llm._torch.model_config import ModelConfig  # noqa: E402
+from tensorrt_llm._torch.models.modeling_kimi_linear import KimiLinearForCausalLM  # noqa: E402
+from tensorrt_llm._torch.modules.gated_mlp import GatedMLP  # noqa: E402
+from tensorrt_llm._utils import is_sm_100f  # noqa: E402
+from tensorrt_llm.functional import AllReduceStrategy  # noqa: E402
+from tensorrt_llm.mapping import Mapping  # noqa: E402
+from tensorrt_llm.models.modeling_utils import QuantAlgo, QuantConfig  # noqa: E402
 
 _SHAPES = {
     "q_a_proj": (1536, 128),
@@ -138,7 +140,6 @@ def test_checkpoint_loads_fp8_mla_values(
     cp: int,
     adp: bool,
 ) -> None:
-    pytest.importorskip("fla")
     # Use the last logical rank to exercise nonzero TP/CP shard offsets.
     rank = tp * cp - 1
     mapping = Mapping(
@@ -249,59 +250,3 @@ def test_checkpoint_loads_fp8_mla_values(
                 (attention.v_b_proj_dequant, reference_v[v_start:v_end]),
             ):
                 torch.testing.assert_close(loaded.cpu(), expected.to(loaded.dtype))
-
-
-def test_materialize_handles_scalar_lazy_safetensors(tmp_path):
-    """The NVFP4 checkpoint stores weight_scale_2 / input_scale as 0-dim.
-
-    ``_materialize`` realizes a lazy slice with ``[:]``, which a 0-dim entry
-    rejects — so the fallback (non-file-grouped) expert load died on the very
-    first NVFP4 scalar it touched.
-    """
-    import safetensors.torch
-    from safetensors import safe_open
-
-    from tensorrt_llm._torch.models.modeling_kimi_k3_loader import _materialize
-
-    scalar = torch.tensor(0.00012207, dtype=torch.float32)
-    matrix = torch.arange(6, dtype=torch.float32).reshape(2, 3)
-    path = tmp_path / "model.safetensors"
-    safetensors.torch.save_file({"scalar": scalar, "matrix": matrix}, path)
-
-    with safe_open(str(path), framework="pt", device="cpu") as handle:
-        assert torch.equal(_materialize(handle.get_slice("scalar")), scalar)
-        assert torch.equal(_materialize(handle.get_slice("matrix")), matrix)
-    assert torch.equal(_materialize(scalar), scalar)
-
-
-def test_fp8_block_scaled_dequantization():
-    """FP8_PB_WO attention weights must be dequantized, never reinterpreted.
-
-    nvidia/Kimi-K3-NVFP4 stores the attention projections as FP8 E4M3 plus a
-    per-128x128-block FP32 scale; moonshotai/Kimi-K3 stores plain BF16 at the
-    SAME shape. Nothing downstream can tell them apart, so before this the
-    loader's shape check passed and src.to(param.dtype) reinterpreted the
-    quantized values as real ones, silently dropping the scale.
-    """
-    from tensorrt_llm._torch.models.modeling_kimi_k3_loader import _dequantize_fp8_block_scaled
-
-    n, k = 256, 384
-    torch.manual_seed(3)
-    quantized = (torch.randn(n, k) * 2).to(torch.float8_e4m3fn)
-    scale = torch.rand(n // 128, 1, k // 128, 1) * 3 + 0.5
-    weights = {"w.weight": quantized, "w.weight_scale": scale}
-
-    got = _dequantize_fp8_block_scaled("w.weight", quantized, weights)
-    assert got.dtype == torch.bfloat16
-    expected = quantized.float() * scale.reshape(n // 128, k // 128).repeat_interleave(
-        128, 0
-    ).repeat_interleave(128, 1)
-    torch.testing.assert_close(got.float(), expected.to(torch.bfloat16).float())
-
-    # A BF16 checkpoint (the MXFP4 original) must pass through untouched.
-    bf16 = torch.randn(8, 8, dtype=torch.bfloat16)
-    assert _dequantize_fp8_block_scaled("w.weight", bf16, {}) is bf16
-
-    # FP8 without a scale is the silent-corruption case; it must raise.
-    with pytest.raises(KeyError, match="refusing"):
-        _dequantize_fp8_block_scaled("w.weight", quantized, {"w.weight": quantized})

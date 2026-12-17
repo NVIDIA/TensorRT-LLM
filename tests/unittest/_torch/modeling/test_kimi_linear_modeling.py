@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from _torch.moe.models.kimi_k3.shared_expert_test_utils import _make_aux_stream_dict
 from torch import nn
 
 from tensorrt_llm._torch.configs.kimi_linear import KimiLinearConfig
@@ -150,10 +149,7 @@ def test_kimi_k3_dense_layer_uses_gated_mlp(
 ):
     """The first dense layer selects a block-aligned, node-local MLP TP group."""
     from tensorrt_llm._torch import distributed
-    from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.models import modeling_kimi_linear
     from tensorrt_llm.mapping import Mapping
-    from tensorrt_llm.models.modeling_utils import QuantConfig
 
     class _IdentityAttention(nn.Module):
         def __init__(self, *args, **kwargs):
@@ -193,7 +189,7 @@ def test_kimi_k3_dense_layer_uses_gated_mlp(
         activation_situ_beta=4.0,
         activation_situ_linear_beta=25.0,
     )
-    aux_stream_dict = _make_aux_stream_dict()
+    aux_stream_dict = {AuxStreamType.Attention: object()}
     layer = modeling_kimi_linear.KimiLinearDecoderLayer(
         model_config,
         config,

@@ -8,7 +8,6 @@ from unittest.mock import Mock, patch
 import pytest
 import torch
 import torch.nn.functional as F
-from _torch.moe.models.kimi_k3.shared_expert_test_utils import requires_cuda
 from torch import nn
 
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
@@ -484,8 +483,8 @@ def _make_pair(
     return fused, ref
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA device")
 class TestGatedMLPSiTU:
-    @requires_cuda
     @pytest.mark.parametrize(
         "situ_beta,situ_linear_beta",
         [
@@ -512,10 +511,8 @@ class TestGatedMLPSiTU:
         # is one [H, 2I] GEMM vs two [H, I] GEMMs (kernel-tactic level).
         torch.testing.assert_close(out_fused, out_ref, rtol=1.6e-2, atol=1e-3)
 
-    @requires_cuda
     def test_gate_up_half_swap_mutation_breaks_accuracy(self) -> None:
-        """Up-first packing must break the numerics (guards the gate-first
-        row-concat convention in load_weights)."""
+        """Check that swapping the gate and up weights breaks agreement with the unfused MLP."""
         device = torch.device("cuda")
         hidden_size, intermediate_size = 512, 384
         fused, ref = _make_pair(hidden_size, intermediate_size, 4.0, 25.0, device)
@@ -535,7 +532,6 @@ class TestGatedMLPSiTU:
         with pytest.raises(AssertionError):
             torch.testing.assert_close(fused(x), ref(x), rtol=1.6e-2, atol=1e-3)
 
-    @requires_cuda
     @pytest.mark.parametrize(
         "situ_beta,situ_linear_beta",
         [(4.0, 25.0), (1.0, None)],

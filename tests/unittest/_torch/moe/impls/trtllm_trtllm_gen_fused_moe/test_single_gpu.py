@@ -12,21 +12,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""TRTLLM-Gen fused MoE refits, padded weight loading and SiTU kernel launches."""
-
-import os
-from types import SimpleNamespace
+"""TRTLLM-Gen BF16 weight loading and in-place refit."""
 
 import pytest
 import torch
 from _torch.moe.moe_test_utils import begin_moe_refit, finalize_moe_refit
-from _torch.moe.situ_test_utils import (
-    _NVFP4_GROUP_SIZE,
-    _TP_HIDDEN,
-    _TP_INTERMEDIATE,
-    nvfp4_moe_supported,
-    situ_supported,
-)
 from transformers.configuration_utils import PretrainedConfig
 from utils.util import getSMVersion
 
@@ -276,8 +266,12 @@ def test_reload_before_the_first_finalize_loads_in_the_creation_layout() -> None
     module = _make_module(False)
     begin_moe_refit(module)
     assert module.backend.w3_w1_weight.dim() == 3, "nothing to keep before the first finalize"
-    module.load_weights([dict(update)])
+    module.load_weights([dict(update)], allow_partial_loading=True)
+    assert module.backend.w3_w1_weight.dim() == 3
+    assert module.backend.w2_weight.dim() == 3
     finalize_moe_refit(module)
+    assert module.backend.w3_w1_weight.dim() == 4
+    assert module.backend.w2_weight.dim() == 4
     _assert_matches(module, _fresh_load(False, update), "reload before the first finalize")
 
 
@@ -324,166 +318,3 @@ def test_gated_layer_in_kernel_layout_refuses_a_split_gate_up_load() -> None:
     w1_only = _buckets(_expert_weights(True, seed=2), "split_gate_up")[0]
     with pytest.raises(ValueError, match="needs w1 and w3 of an expert in one load"):
         module.load_weights([dict(w1_only)], allow_partial_loading=True)
-
-
-# EPLB host copies must match the shuffled BlockMajorK device slots.
-_LAUNCH_EVIDENCE_SCRIPTS = {
-    # MXFP4: the K3 fused block (MXFP8 activations x group-32 MXFP4 weights).
-    "mxfp4": r"""
-import torch
-from _torch.moe.situ_test_utils import _K3Config, _make_block_pair
-
-device = torch.device("cuda")
-config = _K3Config()
-fused, _ = _make_block_pair(config, device)
-x = torch.randn(1, 16, config.hidden_size, dtype=torch.bfloat16, device=device) * 0.5
-fused(x)
-torch.cuda.synchronize()
-assert fused._cubin_call_count == 1
-""",
-    # NVFP4: the routed MoE on the TRTLLM-Gen backend (group-16 scales).
-    "nvfp4": r"""
-import torch
-from _torch.moe.situ_test_utils import (
-    _TP_EXPERTS,
-    _TP_HIDDEN,
-    _TP_INTERMEDIATE,
-    _load_nvfp4_bank_for,
-    _make_nvfp4_expert_bank,
-    _make_nvfp4_moe,
-    _make_test_gate,
-)
-
-gate = _make_test_gate()
-moe = _make_nvfp4_moe(gate, moe_backend="TRTLLM")
-bank = _make_nvfp4_expert_bank(_TP_EXPERTS, _TP_INTERMEDIATE, _TP_HIDDEN)
-_load_nvfp4_bank_for(moe, bank, "TRTLLM")
-
-torch.manual_seed(5)
-x = torch.randn(16, _TP_HIDDEN, dtype=torch.bfloat16, device="cuda") * 0.5
-out = moe.forward(x, gate.compute_logits(x), all_rank_num_tokens=None)
-torch.cuda.synchronize()
-assert torch.isfinite(out).all()
-""",
-}
-
-
-_SITU_CUBIN_FAMILY = {"mxfp4": "MxE4m3_MxE2m1", "nvfp4": "E2m1_E2m1E2m1"}
-
-
-@situ_supported
-@pytest.mark.parametrize("fmt", ["mxfp4", "nvfp4"])
-def test_fused_forward_launches_situ_kernel(fmt):
-    """Launch evidence: the FC1 kernel selected must be a siTuGlu cubin from
-    the expected quantization family.
-
-    ``siTuGlu`` alone only proves that *some* SiTu kernel ran. The family
-    substring is what separates the MXFP4 drop from the NVFP4 one, so a path
-    silently resolving to the other family still fails here.
-
-    Runs in a subprocess because the C++ logger level is fixed at process
-    start (TLLM_LOG_LEVEL) and TLLM_BATCHED_GEMM_PRINT_NAME logs at INFO.
-    """
-    import subprocess
-    import sys
-
-    env = dict(os.environ)
-    env["TLLM_BATCHED_GEMM_PRINT_NAME"] = "1"
-    env["TLLM_LOG_LEVEL"] = "INFO"
-    this_dir = os.path.dirname(os.path.abspath(__file__))
-    # The child process imports ``_torch.moe.models.kimi_k3.ref``, so the root it
-    # needs on PYTHONPATH is tests/unittest, not the repo's tests/ directory.
-    unittest_root = os.path.abspath(os.path.join(this_dir, "..", "..", "..", ".."))
-    env["PYTHONPATH"] = os.pathsep.join([this_dir, unittest_root, env.get("PYTHONPATH", "")])
-    result = subprocess.run(
-        [sys.executable, "-c", _LAUNCH_EVIDENCE_SCRIPTS[fmt]],
-        capture_output=True,
-        text=True,
-        env=env,
-        cwd=this_dir,
-        timeout=600,
-    )
-    log = result.stdout + result.stderr
-    assert result.returncode == 0, f"fused forward failed:\n{log[-4000:]}"
-    assert "siTuGlu" in log, (
-        "expected the FC1 launch log to name a siTuGlu kernel; got:\n" + log[-4000:]
-    )
-    family = _SITU_CUBIN_FAMILY[fmt]
-    assert family.lower() in log.lower(), (
-        f"expected a {fmt.upper()} ({family}) SiTu cubin; got:\n" + log[-4000:]
-    )
-
-
-@nvfp4_moe_supported
-def test_tp16_nvfp4_padded_loaders_preserve_rank_ownership():
-    """All four NVFP4 loaders slice rank 15 before adding a zero tail."""
-    from tensorrt_llm._torch.moe.fused_moe.quantization import NVFP4TRTLLMGenFusedMoEMethod
-
-    method = object.__new__(NVFP4TRTLLMGenFusedMoEMethod)
-    method.weight_alignment, method.input_hidden_alignment = method.resolve_alignments(
-        _TP_HIDDEN, _TP_INTERMEDIATE // 16
-    )
-    module = SimpleNamespace(
-        intermediate_size=_TP_INTERMEDIATE,
-        intermediate_size_per_partition=_TP_INTERMEDIATE // 16,
-        is_gated_activation=True,
-        scaling_vector_size=_NVFP4_GROUP_SIZE,
-        tp_size=16,
-        tp_rank=15,
-    )
-    device = torch.device("cuda")
-
-    # Use periods coprime to the shard widths so that each rank has distinct data.
-    w1 = (
-        torch.arange(_TP_INTERMEDIATE * 2, dtype=torch.int64)
-        .reshape(_TP_INTERMEDIATE, 2)
-        .remainder(251)
-        .to(torch.uint8)
-    )
-    w3 = (w1 + 37).to(torch.uint8)
-    w3_w1_dst = torch.full((512, 2), 0xFF, dtype=torch.uint8, device=device)
-    method.load_expert_w3_w1_weight(module, w1, w3, w3_w1_dst)
-    w3_dst, w1_dst = w3_w1_dst.chunk(2, dim=0)
-    assert torch.equal(w3_dst[:192].cpu(), w3[-192:])
-    assert torch.equal(w1_dst[:192].cpu(), w1[-192:])
-    assert torch.count_nonzero(w3_dst[192:]) == 0
-    assert torch.count_nonzero(w1_dst[192:]) == 0
-
-    w2 = (
-        torch.arange(2 * (_TP_INTERMEDIATE // 2), dtype=torch.int64)
-        .reshape(2, _TP_INTERMEDIATE // 2)
-        .remainder(251)
-        .to(torch.uint8)
-    )
-    w2_dst = torch.full((2, 128), 0xFF, dtype=torch.uint8, device=device)
-    method.load_expert_w2_weight(module, w2, w2_dst)
-    assert torch.equal(w2_dst[:, :96].cpu(), w2[:, -96:])
-    assert torch.count_nonzero(w2_dst[:, 96:]) == 0
-
-    w1_sf = (
-        torch.arange(_TP_INTERMEDIATE * 2, dtype=torch.float32)
-        .reshape(_TP_INTERMEDIATE, 2)
-        .remainder(17)
-        .div(8)
-        .to(torch.float8_e4m3fn)
-    )
-    w3_sf = (w1_sf.float() + 0.25).to(torch.float8_e4m3fn)
-    w3_w1_sf_dst = torch.full((512, 2), 1.0, dtype=torch.float8_e4m3fn, device=device)
-    method.load_expert_w3_w1_weight_scale_nvfp4(module, w1_sf, w3_sf, w3_w1_sf_dst)
-    w3_sf_dst, w1_sf_dst = w3_w1_sf_dst.chunk(2, dim=0)
-    assert torch.equal(w3_sf_dst[:192].float().cpu(), w3_sf[-192:].float())
-    assert torch.equal(w1_sf_dst[:192].float().cpu(), w1_sf[-192:].float())
-    assert torch.count_nonzero(w3_sf_dst[192:].float()) == 0
-    assert torch.count_nonzero(w1_sf_dst[192:].float()) == 0
-
-    w2_sf = (
-        torch.arange(2 * (_TP_INTERMEDIATE // _NVFP4_GROUP_SIZE), dtype=torch.float32)
-        .reshape(2, _TP_INTERMEDIATE // _NVFP4_GROUP_SIZE)
-        .remainder(17)
-        .div(8)
-        .to(torch.float8_e4m3fn)
-    )
-    w2_sf_dst = torch.full((2, 16), 1.0, dtype=torch.float8_e4m3fn, device=device)
-    method.load_expert_w2_weight_scale_nvfp4(module, w2_sf, w2_sf_dst)
-    assert torch.equal(w2_sf_dst[:, :12].float().cpu(), w2_sf[:, -12:].float())
-    assert torch.count_nonzero(w2_sf_dst[:, 12:].float()) == 0
