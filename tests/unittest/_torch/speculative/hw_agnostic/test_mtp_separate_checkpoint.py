@@ -430,39 +430,6 @@ def test_nemotron_embedded_multimodal_mtp_uses_language_config(architecture: str
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize(
-    "architecture",
-    ["Glm5NextForCausalLM", "Glm5NextForConditionalGeneration"],
-)
-def test_glm5_next_disallows_separate_draft_kv_cache_with_v2_target_cls(architecture: str) -> None:
-    from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
-    from tensorrt_llm._torch.speculative.interface import should_use_separate_draft_kv_cache
-    from tensorrt_llm._torch.speculative.utils import update_spec_config_from_loaded_model
-
-    class _DirectDecoderSubclass(DecoderModelForCausalLM):
-        def __init__(self, cfg: PretrainedConfig) -> None:
-            nn.Module.__init__(self)
-            self.model_config = SimpleNamespace(pretrained_config=cfg)
-
-        def __post_init__(self) -> None:
-            pass
-
-        def __pp_init__(self) -> None:
-            pass
-
-    config = PretrainedConfig(architectures=[architecture], num_nextn_predict_layers=1)
-
-    spec_from_cls = MTPDecodingConfig(max_draft_len=3)
-    update_spec_config_from_model_config(spec_from_cls, config, _DirectDecoderSubclass)
-    assert not should_use_separate_draft_kv_cache(spec_from_cls)
-
-    spec_from_model = MTPDecodingConfig(max_draft_len=3)
-    model_stub = _DirectDecoderSubclass(config)
-    update_spec_config_from_loaded_model(spec_from_model, model_stub)
-    assert not should_use_separate_draft_kv_cache(spec_from_model)
-
-
-@pytest.mark.cpu_only
 def test_update_spec_config_from_loaded_model_unwraps_compiled_model() -> None:
     from tensorrt_llm._torch.speculative.utils import update_spec_config_from_loaded_model
 

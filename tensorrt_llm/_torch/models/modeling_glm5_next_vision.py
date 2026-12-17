@@ -1163,10 +1163,6 @@ class Glm5NextVLM(MultimodalModelMixin, PreTrainedModel):
     def requires_kv_cache_manager_v2(pretrained_config: Any = None) -> bool:
         return Glm5NextForCausalLM.requires_kv_cache_manager_v2(pretrained_config)
 
-    @staticmethod
-    def allows_separate_draft_kv_cache(pretrained_config: Any = None) -> bool:
-        return Glm5NextForCausalLM.allows_separate_draft_kv_cache(pretrained_config)
-
     @property
     def mamba_metadata_cls(self):
         # The engine resolves the Mamba metadata class from the top-level model.

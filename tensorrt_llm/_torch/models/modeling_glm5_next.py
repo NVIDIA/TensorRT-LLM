@@ -638,11 +638,6 @@ class Glm5NextForCausalLM(SpecDecOneEngineForCausalLM):
         """The indexer state of the sparse layers is an extra buffer of the V2 manager."""
         return True
 
-    @staticmethod
-    def allows_separate_draft_kv_cache(pretrained_config: Any = None) -> bool:
-        """Keep MTP layers in the target KV cache so shared glm_kpool slot tables stay valid."""
-        return False
-
     # -- whole-model materialization --------------------------------------
 
     def _load_device(self) -> torch.device:

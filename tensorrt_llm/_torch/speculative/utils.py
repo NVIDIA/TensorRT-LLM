@@ -16,7 +16,7 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 
-from ..pyexecutor.config_utils import match_nemotron_h_layer_types
+from ..pyexecutor.config_utils import is_glm5_next, match_nemotron_h_layer_types
 from ..pyexecutor.sampler import TorchSampler
 from ..pyexecutor.sampler.watermark import WatermarkSpecState
 from ..speculative.interface import SpecMetadata
@@ -911,8 +911,7 @@ def update_spec_config_from_model_config(spec_config,
     from tensorrt_llm.llmapi.llm_args import (MTPDecodingConfig,
                                               _MTPDraftCheckpointType)
 
-    from ..models.modeling_utils import (resolve_allows_separate_draft_kv_cache,
-                                         resolve_language_model_config,
+    from ..models.modeling_utils import (resolve_language_model_config,
                                          resolve_num_mtp_layers)
     if not isinstance(spec_config, MTPDecodingConfig):
         return
@@ -922,8 +921,11 @@ def update_spec_config_from_model_config(spec_config,
             and architectures[0] in _GEMMA4_SHARED_KV_TARGET_ARCHITECTURES):
         spec_config._use_shared_kv_cache = (
             spec_config.spec_dec_mode.is_mtp_eagle_one_model())
-    if not resolve_allows_separate_draft_kv_cache(model_config,
-                                                  target_model_cls):
+    if is_glm5_next(model_config):
+        # The glm_kpool slot tables live in the recurrent metadata and are not
+        # switched by draft_kv_cache_context. Keep the MTP layers in the
+        # target KV cache manager so that one table is valid for both target
+        # and draft layers.
         spec_config._allow_separate_draft_kv_cache = False
 
     # The target implementation owns the contract for its MTP drafter. Some one-model MTP

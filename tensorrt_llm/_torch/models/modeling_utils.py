@@ -1000,16 +1000,6 @@ class DecoderModelForCausalLM(nn.Module,
         return pretrained_config
 
     @staticmethod
-    def allows_separate_draft_kv_cache(pretrained_config: Any = None) -> bool:
-        """Return whether MTP draft layers may use a separate KV cache manager.
-
-        Models whose draft attention layers depend on target-cache metadata that
-        is not switched by ``draft_kv_cache_context`` override this to return
-        ``False``.
-        """
-        return True
-
-    @staticmethod
     def get_num_mtp_layers(pretrained_config: Any) -> Optional[int]:
         """Return the checkpoint's physical MTP layer count, or ``None`` for default lookup.
 
@@ -1632,43 +1622,25 @@ def resolve_recurrent_kv_cache_manager_cls(
     return get_cls(pretrained_config)
 
 
-def _iter_model_classes(
-    pretrained_config: Any,
-    model_cls: Optional[type] = None,
-) -> Iterator[type]:
-    """Yield ``model_cls`` (when provided) followed by the registered class for the config."""
-    if isinstance(model_cls, type):
-        yield model_cls
-    registered = resolve_model_class(pretrained_config)
-    if registered is not None and registered is not model_cls:
-        yield registered
-
-
 def resolve_language_model_config(
     pretrained_config: Any,
     model_cls: Optional[type] = None,
 ) -> Any:
     """Return the language-model config for a composite config, or ``pretrained_config``."""
-    for candidate in _iter_model_classes(pretrained_config, model_cls):
-        get_cfg = getattr(candidate, 'get_language_model_config', None)
-        if get_cfg is None:
-            continue
-        unwrapped = get_cfg(pretrained_config)
-        if unwrapped is not None and unwrapped is not pretrained_config:
-            return unwrapped
+    if isinstance(model_cls, type):
+        get_cfg = getattr(model_cls, 'get_language_model_config', None)
+        if get_cfg is not None:
+            unwrapped = get_cfg(pretrained_config)
+            if unwrapped is not None and unwrapped is not pretrained_config:
+                return unwrapped
+    registered = resolve_model_class(pretrained_config)
+    if registered is not None and registered is not model_cls:
+        get_cfg = getattr(registered, 'get_language_model_config', None)
+        if get_cfg is not None:
+            unwrapped = get_cfg(pretrained_config)
+            if unwrapped is not None and unwrapped is not pretrained_config:
+                return unwrapped
     return pretrained_config
-
-
-def resolve_allows_separate_draft_kv_cache(
-    pretrained_config: Any,
-    model_cls: Optional[type] = None,
-) -> bool:
-    """Return whether MTP draft layers may use a separate KV cache manager."""
-    for candidate in _iter_model_classes(pretrained_config, model_cls):
-        allows = getattr(candidate, 'allows_separate_draft_kv_cache', None)
-        if allows is not None and not allows(pretrained_config):
-            return False
-    return True
 
 
 def resolve_num_mtp_layers(
@@ -1698,13 +1670,17 @@ def resolve_mtp_hidden_size(
     model_cls: Optional[type] = None,
 ) -> Optional[int]:
     """Return the model-declared MTP hidden-state width, or ``None`` for ``hidden_size``."""
-    for candidate in _iter_model_classes(pretrained_config, model_cls):
-        get_hidden = getattr(candidate, 'get_mtp_hidden_size', None)
-        if get_hidden is None:
-            continue
-        declared = get_hidden(pretrained_config)
-        if declared is not None:
-            return declared
+    if isinstance(model_cls, type):
+        get_hidden = getattr(model_cls, 'get_mtp_hidden_size', None)
+        if get_hidden is not None:
+            declared = get_hidden(pretrained_config)
+            if declared is not None:
+                return declared
+    registered = resolve_model_class(pretrained_config)
+    if registered is not None and registered is not model_cls:
+        get_hidden = getattr(registered, 'get_mtp_hidden_size', None)
+        if get_hidden is not None:
+            return get_hidden(pretrained_config)
     return None
 
 
@@ -1713,13 +1689,17 @@ def resolve_mamba_lora_projection_dims(
     model_cls: Optional[type] = None,
 ) -> Optional[tuple[int, int]]:
     """Return global ``(in_proj_size, inner_size)`` for Mamba2 LoRA modules, or ``None``."""
-    for candidate in _iter_model_classes(pretrained_config, model_cls):
-        get_dims = getattr(candidate, 'get_mamba_lora_projection_dims', None)
-        if get_dims is None:
-            continue
-        dims = get_dims(pretrained_config)
-        if dims is not None:
-            return dims
+    if isinstance(model_cls, type):
+        get_dims = getattr(model_cls, 'get_mamba_lora_projection_dims', None)
+        if get_dims is not None:
+            dims = get_dims(pretrained_config)
+            if dims is not None:
+                return dims
+    registered = resolve_model_class(pretrained_config)
+    if registered is not None and registered is not model_cls:
+        get_dims = getattr(registered, 'get_mamba_lora_projection_dims', None)
+        if get_dims is not None:
+            return get_dims(pretrained_config)
     return None
 
 
