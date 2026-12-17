@@ -33,6 +33,7 @@ import os
 os.environ["TLLM_DISABLE_MPI"] = "1"
 
 from typing import Callable, Optional, Tuple
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -113,12 +114,10 @@ class _LSEVanillaAttention(nn.Module):
 # =============================================================================
 
 
-def run_test_in_distributed(world_size: int, test_fn: Callable, use_cuda: bool = True):
-    if use_cuda and torch.cuda.device_count() < world_size:
+def run_test_in_distributed(world_size: int, test_fn: Callable) -> None:
+    if torch.cuda.device_count() < world_size:
         pytest.skip(f"Test requires {world_size} GPUs, only {torch.cuda.device_count()} available")
-    run_distributed(
-        world_size, test_fn, dist_backend="nccl" if use_cuda else "gloo", preload=("tensorrt_llm",)
-    )
+    run_distributed(world_size, test_fn, dist_backend="nccl", preload=("tensorrt_llm",))
 
 
 def _cp_ulysses_mesh_groups(
@@ -391,34 +390,6 @@ def _logic_ring_ulysses_fa4_vs_standard(rank, world_size):
 
 
 # =============================================================================
-# Init guards (RingAttention)
-# =============================================================================
-
-
-def _logic_ring_init_guard_no_lse(rank, world_size):
-    class _NoLSEBackend(nn.Module):
-        num_heads = 8
-        head_dim = 64
-        _preferred_layout = AttentionTensorLayout.NHD
-
-        @property
-        def preferred_layout(self):
-            return self._preferred_layout
-
-        @classmethod
-        def support_lse(cls):
-            return False
-
-        @classmethod
-        def support_fused_qkv(cls):
-            return False
-
-    pg = dist.new_group(list(range(world_size)), use_local_synchronization=True)
-    with pytest.raises(ValueError, match="LSE"):
-        RingAttention(_NoLSEBackend(), pg)
-
-
-# =============================================================================
 # Test classes
 # =============================================================================
 
@@ -427,10 +398,10 @@ class TestRingAttention:
     """Ring CP only (``ulysses_size=1``), mesh ``cp = world_size``."""
 
     def test_ring_vs_standard_attention(self):
-        run_test_in_distributed(world_size=4, test_fn=_logic_ring_vs_standard, use_cuda=True)
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_vs_standard)
 
     def test_ring_invalid_mask_raises(self):
-        run_test_in_distributed(world_size=4, test_fn=_logic_ring_invalid_mask, use_cuda=True)
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_invalid_mask)
 
 
 def _logic_ring_cudnn_vs_standard(rank, world_size):
@@ -479,40 +450,51 @@ class TestRingAttentionCuDNN:
     """Ring with the BF16 cuDNN inner backend."""
 
     def test_ring_cudnn_vs_standard(self):
-        run_test_in_distributed(world_size=4, test_fn=_logic_ring_cudnn_vs_standard, use_cuda=True)
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_cudnn_vs_standard)
 
 
 class TestRingAttentionFlashAttn4:
     """Ring with FA4 inner (production-style)."""
 
     def test_ring_fa4_vs_standard(self):
-        run_test_in_distributed(world_size=4, test_fn=_logic_ring_fa4_vs_standard, use_cuda=True)
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_fa4_vs_standard)
 
 
 class TestRingUlyssesAttention:
     """``UlyssesAttention(RingAttention(inner))`` on 4 GPUs (2×2 cp × ulysses)."""
 
     def test_ring_ulysses_forward(self):
-        run_test_in_distributed(world_size=4, test_fn=_logic_ring_ulysses_forward, use_cuda=True)
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_ulysses_forward)
 
     def test_ring_ulysses_vs_standard_attention(self):
-        run_test_in_distributed(
-            world_size=4, test_fn=_logic_ring_ulysses_vs_standard, use_cuda=True
-        )
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_ulysses_vs_standard)
 
 
 class TestRingUlyssesAttentionFlashAttn4:
     """Ring + Ulysses with FA4 inner."""
 
     def test_ring_ulysses_fa4_vs_standard(self):
-        run_test_in_distributed(
-            world_size=4, test_fn=_logic_ring_ulysses_fa4_vs_standard, use_cuda=True
-        )
+        run_test_in_distributed(world_size=4, test_fn=_logic_ring_ulysses_fa4_vs_standard)
 
 
 class TestRingAttentionInitGuards:
-    def test_inner_without_lse_raises(self):
-        run_test_in_distributed(world_size=4, test_fn=_logic_ring_init_guard_no_lse, use_cuda=False)
+    @pytest.mark.cpu_only
+    def test_inner_without_lse_raises(self) -> None:
+        class _NoLSEBackend(nn.Module):
+            num_heads = 8
+            head_dim = 64
+            preferred_layout = AttentionTensorLayout.NHD
+
+            @classmethod
+            def support_lse(cls) -> bool:
+                return False
+
+            @classmethod
+            def support_fused_qkv(cls) -> bool:
+                return False
+
+        with pytest.raises(ValueError, match="LSE"):
+            RingAttention(_NoLSEBackend(), Mock(spec=dist.ProcessGroup))
 
 
 def _logic_attention_ignore_steps(

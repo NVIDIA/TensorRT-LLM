@@ -17,6 +17,7 @@
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
 
 import pytest
 import torch
@@ -449,14 +450,15 @@ def test_visual_gen_api_walkthrough(_visual_gen_deps, llm_root, llm_venv):
 # =============================================================================
 
 
-@skip_pre_blackwell
-def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv):
+def _run_wan_t2v_example(llm_root, llm_venv, tmp_path: Path, num_frames: int | None = None) -> None:
     """Run examples/visual_gen/models/wan_t2v.py with NVFP4 config end-to-end.
 
     Reuse the shared ``configs/wan2.2-t2v-fp4-1gpu.yaml`` configuration. Prefer
     the pre-quantized checkpoint, falling back to dynamic quantization of the
     original checkpoint when it is unavailable.
     """
+    import av
+
     scratch_space = conftest.llm_models_root()
     model_subpath = WAN22_A14B_NVFP4_MODEL_SUBPATH
     if not os.path.isdir(os.path.join(scratch_space, model_subpath)):
@@ -467,10 +469,7 @@ def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv):
         f"(set LLM_MODELS_ROOT or place {model_subpath} under models root)"
     )
 
-    out_dir = os.path.join(llm_venv.get_working_directory(), "visual_gen_output", "wan_t2v_example")
-    os.makedirs(out_dir, exist_ok=True)
-    output_path = os.path.join(out_dir, "wan_t2v_output.mp4")
-
+    output_path = tmp_path / "wan_t2v_output.mp4"
     script_path = os.path.join(llm_root, "examples", "visual_gen", "models", "wan_t2v.py")
     config_path = os.path.join(
         llm_root, "examples", "visual_gen", "configs", "wan2.2-t2v-fp4-1gpu.yaml"
@@ -478,19 +477,39 @@ def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv):
     assert os.path.isfile(script_path), f"Example script not found: {script_path}"
     assert os.path.isfile(config_path), f"Config not found: {config_path}"
 
-    venv_check_call(
-        llm_venv,
-        [
-            script_path,
-            "--model",
-            model_path,
-            "--visual_gen_args",
-            config_path,
-            "--output_path",
-            output_path,
-        ],
-    )
-    assert os.path.isfile(output_path), f"Example did not produce output at {output_path}"
+    cmd = [
+        script_path,
+        "--model",
+        model_path,
+        "--visual_gen_args",
+        config_path,
+        "--output_path",
+        str(output_path),
+    ]
+    if num_frames is not None:
+        cmd.extend(["--num_frames", str(num_frames)])
+    venv_check_call(llm_venv, cmd)
+
+    assert output_path.is_file(), f"Example did not produce output at {output_path}"
+    expected_frames = 165 if num_frames is None else num_frames
+    decoded = 0
+    with av.open(str(output_path)) as container:
+        for frame in container.decode(video=0):
+            assert (frame.width, frame.height) == (832, 480)
+            decoded += 1
+    assert decoded == expected_frames, f"Decoded {decoded} frames, expected {expected_frames}"
+
+
+@skip_pre_blackwell
+def test_wan_t2v_example(_visual_gen_deps, llm_root, llm_venv, tmp_path: Path) -> None:
+    """Check the default 165-frame example."""
+    _run_wan_t2v_example(llm_root, llm_venv, tmp_path)
+
+
+@skip_pre_blackwell
+def test_wan_t2v_example_short(_visual_gen_deps, llm_root, llm_venv, tmp_path: Path) -> None:
+    """Exercise both denoising stages with a shorter video and the default step schedule."""
+    _run_wan_t2v_example(llm_root, llm_venv, tmp_path, num_frames=33)
 
 
 @skip_pre_blackwell

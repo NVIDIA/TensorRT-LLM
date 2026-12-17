@@ -455,7 +455,7 @@ l0_b200:
   - unittest/_torch/visual_gen/test_cosmos3_transfer.py
   - unittest/_torch/visual_gen/test_cosmos3_sim_transformer.py
   - unittest/_torch/visual_gen/test_control_kernels.py
-  - examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example
+  - examples/visual_gen/test_visual_gen_wan.py::test_wan_t2v_example_short
   - visual_gen/test_dynamic_batching.py::test_dynamic_batching_http TIMEOUT (15)
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_example
   - examples/visual_gen/test_visual_gen_flux.py::test_flux3_fused_gemm_example[fp8r]
