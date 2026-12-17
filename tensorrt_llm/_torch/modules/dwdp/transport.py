@@ -692,116 +692,112 @@ class DWDPTransport:
             # ----------------------------------------------------------
             # Phase 2: Import peer handles and create tensor views
             # ----------------------------------------------------------
-            # Failures become this rank's Phase 3 status; SCM_RIGHTS exchanges FDs per weight.
+            # Rank-local import failures become this rank's Phase 3 status; failed
+            # SCM_RIGHTS exchanges roll back directly instead of entering Phase 3.
             import_error = None
-            try:
-                for layer_idx, name in ordered_pairs:
-                    spec = layer_weight_specs[layer_idx][name]
-                    weight_scm_fds: Optional[List[int]] = None
-                    if is_posix_fd and use_scm_rights:
-                        weight_scm_fds = exchange_posix_fd_via_scm_rights(
-                            comm,
-                            int(all_exports[(layer_idx, name)][dwdp_rank]),
-                            gathered_pids,
-                        )
-                    try:
-                        if import_error is not None:
+            for layer_idx, name in ordered_pairs:
+                spec = layer_weight_specs[layer_idx][name]
+                weight_scm_fds: Optional[List[int]] = None
+                if is_posix_fd and use_scm_rights:
+                    weight_scm_fds = exchange_posix_fd_via_scm_rights(
+                        comm,
+                        int(all_exports[(layer_idx, name)][dwdp_rank]),
+                        gathered_pids,
+                        bounded_collectives=False,
+                    )
+                try:
+                    if import_error is not None:
+                        continue
+                    for peer_rank in range(dwdp_size):
+                        if peer_rank == dwdp_rank:
                             continue
-                        for peer_rank in range(dwdp_size):
-                            if peer_rank == dwdp_rank:
-                                continue
-                            peer_local_start, peer_local_end = peer_ranges[peer_rank]
-                            phys_size, peer_data_offset = handle_geometry(
-                                spec.expert_bytes, peer_local_start, peer_local_end, granularity
-                            )
+                        peer_local_start, peer_local_end = peer_ranges[peer_rank]
+                        phys_size, peer_data_offset = handle_geometry(
+                            spec.expert_bytes, peer_local_start, peer_local_end, granularity
+                        )
 
-                            if is_posix_fd:
-                                if use_scm_rights:
-                                    assert weight_scm_fds is not None
-                                    local_fd = weight_scm_fds[peer_rank]
-                                    weight_scm_fds[peer_rank] = -1
-                                else:
-                                    peer_payload = all_exports[(layer_idx, name)][peer_rank]
-                                    local_fd = _pidfd_getfd(
-                                        peer_pidfds[peer_rank], int(peer_payload)
-                                    )
-                                try:
-                                    imported_handle = _import_handle(local_fd, htype)
-                                finally:
-                                    try:
-                                        os.close(local_fd)
-                                    except OSError as e:
-                                        logger.warning(
-                                            f"[DWDPTransport] Failed to close "
-                                            f"imported FD {local_fd}: {e}"
-                                        )
+                        if is_posix_fd:
+                            if use_scm_rights:
+                                assert weight_scm_fds is not None
+                                local_fd = weight_scm_fds[peer_rank]
+                                weight_scm_fds[peer_rank] = -1
                             else:
                                 peer_payload = all_exports[(layer_idx, name)][peer_rank]
-                                imported_handle = _import_handle(peer_payload, htype)
-                            imported_handles.append(imported_handle)
-
-                            # (c) Reserve VA, map the whole handle, set access.  On a
-                            # failure the VA is unmapped and freed here, best effort, and
-                            # the error is re-raised: the rollback releases only the
-                            # complete mappings in peer_va_mappings.
-                            peer_va = reserve_va(phys_size, granularity)
-                            mapped = False
+                                local_fd = _pidfd_getfd(peer_pidfds[peer_rank], int(peer_payload))
                             try:
-                                map_handle(peer_va, phys_size, imported_handle, 0)
-                                mapped = True
-                                set_access(peer_va, phys_size, device_id)
-                            except BaseException:
-                                if mapped:
-                                    try:
-                                        unmap_va(peer_va, phys_size)
-                                    except Exception as e:
-                                        logger.warning(
-                                            f"[DWDPTransport] peer VA unmap on error path failed "
-                                            f"(ignored): {e!r}"
-                                        )
+                                imported_handle = _import_handle(local_fd, htype)
+                            finally:
                                 try:
-                                    free_va(peer_va, phys_size)
+                                    os.close(local_fd)
+                                except OSError as e:
+                                    logger.warning(
+                                        f"[DWDPTransport] Failed to close "
+                                        f"imported FD {local_fd}: {e}"
+                                    )
+                        else:
+                            peer_payload = all_exports[(layer_idx, name)][peer_rank]
+                            imported_handle = _import_handle(peer_payload, htype)
+                        imported_handles.append(imported_handle)
+
+                        # (c) Reserve VA, map the whole handle, set access.  On a
+                        # failure the VA is unmapped and freed here, best effort, and
+                        # the error is re-raised: the rollback releases only the
+                        # complete mappings in peer_va_mappings.
+                        peer_va = reserve_va(phys_size, granularity)
+                        mapped = False
+                        try:
+                            map_handle(peer_va, phys_size, imported_handle, 0)
+                            mapped = True
+                            set_access(peer_va, phys_size, device_id)
+                        except BaseException:
+                            if mapped:
+                                try:
+                                    unmap_va(peer_va, phys_size)
                                 except Exception as e:
                                     logger.warning(
-                                        f"[DWDPTransport] peer VA free on error path failed "
+                                        f"[DWDPTransport] peer VA unmap on error path failed "
                                         f"(ignored): {e!r}"
                                     )
-                                raise
-                            peer_va_mappings.append((peer_va, phys_size))
+                            try:
+                                free_va(peer_va, phys_size)
+                            except Exception as e:
+                                logger.warning(
+                                    f"[DWDPTransport] peer VA free on error path failed "
+                                    f"(ignored): {e!r}"
+                                )
+                            raise
+                        peer_va_mappings.append((peer_va, phys_size))
 
-                            peer_data_ptr = peer_va + peer_data_offset
-                            peer_tensor = tensor_from_ptr(
-                                ptr=peer_data_ptr,
-                                shape=(peer_local_end - peer_local_start,)
-                                + tuple(spec.chunk_shape[1:]),
-                                dtype=spec.dtype,
-                                device_id=device_id,
-                            )
+                        peer_data_ptr = peer_va + peer_data_offset
+                        peer_tensor = tensor_from_ptr(
+                            ptr=peer_data_ptr,
+                            shape=(peer_local_end - peer_local_start,)
+                            + tuple(spec.chunk_shape[1:]),
+                            dtype=spec.dtype,
+                            device_id=device_id,
+                        )
 
-                            view_key = (peer_rank, layer_idx, name)
-                            peer_views[view_key] = peer_tensor
+                        view_key = (peer_rank, layer_idx, name)
+                        peer_views[view_key] = peer_tensor
 
-                            logger.debug(
-                                f"[DWDPTransport] Rank {dwdp_rank}: imported "
-                                f"peer={peer_rank} layer={layer_idx} name={name} "
-                                f"peer_data_offset={peer_data_offset}"
-                            )
-                    except Exception as exc:  # reported to the peers in Phase 3
-                        if import_error is None:
-                            import_error = exc
-                        if not use_scm_rights:
-                            break
-                    finally:
-                        if weight_scm_fds is not None:
-                            for leftover_fd in weight_scm_fds:
-                                if leftover_fd >= 0:
-                                    try:
-                                        os.close(leftover_fd)
-                                    except OSError:
-                                        pass
-            except Exception as exc:  # reported to the peers in Phase 3
-                if import_error is None:
-                    import_error = exc
+                        logger.debug(
+                            f"[DWDPTransport] Rank {dwdp_rank}: imported "
+                            f"peer={peer_rank} layer={layer_idx} name={name} "
+                            f"peer_data_offset={peer_data_offset}"
+                        )
+                except Exception as exc:  # reported to the peers in Phase 3
+                    if import_error is None:
+                        import_error = exc
+                    if not use_scm_rights:
+                        break
+                finally:
+                    if weight_scm_fds is not None:
+                        for leftover_fd in weight_scm_fds:
+                            if leftover_fd >= 0:
+                                try:
+                                    os.close(leftover_fd)
+                                except OSError:
+                                    pass
 
             # ----------------------------------------------------------
             # Phase 3: allgather(status) — all handles imported

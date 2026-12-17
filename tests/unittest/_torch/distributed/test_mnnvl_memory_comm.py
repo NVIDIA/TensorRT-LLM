@@ -816,6 +816,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
         opened_mems: list[MnnvlMemory | None] = [None, None]
         created_types: list[list[object]] = [[], []]
         created_sizes: list[list[int]] = [[], []]
+        queried_gran_types: list[list[object]] = [[], []]
         freed_vas: list[tuple[int, int]] = []
         map_calls: list[int] = [0, 0]
 
@@ -840,6 +841,12 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
         for rank in range(2):
 
             def _get_gran(cls, dev_id, allocation_prop=None):
+                queried_gran_types[rank_local.rank].append(
+                    None if allocation_prop is None else allocation_prop.requestedHandleTypes
+                )
+                if isinstance(per_rank_granularity, dict):
+                    key = None if allocation_prop is None else allocation_prop.requestedHandleTypes
+                    return per_rank_granularity[key]
                 if per_rank_granularity is not None:
                     val = per_rank_granularity[rank_local.rank]
                     if isinstance(val, Exception):
@@ -931,33 +938,45 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
         for thread in threads:
             thread.join(timeout=25)
             assert not thread.is_alive(), f"worker thread still alive; outcomes={outcomes!r}"
-        return outcomes, created_types, created_sizes, rank_classes, freed_vas, opened_mems
+        return (
+            outcomes,
+            created_types,
+            created_sizes,
+            rank_classes,
+            freed_vas,
+            opened_mems,
+            queried_gran_types,
+        )
 
     # 1. One-rank probe OOM raises collectively on both ranks.
-    outcomes, _, _, _, _, _ = _run_two_ranks(
+    outcomes, _, _, _, _, _, _ = _run_two_ranks(
         [fabric_t, RuntimeError("CUDA_ERROR_OUT_OF_MEMORY")],
         [("hostA", "bootA"), ("hostA", "bootA")],
     )
     assert all(isinstance(err, RuntimeError) and "OUT_OF_MEMORY" in str(err) for err in outcomes)
 
     # 2. Mixed fabric/POSIX agrees on POSIX at open AND preserves POSIX through real restore.
-    outcomes, created_types, _, _, _, _ = _run_two_ranks(
+    # Give FABRIC and POSIX distinct granularities so omitting allocation_prop would fail.
+    outcomes, created_types, created_sizes, _, _, _, queried_gran_types = _run_two_ranks(
         [fabric_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
         exercise_restore=True,
+        per_rank_granularity={fabric_t: 4096, posix_t: 8192},
     )
     assert outcomes == [None, None], outcomes
     assert created_types == [[posix_t, posix_t], [posix_t, posix_t]]
+    assert queried_gran_types == [[posix_t], [posix_t]]
+    assert created_sizes == [[8192, 8192], [8192, 8192]]
 
     # 3. Cross-host without fabric on all ranks raises collectively on both ranks.
-    outcomes, _, _, _, _, _ = _run_two_ranks(
+    outcomes, _, _, _, _, _, _ = _run_two_ranks(
         [fabric_t, posix_t],
         [("hostA", "bootA"), ("hostB", "bootB")],
     )
     assert all(isinstance(err, RuntimeError) and "multiple hosts" in str(err) for err in outcomes)
 
     # 4. KeyboardInterrupt during open rolls back the newly reserved VA; during restore marks BROKEN.
-    outcomes, _, _, rank_classes, freed_vas, _ = _run_two_ranks(
+    outcomes, _, _, rank_classes, freed_vas, _, _ = _run_two_ranks(
         [posix_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
         interrupt_on_map_call=1,
@@ -966,7 +985,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
     assert len(freed_vas) == 2
     assert all(rc.current_start_address == 0 and rc.allocated_map == {} for rc in rank_classes)
 
-    outcomes, _, _, rank_classes, _, _ = _run_two_ranks(
+    outcomes, _, _, rank_classes, _, _, _ = _run_two_ranks(
         [posix_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
         exercise_restore=True,
@@ -979,7 +998,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
         assert record.pending_comm is None
 
     # 5. One-rank granularity query failure raises collectively on both ranks without hanging.
-    outcomes, _, _, rank_classes, freed_vas, _ = _run_two_ranks(
+    outcomes, _, _, rank_classes, freed_vas, _, _ = _run_two_ranks(
         [posix_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
         per_rank_granularity=[4096, RuntimeError("CUDA_ERROR_INVALID_VALUE")],
@@ -993,7 +1012,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
     # 6. Different granularity recommendations (4096 vs 8192) agree on a common LCM aligned size
     # so both 8192-byte and 4096-byte requests produce identical 8192-byte peer handles.
     for req_size in (8192, 4096):
-        outcomes, _, created_sizes, _, _, _ = _run_two_ranks(
+        outcomes, _, created_sizes, _, _, _, _ = _run_two_ranks(
             [posix_t, posix_t],
             [("hostA", "bootA"), ("hostA", "bootA")],
             per_rank_granularity=[4096, 8192],
@@ -1006,7 +1025,7 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
     # at the MPI request boundary without starting another collective and leave state BROKEN.
     import errno as errno_mod
 
-    outcomes, _, _, rank_classes, _, opened_mems = _run_two_ranks(
+    outcomes, _, _, rank_classes, _, opened_mems, _ = _run_two_ranks(
         [posix_t, posix_t],
         [("hostA", "bootA"), ("hostA", "bootA")],
     )
@@ -1084,6 +1103,125 @@ def test_open_and_checkpoint_restore_agree_collectively_and_preserve_transport(
     assert not restore_comm.started_after_timeout
     assert restore_record.state is _mnnvl_utils._MnnvlAllocationState.BROKEN
     assert orphans == []
+
+    # 8. Conflicting nonempty boot IDs with a missing boot ID and matching hostnames must reject
+    # POSIX selection, while agreeing nonempty boot IDs and non-conflicting fallback still succeed.
+    real_os_stat = os.stat
+
+    def _patch_pid_ns_stat(mp, ns_getter):
+        def _fake_stat(path, *args, **kwargs):
+            if path == "/proc/self/ns/pid":
+                ns = ns_getter()
+                if ns is None:
+                    raise OSError("pid namespace unreadable")
+                return SimpleNamespace(st_ino=ns)
+            return real_os_stat(path, *args, **kwargs)
+
+        mp.setattr(_mnnvl_utils.os, "stat", _fake_stat)
+
+    def _run_three_rank_agreement(
+        host_reports, is_fabric_reports, pid_ns_reports=(3001, 3001, 3001)
+    ):
+        store = HashStore()
+        rl = threading.local()
+        results: list[object] = [None, None, None]
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(_mnnvl_utils, "peer_host_info", lambda: host_reports[rl.rank])
+            _patch_pid_ns_stat(mp, lambda: pid_ns_reports[rl.rank])
+
+            def _w(r: int) -> None:
+                rl.rank = r
+                comm = StoreDwdpGroup(r, 3, "unused", timeout_s=5, store=store)
+                try:
+                    results[r] = _mnnvl_utils.agree_on_peer_handle_type(
+                        comm, lambda: is_fabric_reports[r], label="MNNVL"
+                    )
+                except Exception as exc:
+                    results[r] = exc
+
+            threads = [threading.Thread(target=_w, args=(r,), daemon=True) for r in range(3)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=15)
+                assert not t.is_alive(), results
+        return results
+
+    conflict_res = _run_three_rank_agreement(
+        [("worker", "boot-A"), ("worker", "boot-B"), ("worker", "")],
+        [True, False, True],
+    )
+    assert all(isinstance(r, RuntimeError) and "multiple hosts" in str(r) for r in conflict_res), (
+        conflict_res
+    )
+
+    agree_res = _run_three_rank_agreement(
+        [("worker", "boot-A"), ("worker", "boot-A"), ("worker", "boot-A")],
+        [True, False, True],
+    )
+    assert agree_res == [(False, [None, None, None])] * 3, agree_res
+
+    fallback_res = _run_three_rank_agreement(
+        [("worker", "boot-A"), ("worker", "boot-A"), ("worker", "")],
+        [True, False, True],
+    )
+    assert fallback_res == [(False, [None, None, None])] * 3, fallback_res
+
+    # 9. Separate or unreadable PID namespaces reject POSIX before pidfd_open on both open and
+    # checkpoint_restore (replacement communicator).
+    for bad_pid_ns in ((3001, 3002, 3001), (3001, None, 3001), (None, None, None)):
+        pid_ns_res = _run_three_rank_agreement(
+            [("worker", "boot-A")] * 3,
+            [False, False, False],
+            pid_ns_reports=bad_pid_ns,
+        )
+        assert all(
+            isinstance(r, RuntimeError) and "same PID namespace" in str(r) for r in pid_ns_res
+        ), (bad_pid_ns, pid_ns_res)
+
+    outcomes, _, _, rank_classes, _, opened_mems, _ = _run_two_ranks(
+        [posix_t, posix_t],
+        [("hostA", "bootA"), ("hostA", "bootA")],
+    )
+    assert outcomes == [None, None], outcomes
+    pid_restore_obj = opened_mems[0]
+    assert pid_restore_obj is not None
+    pid_restore_obj.checkpoint_prepare()
+    pidfd_called = [False]
+
+    class _CrossPidNsRestoreComm:
+        def Get_rank(self):
+            return 0
+
+        def Get_size(self):
+            return 2
+
+        def allgather(self, value):
+            if isinstance(value, int):
+                return [0, 1]
+            if isinstance(value, dict):
+                return [value, {**value, "handle": 101, "pid": 1, "pid_ns": 999999}]
+            return [value, value]
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(_mnnvl_utils, "peer_host_info", lambda: ("hostA", "bootA"))
+        _patch_pid_ns_stat(mp, lambda: 111111)
+        mp.setattr(
+            _mnnvl_utils.ctypes,
+            "CDLL",
+            lambda *a, **kw: SimpleNamespace(
+                syscall=lambda *sa: pidfd_called.__setitem__(0, True) or -1
+            ),
+        )
+        mp.setattr(cuda, "cuMemCreate", lambda s, p, flags=0: (cuda.CUresult.CUDA_SUCCESS, 10))
+        mp.setattr(
+            cuda,
+            "cuMemExportToShareableHandle",
+            lambda h, t, f: (cuda.CUresult.CUDA_SUCCESS, os.open("/dev/null", os.O_RDONLY)),
+        )
+        with pytest.raises(RuntimeError, match="same PID namespace"):
+            pid_restore_obj.checkpoint_restore(_CrossPidNsRestoreComm())
+    assert not pidfd_called[0]
 
 
 @pytest.mark.cpu_only
@@ -1558,4 +1696,112 @@ def test_create_and_map_handles_falls_back_to_scm_rights_on_pidfd_eperm(
                 child.stdout.close()
             if child.stderr is not None:
                 child.stderr.close()
+    assert len(os.listdir("/proc/self/fd")) == fd_count_before
+
+    # 11. Interruption while decoding a realizable SCM_RIGHTS control record inside
+    # exchange_posix_fd_via_scm_rights closes every received FD exactly once (no leak/double-close).
+    import array as array_mod
+
+    fd_a, w_a = os.pipe()
+    fd_b, w_b = os.pipe()
+    os.close(w_a)
+    os.close(w_b)
+    created_fds = (fd_a, fd_b)
+    owned_fds = set(created_fds)
+    cmsg_payload = array_mod.array("i", [fd_a, fd_b]).tobytes()
+    closed_fds: list[int] = []
+    real_os_close = os.close
+    real_array = array_mod.array
+    array_calls = [0]
+    peer_pid_11 = os.getpid() + 1
+    peer_cred_11 = struct.pack("iII", peer_pid_11, os.geteuid(), os.getegid())
+
+    class _FakeRecvConn:
+        def getsockopt(self, level, optname, buflen):
+            assert level == socket_mod.SOL_SOCKET and optname == socket_mod.SO_PEERCRED
+            return peer_cred_11
+
+        def settimeout(self, _timeout):
+            pass
+
+        def recvmsg(self, _bufsize, ancbufsize, _flags=0):
+            assert socket_mod.CMSG_LEN(len(cmsg_payload)) <= ancbufsize
+            return (
+                struct.pack("<I", 1),
+                [(socket_mod.SOL_SOCKET, socket_mod.SCM_RIGHTS, cmsg_payload)],
+                0,
+                None,
+            )
+
+        def close(self):
+            pass
+
+    class _FakeSocket11:
+        def bind(self, _addr):
+            pass
+
+        def listen(self, _backlog):
+            pass
+
+        def settimeout(self, _timeout):
+            pass
+
+        def connect(self, _addr):
+            pass
+
+        def getsockopt(self, level, optname, buflen):
+            assert level == socket_mod.SOL_SOCKET and optname == socket_mod.SO_PEERCRED
+            return peer_cred_11
+
+        def sendmsg(self, _buffers, _ancdata=()):
+            return 4
+
+        def accept(self):
+            return _FakeRecvConn(), None
+
+        def close(self):
+            pass
+
+    class _TwoRankComm11:
+        def Get_rank(self):
+            return 0
+
+        def Get_size(self):
+            return 2
+
+        def allgather(self, value):
+            return [value, (b"\0peer11", None, value[2]) if isinstance(value, tuple) else None]
+
+    def _spy_close(fd: int) -> None:
+        closed_fds.append(fd)
+        owned_fds.discard(fd)
+        real_os_close(fd)
+
+    def _interrupting_array(typecode, *args, **kwargs):
+        array_calls[0] += 1
+        if array_calls[0] == 2:
+            raise KeyboardInterrupt("interrupted during ancillary decode")
+        return real_array(typecode, *args, **kwargs)
+
+    try:
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(_mnnvl_utils.socket, "socket", lambda *a, **kw: _FakeSocket11())
+            mp.setattr(_mnnvl_utils.os, "close", _spy_close)
+            mp.setattr(_mnnvl_utils.array, "array", _interrupting_array)
+            with pytest.raises(KeyboardInterrupt, match="interrupted during ancillary decode"):
+                _mnnvl_utils.exchange_posix_fd_via_scm_rights(
+                    _TwoRankComm11(), 0, [os.getpid(), peer_pid_11]
+                )
+        for received_fd in created_fds:
+            assert closed_fds.count(received_fd) == 1, (received_fd, closed_fds)
+            with pytest.raises(OSError) as ei:
+                os.fstat(received_fd)
+            assert ei.value.errno == errno.EBADF
+    finally:
+        for fd in list(owned_fds):
+            owned_fds.discard(fd)
+            try:
+                real_os_close(fd)
+            except OSError:
+                pass
     assert len(os.listdir("/proc/self/fd")) == fd_count_before

@@ -99,6 +99,40 @@ _MNNVL_CHECKPOINT_REQUEST_CLEANUP_TIMEOUT_S = 0.1
 _MNNVL_CHECKPOINT_ALLGATHER_TAG = 31415
 _MNNVL_CHECKPOINT_ORPHANED_REQUESTS: list[Any] = []
 _PEERCRED_STRUCT = struct.Struct("iII")
+_CMSG_FD_SIZE = struct.calcsize("i")
+
+
+def _same_host_posix_peers(hosts: Sequence[tuple[str, str]]) -> bool:
+    """Return whether all peer host reports indicate one host.
+
+    Rejects conflicting nonempty boot IDs before falling back to hostnames.
+    """
+    known_boot_ids = {boot_id for _, boot_id in hosts if boot_id}
+    if len(known_boot_ids) > 1:
+        return False
+    return len(set(peer_host_ids(hosts))) <= 1
+
+
+def _pid_namespace_id() -> Optional[int]:
+    try:
+        return os.stat("/proc/self/ns/pid").st_ino
+    except OSError:
+        return None
+
+
+def _validate_posix_pid_namespaces(
+    pid_ns_by_rank: Sequence[Optional[int]],
+    label: str,
+) -> None:
+    """Require all peers to share one readable PID namespace before using remote PIDs."""
+    if len(pid_ns_by_rank) <= 1:
+        return
+    if any(ns is None for ns in pid_ns_by_rank) or len(set(pid_ns_by_rank)) > 1:
+        raise RuntimeError(
+            f"{label} POSIX file descriptor sharing requires all ranks in the same PID "
+            "namespace (e.g. --pid=host), but peer PID namespaces do not match or could not "
+            "be verified."
+        )
 
 
 def agree_on_peer_handle_type(
@@ -138,6 +172,7 @@ def agree_on_peer_handle_type(
             "error": local_error,
             "is_fabric": local_is_fabric,
             "host_info": peer_host_info(),
+            "pid_ns": _pid_namespace_id(),
             "extra": extra,
         },
     )
@@ -164,8 +199,7 @@ def agree_on_peer_handle_type(
 
     use_fabric = all(payload["is_fabric"] for payload in reports)
     if not use_fabric:
-        host_ids = peer_host_ids([payload["host_info"] for payload in reports])
-        if len(set(host_ids)) > 1:
+        if not _same_host_posix_peers([payload["host_info"] for payload in reports]):
             hosts = [payload["host_info"][0] for payload in reports]
             non_fabric_ranks = [
                 f"rank {rank} ({hosts[rank]})"
@@ -177,6 +211,7 @@ def agree_on_peer_handle_type(
                 "POSIX file descriptor sharing is host-local. Ranks without fabric handles: "
                 + ", ".join(non_fabric_ranks)
             )
+        _validate_posix_pid_namespaces([payload["pid_ns"] for payload in reports], label)
     return use_fabric, [payload["extra"] for payload in reports]
 
 
@@ -191,6 +226,8 @@ def exchange_posix_fd_via_scm_rights(
     comm: Any,
     local_fd: int,
     peer_pids: Sequence[int],
+    *,
+    bounded_collectives: bool = True,
 ) -> list[int]:
     """Collectively exchange one POSIX file descriptor per rank over Unix sockets.
 
@@ -203,6 +240,10 @@ def exchange_posix_fd_via_scm_rights(
         comm: Communicator shared by all participating ranks.
         local_fd: Local POSIX file descriptor to export to peers.
         peer_pids: Process IDs ordered by rank in ``comm``.
+        bounded_collectives: When ``True``, use ``_checkpoint_allgather`` for both
+            socket rendezvous and socket completion (bounded polling on communicators
+            with ``isend``/``irecv``, or ``comm.allgather`` otherwise). When ``False``,
+            use ``comm.allgather`` for both collectives.
 
     Returns:
         A list of received FDs with ``-1`` at this rank. The caller owns and
@@ -220,6 +261,7 @@ def exchange_posix_fd_via_scm_rights(
 
     listener: Optional[socket.socket] = None
     extra_fds: list[int] = []
+    pending_ancdata: Sequence[tuple[int, int, bytes]] = ()
     try:
         my_addr: Optional[bytes] = None
         setup_error: Optional[str] = None
@@ -232,11 +274,15 @@ def exchange_posix_fd_via_scm_rights(
             setup_error = f"{type(error).__name__}: {error}"
             my_addr = None
 
-        reports = _checkpoint_allgather(
-            comm,
-            (my_addr, setup_error, _net_namespace_id()),
-            operation="POSIX FD socket rendezvous",
-        )
+        rendezvous_payload = (my_addr, setup_error, _net_namespace_id())
+        if bounded_collectives:
+            reports = _checkpoint_allgather(
+                comm,
+                rendezvous_payload,
+                operation="POSIX FD socket rendezvous",
+            )
+        else:
+            reports = comm.allgather(rendezvous_payload)
         setup_errors = [
             f"rank {peer_rank}: {err}"
             for peer_rank, (_addr, err, _net_ns) in enumerate(reports)
@@ -315,11 +361,11 @@ def exchange_posix_fd_via_scm_rights(
                         if remaining <= 0:
                             raise TimeoutError("Timed out receiving POSIX FD over Unix socket")
                         conn.settimeout(remaining)
-                        msg, ancdata, flags, _addr = conn.recvmsg(
+                        msg, pending_ancdata, flags, _addr = conn.recvmsg(
                             16, cmsg_space, socket.MSG_CMSG_CLOEXEC
                         )
                         msg_fds = array.array("i")
-                        for cmsg_level, cmsg_type, cmsg_data in ancdata:
+                        for cmsg_level, cmsg_type, cmsg_data in pending_ancdata:
                             if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
                                 msg_fds.frombytes(
                                     cmsg_data[
@@ -327,6 +373,7 @@ def exchange_posix_fd_via_scm_rights(
                                     ]
                                 )
                         extra_fds.extend(msg_fds)
+                        pending_ancdata = ()
                         break
                     finally:
                         try:
@@ -358,15 +405,18 @@ def exchange_posix_fd_via_scm_rights(
             pass
         listener = None
 
-        completion_timeout = (
-            max(0.0, deadline - time.monotonic()) + _MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S
-        )
-        errors = _checkpoint_allgather(
-            comm,
-            local_error,
-            operation="POSIX FD socket completion",
-            timeout_s=completion_timeout,
-        )
+        if bounded_collectives:
+            completion_timeout = (
+                max(0.0, deadline - time.monotonic()) + _MNNVL_CHECKPOINT_COLLECTIVE_TIMEOUT_S
+            )
+            errors = _checkpoint_allgather(
+                comm,
+                local_error,
+                operation="POSIX FD socket completion",
+                timeout_s=completion_timeout,
+            )
+        else:
+            errors = comm.allgather(local_error)
         failed = [
             f"rank {peer_rank}: {err}" for peer_rank, err in enumerate(errors) if err is not None
         ]
@@ -374,7 +424,14 @@ def exchange_posix_fd_via_scm_rights(
             raise RuntimeError("POSIX FD socket exchange failed:\n" + "\n".join(failed))
         return received
     except BaseException:
-        for fd in {fd for fd in (*received, *extra_fds) if fd >= 0}:
+        fds_to_close = {fd for fd in (*received, *extra_fds) if fd >= 0}
+        for cmsg_level, cmsg_type, cmsg_data in pending_ancdata:
+            if cmsg_level == socket.SOL_SOCKET and cmsg_type == socket.SCM_RIGHTS:
+                usable = len(cmsg_data) - (len(cmsg_data) % _CMSG_FD_SIZE)
+                fds_to_close.update(
+                    fd for (fd,) in struct.iter_unpack("i", cmsg_data[:usable]) if fd >= 0
+                )
+        for fd in fds_to_close:
             try:
                 os.close(fd)
             except OSError:
@@ -1021,6 +1078,7 @@ class MnnvlMemory:
                     "is_fabric": is_fabric,
                     "pid": local_pid,
                     "host_info": peer_host_info(),
+                    "pid_ns": _pid_namespace_id(),
                 },
                 operation="handle export",
             )
@@ -1040,12 +1098,16 @@ class MnnvlMemory:
             if is_fabric:
                 all_handles_data = [payload["handle"] for payload in exported_by_rank]
             else:
-                host_ids = peer_host_ids([payload["host_info"] for payload in exported_by_rank])
-                if len(set(host_ids)) > 1:
+                if not _same_host_posix_peers(
+                    [payload["host_info"] for payload in exported_by_rank]
+                ):
                     raise RuntimeError(
                         "MNNVL POSIX file descriptor sharing requires all ranks on the same "
                         "host, but communicator ranks span multiple hosts."
                     )
+                _validate_posix_pid_namespaces(
+                    [payload["pid_ns"] for payload in exported_by_rank], "MNNVL"
+                )
                 all_exported_fds = [payload["handle"] for payload in exported_by_rank]
                 all_pids = [payload["pid"] for payload in exported_by_rank]
                 syscall = ctypes.CDLL(None, use_errno=True).syscall

@@ -673,6 +673,247 @@ def test_posix_fd_deferred_first_weight_release_error_preserves_exception(
     assert mocks.open_owned_fds == set()
 
 
+def test_posix_fd_scm_rights_tolerates_inter_weight_import_skew_over_20s(
+    device: _FakeDevice, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two-weight DWDP SCM_RIGHTS setup survives >20 s skew/completion delay and Store timeout."""
+    from datetime import timedelta
+
+    from tensorrt_llm._torch.distributed import mnnvl_memory as mnnvl_mod
+
+    mocks = _setup_posix_scm_mocks(device, monkeypatch)
+    partition = ExpertPartition.balanced(num_experts=9, dwdp_size=3)
+    real_sleep = mnnvl_mod.time.sleep
+
+    def _run_mpi_delay_case(delay_at: str, jump_s: float) -> None:
+        mocks.exported_fds.clear()
+        virtual_now = [0.0]
+        clock_lock = threading.Lock()
+        import_calls = Counter()
+        waiters: set[int] = set()
+        wait_lock = threading.Lock()
+        peers_waiting = threading.Event()
+        entered_via_polling = threading.Event()
+        polling_cancels: set[int] = set()
+        polling_cancelled = threading.Event()
+        delay_applied = threading.Event()
+        msg_lock = threading.Lock()
+        mailboxes: dict[tuple[int, int, int, int], object] = {}
+        send_seq: dict[tuple[int, int, int], int] = Counter()
+        recv_seq: dict[tuple[int, int, int], int] = Counter()
+        seen_rendezvous: set[int] = set()
+        delayed_rank1 = [False]
+
+        def _monotonic() -> float:
+            with clock_lock:
+                return virtual_now[0]
+
+        def _virtual_sleep(dt: float) -> None:
+            # Keep virtual time pinned before delay_applied so earlier phases never time out;
+            # afterward advance immediately so any timed-out polling peer exits without leaks.
+            if delay_applied.is_set():
+                with clock_lock:
+                    virtual_now[0] += dt
+            else:
+                real_sleep(0)
+
+        def _rank_at_target(rank: int) -> bool:
+            if rank == 1:
+                return False
+            return import_calls[rank] >= 2 if delay_at == "import_skew" else True
+
+        def _note_waiter(rank: int, *, via_polling: bool) -> None:
+            with wait_lock:
+                if _rank_at_target(rank):
+                    if via_polling:
+                        entered_via_polling.set()
+                    waiters.add(rank)
+                    if len(waiters) >= 2:
+                        peers_waiting.set()
+
+        def _apply_rank1_delay() -> None:
+            if not delayed_rank1[0]:
+                delayed_rank1[0] = True
+                assert peers_waiting.wait(timeout=5.0)
+                with clock_lock:
+                    virtual_now[0] += jump_s
+                delay_applied.set()
+                if entered_via_polling.is_set():
+                    polling_cancelled.wait(timeout=5.0)
+
+        class _FakeMpiReq:
+            def __init__(self, rank: int, key: tuple[int, int, int, int] | None):
+                self._rank = rank
+                self._key = key
+                self._cancelled = False
+
+            def test(self):
+                if self._cancelled or self._key is None:
+                    return (True, None)
+                with msg_lock:
+                    if self._key in mailboxes:
+                        return (True, mailboxes.pop(self._key))
+                # Fires strictly after _checkpoint_allgather has sampled its polling deadline.
+                _note_waiter(self._rank, via_polling=True)
+                return (False, None)
+
+            def Cancel(self):
+                self._cancelled = True
+                with wait_lock:
+                    if _rank_at_target(self._rank):
+                        polling_cancels.add(self._rank)
+                        if len(polling_cancels) >= 2:
+                            polling_cancelled.set()
+
+            def Free(self):
+                pass
+
+        class _MpiRequestPollingGroup(_Group):
+            def irecv(self, source: int, tag: int):
+                if delay_at == "completion_delay" and self.Get_rank() == 1 and 1 in seen_rendezvous:
+                    _apply_rank1_delay()
+                with msg_lock:
+                    key = (source, self.Get_rank(), tag, recv_seq[(source, self.Get_rank(), tag)])
+                    recv_seq[(source, self.Get_rank(), tag)] += 1
+                return _FakeMpiReq(self.Get_rank(), key)
+
+            def isend(self, value: object, dest: int, tag: int):
+                with msg_lock:
+                    key = (self.Get_rank(), dest, tag, send_seq[(self.Get_rank(), dest, tag)])
+                    send_seq[(self.Get_rank(), dest, tag)] += 1
+                    mailboxes[key] = value
+                return _FakeMpiReq(self.Get_rank(), None)
+
+            def allgather(self, obj: object) -> list[object]:
+                rank = self.Get_rank()
+                if isinstance(obj, tuple) and len(obj) == 3 and isinstance(obj[0], bytes):
+                    seen_rendezvous.add(rank)
+                    if delay_at == "import_skew":
+                        _note_waiter(rank, via_polling=False)
+                elif (
+                    delay_at == "completion_delay"
+                    and (obj is None or isinstance(obj, str))
+                    and rank in seen_rendezvous
+                ):
+                    if rank == 1:
+                        _apply_rank1_delay()
+                    else:
+                        _note_waiter(rank, via_polling=False)
+                return super().allgather(obj)
+
+        def _skewed_import(local_fd: int, htype) -> int:
+            rank = _RANK.value
+            import_calls[rank] += 1
+            if delay_at == "import_skew" and rank == 1 and import_calls[rank] == 1:
+                _apply_rank1_delay()
+            return mocks.import_pipe_fd(local_fd, htype)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(transport, "_import_handle", _skewed_import)
+            mp.setattr(mnnvl_mod.time, "monotonic", _monotonic)
+            mp.setattr(mnnvl_mod.time, "sleep", _virtual_sleep)
+            outcomes = _run_setup(
+                9, [(0, 0)] * 3, list(partition.ranges), group_cls=_MpiRequestPollingGroup
+            )
+        try:
+            assert delay_applied.is_set()
+            assert virtual_now[0] >= jump_s
+            if delay_at == "import_skew":
+                assert import_calls[0] >= 2 and import_calls[2] >= 2, import_calls
+            for rank, outcome in enumerate(outcomes):
+                assert outcome.error is None, f"rank {rank}: {outcome.error!r}"
+                views = outcome.result._transport.get_peer_views()
+                for name, width in WEIGHTS.items():
+                    for peer, (start, end) in enumerate(partition.ranges):
+                        if peer != rank:
+                            assert torch.equal(views[(peer, LAYER, name)], _rows(start, end, width))
+        finally:
+            for outcome in outcomes:
+                if outcome.result is not None:
+                    outcome.result.release()
+        assert device.handles == device.va_ranges == device.mappings == {}
+        assert mocks.open_owned_fds == set()
+
+    # 1. >20 s (25 s) inter-weight import skew and 2. >40 s (45 s) asymmetric completion delay
+    # over an MPI-style isend/irecv polling group (inheriting _Group's 20 s fixture deadline).
+    _run_mpi_delay_case("import_skew", 25.0)
+    _run_mpi_delay_case("completion_delay", 45.0)
+
+    # Real StoreDwdpGroup (HashStore) late-peer timeout during weight B's socket rendezvous:
+    # HashStore raises DistStoreError (not TimeoutError); timed-out ranks must roll back
+    # directly without entering Phase 3 or pairing Phase 3 with the late peer's completion vote.
+    mocks.exported_fds.clear()
+    store_import_calls = Counter()
+    timed_out_lock = threading.Lock()
+    timed_out_ranks: set[int] = set()
+    weight_b_rendezvous_ranks: set[int] = set()
+    rank1_held_in_weight_a = threading.Event()
+    early_peers_timed_out = threading.Event()
+    post_timeout_allgathers: list[tuple[int, object]] = []
+
+    class _ShortTimeoutStoreGroup(_Group):
+        def __init__(self, store: HashStore, rank: int, size: int) -> None:
+            StoreDwdpGroup.__init__(self, rank, size, "unused", timeout_s=20, store=store)
+            self.log = []
+
+        def allgather(self, obj: object) -> list[object]:
+            rank = self.Get_rank()
+            is_weight_b_rendezvous = (
+                isinstance(obj, tuple)
+                and len(obj) == 3
+                and isinstance(obj[0], bytes)
+                and store_import_calls[rank] >= 2
+            )
+            with timed_out_lock:
+                if rank in timed_out_ranks:
+                    post_timeout_allgathers.append((rank, obj))
+                if is_weight_b_rendezvous:
+                    weight_b_rendezvous_ranks.add(rank)
+                    self._timeout = timedelta(seconds=0.3)
+                elif rank == 1 and early_peers_timed_out.is_set():
+                    self._timeout = timedelta(seconds=0.3)
+            try:
+                return super().allgather(obj)
+            except BaseException:
+                with timed_out_lock:
+                    timed_out_ranks.add(rank)
+                    if {0, 2}.issubset(timed_out_ranks & weight_b_rendezvous_ranks):
+                        early_peers_timed_out.set()
+                raise
+
+    def _delayed_store_import(local_fd: int, htype) -> int:
+        rank = _RANK.value
+        store_import_calls[rank] += 1
+        # Hold rank 1 during weight A's first import until ranks 0 & 2 time out in weight B's
+        # real HashStore-backed rendezvous allgather.
+        if rank == 1 and store_import_calls[rank] == 1:
+            rank1_held_in_weight_a.set()
+            assert early_peers_timed_out.wait(timeout=5.0)
+        return mocks.import_pipe_fd(local_fd, htype)
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(transport, "_import_handle", _delayed_store_import)
+        timeout_outcomes = _run_setup(
+            9, [(0, 0)] * 3, list(partition.ranges), group_cls=_ShortTimeoutStoreGroup
+        )
+    try:
+        assert rank1_held_in_weight_a.is_set()
+        assert {0, 2}.issubset(weight_b_rendezvous_ranks), weight_b_rendezvous_ranks
+        assert store_import_calls[0] >= 2 and store_import_calls[2] >= 2, store_import_calls
+        assert store_import_calls[1] >= 1, store_import_calls
+        assert early_peers_timed_out.is_set()
+        assert all(
+            isinstance(o.error, torch.distributed.DistStoreError) for o in timeout_outcomes
+        ), timeout_outcomes
+        assert post_timeout_allgathers == [], post_timeout_allgathers
+    finally:
+        for outcome in timeout_outcomes:
+            if outcome.result is not None:
+                outcome.result.release()
+    assert device.handles == device.va_ranges == device.mappings == {}
+    assert mocks.open_owned_fds == set()
+
+
 def test_transport_agreement_propagates_probe_cross_host_and_granularity_errors(
     device: _FakeDevice, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -721,8 +962,9 @@ def test_transport_agreement_propagates_probe_cross_host_and_granularity_errors(
             raise RuntimeError("CUDA_ERROR_INVALID_VALUE")
         return GRANULARITY
 
-    monkeypatch.setattr(dwdp_setup, "get_allocation_granularity", _flaky_granularity)
-    outcomes = _run_setup(6, [(0, 0)] * 2, list(partition.ranges))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(dwdp_setup, "get_allocation_granularity", _flaky_granularity)
+        outcomes = _run_setup(6, [(0, 0)] * 2, list(partition.ranges))
     assert all(type(outcome.error) is RuntimeError for outcome in outcomes)
     assert len({str(outcome.error) for outcome in outcomes}) == 1
     assert "CUDA_ERROR_INVALID_VALUE" in str(outcomes[0].error)
@@ -866,3 +1108,36 @@ def test_transport_agreement_propagates_probe_cross_host_and_granularity_errors(
 
     with pytest.raises(RuntimeError, match="same TensorRT-LLM tree"):
         transport.agree_on_transport(_OldTreePeerComm(), device_id=0)
+
+    # 8. Separate PID namespaces on POSIX reject collectively before Phase 1 consumes weights.
+    real_stat = mnnvl_mod.os.stat
+    for bad_pid_ns in ((2001, 2002), (None, None)):
+
+        def _fake_pid_ns_stat(path, *args, _pair=bad_pid_ns, **kwargs):
+            if path == "/proc/self/ns/pid":
+                ns = _pair[_RANK.value]
+                if ns is None:
+                    raise OSError("pid namespace unreadable")
+                return SimpleNamespace(st_ino=ns)
+            return real_stat(path, *args, **kwargs)
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(transport, "peer_handle_type", lambda device_id=None: posix_t)
+            mp.setattr(mnnvl_mod.os, "stat", _fake_pid_ns_stat)
+            calls_before = device.calls["create"]
+            pidns_outcomes = _run_setup(6, [(0, 0)] * 2, list(partition.ranges))
+        try:
+            assert all(
+                isinstance(o.error, RuntimeError) and "same PID namespace" in str(o.error)
+                for o in pidns_outcomes
+            ), (bad_pid_ns, pidns_outcomes)
+            assert device.calls["create"] == calls_before
+            for o in pidns_outcomes:
+                mlp = o.model.layers[LAYER].mlp
+                for name in WEIGHTS:
+                    assert getattr(mlp, name).untyped_storage().nbytes() > 0
+        finally:
+            for o in pidns_outcomes:
+                if o.result is not None:
+                    o.result.release()
+        assert device.handles == device.va_ranges == device.mappings == {}

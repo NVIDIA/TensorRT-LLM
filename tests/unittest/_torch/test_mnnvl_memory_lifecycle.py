@@ -633,6 +633,7 @@ def test_create_and_map_handles_preserves_pidfd_error_hint(monkeypatch, errno_va
                 "is_fabric": False,
                 "pid": 1001,
                 "host_info": value["host_info"],
+                "pid_ns": value["pid_ns"],
             },
         ]
         if isinstance(value, dict)
@@ -687,6 +688,7 @@ def test_create_and_map_handles_close_failure_does_not_mask_original_error(monke
                 "is_fabric": False,
                 "pid": 1001,
                 "host_info": value["host_info"],
+                "pid_ns": value["pid_ns"],
             },
         ]
         if isinstance(value, dict)
@@ -719,7 +721,12 @@ def test_create_and_map_handles_close_failure_does_not_mask_original_error(monke
     monkeypatch.setattr(
         mnnvl,
         "os",
-        SimpleNamespace(close=close_fd, getpid=mnnvl.os.getpid, strerror=mnnvl.os.strerror),
+        SimpleNamespace(
+            close=close_fd,
+            getpid=mnnvl.os.getpid,
+            stat=mnnvl.os.stat,
+            strerror=mnnvl.os.strerror,
+        ),
     )
 
     with pytest.raises(RuntimeError, match="map failed"):
