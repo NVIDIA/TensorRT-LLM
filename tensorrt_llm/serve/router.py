@@ -2799,8 +2799,11 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
                     # Sticky hit: keep the pinned server, refresh LRU only.
                     server = self._session_table[conv_id][0]
                     self._session_table.move_to_end(conv_id)
-                    previous = self._conv_num_tokens.get(conv_id)
-                    load = self._known_conversation_load(conv_id, num_tokens)
+                    previous = load = None
+                    if num_tokens is not None:
+                        previous = self._conv_num_tokens.get(conv_id)
+                        load = self._known_conversation_load(
+                            conv_id, num_tokens)
                 else:
                     # New conversation_id (or its server is gone/excluded).
                     # Placing it drops its entry: the server holds none of it.
@@ -2872,13 +2875,15 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         async with self._lock:
             server = await self._unregister_request(request)
             self._remove_content_load(server, request)
-            self._finish_conversation_tokens(id(request), success)
+            if self._conv_tokens_undo:
+                self._finish_conversation_tokens(id(request), success)
             if self._active_kv_ttl_s:
                 self._dec_inflight_req(id(request))
                 self._finish_active_kv(id(request), success)
-            loads = {s: self._get_content_load(s) for s in self._servers}
-            logger.debug(f"ConversationRouter: FINISH server={server}, "
-                         f"content_loads={loads}")
+            if logger.is_debug_enabled():
+                loads = {s: self._get_content_load(s) for s in self._servers}
+                logger.debug(f"ConversationRouter: FINISH server={server}, "
+                             f"content_loads={loads}")
 
     # -- coordinator-path: conversation_id-only sticky routing --
     # The coordinator has no request object, so per-request load is tracked by an
@@ -2969,8 +2974,9 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
             if conv_id and self._is_routable_session(conv_id, exclude_server):
                 server = self._session_table[conv_id][0]
                 self._session_table.move_to_end(conv_id)
-                previous = self._conv_num_tokens.get(conv_id)
-                load = self._known_conversation_load(conv_id, num_tokens)
+                if num_tokens is not None:
+                    previous = self._conv_num_tokens.get(conv_id)
+                    load = self._known_conversation_load(conv_id, num_tokens)
             elif conv_id:
                 if (content_hashes is None
                         and self._needs_content(conv_id, exclude_server)):
@@ -3021,9 +3027,10 @@ class ConversationRouter(BlockHashMixin, LoadBalancingMixin, Router):
         if req_id is None:
             return
         async with self._lock:
-            req_handle = ("req_id", req_id)
-            self._finish_conversation_tokens(req_handle, success)
+            if self._conv_tokens_undo:
+                self._finish_conversation_tokens(("req_id", req_id), success)
             if self._active_kv_ttl_s:
+                req_handle = ("req_id", req_id)
                 self._finish_active_kv(req_handle, success)
                 self._dec_inflight_req(req_handle)
             pending = self._coord_pending.pop(req_id, None)
