@@ -184,11 +184,19 @@ instead of the trtllm-gen context FMHA, which serves every other tile. Staging
 is unchanged; the kernel reads FP8 Q, or quantizes BF16 Q with the staging scale
 on load to the bytes the context FP8 quantizer writes, and follows the trtllm-gen
 FP8 softmax (P rounded to E4M3 after scaling by 448, FP32 row sums, sink in the
-denominator). On SM103 with a compiled `sm_103a` image (`isSm103EngineSupported()`), SWA-128
-(`maxKeys <= 128`) FP8-Q context tiles with grouped FP8 output dispatch to the
-exact-softmax 2-epilogue-WG `csa2Sm103Swa2EpiKernel`; without the `sm_103a`
-image, or for larger / BF16-output context tiles, they keep the legacy
-overlapped-rescale / TMA-store kernel.
+denominator). On SM103 with a compiled `sm_103a` image, the context kernel
+reduces complete 64-score halves with `tcgen05.ld.red` and masks partial
+halves before reducing them.
+
+For SWA with E4M3 queries and grouped FP8 output, the SM103 kernel processes
+each CTA's queries in sequence when the tile has at least 3072 tokens and 128
+key columns. Each of two shared-memory windows advances by two rows if the
+retained indices match. A short row, a mismatch or a window reset triggers a
+full reload. Keys stay in their original order for both softmax and PV.
+The output keeps the O-A projection's quantization format. Native block-32
+weights with eight local groups can consume MXFP8 data and swizzled UE8M0
+scales directly, while block-128 weights keep their FP32 scales. Other
+devices and builds without the SM103 image keep the existing context path.
 
 Generation steps of at most 16 query rows per rank can instead attend the selected
 rows straight from the persistent caches (`direct_decode.py`): one CuTe DSL launch

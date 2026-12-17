@@ -52,7 +52,7 @@ enum class OutputMode
 {
     kBf16,        //!< BF16 [numTokens, 64, 512].
     kFp8Block128, //!< Inverse-RoPE + per-128-channel E4M3 with FP32 scales (context O-A).
-    kMxfp8,       //!< Inverse-RoPE + per-32-channel E4M3 with CUTLASS 128x4 UE8M0 scales (decode O-A).
+    kMxfp8,       //!< Inverse-RoPE + per-32-channel E4M3 with CUTLASS 128x4 UE8M0 scales (context or decode O-A).
 };
 
 struct Csa2SparseContextParams
@@ -102,7 +102,7 @@ struct Csa2SparseContextParams
     float const* ropeCosSin{nullptr}; //!< FP32 [ropeCosSinRows, 64]: 32 cos then 32 sin per position, 16-B aligned.
     int64_t ropeCosSinRows{0};        //!< Number of rows in ropeCosSin; out-of-range positions clamp to row 0.
 
-    //! OutputMode::kMxfp8: grouped O-A MXFP8 input, bit-exact to projection.inverse_rope_mxfp8 of BF16 out.
+    //! OutputMode::kMxfp8: grouped O-A MXFP8 input, using mxfp8_quantize for context and inverse_rope_mxfp8 for decode.
     void* mxfp8Out{nullptr};   //!< E4M3 [8, numTokens, 4096], contiguous, 32-B aligned.
     void* mxfp8Scale{nullptr}; //!< UE8M0 [8 * pad128(numTokens) * 128], CUTLASS 128x4 swizzled, padding rows zeroed.
 };

@@ -96,12 +96,26 @@ void checkDeviceScalars(at::Tensor const& tensor, int64_t count, at::Device devi
         " elements on the query device");
 }
 
+void checkMxfp8Output(
+    at::Tensor const& output, at::Tensor const& outputScale, at::Device dev, int64_t numTokens, char const* opName)
+{
+    TORCH_CHECK(output.is_cuda() && output.device() == dev && output.scalar_type() == at::kFloat8_e4m3fn
+            && output.dim() == 3 && output.size(0) == csa2::kMxfp8OutputGroups && output.size(1) == numTokens
+            && output.size(2) == csa2::kNumHeads / csa2::kMxfp8OutputGroups * csa2::kHeadDim && output.is_contiguous(),
+        opName, ": MXFP8 output must be contiguous CUDA float8_e4m3fn [8, num_tokens, 4096]");
+    TORCH_CHECK(outputScale.is_cuda() && outputScale.device() == dev && outputScale.scalar_type() == at::kByte
+            && outputScale.is_contiguous()
+            && outputScale.numel() == csa2::kMxfp8OutputGroups * ((numTokens + 127) / 128 * 128) * 128,
+        opName, ": output_scale must be contiguous CUDA uint8 [8 * align128(num_tokens) * 128]");
+}
+
 //! FP8 CSA2 sparse context attention over the shared KV bank; see kernels/csa2SparseContext/csa2SparseContext.h.
 //! q is E4M3 [M, 64, 512], or BF16 [M, 64, 512] with q_scale (FP32 [1]) to quantize it with. Writes output
 //! (BF16 [M, 64, 512]) on the current stream; allocates nothing and needs no workspace. With output_scale, output is
 //! instead the o_a projection's input that fused_inv_rope_fp8_quant_vllm_port (GPT-J pairs) makes of the BF16 output:
-//! E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4, M rounded up to 4],
-//! rotated back at positions (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
+//! E4M3 [groups, M, heads_per_group * 512] and FP32 output_scale [groups, heads_per_group * 4, M rounded up to 4].
+//! With uint8 scales, SM103 writes grouped MXFP8 with 32-channel blocks. Both outputs use inverse RoPE
+//! at positions (int32 or int64 [M]) with rope_cos_sin (FP32, 32 cos then 32 sin per position).
 void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optional<at::Tensor> const& qScale,
     at::Tensor const& indices, at::Tensor const& lens, at::Tensor const& bmm1Scale, at::Tensor const& bmm2Scale,
     std::optional<at::Tensor> const& attnSinks, at::Tensor& output, std::optional<at::Tensor> const& outputScale,
@@ -112,19 +126,28 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
             && q.size(1) == csa2::kNumHeads && q.size(2) == csa2::kHeadDim && q.stride(2) == 1,
         "csa2_sparse_context: q must be CUDA BF16 or float8_e4m3fn [num_tokens, 64, 512] with unit channel stride");
     bool const fp8Out = outputScale.has_value();
+    bool const mxfp8Out = fp8Out && outputScale->scalar_type() == at::kByte;
     if (fp8Out)
     {
-        TORCH_CHECK(output.is_cuda() && output.device() == q.device() && output.scalar_type() == at::kFloat8_e4m3fn
-                && output.dim() == 3 && output.size(1) == q.size(0) && output.size(2) % csa2::kHeadDim == 0
-                && output.size(0) * output.size(2) == csa2::kNumHeads * csa2::kHeadDim && output.stride(2) == 1,
-            "csa2_sparse_context: an FP8 output must be CUDA float8_e4m3fn [groups, num_tokens, heads_per_group * "
-            "512] with unit channel stride");
-        TORCH_CHECK(outputScale->is_cuda() && outputScale->device() == q.device()
-                && outputScale->scalar_type() == at::kFloat && outputScale->dim() == 3
-                && outputScale->size(0) == output.size(0) && outputScale->size(1) == output.size(2) / 128
-                && outputScale->size(2) == (q.size(0) + 3) / 4 * 4 && outputScale->stride(2) == 1,
-            "csa2_sparse_context: output_scale must be CUDA float32 [groups, heads_per_group * 4, num_tokens rounded "
-            "up to 4] with unit token stride");
+        if (mxfp8Out)
+        {
+            TORCH_CHECK(!qBf16, "csa2_sparse_context: MXFP8 output requires an E4M3 query");
+            checkMxfp8Output(output, *outputScale, q.device(), q.size(0), "csa2_sparse_context");
+        }
+        else
+        {
+            TORCH_CHECK(output.is_cuda() && output.device() == q.device() && output.scalar_type() == at::kFloat8_e4m3fn
+                    && output.dim() == 3 && output.size(1) == q.size(0) && output.size(2) % csa2::kHeadDim == 0
+                    && output.size(0) * output.size(2) == csa2::kNumHeads * csa2::kHeadDim && output.stride(2) == 1,
+                "csa2_sparse_context: an FP8 output must be CUDA float8_e4m3fn [groups, num_tokens, heads_per_group * "
+                "512] with unit channel stride");
+            TORCH_CHECK(outputScale->is_cuda() && outputScale->device() == q.device()
+                    && outputScale->scalar_type() == at::kFloat && outputScale->dim() == 3
+                    && outputScale->size(0) == output.size(0) && outputScale->size(1) == output.size(2) / 128
+                    && outputScale->size(2) == (q.size(0) + 3) / 4 * 4 && outputScale->stride(2) == 1,
+                "csa2_sparse_context: output_scale must be CUDA float32 [groups, heads_per_group * 4, num_tokens "
+                "rounded up to 4] with unit token stride");
+        }
         TORCH_CHECK(positions.has_value() && positions->is_cuda() && positions->device() == q.device()
                 && (positions->scalar_type() == at::kInt || positions->scalar_type() == at::kLong)
                 && positions->dim() == 1 && positions->size(0) >= q.size(0) && positions->is_contiguous(),
@@ -200,14 +223,22 @@ void csa2SparseContext(at::Tensor const& bank, at::Tensor const& q, std::optiona
     }
     if (fp8Out)
     {
-        params.fp8Out = output.data_ptr();
-        params.fp8GroupStride = output.stride(0);
-        params.fp8TokenStride = output.stride(1);
-        params.headsPerGroup = static_cast<int>(output.size(2) / csa2::kHeadDim);
-        params.fp8Scale = outputScale->data_ptr<float>();
-        params.fp8ScaleGroupStride = outputScale->stride(0);
-        params.fp8ScaleBlockStride = outputScale->stride(1);
-        params.fp8ScaleRows = static_cast<int>(outputScale->size(2));
+        if (mxfp8Out)
+        {
+            params.mxfp8Out = output.data_ptr();
+            params.mxfp8Scale = outputScale->data_ptr();
+        }
+        else
+        {
+            params.fp8Out = output.data_ptr();
+            params.fp8GroupStride = output.stride(0);
+            params.fp8TokenStride = output.stride(1);
+            params.headsPerGroup = static_cast<int>(output.size(2) / csa2::kHeadDim);
+            params.fp8Scale = outputScale->data_ptr<float>();
+            params.fp8ScaleGroupStride = outputScale->stride(0);
+            params.fp8ScaleBlockStride = outputScale->stride(1);
+            params.fp8ScaleRows = static_cast<int>(outputScale->size(2));
+        }
         params.positions = positions->data_ptr();
         params.positions64 = positions->scalar_type() == at::kLong;
         params.ropeCosSin = ropeCosSin->data_ptr<float>();
@@ -257,14 +288,7 @@ void csa2SparseGenFmha(at::Tensor const& bank, at::Tensor const& q, at::Tensor c
     auto onDev = [&](at::Tensor const& t) { return t.is_cuda() && t.device() == dev; };
     if (mxfp8Out)
     {
-        TORCH_CHECK(onDev(output) && output.scalar_type() == at::kFloat8_e4m3fn && output.dim() == 3
-                && output.size(0) == csa2::kMxfp8OutputGroups && output.size(1) == numTokens
-                && output.size(2) == csa2::kNumHeads / csa2::kMxfp8OutputGroups * csa2::kHeadDim
-                && output.is_contiguous(),
-            "csa2_sparse_gen_fmha: MXFP8 output must be contiguous CUDA float8_e4m3fn [8, num_tokens, 4096]");
-        TORCH_CHECK(onDev(*outputScale) && outputScale->scalar_type() == at::kByte && outputScale->is_contiguous()
-                && outputScale->numel() == csa2::kMxfp8OutputGroups * ((numTokens + 127) / 128 * 128) * 128,
-            "csa2_sparse_gen_fmha: output_scale must be contiguous CUDA uint8 [8 * align128(num_tokens) * 128]");
+        checkMxfp8Output(output, *outputScale, dev, numTokens, "csa2_sparse_gen_fmha");
         TORCH_CHECK(positions.has_value() && onDev(*positions)
                 && (positions->scalar_type() == at::kInt || positions->scalar_type() == at::kLong)
                 && positions->dim() == 1 && positions->size(0) >= numTokens && positions->is_contiguous(),
