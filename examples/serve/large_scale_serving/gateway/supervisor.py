@@ -15,6 +15,7 @@
 """Slurm/fleetctl/serve.sh supervision, preemption recovery, and per-instance relay."""
 
 import asyncio
+import fcntl
 import json
 import math
 import os
@@ -27,7 +28,9 @@ import weakref
 
 from .fleet import (
     SUPERVISOR_LOCK_POLL,
+    Backend,
     PoolView,
+    _parse_attempt,
     clear_quitting_state,
     instance_label,
     is_same_live_run,
@@ -53,9 +56,9 @@ def _fleet_pool_dir(fleet, pool_name):
     return None
 
 
-def _registration_exists(fleet, job_id):
-    """Return True if a registration file exists on disk (or cannot be proven absent)."""
-    pool_name = getattr(fleet, "pool", DEFAULT_POOL)
+def _registration_exists(fleet, job_id, now=None):
+    """Return True if a fresh, discoverable registration exists on disk (or cannot be proven absent)."""
+    pool_name = getattr(fleet, "name", None) or getattr(fleet, "pool", None) or DEFAULT_POOL
     pdir = _fleet_pool_dir(fleet, pool_name)
     if not pdir:
         return False
@@ -63,11 +66,39 @@ def _registration_exists(fleet, job_id):
     if not reg:
         return False
     try:
-        os.stat(reg)
+        st = os.stat(reg)
     except FileNotFoundError:
         return False
     except OSError:
         return True
+    stale_after = getattr(getattr(fleet, "args", None), "stale_after", None)
+    if stale_after is None:
+        stale_after = 30.0
+    try:
+        with open(reg) as handle:
+            record = json.load(handle)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    except ValueError:
+        # Mid-write or truncated JSON: defer only while the file mtime is fresh.
+        return time.time() - st.st_mtime <= stale_after
+    if not isinstance(record, dict):
+        return False
+    try:
+        parsed = Backend(record, pool_name)
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return False
+    if parsed.job_id != str(job_id):
+        return False
+    check_now = time.time() if now is None else now
+    if check_now - parsed.heartbeat > stale_after:
+        return False
+    owner = getattr(fleet, "fleet", fleet)
+    accept_fn = getattr(owner, "would_accept_registration", None)
+    if callable(accept_fn) and not accept_fn(pool_name, job_id, record):
+        return False
     return True
 
 
@@ -105,7 +136,7 @@ def _probe_disk_identity(fleet, pool_name, job_id):
 
 
 def _probe_trusted_run_record(fleet, backend):
-    """Resolve `(source, (run_dir, end_time, run_id), state)` from one trusted fleet metadata read.
+    """Resolve `(source, (run_dir, end_time, run_id), state, attempt)` from one trusted read.
 
     `source` distinguishes:
       - `"disk"`: registration file on disk was read and validated;
@@ -115,7 +146,7 @@ def _probe_trusted_run_record(fleet, backend):
       - `"manual"`: manual backend (or disk record marked manual).
     """
     if backend is None or getattr(backend, "manual", False):
-        return "manual", ("", 0.0, ""), None
+        return "manual", ("", 0.0, ""), None, None
     run_dir = backend.run_dir or ""
     raw_backend_run_id = getattr(backend, "run_id", "")
     run_id = raw_backend_run_id.strip() if isinstance(raw_backend_run_id, str) else ""
@@ -127,6 +158,7 @@ def _probe_trusted_run_record(fleet, backend):
     if not math.isfinite(end_time):
         end_time = 0.0
     cached_state = getattr(backend, "state", None)
+    cached_attempt = _parse_attempt(getattr(backend, "attempt", None))
     pdir = _fleet_pool_dir(fleet, backend.pool)
     if pdir:
         reg = registration_path(pdir, backend.job_id)
@@ -136,16 +168,16 @@ def _probe_trusted_run_record(fleet, backend):
                     record = json.load(handle)
             except FileNotFoundError:
                 if getattr(backend, "from_disk", False):
-                    return "missing", ("", 0.0, ""), None
+                    return "missing", ("", 0.0, ""), None, None
                 if not isinstance(run_dir, str):
-                    return "unreadable", ("", 0.0, ""), None
-                return "cached", (run_dir, end_time, run_id), cached_state
+                    return "unreadable", ("", 0.0, ""), None, None
+                return "cached", (run_dir, end_time, run_id), cached_state, cached_attempt
             except (OSError, ValueError):
-                return "unreadable", ("", 0.0, ""), None
+                return "unreadable", ("", 0.0, ""), None, None
             if not isinstance(record, dict):
-                return "unreadable", ("", 0.0, ""), None
+                return "unreadable", ("", 0.0, ""), None, None
             if record.get("manual"):
-                return "manual", ("", 0.0, ""), None
+                return "manual", ("", 0.0, ""), None, None
             run_dir = record.get("run_dir") or ""
             raw_id = record.get("run_id")
             run_id = raw_id.strip() if isinstance(raw_id, str) else ""
@@ -156,18 +188,24 @@ def _probe_trusted_run_record(fleet, backend):
                 parsed_end = 0.0
             end_time = parsed_end if math.isfinite(parsed_end) else 0.0
             if not isinstance(run_dir, str):
-                return "unreadable", ("", 0.0, ""), None
+                return "unreadable", ("", 0.0, ""), None, None
             raw_state = record.get("state")
             disk_state = raw_state if isinstance(raw_state, str) else None
-            return "disk", (run_dir, end_time, run_id), disk_state
+            if "attempt" in record:
+                disk_attempt = _parse_attempt(record.get("attempt"))
+                if disk_attempt is None:
+                    return "unreadable", ("", 0.0, ""), None, None
+            else:
+                disk_attempt = None
+            return "disk", (run_dir, end_time, run_id), disk_state, disk_attempt
     if not isinstance(run_dir, str):
-        return "unreadable", ("", 0.0, ""), None
-    return "cached", (run_dir, end_time, run_id), cached_state
+        return "unreadable", ("", 0.0, ""), None, None
+    return "cached", (run_dir, end_time, run_id), cached_state, cached_attempt
 
 
 def _probe_trusted_run_identity(fleet, backend):
     """Resolve `(source, (run_dir, end_time, run_id))` from one trusted fleet metadata read."""
-    source, ident, _state = _probe_trusted_run_record(fleet, backend)
+    source, ident, _state, _attempt = _probe_trusted_run_record(fleet, backend)
     return source, ident
 
 
@@ -243,6 +281,20 @@ def _invalidate_replaced_backend(
     )
     expected = (live_dir or "", float(live_end or 0.0), live_run_id or "") if stale else None
     target = owner if owner is not None else state
+    root = getattr(target, "fleet", target)
+    if stale:
+        retired_fn = getattr(root, "is_retired_identity", None)
+        if callable(retired_fn) and retired_fn(
+            backend.pool,
+            job_id,
+            run_dir=live_dir,
+            end_time=live_end,
+            run_id=live_run_id,
+            backend=backend,
+        ):
+            # Never let a late/reappearing record for an already-retired run
+            # invalidate the current live backend.
+            return
     seq_fn = getattr(target, "next_snapshot_seq", None)
     min_seq = seq_fn() if stale and callable(seq_fn) else None
     reset_backend_health(
@@ -251,6 +303,10 @@ def _invalidate_replaced_backend(
         expected_identity=expected,
         min_rediscovery_seq=min_seq,
     )
+    if stale:
+        sync_fn = getattr(root, "_sync_retired_identities", None)
+        if callable(sync_fn):
+            sync_fn(backend.pool, job_id, (cached_meta,))
     if stale and hasattr(target, "revived"):
         target.revived.pop(job_id, None)
     if stale and hasattr(target, "revived_meta"):
@@ -651,14 +707,18 @@ def attempt_failed(backend):
 
 
 def _read_trusted_identity_and_state(fleet, backend):
-    """Read identity and live disk state atomically from a single registration file open."""
+    """Read identity, live state, and attempt atomically from one registration file open."""
     if trusted_run_dir is not _DEFAULT_TRUSTED_RUN_DIR:
         run_dir = trusted_run_dir(fleet, backend)
         if not run_dir:
-            return "unreadable", ("", 0.0, ""), None
-        source, (_, end_time, run_id), disk_state = _probe_trusted_run_record(fleet, backend)
+            return "unreadable", ("", 0.0, ""), None, None
+        source, (_, end_time, run_id), disk_state, disk_attempt = _probe_trusted_run_record(
+            fleet, backend
+        )
+        if source == "manual":
+            return "manual", ("", 0.0, ""), None, None
         if source in ("disk", "cached"):
-            return source, (run_dir, end_time, run_id), disk_state
+            return source, (run_dir, end_time, run_id), disk_state, disk_attempt
         raw_end = getattr(backend, "end_time", 0.0) if backend is not None else 0.0
         try:
             end_time = float(raw_end) if raw_end is not None else 0.0
@@ -668,8 +728,331 @@ def _read_trusted_identity_and_state(fleet, backend):
             end_time = 0.0
         raw_id = getattr(backend, "run_id", "") if backend is not None else ""
         run_id = raw_id.strip() if isinstance(raw_id, str) else ""
-        return "cached", (run_dir, end_time, run_id), getattr(backend, "state", None)
+        return (
+            "cached",
+            (run_dir, end_time, run_id),
+            getattr(backend, "state", None),
+            _parse_attempt(getattr(backend, "attempt", None)),
+        )
     return _probe_trusted_run_record(fleet, backend)
+
+
+async def _read_trusted_identity_and_state_async(fleet, backend):
+    """Offload `_read_trusted_identity_and_state` onto a worker thread."""
+    return await in_thread(_read_trusted_identity_and_state, fleet, backend)
+
+
+def _conditional_restart_args(run_dir, expected_state, run_id="", attempt=None):
+    """Build serve.sh arguments for an automatic restart fenced to one failed attempt."""
+    args = [
+        "restart",
+        run_dir,
+        "--if-state",
+        expected_state,
+        "--run-id",
+        run_id or "--no-run-id",
+    ]
+    if attempt is not None:
+        args.extend(["--attempt", str(attempt)])
+    return tuple(args)
+
+
+def _pending_backend_active(fleet, job_id):
+    """Return True when `job_id` is discovered and not pinned in awaiting_rediscovery."""
+    cur = fleet.backends.get(job_id)
+    return cur is not None and not getattr(cur, "awaiting_rediscovery", False)
+
+
+def _drop_awaiting_backend(fleet, job_id):
+    """Drop an awaiting_rediscovery placeholder once Slurm confirms the job is gone/cancelled."""
+    owner = getattr(fleet, "fleet", fleet)
+    cur = owner.backends.get(job_id)
+    if cur is not None and getattr(cur, "awaiting_rediscovery", False):
+        remember_fn = getattr(owner, "_remember_backend_retired", None)
+        if callable(remember_fn):
+            remember_fn(cur)
+        owner.backends.pop(job_id, None)
+
+
+def _acquire_cancel_fence(
+    run_dir,
+    expected_run_id,
+    expected_attempt,
+    expected_state,
+    reg_path=None,
+    expected_identity=None,
+    cancel_event=None,
+):
+    """Exclusively lock registration + control locks and verify the run is still on the failed attempt.
+
+    Fail-closed: returns `(ctrl_lock_fd, reg_lock_fd, control_dir)` with
+    `LOCK_EX` held ONLY when:
+    1. If `reg_path` is provided, `<reg_path>.lock` is exclusively acquired and
+       the registration JSON on disk still matches `expected_identity`,
+       `expected_state`, and `expected_attempt` (closing cross-`run_dir` races);
+    2. `run_dir/control/.quit.lock` is exclusively acquired, no `server_pid`
+       is active, and `run_id`, `attempt`, and `state` still match.
+    Returns `None` whenever verification fails, either lock is busy, or
+    `cancel_event` is set.
+    """
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    if not run_dir or not os.path.isdir(run_dir):
+        return None
+    control_dir = os.path.join(run_dir, "control")
+    if not os.path.isdir(control_dir):
+        return None
+
+    reg_lock_fd = None
+    ctrl_lock_fd = None
+    verified = False
+    try:
+        if reg_path:
+            try:
+                reg_lock_fd = os.open(reg_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(reg_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return None
+        try:
+            ctrl_lock_fd = os.open(
+                os.path.join(control_dir, ".quit.lock"), os.O_CREAT | os.O_RDWR, 0o600
+            )
+            fcntl.flock(ctrl_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+
+        # Re-verify the per-job registration JSON while holding both locks so
+        # a replacement run in another run_dir cannot slip in before scancel.
+        if reg_path:
+            try:
+                with open(reg_path) as handle:
+                    record = json.load(handle)
+            except (OSError, ValueError):
+                return None
+            if not isinstance(record, dict):
+                return None
+            rec_dir = record.get("run_dir", "")
+            if not isinstance(rec_dir, str):
+                return None
+            raw_rid = record.get("run_id")
+            rec_id = raw_rid.strip() if isinstance(raw_rid, str) else ""
+            raw_end = record.get("end_time")
+            try:
+                rec_end = float(raw_end) if raw_end is not None else 0.0
+            except (TypeError, ValueError, OverflowError):
+                rec_end = 0.0
+            if not math.isfinite(rec_end):
+                rec_end = 0.0
+            if expected_identity is not None and not is_same_live_run(
+                expected_identity, run_dir=rec_dir, end_time=rec_end, run_id=rec_id
+            ):
+                return None
+            if rec_dir != run_dir or rec_id != (expected_run_id or ""):
+                return None
+            rec_state = record.get("state")
+            if not isinstance(rec_state, str) or rec_state != expected_state:
+                return None
+            if "attempt" in record:
+                rec_attempt = _parse_attempt(record.get("attempt"))
+                if rec_attempt is None or rec_attempt != expected_attempt:
+                    return None
+            elif expected_attempt is not None:
+                return None
+
+        if os.path.exists(os.path.join(control_dir, "server_pid")):
+            return None
+        run_id_path = os.path.join(control_dir, "run_id")
+        live_run_id = ""
+        if os.path.exists(run_id_path):
+            try:
+                with open(run_id_path) as handle:
+                    live_run_id = handle.readline().strip()
+            except OSError:
+                return None
+        if expected_run_id:
+            if live_run_id != expected_run_id:
+                return None
+        elif live_run_id:
+            return None
+        attempt_path = os.path.join(control_dir, "attempt")
+        if expected_attempt is not None:
+            if not os.path.exists(attempt_path):
+                return None
+            try:
+                with open(attempt_path) as handle:
+                    live_attempt = _parse_attempt(handle.readline())
+            except OSError:
+                return None
+            if live_attempt is None or live_attempt != expected_attempt:
+                return None
+        elif os.path.exists(attempt_path):
+            # Registration lacked attempt, yet controller tracks attempts; defer
+            # rather than treating missing attempt as a wildcard.
+            return None
+        state_path = os.path.join(control_dir, "state")
+        if not os.path.exists(state_path):
+            return None
+        try:
+            with open(state_path) as handle:
+                live_state = handle.readline().rstrip("\r\n")
+        except OSError:
+            return None
+        if live_state != expected_state or not _state_failed(live_state):
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        verified = True
+        return ctrl_lock_fd, reg_lock_fd, control_dir
+    finally:
+        if not verified:
+            _release_cancel_fence((ctrl_lock_fd, reg_lock_fd, control_dir))
+
+
+def _write_fenced_cancel_quit(control_dir, expected_run_id):
+    """Write a run-id-fenced quit marker while holding `.quit.lock` after scancel succeeds."""
+    marker_value = expected_run_id if expected_run_id else "--no-run-id"
+    tmp_path = os.path.join(control_dir, ".quit.cancel.%s" % uuid.uuid4().hex[:8])
+    try:
+        with open(tmp_path, "w") as handle:
+            handle.write("%s\n" % marker_value)
+        os.replace(tmp_path, os.path.join(control_dir, "quit"))
+        return True
+    except OSError as exc:
+        LOG.error(
+            "failed to write fenced quit marker under %s: %s",
+            control_dir,
+            exc,
+        )
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        return False
+
+
+def _retry_fenced_cancel_quit(run_dir, expected_run_id):
+    """Retry writing the fenced quit marker for an already-cancelled run under `.quit.lock`."""
+    if not run_dir or not os.path.isdir(run_dir):
+        return False
+    control_dir = os.path.join(run_dir, "control")
+    if not os.path.isdir(control_dir):
+        return False
+    lock_fd = None
+    try:
+        lock_fd = os.open(os.path.join(control_dir, ".quit.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        return False
+    try:
+        run_id_path = os.path.join(control_dir, "run_id")
+        live_run_id = ""
+        if os.path.exists(run_id_path):
+            try:
+                with open(run_id_path) as handle:
+                    live_run_id = handle.readline().strip()
+            except OSError:
+                return False
+        if expected_run_id:
+            if live_run_id != expected_run_id:
+                return True
+        elif live_run_id:
+            return True
+        return _write_fenced_cancel_quit(control_dir, expected_run_id)
+    finally:
+        _release_cancel_fence((lock_fd, None, control_dir))
+
+
+def _acquire_unregistered_cancel_fence(fleet, job_id, now, cancel_event=None):
+    """Acquire `<reg_path>.lock` and confirm no discoverable registration exists before scancel."""
+    if cancel_event is not None and cancel_event.is_set():
+        return None
+    existing = fleet.backends.get(job_id)
+    pool_name = existing.pool if existing is not None else getattr(fleet, "name", DEFAULT_POOL)
+    pdir = _fleet_pool_dir(fleet, pool_name)
+    if not pdir or not os.path.isdir(pdir):
+        # Fail closed when the fleet registration directory cannot be locked.
+        return None
+    reg_path = registration_path(pdir, job_id)
+    reg_lock_fd = None
+    verified = False
+    try:
+        try:
+            reg_lock_fd = os.open(reg_path + ".lock", os.O_CREAT | os.O_RDWR, 0o600)
+            fcntl.flock(reg_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        if _registration_exists(fleet, job_id, now):
+            return None
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        verified = True
+        return (None, reg_lock_fd, None)
+    finally:
+        if not verified:
+            _release_cancel_fence((None, reg_lock_fd, None))
+
+
+async def _acquire_fence_safely(acquire_fn, *args):
+    """Run a blocking fence acquisition in a thread without leaking fds on cancellation or loop shutdown."""
+    cancel_event = threading.Event()
+    handoff_lock = threading.Lock()
+    handoff = {"fence": None, "cancelled": False}
+
+    def _run():
+        fence = acquire_fn(*args, cancel_event)
+        if fence is None:
+            return None
+        with handoff_lock:
+            if handoff["cancelled"]:
+                _release_cancel_fence(fence)
+                return None
+            handoff["fence"] = fence
+        return fence
+
+    try:
+        fence = await in_thread(_run)
+    except asyncio.CancelledError:
+        cancel_event.set()
+        with handoff_lock:
+            handoff["cancelled"] = True
+            leaked = handoff["fence"]
+            handoff["fence"] = None
+        if leaked is not None:
+            _release_cancel_fence(leaked)
+        raise
+    with handoff_lock:
+        handoff["fence"] = None
+    return fence
+
+
+def _release_cancel_fence(fence):
+    """Release and close all file descriptors held by `_acquire_cancel_fence`."""
+    if fence is None:
+        return
+    if isinstance(fence, int):
+        fds = (fence,)
+    else:
+        fds = (fence[0], fence[1])
+    for fd in fds:
+        if fd is None:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
 
 
 async def supervise_pending(fleet, now):
@@ -679,16 +1062,52 @@ async def supervise_pending(fleet, now):
     pending_entry = fleet.pending
     job_id, submitted_at = pending_entry
     backend = fleet.backends.get(job_id)
-    if backend is not None:
-        if not backend.healthy and not backend.awaiting_rediscovery and attempt_failed(backend):
-            LOG.warning("successor %s failed to start; restarting its retained allocation", job_id)
+    root = getattr(fleet, "fleet", fleet)
+    cancelled_meta = getattr(root, "cancelled_runs", {}).get(job_id)
+    if cancelled_meta is not None and (
+        backend is None
+        or (not backend.awaiting_rediscovery and is_same_live_run(cancelled_meta, backend))
+    ):
+
+        def _still_same_cancelled():
+            if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
+                return False
+            if root.cancelled_runs.get(job_id) != cancelled_meta:
+                return False
+            cur = fleet.backends.get(job_id)
+            return cur is None or (
+                not cur.awaiting_rediscovery and is_same_live_run(cancelled_meta, cur)
+            )
+
+        c_dir, _, c_id = unpack_quitting_meta(cancelled_meta)
+        quit_ok = await in_thread(_retry_fenced_cancel_quit, c_dir, c_id)
+        if not _still_same_cancelled():
+            return
+        if quit_ok:
+            fleet.pending = None
+            return
+        status = await slurm_job_status(job_id)
+        if not _still_same_cancelled():
+            return
+        if status is not None and status[0] in _STOPPED_JOB_STATES:
+            if job_id not in root.backends and root.cancelled_runs.get(job_id) == cancelled_meta:
+                root.cancelled_runs.pop(job_id, None)
+            fleet.pending = None
+        return
+    if backend is not None and not backend.awaiting_rediscovery:
+        if not backend.healthy and attempt_failed(backend):
             if _supervisor_lock_retired(fleet):
                 return
             expected_epoch = backend.health_epoch
             expected_identity = (backend.run_dir, backend.end_time, backend.run_id)
-            src, (live_dir, live_end, live_run_id) = await _read_trusted_run_identity_async(
-                fleet, backend
-            )
+            expected_state = backend.state
+            expected_attempt = _parse_attempt(getattr(backend, "attempt", None))
+            (
+                src,
+                (live_dir, live_end, live_run_id),
+                live_state,
+                live_attempt,
+            ) = await _read_trusted_identity_and_state_async(fleet, backend)
             if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
                 return
             cur_backend = fleet.backends.get(job_id)
@@ -699,6 +1118,8 @@ async def supervise_pending(fleet, now):
                 or cur_backend.health_epoch != expected_epoch
                 or (cur_backend.run_dir, cur_backend.end_time, cur_backend.run_id)
                 != expected_identity
+                or cur_backend.state != expected_state
+                or _parse_attempt(getattr(cur_backend, "attempt", None)) != expected_attempt
                 or not attempt_failed(cur_backend)
             ):
                 return
@@ -711,9 +1132,21 @@ async def supervise_pending(fleet, now):
                     fleet, job_id, backend, live_dir, live_end, live_run_id
                 )
                 return
+            if (
+                live_state != expected_state
+                or not _state_failed(live_state)
+                or live_attempt != expected_attempt
+            ):
+                # Controller on disk has already moved on from this failed
+                # attempt (e.g. recovered or started a newer attempt).
+                return
+            LOG.warning("successor %s failed to start; restarting its retained allocation", job_id)
             run_dir = live_dir
             if run_dir:
-                code, out = await run_serve_sh(fleet, "restart", run_dir)
+                restart_args = _conditional_restart_args(
+                    run_dir, expected_state, live_run_id, live_attempt
+                )
+                code, out = await run_serve_sh(fleet, *restart_args)
                 if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
                     return
             else:
@@ -729,12 +1162,17 @@ async def supervise_pending(fleet, now):
                     or cur_backend.health_epoch != expected_epoch
                     or (cur_backend.run_dir, cur_backend.end_time, cur_backend.run_id)
                     != expected_identity
+                    or cur_backend.state != expected_state
+                    or _parse_attempt(getattr(cur_backend, "attempt", None)) != expected_attempt
                     or not attempt_failed(cur_backend)
                 ):
                     return
-                cur_src, (cur_dir, cur_end, cur_id), disk_state = await in_thread(
-                    _read_trusted_identity_and_state, fleet, cur_backend
-                )
+                (
+                    cur_src,
+                    (cur_dir, cur_end, cur_id),
+                    disk_state,
+                    disk_attempt,
+                ) = await _read_trusted_identity_and_state_async(fleet, cur_backend)
                 if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
                     return
                 cur_backend = fleet.backends.get(job_id)
@@ -745,6 +1183,8 @@ async def supervise_pending(fleet, now):
                     or cur_backend.health_epoch != expected_epoch
                     or (cur_backend.run_dir, cur_backend.end_time, cur_backend.run_id)
                     != expected_identity
+                    or cur_backend.state != expected_state
+                    or _parse_attempt(getattr(cur_backend, "attempt", None)) != expected_attempt
                     or not attempt_failed(cur_backend)
                 ):
                     return
@@ -757,10 +1197,14 @@ async def supervise_pending(fleet, now):
                     # verifiable identity on disk: defer scancel rather than
                     # risking cancelling a replacement run.
                     return
-                if cur_src == "disk" and not _state_failed(disk_state):
-                    # Disk registration already moved out of failed state (or
-                    # lacks a failed state) before discovery refreshed memory:
-                    # do not scancel.
+                if cur_src == "disk" and (
+                    disk_state != expected_state
+                    or not _state_failed(disk_state)
+                    or disk_attempt != expected_attempt
+                    or disk_attempt != live_attempt
+                ):
+                    # Disk registration already moved on from this failed
+                    # attempt before discovery refreshed memory: do not scancel.
                     return
                 if not is_same_live_run(
                     expected_identity, run_dir=cur_dir, end_time=cur_end, run_id=cur_id
@@ -774,14 +1218,65 @@ async def supervise_pending(fleet, now):
                         fleet, job_id, cur_backend, cur_dir, cur_end, cur_id
                     )
                     return
-                LOG.error("restart %s failed (rc=%d): %s", job_id, code, out)
-                cancel_code, cancel_out = await run_slurm_command("scancel", job_id)
-                if cancel_code == 0:
-                    if fleet.pending == pending_entry:
-                        fleet.pending = None
-                else:
-                    LOG.error("scancel %s failed (rc=%s): %s", job_id, cancel_code, cancel_out)
+                pdir = _fleet_pool_dir(fleet, cur_backend.pool)
+                reg_path = registration_path(pdir, job_id) if pdir else None
+                cancel_fence = await _acquire_fence_safely(
+                    _acquire_cancel_fence,
+                    cur_dir,
+                    cur_id,
+                    disk_attempt,
+                    expected_state,
+                    reg_path,
+                    expected_identity,
+                )
+                if cancel_fence is None:
+                    return
+                control_dir = cancel_fence[2]
+                try:
+                    if _supervisor_lock_retired(fleet) or fleet.pending != pending_entry:
+                        return
+                    cur_backend = fleet.backends.get(job_id)
+                    if (
+                        cur_backend is not backend
+                        or cur_backend.healthy
+                        or cur_backend.awaiting_rediscovery
+                        or cur_backend.health_epoch != expected_epoch
+                        or (cur_backend.run_dir, cur_backend.end_time, cur_backend.run_id)
+                        != expected_identity
+                        or cur_backend.state != expected_state
+                        or _parse_attempt(getattr(cur_backend, "attempt", None)) != expected_attempt
+                        or not attempt_failed(cur_backend)
+                    ):
+                        return
+                    LOG.error("restart %s failed (rc=%d): %s", job_id, code, out)
+                    cancel_code, cancel_out = await run_slurm_command("scancel", job_id)
+                    if cancel_code == 0:
+                        if hasattr(root, "cancelled_runs"):
+                            root.cancelled_runs[job_id] = (
+                                cur_dir,
+                                float(cur_end or 0.0),
+                                cur_id,
+                            )
+                        quit_written = await in_thread(
+                            _write_fenced_cancel_quit, control_dir, cur_id
+                        )
+                        if quit_written and fleet.pending == pending_entry:
+                            fleet.pending = None
+                    else:
+                        LOG.error("scancel %s failed (rc=%s): %s", job_id, cancel_code, cancel_out)
+                finally:
+                    _release_cancel_fence(cancel_fence)
         return
+    if backend is not None and backend.awaiting_rediscovery:
+        if await in_thread(_registration_exists, fleet, job_id, now):
+            # Fresh replacement registration exists on disk; let discovery apply it.
+            return
+        if (
+            _supervisor_lock_retired(fleet)
+            or fleet.pending != pending_entry
+            or _pending_backend_active(fleet, job_id)
+        ):
+            return
 
     # sbatch can take a moment to publish a new job into squeue. Do not mistake
     # that visibility gap for an immediate terminal failure.
@@ -792,7 +1287,7 @@ async def supervise_pending(fleet, now):
         return
     if _supervisor_lock_retired(fleet):
         return
-    if fleet.pending != pending_entry or job_id in fleet.backends:
+    if fleet.pending != pending_entry or _pending_backend_active(fleet, job_id):
         return
     state, reason = status
     terminal = {
@@ -806,6 +1301,10 @@ async def supervise_pending(fleet, now):
     }
     if state == "GONE" or state in terminal:
         LOG.warning("successor %s is no longer runnable (%s); retrying", job_id, state)
+        _drop_awaiting_backend(fleet, job_id)
+        root = getattr(fleet, "fleet", fleet)
+        if hasattr(root, "cancelled_runs"):
+            root.cancelled_runs.pop(job_id, None)
         fleet.pending = None
         return
 
@@ -836,30 +1335,37 @@ async def supervise_pending(fleet, now):
     if should_cancel:
         if _supervisor_lock_retired(fleet):
             return
-        if fleet.pending != pending_entry or job_id in fleet.backends:
+        if fleet.pending != pending_entry or _pending_backend_active(fleet, job_id):
             return
-        if await in_thread(_registration_exists, fleet, job_id):
-            # Registration file appeared on disk before discovery applied it;
-            # defer cancellation so discovery can pick up the live backend.
-            return
-        if (
-            _supervisor_lock_retired(fleet)
-            or fleet.pending != pending_entry
-            or job_id in fleet.backends
-        ):
-            return
-        LOG.warning(
-            "successor %s is %s without registering (%s); cancelling and retrying",
-            job_id,
-            state,
-            reason or "no reason",
+        unreg_fence = await _acquire_fence_safely(
+            _acquire_unregistered_cancel_fence, fleet, job_id, now
         )
-        code, out = await run_slurm_command("scancel", job_id)
-        if code == 0:
-            if fleet.pending == pending_entry:
-                fleet.pending = None
-        else:
-            LOG.error("scancel %s failed (rc=%s): %s", job_id, code, out)
+        if unreg_fence is None:
+            # A fresh registration file appeared on disk or its lock is busy;
+            # defer cancellation so discovery can pick it up.
+            return
+        try:
+            if (
+                _supervisor_lock_retired(fleet)
+                or fleet.pending != pending_entry
+                or _pending_backend_active(fleet, job_id)
+            ):
+                return
+            LOG.warning(
+                "successor %s is %s without registering (%s); cancelling and retrying",
+                job_id,
+                state,
+                reason or "no reason",
+            )
+            code, out = await run_slurm_command("scancel", job_id)
+            if code == 0:
+                _drop_awaiting_backend(fleet, job_id)
+                if fleet.pending == pending_entry:
+                    fleet.pending = None
+            else:
+                LOG.error("scancel %s failed (rc=%s): %s", job_id, code, out)
+        finally:
+            _release_cancel_fence(unreg_fence)
 
 
 async def supervisor_loop(fleet):
@@ -980,13 +1486,25 @@ async def revive_dead_backends(fleet, now):
             continue
         if backend.healthy or not attempt_failed(backend):
             continue
+        cancelled_meta = (
+            fleet.cancelled_runs.get(job_id) if hasattr(fleet, "cancelled_runs") else None
+        )
+        if cancelled_meta is not None:
+            if is_same_live_run(cancelled_meta, backend):
+                continue
+            fleet.cancelled_runs.pop(job_id, None)
         if now - backend.heartbeat > fleet.args.stale_after:
             continue  # controller is not there to act
         expected_epoch = backend.health_epoch
         expected_identity = (backend.run_dir, backend.end_time, backend.run_id)
-        src, (live_dir, live_end, live_run_id) = await _read_trusted_run_identity_async(
-            fleet, backend
-        )
+        expected_state = backend.state
+        expected_attempt = _parse_attempt(getattr(backend, "attempt", None))
+        (
+            src,
+            (live_dir, live_end, live_run_id),
+            live_state,
+            live_attempt,
+        ) = await _read_trusted_identity_and_state_async(fleet, backend)
         if _supervisor_lock_retired(fleet):
             return
         cur = fleet.backends.get(job_id)
@@ -996,6 +1514,8 @@ async def revive_dead_backends(fleet, now):
             or cur.awaiting_rediscovery
             or cur.health_epoch != expected_epoch
             or (cur.run_dir, cur.end_time, cur.run_id) != expected_identity
+            or cur.state != expected_state
+            or _parse_attempt(getattr(cur, "attempt", None)) != expected_attempt
             or not attempt_failed(cur)
             or job_id in fleet.draining
             or (not fleet.args.no_relay and job_id in fleet.superseded)
@@ -1007,6 +1527,12 @@ async def revive_dead_backends(fleet, now):
             expected_identity, run_dir=live_dir, end_time=live_end, run_id=live_run_id
         ):
             _invalidate_replaced_backend(fleet, job_id, backend, live_dir, live_end, live_run_id)
+            continue
+        if (
+            live_state != expected_state
+            or not _state_failed(live_state)
+            or live_attempt != expected_attempt
+        ):
             continue
         run_dir = live_dir
         tries, last = fleet.revived.get(job_id, (0, 0.0))
@@ -1026,12 +1552,19 @@ async def revive_dead_backends(fleet, now):
             or cur.awaiting_rediscovery
             or cur.health_epoch != expected_epoch
             or (cur.run_dir, cur.end_time, cur.run_id) != expected_identity
+            or cur.state != expected_state
+            or _parse_attempt(getattr(cur, "attempt", None)) != expected_attempt
             or not attempt_failed(cur)
             or job_id in fleet.draining
             or (not fleet.args.no_relay and job_id in fleet.superseded)
         ):
             continue
-        cur_src, (cur_dir, cur_end, cur_run_id) = await _read_trusted_run_identity_async(fleet, cur)
+        (
+            cur_src,
+            (cur_dir, cur_end, cur_run_id),
+            cur_state,
+            cur_attempt,
+        ) = await _read_trusted_identity_and_state_async(fleet, cur)
         if _supervisor_lock_retired(fleet):
             return
         cur = fleet.backends.get(job_id)
@@ -1041,6 +1574,8 @@ async def revive_dead_backends(fleet, now):
             or cur.awaiting_rediscovery
             or cur.health_epoch != expected_epoch
             or (cur.run_dir, cur.end_time, cur.run_id) != expected_identity
+            or cur.state != expected_state
+            or _parse_attempt(getattr(cur, "attempt", None)) != expected_attempt
             or not attempt_failed(cur)
             or job_id in fleet.draining
             or (not fleet.args.no_relay and job_id in fleet.superseded)
@@ -1054,6 +1589,13 @@ async def revive_dead_backends(fleet, now):
             _invalidate_replaced_backend(fleet, job_id, cur, cur_dir, cur_end, cur_run_id)
             continue
         if (cur_dir, cur_end, cur_run_id) != (live_dir, live_end, live_run_id):
+            continue
+        if (
+            cur_state != expected_state
+            or not _state_failed(cur_state)
+            or cur_attempt != expected_attempt
+            or cur_attempt != live_attempt
+        ):
             continue
         if notice is not None:
             if _PREEMPTION_NOTED.get(job_id) != notice:
@@ -1093,7 +1635,8 @@ async def revive_dead_backends(fleet, now):
         fleet.revived[job_id] = (tries + 1, now)
         if hasattr(fleet, "revived_meta"):
             fleet.revived_meta[job_id] = (cur_dir, float(cur_end or 0.0), cur_run_id)
-        code, out = await run_serve_sh(fleet, "restart", run_dir)
+        restart_args = _conditional_restart_args(run_dir, expected_state, cur_run_id, cur_attempt)
+        code, out = await run_serve_sh(fleet, *restart_args)
         if code != 0:
             LOG.error("%srestart %s failed (rc=%d): %s", tag, job_id, code, out)
 
@@ -1916,12 +2459,20 @@ async def recover_lost_backends(fleet, now):
         return
 
     orphaned = []
+    root = getattr(fleet, "fleet", fleet)
     for job_id, (run_dir, _) in due:
+        cancelled_before = getattr(root, "cancelled_runs", {}).get(job_id)
         status = await slurm_job_status(job_id)
         if status is None:
             continue  # cannot tell; ask again next sweep
         if status[0] != "GONE":
             continue  # requeued or still queued: not ours
+        if (
+            cancelled_before is not None
+            and job_id not in root.backends
+            and root.cancelled_runs.get(job_id) == cancelled_before
+        ):
+            root.cancelled_runs.pop(job_id, None)
         tries, _ = fleet.recovered.get(job_id, (0, 0.0))
         if tries >= fleet.args.recover_limit:
             if tries == fleet.args.recover_limit:
@@ -2134,6 +2685,19 @@ async def _prune_stopped_quitting(fleet, now):
         if status is None or status[0] not in _STOPPED_JOB_STATES:
             continue
         clear_quitting_state(fleet, job_id)
+    root = getattr(fleet, "fleet", fleet)
+    for job_id, cancelled_meta in list(getattr(root, "cancelled_runs", {}).items()):
+        if _supervisor_lock_retired(fleet):
+            return
+        if job_id in root.backends:
+            continue
+        status = await slurm_job_status(job_id)
+        if _supervisor_lock_retired(fleet):
+            return
+        if status is None or status[0] not in _STOPPED_JOB_STATES:
+            continue
+        if job_id not in root.backends and root.cancelled_runs.get(job_id) == cancelled_meta:
+            root.cancelled_runs.pop(job_id, None)
 
 
 async def _supervise_pool(fleet):

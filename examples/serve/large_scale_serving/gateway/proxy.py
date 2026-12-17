@@ -1260,7 +1260,8 @@ class Gateway:
                     }
                 # Take effect now rather than at the next sweep, so the caller can
                 # send the next request to a fleet that already contains this.
-                self.fleet.discover()
+                records = await in_thread(self.fleet.read_registrations)
+                self.fleet.discover(records)
             LOG.info(
                 "%sbackend registered by hand: %s at %s (probe %s)",
                 self.fleet.tag_for(pool),
@@ -1493,7 +1494,8 @@ class Gateway:
                                         failure = (404, {"error": "unknown backend: %s" % job_id})
                                     else:
                                         removed = True
-                                        self.fleet.discover()
+                                        records = await in_thread(self.fleet.read_registrations)
+                                        self.fleet.discover(records)
                         if failure is not None:
                             await _rollback_pause()
                             rolled_back = True

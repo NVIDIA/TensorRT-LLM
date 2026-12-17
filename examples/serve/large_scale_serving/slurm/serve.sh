@@ -746,8 +746,8 @@ write_fleet() {
         (
             flock -x 9 || exit 0
             (
-                printf '{"job_id":"%s","url":"%s","run_dir":"%s","run_id":"%s","state":"%s",' \
-                    "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${RUN_ID}" "${state:-unknown}"
+                printf '{"job_id":"%s","url":"%s","run_dir":"%s","run_id":"%s","attempt":%s,"state":"%s",' \
+                    "${SLURM_JOB_ID}" "${FLEET_URL}" "${RUN_DIR}" "${RUN_ID}" "${attempt:-0}" "${state:-unknown}"
                 printf '"end_time":%s,"heartbeat":%s}\n' \
                     "${FLEET_END_TIME}" "$(date +%s)"
             ) > "${FLEET_FILE}.tmp" \
@@ -920,16 +920,33 @@ start_attempt() {
     # so an edit made before a restart is what that attempt runs.
     provenance "${CFG_REPO_DIR}" "${CFG_MODEL_PATH}" > "${attempt_dir}/provenance.txt" || true
 
-    printf '%s\n' "${attempt}" > "${CONTROL_DIR}/attempt"
-    printf '%s\n' "${attempt_dir}" > "${CONTROL_DIR}/current_attempt_dir"
-    printf '%s\n' "starting attempt ${attempt}" > "${CONTROL_DIR}/state"
+    local start_lock_rc=0
+    (
+        flock -x 9 || exit 1
+        if [[ -f "${CONTROL_DIR}/quit" ]]; then
+            exit 75
+        fi
+        printf '%s\n' "${attempt}" > "${CONTROL_DIR}/attempt" || exit 1
+        printf '%s\n' "${attempt_dir}" > "${CONTROL_DIR}/current_attempt_dir" || exit 1
+        printf '%s\n' "starting attempt ${attempt}" > "${CONTROL_DIR}/state" || exit 1
+    ) 9>"${CONTROL_DIR}/.quit.lock" || start_lock_rc=$?
+    if (( start_lock_rc == 75 )); then
+        echo "quit requested; aborting start of attempt ${attempt}"
+        return 0
+    elif (( start_lock_rc != 0 )); then
+        return "${start_lock_rc}"
+    fi
 
     "${SCRIPT_PATH}" launch \
         --yaml "${ARG_YAML}" --attempt-dir "${attempt_dir}" \
         > "${attempt_dir}/launcher.log" 2>&1 &
     server_pid=$!
-    printf '%s\n' "${server_pid}" > "${CONTROL_DIR}/server_pid"
-    printf '%s\n' "running attempt ${attempt}" > "${CONTROL_DIR}/state"
+    (
+        flock -x 9 || exit 1
+        printf '%s\n' "${server_pid}" > "${CONTROL_DIR}/server_pid" || exit 1
+        printf '%s\n' "running attempt ${attempt}" > "${CONTROL_DIR}/state" || exit 1
+    ) 9>"${CONTROL_DIR}/.quit.lock"
+    write_fleet
     echo "started attempt ${attempt} with launcher PID ${server_pid}"
 }
 
@@ -961,6 +978,89 @@ order_nodes_by_block() {
         return
     fi
     sort -t $'\t' -k1,1V -k2,2V <<< "${listed}" | cut -f2
+}
+
+process_start_restart_markers() {
+    local started_in_tick=0
+    if [[ -f "${CONTROL_DIR}/quit" ]]; then
+        return 0
+    fi
+    if [[ -f "${CONTROL_DIR}/start" ]]; then
+        rm -f "${CONTROL_DIR}/start"
+        start_attempt
+        started_in_tick=1
+    fi
+
+    if [[ -f "${CONTROL_DIR}/restart" ]]; then
+        local claimed_restart="${CONTROL_DIR}/.restart.claimed.$$.${RANDOM}"
+        if mv -f "${CONTROL_DIR}/restart" "${claimed_restart}" 2>/dev/null; then
+            local marker_size=""
+            marker_size="$(wc -c < "${claimed_restart}" 2>/dev/null | tr -d '[:space:]')" || marker_size=""
+            if [[ "${marker_size}" == "0" ]]; then
+                rm -f "${claimed_restart}"
+                if (( ! started_in_tick )) && [[ ! -f "${CONTROL_DIR}/quit" ]]; then
+                    start_attempt
+                    started_in_tick=1
+                fi
+            elif [[ "${marker_size}" =~ ^[1-9][0-9]*$ ]]; then
+                local req_run_id="" req_attempt="" req_state="" extra_line=""
+                if {
+                    IFS= read -r req_run_id \
+                        && IFS= read -r req_attempt \
+                        && IFS= read -r req_state \
+                        && ! { IFS= read -r extra_line || [[ -n "${extra_line}" ]]; }
+                } < "${claimed_restart}"; then
+                    req_run_id="${req_run_id%$'\r'}"
+                    req_attempt="${req_attempt%$'\r'}"
+                    req_state="${req_state%$'\r'}"
+                    rm -f "${claimed_restart}"
+                    if [[ -z "${req_run_id}" || -z "${req_attempt}" || -z "${req_state}" ]]; then
+                        echo "ignoring malformed restart marker"
+                    elif [[ "${req_attempt}" != "--no-attempt" && ! "${req_attempt}" =~ ^[0-9]+$ ]]; then
+                        echo "ignoring malformed restart marker (attempt=${req_attempt})"
+                    else
+                        local restart_ok=1
+                        if (( started_in_tick )) || [[ -n "${server_pid}" ]] || [[ -f "${CONTROL_DIR}/quit" ]]; then
+                            restart_ok=0
+                        fi
+                        if (( restart_ok )); then
+                            if [[ "${req_run_id}" == "--no-run-id" ]]; then
+                                [[ -z "${RUN_ID}" ]] || restart_ok=0
+                            elif [[ "${req_run_id}" != "${RUN_ID}" ]]; then
+                                restart_ok=0
+                            fi
+                        fi
+                        if (( restart_ok )); then
+                            if [[ "${req_attempt}" == "--no-attempt" ]]; then
+                                [[ -z "${attempt:-}" || "${attempt}" == "0" ]] || restart_ok=0
+                            elif [[ "${req_attempt}" != "${attempt}" ]]; then
+                                restart_ok=0
+                            fi
+                        fi
+                        if (( restart_ok )); then
+                            local live_state=""
+                            if [[ -f "${CONTROL_DIR}/state" ]]; then
+                                live_state="$(head -1 "${CONTROL_DIR}/state" | tr -d '\r\n')"
+                            fi
+                            [[ "${live_state}" == "${req_state}" ]] || restart_ok=0
+                        fi
+                        if (( restart_ok )); then
+                            start_attempt
+                            started_in_tick=1
+                        else
+                            echo "ignoring stale restart (req_run_id=${req_run_id} req_attempt=${req_attempt} req_state=${req_state} live_run_id=${RUN_ID} live_attempt=${attempt})"
+                        fi
+                    fi
+                else
+                    echo "ignoring unreadable or truncated restart marker"
+                    rm -f "${claimed_restart}"
+                fi
+            else
+                mv -n "${claimed_restart}" "${CONTROL_DIR}/restart" 2>/dev/null \
+                    || rm -f "${claimed_restart}"
+            fi
+        fi
+    fi
 }
 
 cmd_run() {
@@ -1060,6 +1160,7 @@ cmd_run() {
         flock -x 9
         rm -f "${CONTROL_DIR}/start" "${CONTROL_DIR}/restart" \
             "${CONTROL_DIR}/stop" "${CONTROL_DIR}/quit"
+        printf '%s\n' "${attempt}" > "${CONTROL_DIR}/attempt"
         tmp_run_id="$(mktemp "${CONTROL_DIR}/.run_id.XXXXXX")"
         if ! printf '%s\n' "${RUN_ID}" > "${tmp_run_id}" \
                 || ! mv -f "${tmp_run_id}" "${CONTROL_DIR}/run_id"; then
@@ -1183,10 +1284,7 @@ cmd_run() {
             printf '%s\n' "stopped; allocation retained" > "${CONTROL_DIR}/state"
         fi
 
-        if [[ -f "${CONTROL_DIR}/start" || -f "${CONTROL_DIR}/restart" ]]; then
-            rm -f "${CONTROL_DIR}/start" "${CONTROL_DIR}/restart"
-            start_attempt
-        fi
+        process_start_restart_markers
 
         if [[ -n "${server_pid}" ]] && ! kill -0 "${server_pid}" 2>/dev/null; then
             local rc=0
@@ -2268,9 +2366,91 @@ cmd_control() {
     [[ -d "${control_dir}" ]] || die "controller is not ready: ${control_dir}"
 
     case "${action}" in
-        start|restart|stop)
+        start|stop)
             touch "${control_dir}/${action}"
             echo "requested ${action} for Slurm job $(cat "${control_dir}/job_id")"
+            ;;
+        restart)
+            shift 2
+            local expected_state="" expected_run_id="" expected_attempt=""
+            while (( $# > 0 )); do
+                case "$1" in
+                    --if-state)
+                        expected_state="${2:?missing value for --if-state}"
+                        shift 2
+                        ;;
+                    --run-id)
+                        expected_run_id="${2:?missing value for --run-id}"
+                        shift 2
+                        ;;
+                    --attempt)
+                        expected_attempt="${2:?missing value for --attempt}"
+                        shift 2
+                        ;;
+                    *)
+                        die "unknown restart option: $1"
+                        ;;
+                esac
+            done
+            (
+                flock -x 9
+                local tmp_restart=""
+                if [[ -n "${expected_state}" || -n "${expected_run_id}" || -n "${expected_attempt}" ]]; then
+                    [[ -n "${expected_state}" ]] || die "conditional restart requires --if-state"
+                    local marker_run_id="${expected_run_id:---no-run-id}"
+                    local marker_attempt="${expected_attempt:---no-attempt}"
+                    if [[ "${marker_attempt}" != "--no-attempt" && ! "${marker_attempt}" =~ ^[0-9]+$ ]]; then
+                        die "invalid --attempt value: ${marker_attempt}"
+                    fi
+                    local live_run_id=""
+                    if [[ -f "${control_dir}/run_id" ]]; then
+                        live_run_id="$(head -1 "${control_dir}/run_id" | tr -d '\r\n')"
+                    fi
+                    if [[ "${marker_run_id}" == "--no-run-id" ]]; then
+                        if [[ -n "${live_run_id}" ]]; then
+                            echo "ignoring stale legacy restart (live run_id=${live_run_id})"
+                            exit 0
+                        fi
+                    elif [[ "${live_run_id}" != "${marker_run_id}" ]]; then
+                        echo "ignoring stale restart for run_id=${marker_run_id} (live run_id=${live_run_id})"
+                        exit 0
+                    fi
+                    local live_attempt=""
+                    if [[ -f "${control_dir}/attempt" ]]; then
+                        live_attempt="$(head -1 "${control_dir}/attempt" | tr -d '\r\n')"
+                    fi
+                    if [[ "${marker_attempt}" == "--no-attempt" ]]; then
+                        if [[ -n "${live_attempt}" && "${live_attempt}" != "0" ]]; then
+                            echo "ignoring stale legacy restart (live attempt=${live_attempt})"
+                            exit 0
+                        fi
+                    elif [[ "${live_attempt}" != "${marker_attempt}" ]]; then
+                        echo "ignoring stale restart for attempt=${marker_attempt} (live attempt=${live_attempt})"
+                        exit 0
+                    fi
+                    local live_state=""
+                    if [[ -f "${control_dir}/state" ]]; then
+                        live_state="$(head -1 "${control_dir}/state" | tr -d '\r\n')"
+                    fi
+                    if [[ "${live_state}" != "${expected_state}" ]]; then
+                        echo "ignoring stale restart for state=${expected_state} (live state=${live_state})"
+                        exit 0
+                    fi
+                    tmp_restart="$(mktemp "${control_dir}/.restart.XXXXXX")"
+                    if ! printf '%s\n%s\n%s\n' "${marker_run_id}" "${marker_attempt}" "${expected_state}" > "${tmp_restart}" \
+                            || ! mv -f "${tmp_restart}" "${control_dir}/restart"; then
+                        rm -f "${tmp_restart}"
+                        die "failed to write restart marker: ${control_dir}/restart"
+                    fi
+                else
+                    tmp_restart="$(mktemp "${control_dir}/.restart.XXXXXX")"
+                    if ! : > "${tmp_restart}" || ! mv -f "${tmp_restart}" "${control_dir}/restart"; then
+                        rm -f "${tmp_restart}"
+                        die "failed to write restart marker: ${control_dir}/restart"
+                    fi
+                fi
+                echo "requested ${action} for Slurm job $(cat "${control_dir}/job_id")"
+            ) 9>"${control_dir}/.quit.lock"
             ;;
         quit)
             local expected_run_id="${3:-}"

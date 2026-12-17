@@ -134,6 +134,46 @@ def _matches_retired_identity(
     return False
 
 
+def _matches_retired_run_id(retired_identities, run_id):
+    """Return True if an explicit `run_id` matches any retired run's explicit `run_id`."""
+    return bool(run_id) and any(
+        r_id and run_id == r_id for _r_dir, _r_end, r_id in retired_identities
+    )
+
+
+def _matches_retired_for_new(retired_identities, run_dir, end_time, run_id):
+    """Return True when a record matches a retired run after its Backend left the table."""
+    for r_dir, r_end, r_id in retired_identities:
+        if r_id:
+            if run_id == r_id:
+                return True
+        elif not run_id:
+            if r_dir and run_dir == r_dir:
+                if r_end > 0 and end_time == r_end:
+                    return True
+                if r_end <= 0 and end_time <= 0:
+                    return True
+            elif not r_dir and not run_dir and r_end > 0 and end_time == r_end:
+                return True
+    return False
+
+
+def _parse_attempt(raw):
+    """Parse an optional non-negative integer attempt counter from a registration record."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text.isascii() and text.isdigit():
+            try:
+                return int(text)
+            except ValueError:
+                return None
+    return None
+
+
 def _matches_expected_identity(expected, run_dir, end_time, run_id):
     """Return True when an incoming record matches the replacement identity observed by supervisor."""
     exp_dir, exp_end, exp_id = unpack_quitting_meta(expected)
@@ -163,6 +203,13 @@ class Backend:
         raw_run_id = record.get("run_id")
         self.run_id = raw_run_id.strip() if isinstance(raw_run_id, str) else ""
         self.manual = bool(record.get("manual"))
+        if "attempt" in record:
+            parsed_attempt = _parse_attempt(record.get("attempt"))
+            if parsed_attempt is None:
+                raise ValueError("invalid attempt: %r" % (record.get("attempt"),))
+            self.attempt = parsed_attempt
+        else:
+            self.attempt = None
         self.state = record.get("state", "")
         self.end_time = finite_float(record.get("end_time"), "end_time")
         self.heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
@@ -226,24 +273,16 @@ class Backend:
             self.expected_identity = None
             self.min_rediscovery_seq = None
 
-    def refresh(self, record, snapshot_seq=None):
-        """Take every mutable field, not just state and heartbeat.
+    def _evaluate_record_identity(self, record, snapshot_seq=None):
+        """Evaluate identity/fencing gates for an incoming `record`.
 
-        A registration file is rewritten as the job learns about itself. Two
-        fields in particular arrive late, so latching the first value read is
-        not enough: `end_time`, absent until the job resolves its wall clock -
-        and `end_time == 0` makes the supervisor skip relay entirely, so the
-        fleet would expire with no successor queued, which is the one failure
-        the relay exists to prevent. And `url`, which changes when a failed
-        successor is restarted in place and binds a different port, leaving the
-        gateway proxying a dead address while a fresh heartbeat keeps the entry
-        from ever being retired.
+        Shared by `would_accept_record()` and `refresh()` so registration
+        existence checks and discovery sweeps always agree.
         """
         raw_run_id = record.get("run_id")
         new_run_id = raw_run_id.strip() if isinstance(raw_run_id, str) else ""
         new_run_dir = record.get("run_dir", self.run_dir)
-        raw_end = record.get("end_time")
-        safe_end = _safe_end_time(raw_end)
+        safe_end = _safe_end_time(record.get("end_time"))
         new_manual = bool(record.get("manual"))
         # A stamped snapshot taken after supervisor observed a replacement
         # (`snapshot_seq >= min_rediscovery_seq`) is strictly newer than the
@@ -277,9 +316,40 @@ class Backend:
                 and self.min_rediscovery_seq is not None
                 and snapshot_seq < self.min_rediscovery_seq
             ):
-                # Snapshot read before supervisor observed the replacement.
-                return
-            if not post_barrier:
+                return (
+                    False,
+                    run_replaced,
+                    post_barrier,
+                    new_run_dir,
+                    safe_end,
+                    new_run_id,
+                    new_manual,
+                )
+            if _matches_retired_run_id(self.retired_identities, new_run_id):
+                return (
+                    False,
+                    run_replaced,
+                    post_barrier,
+                    new_run_dir,
+                    safe_end,
+                    new_run_id,
+                    new_manual,
+                )
+            if post_barrier:
+                if (
+                    self.stale_identity is not None
+                    and self.stale_identity[2]
+                    and new_run_id == self.stale_identity[2]
+                ):
+                    return (
+                        False,
+                        run_replaced,
+                        post_barrier,
+                        new_run_dir,
+                        safe_end,
+                        new_run_id,
+                        new_manual,
+                    )
                 if not run_replaced and (
                     self.stale_identity is None
                     or is_same_live_run(
@@ -289,12 +359,65 @@ class Backend:
                         run_id=new_run_id,
                     )
                 ):
-                    return
+                    return (
+                        False,
+                        run_replaced,
+                        post_barrier,
+                        new_run_dir,
+                        safe_end,
+                        new_run_id,
+                        new_manual,
+                    )
+            else:
+                if _matches_retired_identity(
+                    self.retired_identities,
+                    new_run_dir,
+                    safe_end,
+                    new_run_id,
+                    self.run_dir,
+                    self.run_id,
+                    self.end_time,
+                ):
+                    return (
+                        False,
+                        run_replaced,
+                        post_barrier,
+                        new_run_dir,
+                        safe_end,
+                        new_run_id,
+                        new_manual,
+                    )
+                if not run_replaced and (
+                    self.stale_identity is None
+                    or is_same_live_run(
+                        self.stale_identity,
+                        run_dir=new_run_dir,
+                        end_time=safe_end,
+                        run_id=new_run_id,
+                    )
+                ):
+                    return (
+                        False,
+                        run_replaced,
+                        post_barrier,
+                        new_run_dir,
+                        safe_end,
+                        new_run_id,
+                        new_manual,
+                    )
                 if self.expected_identity is not None and not _matches_expected_identity(
                     self.expected_identity, new_run_dir, safe_end, new_run_id
                 ):
-                    return
-        elif snapshot_seq is None and _matches_retired_identity(
+                    return (
+                        False,
+                        run_replaced,
+                        post_barrier,
+                        new_run_dir,
+                        safe_end,
+                        new_run_id,
+                        new_manual,
+                    )
+        elif _matches_retired_identity(
             self.retired_identities,
             new_run_dir,
             safe_end,
@@ -303,6 +426,38 @@ class Backend:
             self.run_id,
             self.end_time,
         ):
+            return False, run_replaced, post_barrier, new_run_dir, safe_end, new_run_id, new_manual
+        return True, run_replaced, post_barrier, new_run_dir, safe_end, new_run_id, new_manual
+
+    def would_accept_record(self, record, snapshot_seq=None):
+        """Return True if a live disk `record` would pass this Backend's identity gates."""
+        accepted, *_ = self._evaluate_record_identity(record, snapshot_seq=snapshot_seq)
+        return accepted
+
+    def refresh(self, record, snapshot_seq=None):
+        """Take every mutable field, not just state and heartbeat.
+
+        A registration file is rewritten as the job learns about itself. Two
+        fields in particular arrive late, so latching the first value read is
+        not enough: `end_time`, absent until the job resolves its wall clock -
+        and `end_time == 0` makes the supervisor skip relay entirely, so the
+        fleet would expire with no successor queued, which is the one failure
+        the relay exists to prevent. And `url`, which changes when a failed
+        successor is restarted in place and binds a different port, leaving the
+        gateway proxying a dead address while a fresh heartbeat keeps the entry
+        from ever being retired.
+        """
+        raw_end = record.get("end_time")
+        (
+            accepted,
+            run_replaced,
+            post_barrier,
+            new_run_dir,
+            _safe_end,
+            new_run_id,
+            new_manual,
+        ) = self._evaluate_record_identity(record, snapshot_seq=snapshot_seq)
+        if not accepted:
             return
         try:
             new_heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
@@ -310,6 +465,12 @@ class Backend:
                 new_end_time = finite_float(raw_end, "end_time")
             else:
                 new_end_time = finite_float(raw_end or self.end_time, "end_time")
+            if "attempt" in record:
+                parsed_attempt = _parse_attempt(record.get("attempt"))
+                if parsed_attempt is None:
+                    raise ValueError("invalid attempt: %r" % (record.get("attempt"),))
+            else:
+                parsed_attempt = None
             # Normalised the same way as in __init__, so a rewrite that differs
             # only by a trailing slash does not read as a move. An explicit null
             # or empty `"url"` fails validation atomically without mutating fields.
@@ -338,8 +499,11 @@ class Backend:
                 self.retired_identities.append(self.expected_identity)
         if run_replaced:
             self.state = record.get("state") or ""
+            self.attempt = parsed_attempt
         else:
             self.state = record.get("state", self.state)
+            if "attempt" in record:
+                self.attempt = parsed_attempt
         self.heartbeat = new_heartbeat
         self.end_time = new_end_time
         self.run_dir = new_run_dir
@@ -667,6 +831,13 @@ class Fleet:
         # own budget by being rediscovered.
         self.revived = {}
         self.revived_meta = {}
+        # job_id -> (run_dir, end_time, run_id) for failed pending runs already
+        # scancelled so revive_dead_backends does not restart a cancelled run.
+        self.cancelled_runs = {}
+        # (pool, job_id) -> deque of retired (run_dir, end_time, run_id) tuples
+        # persisted at Fleet scope so a transient discovery miss cannot lose
+        # retirement history and resurrect an already-superseded predecessor.
+        self.retired_identities = {}
         # job_id -> (run_dir, retired_at) for backends that left the table.
         # revive_dead_backends cannot see these: a preempted deployment takes
         # its controller with it, and the controller is what deletes the
@@ -693,6 +864,7 @@ class Fleet:
         self._collisions = set()
         self._snapshot_seq = 0
         self._snapshot_seq_lock = threading.Lock()
+        self._read_registrations_lock = threading.Lock()
         self._last_discover_seq = 0
         # Lifecycle authority, which is not routing authority: during a handover
         # two gateways both route, and only the one holding this may act on the
@@ -814,20 +986,87 @@ class Fleet:
 
         Every pool's directory, the default first: (path, record, pool).
         """
-        seq = self.next_snapshot_seq()
-        records = []
-        for pool, fleet_dir in self.pool_dirs():
-            for path in glob.glob(os.path.join(fleet_dir, "*.json")):
-                try:
-                    with open(path) as handle:
-                        records.append((path, json.load(handle), pool))
-                except (OSError, ValueError):
-                    # Mid-rename or truncated. The writer replaces the file
-                    # atomically, so the next sweep gets a whole one. Stay
-                    # quiet: this is expected and would otherwise log on
-                    # every sweep.
-                    continue
-        return _SnapshotRecords(records, seq=seq)
+        with self._read_registrations_lock:
+            seq = self.next_snapshot_seq()
+            records = []
+            for pool, fleet_dir in self.pool_dirs():
+                for path in glob.glob(os.path.join(fleet_dir, "*.json")):
+                    try:
+                        with open(path) as handle:
+                            records.append((path, json.load(handle), pool))
+                    except (OSError, ValueError):
+                        # Mid-rename or truncated. The writer replaces the file
+                        # atomically, so the next sweep gets a whole one. Stay
+                        # quiet: this is expected and would otherwise log on
+                        # every sweep.
+                        continue
+            return _SnapshotRecords(records, seq=seq)
+
+    def _sync_retired_identities(self, pool, job_id, identities):
+        """Persist retired run identities at Fleet scope across transient removals."""
+        if not identities:
+            return
+        key = (pool, str(job_id))
+        bucket = self.retired_identities.get(key)
+        if bucket is None:
+            bucket = collections.deque(maxlen=16)
+            self.retired_identities[key] = bucket
+        for ident in identities:
+            if ident not in bucket:
+                bucket.append(ident)
+
+    def _record_is_retired_for_new(self, pool, job_id, record):
+        """Return True if `record` matches an already-retired run for `(pool, job_id)`."""
+        retired = self.retired_identities.get((pool, str(job_id)))
+        if not retired:
+            return False
+        raw_id = record.get("run_id")
+        rec_run_id = raw_id.strip() if isinstance(raw_id, str) else ""
+        raw_dir = record.get("run_dir", "")
+        rec_run_dir = raw_dir if isinstance(raw_dir, str) else ""
+        rec_end = _safe_end_time(record.get("end_time"))
+        return _matches_retired_for_new(retired, rec_run_dir, rec_end, rec_run_id)
+
+    def _remember_backend_retired(self, backend):
+        """Persist `backend`'s retired and stale identities at Fleet scope."""
+        if backend is None:
+            return
+        self._sync_retired_identities(backend.pool, backend.job_id, backend.retired_identities)
+        if backend.awaiting_rediscovery and backend.stale_identity is not None:
+            self._sync_retired_identities(backend.pool, backend.job_id, (backend.stale_identity,))
+
+    def is_retired_identity(self, pool, job_id, run_dir="", end_time=0.0, run_id="", backend=None):
+        """Return True if `(run_dir, end_time, run_id)` matches any retired run for `(pool, job_id)`."""
+        job_id = str(job_id)
+        combined = list(self.retired_identities.get((pool, job_id), ()))
+        if backend is not None and getattr(backend, "retired_identities", None):
+            for entry in backend.retired_identities:
+                if entry not in combined:
+                    combined.append(entry)
+        if not combined:
+            return False
+        if backend is not None:
+            return _matches_retired_identity(
+                combined,
+                run_dir,
+                end_time,
+                run_id,
+                backend.run_dir,
+                backend.run_id,
+                backend.end_time,
+            )
+        return _matches_retired_for_new(combined, run_dir, end_time, run_id)
+
+    def would_accept_registration(self, pool, job_id, record):
+        """Return True if the next `discover()` sweep would accept `record` for `(pool, job_id)`."""
+        job_id = str(job_id)
+        known = self.backends.get(job_id)
+        if known is not None:
+            if known.pool != pool:
+                return False
+            next_seq = self._snapshot_seq + 1
+            return known.would_accept_record(record, snapshot_seq=next_seq)
+        return not self._record_is_retired_for_new(pool, job_id, record)
 
     # -- pools ------------------------------------------------------------
     def pool_names(self):
@@ -974,11 +1213,19 @@ class Fleet:
                     # (even with a bad heartbeat): preserve awaiting_rediscovery.
                     seen.add(job_id)
                     continue
-                if seq is None:
-                    raw_id = record.get("run_id")
-                    rec_run_id = raw_id.strip() if isinstance(raw_id, str) else ""
-                    rec_run_dir = record.get("run_dir", known.run_dir)
-                    rec_end = _safe_end_time(record.get("end_time"))
+                raw_id = record.get("run_id")
+                rec_run_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                rec_run_dir = record.get("run_dir", known.run_dir)
+                rec_end = _safe_end_time(record.get("end_time"))
+                post_barrier = bool(
+                    known.awaiting_rediscovery
+                    and seq is not None
+                    and known.min_rediscovery_seq is not None
+                    and seq >= known.min_rediscovery_seq
+                )
+                if post_barrier:
+                    stale_retired = _matches_retired_run_id(known.retired_identities, rec_run_id)
+                else:
                     stale_retired = _matches_retired_identity(
                         known.retired_identities,
                         rec_run_dir,
@@ -986,19 +1233,36 @@ class Fleet:
                         rec_run_id,
                         known.run_dir,
                         known.run_id,
+                        known.end_time,
                     )
-                    stale_awaiting = known.awaiting_rediscovery and (
-                        known.stale_identity is None
-                        or is_same_live_run(
-                            known.stale_identity,
-                            run_dir=rec_run_dir,
-                            end_time=rec_end,
-                            run_id=rec_run_id,
+                stale_awaiting = known.awaiting_rediscovery and (
+                    (
+                        seq is None
+                        and (
+                            known.stale_identity is None
+                            or is_same_live_run(
+                                known.stale_identity,
+                                run_dir=rec_run_dir,
+                                end_time=rec_end,
+                                run_id=rec_run_id,
+                            )
                         )
                     )
-                    if stale_retired or stale_awaiting:
+                    or (
+                        seq is not None
+                        and known.stale_identity is not None
+                        and bool(known.stale_identity[2])
+                        and rec_run_id == known.stale_identity[2]
+                    )
+                )
+                if stale_retired or stale_awaiting:
+                    if (
+                        known.awaiting_rediscovery
+                        or known.healthy
+                        or (now - known.heartbeat <= stale_after)
+                    ):
                         seen.add(job_id)
-                        continue
+                    continue
             try:
                 heartbeat = finite_float(record.get("heartbeat"), "heartbeat")
             except (ValueError, TypeError) as exc:
@@ -1045,9 +1309,23 @@ class Fleet:
                 # is not gets retired as before, and a backend whose file is
                 # gone entirely never reaches this branch.
                 existing = self.backends.get(job_id)
-                if existing is None or not existing.healthy:
+                if existing is None or not existing.healthy or existing.awaiting_rediscovery:
                     if existing is not None and existing.awaiting_rediscovery:
                         seen.add(job_id)
+                    continue
+                raw_id = record.get("run_id")
+                rec_run_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                raw_dir = record.get("run_dir")
+                rec_run_dir = raw_dir if isinstance(raw_dir, str) else ""
+                rec_end = _safe_end_time(record.get("end_time"))
+                existing_meta = (existing.run_dir, existing.end_time, existing.run_id)
+                if not is_same_live_run(
+                    existing_meta, run_dir=rec_run_dir, end_time=rec_end, run_id=rec_run_id
+                ):
+                    # Health probes only vouch for `existing`'s live run; a stale
+                    # record for another identity must neither overwrite it nor
+                    # drop it while probes still pass.
+                    seen.add(job_id)
                     continue
                 LOG.debug(
                     "%s heartbeat is %ds stale but it is still passing probes; keeping",
@@ -1068,7 +1346,11 @@ class Fleet:
                     # Same exposure as construction: keep a bad rewrite local to
                     # its own file and hold the last good view of the backend.
                     LOG.warning("ignoring refresh from %s: %s", path, exc)
+                self._sync_retired_identities(pool, job_id, prev_backend.retired_identities)
             else:
+                if self._record_is_retired_for_new(pool, job_id, record):
+                    seen.discard(job_id)
+                    continue
                 try:
                     self.backends[job_id] = Backend(record, pool)
                     self.backends[job_id].from_disk = True
@@ -1078,12 +1360,20 @@ class Fleet:
                 except (KeyError, ValueError, TypeError, AttributeError, OverflowError) as exc:
                     LOG.warning("ignoring %s: %s", path, exc)
                     continue
+                prior_retired = self.retired_identities.get((pool, job_id))
+                if prior_retired:
+                    self.backends[job_id].retired_identities.extend(prior_retired)
                 saved_revive_meta = self.revived_meta.get(job_id)
                 if saved_revive_meta is not None and not is_same_live_run(
                     saved_revive_meta, self.backends[job_id]
                 ):
                     self.revived.pop(job_id, None)
                     self.revived_meta.pop(job_id, None)
+                saved_cancelled = self.cancelled_runs.get(job_id)
+                if saved_cancelled is not None and not is_same_live_run(
+                    saved_cancelled, self.backends[job_id]
+                ):
+                    self.cancelled_runs.pop(job_id, None)
                 self.inflight.setdefault(job_id, 0)
                 # It came back on its own -- SLURM requeued it, or an operator
                 # brought it up. Either way nothing needs recovering.
@@ -1107,6 +1397,7 @@ class Fleet:
                     cur_backend.reset_health()
                 self.revived.pop(job_id, None)
                 self.revived_meta.pop(job_id, None)
+                self.cancelled_runs.pop(job_id, None)
                 state.superseded.discard(job_id)
                 if (
                     job_id in state.draining
@@ -1155,6 +1446,7 @@ class Fleet:
                     float(backend.end_time or 0.0),
                     getattr(backend, "run_id", "") or "",
                 )
+            self._remember_backend_retired(backend)
             self.backends.pop(job_id, None)
             if job_id not in state.quitting:
                 state.draining.pop(job_id, None)
@@ -1495,6 +1787,10 @@ class PoolView:
     @property
     def revived_meta(self):
         return self.fleet.revived_meta
+
+    @property
+    def cancelled_runs(self):
+        return self.fleet.cancelled_runs
 
     @property
     def supervisor_lock(self):

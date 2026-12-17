@@ -1080,12 +1080,20 @@ class ReviveDeadBackends(unittest.TestCase):
         return calls
 
     def test_an_exited_backend_is_restarted_in_place(self):
-        fleet = self.fleet("attempt 1 exited with status 143; allocation retained")
-        self.assertEqual([("restart", "/run/500")], self.revive(fleet))
+        state = "attempt 1 exited with status 143; allocation retained"
+        fleet = self.fleet(state)
+        self.assertEqual(
+            [("restart", "/run/500", "--if-state", state, "--run-id", "--no-run-id")],
+            self.revive(fleet),
+        )
 
     def test_a_stopped_backend_is_restarted(self):
-        fleet = self.fleet("stopped; allocation retained")
-        self.assertEqual([("restart", "/run/500")], self.revive(fleet))
+        state = "stopped; allocation retained"
+        fleet = self.fleet(state)
+        self.assertEqual(
+            [("restart", "/run/500", "--if-state", state, "--run-id", "--no-run-id")],
+            self.revive(fleet),
+        )
 
     def test_a_serving_backend_is_left_alone(self):
         fleet = self.fleet("running attempt 1", healthy=True)
@@ -1119,9 +1127,13 @@ class ReviveDeadBackends(unittest.TestCase):
         fleet 10 of 14 healthy backends carried superseded=true, and three died
         holding eight nodes each with a fresh heartbeat before anyone noticed.
         """
-        fleet = self.fleet("attempt 1 exited with status 143; allocation retained")
+        state = "attempt 1 exited with status 143; allocation retained"
+        fleet = self.fleet(state)
         fleet.superseded.add("500")
-        self.assertEqual([("restart", "/run/500")], self.revive(fleet))
+        self.assertEqual(
+            [("restart", "/run/500", "--if-state", state, "--run-id", "--no-run-id")],
+            self.revive(fleet),
+        )
 
     def test_a_stale_controller_is_not_asked(self):
         """Nobody is left to read the control file, so writing it is noise."""
@@ -1164,14 +1176,22 @@ class ReviveDeadBackends(unittest.TestCase):
 
     def test_a_notice_from_before_a_requeue_does_not_block_revive(self):
         """A requeued job's last run was preempted; this run was not."""
-        fleet = self.fleet("attempt 1 exited with status 143; allocation retained")
+        state = "attempt 1 exited with status 143; allocation retained"
+        fleet = self.fleet(state)
         out = "JobId=500 JobState=RUNNING StartTime=2026-10-05T01:00:00 PreemptTime=2026-10-04T21:44:23"
-        self.assertEqual([("restart", "/run/500")], self.revive(fleet, scontrol=(0, out)))
+        self.assertEqual(
+            [("restart", "/run/500", "--if-state", state, "--run-id", "--no-run-id")],
+            self.revive(fleet, scontrol=(0, out)),
+        )
 
     def test_no_preemption_notice_revives_as_before(self):
-        fleet = self.fleet("attempt 1 exited with status 143; allocation retained")
+        state = "attempt 1 exited with status 143; allocation retained"
+        fleet = self.fleet(state)
         out = "JobId=500 JobState=RUNNING StartTime=2026-10-04T14:00:00 PreemptTime=None"
-        self.assertEqual([("restart", "/run/500")], self.revive(fleet, scontrol=(0, out)))
+        self.assertEqual(
+            [("restart", "/run/500", "--if-state", state, "--run-id", "--no-run-id")],
+            self.revive(fleet, scontrol=(0, out)),
+        )
 
     def test_the_pending_successor_is_left_to_supervise_pending(self):
         """Two paths restarting one job would double its attempt budget."""
@@ -2166,20 +2186,31 @@ class PoolFixture(unittest.TestCase):
         return backend
 
     def register(
-        self, directory, job_id, heartbeat_age=0.0, run_dir=None, end_time=None, run_id=None
+        self,
+        directory,
+        job_id,
+        heartbeat_age=0.0,
+        run_dir=None,
+        end_time=None,
+        run_id=None,
+        state="running attempt 1",
+        url=None,
+        attempt=None,
     ):
         now = time.time()
         path = os.path.join(directory, "%s.json" % job_id)
         payload = {
             "job_id": job_id,
-            "url": "http://127.0.0.1:%d" % (9000 + int(job_id) % 1000),
+            "url": url if url is not None else "http://127.0.0.1:%d" % (9000 + int(job_id) % 1000),
             "run_dir": run_dir if run_dir is not None else "/var/runs/%s" % job_id,
-            "state": "running attempt 1",
+            "state": state,
             "end_time": end_time if end_time is not None else now + 86400,
             "heartbeat": now - heartbeat_age,
         }
         if run_id is not None:
             payload["run_id"] = run_id
+        if attempt is not None:
+            payload["attempt"] = attempt
         with open(path, "w") as handle:
             json.dump(payload, handle)
         return path
@@ -2947,25 +2978,31 @@ class PoolSupervision(PoolFixture):
     def test_a_configured_pools_exited_backend_is_revived_in_place(self):
         fleet = self.fleet(k3_config=True)
         self.backend(fleet, "100", gateway.DEFAULT_POOL)
+        state = "attempt 1 exited with status 1; allocation retained"
         dead = self.backend(
             fleet,
             "200",
             K3,
             healthy=False,
-            state="attempt 1 exited with status 1; allocation retained",
+            state=state,
         )
         calls = self.sweep(fleet)
-        self.assertEqual([("restart", dead.run_dir)], calls["serve_sh"])
+        self.assertEqual(
+            [("restart", dead.run_dir, "--if-state", state, "--run-id", "--no-run-id")],
+            calls["serve_sh"],
+        )
 
     def test_an_unconfigured_pool_is_left_alone(self):
         fleet = self.fleet("--fleet-config", self.glm_config, k3_config=False)
-        glm_dead = self.backend(
-            fleet, "100", gateway.DEFAULT_POOL, healthy=False, state="stopped; allocation retained"
-        )
-        self.backend(fleet, "200", K3, healthy=False, state="stopped; allocation retained")
+        state = "stopped; allocation retained"
+        glm_dead = self.backend(fleet, "100", gateway.DEFAULT_POOL, healthy=False, state=state)
+        self.backend(fleet, "200", K3, healthy=False, state=state)
         fleet.pools[K3].lost["201"] = ("/var/runs/x_201_fleet_model-b_k01", time.time() - 3600)
         calls = self.sweep(fleet)
-        self.assertEqual([("restart", glm_dead.run_dir)], calls["serve_sh"])
+        self.assertEqual(
+            [("restart", glm_dead.run_dir, "--if-state", state, "--run-id", "--no-run-id")],
+            calls["serve_sh"],
+        )
         self.assertEqual([], calls["fleetctl"])
         self.assertEqual([], calls["squeue"])
 
@@ -6245,7 +6282,14 @@ class ReviewHardeningTests(PoolFixture):
         self.assertEqual("run-719-C", fleet.backends["719"].run_id)
         self.assertTrue(fleet.backends["719"].healthy)
         # Re-register 719 so subsequent fleet.discover() calls do not retire it mid-test.
-        self.register(self.fleet_dir, "719", run_dir=shared_dir, end_time=0.0, run_id="run-719-C")
+        self.register(
+            self.fleet_dir,
+            "719",
+            run_dir=shared_dir,
+            end_time=0.0,
+            run_id="run-719-C",
+            state="stopped; allocation retained",
+        )
 
         # supervise_pending skips awaiting_rediscovery, and revive_dead_backends
         # re-verifies epoch/identity after awaiting slurm_preemption_notice().
@@ -6412,14 +6456,25 @@ class ReviewHardeningTests(PoolFixture):
         # revive_dead_backends must re-check disk identity after awaiting Slurm
         # (even if discover() has not run yet!), and supervise_pending must NOT
         # scancel a job replaced during restart.
-        self.register(self.fleet_dir, "731", run_dir=shared_dir, end_time=0.0, run_id="run-731-A")
+        self.register(
+            self.fleet_dir,
+            "731",
+            run_dir=shared_dir,
+            end_time=0.0,
+            run_id="run-731-A",
+            state="stopped; allocation retained",
+        )
         fleet.discover()
         b731 = fleet.backends["731"]
-        b731.state = "stopped; allocation retained"
 
         async def disk_only_swap(*_args):
             self.register(
-                self.fleet_dir, "731", run_dir=shared_dir, end_time=0.0, run_id="run-731-B"
+                self.fleet_dir,
+                "731",
+                run_dir=shared_dir,
+                end_time=0.0,
+                run_id="run-731-B",
+                state="stopped; allocation retained",
             )
             return None
 
@@ -6435,7 +6490,6 @@ class ReviewHardeningTests(PoolFixture):
         self.assertTrue(b731.awaiting_rediscovery)
 
         fleet.discover()
-        b731.state = "stopped; allocation retained"
         fleet.pending = ("731", clock[0])
 
         async def failed_restart_with_swap(*_args):
@@ -6848,13 +6902,20 @@ class ReviewHardeningTests(PoolFixture):
         # 1. Failed restart when registration JSON becomes unreadable must defer
         # scancel rather than cancelling a potentially replaced job.
         self.register(
-            self.fleet_dir, "740", run_dir=run_dir, end_time=clock[0] + 3600.0, run_id="run-740-A"
+            self.fleet_dir,
+            "740",
+            run_dir=run_dir,
+            end_time=clock[0] + 3600.0,
+            run_id="run-740-A",
+            state="stopped; allocation retained",
         )
         fleet.discover()
-        fleet.backends["740"].state = "stopped; allocation retained"
         fleet.pending = ("740", clock[0])
 
-        async def fail_restart_and_corrupt(*_args):
+        restart_calls_740 = []
+
+        async def fail_restart_and_corrupt(*args):
+            restart_calls_740.append(args)
             with open(os.path.join(self.fleet_dir, "740.json"), "w") as handle:
                 handle.write("{corrupt")
             return 1, "restart failed"
@@ -6869,6 +6930,7 @@ class ReviewHardeningTests(PoolFixture):
             ),
         ):
             asyncio.run(sup_mod.supervise_pending(fleet, clock[0]))
+        self.assertEqual(1, len(restart_calls_740))
         self.assertEqual([], scancel_calls)
         self.assertEqual(("740", clock[0]), fleet.pending)
 
@@ -7022,9 +7084,9 @@ class ReviewHardeningTests(PoolFixture):
                 run_dir=run_dir,
                 end_time=clock[0] + 3600.0,
                 run_id="run-%s-A" % case_id,
+                state="attempt 1 exited with status 1",
             )
             fleet.discover()
-            fleet.backends[case_id].state = "attempt 1 exited with status 1"
             fleet.pending = (case_id, clock[0] - 10.0)
             restart_calls = []
             scancel_calls = []
@@ -7052,6 +7114,9 @@ class ReviewHardeningTests(PoolFixture):
                 asyncio.run(sup_mod.supervise_pending(fleet, clock[0]))
             self.assertEqual(1, len(restart_calls), "restart not invoked in mode=%s" % mode)
             self.assertEqual([], scancel_calls, "unexpected scancel in mode=%s" % mode)
+            reg_cleanup = os.path.join(self.fleet_dir, "%s.json" % case_id)
+            if os.path.exists(reg_cleanup):
+                os.unlink(reg_cleanup)
 
         # 3. Successful quit (rc=0) whose registration file disappears before
         # the post-quit identity check keeps quitting isolation instead of rolling back.
@@ -7158,10 +7223,14 @@ class ReviewHardeningTests(PoolFixture):
         fleet_d = self.fleet()
         d_dir = "/var/runs/pending_758"
         self.register(
-            self.fleet_dir, "758", run_dir=d_dir, end_time=clock[0] + 3600.0, run_id="run-758"
+            self.fleet_dir,
+            "758",
+            run_dir=d_dir,
+            end_time=clock[0] + 3600.0,
+            run_id="run-758",
+            state="attempt 1 exited with status 1",
         )
         fleet_d.discover()
-        fleet_d.backends["758"].state = "attempt 1 exited with status 1"
         fleet_d.pending = ("758", clock[0] - 10.0)
         restart_758 = []
         scancel_758 = []
@@ -7320,6 +7389,1106 @@ class ReviewHardeningTests(PoolFixture):
         )
         self.assertNotIn("744", fleet.quitting)
         self.assertNotIn("744", fleet.draining)
+
+    def test_stamped_scan_rejects_retired_run_id_and_preserves_replacement_health(self):
+        import gateway.fleet as fleet_mod
+        import gateway.health as health_mod
+
+        clock = [5000.0]
+        fleet = self.fleet()
+        run_dir = "/var/runs/stamped_770"
+
+        # Register predecessor run-A at :9770 and discover it.
+        self.register(
+            self.fleet_dir,
+            "770",
+            run_dir=run_dir,
+            end_time=clock[0] + 3600.0,
+            run_id="run-770-A",
+            url="http://127.0.0.1:9770",
+        )
+        fleet.discover()
+        self.assertEqual("http://127.0.0.1:9770", fleet.backends["770"].url)
+
+        # Simulate concurrent scans where scan_higher is assigned a higher
+        # sequence number before reading, reads predecessor run-A first, and
+        # arrives AFTER scan_lower read and applied replacement run-B at :9771.
+        seq_lower = fleet.next_snapshot_seq()
+        seq_higher = fleet.next_snapshot_seq()
+        self.assertGreater(seq_higher, seq_lower)
+        stale_records_higher = fleet.read_registrations()
+        stale_a_rec = [r for _p, r, _pool in stale_records_higher if str(r.get("job_id")) == "770"][
+            0
+        ]
+
+        # Replacement run-B writes registration at new endpoint :9771.
+        self.register(
+            self.fleet_dir,
+            "770",
+            run_dir=run_dir,
+            end_time=clock[0] + 7200.0,
+            run_id="run-770-B",
+            url="http://127.0.0.1:9771",
+        )
+        fresh_records_lower = fleet.read_registrations()
+
+        # Lower-numbered scan applies replacement run-B first; health probe succeeds.
+        fleet.discover(fleet_mod._SnapshotRecords(fresh_records_lower, seq=seq_lower))
+        b770 = fleet.backends["770"]
+        self.assertEqual("run-770-B", b770.run_id)
+        self.assertEqual("http://127.0.0.1:9771", b770.url)
+        health_mod.apply_probe(b770, "ok", fleet.args.unhealthy_after)
+        epoch_b = b770.health_epoch
+        self.assertTrue(b770.healthy)
+
+        # Higher-numbered scan carrying retired run-A must NOT restore the old
+        # endpoint or discard run-B's health.
+        fleet.discover(fleet_mod._SnapshotRecords(stale_records_higher, seq=seq_higher))
+        self.assertEqual("run-770-B", b770.run_id)
+        self.assertEqual("http://127.0.0.1:9771", b770.url)
+        self.assertTrue(b770.healthy)
+        self.assertEqual(epoch_b, b770.health_epoch)
+
+        # Direct stamped refresh with retired run-A is also rejected.
+        b770.refresh(stale_a_rec, snapshot_seq=fleet.next_snapshot_seq())
+        self.assertEqual("run-770-B", b770.run_id)
+        self.assertEqual("http://127.0.0.1:9771", b770.url)
+        self.assertTrue(b770.healthy)
+        self.assertEqual(epoch_b, b770.health_epoch)
+
+        # A higher-numbered stamped scan with a stale heartbeat on retired run-A
+        # must NOT retire an unhealthy replacement run-B either.
+        b770.healthy = False
+        stale_hb_records = [
+            (p, dict(r, heartbeat=0.0) if str(r.get("job_id")) == "770" else r, pool)
+            for p, r, pool in stale_records_higher
+        ]
+        fleet.discover(fleet_mod._SnapshotRecords(stale_hb_records, seq=fleet.next_snapshot_seq()))
+        self.assertIn("770", fleet.backends)
+        self.assertEqual("run-770-B", fleet.backends["770"].run_id)
+
+        # A post-barrier stamped scan still carrying stale_identity's explicit
+        # run_id must NOT clear awaiting_rediscovery.
+        min_seq = fleet.next_snapshot_seq()
+        b770.reset_health(
+            awaiting_rediscovery=True,
+            expected_identity=(run_dir, clock[0] + 9000.0, "run-770-C"),
+            min_rediscovery_seq=min_seq,
+        )
+        fleet.discover(fleet_mod._SnapshotRecords(fresh_records_lower, seq=min_seq))
+        self.assertTrue(b770.awaiting_rediscovery)
+        self.assertEqual("run-770-B", b770.run_id)
+
+    def test_supervise_pending_cancels_stale_or_invalid_unregistered_disk_file(self):
+        import gateway.supervisor as sup_mod
+
+        now = time.time()
+        fleet = self.fleet()
+
+        # 1. Stale heartbeat on disk is ignored by discovery and must NOT block
+        # supervise_pending from cancelling a RUNNING unregistered successor.
+        self.register(
+            self.fleet_dir,
+            "772",
+            heartbeat_age=fleet.args.stale_after + 60.0,
+            run_dir="/var/runs/stale_772",
+            run_id="run-772-A",
+        )
+        fleet.discover()
+        self.assertNotIn("772", fleet.backends)
+        fleet.pending = ("772", now - 600.0)
+        fleet.seen_running.add("772")
+
+        scancel_772 = []
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_772.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet, now))
+        self.assertEqual([("scancel", "772")], scancel_772)
+        self.assertIsNone(fleet.pending)
+
+        # 2. Malformed registration (missing valid url) with fresh heartbeat
+        # cannot be discovered either and must NOT block cancellation.
+        bad_path = os.path.join(self.fleet_dir, "773.json")
+        with open(bad_path, "w") as handle:
+            json.dump({"job_id": "773", "heartbeat": now, "end_time": now + 3600.0}, handle)
+        fleet.discover()
+        self.assertNotIn("773", fleet.backends)
+        fleet.pending = ("773", now - 600.0)
+        fleet.seen_running.add("773")
+
+        scancel_773 = []
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_773.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet, now))
+        self.assertEqual([("scancel", "773")], scancel_773)
+        self.assertIsNone(fleet.pending)
+
+        # 3. Fresh, discoverable registration on disk defers cancellation.
+        self.register(
+            self.fleet_dir,
+            "774",
+            heartbeat_age=0.0,
+            run_dir="/var/runs/fresh_774",
+            run_id="run-774-A",
+        )
+        fleet.pending = ("774", now - 600.0)
+        fleet.seen_running.add("774")
+
+        scancel_774 = []
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_774.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet, now))
+        self.assertEqual([], scancel_774)
+        self.assertEqual(("774", now - 600.0), fleet.pending)
+
+        # 4. Truncated/partial JSON defers only while file mtime is fresh.
+        trunc_path = os.path.join(self.fleet_dir, "775.json")
+        with open(trunc_path, "w") as handle:
+            handle.write("{partial")
+        self.assertTrue(sup_mod._registration_exists(fleet, "775", now))
+        old_mtime = time.time() - fleet.args.stale_after - 60.0
+        os.utime(trunc_path, (old_mtime, old_mtime))
+        self.assertFalse(sup_mod._registration_exists(fleet, "775", now))
+
+        # 5. A pending job pinned in awaiting_rediscovery whose disk registration
+        # is missing/stale must still proceed through Slurm cancellation and drop
+        # the zombie placeholder rather than starving pending supervision forever.
+        self.register(
+            self.fleet_dir,
+            "785",
+            heartbeat_age=0.0,
+            run_dir="/var/runs/awaiting_785",
+            run_id="run-785-A",
+        )
+        fleet.discover()
+        fleet.backends["785"].reset_health(
+            awaiting_rediscovery=True,
+            expected_identity=("/var/runs/awaiting_785", now + 7200.0, "run-785-B"),
+        )
+        fleet.pending = ("785", now - 600.0)
+        fleet.seen_running.add("785")
+        os.unlink(os.path.join(self.fleet_dir, "785.json"))
+        scancel_785 = []
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_785.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet, now))
+        self.assertEqual([("scancel", "785")], scancel_785)
+        self.assertIsNone(fleet.pending)
+        self.assertNotIn("785", fleet.backends)
+
+    def test_automatic_restart_requires_same_failed_attempt_on_disk(self):
+        import subprocess
+        import uuid
+
+        import gateway.supervisor as sup_mod
+
+        clock = [5000.0]
+
+        # 1. supervise_pending skips restart if the same run on disk has
+        # already recovered OR moved on to a different attempt (including the
+        # identical "stopped; allocation retained" state string at a newer attempt).
+        for job_id, init_state, init_attempt, disk_state, disk_attempt in (
+            (
+                "776",
+                "attempt 1 exited with status 1; allocation retained",
+                1,
+                "running attempt 2",
+                2,
+            ),
+            (
+                "777",
+                "attempt 1 exited with status 1; allocation retained",
+                1,
+                "attempt 2 exited with status 1; allocation retained",
+                2,
+            ),
+            ("786", "stopped; allocation retained", 1, "stopped; allocation retained", 2),
+        ):
+            fleet = self.fleet()
+            run_dir = "/var/runs/same_run_%s" % job_id
+            self.register(
+                self.fleet_dir,
+                job_id,
+                run_dir=run_dir,
+                end_time=clock[0] + 3600.0,
+                run_id="run-%s-A" % job_id,
+                state=init_state,
+                attempt=init_attempt,
+            )
+            fleet.discover()
+            fleet.pending = (job_id, clock[0] - 10.0)
+            # Same run_id/run_dir/end_time on disk now reports a newer state/attempt.
+            self.register(
+                self.fleet_dir,
+                job_id,
+                run_dir=run_dir,
+                end_time=clock[0] + 3600.0,
+                run_id="run-%s-A" % job_id,
+                state=disk_state,
+                attempt=disk_attempt,
+            )
+            restarts = []
+            scancels = []
+            with (
+                mock.patch.object(
+                    sup_mod, "run_serve_sh", side_effect=lambda *a, **kw: restarts.append(a)
+                ),
+                mock.patch.object(
+                    sup_mod, "run_slurm_command", side_effect=lambda *a, **kw: scancels.append(a)
+                ),
+            ):
+                asyncio.run(sup_mod.supervise_pending(fleet, clock[0]))
+            self.assertEqual([], restarts, "unexpected restart for disk_state=%r" % disk_state)
+            self.assertEqual([], scancels, "unexpected scancel for disk_state=%r" % disk_state)
+            os.unlink(os.path.join(self.fleet_dir, "%s.json" % job_id))
+
+        # 2. revive_dead_backends skips restart if the same run recovered on
+        # disk BEFORE the first check, OR recovered / advanced attempt DURING
+        # await slurm_preemption_notice().
+        fleet_pre = self.fleet()
+        dir_pre = "/var/runs/revive_pre_778"
+        self.register(
+            self.fleet_dir,
+            "778",
+            run_dir=dir_pre,
+            end_time=clock[0] + 3600.0,
+            run_id="run-778-A",
+            state="attempt 1 exited with status 143; allocation retained",
+            attempt=1,
+        )
+        fleet_pre.discover()
+        self.register(
+            self.fleet_dir,
+            "778",
+            run_dir=dir_pre,
+            end_time=clock[0] + 3600.0,
+            run_id="run-778-A",
+            state="running attempt 2",
+            attempt=2,
+        )
+        preempt_calls = []
+        revive_pre_calls = []
+        with (
+            mock.patch.object(
+                sup_mod,
+                "slurm_preemption_notice",
+                side_effect=lambda jid: preempt_calls.append(jid) or None,
+            ),
+            mock.patch.object(
+                sup_mod, "run_serve_sh", side_effect=lambda *a, **kw: revive_pre_calls.append(a)
+            ),
+        ):
+            asyncio.run(sup_mod.revive_dead_backends(fleet_pre, clock[0]))
+        self.assertEqual([], preempt_calls)
+        self.assertEqual([], revive_pre_calls)
+        self.assertNotIn("778", fleet_pre.revived)
+        os.unlink(os.path.join(self.fleet_dir, "778.json"))
+
+        for job_id, init_state, mid_state, mid_attempt in (
+            (
+                "779",
+                "attempt 1 exited with status 143; allocation retained",
+                "running attempt 2",
+                2,
+            ),
+            (
+                "780",
+                "attempt 1 exited with status 143; allocation retained",
+                "attempt 2 exited with status 143; allocation retained",
+                2,
+            ),
+            ("787", "stopped; allocation retained", "stopped; allocation retained", 2),
+        ):
+            fleet_mid = self.fleet()
+            dir_mid = "/var/runs/revive_mid_%s" % job_id
+            self.register(
+                self.fleet_dir,
+                job_id,
+                run_dir=dir_mid,
+                end_time=clock[0] + 3600.0,
+                run_id="run-%s-A" % job_id,
+                state=init_state,
+                attempt=1,
+            )
+            fleet_mid.discover()
+
+            async def update_state_mid_preempt(
+                _jid, _jid_val=job_id, _d=dir_mid, _st=mid_state, _att=mid_attempt
+            ):
+                self.register(
+                    self.fleet_dir,
+                    _jid_val,
+                    run_dir=_d,
+                    end_time=clock[0] + 3600.0,
+                    run_id="run-%s-A" % _jid_val,
+                    state=_st,
+                    attempt=_att,
+                )
+                return None
+
+            revive_mid_calls = []
+            with (
+                mock.patch.object(
+                    sup_mod, "slurm_preemption_notice", side_effect=update_state_mid_preempt
+                ),
+                mock.patch.object(
+                    sup_mod, "run_serve_sh", side_effect=lambda *a, **kw: revive_mid_calls.append(a)
+                ),
+            ):
+                asyncio.run(sup_mod.revive_dead_backends(fleet_mid, clock[0]))
+            self.assertEqual(
+                [], revive_mid_calls, "unexpected restart for mid_state=%r" % mid_state
+            )
+            self.assertNotIn(job_id, fleet_mid.revived)
+            os.unlink(os.path.join(self.fleet_dir, "%s.json" % job_id))
+
+        # 3. When disk still reports the exact same failed attempt, both
+        # supervise_pending and revive_dead_backends send conditional restart
+        # flags (--if-state, --run-id, --attempt).
+        fleet_ok = self.fleet()
+        dir_ok = "/var/runs/revive_ok_781"
+        ok_state = "attempt 1 exited with status 143; allocation retained"
+        self.register(
+            self.fleet_dir,
+            "781",
+            run_dir=dir_ok,
+            end_time=clock[0] + 3600.0,
+            run_id="run-781-A",
+            state=ok_state,
+            attempt=1,
+        )
+        fleet_ok.discover()
+        fleet_ok.pending = ("781", clock[0] - 10.0)
+        pending_ok_calls = []
+
+        async def ok_restart(_fl, *argv):
+            pending_ok_calls.append(argv)
+            return 0, ""
+
+        with mock.patch.object(sup_mod, "run_serve_sh", side_effect=ok_restart):
+            asyncio.run(sup_mod.supervise_pending(fleet_ok, clock[0]))
+        expected_restart = (
+            "restart",
+            dir_ok,
+            "--if-state",
+            ok_state,
+            "--run-id",
+            "run-781-A",
+            "--attempt",
+            "1",
+        )
+        self.assertEqual([expected_restart], pending_ok_calls)
+
+        fleet_ok.pending = None
+        revive_ok_calls = []
+
+        async def ok_revive(_fl, *argv):
+            revive_ok_calls.append(argv)
+            return 0, ""
+
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_preemption_notice", new=mock.AsyncMock(return_value=None)
+            ),
+            mock.patch.object(sup_mod, "run_serve_sh", side_effect=ok_revive),
+        ):
+            asyncio.run(sup_mod.revive_dead_backends(fleet_ok, clock[0]))
+        self.assertEqual([expected_restart], revive_ok_calls)
+        self.assertEqual(1, fleet_ok.revived["781"][0])
+        os.unlink(os.path.join(self.fleet_dir, "781.json"))
+
+        # 4. When supervise_pending scancels a job after restart fails, it fails
+        # closed if run_dir/control is unreachable, holds exclusive .quit.lock
+        # across scancel, writes a fenced control/quit marker, and records the
+        # run in cancelled_runs (persisting across transient discovery removal)
+        # so revive_dead_backends will not restart it.
+        import fcntl
+
+        fleet_cancel = self.fleet()
+        dir_cancel_missing = os.path.join(self.tmp, "missing_cancel_782")
+        self.register(
+            self.fleet_dir,
+            "782",
+            run_dir=dir_cancel_missing,
+            end_time=clock[0] + 3600.0,
+            run_id="run-782-A",
+            state=ok_state,
+            attempt=1,
+        )
+        fleet_cancel.discover()
+        fleet_cancel.pending = ("782", clock[0] - 10.0)
+        scancel_782 = []
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "restart failed"))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_782.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet_cancel, clock[0]))
+        # Unreachable run_dir/control must fail closed (no scancel).
+        self.assertEqual([], scancel_782)
+        self.assertIsNotNone(fleet_cancel.pending)
+
+        # Create real control dir matching failed attempt 1.
+        ctrl_782 = os.path.join(dir_cancel_missing, "control")
+        os.makedirs(ctrl_782, exist_ok=True)
+        with open(os.path.join(ctrl_782, "run_id"), "w") as h:
+            h.write("run-782-A\n")
+        with open(os.path.join(ctrl_782, "attempt"), "w") as h:
+            h.write("1\n")
+        with open(os.path.join(ctrl_782, "state"), "w") as h:
+            h.write(ok_state + "\n")
+
+        # While another writer holds .quit.lock, scancel defers cleanly.
+        held_fd = os.open(os.path.join(ctrl_782, ".quit.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(held_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (
+                mock.patch.object(
+                    sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "restart failed"))
+                ),
+                mock.patch.object(
+                    sup_mod,
+                    "run_slurm_command",
+                    side_effect=lambda *cmd: scancel_782.append(cmd) or (0, ""),
+                ),
+            ):
+                asyncio.run(sup_mod.supervise_pending(fleet_cancel, clock[0]))
+            self.assertEqual([], scancel_782)
+        finally:
+            fcntl.flock(held_fd, fcntl.LOCK_UN)
+            os.close(held_fd)
+
+        # Once unlocked, scancel executes while holding exclusive .quit.lock
+        # and writes a fenced control/quit marker before releasing the lock.
+        lock_held_during_scancel = []
+
+        def verify_lock_and_scancel(*cmd):
+            probe_fd = os.open(os.path.join(ctrl_782, ".quit.lock"), os.O_RDWR)
+            try:
+                try:
+                    fcntl.flock(probe_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe_fd, fcntl.LOCK_UN)
+                    lock_held_during_scancel.append(False)
+                except BlockingIOError:
+                    lock_held_during_scancel.append(True)
+            finally:
+                os.close(probe_fd)
+            scancel_782.append(cmd)
+            return 0, ""
+
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "restart failed"))
+            ),
+            mock.patch.object(sup_mod, "run_slurm_command", side_effect=verify_lock_and_scancel),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet_cancel, clock[0]))
+        self.assertEqual([("scancel", "782")], scancel_782)
+        self.assertEqual([True], lock_held_during_scancel)
+        self.assertIsNone(fleet_cancel.pending)
+        self.assertIn("782", fleet_cancel.cancelled_runs)
+        with open(os.path.join(ctrl_782, "quit")) as h:
+            self.assertEqual("run-782-A\n", h.read())
+        # Even after a transient discovery miss removes and re-adds the same
+        # cancelled run, revive_dead_backends still skips restarting it.
+        os.unlink(os.path.join(self.fleet_dir, "782.json"))
+        fleet_cancel.discover()
+        self.assertNotIn("782", fleet_cancel.backends)
+        self.register(
+            self.fleet_dir,
+            "782",
+            run_dir=dir_cancel_missing,
+            end_time=clock[0] + 3600.0,
+            run_id="run-782-A",
+            state=ok_state,
+            attempt=1,
+        )
+        fleet_cancel.discover()
+        revive_after_cancel = []
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_preemption_notice", new=mock.AsyncMock(return_value=None)
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_serve_sh",
+                side_effect=lambda *a, **kw: revive_after_cancel.append(a),
+            ),
+        ):
+            asyncio.run(sup_mod.revive_dead_backends(fleet_cancel, clock[0]))
+        self.assertEqual([], revive_after_cancel)
+        os.unlink(os.path.join(self.fleet_dir, "782.json"))
+
+        # 5. serve.sh restart honors --if-state / --run-id / --attempt guards:
+        # stale conditions exit 0 without writing control/restart, matching
+        # conditions write the 3-line fenced marker, and unconditional restart
+        # writes an empty marker for manual operator restarts.
+        serve_sh = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "../../../../examples/serve/large_scale_serving/slurm/serve.sh",
+            )
+        )
+        run_root = os.path.join(self.tmp, "serve_sh_restart_check")
+        ctrl = os.path.join(run_root, "control")
+        os.makedirs(ctrl, exist_ok=True)
+        with open(os.path.join(ctrl, "job_id"), "w") as handle:
+            handle.write("783\n")
+        with open(os.path.join(ctrl, "run_id"), "w") as handle:
+            handle.write("run-783-A\n")
+        with open(os.path.join(ctrl, "attempt"), "w") as handle:
+            handle.write("2\n")
+        with open(os.path.join(ctrl, "state"), "w") as handle:
+            handle.write("stopped; allocation retained\n")
+        marker = os.path.join(ctrl, "restart")
+
+        for extra in (
+            [
+                "--if-state",
+                "stopped; allocation retained",
+                "--run-id",
+                "run-783-OLD",
+                "--attempt",
+                "2",
+            ],
+            [
+                "--if-state",
+                "stopped; allocation retained",
+                "--run-id",
+                "run-783-A",
+                "--attempt",
+                "1",
+            ],
+            [
+                "--if-state",
+                "attempt 2 exited with status 1; allocation retained",
+                "--run-id",
+                "run-783-A",
+                "--attempt",
+                "2",
+            ],
+            ["--if-state", "stopped; allocation retained", "--run-id", "--no-run-id"],
+        ):
+            proc = subprocess.run(
+                ["bash", serve_sh, "restart", run_root, *extra],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertFalse(os.path.exists(marker), "marker written for stale %r" % (extra,))
+
+        proc_ok = subprocess.run(
+            [
+                "bash",
+                serve_sh,
+                "restart",
+                run_root,
+                "--if-state",
+                "stopped; allocation retained",
+                "--run-id",
+                "run-783-A",
+                "--attempt",
+                "2",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc_ok.returncode, proc_ok.stderr)
+        with open(marker) as handle:
+            self.assertEqual(
+                ["run-783-A", "2", "stopped; allocation retained"],
+                handle.read().splitlines(),
+            )
+        os.unlink(marker)
+
+        proc_plain = subprocess.run(
+            ["bash", serve_sh, "restart", run_root],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(0, proc_plain.returncode, proc_plain.stderr)
+        with open(marker) as handle:
+            self.assertEqual("", handle.read())
+
+        # 6. Controller-side process_start_restart_markers enforces fencing
+        # guards, rejects malformed/truncated markers instead of falling back
+        # to unconditional restart, and coalesces simultaneous start+restart.
+        def run_controller_tick(
+            *,
+            run_id="run-783-A",
+            attempt=2,
+            server_pid="",
+            live_state="stopped; allocation retained",
+            create_start=False,
+            restart_content=None,
+        ):
+            ctrl_dir = os.path.join(self.tmp, "tick_%s" % uuid.uuid4().hex[:8])
+            os.makedirs(ctrl_dir, exist_ok=True)
+            with open(os.path.join(ctrl_dir, "state"), "w") as h:
+                h.write(live_state + "\n")
+            if create_start:
+                open(os.path.join(ctrl_dir, "start"), "w").close()
+            if restart_content is not None:
+                with open(os.path.join(ctrl_dir, "restart"), "wb") as h:
+                    h.write(restart_content)
+            driver = (
+                "set -euo pipefail\n"
+                'eval "$(awk \'/^process_start_restart_markers\\(\\)/{p=1} p{print} /^\\}$/ && p{exit}\' "$1")"\n'
+                'CONTROL_DIR="$2"\n'
+                'RUN_ID="$3"\n'
+                'attempt="$4"\n'
+                'server_pid="$5"\n'
+                "starts=0\n"
+                "start_attempt() {\n"
+                "    starts=$((starts + 1))\n"
+                "    attempt=$((attempt + 1))\n"
+                '    server_pid="9999"\n'
+                '    printf "%s\\n" "running attempt ${attempt}" > "${CONTROL_DIR}/state"\n'
+                "}\n"
+                "process_start_restart_markers\n"
+                'printf "STARTS=%s\\n" "${starts}"\n'
+            )
+            res = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    driver,
+                    "driver",
+                    serve_sh,
+                    ctrl_dir,
+                    run_id,
+                    str(attempt),
+                    server_pid,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(0, res.returncode, res.stderr)
+            match = [line for line in res.stdout.splitlines() if line.startswith("STARTS=")]
+            self.assertEqual(1, len(match), res.stdout)
+            return int(match[0].split("=", 1)[1]), ctrl_dir
+
+        # Matching conditional marker starts exactly once when idle.
+        starts, _ = run_controller_tick(
+            restart_content=b"run-783-A\n2\nstopped; allocation retained\n"
+        )
+        self.assertEqual(1, starts)
+        # Stale run_id / attempt / state / active server_pid are all ignored.
+        for kw in (
+            {"restart_content": b"run-783-OLD\n2\nstopped; allocation retained\n"},
+            {"restart_content": b"run-783-A\n1\nstopped; allocation retained\n"},
+            {
+                "restart_content": b"run-783-A\n2\nattempt 2 exited with status 1; allocation retained\n"
+            },
+            {
+                "restart_content": b"run-783-A\n2\nstopped; allocation retained\n",
+                "server_pid": "1234",
+            },
+            {"restart_content": b"--no-run-id\n2\nstopped; allocation retained\n"},
+            # Truncated / malformed non-empty markers (missing attempt, extra
+            # trailing lines, non-numeric attempt, legacy sentinel on non-zero
+            # attempt) must never degrade into an unconditional restart.
+            {"restart_content": b"run-783-A\n"},
+            {"restart_content": b"run-783-A\n\nstopped; allocation retained\n"},
+            {"restart_content": b"run-783-A\n2\nstopped; allocation retained\nextra\n"},
+            {"restart_content": b"run-783-A\nbad\nstopped; allocation retained\n"},
+            {"restart_content": b"run-783-A\n--no-attempt\nstopped; allocation retained\n"},
+            {"restart_content": b"\n\n\n"},
+            {"restart_content": b"   \n"},
+        ):
+            starts, _ = run_controller_tick(**kw)
+            self.assertEqual(0, starts, "unexpected start for %r" % (kw,))
+        # Simultaneous start + unconditional (empty) restart starts only once.
+        starts, _ = run_controller_tick(create_start=True, restart_content=b"")
+        self.assertEqual(1, starts)
+        # Simultaneous start + conditional restart starts only once.
+        starts, _ = run_controller_tick(
+            create_start=True,
+            restart_content=b"run-783-A\n2\nstopped; allocation retained\n",
+        )
+        self.assertEqual(1, starts)
+
+        # 7. Strict attempt matching (missing in-memory attempt vs numeric disk
+        # attempt, and malformed disk attempt) plus live control-dir verification
+        # before scancel when fleet JSON lags behind a restarted attempt.
+        fleet_strict = self.fleet()
+        dir_strict = os.path.join(self.tmp, "strict_run_787")
+        ctrl_strict = os.path.join(dir_strict, "control")
+        os.makedirs(ctrl_strict, exist_ok=True)
+        # Memory lacks attempt (None), disk has attempt=2 -> must defer both
+        # supervise_pending and revive_dead_backends until discovery syncs.
+        self.register(
+            self.fleet_dir,
+            "787",
+            run_dir=dir_strict,
+            end_time=clock[0] + 3600.0,
+            run_id="run-787-A",
+            state="stopped; allocation retained",
+            attempt=None,
+        )
+        fleet_strict.discover()
+        self.register(
+            self.fleet_dir,
+            "787",
+            run_dir=dir_strict,
+            end_time=clock[0] + 3600.0,
+            run_id="run-787-A",
+            state="stopped; allocation retained",
+            attempt=2,
+        )
+        fleet_strict.pending = ("787", clock[0] - 10.0)
+        strict_restarts = []
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", side_effect=lambda *a, **kw: strict_restarts.append(a)
+            ),
+            mock.patch.object(
+                sup_mod, "slurm_preemption_notice", new=mock.AsyncMock(return_value=None)
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet_strict, clock[0]))
+            fleet_strict.pending = None
+            asyncio.run(sup_mod.revive_dead_backends(fleet_strict, clock[0]))
+        self.assertEqual([], strict_restarts)
+
+        # Malformed disk attempt values ("bad" and explicit JSON null) are
+        # treated as unreadable, never as a legacy wildcard.
+        fleet_strict.discover()  # now memory has attempt=2
+        for bad_attempt in ("bad", None):
+            with open(os.path.join(self.fleet_dir, "787.json"), "w") as h:
+                json.dump(
+                    {
+                        "job_id": "787",
+                        "url": "http://127.0.0.1:8000",
+                        "run_dir": dir_strict,
+                        "run_id": "run-787-A",
+                        "attempt": bad_attempt,
+                        "state": "stopped; allocation retained",
+                        "end_time": clock[0] + 3600.0,
+                        "heartbeat": time.time(),
+                    },
+                    h,
+                )
+            fleet_strict.pending = ("787", clock[0] - 10.0)
+            with mock.patch.object(
+                sup_mod, "run_serve_sh", side_effect=lambda *a, **kw: strict_restarts.append(a)
+            ):
+                asyncio.run(sup_mod.supervise_pending(fleet_strict, clock[0]))
+        self.assertEqual([], strict_restarts)
+
+        # Fleet JSON still shows failed attempt 2, but serve.sh control dir
+        # already advanced to running attempt 3 -> failed restart must NOT scancel!
+        self.register(
+            self.fleet_dir,
+            "787",
+            run_dir=dir_strict,
+            end_time=clock[0] + 3600.0,
+            run_id="run-787-A",
+            state="stopped; allocation retained",
+            attempt=2,
+        )
+        with open(os.path.join(ctrl_strict, "run_id"), "w") as h:
+            h.write("run-787-A\n")
+        with open(os.path.join(ctrl_strict, "attempt"), "w") as h:
+            h.write("3\n")
+        with open(os.path.join(ctrl_strict, "state"), "w") as h:
+            h.write("running attempt 3\n")
+        scancel_787 = []
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "restart failed"))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_787.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet_strict, clock[0]))
+        self.assertEqual([], scancel_787)
+        # Once control dir confirms same failed attempt 2 with no server_pid, scancel runs.
+        with open(os.path.join(ctrl_strict, "attempt"), "w") as h:
+            h.write("2\n")
+        with open(os.path.join(ctrl_strict, "state"), "w") as h:
+            h.write("stopped; allocation retained\n")
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "restart failed"))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_787.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet_strict, clock[0]))
+        self.assertEqual([("scancel", "787")], scancel_787)
+        os.unlink(os.path.join(self.fleet_dir, "787.json"))
+
+    def test_retired_identity_persists_across_removal_stale_heartbeat_and_pending_awaiting(self):
+        import gateway.health as health_mod
+        import gateway.supervisor as sup_mod
+
+        now = time.time()
+        fleet = self.fleet()
+        shared_dir = "/var/runs/retired_788"
+
+        # 1. Stale heartbeat record belonging to a DIFFERENT run must neither
+        # overwrite nor drop a healthy replacement backend.
+        self.register(
+            self.fleet_dir,
+            "788",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-788-NEW",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        health_mod.apply_probe(fleet.backends["788"], "ok", fleet.args.unhealthy_after)
+        self.register(
+            self.fleet_dir,
+            "788",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-788-OLD",
+            heartbeat_age=fleet.args.stale_after + 60.0,
+        )
+        fleet.discover()
+        self.assertIn("788", fleet.backends)
+        self.assertEqual("run-788-NEW", fleet.backends["788"].run_id)
+        self.assertTrue(fleet.backends["788"].healthy)
+
+        # 2. Fleet retains retired identities across backend removal so a
+        # late/reappearing record for a previously retired run is still ignored.
+        self.register(
+            self.fleet_dir,
+            "789",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-789-A",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        self.register(
+            self.fleet_dir,
+            "789",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-789-B",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        self.assertEqual("run-789-B", fleet.backends["789"].run_id)
+        # Remove 789 from disk so discover() deletes the Backend object.
+        os.unlink(os.path.join(self.fleet_dir, "789.json"))
+        fleet.discover()
+        self.assertNotIn("789", fleet.backends)
+        # Old run-789-A reappears on disk -> still rejected by Fleet-level retired set.
+        self.register(
+            self.fleet_dir,
+            "789",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-789-A",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        self.assertNotIn("789", fleet.backends)
+        # Truly new run-789-C is accepted cleanly.
+        self.register(
+            self.fleet_dir,
+            "789",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-789-C",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        self.assertIn("789", fleet.backends)
+        self.assertEqual("run-789-C", fleet.backends["789"].run_id)
+        os.unlink(os.path.join(self.fleet_dir, "789.json"))
+
+        # 3. _registration_exists returns False when a pending awaiting_rediscovery
+        # backend would reject the stale/retired identity on disk, so supervise_pending
+        # does not stay wedged forever waiting for a registration that discover() ignores.
+        self.register(
+            self.fleet_dir,
+            "790",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-790-A",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        fleet.backends["790"].reset_health(
+            awaiting_rediscovery=True,
+            expected_identity=(shared_dir, now + 7200.0, "run-790-B"),
+        )
+        # Disk still has rejected run-790-A with fresh heartbeat.
+        self.assertFalse(sup_mod._registration_exists(fleet, "790", now))
+        fleet.pending = ("790", now - 600.0)
+        fleet.seen_running.add("790")
+        scancel_790 = []
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+            ),
+            mock.patch.object(
+                sup_mod,
+                "run_slurm_command",
+                side_effect=lambda *cmd: scancel_790.append(cmd) or (0, ""),
+            ),
+        ):
+            asyncio.run(sup_mod.supervise_pending(fleet, now))
+        self.assertEqual([("scancel", "790")], scancel_790)
+        self.assertIsNone(fleet.pending)
+        self.assertNotIn("790", fleet.backends)
+        os.unlink(os.path.join(self.fleet_dir, "790.json"))
+
+        # 4. A late/reappearing record for an already-retired predecessor must
+        # NOT reverse-invalidate the current live replacement backend.
+        self.register(
+            self.fleet_dir,
+            "791",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-791-A",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        self.register(
+            self.fleet_dir,
+            "791",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-791-B",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        health_mod.apply_probe(fleet.backends["791"], "ok", fleet.args.unhealthy_after)
+        sup_mod._invalidate_replaced_backend(
+            fleet, "791", fleet.backends["791"], shared_dir, now + 3600.0, "run-791-A"
+        )
+        self.assertFalse(fleet.backends["791"].awaiting_rediscovery)
+        self.assertTrue(fleet.backends["791"].healthy)
+        self.assertEqual("run-791-B", fleet.backends["791"].run_id)
+        os.unlink(os.path.join(self.fleet_dir, "791.json"))
+
+        # 5. _registration_exists agrees with discover() for:
+        # (a) post-barrier legacy replacement with an earlier end_time, and
+        # (b) non-default PoolView; and PoolView invalidation + _drop_awaiting_backend
+        # preserves retired identity history on the root Fleet.
+        self.register(
+            self.fleet_dir,
+            "792",
+            run_dir=shared_dir,
+            end_time=now + 7200.0,
+            run_id="",
+            heartbeat_age=0.0,
+        )
+        fleet.discover()
+        sup_mod._invalidate_replaced_backend(
+            fleet, "792", fleet.backends["792"], shared_dir, now + 3600.0, ""
+        )
+        self.register(
+            self.fleet_dir,
+            "792",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="",
+            heartbeat_age=0.0,
+        )
+        self.assertTrue(sup_mod._registration_exists(fleet, "792", now))
+        fleet.discover()
+        self.assertFalse(fleet.backends["792"].awaiting_rediscovery)
+        self.assertEqual(now + 3600.0, fleet.backends["792"].end_time)
+        os.unlink(os.path.join(self.fleet_dir, "792.json"))
+
+        extra_dir = os.path.join(os.path.dirname(self.fleet_dir), "extra_pool_793")
+        os.makedirs(extra_dir, exist_ok=True)
+        cfg_793 = os.path.join(os.path.dirname(self.fleet_dir), "fleet_793.yaml")
+        with open(cfg_793, "w") as h:
+            h.write("{}\n")
+        multi_fleet = self.fleet(
+            "--fleet-config", cfg_793, "--pool", f"extra={extra_dir},{cfg_793}"
+        )
+        extra_view = multi_fleet.view("extra")
+        self.register(
+            extra_dir,
+            "793",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-793-A",
+            heartbeat_age=0.0,
+        )
+        multi_fleet.discover()
+        sup_mod._invalidate_replaced_backend(
+            extra_view, "793", multi_fleet.backends["793"], shared_dir, now + 7200.0, "run-793-B"
+        )
+        self.register(
+            extra_dir,
+            "793",
+            run_dir=shared_dir,
+            end_time=now + 7200.0,
+            run_id="run-793-B",
+            heartbeat_age=0.0,
+        )
+        self.assertTrue(sup_mod._registration_exists(extra_view, "793", now))
+        # Dropping the awaiting placeholder via PoolView retains run-793-A in
+        # the root Fleet's retired_identities so reappearing run-793-A is rejected.
+        sup_mod._drop_awaiting_backend(extra_view, "793")
+        self.assertNotIn("793", multi_fleet.backends)
+        self.register(
+            extra_dir,
+            "793",
+            run_dir=shared_dir,
+            end_time=now + 3600.0,
+            run_id="run-793-A",
+            heartbeat_age=0.0,
+        )
+        multi_fleet.discover()
+        self.assertNotIn("793", multi_fleet.backends)
 
     def test_standby_gateway_syncs_mid_handover_quit_and_rollback(self):
         import gateway.supervisor as sup_mod
@@ -7959,3 +9128,501 @@ class ReviewHardeningTests(PoolFixture):
             gateway.run_serve_sh = saved
         self.assertEqual(1, len(quit_targets))
         self.assertIn("720", quit_targets[0][1])
+
+    def test_round3_cancel_fence_stale_retire_and_serve_sh_hardening(self):
+        """Regression tests for Round 3 review fixes (P1-1..P1-3, P2-1..P2-4)."""
+        import fcntl
+        import subprocess
+        from unittest import mock
+
+        import gateway.supervisor as sup_mod
+
+        now = time.time()
+
+        # P1-1: Cross-run_dir replacement right before _acquire_cancel_fence must
+        # NOT scancel the replacement run B.
+        f1 = self.fleet()
+        old_dir = os.path.join(self.tmp, "r3_old")
+        new_dir = os.path.join(self.tmp, "r3_new")
+        os.makedirs(os.path.join(old_dir, "control"), exist_ok=True)
+        os.makedirs(os.path.join(new_dir, "control"), exist_ok=True)
+        failed_state = "stopped; allocation retained"
+        for fname, val in [("run_id", "run-A"), ("attempt", "1"), ("state", failed_state)]:
+            with open(os.path.join(old_dir, "control", fname), "w") as handle:
+                handle.write(f"{val}\n")
+        self.register(
+            self.fleet_dir,
+            "810",
+            run_dir=old_dir,
+            run_id="run-A",
+            state=failed_state,
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f1.discover()
+        f1.pending = ("810", now - 60.0)
+        real_acquire = sup_mod._acquire_cancel_fence
+
+        def swap_before_fence(*args, **kwargs):
+            self.register(
+                self.fleet_dir,
+                "810",
+                run_dir=new_dir,
+                run_id="run-B",
+                state="running attempt 1",
+                attempt=1,
+                heartbeat_age=0.0,
+            )
+            return real_acquire(*args, **kwargs)
+
+        with (
+            mock.patch.object(sup_mod, "_acquire_cancel_fence", side_effect=swap_before_fence),
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "failed"))
+            ),
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_scancel,
+        ):
+            asyncio.run(sup_mod.supervise_pending(f1, now))
+        self.assertEqual(0, mock_scancel.await_count)
+        self.assertIsNotNone(f1.pending)
+
+        # P1-2: A stale retired predecessor record on disk must NOT keep an
+        # expired, unhealthy replacement backend pinned in fleet.backends forever.
+        f2 = self.fleet()
+        self.register(
+            self.fleet_dir,
+            "811",
+            run_dir=old_dir,
+            run_id="run-A",
+            state="running attempt 1",
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f2.discover()
+        self.register(
+            self.fleet_dir,
+            "811",
+            run_dir=new_dir,
+            run_id="run-B",
+            state="running attempt 1",
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f2.discover()
+        self.assertEqual("run-B", f2.backends["811"].run_id)
+        f2.backends["811"].healthy = False
+        f2.backends["811"].heartbeat = now - 999.0
+        f2.pending = ("811", now - 999.0)
+        # Re-write retired run-A on disk; discover() must drop expired unhealthy B.
+        self.register(
+            self.fleet_dir,
+            "811",
+            run_dir=old_dir,
+            run_id="run-A",
+            state="running attempt 1",
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f2.discover()
+        self.assertNotIn("811", f2.backends)
+        with mock.patch.object(
+            sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+        ) as mock_status:
+            asyncio.run(sup_mod.supervise_pending(f2, now))
+        self.assertEqual(1, mock_status.await_count)
+        self.assertIsNone(f2.pending)
+
+        # P1-3 & P2-1: serve.sh start_attempt must fail closed when flock fails,
+        # and process_start_restart_markers must reject a 4th line with no trailing newline.
+        serve_sh = os.path.abspath(
+            os.path.join(
+                os.path.dirname(__file__),
+                "..",
+                "..",
+                "..",
+                "..",
+                "examples",
+                "serve",
+                "large_scale_serving",
+                "slurm",
+                "serve.sh",
+            )
+        )
+        run_dir_sh = os.path.join(self.tmp, "r3_serve_sh")
+        ctrl_sh = os.path.join(run_dir_sh, "control")
+        os.makedirs(ctrl_sh, exist_ok=True)
+        fake_bin = os.path.join(self.tmp, "r3_fake_bin")
+        os.makedirs(fake_bin, exist_ok=True)
+        flock_called = os.path.join(self.tmp, "r3_flock_called")
+        fake_flock = os.path.join(fake_bin, "flock")
+        with open(fake_flock, "w") as handle:
+            handle.write(f"#!/usr/bin/env bash\ntouch {flock_called!r}\nexit 1\n")
+        os.chmod(fake_flock, 0o755)
+        launched_flag = os.path.join(self.tmp, "r3_launched")
+        fake_script = os.path.join(self.tmp, "r3_fake_serve.sh")
+        with open(fake_script, "w") as handle:
+            handle.write(f"#!/usr/bin/env bash\ntouch {launched_flag!r}\n")
+        os.chmod(fake_script, 0o755)
+        cfg_server = os.path.join(self.tmp, "r3_server.yaml")
+        with open(cfg_server, "w") as handle:
+            handle.write("model: test\n")
+
+        p13_cmd = (
+            f"set -euo pipefail; "
+            f'eval "$(sed -n \'/^start_attempt()/,/^}}/p\' "{serve_sh}")"; '
+            f'RUN_DIR="{run_dir_sh}"; CONTROL_DIR="{ctrl_sh}"; '
+            f'SCRIPT_PATH="{fake_script}"; ARG_YAML="/dev/null"; '
+            f'CFG_DISAGG="0"; CFG_SERVER_CONFIG="{cfg_server}"; '
+            f'CFG_REPO_DIR="{run_dir_sh}"; CFG_MODEL_PATH="{run_dir_sh}"; '
+            f"attempt=0; server_pid=''; "
+            f"stop_server() {{ :; }}; provenance() {{ :; }}; write_fleet() {{ :; }}; "
+            f'PATH="{fake_bin}:$PATH" start_attempt'
+        )
+        res_p13 = subprocess.run(["bash", "-c", p13_cmd], capture_output=True, text=True)
+        self.assertNotEqual(0, res_p13.returncode)
+        self.assertTrue(os.path.exists(flock_called))
+        self.assertFalse(os.path.exists(launched_flag))
+        self.assertFalse(os.path.exists(os.path.join(ctrl_sh, "attempt")))
+
+        # P2-1: 4th line without trailing newline must be rejected.
+        ctrl_m = os.path.join(self.tmp, "r3_marker_ctrl")
+        os.makedirs(ctrl_m, exist_ok=True)
+        with open(os.path.join(ctrl_m, "run_id"), "w") as handle:
+            handle.write("run-A\n")
+        with open(os.path.join(ctrl_m, "attempt"), "w") as handle:
+            handle.write("2\n")
+        with open(os.path.join(ctrl_m, "state"), "w") as handle:
+            handle.write("stopped; allocation retained\n")
+        with open(os.path.join(ctrl_m, "restart"), "w") as handle:
+            handle.write("run-A\n2\nstopped; allocation retained\njunk")
+        p21_cmd = (
+            f"set -euo pipefail; "
+            f'eval "$(sed -n \'/^process_start_restart_markers()/,/^}}/p\' "{serve_sh}")"; '
+            f'CONTROL_DIR="{ctrl_m}"; RUN_ID="run-A"; '
+            f"start_attempt() {{ echo STARTED; }}; "
+            f"process_start_restart_markers"
+        )
+        res_p21 = subprocess.run(["bash", "-c", p21_cmd], capture_output=True, text=True)
+        self.assertEqual(0, res_p21.returncode, res_p21.stderr)
+        self.assertNotIn("STARTED", res_p21.stdout)
+
+        # P2-2: Coroutine cancellation while _acquire_cancel_fence is running in
+        # a worker thread must NOT leak .quit.lock or .json.lock.
+        f3 = self.fleet()
+        d3 = os.path.join(self.tmp, "r3_cancel_coro")
+        c3 = os.path.join(d3, "control")
+        os.makedirs(c3, exist_ok=True)
+        for fname, val in [("run_id", "run-C"), ("attempt", "1"), ("state", failed_state)]:
+            with open(os.path.join(c3, fname), "w") as handle:
+                handle.write(f"{val}\n")
+        self.register(
+            self.fleet_dir,
+            "812",
+            run_dir=d3,
+            run_id="run-C",
+            state=failed_state,
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f3.discover()
+        f3.pending = ("812", now - 60.0)
+        entered = threading.Event()
+        release_worker = threading.Event()
+
+        def slow_acquire(*args, **kwargs):
+            # Acquire real locks BEFORE waiting so cancellation + event-loop close
+            # occur while the worker thread still holds the fence.
+            res = real_acquire(*args, **kwargs)
+            self.assertIsNotNone(res)
+            entered.set()
+            release_worker.wait(timeout=5.0)
+            return res
+
+        async def run_and_cancel():
+            with (
+                mock.patch.object(sup_mod, "_acquire_cancel_fence", side_effect=slow_acquire),
+                mock.patch.object(
+                    sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "failed"))
+                ),
+                mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ),
+            ):
+                task = asyncio.create_task(sup_mod.supervise_pending(f3, now))
+                deadline = time.monotonic() + 5.0
+                while not entered.is_set() and time.monotonic() < deadline:
+                    await asyncio.sleep(0.005)
+                self.assertTrue(entered.is_set())
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        # Explicitly close the event loop BEFORE releasing the worker thread
+        # (unlike asyncio.run(), loop.close() does NOT wait for default executor).
+        loop = asyncio.new_event_loop()
+        try:
+            loop.run_until_complete(run_and_cancel())
+        finally:
+            loop.close()
+        release_worker.set()
+        # Wait for worker thread to release both locks via handoff_lock.
+        deadline = time.monotonic() + 5.0
+        for lock_file in (
+            os.path.join(c3, ".quit.lock"),
+            os.path.join(self.fleet_dir, "812.json.lock"),
+        ):
+            acquired = False
+            while time.monotonic() < deadline:
+                fd = os.open(lock_file, os.O_CREAT | os.O_RDWR, 0o600)
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    time.sleep(0.01)
+                finally:
+                    os.close(fd)
+            self.assertTrue(acquired, f"lock leaked: {lock_file}")
+
+        # P2-3 & P2-4: os.replace failure when writing fenced quit keeps pending
+        # for retry without calling restart again; once quit succeeds and backend
+        # disappears + Slurm reports GONE, _prune_stopped_quitting cleans cancelled_runs.
+        f4 = self.fleet()
+        d4 = os.path.join(self.tmp, "r3_quit_retry")
+        c4 = os.path.join(d4, "control")
+        os.makedirs(c4, exist_ok=True)
+        for fname, val in [("run_id", "run-D"), ("attempt", "1"), ("state", failed_state)]:
+            with open(os.path.join(c4, fname), "w") as handle:
+                handle.write(f"{val}\n")
+        self.register(
+            self.fleet_dir,
+            "813",
+            run_dir=d4,
+            run_id="run-D",
+            state=failed_state,
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f4.discover()
+        f4.pending = ("813", now - 60.0)
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "failed"))
+            ) as mock_restart,
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_scancel4,
+            mock.patch.object(sup_mod.os, "replace", side_effect=OSError("EIO")),
+        ):
+            asyncio.run(sup_mod.supervise_pending(f4, now))
+        self.assertEqual(1, mock_restart.await_count)
+        self.assertEqual(1, mock_scancel4.await_count)
+        self.assertIn("813", f4.cancelled_runs)
+        self.assertIsNotNone(f4.pending)
+        self.assertFalse(os.path.exists(os.path.join(c4, "quit")))
+
+        # Next tick retries fenced quit WITHOUT calling restart or scancel again.
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(1, "failed"))
+            ) as mock_restart2,
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_scancel4b,
+        ):
+            asyncio.run(sup_mod.supervise_pending(f4, now))
+        self.assertEqual(0, mock_restart2.await_count)
+        self.assertEqual(0, mock_scancel4b.await_count)
+        self.assertIsNone(f4.pending)
+        self.assertTrue(os.path.exists(os.path.join(c4, "quit")))
+        with open(os.path.join(c4, "quit")) as handle:
+            self.assertEqual("run-D", handle.read().strip())
+
+        # Backend disappears; _prune_stopped_quitting sees Slurm GONE and clears cancelled_runs.
+        os.unlink(os.path.join(self.fleet_dir, "813.json"))
+        f4.discover()
+        self.assertNotIn("813", f4.backends)
+        self.assertIn("813", f4.cancelled_runs)
+        with mock.patch.object(
+            sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("GONE", ""))
+        ):
+            asyncio.run(sup_mod._prune_stopped_quitting(f4, now))
+        self.assertNotIn("813", f4.cancelled_runs)
+
+        # Round 4 P1: Unregistered scancel path acquires <reg_path>.lock; if
+        # a writer currently holds it (publishing registration), scancel defers.
+        f5 = self.fleet()
+        f5.pending = ("814", now - 999.0)
+        f5.seen_running.add("814")
+        lock_814 = os.open(
+            os.path.join(self.fleet_dir, "814.json.lock"), os.O_CREAT | os.O_RDWR, 0o600
+        )
+        try:
+            fcntl.flock(lock_814, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with (
+                mock.patch.object(
+                    sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+                ),
+                mock.patch.object(
+                    sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+                ) as mock_scancel5,
+            ):
+                asyncio.run(sup_mod.supervise_pending(f5, now))
+            self.assertEqual(0, mock_scancel5.await_count)
+            self.assertEqual(("814", now - 999.0), f5.pending)
+        finally:
+            fcntl.flock(lock_814, fcntl.LOCK_UN)
+            os.close(lock_814)
+
+        # Round 4 P2: Even if discovery temporarily removed backend after a
+        # failed quit write, next supervise_pending still retries fenced quit
+        # instead of calling scancel again.
+        f6 = self.fleet()
+        d6 = os.path.join(self.tmp, "r4_absent_retry")
+        c6 = os.path.join(d6, "control")
+        os.makedirs(c6, exist_ok=True)
+        with open(os.path.join(c6, "run_id"), "w") as handle:
+            handle.write("run-E\n")
+        f6.pending = ("815", now - 999.0)
+        f6.seen_running.add("815")
+        f6.cancelled_runs["815"] = (d6, now + 3600.0, "run-E")
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+            ),
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_scancel6,
+        ):
+            asyncio.run(sup_mod.supervise_pending(f6, now))
+        self.assertEqual(0, mock_scancel6.await_count)
+        self.assertIsNone(f6.pending)
+        self.assertTrue(os.path.exists(os.path.join(c6, "quit")))
+
+        # Round 4 P2: recover_lost_backends must NOT pop a newer cancelled_runs
+        # entry whose identity changed while slurm_job_status was awaiting.
+        f7 = self.fleet("--fleet-config", self.glm_config)
+        f7.args.recover_limit = 1
+        f7.lost["816"] = ("/old", 0.0)
+        f7.cancelled_runs["816"] = ("/old", 1.0, "run-old")
+        f7.recovered["816"] = (2, 0.0)
+
+        async def swap_cancelled_during_status(jid):
+            f7.cancelled_runs[jid] = ("/new", 2.0, "run-new")
+            return ("GONE", "")
+
+        with mock.patch.object(
+            sup_mod, "slurm_job_status", side_effect=swap_cancelled_during_status
+        ):
+            asyncio.run(sup_mod.recover_lost_backends(f7, now))
+        self.assertEqual(("/new", 2.0, "run-new"), f7.cancelled_runs.get("816"))
+
+        # Round 5 P1: Missing registration directory fails closed (defers scancel).
+        f8 = self.fleet()
+        missing_dir = os.path.join(self.tmp, "r5_missing_fleet_dir")
+        f8.args.fleet_dir = missing_dir
+        f8.pending = ("817", now - 999.0)
+        f8.seen_running.add("817")
+        with (
+            mock.patch.object(
+                sup_mod, "slurm_job_status", new=mock.AsyncMock(return_value=("RUNNING", ""))
+            ),
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_scancel8,
+        ):
+            asyncio.run(sup_mod.supervise_pending(f8, now))
+        self.assertEqual(0, mock_scancel8.await_count)
+        self.assertEqual(("817", now - 999.0), f8.pending)
+
+        # Round 5 P2: If replacement run arrives while _retry_fenced_cancel_quit
+        # is in flight, supervise_pending must NOT clear the replacement's pending.
+        f9 = self.fleet()
+        d9_old = os.path.join(self.tmp, "r5_old")
+        d9_new = os.path.join(self.tmp, "r5_new")
+        os.makedirs(os.path.join(d9_old, "control"), exist_ok=True)
+        os.makedirs(os.path.join(d9_new, "control"), exist_ok=True)
+        f9.pending = ("818", now - 60.0)
+        f9.cancelled_runs["818"] = (d9_old, now + 3600.0, "run-old")
+
+        def replace_during_quit_retry(rdir, rid):
+            self.register(
+                self.fleet_dir,
+                "818",
+                run_dir=d9_new,
+                run_id="run-new",
+                state="running attempt 1",
+                attempt=1,
+                heartbeat_age=0.0,
+            )
+            f9.discover()
+            return True
+
+        with mock.patch.object(
+            sup_mod, "_retry_fenced_cancel_quit", side_effect=replace_during_quit_retry
+        ):
+            asyncio.run(sup_mod.supervise_pending(f9, now))
+        self.assertEqual(("818", now - 60.0), f9.pending)
+        self.assertEqual("run-new", f9.backends["818"].run_id)
+
+        # Round 6 coverage: Replacement arriving during the second await
+        # (slurm_job_status when _retry_fenced_cancel_quit returns False) must
+        # also NOT clear the replacement's pending.
+        f9b = self.fleet()
+        f9b.pending = ("819", now - 60.0)
+        f9b.cancelled_runs["819"] = (d9_old, now + 3600.0, "run-old")
+
+        async def replace_during_status(jid):
+            f9b.cancelled_runs[jid] = (d9_new, now + 3600.0, "run-new")
+            return ("GONE", "")
+
+        with (
+            mock.patch.object(sup_mod, "_retry_fenced_cancel_quit", return_value=False),
+            mock.patch.object(sup_mod, "slurm_job_status", side_effect=replace_during_status),
+        ):
+            asyncio.run(sup_mod.supervise_pending(f9b, now))
+        self.assertEqual(("819", now - 60.0), f9b.pending)
+        self.assertEqual((d9_new, now + 3600.0, "run-new"), f9b.cancelled_runs.get("819"))
+
+        # Round 6/7 P2: Non-ASCII Unicode digit attempt ("²") and overly long
+        # ASCII digit strings (> Python int_max_str_digits) must return None
+        # from _parse_attempt and never raise ValueError into supervisor sweeps.
+        self.assertIsNone(sup_mod._parse_attempt("²"))
+        self.assertIsNone(sup_mod._parse_attempt("١"))
+        self.assertIsNone(sup_mod._parse_attempt("1" * 5000))
+        f10 = self.fleet()
+        self.register(
+            self.fleet_dir,
+            "820",
+            run_dir="/run/820",
+            run_id="run-820",
+            state=failed_state,
+            attempt=1,
+            heartbeat_age=0.0,
+        )
+        f10.discover()
+        # Overwrite on disk with non-ASCII digit attempt; supervise must not crash.
+        self.register(
+            self.fleet_dir,
+            "820",
+            run_dir="/run/820",
+            run_id="run-820",
+            state=failed_state,
+            attempt="²",
+            heartbeat_age=0.0,
+        )
+        f10.pending = ("820", now - 60.0)
+        with (
+            mock.patch.object(
+                sup_mod, "run_serve_sh", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_restart10,
+            mock.patch.object(
+                sup_mod, "run_slurm_command", new=mock.AsyncMock(return_value=(0, ""))
+            ) as mock_scancel10,
+        ):
+            asyncio.run(sup_mod.supervise_pending(f10, now))
+        self.assertEqual(0, mock_restart10.await_count)
+        self.assertEqual(0, mock_scancel10.await_count)
