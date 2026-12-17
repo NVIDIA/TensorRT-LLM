@@ -447,6 +447,12 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
         """The convolution windows live in a `KVCacheManagerV2` subclass."""
         return True
 
+    @classmethod
+    def get_preferred_transceiver_runtime(cls, pretrained_config: Any = None) -> str:
+        """Only the Python transceiver moves the convolution windows with the KV pages; a
+        deployment that leaves `transceiver_runtime` at `auto` adopts it."""
+        return "PYTHON"
+
     def register_cuda_graph_pre_replay_hooks(self, runner: CUDAGraphRunner) -> None:
         """Stage every replayed decode step's slots and page tables (`stage_step`): a replay runs
         no Python, and the captured forward reads them from the KV cache manager's step buffers.

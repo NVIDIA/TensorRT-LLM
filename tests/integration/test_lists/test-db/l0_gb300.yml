@@ -45,6 +45,8 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_prebuild.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/test_modeling_v2_m3_rank_agreement.py
   - unittest/disaggregated/test_mistral_large4_kv_transfer.py
+  # Inkling 2: a TP4 handoff of the short-convolution windows through a NIXL loopback (one GPU).
+  - unittest/_torch/modeling_v2/models/inkling2/inkling_2_small_nvfp4__sm_103__tep4/test_disagg_transfer.py
   - unittest/_torch/moe/test_nvshmem_ibgda_device_enum.py
   # ------------- PyTorch tests ---------------
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_fp8__sm_10x__default/test_vision.py::test_qwen4_exp_grouped_tower_matches_independent_items
