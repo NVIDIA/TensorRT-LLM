@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The host-side planning of the sm_103 DEP ModelCore's sparse attention, CPU only: the Q8KV4 decode indexer's
-cost-aware page partition and the decode producer's cache-layout check."""
+cost-aware page partition, the decode producer's cache-layout check and the Q8KV4 decode's layout gate."""
 
 import math
 
@@ -14,6 +14,7 @@ try:
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_103__dep.attention import (  # noqa: E501
         cost_partition,
         producer,
+        q8kv4_decode,
     )
 except NoTarget as exc:
     pytest.skip(str(exc), allow_module_level=True)
@@ -89,3 +90,57 @@ def test_producer_takes_only_the_nvfp4_pools():
     fp8_index = torch.empty((6, 1, 128, 128), dtype=torch.uint8)
     assert producer.cache_layout_decline_reason(kv_data, kv_scale, fp8_index, 4) is not None
     assert producer.cache_layout_decline_reason(kv_data, kv_scale, index_k[:5], 4) is not None
+
+
+def _decode_operands(pages=4, kv_heads=4, total_q=3, q_heads=64):
+    """CPU operands laid out as the served pool and the attention module hand them to the Q8KV4 decode."""
+    q = torch.empty(total_q, q_heads, 128, dtype=torch.uint8)
+    output = torch.empty(total_q, q_heads, 128, dtype=torch.bfloat16)
+    k = torch.empty(pages, kv_heads, 128, 64, dtype=torch.uint8)
+    v = torch.empty_like(k)
+    k_scale = torch.empty(pages, kv_heads, 128, 8, dtype=torch.uint8)
+    v_scale = torch.empty_like(k_scale)
+    return q, output, k, v, k_scale, v_scale
+
+
+def _offset(t, nbytes):
+    """A view of `t`'s shape and strides that starts `nbytes` into a larger allocation."""
+    base = torch.empty(t.numel() * t.element_size() + 64, dtype=torch.uint8)
+    pad = (-base.data_ptr()) % 64 + nbytes
+    return base[pad : pad + t.numel() * t.element_size()].view(t.dtype).view(t.shape)
+
+
+@pytest.mark.parametrize("output_mode", ["bf16", "mxfp8"])
+def test_decode_layout_gate_accepts_the_served_layout(output_mode):
+    operands = [_offset(t, 0) for t in _decode_operands()]
+    assert q8kv4_decode._layout_supported(*operands, output_mode)
+
+
+@pytest.mark.parametrize("operand", ["q", "output", "k", "k_scale"])
+def test_decode_layout_gate_declines_misaligned_operands(operand):
+    names = ["q", "output", "k", "v", "k_scale", "v_scale"]
+    operands = [_offset(t, 0) for t in _decode_operands()]
+    index = names.index(operand)
+    operands[index] = _offset(operands[index], 8 if operand != "output" else 2)
+    if operand == "k":
+        operands[names.index("v")] = _offset(operands[names.index("v")], 8)
+    assert not q8kv4_decode._layout_supported(*operands, "bf16")
+
+
+def test_decode_layout_gate_ignores_the_unwritten_mxfp8_output():
+    operands = [_offset(t, 0) for t in _decode_operands()]
+    operands[1] = _offset(operands[1], 2)
+    assert q8kv4_decode._layout_supported(*operands, "mxfp8")
+
+
+def test_decode_layout_gate_declines_unpacked_or_mismatched_pages():
+    q, output, k, v, k_scale, v_scale = [_offset(t, 0) for t in _decode_operands()]
+    # V pages strided differently from K.
+    wide = torch.empty(4, 4, 128, 128, dtype=torch.uint8)[..., :64]
+    assert not q8kv4_decode._layout_supported(q, output, k, wide, k_scale, v_scale, "bf16")
+    # K/V pages whose channels are not contiguous.
+    strided = torch.empty(4, 4, 128, 128, dtype=torch.uint8)[..., ::2]
+    assert not q8kv4_decode._layout_supported(q, output, strided, strided, k_scale, v_scale, "bf16")
+    # Scale pages not packed below the page dimension.
+    gapped = torch.empty(4, 4, 128, 16, dtype=torch.uint8)[..., :8]
+    assert not q8kv4_decode._layout_supported(q, output, k, v, gapped, gapped, "bf16")

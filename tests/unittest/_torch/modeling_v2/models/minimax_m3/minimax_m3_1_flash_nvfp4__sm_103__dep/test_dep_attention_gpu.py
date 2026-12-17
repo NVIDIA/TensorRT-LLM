@@ -8,7 +8,8 @@
   workers.
 * The select (`select.select_token_major`) writes each (row, head)'s forced-tail top-16, sorted ascending with -1
   last, token-major, on both launch paths (rows of at most 257 columns and wider rows), with short rows padded with -1
-  and a long row's top score at column 8192.
+  and a long row's top score at column 8192; and on a cutoff tie after its 16-bit score quantization, where the lower
+  id wins even though a higher FP32 score sits just past it.
 """
 
 import pytest
@@ -135,3 +136,22 @@ def test_select_token_major_ids(columns):
     assert head_major == expected
     if columns > 8192:
         assert 8192 in head_major[2] and 8192 in head_major[rows]
+
+
+@needs_sm103
+@pytest.mark.parametrize("columns", [200, 8200], ids=["warp_path", "block_path"])
+def test_select_token_major_quantized_tie(columns):
+    # Row range [0, 65534] quantizes with unit scale: ids 14 (1.0) and 15 (1.1) both rank as 2, so the lower id takes
+    # the last ranked slot; an FP32 ranking would take id 15. Id 19 is the forced tail.
+    heads, rows, n = 2, 1, 20
+    row = torch.zeros(n)
+    row[:14] = torch.tensor([65534.0 - 1000.0 * i for i in range(14)])
+    row[14], row[15] = 1.0, 1.1
+    scores = torch.full((heads, rows, columns), float("nan"), device="cuda")
+    scores[..., :n] = row.cuda()
+    row_n = torch.full((heads, rows), n, dtype=torch.int32, device="cuda")
+    out = torch.full((rows, heads, 16), -9, dtype=torch.int32, device="cuda")
+    select.select_token_major(scores, row_n, out, rows=rows, heads=heads)
+    torch.cuda.synchronize()
+    expected = list(range(15)) + [n - 1]
+    assert out.permute(1, 0, 2).reshape(heads * rows, 16).tolist() == [expected] * heads

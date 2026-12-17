@@ -171,6 +171,61 @@ def _device_supported(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device) in _SUPPORTED_CAPABILITIES
 
 
+# The wrapper's address and stride contract: Q and the BF16 output 16-byte aligned, K/V pages channel-contiguous with
+# 32-byte aligned addresses and byte strides, scale pages packed below the page dimension with 16-byte aligned
+# addresses and page strides, and K and V laid out alike.
+_DATA_ALIGNMENT = 16
+_CACHE_ALIGNMENT = 32
+
+
+def _cache_layout_supported(t: torch.Tensor) -> bool:
+    if t.stride(-1) != 1 or t.data_ptr() % _CACHE_ALIGNMENT:
+        return False
+    return all(
+        size == 1 or (stride > 0 and stride * t.element_size() % _CACHE_ALIGNMENT == 0)
+        for size, stride in zip(t.shape[:-1], t.stride()[:-1])
+    )
+
+
+def _scale_layout_supported(t: torch.Tensor) -> bool:
+    if t.dim() < 2 or t.data_ptr() % _DATA_ALIGNMENT:
+        return False
+    packed = 1
+    for size, stride in zip(reversed(t.shape[1:]), reversed(t.stride()[1:])):
+        if size != 1 and stride != packed:
+            return False
+        packed *= size
+    return t.stride(0) >= packed and t.stride(0) * t.element_size() % _DATA_ALIGNMENT == 0
+
+
+def _layout_supported(
+    q: torch.Tensor,
+    output: torch.Tensor,
+    k_paged: torch.Tensor,
+    v_paged: torch.Tensor,
+    k_block_scale: torch.Tensor,
+    v_block_scale: torch.Tensor,
+    output_mode: str,
+) -> bool:
+    """Whether the operands meet the wrapper's address and stride contract, so it runs rather than raises."""
+    if q.data_ptr() % _DATA_ALIGNMENT:
+        return False
+    if output_mode == "bf16" and output.data_ptr() % _DATA_ALIGNMENT:
+        return False
+    if tuple(v_paged.shape) != tuple(k_paged.shape) or v_paged.stride() != k_paged.stride():
+        return False
+    if v_block_scale.stride() != k_block_scale.stride():
+        return False
+    if any(t.device != q.device for t in (output, k_paged, v_paged, k_block_scale, v_block_scale)):
+        return False
+    return (
+        _cache_layout_supported(k_paged)
+        and _cache_layout_supported(v_paged)
+        and _scale_layout_supported(k_block_scale)
+        and _scale_layout_supported(v_block_scale)
+    )
+
+
 def try_decode(
     q: torch.Tensor,
     k_paged: torch.Tensor,
@@ -316,6 +371,9 @@ def _decode(
         or block_table.dtype != torch.int32
         or seq_lens.dtype != torch.int32
         or total_q != int(block_table.shape[0]) * int(decode_query_len)
+        or not _layout_supported(
+            q, output, k_paged, v_paged, k_block_scale, v_block_scale, output_mode
+        )
     ):
         return None
     unit_k = _unit_scale(k_global_scale, plan_cache)
