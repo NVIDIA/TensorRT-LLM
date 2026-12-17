@@ -332,7 +332,7 @@ def test_local_cache_scopes_under_uid_for_sticky_base(
 
 
 def test_local_cache_refuses_untrusted_or_noexec_base_and_falls_back(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
     shared_root = tmp_path / "shared"
     monkeypatch.setenv(_bootstrap._UNIFIED_CACHE_ROOT_ENV, str(shared_root))
@@ -344,7 +344,7 @@ def test_local_cache_refuses_untrusted_or_noexec_base_and_falls_back(
         _bootstrap._setup_unified_cache()
         assert os.environ["TRITON_CACHE_DIR"] == str(shared_root / "triton")
         assert os.environ["TORCHINDUCTOR_CACHE_DIR"] == str(shared_root / "inductor")
-        assert "[local-cache] WARNING:" in capsys.readouterr().err
+        assert "[local-cache] WARNING:" in capfd.readouterr().err
 
     # Group-writable non-sticky base.
     group_writable = tmp_path / "group_writable"
