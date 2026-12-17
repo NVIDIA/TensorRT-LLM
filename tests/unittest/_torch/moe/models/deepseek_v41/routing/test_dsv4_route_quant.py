@@ -77,8 +77,10 @@ def _assert_equal(actual, expected):
         (768, True, True, True, False),
         (768, False, True, True, False),
         (1024, True, False, False, False),
-        (1280, True, False, False, True),
+        (1280, True, False, False, False),
         (1280, True, True, True, False),
+        (1280, False, True, True, False),
+        (1281, True, False, False, True),
         (1536, False, True, True, True),
     ],
 )
@@ -109,7 +111,8 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     bias[::64] = 20
     x[0].zero_()
     x[3, :32], x[4, :16] = 2.0**-130, float("nan")
-    gate = torch.randn_like(x[:NUM_EXPERTS])
+    generator = torch.Generator(device=x.device).manual_seed(19)
+    gate = torch.randn(NUM_EXPERTS, HIDDEN, device=x.device, dtype=x.dtype, generator=generator)
     bucket = num_tokens + 33
     mx_scale_bytes = ((num_tokens + 127) // 128) * 128 * HIDDEN // 32
     word = torch.tensor([(num_tokens << 16) | (num_tokens - 1)], device=x.device, dtype=torch.int32)
@@ -193,10 +196,10 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
         )
         assert not native_calls
 
-    if num_tokens == 1280 and not with_mx:
+    if num_tokens == 1281:
         # Isolate the split guard from the row guard. Only the last two partials carry logits.
         parts = torch.zeros((4, *logits.shape), device=x.device, dtype=torch.float32)
-        parts[2:].normal_()
+        parts[2:].normal_(generator=generator)
         four = RouterLogitPartials(parts)
         native_calls.clear()
         _assert_equal(run(True, four), run(False, parts[2] + parts[3]))
