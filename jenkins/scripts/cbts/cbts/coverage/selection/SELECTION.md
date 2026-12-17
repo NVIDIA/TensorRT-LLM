@@ -121,6 +121,19 @@ This protects GPU stages that package sanity and CPU tests cannot exercise.
 Mixed edits can add new functions to a literal export list or add private fields with constant defaults and simple annotations.
 They retain runtime hits and package sanity.
 
+For mixed runtime and definition changes, Tier 2 can also verify these changes across the PR.
+
+- Move unchanged classes and constants to a new module. The original module must re-export them with a matching literal `__all__`.
+- Append fields with built-in annotations and constant defaults to an existing standard dataclass.
+- Add the standard CuTe `set_name_prefix` call to a local kernel method. The class name and both profiler flags must match.
+
+The selector records these files and their reasons in `expanded_import_files`.
+It keeps whole-file hits for each source and its direct production importers.
+It keeps tests that import those modules and follows helper imports and literal script names to their tests.
+It also keeps all CPU tests and package sanity.
+Each source needs coverage from the file or a direct importer. A new module can use its original forwarding module.
+Unknown import effects, global pytest hooks, and test helpers without a selectable test path still require a full run.
+
 The selector compares every function declaration in both images, including repeated names.
 Signature, decorator, and body changes retain runtime hits. Moving code between methods keeps tests for both methods.
 For supported bindings, the selector combines import targets, local consumers, and registered unit and integration tests.
