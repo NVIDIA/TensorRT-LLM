@@ -43,8 +43,9 @@ server the client talked to. Client-facing servers never skip requests based on 
 
 Only requests that carry a body are recorded: a `POST`, `PUT` or `PATCH` whose body is not
 empty. `GET` routes (health, metrics, the model list), internal cluster-storage `/set`
-writes, and body-less `POST`s (the disaggregated router's `/kv_cache_events` polls,
-`/start_profile`, `/steady_clock_offset`) leave no trace. In a multi-frontend deployment
+writes, internal disaggregated worker hops (including `/steady_clock_offset` syncs), and
+body-less `POST`s (the disaggregated router's `/kv_cache_events` polls, `/start_profile`)
+leave no trace. In a multi-frontend deployment
 with the trace on in every frontend process, a request an attached frontend forwards to
 the launcher (`/v1/messages/batches`) is recorded by both processes; the two request lines
 share a `body_sha256`.

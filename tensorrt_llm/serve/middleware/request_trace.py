@@ -427,31 +427,61 @@ def _parse_finite_float(token: str) -> float:
     return value
 
 
+_MAX_JSON_DEPTH = 256
+
+
+def _exceeds_json_depth(value: Any, max_depth: int = _MAX_JSON_DEPTH) -> bool:
+    """Iterative check that container nesting does not exceed ``max_depth``."""
+    if not isinstance(value, (list, dict)):
+        return False
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        values = current.values() if isinstance(current, dict) else current
+        next_depth = depth + 1
+        for item in values:
+            if isinstance(item, (list, dict)):
+                stack.append((item, next_depth))
+    return False
+
+
 def _parse_json_strict(raw: bytes | str) -> Any:
-    return json.loads(
+    parsed = json.loads(
         raw,
         parse_constant=_reject_json_constant,
         parse_float=_parse_finite_float,
     )
+    if _exceeds_json_depth(parsed):
+        raise RecursionError("JSON nesting depth exceeds limit")
+    return parsed
 
 
-def _is_json_serializable(value: Any) -> bool:
-    """Iterative check that a decoded msgpack value fits strict JSON (``allow_nan=False``)."""
-    stack = [value]
+def _is_json_serializable(value: Any, *, max_depth: int = _MAX_JSON_DEPTH) -> bool:
+    """Iterative check that a decoded msgpack value fits strict JSON within ``max_depth``."""
+    stack: list[tuple[Any, int]] = [(value, 0)]
     while stack:
-        current = stack.pop()
+        current, depth = stack.pop()
         if current is None or isinstance(current, (bool, int, str)):
             continue
         if isinstance(current, float):
             if not math.isfinite(current):
                 return False
         elif isinstance(current, list):
-            stack.extend(current)
+            if depth >= max_depth:
+                return False
+            next_depth = depth + 1
+            for item in current:
+                stack.append((item, next_depth))
         elif isinstance(current, dict):
+            if depth >= max_depth:
+                return False
+            next_depth = depth + 1
             for key, item in current.items():
                 if not isinstance(key, str):
                     return False
-                stack.append(item)
+                stack.append((item, next_depth))
         else:
             return False
     return True

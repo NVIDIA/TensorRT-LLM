@@ -66,7 +66,8 @@ from tensorrt_llm.serve.disagg_coordinator import (CoordinatorClient,
                                                    DisaggCoordinatorService)
 from tensorrt_llm.serve.kv_hints import KvHintsRoute
 from tensorrt_llm.serve.middleware.register import register_middlewares
-from tensorrt_llm.serve.middleware.request_trace import RequestTrace
+from tensorrt_llm.serve.middleware.request_trace import (
+    INTERNAL_DISAGG_HOP_HEADER, RequestTrace)
 from tensorrt_llm.serve.openai_client import (OpenAIClient, OpenAIHttpClient,
                                               _server_base_url)
 from tensorrt_llm.serve.openai_disagg_service import (
@@ -1019,7 +1020,8 @@ class OpenAIDisaggServer:
 
         async def set_steady_clock_offset(session: aiohttp.ClientSession, server_url: str, offset: float) -> None:
             payload = {"offset": offset}
-            async with session.post(server_url, json=payload) as response:
+            headers = {INTERNAL_DISAGG_HOP_HEADER: "1"}
+            async with session.post(server_url, json=payload, headers=headers) as response:
                 if response.status != 200:
                     logger.warning(f"Cannot set disagg server steady clock offset for server {server_url}, the perf metrics timestamps could be mis-aligned")
 

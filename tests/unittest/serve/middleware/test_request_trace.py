@@ -1675,3 +1675,51 @@ async def test_long_content_length_headers_do_not_break_serving(tmp_path):
     reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
     assert len(reqs) == len(resps) == 2
     assert reqs[1]["body"] == {"x": 1}
+
+
+def test_deeply_nested_decodable_json_and_msgpack_bodies_do_not_drop_lines(tmp_path):
+    trace = make_trace(tmp_path)
+    app = traced_app(trace)
+    deep_json_response = b"[" * 512 + b"1" + b"]" * 512
+
+    @app.post(CHAT)
+    async def chat(request: Request):
+        return JSONResponse(content={"ok": True})
+
+    @app.post("/v1/deep_reply")
+    async def deep_reply(request: Request):
+        from starlette.responses import Response
+
+        return Response(content=deep_json_response, media_type="application/json")
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                CHAT,
+                content=b"\x91" * 9994 + b"\x01",
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT,
+                content=b"[" * 512 + b"1" + b"]" * 512,
+                headers={"content-type": "application/json"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/v1/deep_reply",
+                json={"messages": []},
+            ).status_code
+            == 200
+        )
+
+    reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert len(reqs) == len(resps) == 3
+    assert reqs[0]["body_parse_error"].startswith("ValueError:")
+    assert reqs[1]["body_parse_error"].startswith("RecursionError:")
+    assert resps[2]["response"]["kind"] == "text"
+    assert trace.writer.dropped["unserializable"] == 0
