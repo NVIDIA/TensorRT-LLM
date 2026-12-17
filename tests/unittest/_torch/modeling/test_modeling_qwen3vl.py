@@ -15,8 +15,14 @@ import numpy as np
 import pytest
 import torch
 from _torch.helpers import create_mock_cuda_graph_runner
+from _torch.modeling.test_modeling_multimodal import (
+    MultimodalScenario,
+    TestModelingMultimodal,
+    check_multimodal_constructor_admission,
+    tiny_qwen_vision_config,
+    tiny_text_config,
+)
 from PIL import Image
-from test_modeling_multimodal import MultimodalScenario, TestModelingMultimodal
 from transformers import PretrainedConfig, Qwen3VLConfig
 from transformers import Qwen3VLForConditionalGeneration as HFQwen3VLForConditionalLM
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
@@ -416,7 +422,8 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
     class CustomWrapper(wrapper_cls):
         pass
 
-    monkeypatch.setenv("TLLM_MULTIMODAL_DISAGGREGATED", "1")
+    # A local encoder keeps the wrapper on the staged-input path. A stand-in replaces the tower.
+    monkeypatch.setattr(modeling_qwen2vl, "Qwen2VisionModelBase", lambda *args: torch.nn.Identity())
     # Checking Qwen2 must leave an unrelated lazy decoder registration untouched.
     monkeypatch.setitem(sys.modules, "tensorrt_llm._torch.models.modeling_exaone4", None)
     config = ModelConfig(
@@ -443,6 +450,29 @@ def test_qwenvl_breakable_prefill_rejects_custom_decoder(monkeypatch, wrapper_cl
     assert type(custom.language_model) is CustomDecoder
     with pytest.raises(ValueError, match="CustomDecoder comes from a custom module"):
         check_breakable_prefill_startup(custom)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "architecture", ["Qwen2VLForConditionalGeneration", "Qwen2_5_VLForConditionalGeneration"]
+)
+def test_multimodal_constructor_admission(
+    monkeypatch: pytest.MonkeyPatch, architecture: str
+) -> None:
+    from transformers import Qwen2_5_VLConfig, Qwen2VLConfig
+
+    if architecture == "Qwen2VLForConditionalGeneration":
+        # The HF vision transformer requires FlashAttention even with zero vision layers.
+        monkeypatch.setattr(
+            modeling_qwen2vl, "Qwen2VisionTransformerPretrainedModel", torch.nn.Identity
+        )
+        config_cls = Qwen2VLConfig
+    else:
+        config_cls = Qwen2_5_VLConfig
+    config = config_cls(
+        text_config=tiny_text_config(), vision_config=tiny_qwen_vision_config(monkeypatch)
+    )
+    check_multimodal_constructor_admission(architecture, config)
 
 
 @pytest.mark.cpu_only
