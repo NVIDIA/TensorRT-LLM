@@ -524,30 +524,6 @@ class DFlash2CandidateSelector(nn.Module):
         )
 
 
-# A row-parallel Linear / GatedMLP call that leaves its partial sum unreduced.
-_NO_ALLREDUCE = AllReduceParams(enable_allreduce=False)
-
-
-def _dflash_ar_residual_norm(linear, partial, residual, norm, op=None):
-    """All-reduce a row-parallel ``linear``'s partial sum, add ``residual`` and RMSNorm with ``norm``'s weight, in one
-    fused launch: a target's ``op`` when it takes the operands (see DFlashWorker.enable_fused_ar_norm_op), else the
-    Linear's own all-reduce. Returns (normed, residual + reduced), as ``norm(x, residual)`` does on the reduced x."""
-    if op is not None:
-        out = op(partial, residual, norm.weight, norm.variance_epsilon)
-        if out is not None:
-            return out
-    out = linear.all_reduce(
-        partial,
-        all_reduce_params=AllReduceParams(
-            fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
-            residual=residual,
-            norm_weight=norm.weight,
-            eps=norm.variance_epsilon,
-        ),
-    )
-    return out[0], out[1]
-
-
 def resolve_draft_logit_transform(dflash_config: Dict) -> tuple[float, Optional[float]]:
     """The `(multiplier, softcap)` a drafter's `dflash_config` declares.
 
@@ -624,6 +600,26 @@ def dflash_qk_norm_rope(
     return q, k
 
 
+def _dflash_ar_residual_norm(linear, partial, residual, norm, op=None):
+    """All-reduce a row-parallel ``linear``'s partial sum, add ``residual`` and RMSNorm with ``norm``'s weight, in one
+    fused launch: a target's ``op`` when it takes the operands (see DFlashWorker.enable_fused_ar_norm_op), else the
+    Linear's own all-reduce. Returns (normed, residual + reduced), as ``norm(x, residual)`` does on the reduced x."""
+    if op is not None:
+        out = op(partial, residual, norm.weight, norm.variance_epsilon)
+        if out is not None:
+            return out
+    out = linear.all_reduce(
+        partial,
+        all_reduce_params=AllReduceParams(
+            fusion_op=AllReduceFusionOp.RESIDUAL_RMS_NORM,
+            residual=residual,
+            norm_weight=norm.weight,
+            eps=norm.variance_epsilon,
+        ),
+    )
+    return out[0], out[1]
+
+
 class DFlashForCausalLM(nn.Module):
     """Draft model wrapper for DFlash speculative decoding.
 
@@ -674,14 +670,6 @@ class DFlashForCausalLM(nn.Module):
     # config-derived cap; None means no worker has run (direct construction in
     # tests), so the config cap stands.
     _runtime_position_ceiling = None
-
-    # A noise block the worker owns outright (written this step, read by nothing but the next dflash_forward), named
-    # for that one call (DFlashWorker.enable_owned_noise_block): layer 0's residual stream then starts in it instead
-    # of in a copy of it. Layer 0 reads the block only through its input norm, before the
-    # residual's first write, so every value read is the copy's. None (the default) keeps the copy.
-    # ``_dflash_owned_noise_taken`` reports that a forward took it.
-    _dflash_owned_noise = None
-    _dflash_owned_noise_taken = False
 
     def reads_managed_ctx_pages(self, tokens_per_block: int) -> bool:
         """Whether the block decode reads the context KV from a KV cache
@@ -919,24 +907,6 @@ class DFlashForCausalLM(nn.Module):
                 f"{self.dflash_attention_backend!r} but loads no op set for it."
             )
         self._dflash_trtllm_gen_workspace = None
-        # Optional target-installed hooks. Unarmed draft models retain the stock path.
-        self._dflash_lean_glue = False
-        self._dflash_cache_rows = None
-        self._dflash_fused_indices = None
-        self._dflash_fused_qk_norm_rope = None
-        self._dflash_fused_qk_norm_rope_append = None
-        self._dflash_attn_pdl = False
-        # Fused AR + norm (see DFlashWorker.enable_fused_ar_norm): each row-parallel o_proj / down_proj skips its own
-        # all-reduce and the next add + RMSNorm runs fused into it; the optional op is a target's one-launch variant.
-        self._dflash_fused_ar_norm = False
-        self._dflash_fused_ar_norm_op = None
-        # Windowed decode cap (see DFlashWorker.enable_window_capped_decode): batches of at most this many requests
-        # pass the TRTLLM-Gen decode a window-bounded max_seq_len (0 = off).
-        self._dflash_window_cap_max_batch = 0
-        # fc split (see DFlashWorker.enable_fc_tp_split): (K start, K end, weight shard, all-reduce).
-        self._dflash_fc_split = None
-        # fc column shard: an object with ``applies(fc, rows)`` and ``__call__(x)`` returning ``fc(x)`` bit for bit.
-        self._dflash_fc_shard = None
         self._dflash_trtllm_gen_counters = None
         self.register_buffer("_dflash_batch_indices", None, persistent=False)
         self.register_buffer("_dflash_block_offsets", None, persistent=False)
@@ -1177,16 +1147,7 @@ class DFlashForCausalLM(nn.Module):
         Generic DFlash: fc then hidden_norm. Subclasses (e.g. Laguna) may
         normalize the per-aux features first by overriding this method.
         """
-        hidden_states = hidden_states.to(self.fc.weight.dtype)
-        split = self._dflash_fc_split
-        if split is not None:
-            k0, k1, shard, allreduce = split
-            partial = torch.mm(hidden_states[:, k0:k1], shard.t(), out_dtype=torch.float32)
-            return self.hidden_norm(allreduce(partial).to(self.fc.weight.dtype))
-        shard = self._dflash_fc_shard
-        if shard is not None and shard.applies(self.fc, hidden_states.shape[0]):
-            return self.hidden_norm(shard(hidden_states))
-        return self._project_features(hidden_states)
+        return self._project_features(hidden_states.to(self.fc.weight.dtype))
 
     def _project_features(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``hidden_norm(fc(hidden_states))`` for ``[N, in_features]`` features.
@@ -2610,13 +2571,6 @@ class DFlashForCausalLM(nn.Module):
                 hidden_out = self.attention_convs[layer_idx].finish(
                     hidden_out, attn_conv_coefficients, block_size
                 )
-            else:
-                # o_proj (flat 2D, handles all-reduce internally)
-                hidden_out = attn_mod.o_proj(attn_output)
-                if has_block_conv:
-                    hidden_out = self.attention_convs[layer_idx].finish(
-                        hidden_out, attn_conv_coefficients, block_size
-                    )
 
             # Post-attention layernorm + MLP (flat 2D)
             res_flat = residual.reshape(-1, residual.shape[-1])

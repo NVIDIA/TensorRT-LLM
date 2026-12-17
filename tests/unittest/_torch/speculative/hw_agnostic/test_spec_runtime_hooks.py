@@ -31,6 +31,7 @@ from tensorrt_llm._torch.models import modeling_dflash
 from tensorrt_llm._torch.modules import logits_processor
 from tensorrt_llm._torch.speculative import dflash, dspark, interface
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
+from tensorrt_llm.llmapi.llm_args import AdvancedSamplingMode
 
 pytestmark = pytest.mark.cpu_only
 
@@ -62,18 +63,47 @@ def test_lm_head_override_replaces_the_head_and_a_declined_call_keeps_it(plain_w
         logits_processor.set_lm_head_override(None)
 
 
-def test_logits_keep_returns_the_head_dtype_only_for_its_processor(plain_widen, monkeypatch):
-    monkeypatch.setattr(logits_processor, "LOGITS_KEEP_INSTALLED", False)
+def test_logits_keep_returns_the_head_dtype_only_for_its_processor(plain_widen):
     hidden = torch.randn(3, 4, dtype=torch.bfloat16)
     keeping, other = logits_processor.LogitsProcessor(), logits_processor.LogitsProcessor()
     logits_processor.install_logits_keep(keeping, lambda logits: True)
-    assert logits_processor.LOGITS_KEEP_INSTALLED
 
     def head(h):
         return h
 
     assert keeping(hidden, head, None, return_context_logits=True).dtype == torch.bfloat16
     assert other(hidden, head, None, return_context_logits=True).dtype == torch.float32
+
+
+def test_logits_keep_flag_follows_each_engine_build(monkeypatch):
+    """The flag follows the model of each build: a later model without a keep predicate gets its
+    spec sampler's float32 widening back."""
+    monkeypatch.setattr(logits_processor, "LOGITS_KEEP_INSTALLED", False)
+    seen = []
+
+    def compute_probs(logits, temperatures, top_ks, top_ps):
+        seen.append(logits.dtype)
+        return logits
+
+    monkeypatch.setattr(interface.flashinfer_sampling, "compute_probs_from_logits", compute_probs)
+
+    def probs(logits):
+        return SpecWorkerBase._compute_probs_from_logits(
+            AdvancedSamplingMode.NO_TOPK_NO_TOPP, logits, torch.ones(2), None, None, None
+        )
+
+    keeping_model, plain_model = torch.nn.Module(), torch.nn.Module()
+    keeping_model.logits_processor = logits_processor.LogitsProcessor()
+    plain_model.logits_processor = logits_processor.LogitsProcessor()
+    logits_processor.install_logits_keep(keeping_model.logits_processor, lambda logits: True)
+    logits = torch.randn(2, 5, dtype=torch.bfloat16)
+
+    assert logits_processor.sync_logits_keep(keeping_model)
+    probs(logits)
+    assert not logits_processor.sync_logits_keep(plain_model)
+    probs(logits)
+    assert not logits_processor.sync_logits_keep(torch.nn.Module())
+    assert seen == [torch.bfloat16, torch.float32]
 
 
 # ---- padding rows ----

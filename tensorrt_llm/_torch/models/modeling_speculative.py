@@ -1554,14 +1554,6 @@ class MTPForCausalLM(nn.Module):
                                            self._quantization_named_modules())
 
 
-def _get_requested_draft_moe_backend(model_config: ModelConfig,
-                                     spec_config: object) -> str:
-    """Return the draft MoE backend request, preserving target inheritance."""
-    requested_backend = getattr(spec_config, "moe_backend", None)
-    return (model_config.moe_backend
-            if requested_backend is None else requested_backend)
-
-
 def _draft_moe_selection(
     model_config: ModelConfig,
     spec_config: object,

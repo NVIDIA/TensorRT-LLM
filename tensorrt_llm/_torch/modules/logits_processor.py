@@ -65,19 +65,28 @@ def set_lm_head_override(fn: Optional[_LmHeadOverride]) -> None:
 # installed on one LogitsProcessor instance at load time (the target's, not a
 # drafter's): fn(logits) is True when every consumer of that processor's logits
 # reads the dtype with the same values as its exact float32 widening (each
-# widens on load), and the logits are then returned unwidened. Any install sets
-# LOGITS_KEEP_INSTALLED, so consumers that only read float32 widen first.
+# widens on load), and the logits are then returned unwidened.
 _LogitsKeep = Callable[[torch.Tensor], bool]
+# Whether the model of the engine built last has a logits keep predicate, so
+# consumers that only read float32 widen first. The engine sets it on every
+# build (sync_logits_keep), so it never outlives that model.
 LOGITS_KEEP_INSTALLED = False
 
 
 def install_logits_keep(processor: "LogitsProcessor",
                         fn: Optional[_LogitsKeep]) -> None:
     """Install (or, with None, remove) the logits keep predicate of ``processor``."""
-    global LOGITS_KEEP_INSTALLED
     processor.logits_keep = fn
-    if fn is not None:
-        LOGITS_KEEP_INSTALLED = True
+
+
+def sync_logits_keep(model: nn.Module) -> bool:
+    """Set LOGITS_KEEP_INSTALLED from ``model``'s own logits processor; the
+    engine calls it on every build. Returns the value set."""
+    global LOGITS_KEEP_INSTALLED
+    processor = getattr(model, "logits_processor", None)
+    LOGITS_KEEP_INSTALLED = (isinstance(processor, LogitsProcessor)
+                             and processor.logits_keep is not None)
+    return LOGITS_KEEP_INSTALLED
 
 
 def scale_and_soft_cap_logits(logits: torch.Tensor, multiplier: float,
@@ -138,8 +147,7 @@ class LogitsProcessor(nn.Module):
             logits = lm_head(hidden_states)
         if keep_lm_head_dtype:
             return logits
-        keep = getattr(self, "logits_keep", None)
-        if keep is not None and keep(logits):
+        if self.logits_keep is not None and self.logits_keep(logits):
             return logits
         widened = (None if _LOGITS_WIDEN_OVERRIDE is None else
                    _LOGITS_WIDEN_OVERRIDE(logits))

@@ -450,6 +450,8 @@ def _spec_config(kind: str) -> SimpleNamespace:
         uses_replacement_heads=False,
         speculative_model="drafter",
         tokens_per_gen_step=7,
+        moe_backend=None,
+        moe_tactic=None,
     )
 
 
@@ -480,7 +482,6 @@ def test_drafters_of_another_checkpoint_do_not_take_the_target_decode_options(
         return None
 
     monkeypatch.setattr(DecoderModelForCausalLM, "__init__", base_init)
-    monkeypatch.setattr(ms, "_get_requested_draft_moe_backend", lambda *args: "TRTLLM")
     monkeypatch.setattr(ms, "_set_draft_kv_cache_quant_algo", lambda *args: None)
     monkeypatch.setattr(ms, "external_drafter_config_kwargs", lambda *args: {})
     monkeypatch.setattr(ms, "should_use_separate_draft_kv_cache", lambda *args: False)
@@ -501,6 +502,8 @@ def test_drafters_of_another_checkpoint_do_not_take_the_target_decode_options(
         spec_config=_spec_config(kind),
         extra_attrs=extra_attrs,
         attn_backend="TRTLLM",
+        moe_backend="TRTLLM",
+        moe_tactic=None,
         mapping=SimpleNamespace(mapping_for_full_rows=lambda: None),
         max_num_tokens=8,
         moe_max_num_tokens=8,

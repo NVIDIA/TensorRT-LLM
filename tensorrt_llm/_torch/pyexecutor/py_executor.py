@@ -1040,28 +1040,6 @@ def _import_first_gen_tokens(req: LlmRequest, beam_width: int) -> None:
         req.add_new_token(first_gen_tokens[beam], beam)
 
 
-def _emit_gen_ingress(self, requests) -> None:
-    """Emit the gen_ingress diagnostic of each generation-init request that became active."""
-    if not disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-        return
-    with disagg_diagnostics.suppress_diagnostic_errors():
-        for request in requests:
-            if not request.is_disagg_generation_init_state:
-                continue
-            prompt_tokens = getattr(request, "total_input_len_cp", None)
-            if prompt_tokens is None:
-                prompt_tokens = request.prompt_len
-            disagg_diagnostics.emit_request_event(
-                "gen_ingress",
-                request,
-                side="gen",
-                rank=self.global_rank,
-                dist=self.dist,
-                prompt_tokens=prompt_tokens,
-                state=request.state.name,
-            )
-
-
 @dataclasses.dataclass
 class PyExecutorResources:
     """Resources and capacities replaced between profiling and serving.
@@ -3221,6 +3199,7 @@ class PyExecutor:
             if not self._respond_if_invalid(request, failed_children)
         ]
         self.active_requests.extend(validated)
+        self._emit_gen_ingress(validated)
         return validated
 
     @nvtx_range("_run_postlaunch_admission")
@@ -12880,29 +12859,36 @@ class PyExecutor:
         ]
 
         self.active_requests.extend(validated_requests)
+        self._emit_gen_ingress(validated_requests)
         if getattr(self, "_postlaunch_items",
                    None) and (self.is_shutdown or self.control_requests):
             # Shutdown and control requests read active_requests right after
             # this fetch; activate staged requests now so they see them.
             validated_requests.extend(self._build_staged_requests())
-        if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
-            with disagg_diagnostics.suppress_diagnostic_errors():
-                for request in validated_requests:
-                    if not request.is_disagg_generation_init_state:
-                        continue
-                    prompt_tokens = getattr(request, "total_input_len_cp", None)
-                    if prompt_tokens is None:
-                        prompt_tokens = request.prompt_len
-                    disagg_diagnostics.emit_request_event(
-                        "gen_ingress",
-                        request,
-                        side="gen",
-                        rank=self.global_rank,
-                        dist=self.dist,
-                        prompt_tokens=prompt_tokens,
-                        state=request.state.name,
-                    )
         return validated_requests
+
+    def _emit_gen_ingress(self, requests: List[LlmRequest]) -> None:
+        """Emit the gen_ingress diagnostic of each generation-init request
+        that became active. Every path that activates requests calls it once
+        for the requests it activated."""
+        if not disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
+            return
+        with disagg_diagnostics.suppress_diagnostic_errors():
+            for request in requests:
+                if not request.is_disagg_generation_init_state:
+                    continue
+                prompt_tokens = getattr(request, "total_input_len_cp", None)
+                if prompt_tokens is None:
+                    prompt_tokens = request.prompt_len
+                disagg_diagnostics.emit_request_event(
+                    "gen_ingress",
+                    request,
+                    side="gen",
+                    rank=self.global_rank,
+                    dist=self.dist,
+                    prompt_tokens=prompt_tokens,
+                    state=request.state.name,
+                )
 
     def _add_kv_cache_events(self):
         kv_cache_manager = self.resource_manager.resource_managers.get(

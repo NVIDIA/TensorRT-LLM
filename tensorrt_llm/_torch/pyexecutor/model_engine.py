@@ -38,6 +38,7 @@ from ..models.modeling_utils import (
     declares_recurrent_state,
     timing_metric,
 )
+from ..modules.logits_processor import sync_logits_keep
 from ..moe.fused_moe.moe_comm_timeout_guard import set_moe_comm_warmup
 from ..moe.fused_moe.moe_load_balancer import BaseMoeLoadBalancer
 from ..route_capture import ROUTE_CAPTURE_ATTR, RouteCapture
@@ -321,6 +322,7 @@ class ModelEngine:
         from .sampler.ops.flashinfer import set_top_p_renorm_deterministic
 
         set_top_p_renorm_deterministic(runtime_hooks_of(self.model).top_p_renorm_deterministic)
+        sync_logits_keep(self.model)
         self.spec_decode_fast_paths = _spec_decode_fast_paths(self.model)
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
 
