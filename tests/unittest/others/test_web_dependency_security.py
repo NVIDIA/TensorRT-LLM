@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -148,3 +150,47 @@ def test_mcp_server_web_security_floors() -> None:
                 and Version("0.50.0") not in req.specifier
                 for req in matched_starlette
             ), f"Starlette floor too low for Python {py_ver} in {manifest}"
+
+
+def _minimum_or_pinned_version(requirement: Requirement) -> Version:
+    bounds = [
+        Version(specifier.version)
+        for specifier in requirement.specifier
+        if specifier.operator in {"==", ">=", ">"}
+    ]
+    assert bounds, f"Missing minimum or pinned version for {requirement.name}"
+    return max(bounds)
+
+
+def test_transformers_version_floor() -> None:
+    for manifest in ("requirements.txt", "triton_backend/requirements.txt"):
+        transformers_req = _requirement("transformers", manifest)
+        assert transformers_req.marker is None
+        assert _minimum_or_pinned_version(transformers_req) >= Version("5.15.1")
+        assert Version("5.5.4") not in transformers_req.specifier
+        assert Version("5.15.0") not in transformers_req.specifier
+
+
+def test_abseil_cpp_fetch_content_floor() -> None:
+    manifest = json.loads((REPO_ROOT / "3rdparty/fetch_content.json").read_text())
+    abseil = next(dep for dep in manifest["dependencies"] if dep.get("name") == "abseil-cpp")
+    assert Version(abseil["git_tag"]) >= Version("20260526.0")
+
+
+@pytest.mark.parametrize("is_ngc_release", ["0", "1"])
+def test_rockylinux_git_lfs_gated_on_is_ngc_release(tmp_path, is_ngc_release: str) -> None:
+    script = REPO_ROOT / "docker/common/install_base.sh"
+    env_file = tmp_path / "env"
+    log_file = tmp_path / "dnf.log"
+    driver = (
+        f'source <(sed "/^# Install base packages/q" "{script}"); '
+        f'ENV="{env_file}"; '
+        f'dnf() {{ printf "%s\n" "$*" >> "{log_file}"; }}; '
+        f"IS_NGC_RELEASE={is_ngc_release} install_gcctoolset_rockylinux"
+    )
+    subprocess.run(["bash", "-c", driver], check=True)
+    dnf_calls = log_file.read_text()
+    if is_ngc_release == "1":
+        assert "git-lfs" not in dnf_calls
+    else:
+        assert "git-lfs" in dnf_calls

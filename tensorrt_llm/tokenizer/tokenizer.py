@@ -256,6 +256,38 @@ def _hf_remote_code_guard(trust_remote_code: bool):
     return hf_remote_code_lock()
 
 
+_HF_FILE_PROBE_KEYS = (
+    "cache_dir",
+    "local_files_only",
+    "proxies",
+    "revision",
+    "token",
+)
+
+
+def _has_hf_tokenizer_files(pretrained_model_dir: str,
+                            kwargs: Dict[str, Any]) -> bool:
+    """Return whether a local or Hub checkpoint provides HF config and tokenizer files without downloading them."""
+    from huggingface_hub.errors import HFValidationError
+    from transformers.utils.hub import has_file
+
+    probe_kwargs = {k: kwargs[k] for k in _HF_FILE_PROBE_KEYS if k in kwargs}
+    subfolder = str(kwargs.get("subfolder") or "").strip("/")
+
+    def _exists(filename: str) -> bool:
+        rel_path = f"{subfolder}/{filename}" if subfolder else filename
+        try:
+            return has_file(
+                pretrained_model_dir,
+                rel_path,
+                **probe_kwargs,
+            )
+        except HFValidationError:
+            return False
+
+    return _exists("config.json") and _exists("tokenizer.json")
+
+
 class TransformersTokenizer(TokenizerBase):
     ''' A wrapper for the Transformers' tokenizer.
 
@@ -354,7 +386,8 @@ class TransformersTokenizer(TokenizerBase):
         return f"{self.__class__.__name__}({self.tokenizer})"
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_dir: str, **kwargs):
+    def from_pretrained(cls, pretrained_model_dir: Union[str, Path], **kwargs):
+        pretrained_model_dir = os.fspath(pretrained_model_dir)
         # AutoTokenizer resolves the checkpoint config first, so any model_type
         # TRT-LLM overrides or gap-fills has to be in CONFIG_MAPPING by now; the
         # registration is an import side effect of tensorrt_llm._torch.configs.
@@ -363,10 +396,20 @@ class TransformersTokenizer(TokenizerBase):
         # with KeyError: '-' before the model is ever built.
         import tensorrt_llm._torch.configs  # noqa: F401
 
+        # AutoTokenizer prefers tekken.json over HF tokenizer files when
+        # mistral-common is installed. Use a metadata-only check for config.json
+        # and tokenizer.json so complete HF checkpoints keep HF precedence
+        # without downloading tekken.json or swallowing repository/cache errors,
+        # while preserving Tekken-only auto-detection and explicit
+        # mistral_format overrides.
+        auto_kwargs = dict(kwargs)
+        if (auto_kwargs.get('mistral_format') is None
+                and _has_hf_tokenizer_files(pretrained_model_dir, auto_kwargs)):
+            auto_kwargs['mistral_format'] = False
         try:
             with _hf_remote_code_guard(kwargs.get('trust_remote_code', False)):
                 tokenizer = AutoTokenizer.from_pretrained(
-                    pretrained_model_dir, **kwargs)
+                    pretrained_model_dir, **auto_kwargs)
         except Exception as e:
             # Three transformers 5.x regressions for model_types not
             # registered in CONFIG_MAPPING_NAMES. PreTrainedTokenizerFast reads

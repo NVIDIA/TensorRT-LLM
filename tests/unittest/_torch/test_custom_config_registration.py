@@ -19,6 +19,7 @@ from pathlib import Path
 
 import pytest
 import torch
+import transformers
 from transformers import AutoConfig
 
 import tensorrt_llm  # noqa: F401  triggers AutoConfig registration
@@ -41,6 +42,15 @@ from tensorrt_llm._torch.configs import (
 )
 
 pytestmark = pytest.mark.cpu_only
+
+
+def _expected_autoconfig_class(model_type: str, local_class: type) -> type:
+    native_names = {
+        "cosmos3_omni": "Cosmos3OmniConfig",
+        "deepseek_v32": "DeepseekV32Config",
+    }
+    native_name = native_names.get(model_type)
+    return getattr(transformers, native_name, local_class) if native_name else local_class
 
 
 _COSMOS3_EDGE_MIN_CONFIG = {
@@ -258,7 +268,7 @@ def test_kimi_k31_normalizes_checkpoint_architecture_for_processor(
 
 
 def _verify_autoconfig_from_pretrained(cfg, model_type: str, config_cls) -> None:
-    assert isinstance(cfg, config_cls)
+    assert isinstance(cfg, _expected_autoconfig_class(model_type, config_cls))
     assert cfg.model_type == model_type
 
     if model_type == "cosmos3":
@@ -322,7 +332,7 @@ def test_custom_model_type_registered_with_autoconfig(model_type, config_cls):
     from transformers.models.auto.configuration_auto import CONFIG_MAPPING
 
     assert model_type in CONFIG_MAPPING
-    assert CONFIG_MAPPING[model_type] is config_cls
+    assert CONFIG_MAPPING[model_type] is _expected_autoconfig_class(model_type, config_cls)
 
 
 @pytest.mark.parametrize(
@@ -336,7 +346,7 @@ def test_custom_model_type_registered_with_autoconfig(model_type, config_cls):
         ("inkling2", Inkling2Config, _INKLING2_MIN_CONFIG),
     ],
 )
-def test_autoconfig_from_pretrained_resolves_to_local_config(
+def test_autoconfig_from_pretrained_resolves_to_registered_config(
     tmp_path, model_type, config_cls, config_dict
 ):
     # Mirrors what the benchmark_serving subprocess does under the hood:
@@ -540,9 +550,14 @@ def test_legacy_cosmos3_omni_model_type_still_resolves(tmp_path):
     (model_dir / "config.json").write_text(json.dumps(legacy_config))
 
     cfg = AutoConfig.from_pretrained(str(model_dir))
-    assert isinstance(cfg, Cosmos3Config)
+    assert isinstance(cfg, _expected_autoconfig_class("cosmos3_omni", Cosmos3Config))
     assert not isinstance(cfg.text_config, dict)
     assert cfg.text_config.hidden_size == 1024
+    assert cfg.text_config.max_position_embeddings == 8192
+    assert not isinstance(cfg.vision_config, dict)
+    assert cfg.vision_config.hidden_size == 256
+    assert cfg.vision_config.out_hidden_size == 1024
+    assert cfg._name_or_path == str(model_dir)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v32", "kimi_k2"])
@@ -884,3 +899,54 @@ def test_mistral_large4_index_sharing_rejects_unknown_role():
     cfg = MistralLarge4Config(index_sharing=["full", "partial"])
     with pytest.raises(ValueError, match="'full' or 'shared'"):
         _ = cfg.index_topk_pattern
+
+
+def test_explicit_cosmos3_edge_registration_is_preserved_in_fresh_process() -> None:
+    """Application AutoConfig.register providers are not overwritten by TRT-LLM imports."""
+    script = """
+from transformers import AutoConfig, PretrainedConfig
+from transformers.models.auto.configuration_auto import CONFIG_MAPPING
+
+class AppCosmos3EdgeConfig(PretrainedConfig):
+    model_type = "cosmos3_edge"
+
+AutoConfig.register("cosmos3_edge", AppCosmos3EdgeConfig, exist_ok=True)
+import tensorrt_llm._torch.configs  # noqa: F401
+assert CONFIG_MAPPING["cosmos3_edge"] is AppCosmos3EdgeConfig
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)
+
+
+def test_exaone4_5_trailing_mtp_config_loads_in_fresh_process(tmp_path: Path) -> None:
+    """EXAONE 4.5 trailing MTP normalization works before modeling_exaone4_5 is imported."""
+    config = {
+        "model_type": "exaone4_5",
+        "text_config": {
+            "model_type": "exaone4",
+            "num_hidden_layers": 4,
+            "_num_mtp_layers": 1,
+            "num_nextn_predict_layers": 1,
+            "layer_types": [
+                "sliding_attention",
+                "sliding_attention",
+                "sliding_attention",
+                "full_attention",
+                "sliding_attention",
+            ],
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    script = f"""
+import sys
+import tensorrt_llm  # noqa: F401
+from transformers import AutoConfig
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
+
+assert "tensorrt_llm._torch.models.modeling_exaone4_5" not in sys.modules
+cfg = AutoConfig.from_pretrained({str(tmp_path)!r})
+assert len(cfg.text_config.layer_types) == 4
+loaded = load_pretrained_config({str(tmp_path)!r})
+assert len(loaded.text_config.layer_types) == 4
+assert "tensorrt_llm._torch.models.modeling_exaone4_5" not in sys.modules
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)

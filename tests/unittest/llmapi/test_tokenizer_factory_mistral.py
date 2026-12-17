@@ -24,9 +24,14 @@ routers take when no tokenizer is given) must read it through the
 AutoTokenizer path, even with a ``tekken.json`` beside it.
 """
 
+import hashlib
 import json
+import os
 import shutil
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
 import pytest
 from test_common.mistral_tekken import (
@@ -113,3 +118,238 @@ def test_tokenizer_json_without_a_config_reads_through_mistral_common(
         tokenizer_factory(str(tokenizer_json_dir)),
     ):
         _assert_reads_like_mistral_common(tokenizer, mistral_common_ids)
+
+
+def test_transformers_tokenizer_preserves_tekken_only_mistral_bos(
+    tmp_path: Path, mistral_common_ids
+) -> None:
+    """Direct TransformersTokenizer loads keep native Tekken BOS when no tokenizer.json exists."""
+    (tmp_path / "config.json").write_text(json.dumps({"model_type": "mistral"}))
+    shutil.copy(bundled_tekken_file(), tmp_path / "tekken.json")
+
+    tokenizer = TransformersTokenizer.from_pretrained(str(tmp_path))
+
+    assert tokenizer.encode(PROMPT) == mistral_common_ids
+
+
+def test_transformers_tokenizer_hub_id_matches_local_dual_format_and_explicit_override(
+    tmp_path_factory, tokenizer_json_dir: Path, mistral_common_ids
+) -> None:
+    """Hub ID loads match local HF precedence and respect cache_dir, revision, and overrides."""
+    tekken_rev = "1111111111111111111111111111111111111111"
+    dual_rev = "0123456789abcdef0123456789abcdef01234567"
+    repo_id = "org/dual-format-mistral"
+    cache_dir = tmp_path_factory.mktemp("hf_cache")
+    repo_cache = cache_dir / "models--org--dual-format-mistral"
+    (repo_cache / "refs").mkdir(parents=True)
+    (repo_cache / "refs" / "main").write_text(tekken_rev)
+    (repo_cache / "refs" / "dual").write_text(dual_rev)
+
+    tekken_snapshot = repo_cache / "snapshots" / tekken_rev
+    tekken_snapshot.mkdir(parents=True)
+    (tekken_snapshot / "config.json").write_text(json.dumps({"model_type": "mistral"}))
+    shutil.copy(bundled_tekken_file(), tekken_snapshot / "tekken.json")
+
+    dual_snapshot = repo_cache / "snapshots" / dual_rev
+    shutil.copytree(tokenizer_json_dir, dual_snapshot)
+
+    local_ids = TransformersTokenizer.from_pretrained(str(tokenizer_json_dir)).encode(
+        HF_TOKENIZER_TEXT
+    )
+    hub_tok = TransformersTokenizer.from_pretrained(
+        repo_id, cache_dir=str(cache_dir), revision="dual", local_files_only=True
+    )
+    assert hub_tok.encode(HF_TOKENIZER_TEXT) == local_ids == HF_TOKENIZER_IDS
+
+    path_hub_tok = tokenizer_factory(
+        Path(repo_id), cache_dir=str(cache_dir), revision="dual", local_files_only=True
+    )
+    assert type(path_hub_tok) is TransformersTokenizer
+    assert path_hub_tok.encode(HF_TOKENIZER_TEXT) == local_ids == HF_TOKENIZER_IDS
+
+    tekken_only_hub = TransformersTokenizer.from_pretrained(
+        repo_id, cache_dir=str(cache_dir), local_files_only=True
+    )
+    assert tekken_only_hub.encode(PROMPT) == mistral_common_ids
+
+    explicit_mistral = TransformersTokenizer.from_pretrained(
+        repo_id,
+        cache_dir=str(cache_dir),
+        revision="dual",
+        local_files_only=True,
+        mistral_format=True,
+    )
+    assert explicit_mistral.encode(PROMPT) == mistral_common_ids
+
+
+@pytest.fixture
+def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
+    import huggingface_hub.constants as hf_constants
+    import huggingface_hub.hf_api as hf_api_mod
+    import transformers
+    import transformers.utils.hub as hf_hub
+
+    commit_sha = "0123456789abcdef0123456789abcdef01234567"
+    repo_id = "org/dual-format-mistral"
+    files = {
+        path.name: path.read_bytes() for path in tokenizer_json_dir.iterdir() if path.is_file()
+    }
+    requests_log: list[tuple[str, str]] = []
+    server_state = {"gated": False}
+
+    class _HubHandler(BaseHTTPRequestHandler):
+        def _serve(self, send_body: bool) -> None:
+            requests_log.append((self.command, self.path))
+            if server_state["gated"]:
+                self.send_response(403)
+                self.send_header("X-Error-Code", "GatedRepo")
+                self.end_headers()
+                return
+            if self.path.startswith("/api/"):
+                entries = (
+                    []
+                    if "additional_chat_templates" in self.path
+                    else [
+                        {
+                            "type": "file",
+                            "path": name,
+                            "size": len(data),
+                            "oid": hashlib.sha256(data).hexdigest(),
+                        }
+                        for name, data in files.items()
+                    ]
+                )
+                body = json.dumps(entries).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                if send_body:
+                    self.wfile.write(body)
+                return
+            prefix = f"/{repo_id}/resolve/main/"
+            filename = unquote(self.path[len(prefix) :]) if self.path.startswith(prefix) else ""
+            payload = files.get(filename)
+            if payload is None:
+                self.send_response(404)
+                self.send_header("X-Error-Code", "EntryNotFound")
+                self.end_headers()
+                return
+            etag = hashlib.sha256(payload).hexdigest()
+            self.send_response(200)
+            self.send_header("X-Repo-Commit", commit_sha)
+            self.send_header("ETag", f'"{etag}"')
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if send_body:
+                self.wfile.write(payload)
+
+        def do_HEAD(self) -> None:
+            self._serve(send_body=False)
+
+        def do_GET(self) -> None:
+            self._serve(send_body=True)
+
+        def log_message(self, format: str, *args) -> None:
+            return
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _HubHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base_url = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr(hf_constants, "ENDPOINT", base_url)
+    monkeypatch.setattr(
+        hf_constants,
+        "HUGGINGFACE_CO_URL_TEMPLATE",
+        f"{base_url}/{{repo_id}}/resolve/{{revision}}/{{filename}}",
+    )
+    monkeypatch.delenv("HF_HUB_OFFLINE", raising=False)
+    monkeypatch.setattr(hf_constants, "HF_HUB_OFFLINE", False)
+    monkeypatch.setattr(hf_api_mod.api, "endpoint", base_url)
+    monkeypatch.setattr(
+        hf_hub,
+        "_hf_api",
+        hf_api_mod.HfApi(
+            endpoint=base_url,
+            library_name="transformers",
+            library_version=transformers.__version__,
+        ),
+    )
+
+    try:
+        yield repo_id, requests_log, server_state
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_transformers_tokenizer_cold_hub_cache_skips_tekken_download(
+    tmp_path_factory, local_hub_server
+) -> None:
+    """Cold Hub loads select HF tokenizer via metadata check without fetching tekken.json."""
+    repo_id, requests_log, _ = local_hub_server
+    cold_cache = tmp_path_factory.mktemp("hf_cold_cache")
+    cold_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(cold_cache))
+    assert cold_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+    assert not any(method == "GET" and "tekken.json" in path for method, path in requests_log)
+
+
+def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
+    tmp_path_factory, local_hub_server, mistral_common_ids, monkeypatch
+) -> None:
+    """Read-only cache write errors propagate instead of falling back to cached tekken.json."""
+    from huggingface_hub import hf_hub_download
+
+    repo_id, _, _ = local_hub_server
+    ro_cache = tmp_path_factory.mktemp("hf_ro_cache")
+    explicit_mistral = TransformersTokenizer.from_pretrained(
+        repo_id, cache_dir=str(ro_cache), mistral_format=True
+    )
+    assert explicit_mistral.encode(PROMPT) == mistral_common_ids
+    for filename in ("config.json", "tokenizer_config.json"):
+        hf_hub_download(repo_id, filename, cache_dir=str(ro_cache))
+
+    blobs_dir = ro_cache / "models--org--dual-format-mistral" / "blobs"
+    assert blobs_dir.is_dir()
+    if os.geteuid() == 0:
+        orig_open = Path.open
+
+        def _deny_blob_write(self, mode="r", *args, **kwargs):
+            if "w" in mode and blobs_dir in self.parents:
+                raise PermissionError(f"Read-only cache blobs dir: {self}")
+            return orig_open(self, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", _deny_blob_write)
+        with pytest.raises(OSError, match="PermissionError"):
+            TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(ro_cache))
+    else:
+        blobs_dir.chmod(0o555)
+        try:
+            with pytest.raises(OSError, match="PermissionError"):
+                TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(ro_cache))
+        finally:
+            blobs_dir.chmod(0o755)
+
+
+def test_transformers_tokenizer_gated_hub_repo_surfaces_access_error(
+    tmp_path_factory, local_hub_server, mistral_common_ids
+) -> None:
+    """Gated Hub 403 responses propagate instead of falling back to cached tekken.json."""
+    repo_id, _, server_state = local_hub_server
+    gated_cache = tmp_path_factory.mktemp("hf_gated_cache")
+    explicit_mistral = TransformersTokenizer.from_pretrained(
+        repo_id, cache_dir=str(gated_cache), mistral_format=True
+    )
+    assert explicit_mistral.encode(PROMPT) == mistral_common_ids
+    hf_tok = TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(gated_cache))
+    assert hf_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
+    server_state["gated"] = True
+    with pytest.raises(OSError, match="gated repository"):
+        TransformersTokenizer.from_pretrained(repo_id, cache_dir=str(gated_cache))
+
+    offline_tok = TransformersTokenizer.from_pretrained(
+        repo_id, cache_dir=str(gated_cache), local_files_only=True
+    )
+    assert offline_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS

@@ -1,15 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 
-import copy
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Tuple
 
 import torch
-from transformers import AutoConfig, AutoTokenizer, PretrainedConfig, PreTrainedModel
-from transformers.models.auto import CONFIG_MAPPING
+from transformers import AutoTokenizer, PretrainedConfig, PreTrainedModel
 
+from tensorrt_llm._torch.configs.exaone4_5 import Exaone4_5_VisionConfig as Exaone4_5_VisionConfig
+from tensorrt_llm._torch.configs.exaone4_5 import Exaone4_5Config as Exaone4_5Config
+from tensorrt_llm._torch.configs.exaone4_5 import (
+    _normalize_exaone4_5_mtp_layer_types as _normalize_exaone4_5_mtp_layer_types,
+)
 from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import BaseWeightMapper
-from tensorrt_llm.logger import logger
 
 from ...inputs import (
     ContentFormat,
@@ -35,78 +37,6 @@ from .modeling_qwen2vl import (
     Qwen2VLModelBase,
 )
 from .modeling_utils import ModelConfig, register_auto_model, register_vision_encoder
-
-
-def _normalize_exaone4_5_mtp_layer_types(text_config: dict) -> None:
-    """Remove MTP-only entries from the base decoder layer layout."""
-    layer_types = text_config.get("layer_types")
-    num_hidden_layers = text_config.get("num_hidden_layers")
-    num_mtp_layers = text_config.get("_num_mtp_layers")
-    num_nextn_predict_layers = text_config.get("num_nextn_predict_layers")
-
-    if not (
-        isinstance(layer_types, list)
-        and isinstance(num_hidden_layers, int)
-        and isinstance(num_mtp_layers, int)
-        and num_mtp_layers > 0
-        and num_mtp_layers == num_nextn_predict_layers
-        and len(layer_types) == num_hidden_layers + num_mtp_layers
-    ):
-        return
-
-    logger.warning(
-        f"EXAONE 4.5 config includes {num_mtp_layers} trailing MTP layer type(s); "
-        f"excluding them from the {num_hidden_layers}-layer base decoder layout."
-    )
-    text_config["layer_types"] = layer_types[:num_hidden_layers]
-
-
-# transformers >= 5.8 ships native Exaone4.5 configs with the same
-# sub-config-instantiation logic we'd otherwise re-implement here. Prefer
-# the HF classes when available and only register local fallbacks on older
-# releases (where the modules don't exist at all).
-try:
-    from transformers.models.exaone4_5.configuration_exaone4_5 import (
-        Exaone4_5_Config as Exaone4_5Config,
-    )
-    from transformers.models.exaone4_5.configuration_exaone4_5 import Exaone4_5_VisionConfig
-except ImportError:
-
-    class Exaone4_5_VisionConfig(PretrainedConfig):
-        model_type = "exaone4_5_vision"
-        base_config_key = "vision_config"
-
-    AutoConfig.register(Exaone4_5_VisionConfig.model_type, Exaone4_5_VisionConfig, exist_ok=True)
-
-    class Exaone4_5Config(PretrainedConfig):
-        """VLM config: nested `text_config` / `vision_config` from JSON become real sub-configs."""
-
-        model_type = "exaone4_5"
-
-        def __init__(
-            self,
-            text_config: Optional[Union[PretrainedConfig, dict]] = None,
-            vision_config: Optional[Union[PretrainedConfig, dict]] = None,
-            **kwargs,
-        ):
-            if isinstance(text_config, dict):
-                text_config = copy.deepcopy(text_config)
-                _normalize_exaone4_5_mtp_layer_types(text_config)
-                model_type = text_config.get("model_type", "exaone4")
-                # BC: EXAONE 4.5 first released with the text model type
-                # as `exaone4_5_text`, later renamed to `exaone4`.
-                if model_type == "exaone4_5_text":
-                    model_type = "exaone4"
-                text_config["model_type"] = model_type
-                text_config = CONFIG_MAPPING[model_type](**text_config)
-            if isinstance(vision_config, dict):
-                vision_config = copy.deepcopy(vision_config)
-                model_type = vision_config.get("model_type", "exaone4_5_vision")
-                vision_config["model_type"] = model_type
-                vision_config = CONFIG_MAPPING[model_type](**vision_config)
-            super().__init__(text_config=text_config, vision_config=vision_config, **kwargs)
-
-    AutoConfig.register(Exaone4_5Config.model_type, Exaone4_5Config, exist_ok=True)
 
 
 class Exaone4_5InputProcessor(Qwen2VLInputProcessorBase):
@@ -218,6 +148,18 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
 
         self.model_config = model_config
         self.config = model_config.pretrained_config
+        self._mm_token_ids = torch.tensor(
+            [
+                token_id
+                for token_id in (
+                    getattr(self.config, "image_token_id", None),
+                    getattr(self.config, "vision_token_id", None),
+                    getattr(self.config, "video_token_id", None),
+                )
+                if token_id is not None
+            ],
+            dtype=torch.int32,
+        )
 
         if model_config.attn_backend != "TRTLLM":
             raise ValueError("Exaone4.5 only supports TRTLLM backend")
@@ -278,7 +220,9 @@ class Exaone4_5_ForConditionalGeneration(Qwen2VLModelBase):
             self.llm.model.embed_tokens,
             input_ids,
             mm_embeds,
-            **kwargs,
+            mm_token_ids=self.mm_token_ids,
+            text_token_indices=kwargs.get("text_token_indices"),
+            mm_token_indices=kwargs.get("mm_token_indices"),
         )
 
         output_prob = self.llm.forward(

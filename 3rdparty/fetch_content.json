@@ -4,7 +4,7 @@
     {
       "name": "abseil-cpp",
       "git_repository": "https://github.com/abseil/abseil-cpp",
-      "git_tag": "20250512.1",
+      "git_tag": "20260526.0",
       "git_shallow": true
     },
     {

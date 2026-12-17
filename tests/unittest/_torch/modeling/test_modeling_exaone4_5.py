@@ -273,7 +273,9 @@ def test_exaone4_5_config_preserves_unexpected_layer_type_mismatch():
     assert isinstance(layer_types, list)
     layer_types.extend(["sliding_attention", "sliding_attention"])
 
-    with pytest.raises(StrictDataclassClassValidationError, match="number of layer types"):
+    with pytest.raises(
+        StrictDataclassClassValidationError, match=r"number of (?:layer types|`layer_types`)"
+    ):
         Exaone4_5Config(**config)
 
 
