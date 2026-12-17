@@ -30,6 +30,17 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_ctx_insert_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_sparse_prefill_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/ops/moe
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_native_ops.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_pinned_gemms.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_drafter_hooks.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4/test_m31_sm103_tp4_fused_probs.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_native_ops.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_fused_probs.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_drafter_qkv_epilogue.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_drafter_block_attention.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_drafter_glue.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_pdl_launches.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8/test_m31_sm103_tp8_decode_plan.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp8/ops/moe
   # MiniMax-M3.1-Flash sm_103 DEP16 / DEP32 generation ModelCore: the staged router chain against the gate GEMM and the
   # stock route stage, and the pinned weight-first tactics against FlashInfer's can_implement (single GPU).

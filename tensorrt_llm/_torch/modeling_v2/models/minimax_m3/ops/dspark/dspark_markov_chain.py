@@ -17,9 +17,10 @@ Compiled on the first call per shape, which must run outside CUDA-graph capture 
 workspace is collective on its first use: every rank of the TP group calls ``workspace_args`` at the same point.
 
 Variants: batch-1 calls can take ``dspark_markov_chain_kernel_b1`` (``enable_batch1_variant``) and, on top of it, its
-LL flag-in-payload exchange ``dspark_markov_chain_kernel_b1_ll`` (``enable_ll_exchange``); all are bitwise the same
-tokens. Every rank must run the same variant for a call (the switches are process-wide; set them the same way on
-every rank).
+LL flag-in-payload exchange `dspark_markov_chain_kernel_b1_ll` (`enable_ll_exchange`); calls of 2 ..
+`batched_max_batch()` requests can take `dspark_markov_chain_kernel_bn` (`enable_batched_variant`). All variants
+produce bitwise the same tokens. Every rank must run the same variant for a call (the switches are process-wide; set
+them the same way on every rank).
 """
 
 from __future__ import annotations
@@ -71,10 +72,16 @@ _cached_inputs = [
 _cached_taken = [False]  # a call took its accepted inputs from the cache (see cached_inputs_taken)
 
 
-def _kernel_module(batch1: bool = False, ll: bool = False):
-    """The CuTe DSL kernel beside this file (or, for ``batch1``, its batch-1 variant; with ``ll`` too, the batch-1
-    variant with the LL exchange), imported on first use (it pulls in cutlass)."""
-    name = ("kernel_b1_ll" if ll else "kernel_b1") if batch1 else "kernel"
+_batched_variant = [
+    False
+]  # Calls of 2 .. _batched_max[0] requests take dspark_markov_chain_kernel_bn (see enable_batched_variant).
+_batched_max = [4]  # The batched kernel's largest batch (set with enable_batched_variant).
+
+
+def _kernel_module(batch1: bool = False, ll: bool = False, bn: bool = False):
+    """The CuTe DSL kernel beside this file (for `batch1`, its batch-1 variant; with `ll` too, the batch-1 variant with
+    the LL exchange; for `bn`, the batched variant), imported on first use (it pulls in cutlass)."""
+    name = ("kernel_b1_ll" if ll else "kernel_b1") if batch1 else ("kernel_bn" if bn else "kernel")
     mod = _modules.get(name)
     if mod is None:
         # Literal module names, so the CI import analysis reads each one.
@@ -82,6 +89,8 @@ def _kernel_module(batch1: bool = False, ll: bool = False):
             mod = importlib.import_module(".dspark_markov_chain_kernel_b1_ll", __package__)
         elif name == "kernel_b1":
             mod = importlib.import_module(".dspark_markov_chain_kernel_b1", __package__)
+        elif name == "kernel_bn":
+            mod = importlib.import_module(".dspark_markov_chain_kernel_bn", __package__)
         else:
             mod = importlib.import_module(".dspark_markov_chain_kernel", __package__)
         _modules[name] = mod
@@ -117,6 +126,31 @@ def enable_ll_exchange(enabled: bool = True) -> bool:
     same way on every rank, before the first call of a shape."""
     _ll_exchange[0] = bool(enabled)
     return _ll_exchange[0]
+
+
+def enable_batched_variant(enabled: bool = True, max_batch: int = 4) -> bool:
+    """Run calls of 2 .. `max_batch` requests on dspark_markov_chain_kernel_bn.
+
+    That is the general kernel with the position loop run over the requests together: every request's base loads
+    before the W1 wait, each markov_w2 block is read once for up to four requests (each with its own FMA chain), and
+    each request has its own poll group of warps. The tokens are bitwise the same (same per-row arithmetic, total
+    argmax order). Batch-1 calls keep their kernel. Off by default; set it the same way on every rank, before the
+    first call of a shape.
+    """
+    if enabled:
+        _batched_max[0] = max(2, min(int(max_batch), _kernel_module(bn=True).MAX_BATCH))
+    _batched_variant[0] = bool(enabled)
+    return _batched_variant[0]
+
+
+def batched_engaged(batch: int) -> bool:
+    """Whether a call of ``batch`` requests runs the batched kernel under the current switches."""
+    return bool(_batched_variant[0]) and 2 <= int(batch) <= _batched_max[0]
+
+
+def batched_max_batch() -> int:
+    """The batched kernel's largest batch (0 while it is off)."""
+    return _batched_max[0] if _batched_variant[0] else 0
 
 
 def enable_cached_inputs(enabled: bool = True) -> bool:
@@ -359,6 +393,7 @@ def _launch(
         and _ll_exchange[0]
         and _kernel_module(batch1=True, ll=True).supports(rows, grid, block, batch)
     )
+    bn = (not batch1) and batched_engaged(batch)
     if kern.buffer_words(block, batch, slots, grid) > buf_words:
         raise ValueError("dspark_markov_chain: the exchange does not fit the workspace buffers")
     if ll:
@@ -414,7 +449,7 @@ def _launch(
     use_pdl = get_env_enable_pdl()
     stream = cuda_driver.CUstream(torch.cuda.current_stream(device).cuda_stream)
     consts = (grid, rows // grid, rows, block, batch, slots, 1, buf_words, True, _fp32_sum[0])
-    key = consts + (use_pdl, batch1, ll)
+    key = consts + (use_pdl, batch1, ll) + (("bn",) if bn else ())
     fn = _compiled.get(key)
     if fn is None:
         if torch.cuda.is_current_stream_capturing():
@@ -425,7 +460,12 @@ def _launch(
             fn = _compiled.get(key)
             if fn is None:
                 fn = _compiled[key] = cute.compile(
-                    _kernel_module(batch1, ll).k3_markov, *args, *scalars, *consts, use_pdl, stream
+                    _kernel_module(batch1, ll, bn).k3_markov,
+                    *args,
+                    *scalars,
+                    *consts,
+                    use_pdl,
+                    stream,
                 )
     fn(*args, *scalars, stream)
     return tokens
