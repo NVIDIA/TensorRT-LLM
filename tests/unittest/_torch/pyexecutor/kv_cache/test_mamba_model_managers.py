@@ -1942,6 +1942,7 @@ def test_mamba_seed_reset_matches_between_intermediate_and_replay():
     replay.cache_buf_idx.fill_(1)
     history = [replay.old_x, replay.old_B, replay.old_dt, replay.old_dA_cumsum]
     for buffer in history:
+        assert isinstance(buffer, torch.Tensor)
         buffer.fill_(4)
     slots = torch.tensor([3, 1])
     for state in (intermediate, replay):
@@ -1952,6 +1953,7 @@ def test_mamba_seed_reset_matches_between_intermediate_and_replay():
     assert replay.prev_num_accepted_tokens.tolist() == [7, 0, 7, 0, 7]
     assert replay.cache_buf_idx.tolist() == [1, 0, 1, 0, 1]
     for buffer in history:
+        assert isinstance(buffer, torch.Tensor)
         assert torch.count_nonzero(buffer[:, slots]) == 0
         assert torch.all(buffer[:, [0, 2, 4]] == 4)
     for state in (intermediate, replay):
@@ -3371,6 +3373,7 @@ def test_kda_mixer_validates_conv_width_and_gates_optimized_decode(monkeypatch):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
     from tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer import KimiKDALinearAttention
 
+    monkeypatch.setenv("TLLM_KDA_ENABLE_OPT_PREFILL", "1")
     monkeypatch.setattr(_kda_kernels, "is_kda_optimized_supported", lambda: True)
     monkeypatch.setattr(_kda_kernels, "is_intree_prefill_available", lambda: True)
     monkeypatch.setattr(_kda_kernels, "is_intree_mtp_available", lambda: True)
