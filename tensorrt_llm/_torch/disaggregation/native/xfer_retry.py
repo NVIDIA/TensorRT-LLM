@@ -38,12 +38,13 @@ PyTorch cache, so the mapping that failed for lack of memory can succeed. A mapp
 down to zero free bytes, and only the driver-side allocation fails then. The driver also reports
 "out of memory" for a mapping while the device has plenty of free memory; emptying the PyTorch cache
 then gains nothing and unmaps pages PyTorch must map again, and a PyTorch mapping that fails is not
-retried. After a recovered transfer the reserve is refilled.
+retried. After a recovered transfer the reserve is refilled. The sender allocates the reserve when it
+first posts a transfer that can be retried, and releases it at shutdown.
 
 Settings (module constants): ``MAX_RETRIES`` retries per request (posts = 1 + this), a first backoff of
 ``BACKOFF_MS`` growing x4 per retry, no retry starting later than ``BUDGET_MS`` after the first post,
 ``torch.cuda.empty_cache()`` before a re-post only when the device has less than ``EMPTY_CACHE_BELOW_MIB``
-free, and ``MAP_RESERVE_MB`` of device memory held back from PyTorch at startup.
+free, and ``MAP_RESERVE_MB`` of device memory held back from PyTorch for the retries.
 """
 
 from __future__ import annotations
@@ -108,8 +109,8 @@ def is_retryable(detail: Optional[str]) -> bool:
 class MapReserve:
     """Device memory held outside PyTorch for transfer-agent peer mappings.
 
-    Allocated as physical chunks (cuMemCreate, never mapped) when the KV transfer worker starts, so
-    PyTorch's expandable segments cannot grow into it. A retry releases it with cuMemRelease (no
+    Allocated as physical chunks (cuMemCreate, never mapped) before the first transfer that can be
+    retried, so PyTorch's expandable segments cannot grow into it. A retry releases it with cuMemRelease (no
     device synchronization) so the failing mapping finds free memory; a recovered transfer refills it.
     """
 
@@ -167,20 +168,34 @@ class MapReserve:
 
 
 _reserve: Optional[MapReserve] = None
+# Set once the reserve was created or its creation failed, so a failure is not retried per transfer.
+_reserve_initialized = False
 _reserve_lock = threading.Lock()
 
 
-def init_map_reserve(device_id: int) -> Optional[MapReserve]:
-    """Create the process map reserve once."""
-    global _reserve
+def init_map_reserve(device_id: int) -> None:
+    """Create the process map reserve once; later calls return at once."""
+    global _reserve, _reserve_initialized
+    if _reserve_initialized:
+        return
     with _reserve_lock:
-        if _reserve is None:
-            try:
-                _reserve = MapReserve(device_id, MAP_RESERVE_MB)
-            except Exception as error:  # the reserve is an aid, never a startup failure
-                logger.warning(f"KV_XFER_MAP_RESERVE disabled: {error}")
-                return None
-        return _reserve
+        if _reserve_initialized:
+            return
+        _reserve_initialized = True
+        try:
+            _reserve = MapReserve(device_id, MAP_RESERVE_MB)
+        except Exception as error:  # the reserve is an aid, never a transfer failure
+            logger.warning(f"KV_XFER_MAP_RESERVE disabled: {error}")
+
+
+def release_map_reserve() -> None:
+    """Give the process map reserve back to the driver; a later `init_map_reserve` creates it again."""
+    global _reserve, _reserve_initialized
+    with _reserve_lock:
+        reserve, _reserve = _reserve, None
+        _reserve_initialized = False
+    if reserve is not None:
+        reserve.release_all()
 
 
 def _device_free_bytes() -> Optional[int]:

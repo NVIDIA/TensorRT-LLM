@@ -2497,10 +2497,6 @@ class DFlashWorker(SpecWorkerBase):
         self._fused_block_refresh = refresh
         return refresh is not None
 
-    def enable_full_slot_arena(self) -> None:
-        """Size the worker-owned context arena by the full seq-slot range (num_seq_slots). The arena always spans
-        it (see _lazy_init_ctx_buffers), so this keeps that sizing."""
-
     def enable_fused_ctx_len_refresh(self, refresh) -> bool:
         """Install a target's one-launch stored-context length refresh (None, the default, keeps the stock lines).
 
@@ -2763,15 +2759,10 @@ class DFlashWorker(SpecWorkerBase):
             self._ctx_stored_host[slot] = value
 
         pinned = prefer_pinned()
-        entries = [
-            (target, mapping, dtype)
-            for target, mapping, dtype in (
-                (self._ctx_len, updates, torch.long),
-                (self._ctx_base_pages, bases, torch.long),
-                (self._ctx_stored, stored, torch.bool),
-            )
-            if mapping
-        ]
+        tables = [(self._ctx_len, updates, torch.long), (self._ctx_base_pages, bases, torch.long)]
+        if stored:
+            tables.append((self._ctx_stored, stored, torch.bool))
+        entries = [(target, mapping, dtype) for target, mapping, dtype in tables if mapping]
         if pinned and len({t.device for t, _, _ in entries}) == 1:
             # One pinned int64 upload of every (slots, values) pair instead of one copy per table; the bool values
             # go up as 0 / 1 and are cast back on the device, so each target gets the same scatter.

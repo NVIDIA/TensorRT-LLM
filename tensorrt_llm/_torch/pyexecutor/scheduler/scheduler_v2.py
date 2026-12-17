@@ -608,14 +608,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._store_probes: dict[int, Optional[int]] = {}
         # The local depth each store probe was measured from, which the lease touch re-probes from.
         self._store_probe_local_end: dict[int, int] = {}
-        # Early admission: a first chunk whose prefix the KV connector loads asynchronously is
-        # parked as soon as its pages are allocated (KVCacheManagerV2.
-        # park_for_async_connector_load) and charged no batch slot, token budget or prefix
-        # contribution, so the pass keeps filling the step with work that is ready to compute.
-        # The parked request keeps its pages and re-enters when its load lands. Whether it
-        # applies is resolved on the first context pass (None until then), once the connector's
-        # mode is final; see _resolve_early_admission.
-        self._early_admission: Optional[bool] = None
         # Lease renewal for the stored prefixes of waiting first-chunk requests (opt-in: the
         # constructor argument; TLLM_STORE_LEASE_TOUCH=1 / 0 turns it on / off either way).
         self._lease_touch: Optional[_StoreLeaseTouch] = (
@@ -1500,10 +1492,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         )
         if self._oop_gate_track:
             self._oop_gate_begin_phase2(pending_ctx)
-        early_admission = self._early_admission
-        if early_admission is None and pending_ctx:
-            early_admission = self._resolve_early_admission()
-        num_parked = 0
         # A deferral behind an in-flight contributor leaves nothing on any of
         # the scheduled lists, so the deadlock detector below would read the
         # iteration as a stall even though the contributor is running. Deferring
@@ -1723,16 +1711,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                             eligible_left += 1
                         ctx_requests.append(req)
                         continue
-                    if (
-                        early_admission
-                        and remote_mode is None
-                        and self._early_parks_after_store_probe(req)
-                        and self.kv_cache_manager.park_for_async_connector_load(req)
-                    ):
-                        # Pages (and completion headroom) stay held; no slot, tokens or prefix
-                        # contribution is spent, so the scan goes on for work ready to compute.
-                        num_parked += 1
-                        continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
                     if self._prefix_wait_planner is not None:
@@ -1777,7 +1755,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             or evicted
             or recompute_paused
             or deferred_behind_contributor
-            or num_parked
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
         )
@@ -1999,46 +1976,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         if store_end is None or store_end <= position:
             return position
         return min(store_end, max(req.prompt_len - 1, position))
-
-    # ---- Early admission of asynchronous connector loads ----
-
-    def _resolve_early_admission(self) -> bool:
-        """Decide once whether admitted first chunks can be parked for their connector load.
-
-        Logs the decision once per rank, with the conditions that prevent it.
-        """
-        blockers = []
-        if self.cross_kv_cache_manager is not None:
-            blockers.append("cross_cache")
-        if self.peft_cache_manager is not None:
-            blockers.append("peft")
-        if self.has_cp_helix:
-            blockers.append("helix_cp")
-        manager = self.kv_cache_manager
-        if manager.kv_connector_manager is None:
-            blockers.append("no_connector")
-        else:
-            blockers.extend(manager.early_connector_admission_blockers())
-        self._early_admission = not blockers
-        # Without a connector there is nothing to report.
-        log = logger.debug if "no_connector" in blockers else logger.info
-        log(
-            f"KVCacheV2Scheduler early connector admission: enabled={self._early_admission} "
-            f"blocked_by={blockers}"
-        )
-        return self._early_admission
-
-    def _early_parks_after_store_probe(self, req: LlmRequest) -> bool:
-        """Whether an admitted *req* is worth a connector query at admission.
-
-        Only a first chunk is queried. When the store-aware ranking already probed the store
-        and found nothing to load, the query parks nothing, so the final-batch query handles
-        the request.
-        """
-        if not req.is_first_context_chunk:
-            return False
-        probes = self._store_probes
-        return req.py_request_id not in probes or probes[req.py_request_id] is not None
 
     def _lease_touch_pass(self, active_requests: RequestList, scheduled_ctx: RequestList) -> None:
         """Re-probe the waiting first-chunk context requests whose probe is due.

@@ -35,9 +35,6 @@ find_package(
   COMPONENTS Interpreter
   REQUIRED)
 set(MSA_OUT ${CMAKE_CURRENT_BINARY_DIR}/msa_fmha_sm100)
-# build_wheel.py installs MSA_OUT only when this file reads ON. The family
-# CMakeLists.txt writes OFF before each configure.
-file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/msa_fmha_sm100_built.txt "ON")
 get_filename_component(MSA_CUDA_HOME ${CMAKE_CUDA_COMPILER} DIRECTORY)
 get_filename_component(MSA_CUDA_HOME ${MSA_CUDA_HOME} DIRECTORY)
 
@@ -282,3 +279,12 @@ add_custom_target(msa_fmha_sm100_aot ALL DEPENDS ${MSA_OUTPUTS})
 # The wheel build requests modeling_v2_libs, not ALL; build_wheel.py installs
 # these modules from MSA_OUT.
 add_dependencies(modeling_v2_libs msa_fmha_sm100_aot)
+# The manifest of the modules this configure builds, one path relative to
+# MSA_OUT per line. build_wheel.py installs these files and no others.
+set(MSA_MANIFEST "")
+foreach(output ${MSA_OUTPUTS})
+  file(RELATIVE_PATH output_path ${MSA_OUT} ${output})
+  string(APPEND MSA_MANIFEST "${output_path}\n")
+endforeach()
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/msa_fmha_sm100_modules.txt
+     "${MSA_MANIFEST}")

@@ -1053,7 +1053,6 @@ class Sender(SenderBase):
         self._fabric = fabric_writer.FabricWriter.create(agent, self._device_id)
         # Bounded re-post of transient transfer-agent failures (non-ownership path only).
         self._xfer_retry_policy = xfer_retry.RetryPolicy()
-        xfer_retry.init_map_reserve(self._device_id)
         # Idents of the send workers inside a fabric job, its wait or its transfer-agent fallback.
         self._fabric_job_threads: Set[int] = set()
         self._num_threads = KV_TRANSFER_NUM_THREADS
@@ -2032,6 +2031,8 @@ class Sender(SenderBase):
                 # Reserve every group member until the worker can no longer write.
                 with task.lock:
                     task._native_inflight += 1
+            # The memory the re-post loop below releases before a re-post.
+            xfer_retry.init_map_reserve(self._device_id)
             try:
                 for index, member in enumerate(requests):
                     started_at = time.monotonic()
@@ -3980,6 +3981,7 @@ class Sender(SenderBase):
             except Exception as e:
                 logger.warning(f"Failed to stop dealer during Sender shutdown: {e}")
         self._dealers.clear()
+        xfer_retry.release_map_reserve()
         self._shutdown = True
 
     def __del__(self):

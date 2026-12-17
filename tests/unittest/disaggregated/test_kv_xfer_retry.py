@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import threading
-from unittest.mock import Mock
+from unittest.mock import Mock, create_autospec
 
 import pytest
 
@@ -54,8 +54,14 @@ def _policy(**overrides) -> xfer_retry.RetryPolicy:
 
 
 @pytest.fixture(autouse=True)
-def _no_memory_relief(monkeypatch: pytest.MonkeyPatch) -> None:
+def map_reserve(monkeypatch: pytest.MonkeyPatch) -> Mock:
+    """No memory relief and no device reserve; returns the stand-in for the reserve class."""
     monkeypatch.setattr(xfer_retry, "relieve_device_memory", lambda policy: "relief=none")
+    reserve_cls = create_autospec(xfer_retry.MapReserve)
+    monkeypatch.setattr(xfer_retry, "MapReserve", reserve_cls)
+    monkeypatch.setattr(xfer_retry, "_reserve", None)
+    monkeypatch.setattr(xfer_retry, "_reserve_initialized", False)
+    return reserve_cls
 
 
 def _prepare(clock: _Clock, status: Mock, *, sleep=None, task_open=lambda: True, deadline=None):
@@ -198,6 +204,7 @@ def _sender(statuses: list, **policy):
     sender._enforce_physical_ownership = False
     sender._context_first_ownership = False
     sender._fabric = None
+    sender._device_id = 0
     sender._agent = Mock(
         submit_transfer_requests=Mock(side_effect=statuses),
         check_remote_descs=Mock(return_value=True),
@@ -221,15 +228,31 @@ def _request(transfer_mod) -> Mock:
     return Mock(op=transfer_mod.TransferOp.WRITE, remote_name="gen-peer")
 
 
-def test_transient_backend_error_is_reposted_and_recovers() -> None:
+def test_transient_backend_error_is_reposted_and_recovers(map_reserve: Mock) -> None:
     first, second = _status(False), _status(True)
     sender, mod = _sender([first, second])
     request = _request(mod)
 
+    map_reserve.assert_not_called()
     assert sender._submit_transfer(_task(mod), 3, request) == (True, None)
     assert sender._agent.submit_transfer_requests.call_count == 2
     sender._agent.submit_transfer_requests.assert_called_with(request)
     first.release.assert_called_once_with()
+    # The retry path allocates the map reserve on its first entry.
+    map_reserve.assert_called_once_with(0, xfer_retry.MAP_RESERVE_MB)
+
+
+def test_map_reserve_is_created_once_and_released(map_reserve: Mock) -> None:
+    xfer_retry.init_map_reserve(0)
+    xfer_retry.init_map_reserve(0)
+    map_reserve.assert_called_once_with(0, xfer_retry.MAP_RESERVE_MB)
+    reserve = map_reserve.return_value
+
+    xfer_retry.release_map_reserve()
+    reserve.release_all.assert_called_once_with()
+    assert xfer_retry._reserve is None
+    xfer_retry.release_map_reserve()  # Nothing is held: a second release is a no-op.
+    reserve.release_all.assert_called_once_with()
 
 
 def test_persistent_backend_error_gives_up_after_max_retries() -> None:
