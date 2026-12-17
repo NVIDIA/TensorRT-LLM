@@ -2515,6 +2515,10 @@ def _create_manager_and_capture_config(
             assert kwargs.get("shared_draft_block_width") == factory_overrides.get(
                 "shared_draft_block_width"
             )
+            if factory_overrides.get("numa_local_pinned_buffers"):
+                assert kwargs["numa_local_pinned_buffers"] is True
+            else:
+                assert "numa_local_pinned_buffers" not in kwargs
 
     model_config = Mock()
     model_config.pretrained_config = pretrained
@@ -2566,6 +2570,16 @@ def _mixed_schedule_pretrained(layer_types: list[str], **overrides: object) -> S
     )
     fields.update(overrides)
     return SimpleNamespace(**fields)
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_v2_factory_forwards_numa_only_when_enabled(enabled: bool) -> None:
+    _create_manager_and_capture_config(
+        _mixed_schedule_pretrained([_FULL]),
+        KvCacheConfig(),
+        max_seq_len=128,
+        numa_local_pinned_buffers=enabled,
+    )
 
 
 @pytest.mark.parametrize("publish_model_geometry", [False, True])

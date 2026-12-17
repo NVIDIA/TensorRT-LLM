@@ -14,7 +14,7 @@ import torch
 from cuda.bindings import driver
 
 from tensorrt_llm._torch.modules.engram import _host_memory as engram_memory
-from tensorrt_llm._torch.pyexecutor import numa_pinned
+from tensorrt_llm._torch.pyexecutor import host_stall, numa_pinned
 from tensorrt_llm._torch.pyexecutor.kv_cache import host_memory, remote_donor
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 
@@ -34,6 +34,31 @@ def test_default_and_pageable_buffers_do_not_query_numa() -> None:
             numa_pinned.numa_pinned_empty(16, dtype=torch.uint8, pin_memory=True)
             native.assert_called_once_with((16,), dtype=torch.uint8, device="cpu", pin_memory=True)
         allocate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "result, node, use_fallback",
+    [
+        (driver.CUresult.CUDA_SUCCESS, 0, False),
+        (driver.CUresult.CUDA_SUCCESS, -1, True),
+        (driver.CUresult.CUDA_ERROR_INVALID_VALUE, 0, True),
+    ],
+)
+def test_gpu_numa_node(result: driver.CUresult, node: int, use_fallback: bool) -> None:
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(driver, "cuDeviceGetAttribute", return_value=(result, node)) as query,
+        patch.object(host_stall, "_gpu_numa", return_value=1) as fallback,
+    ):
+        resolved = numa_pinned.gpu_numa_node(2)
+
+    query.assert_called_once_with(driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, 2)
+    if use_fallback:
+        fallback.assert_called_once_with(2)
+        assert resolved == 1
+    else:
+        fallback.assert_not_called()
+        assert resolved == 0
 
 
 @pytest.fixture
