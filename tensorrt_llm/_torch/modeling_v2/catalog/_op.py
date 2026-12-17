@@ -45,6 +45,7 @@ from __future__ import annotations
 
 import contextlib
 import enum
+import zlib
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, Mapping
@@ -92,6 +93,7 @@ class Arch(str, enum.Enum):
     SM_100 = "sm_100"
     SM_103 = "sm_103"
     SM_107 = "sm_107"
+    SM_120 = "sm_120"
 
 
 @dataclass(frozen=True)
@@ -110,6 +112,14 @@ class Cell:
 
     why: str
     spec: Mapping[str, Any] = field(default_factory=dict)
+    #: The base of the cell's random inputs, for an entry whose test draws them.
+    #: None derives it from `why` (`seed_base`); set it when the inputs must not
+    #: follow the wording.
+    seed: int | None = None
+
+    def seed_base(self) -> int:
+        """The base an entry's test derives this cell's random inputs from."""
+        return zlib.crc32(self.why.encode()) if self.seed is None else self.seed
 
 
 class OpWrapper(ABC):
@@ -122,8 +132,8 @@ class OpWrapper(ABC):
     exactly what the kernel receives.
 
     What that keeps true: what an entry computes is a pure function of its
-    arguments, so `CELLS` covers the entry's whole input space, and `reference`
-    and `is_valid` mirror `__call__` directly.
+    arguments. `CELLS` covers the entry's input configurations, `is_valid`
+    mirrors `__call__`, and `reference` normally takes the same operands.
 
     Instances carry no state, so one module-level instance per entry is the
     normal way to reach it; a target may also construct its own.
@@ -153,10 +163,9 @@ class OpWrapper(ABC):
         call site that passes it by keyword. Say which ones are ignored in the
         docstring; nothing in this repo's lint objects to an unused parameter.
 
-        Collectives are the one documented exception to mirroring at all. A
-        collective's output is not a function of what the calling rank holds, so
-        a reference given only the local `input` could state nothing; those take
-        the group's inputs in rank order and say so in their own docstring.
+        Collective references take the group's inputs in rank order. Packed
+        NVFP4 MoE references take the original expert operands and quantization
+        scales so the numerical comparison can detect weight-layout errors.
 
         Accumulate in fp32 and round once at the end: the reference has to be
         the more accurate side, or the test's band measures the reference

@@ -30,6 +30,7 @@ import types
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Protocol
 
 import pytest
 
@@ -109,6 +110,7 @@ def op(monkeypatch: pytest.MonkeyPatch) -> types.ModuleType:
         functools=functools,
         inspect=inspect,
         weakref=weakref,
+        Protocol=Protocol,
         torch=SimpleNamespace(bfloat16="torch.bfloat16"),
         cutlass=SimpleNamespace(BFloat16="torch.bfloat16", Int32="int32", Int64="int64"),
         TunableRunner=object,
@@ -184,7 +186,8 @@ def test_bf16_localized_query_and_runner_share_consumer(
     query = {
         key: value for key, value in problem.items() if key not in {"local_rank", "output_dtype"}
     }
-    assert op.query_megamoe_kernel_properties(**query) == (
+    properties = op.query_megamoe_kernel_properties(**query)
+    assert (properties.shared_workspace_bytes, properties.supports_direct_inputs) == (
         (512, True) if capacity <= 1024 else (1024, False)
     )
     runner = op.Sm100MegaMoENvfp4Runner(**problem)

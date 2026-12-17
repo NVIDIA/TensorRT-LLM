@@ -56,6 +56,16 @@
   scenario: Disaggregated Generation
   gpu_compatibility: "B200, B300, GB200, GB300"
   disagg: true
+- model: Qwen/Qwen4-35B-A3B
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-bf16-rtx-pro-6000.yaml
+  scenario: Single RTX PRO 6000
+  gpu_compatibility: "H100, H200, B200, B300, GB200, GB300, RTX PRO 6000, Vera Rubin"
+- model: Qwen/Qwen4-35B-A3B-FP8
+  arch: Qwen4ExpForConditionalGeneration
+  config_path: examples/configs/curated/qwen4-35b-a3b-fp8-rtx-pro-6000.yaml
+  scenario: Single RTX PRO 6000
+  gpu_compatibility: "H100, H200, B200, B300, GB200, GB300, RTX PRO 6000, Vera Rubin"
 - model: nvidia/Qwen3.5-397B-A17B-NVFP4
   arch: Qwen3_5MoeForCausalLM
   config_path: examples/configs/curated/qwen3.5.yaml
@@ -165,6 +175,11 @@
   config_path: examples/configs/curated/llama-4-scout.yaml
   scenario: Max Throughput
   gpu_compatibility: "Any"
+- model: moonshotai/Kimi-K3.1-Pro
+  arch: KimiK31ForConditionalGeneration
+  config_path: examples/configs/curated/kimi-k3.1-pro-dep16-dflash2.yaml
+  scenario: General deployment
+  gpu_compatibility: "GB300"
 - model: nvidia/Kimi-K2-Thinking-NVFP4
   arch: DeepseekV3ForCausalLM
   config_path: examples/configs/curated/kimi-k2-thinking.yaml

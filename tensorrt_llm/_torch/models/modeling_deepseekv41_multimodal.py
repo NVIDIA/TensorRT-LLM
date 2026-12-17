@@ -3,7 +3,7 @@
 """DeepSeek-V4.1 image encoder and text-model integration."""
 
 import copy
-from typing import Sequence
+from typing import Any, Dict, Optional, Sequence
 
 import torch
 from torch import nn
@@ -11,16 +11,22 @@ from transformers import PreTrainedModel
 
 from tensorrt_llm.inputs import (
     ContentFormat,
+    MultimodalItemMetadata,
+    MultimodalItemPartition,
     MultimodalPlaceholderMetadata,
     register_input_processor,
 )
-from tensorrt_llm.inputs.multimodal import MultimodalParams
+from tensorrt_llm.inputs.multimodal import MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalParams
 
 from ..model_config import ModelConfig
 from .deepseek_v41_processor import IMAGE_PLACEHOLDER, DeepseekV41InputProcessor
 from .deepseek_v41_vision import DeepseekV41Aligner, DeepseekV41VisionModel
 from .modeling_deepseekv41 import DeepseekV41ForCausalLM
-from .modeling_multimodal_mixin import MultimodalModelMixin
+from .modeling_multimodal_mixin import (
+    EncoderGroup,
+    MultimodalModelMixin,
+    encode_multimodal_by_groups,
+)
 from .modeling_utils import register_auto_model
 
 
@@ -155,8 +161,28 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
     def post_load_weights(self) -> None:
         self.llm.post_load_weights()
 
-    def load_weights(self, weights, weight_mapper=None) -> None:
-        if self.vision is not None:
+    def load_weights(
+        self,
+        weights: Dict[str, Any],
+        weight_mapper: Optional[Any] = None,
+        allow_partial_loading: bool = False,
+    ) -> None:
+        """Load vision/aligner/separator weights and delegate language weights to ``self.llm``.
+
+        Args:
+            weights: Mapping of checkpoint keys to tensors or lazy slices.
+            weight_mapper: Optional checkpoint weight mapper (unused; preserved for hook parity).
+            allow_partial_loading: Allow updating a subset of weights in place during refit
+                without requiring absent vision or language tensors.
+        """
+        if self.vision is not None and (
+            not allow_partial_loading
+            or any(
+                key.startswith(("vision.", "aligner."))
+                or key in ("image_start", "image_end", "image_newline")
+                for key in weights
+            )
+        ):
             device = self.text_embedding_layer.weight.device
             if device.type == "meta":
                 device = torch.device("cuda", torch.cuda.current_device())
@@ -174,53 +200,109 @@ class DeepseekV41ForConditionalGeneration(MultimodalModelMixin, PreTrainedModel)
                 return value.to(device=device, dtype=dtype)
 
             for prefix, module in (("vision", self.vision), ("aligner", self.aligner)):
+                sd = module.state_dict()
+                if allow_partial_loading:
+                    unknown = sorted(
+                        key
+                        for key in weights
+                        if key.startswith(f"{prefix}.") and key[len(prefix) + 1 :] not in sd
+                    )
+                    if unknown:
+                        raise ValueError(
+                            f"Unknown DeepSeek-V4.1 {prefix} checkpoint keys: {unknown[:8]}"
+                        )
                 state = {
                     name: load_image_weight(f"{prefix}.{name}", target.shape, target.dtype)
-                    for name, target in module.state_dict().items()
+                    for name, target in sd.items()
+                    if not allow_partial_loading or f"{prefix}.{name}" in weights
                 }
-                module.load_state_dict(state, strict=True, assign=True)
+                if state:
+                    module.load_state_dict(
+                        state,
+                        strict=not allow_partial_loading,
+                        assign=not allow_partial_loading,
+                    )
             for name in ("image_start", "image_end", "image_newline"):
+                if allow_partial_loading and name not in weights:
+                    continue
                 value = load_image_weight(name, (self.embedding_dim,), self.embedding_dtype)
-                setattr(self, name, nn.Parameter(value))
+                existing = getattr(self, name, None)
+                if (
+                    allow_partial_loading
+                    and isinstance(existing, nn.Parameter)
+                    and not existing.is_meta
+                ):
+                    existing.data.copy_(value)
+                else:
+                    setattr(self, name, nn.Parameter(value))
         # Preserve lazy checkpoint metadata and consumable-weight ownership.
-        self.llm.load_weights(weights)
+        self.llm.load_weights(weights, allow_partial_loading=allow_partial_loading)
+
+    def _encode_images(self, pixel_values, image_grid_hw, llm_grid_hw):
+        height, width = image_grid_hw
+        grid_height, grid_width = llm_grid_hw
+        features = self.vision(pixel_values, height, width)
+        features = self.aligner(features, height, width)
+        batch, count, hidden = features.shape
+        if count != grid_height * grid_width:
+            raise ValueError("DeepSeek-V4.1 image grid does not match its placeholder span")
+        newline = self.image_newline.to(features.dtype).expand(batch, 1, hidden)
+        pieces = [self.image_start.to(features.dtype).expand(batch, 1, hidden)]
+        for scanline in features.reshape(batch, grid_height, grid_width, hidden).unbind(1):
+            pieces.extend((scanline, newline))
+        pieces.append(self.image_end.to(features.dtype).expand(batch, 1, hidden))
+        return torch.cat(pieces, dim=1).flatten(0, 1)
 
     def encode_multimodal_inputs(
         self, multimodal_params: Sequence[MultimodalParams]
     ) -> torch.Tensor:
         if self.vision is None or self.aligner is None:
             raise ValueError("Raw images require a local DeepSeek-V4.1 vision encoder")
-        embeddings = []
+        views = []
         device = self.text_embedding_layer.weight.device
+        partitions = {
+            "image": {
+                "pixel_values": MultimodalItemPartition.batched(),
+                # Each view holds one image, so its grid belongs to the whole view.
+                "image_grid_hw": MultimodalItemPartition.shared(),
+                "llm_grid_hw": MultimodalItemPartition.shared(),
+            }
+        }
         for param in multimodal_params:
-            images = param.multimodal_data["image"]
-            patches = images["pixel_values"]
-            grids = images["image_grid_hw"]
-            llm_grids = images["llm_grid_hw"]
-            lengths = images["num_tokens"]
-            if not (len(patches) == len(grids) == len(llm_grids) == len(lengths)):
-                raise ValueError("DeepSeek-V4.1 image metadata lengths disagree")
-            for pixels, (height, width), (rows, columns), length in zip(
-                patches, grids, llm_grids, lengths
+            image = param.multimodal_data["image"]
+            # Rotary positions and spatial downsampling depend on both grid dimensions.
+            for pixels, grid, llm_grid, length in zip(
+                image["pixel_values"],
+                image["image_grid_hw"],
+                image["llm_grid_hw"],
+                image["num_tokens"],
+                strict=True,
             ):
-                pixels = pixels.to(device=device, dtype=self.embedding_dtype)
-                features = self.aligner(self.vision(pixels, height, width), height, width)
-                if features.shape[0] != rows * columns or length != rows * (columns + 1) + 2:
+                rows, columns = llm_grid
+                if length != rows * (columns + 1) + 2:
                     raise ValueError("DeepSeek-V4.1 image grid does not match its placeholder span")
-                features = features.reshape(rows, columns, self.embedding_dim)
-                newline = self.image_newline.to(features.dtype).expand(rows, 1, -1)
-                embeddings.append(
-                    torch.cat(
-                        (
-                            self.image_start.to(features.dtype).unsqueeze(0),
-                            torch.cat((features, newline), dim=1).flatten(0, 1),
-                            self.image_end.to(features.dtype).unsqueeze(0),
-                        )
+                pixels = pixels.to(device=device, dtype=self.embedding_dtype)
+                views.append(
+                    MultimodalParams(
+                        multimodal_data={
+                            "image": {
+                                "pixel_values": pixels.flatten(1).unsqueeze(0),
+                                "image_grid_hw": grid,
+                                "llm_grid_hw": llm_grid,
+                            },
+                            MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
+                                [("image", 0)],
+                                encoder_token_lengths=[pixels.shape[0]],
+                                output_embedding_lengths=[length],
+                                input_partitions=partitions,
+                            ),
+                        }
                     )
                 )
-        if not embeddings:
+        if not views:
             raise ValueError("No images supplied to DeepSeek-V4.1 encoder")
-        return torch.cat(embeddings)
+        group = EncoderGroup(("image",), self._encode_images)
+        return encode_multimodal_by_groups((group,), views, self)
 
     def get_language_model_extra_forward_kwargs(
         self, *, raw_input_ids, position_ids, mm_inputs, **forward_kwargs

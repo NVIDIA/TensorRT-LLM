@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
-def resolve_minimax_h3(config, checkpoint_dir):
-    from .models.minimax_h3.pipeline_registry import route
-
-    return route(config, checkpoint_dir)
+def register_pipelines() -> None:
+    """Register the pipelines of the Modeling V2 families."""
+    from .models import minimax_h3  # noqa: F401

@@ -8,7 +8,7 @@ authors = [
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "jieba (>=0.42.1,<0.43.0)",
-    "rapidfuzz (>=3.14.6,<4.0.0)",
+    "rapidfuzz (>=3.14.7,<4.0.0)",
     "rouge (>=1.0.1,<2.0.0)"
 ]
 

@@ -54,20 +54,23 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 # The spawn snapshot is shared with the session-reuse layer (both hand a
 # live pool to a test that did not spawn it — same invariant: workers freeze
 # the FULL env + sys.path at spawn).
 from test_common._session_utils import _isinstance_transparent_shim, _spawn_snapshot
 
+if TYPE_CHECKING:
+    import pytest
+
 # The only places in the library that construct MpiPoolSession for a bare
 # LLM(...); tests passing their own _mpi_session never reach these lines.
 # test_patch_targets_cover_all_library_construction_sites keeps this list
 # honest against new construction sites appearing in the library.
 _PATCH_TARGETS = (
-    "tensorrt_llm.executor.proxy",
-    "tensorrt_llm.executor.rpc_proxy",
+    "tensorrt_llm.llmapi.engine_client.rpc_proxy",
+    "tensorrt_llm.llmapi.engine_client.proxy",
     "tensorrt_llm.llmapi.llm",
 )
 
@@ -120,7 +123,7 @@ def _shadow_build_wait_timeout() -> float:
     ``mpi_session`` before it can construct a pool, so the live lower-level
     setting is present by the time ``take()`` waits on that build.
     """
-    mpi_session = sys.modules.get("tensorrt_llm.llmapi.mpi_session")
+    mpi_session = sys.modules.get("tensorrt_llm.executor.mpi_session")
     timeout_fn = getattr(mpi_session, "_identity_barrier_timeout", None)
     identity_timeout = timeout_fn() if timeout_fn is not None else _fallback_identity_timeout()
     return identity_timeout + _SHADOW_BUILD_FINISH_GRACE
@@ -200,6 +203,39 @@ def _models_root():
         return None
 
 
+def _declared_model_dir(item: "pytest.Item") -> str | None:
+    """The model dir of the ``prefetch_model_dir`` marker, else of a ``MODEL_PATH`` class attribute."""
+    marker = item.get_closest_marker("prefetch_model_dir")
+    if marker is not None and marker.args:
+        return marker.args[0]
+    model_path = getattr(getattr(item, "cls", None), "MODEL_PATH", None)
+    if isinstance(model_path, str):
+        return model_path
+    return None
+
+
+def model_ref_of(item: "pytest.Item") -> str | None:
+    """The model a test item loads, as the test declares it, without resolving it on this host.
+
+    Same discovery order as ``_model_dir_of``, but a relative ``model_folder``-style parameter
+    stays relative instead of being joined to the models root. The CI shard split
+    (``test_common/split_by_model.py``) groups tests by this value; every shard of a stage
+    computes the split on its own host, so the value must not depend on the host's environment.
+    Tests are grouped only when they declare the same value: a class ``MODEL_PATH`` under the
+    models root and a relative ``model_folder`` parameter naming the same checkpoint stay apart,
+    since dropping the root would again depend on the host.
+    """
+    declared = _declared_model_dir(item)
+    if declared is not None:
+        return declared
+    params = getattr(getattr(item, "callspec", None), "params", None) or {}
+    for name in _MODEL_PARAM_NAMES:
+        value = params.get(name)
+        if isinstance(value, str) and value:
+            return value
+    return None
+
+
 def _model_dir_of(item):
     """A test item's model dir: marker, else class or parameter convention.
 
@@ -211,12 +247,9 @@ def _model_dir_of(item):
     weight files (e.g. an HF model id) makes ``warm_page_cache`` a silent
     no-op, so a wrong guess costs nothing.
     """
-    marker = item.get_closest_marker("prefetch_model_dir")
-    if marker is not None and marker.args:
-        return marker.args[0]
-    model_path = getattr(getattr(item, "cls", None), "MODEL_PATH", None)
-    if isinstance(model_path, str):
-        return model_path
+    declared = _declared_model_dir(item)
+    if declared is not None:
+        return declared
     params = getattr(getattr(item, "callspec", None), "params", None) or {}
     for name in _MODEL_PARAM_NAMES:
         value = params.get(name)
@@ -306,7 +339,7 @@ def _prefetched_workers_alive(session: object) -> bool:
     identities = getattr(session, "_worker_identities", ())
     if len(identities) != getattr(session, "n_workers", None):
         return False
-    mpi_session = sys.modules.get("tensorrt_llm.llmapi.mpi_session")
+    mpi_session = sys.modules.get("tensorrt_llm.executor.mpi_session")
     process_start_time = getattr(mpi_session, "_process_start_time", None)
     if process_start_time is None:
         return False
@@ -336,7 +369,7 @@ def _reap_dead_pool(session: object) -> None:
         # what actually reclaims the survivors' GPU memory, and it must run
         # whatever abandon() did. Surface it instead of passing silently.
         _log(f"[session-prefetch] WARNING: abandon() failed on a part-dead pool: {exc!r}")
-    mpi_session = sys.modules.get("tensorrt_llm.llmapi.mpi_session")
+    mpi_session = sys.modules.get("tensorrt_llm.executor.mpi_session")
     process_start_time = getattr(mpi_session, "_process_start_time", None)
     if process_start_time is None:
         return
@@ -467,7 +500,7 @@ class SessionPrefetcher:
 
             if mpi_disabled():
                 return
-            from tensorrt_llm.llmapi.mpi_session import MpiPoolSession
+            from tensorrt_llm.executor.mpi_session import MpiPoolSession
 
             snapshot = _spawn_snapshot()  # workers freeze env+sys.path at spawn
             # wait_shutdown: see _make_factory — every pool this layer hands
@@ -637,7 +670,7 @@ class SessionPrefetcher:
         pending = [n for n in _PATCH_TARGETS if n in sys.modules and n not in self._patched]
         if not pending:
             return
-        from tensorrt_llm.llmapi.mpi_session import MpiPoolSession as real_cls
+        from tensorrt_llm.executor.mpi_session import MpiPoolSession as real_cls
 
         factory = self._make_factory(real_cls)
         for name in pending:

@@ -7,7 +7,7 @@ import torch
 
 import tensorrt_llm  # noqa: F401  (loads the torch.ops.trtllm library)
 from tensorrt_llm._torch.attention.backends.sparse.csa2 import backend as csa2_backend
-from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha
+from tensorrt_llm._torch.attention.backends.sparse.csa2 import gen_fmha, sm103_support
 from tensorrt_llm._torch.attention.backends.sparse.csa2.metadata import CSA2TrtllmMetadata
 from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Layout, CSA2Mode
 from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import pack_rows, unpack_rows
@@ -337,9 +337,9 @@ def _attention_layers(layout):
                 o_lora_rank=128,
                 num_groups=8,
                 index_heads=32,
-                sparse_params=CSA2Params(layout=layout),
+                sparse_params=CSA2Params(layout=layout, compute_backend="trtllm"),
                 projection_quantization="bf16",
-                kv_cache_dtype="fp8",
+                kv_cache_dtype="fp8_ds_mla",
             )
             for name, parameter in model.named_parameters():
                 if name.endswith("norm.weight"):
@@ -449,7 +449,7 @@ def dspark_cache(request):
             enable_block_reuse=False,
             max_tokens=16384,
             enable_swa_scratch_reuse=True,
-            dtype="fp8",
+            dtype="fp8_ds_mla",
         ),
         CacheType.SELFKONLY,
         layout=layout,
@@ -611,6 +611,7 @@ def test_module_generation_mxfp8_output(monkeypatch, dspark_cache):
         flashinfer_mxfp8_autotune,
         flashinfer_mxfp8_decode_graph_capture,
     )
+    from tensorrt_llm._torch.modules.multi_stream_utils import with_multi_stream
 
     from .test_module import _native_model
 
@@ -622,7 +623,7 @@ def test_module_generation_mxfp8_output(monkeypatch, dspark_cache):
             layout=manager.layout,
             attention_heads=HEADS,
             num_groups=8,
-            kv_cache_dtype="fp8",
+            kv_cache_dtype="fp8_ds_mla",
             layer_idx=layer_idx,
             max_positions=DSPARK_MAX_SEQ,
         )
@@ -650,9 +651,9 @@ def test_module_generation_mxfp8_output(monkeypatch, dspark_cache):
         metadata.reset_routing()
         return [model(hidden, metadata.csa2_positions, metadata) for model in layers]
 
-    # Decode steps project as the executor's decode graphs do, which is when the Q-B GEMM
-    # writes the E4M3 Q.
-    with flashinfer_mxfp8_decode_graph_capture():
+    # Decode steps project as the executor's decode graph warmups do (multi-stream, so the O-A/O-B
+    # weights are also prefetched), which is when the Q-B GEMM writes the E4M3 Q.
+    with flashinfer_mxfp8_decode_graph_capture(), with_multi_stream(True):
         with flashinfer_mxfp8_autotune():
             step()
         monkeypatch.setattr(torch.ops.trtllm, "csa2_sparse_decode", recorder)
@@ -697,7 +698,7 @@ def large_decode_cache():
             enable_block_reuse=False,
             max_gpu_total_bytes=16 << 30,
             enable_swa_scratch_reuse=False,
-            dtype="fp8",
+            dtype="fp8_ds_mla",
         ),
         CacheType.SELFKONLY,
         layout=GEN_FMHA_LAYOUT,
@@ -752,6 +753,7 @@ def _large_decode_step(manager, requests, cached, cuda_graph=False):
 def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
     """A large decode step: the ratio-2 staging group attends with the gen_fmha core within the staged
     cubin's error, the other layers keep the fused decode, and graph replays equal eager steps."""
+    monkeypatch.delenv(sm103_support.DISABLE_SM103_INDEXER_ENV, raising=False)
     manager, requests = large_decode_cache
     layers = _attention_layers(manager.layout)
     assert [model.backend.gen_fmha_layer for model in layers] == GEN_FMHA_LAYERS
@@ -814,15 +816,29 @@ def test_ratio2_group_large_decode_on_gen_fmha(monkeypatch, large_decode_cache):
         )
         assert drift <= max(1.25 * cubin_drift, 2e-2), (layer_idx, drift, cubin_drift)
 
+    from tensorrt_llm._torch.kernels.blackwell import utils as blackwell_utils
+
     # A captured step replays what an eager step of the same inputs computes.
+    monkeypatch.setenv("TRTLLM_ENABLE_PDL", "1")
+    monkeypatch.setattr(blackwell_utils, "TRTLLM_ENABLE_PDL", True)
     metadata = _large_decode_step(manager, requests, cached, cuda_graph=True)
     for _ in range(2):
         _forward(layers, metadata, hidden)
     cores.clear()
+    stage = torch.ops.trtllm.csa2_stage_dequant_sm103
+    launches = []
+
+    def record_stage(*args, **kwargs):
+        launches.append((kwargs["early_trigger"], kwargs["pdl_wait"]))
+        return stage(*args, **kwargs)
+
+    monkeypatch.setattr(torch.ops.trtllm, "csa2_stage_dequant_sm103", record_stage)
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = _forward(layers, metadata, hidden)
     assert len(cores) == sum(GEN_FMHA_LAYERS)
+    if sm103_support.sm103_indexer_supported(hidden.device):
+        assert launches and all(flags == (False, True) for flags in launches)
     for _ in range(2):
         hidden.normal_()
         graph.replay()

@@ -27,12 +27,14 @@ import pytest
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.testclient import TestClient
+from starlette.routing import Route
 from test_common.serve.app_factory import DisaggConfig, isolated_serve_env
 
 from tensorrt_llm.executor.utils import RequestError, context_length_exceeded_message
 from tensorrt_llm.inputs.chat_template_guard import UnusedChatTemplateKwargsError
 from tensorrt_llm.serve import openai_server as openai_server_module
 from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddleware
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -46,7 +48,6 @@ from tensorrt_llm.serve.openai_protocol import (
 )
 from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.render import chat as render_chat_module
-from tensorrt_llm.serve.responses_utils import ServerArrivalTimeMiddleware
 
 # These tests are CPU-only (no GPU, engine or sockets) and run in the
 # CPU-Generic CI stage, which selects with `-m cpu_only`.
@@ -1025,7 +1026,7 @@ def test_standard_and_disagg_register_messages_route(prometheus_multiproc_dir):
     disagg.register_routes()
 
     for server in (standard, disagg):
-        paths = {route.path for route in server.app.routes}
+        paths = {route.path for route in server.app.routes if isinstance(route, Route)}
         assert "/v1/messages" in paths
 
     # Claude Code calls count_tokens before most turns to size its context.
@@ -1034,10 +1035,10 @@ def test_standard_and_disagg_register_messages_route(prometheus_multiproc_dir):
     # servers, because a client pointed at a disaggregated deployment cannot
     # tell the difference and must not lose the endpoint.
     for server in (standard, disagg):
-        paths = {route.path for route in server.app.routes}
+        paths = {route.path for route in server.app.routes if isinstance(route, Route)}
         assert "/v1/messages/count_tokens" in paths
 
-    disagg_paths = {route.path for route in disagg.app.routes}
+    disagg_paths = {route.path for route in disagg.app.routes if isinstance(route, Route)}
     assert "/v1/responses" in disagg_paths
     assert "/v1/models" in disagg_paths
 
@@ -1104,7 +1105,7 @@ def test_batch_routes_are_registered_on_the_standard_server():
     standard._enable_rl_control_endpoints = False
     standard.register_routes()
 
-    paths = {route.path for route in standard.app.routes}
+    paths = {route.path for route in standard.app.routes if isinstance(route, Route)}
     for path in (
         "/v1/messages/batches",
         "/v1/messages/batches/{batch_id}",

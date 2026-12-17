@@ -158,7 +158,11 @@ def _config_attrs_read_by_manager() -> set:
 def _stub_fields(path: Path) -> set:
     for node in ast.walk(ast.parse(path.read_text())):
         if isinstance(node, ast.ClassDef) and node.name == "KvCacheConfigV2":
-            return {stmt.target.id for stmt in node.body if isinstance(stmt, ast.AnnAssign)}
+            return {
+                stmt.target.id
+                for stmt in node.body
+                if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name)
+            }
     raise AssertionError(f"no KvCacheConfigV2 class found in {path}")
 
 

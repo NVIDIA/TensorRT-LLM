@@ -15,6 +15,7 @@
 """Every GPU memory monitor test starts and ends with the monitor's
 process-wide state at its defaults, whatever the previous test left."""
 
+import sys
 from collections.abc import Iterator
 
 import pytest
@@ -35,6 +36,7 @@ _SETTING_VARS = (
     settings.STACKS_ENV_VAR,
     settings.PERIODIC_INTERVAL_VAR,
     settings.OOM_INTERVAL_VAR,
+    "TLLM_MEM_MONITOR_OOM_SNAPSHOT",
     settings.DIR_VAR,
 )
 
@@ -44,6 +46,9 @@ def _reset_monitor() -> None:
     settings.reset()
     startup.clear()
     claims.clear_claims()
+    mbu = sys.modules.get("tensorrt_llm._torch.memory_buffer_utils")
+    if mbu is not None:
+        mbu.get_memory_buffers().buffers.clear()
     if tagging.tagging_window_active():
         tagging.stop_tagging_window()
     tagging.set_frozen_map(tagging.TagSnapshot(supported=False))

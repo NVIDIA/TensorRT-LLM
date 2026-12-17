@@ -66,6 +66,7 @@ class LogicError(Exception):
     """A caller broke a precondition the API states, such as seating a cache twice."""
 
 class OutOfPagesError(Exception): ...
+class ResourceBusyError(Exception): ...
 
 class RemoteMemError(Exception):
     """A remote cache level failed a transfer or claim; its contents can no longer be trusted."""
@@ -130,11 +131,16 @@ CacheLevel = NewType("CacheLevel", int)
 TokenId = NewType("TokenId", int)
 
 class MmItemContext:
-    def __init__(self, digest: bytes, uuid: str | None = None) -> None: ...
+    def __init__(
+        self, digest: bytes, uuid: str | None = None, prompt_embed: bool = False
+    ) -> None: ...
     @property
     def digest(self) -> bytes: ...
     @property
     def uuid(self) -> str | None: ...
+    # Keys a prompt-embedding row: hashed like any digest, but KV cache events treat it as text.
+    @property
+    def prompt_embed(self) -> bool: ...
 
 TokenIdExt = Union[TokenId, bytes, MmItemContext]
 
@@ -187,6 +193,14 @@ class StorageStatistics:
     def available(self) -> int: ...
     @property
     def unavailable(self) -> int: ...
+    @property
+    def restored_blocks(self) -> int: ...
+    @property
+    def evicted_blocks(self) -> int: ...
+    @property
+    def capacity_dropped_blocks(self) -> int: ...
+    @property
+    def priority_dropped_blocks(self) -> int: ...
 
 # From _stats.py
 @dataclass(slots=True)
@@ -195,6 +209,14 @@ class KVCacheStatsDelta:
     alloc_new_blocks: int = 0
     reused_blocks: int = 0
     missed_blocks: int = 0
+    def add(self, other: KVCacheStatsDelta) -> None: ...
+    def subtract(self, other: KVCacheStatsDelta) -> None: ...
+    def copy(self) -> KVCacheStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
+
+_KV_CACHE_ITERATION_STATS_DELTA_FIELDS: tuple[str, ...]
 
 @dataclass(slots=True)
 class KVCacheIterationStatsDelta:
@@ -213,6 +235,14 @@ class KVCacheIterationStatsDelta:
     iter_intra_device_copy_bytes: int = 0
     iter_host_dropped_blocks: int = 0
     iter_host_dropped_bytes: int = 0
+    def add(self, other: KVCacheIterationStatsDelta) -> None: ...
+    def subtract(self, other: KVCacheIterationStatsDelta) -> None: ...
+    def copy(self) -> KVCacheIterationStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
+    @property
+    def iter_cache_hit_rate(self) -> float: ...
 
 @dataclass(slots=True)
 class ReusedBlocksByLevel:
@@ -233,6 +263,12 @@ class SsmSnapshotIterationStatsDelta:
     iter_unreused_tokens: int = 0
     iter_aligned_snapshot_hits: int = 0
     iter_unaligned_snapshot_hits: int = 0
+    def add(self, other: SsmSnapshotIterationStatsDelta) -> None: ...
+    def subtract(self, other: SsmSnapshotIterationStatsDelta) -> None: ...
+    def copy(self) -> SsmSnapshotIterationStatsDelta: ...
+    def clear(self) -> None: ...
+    @property
+    def empty(self) -> bool: ...
     @property
     def iter_snapshot_hit_rate(self) -> float: ...
 
@@ -622,6 +658,9 @@ class KVCacheManagerConfig:
     # Typical step that sizes the cold (host / disk) tiers' pool groups. None keeps the hot tier's
     # per-layer-group slot-count proportions at cold page sizes.
     cold_typical_step: BatchDesc | None = None
+    # Rounds each match candidate down to a multiple of this; must divide
+    # tokens_per_block. 1 keeps token-granular reuse.
+    reuse_match_alignment: int = 1
     @property
     def enable_swa_scratch_reuse(self) -> bool: ...
 
@@ -730,6 +769,13 @@ class StreamingEventSink:
 class KVCacheEventManager:
     @staticmethod
     def _hash_cache_salt(salt: str) -> int: ...
+    @staticmethod
+    def _hash_block_key(
+        tokens: Sequence[int],
+        parent_hash: int = 0,
+        lora_task_id: int | None = None,
+        cache_salt_id: int | None = None,
+    ) -> int: ...
     def __init__(
         self,
         max_kv_event_entries: int,
@@ -787,6 +833,7 @@ class _Status(enum.Enum):
     ACTIVE = enum.auto()
     SUSPENDED = enum.auto()
     CLOSED = enum.auto()
+    UNMATERIALIZED = enum.auto()
 
 KvCacheStatus: TypeAlias = _Status
 
@@ -856,12 +903,17 @@ class _KVCache:
         """Row this cache occupies in its :class:`Batch`, or ``None`` when it belongs to none.
 
         Also the answer to who owns its page index buffers: a member's are the batch's
-        rows, so :meth:`set_base_page_index_buf` refuses and ``suspend()`` leaves them
-        bound rather than copying them back out.
+        rows. Both :meth:`set_base_page_index_buf` and :meth:`suspend` reject a
+        seated cache; remove it from the Batch before those operations.
         """
     def commit_pending_stats(self) -> KVCacheStatsDelta: ...
     def discard_pending_stats(self) -> None: ...
     def record_connector_reuse(self, token_begin: int, token_end: int) -> None: ...
+    def drop_cached_token_attribution(self) -> None: ...
+    def drop_partial_block_cached_token_attribution(self) -> None: ...
+    def _get_num_reusable_tokens_before_hybrid_pruning(self) -> int: ...
+    def _get_num_reusable_tokens_before_pruning(self) -> int: ...
+    def _get_num_reusable_tokens_before_alignment(self) -> int: ...
     def close(self) -> None: ...
     @property
     def beam_width(self) -> BeamIndex: ...
@@ -878,6 +930,10 @@ class _KVCache:
     def get_base_page_indices(
         self, layer_group_id: LayerGroupId, beam_id: BeamIndex = DEFAULT_BEAM_INDEX
     ) -> IndexSeq: ...
+    def get_page_priorities(
+        self, layer_group_id: LayerGroupId, beam_index: BeamIndex = DEFAULT_BEAM_INDEX
+    ) -> list[Priority]: ...
+    def get_ssm_block_base_index(self, layer_group_id: int, beam_id: int = 0) -> int: ...
     def get_aggregated_page_indices(
         self,
         layer_group_id: LayerGroupId,
@@ -943,6 +999,8 @@ class _KVCache:
     def pending_ssm_snapshot_slot(self) -> int | None: ...
     def release_ssm_snapshot_slot(self) -> None: ...
     @property
+    def num_committed_blocks(self) -> int: ...
+    @property
     def num_committed_tokens(self) -> int: ...
     @property
     def cached_tokens_by_level(self) -> list[int]: ...
@@ -951,6 +1009,7 @@ class _KVCache:
     def reuse_status(self) -> Sequence[ReuseGroupStatus]: ...
     @property
     def committed_tokens(self) -> list[TokenIdExt]: ...
+    def _get_committed_prefix_key(self, num_tokens: int, /) -> bytes | None: ...
     @property
     def reuse_scope(self) -> ReuseScope: ...
     @property
@@ -1362,17 +1421,15 @@ class Batch:
         pair matters.
         """
 
+    def peek_copied_slices(self) -> int: ...
     def reset_hit_miss_counter(self) -> None:
         """Zero the cumulative pair, enqueued on the Batch's stream."""
 
     @property
     def sparse_arena_bytes(self) -> int:
-        """Device bytes every life cycle's sparse arena holds, ``0`` without sparse offload.
+        """Device backing required outside the cache tiers' quota, rounded per sparse arena.
 
-        The arenas sit outside the cache tiers' quota, so a caller budgeting device memory
-        accounts for them separately and otherwise has to predict the layout to do so. This
-        reports what was actually allocated, which makes that prediction checkable rather
-        than something only a profiler disagrees with.
+        Zero without sparse offload. Unchanged during sleep; not a current residency measurement.
         """
 
     @property
@@ -1824,6 +1881,8 @@ class Batch:
         """``int32[max_batch]`` per-row capacity, in tokens. See :meth:`history_lengths`."""
 
 class KVCacheManager:
+    @property
+    def enable_swa_scratch_reuse(self) -> bool: ...
     def __init__(
         self,
         config: KVCacheManagerConfig,
@@ -1832,7 +1891,56 @@ class KVCacheManager:
     ) -> None: ...
     def __del__(self) -> None: ...
     def shutdown(self) -> None: ...
-    def clear_reusable_blocks(self) -> None: ...
+    def clear_reusable_blocks(self) -> None:
+        """Clear prefixes after draining users; private noncommitting padding may remain.
+
+        Raises RuntimeError if any other cache is open. Does not free pool backing.
+        """
+        ...
+    def release_gpu_memory(self, discard: bool = False) -> None:
+        """Release native backing after owner-thread and GPU work is quiescent.
+
+        Args:
+            discard: Drop KV contents and HOST backing as well as GPU backing.
+                Only stats-excluded, uncommitted internal caches may survive.
+                Otherwise preserve held pages through configured cold tiers;
+                reusable pages are best effort.
+
+        Repeating the same released mode is a no-op. Changing that mode raises
+        RuntimeError. Capacity or allocation failure may require recovery; check
+        is_memory_ready before reusing resources. A recovered release need not
+        preserve the prior reuse epoch. No remote registration fencing is provided.
+        """
+        ...
+    def validate_memory_release(
+        self, discard: bool = False, retiring: Sequence[_KVCache] = ()
+    ) -> None:
+        """Check ownership and held-page capacity without suspending caches.
+
+        Only pages exclusively owned by the specified retiring internal caches are discounted.
+        This does not reserve capacity or guarantee later allocations succeed.
+        Requires quiescent owners. Raises OutOfPagesError for insufficient cold
+        capacity and RuntimeError for invalid ownership or a pending transition.
+        """
+        ...
+    def is_memory_ready(self) -> bool:
+        """Whether native backing and bindings are active, not serving readiness."""
+        ...
+    def get_reuse_state_version(self) -> int:
+        """Reuse epoch; advances on reset and before preserve-mode sleep eviction."""
+        ...
+    def materialize_gpu_memory(self, zero: bool = False) -> None:
+        """Rebuild backing and graph-visible bindings while admission stays closed.
+
+        Args:
+            zero: Initialize fresh GPU backing before restoring preserved pages.
+
+        Active memory is a no-op. A retry must keep the same zero mode. Slot
+        indices may change even though reserved virtual addresses remain stable.
+        Allocation failures propagate; this call establishes no distributed
+        serving or external-registration validity.
+        """
+        ...
     def get_mem_pool_base_address(
         self, layer_id: LayerId, data_role: DataRole, index_mode: PageIndexMode | None = None
     ) -> MemAddress: ...
@@ -1958,6 +2066,9 @@ class KVCacheManager:
     def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
+    def set_gil_fast_path(self, enabled: bool) -> None: ...
+    @property
+    def gil_fast_path(self) -> bool: ...
     def get_life_cycle_pool_group_indices(
         self, cache_level: CacheLevel = ...
     ) -> list[PoolGroupIndex]: ...
@@ -2052,6 +2163,89 @@ class KVCacheManager:
     def get_aggregated_pages(self, buffers: Iterable[BufferId]) -> Iterator[AggregatedPageDesc]: ...
     @property
     def pool_group_descs(self) -> Sequence[PoolGroupDesc]: ...
+    def host_drop_ring(self, ring_bytes: int) -> tuple[int, int, int, bool]:
+        """Set up the pinned ring the last host-memory level copies its drops into.
+
+        Returns `(address, slot_bytes, num_slots, kernel_copy)`. The ring holds as many slots as
+        fit in `ring_bytes`, but never fewer than 16: `host_drop_ring(0)`, or any size under 16
+        slots, still allocates 16, so the ring can exceed `ring_bytes`. From then on each dropped
+        committed page is copied into a free slot on a dedicated stream, and the consumer gets it
+        from `drain_host_drops()`. A page that finds no free slot is dropped without a hand-off
+        and counted in `ring_full`.
+
+        Copies use the batched page-copy kernel where the device offers it, and a host-callback
+        copy otherwise; `kernel_copy` says which one runs. A repeated call must pass the same
+        `ring_bytes` and returns the same ring. Must not be called from inside a manager
+        callback.
+
+        At `shutdown()` the ring closes: `drain_host_drops()` returns nothing more, records not
+        yet drained move from `handed` to `ring_full`, and shutdown waits up to 5 s for every
+        drained slot to be released. If some are still held, the ring is leaked rather than
+        freed under a reader. Releasing a drained slot after that is a no-op, so a consumer
+        should release what it holds and stop draining before shutting the manager down.
+        """
+        ...
+    def drain_host_drops(self, max_records: int = 4096) -> list[tuple[bytes, int, int, int, int]]:
+        """Ring records whose copies completed, oldest first: `(key, life_cycle, num_tokens, slot, bytes)`.
+
+        Slot `slot` of the ring holds the page's `bytes` bytes until it is released.
+        `max_records` is a soft cap: a batch is never split, so one call may return more. Runs on
+        any thread, without the manager's lock, and never waits for it. Empty once the ring is
+        closed or the manager is poisoned.
+        """
+        ...
+    def release_host_drop_slots(self, slots: Sequence[int]) -> None:
+        """Return drained ring slots once their contents are consumed.
+
+        Each slot must have come from `drain_host_drops()` and is released once; otherwise the
+        call raises and releases none of `slots`. Once the ring is closed, drained slots are
+        released and anything else is ignored. Runs without the manager's lock.
+        """
+        ...
+    def host_drop_stats(self) -> dict[str, int]:
+        """Cumulative hand-off counters, in pages. Lock-free.
+
+        Keys: `handed`, `ring_full` and `errors`.
+        """
+        ...
+    def cold_page_bytes(self, layer_group_id: int) -> int:
+        """Bytes of one page of the layer group as the cold-page codec encodes it; 0 if unknown."""
+        ...
+    def cold_page_index_location(self, layer_group_id: int) -> int:
+        """Where the codec reads page-index pairs: 0 host memory, 1 device memory, -1 unknown."""
+        ...
+    def encode_cold_pages(
+        self,
+        layer_group_id: int,
+        dst_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Encode hot pages with the cold-page codec into caller-owned memory.
+
+        ``page_indices`` addresses ``num_pages`` int32 ``(dst, src)`` pairs in the memory
+        ``cold_page_index_location`` names: ``src`` is a hot page slot, ``dst`` a slot at
+        ``dst_base``, ``cold_page_bytes`` wide. Lock-free (takes no API lock and touches no cache
+        level). Caller contract: serialize calls (codec is not reentrant), use only while the
+        manager has no cold tier of its own and never after ``shutdown()``, keep device index
+        arrays alive until ``cuda_stream`` completes, and pass only in-range indices (out-of-range
+        indices are undefined behavior).
+        """
+        ...
+    def decode_cold_pages(
+        self,
+        layer_group_id: int,
+        src_base: int,
+        page_indices: int,
+        num_pages: int,
+        cuda_stream: int,
+    ) -> bool:
+        """Decode pages at ``src_base`` (``src`` slots) into hot page slots (``dst``).
+
+        Shares the same lock-free caller contract as ``encode_cold_pages``.
+        """
+        ...
     def clamp_max_seq_len_for_mem(self, batch_size: int, token_num_upper_bound: int) -> int: ...
     def adjust(self) -> None: ...
     @property

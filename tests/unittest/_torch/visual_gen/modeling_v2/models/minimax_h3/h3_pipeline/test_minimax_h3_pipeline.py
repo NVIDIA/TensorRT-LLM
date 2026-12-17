@@ -26,7 +26,7 @@ import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
-from diffusers import MiniMaxH3Scheduler
+from diffusers.schedulers.scheduling_minimax_h3 import MiniMaxH3Scheduler
 from PIL import Image
 
 from tensorrt_llm._torch.device_mesh import DeviceMeshTopologyImpl
@@ -47,12 +47,29 @@ from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline im
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.pipeline import (
     MiniMaxH3Pipeline,
 )
-from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import resolve_canvas_size
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.packing import (
+    MINIMAX_H3_KEYFRAME_NOISE_AUG,
+    build_row_timesteps,
+    resolve_canvas_size,
+)
 from tensorrt_llm._torch.visual_gen.offloading import PipelineOffloader
 from tensorrt_llm._torch.visual_gen.pipeline_loader import PipelineLoader
 from tensorrt_llm._torch.visual_gen.pipeline_registry import AutoPipeline, PipelineComponent
+from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher import (
+    TransformerQuantDispatcher,
+    TransformerQuantSchedule,
+)
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.visual_gen.args import ParallelConfig, TorchCompileConfig, VisualGenArgs
+from tensorrt_llm.visual_gen.args import (
+    AttentionConfig,
+    BaseQuantAttentionConfig,
+    DeCoQuantAttentionConfig,
+    ParallelConfig,
+    QuantAttentionConfig,
+    TorchCompileConfig,
+    VisualGenArgs,
+)
+from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
 
 from .._pipeline_fixtures import SyntheticH3Pipeline as _SyntheticMiniMaxH3Pipeline
 from .._pipeline_fixtures import _FakeMiniMaxH3Transformer
@@ -192,8 +209,18 @@ def _ulysses_mapping(world_size: int) -> SimpleNamespace:
     )
 
 
-def test_pipeline_reuses_static_context_across_joint_denoise_steps() -> None:
+@pytest.mark.parametrize("ignore_linear", [False, True])
+def test_pipeline_reuses_static_context_across_joint_denoise_steps(ignore_linear: bool) -> None:
     pipeline = _SyntheticMiniMaxH3Pipeline()
+    quantized = pipeline.transformer
+    bf16 = _FakeMiniMaxH3Transformer() if ignore_linear else None
+    if bf16 is not None:
+        schedule = TransformerQuantSchedule(linear=frozenset({1}))
+        dispatcher = TransformerQuantDispatcher(schedule)
+        dispatcher.add(False, quantized)
+        dispatcher.add(True, bf16)
+        pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
+        pipeline._transformer_quant_schedules = {"transformer": schedule}
 
     output = pipeline.forward(
         prompt="a synthetic prompt",
@@ -205,20 +232,85 @@ def test_pipeline_reuses_static_context_across_joint_denoise_steps() -> None:
         num_inference_steps=4,
     )
 
-    assert pipeline.transformer.static_context_calls == 1
-    assert pipeline.transformer.forward_calls == 3
+    assert quantized.static_context_calls == 1
+    assert quantized.forward_calls == (2 if ignore_linear else 3)
     assert output.video.shape == (1, 124, 32, 32, 3)
     assert output.video.dtype == torch.uint8
     assert output.audio.shape[0:2] == (1, 2)
     assert output.audio_sample_rate == 32000
     assert output.frame_rate == 24.0
-    actual_times = torch.cat(pipeline.transformer.attention_timesteps)
+    actual_times = torch.cat(quantized.attention_timesteps)
     expected_times = 1.0 - torch.minimum(
         pipeline.scheduler.timesteps, pipeline.audio_scheduler.timesteps
     )
+    if bf16 is not None:
+        assert bf16.static_context_calls == 1
+        torch.testing.assert_close(torch.cat(bf16.attention_timesteps), expected_times[1:2])
+        expected_times = expected_times[[0, 2]]
     torch.testing.assert_close(actual_times, expected_times)
     assert bool(((actual_times >= 0) & (actual_times <= 1)).all())
     assert bool((actual_times[1:] <= actual_times[:-1]).all())
+
+
+def test_pipeline_clears_denoise_step_on_all_dispatcher_variants() -> None:
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+        H3AttentionRuntime,
+    )
+
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    shared_runtime = H3AttentionRuntime()
+    pipeline.attention_runtime = shared_runtime
+    quantized = pipeline.transformer
+    bf16 = _FakeMiniMaxH3Transformer()
+    quantized.attention_runtime = shared_runtime
+    bf16.attention_runtime = shared_runtime
+
+    observed_prepare_steps: list[tuple[str, tuple[int, int] | None]] = []
+    observed_forward_steps: list[tuple[str, tuple[int, int] | None]] = []
+    for name, model in (("quantized", quantized), ("bf16", bf16)):
+        orig_prepare = model.prepare_static_context
+        orig_forward = model.forward
+
+        def _wrap_prepare(*args, _name=name, _model=model, _orig=orig_prepare, **kwargs):
+            observed_prepare_steps.append((_name, _model.attention_runtime.denoise_step))
+            return _orig(*args, **kwargs)
+
+        def _wrap_forward(*args, _name=name, _model=model, _orig=orig_forward, **kwargs):
+            observed_forward_steps.append((_name, _model.attention_runtime.denoise_step))
+            return _orig(*args, **kwargs)
+
+        model.prepare_static_context = _wrap_prepare
+        model.forward = _wrap_forward
+
+    # Final step (index 2 of 3) runs on bf16 while denoise() restores quantized onto pipeline.transformer.
+    schedule = TransformerQuantSchedule(linear=frozenset({2}))
+    dispatcher = TransformerQuantDispatcher(schedule)
+    dispatcher.add(False, quantized)
+    dispatcher.add(True, bf16)
+    pipeline._transformer_quant_dispatchers = torch.nn.ModuleDict({"transformer": dispatcher})
+    pipeline._transformer_quant_schedules = {"transformer": schedule}
+
+    for _ in range(2):
+        pipeline.forward(
+            prompt="a synthetic prompt",
+            seed=42,
+            height=32,
+            width=32,
+            num_frames=124,
+            frame_rate=24.0,
+            num_inference_steps=4,
+        )
+        assert pipeline.transformer is quantized
+        assert pipeline.attention_runtime.denoise_step is None
+        assert quantized.attention_runtime.denoise_step is None
+        assert bf16.attention_runtime.denoise_step is None
+
+    assert observed_forward_steps[:3] == [
+        ("quantized", (0, 3)),
+        ("quantized", (1, 3)),
+        ("bf16", (2, 3)),
+    ]
+    assert all(step is None for _, step in observed_prepare_steps)
 
 
 def test_shared_denoise_refreshes_cache_state_per_request() -> None:
@@ -403,6 +495,7 @@ def test_pipeline_keeps_torch_compile_enabled(
 
     def _config(torch_compile: TorchCompileConfig) -> SimpleNamespace:
         return SimpleNamespace(
+            device="cuda",
             extra_attrs={},
             mapping=SimpleNamespace(world_size=1, tp_size=1),
             visual_gen_mapping=None,
@@ -483,8 +576,10 @@ def test_modular_manifest_preserves_pipeline_metadata(tmp_path: Path) -> None:
 def test_trtllm_attention_rejects_unvalidated_gpu(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
 ) -> None:
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: capability)
     config = SimpleNamespace(
+        device="cuda",
         extra_attrs={},
         mapping=SimpleNamespace(world_size=1, tp_size=1),
         visual_gen_mapping=None,
@@ -499,13 +594,15 @@ def test_trtllm_attention_rejects_unvalidated_gpu(
 def test_trtllm_attention_accepts_supported_gpu(
     monkeypatch: pytest.MonkeyPatch, capability: tuple[int, int]
 ) -> None:
-    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: capability)
     monkeypatch.setattr(
         family_pipeline.BasePipeline,
         "__init__",
         lambda self, config: torch.nn.Module.__init__(self),
     )
     config = SimpleNamespace(
+        device="cuda",
         extra_attrs={},
         mapping=SimpleNamespace(world_size=1, tp_size=1),
         visual_gen_mapping=None,
@@ -516,6 +613,102 @@ def test_trtllm_attention_accepts_supported_gpu(
         cuda_graph=SimpleNamespace(enable=False),
     )
     MiniMaxH3Pipeline(config)
+
+
+def test_trtllm_sol_attention_uses_shared_device_check_when_device_omitted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, config: torch.nn.Module.__init__(self),
+    )
+    config = SimpleNamespace(
+        extra_attrs={},
+        mapping=SimpleNamespace(world_size=1, tp_size=1),
+        visual_gen_mapping=None,
+        parallel=ParallelConfig(),
+        attention=AttentionConfig(
+            backend="TRTLLM",
+            sparse_attention_config=SolAttentionConfig(),
+        ),
+        cache=None,
+        cpu_offload_config=SimpleNamespace(enable=False),
+        cuda_graph=SimpleNamespace(enable=False),
+    )
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    with pytest.raises(
+        NotImplementedError,
+        match=r"MiniMax-H3 currently restricts TRTLLM attention to SM100 or SM103",
+    ) as exc_info:
+        MiniMaxH3Pipeline(config)
+    assert "FastH3 TRTLLM" not in str(exc_info.value)
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (10, 0))
+    MiniMaxH3Pipeline(config)
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda *_args, **_kwargs: pytest.fail(
+            "get_device_capability must not be called when CUDA is unavailable"
+        ),
+    )
+    MiniMaxH3Pipeline(config)
+
+
+def test_trtllm_attention_validates_configured_device(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        family_pipeline.BasePipeline,
+        "__init__",
+        lambda self, config: torch.nn.Module.__init__(self),
+    )
+
+    def _cfg(device: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            device=device,
+            extra_attrs={},
+            mapping=SimpleNamespace(world_size=1, tp_size=1),
+            visual_gen_mapping=None,
+            parallel=ParallelConfig(),
+            attention=SimpleNamespace(backend="TRTLLM"),
+            cache=None,
+            cpu_offload_config=SimpleNamespace(enable=False),
+            cuda_graph=SimpleNamespace(enable=False),
+        )
+
+    queried: list[object] = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    for capability in ((10, 0), (10, 3)):
+        queried.clear()
+        monkeypatch.setattr(
+            torch.cuda,
+            "get_device_capability",
+            lambda dev=None, _cap=capability: queried.append(dev) or _cap,
+        )
+        MiniMaxH3Pipeline(_cfg("cuda:1"))
+        assert queried == ["cuda:1"]
+
+    queried.clear()
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_capability",
+        lambda dev=None: queried.append(dev) or (12, 0),
+    )
+    with pytest.raises(NotImplementedError, match="SM100"):
+        MiniMaxH3Pipeline(_cfg("cuda:1"))
+    assert queried == ["cuda:1"]
+
+    def _forbid_query(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("get_device_capability must not be called for CPU or unavailable CUDA")
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", _forbid_query)
+    MiniMaxH3Pipeline(_cfg("cpu"))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    MiniMaxH3Pipeline(_cfg("cuda:1"))
 
 
 def test_text_encoder_residency_skips_non_owner_rank(
@@ -650,8 +843,12 @@ def test_tensor_parallel_text_encoder_loader_prefetch_matches_rank_residency(
             calls.append(("weights", checkpoint_dir, mapping, kwargs))
             return {"weight": torch.ones(1)}
 
+    from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline import (
+        text_encoder_tp,
+    )
+
     monkeypatch.setattr(
-        h3_pipeline.MiniMaxH3TensorParallelTextEncoder,
+        text_encoder_tp.MiniMaxH3TensorParallelTextEncoder,
         "from_pretrained_config",
         from_pretrained_config,
     )
@@ -1244,7 +1441,7 @@ def test_denoise_validates_only_generated_rows(
     monkeypatch.setattr(pipeline, "_encode_keyframes", lambda *args: torch.zeros(condition_rows, 8))
 
     class ConditionedTransformer(_FakeMiniMaxH3Transformer):
-        def __call__(
+        def forward(
             self,
             *,
             hidden_states: torch.Tensor,
@@ -1448,6 +1645,8 @@ def test_ref2va_cross_modality_order(
 def test_ref2va_image_bytes() -> None:
     from io import BytesIO
 
+    from diffusers.modular_pipelines.minimax_h3.references import MiniMaxH3ImageReference
+
     from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_pipeline.ref2va import (
         load_references,
     )
@@ -1459,8 +1658,12 @@ def test_ref2va_image_bytes() -> None:
         extra_params={},
     )
     refs = load_references(params)
-    assert refs[0].image.size == (32, 64)
-    assert refs[0].image.getpixel((0, 0)) == (255, 0, 0)
+    ref = refs[0]
+    assert isinstance(ref, MiniMaxH3ImageReference)
+    image = ref.image
+    assert isinstance(image, Image.Image)
+    assert image.size == (32, 64)
+    assert image.getpixel((0, 0)) == (255, 0, 0)
 
 
 def test_ref2va_groups_vae_stages_preserving_reference_order(
@@ -1551,6 +1754,8 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
     pipeline = _SyntheticMiniMaxH3Pipeline()
     pipeline.workflow = "ref2va"
     captured = []
+    layouts = []
+    row_timesteps = []
 
     def prepare(
         pipeline: _SyntheticMiniMaxH3Pipeline,
@@ -1573,10 +1778,11 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
             num_condition_video_rows=1,
             num_condition_audio_rows=1,
         )
+        layouts.append(layout)
         return torch.ones(1, 1, 4), layout, torch.full((1, 8), 7.0), torch.full((1, 3), 9.0)
 
     monkeypatch.setattr(h3_pipeline, "prepare_references", prepare)
-    original = _FakeMiniMaxH3Transformer.__call__
+    original = _FakeMiniMaxH3Transformer.forward
 
     def observe(
         self: _FakeMiniMaxH3Transformer, **kwargs: object
@@ -1584,9 +1790,10 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
         captured.append(
             (kwargs["hidden_states"][:, :1].clone(), kwargs["audio_hidden_states"][:, :1].clone())
         )
+        row_timesteps.append((kwargs["conditioning_timesteps"], kwargs["timestep_indices"]))
         return original(self, **kwargs)
 
-    monkeypatch.setattr(_FakeMiniMaxH3Transformer, "__call__", observe)
+    monkeypatch.setattr(_FakeMiniMaxH3Transformer, "forward", observe)
     pipeline.forward(
         prompt="subject",
         seed=42,
@@ -1601,6 +1808,20 @@ def test_ref2va_freezes_audio_and_video_conditions(monkeypatch: pytest.MonkeyPat
     for video, audio in captured:
         assert (video == 7).all()
         assert (audio == 9).all()
+    # Condition rows keep their own times: video at max(t, noise augmentation), audio at 1.
+    (layout,) = layouts
+    for (values, indices), video_time, audio_time in zip(
+        row_timesteps, pipeline.scheduler.timesteps, pipeline.audio_scheduler.timesteps, strict=True
+    ):
+        expected_values, expected_indices = build_row_timesteps(
+            layout,
+            float(video_time),
+            float(audio_time),
+            max(float(video_time), MINIMAX_H3_KEYFRAME_NOISE_AUG),
+            1.0,
+        )
+        assert values.numpy().tobytes() == expected_values.numpy().tobytes()
+        assert indices.numpy().tobytes() == expected_indices.numpy().tobytes()
 
 
 @pytest.mark.parametrize("workflow,hidden_size", [("fl2va", 32), ("ref2va", 64)])
@@ -1750,7 +1971,7 @@ def _ulysses_pipeline_config(world_size: int = 8) -> SimpleNamespace:
         mapping=SimpleNamespace(world_size=1, tp_size=1),
         parallel=SimpleNamespace(parallel_vae_size=1),
         visual_gen_mapping=_ulysses_mapping(world_size),
-        attention=SimpleNamespace(backend="VANILLA"),
+        attention=SimpleNamespace(backend="VANILLA", quant_attention_config=None),
         cache=None,
         cpu_offload_config=SimpleNamespace(enable=False),
         cuda_graph=SimpleNamespace(enable=False),
@@ -1797,11 +2018,40 @@ def test_pipeline_rejects_unsupported_ulysses_topology(field: str, value: int) -
         MiniMaxH3Pipeline(config)
 
 
-@pytest.mark.parametrize("backend", ["CUTEDSL", "CUDNN"])
-def test_pipeline_rejects_unvalidated_ulysses_attention(backend: str) -> None:
+def _recipe(deco_attention: bool) -> BaseQuantAttentionConfig:
+    if deco_attention:
+        return DeCoQuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
+    return QuantAttentionConfig(qk_dtype="nvfp4", v_dtype="fp8")
+
+
+@pytest.mark.parametrize(
+    ("backend", "recipe"),
+    [("CUTEDSL", None), ("CUDNN", None), ("FLASHINFER", _recipe(False))],
+    ids=["CUTEDSL", "CUDNN", "quantized-FLASHINFER"],
+)
+def test_pipeline_rejects_unvalidated_ulysses_attention(
+    backend: str, recipe: BaseQuantAttentionConfig | None
+) -> None:
     config = _ulysses_pipeline_config()
     config.attention.backend = backend
+    config.attention.quant_attention_config = recipe
     with pytest.raises(NotImplementedError, match="VANILLA"):
+        MiniMaxH3Pipeline(config)
+
+
+@pytest.mark.parametrize(
+    "recipe",
+    [
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore=["transformer_blocks.0.attn"]),
+        QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8", ignore_steps=[0]),
+    ],
+    ids=["ignore", "ignore_steps"],
+)
+def test_pipeline_rejects_attention_quant_exclusions(recipe: QuantAttentionConfig) -> None:
+    config = _ulysses_pipeline_config(1)
+    config.attention.backend = "CUTEDSL"
+    config.attention.quant_attention_config = recipe
+    with pytest.raises(NotImplementedError, match="quant_attention_config.ignore"):
         MiniMaxH3Pipeline(config)
 
 
@@ -1932,9 +2182,13 @@ def test_pipeline_accepts_tp(
     assert initialized == [config]
 
 
-@pytest.mark.parametrize("backend", ["TRTLLM", "FLASHINFER"])
+@pytest.mark.parametrize(
+    ("backend", "recipe"),
+    [("TRTLLM", None), ("FLASHINFER", None), ("CUTEDSL", _recipe(True))],
+    ids=["TRTLLM", "FLASHINFER", "DeCo"],
+)
 def test_pipeline_accepts_masked_ulysses_backends(
-    monkeypatch: pytest.MonkeyPatch, backend: str
+    monkeypatch: pytest.MonkeyPatch, backend: str, recipe: BaseQuantAttentionConfig | None
 ) -> None:
     monkeypatch.setattr(
         family_pipeline.BasePipeline,
@@ -1944,4 +2198,5 @@ def test_pipeline_accepts_masked_ulysses_backends(
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 0))
     config = _ulysses_pipeline_config(2)
     config.attention.backend = backend
+    config.attention.quant_attention_config = recipe
     MiniMaxH3Pipeline(config)

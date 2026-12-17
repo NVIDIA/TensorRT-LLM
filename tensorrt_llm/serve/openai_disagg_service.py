@@ -14,7 +14,6 @@
 
 import asyncio
 import json
-import os
 import re
 import time
 from typing import Callable, Optional
@@ -29,6 +28,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     check_output_length_prediction_schedule,
 )
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicCountTokensRequest,
     AnthropicCountTokensResponse,
@@ -63,6 +63,18 @@ from tensorrt_llm.serve.router import CoordinatorDelegatingRouter, KvCacheAwareR
 # Finish reasons for which a GEN handoff is still pending; any other reason means
 # the CTX request already completed and the disagg KV-cache handoff was never set up.
 _GEN_PENDING_FINISH_REASONS = ("length", "not_finished")
+
+
+def _declares_message_tools(message) -> bool:
+    """Whether a chat message declares message-level tools.
+
+    Message-level tools ride on a system message's ``tools`` key, as
+    ``ChatCompletionRequest``'s tool_choice check and the serving extensions
+    that support them read them.
+    """
+    return (
+        isinstance(message, dict) and message.get("role") == "system" and bool(message.get("tools"))
+    )
 
 
 def _ctx_handoff_slots(response: UCompletionResponse) -> list:
@@ -162,7 +174,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         self,
         config: DisaggServerConfig,
         coordinator: "DisaggCoordinator",
-        client_factory: Callable[[Router, ServerRole], OpenAIClient],
+        client_factory: Callable[[Router, ServerRole, int], OpenAIClient],
         req_timeout_secs: int = 180,
     ):
         # schedule_style may have been overridden (CLI -s, TLLM_DISAGG_SCHEDULE_STYLE) after parsing.
@@ -225,6 +237,11 @@ class OpenAIDisaggregatedService(OpenAIService):
     ) -> UCompletionResponseOrGenerator:
         if not await self.is_ready():
             raise RuntimeError("Cluster is not ready")
+        if getattr(request, "prompt_embeds", None) is not None:
+            # A client error: the generic handler would report a ValueError as 500.
+            raise HTTPException(
+                status_code=400, detail="Disaggregated server does not support prompt_embeds"
+            )
         if not isinstance(request.prompt, str):
             # Reject empty prompt lists explicitly so the router does not
             # index prompt[0] on an empty list.
@@ -549,7 +566,10 @@ class OpenAIDisaggregatedService(OpenAIService):
                 # Opt-in: drop conversation history so the gen worker doesn't
                 # re-parse the full conversation JSON (dominates its GIL at high
                 # concurrency). It uses prompt_token_ids and only reads the last
-                # message; tools are preserved. Config-gated because it's unsafe
+                # message and the tools. Request-level tools are preserved, and
+                # so are the system messages that declare message-level tools:
+                # the gen worker parses those tools' calls and checks
+                # tool_choice against them. Config-gated because it's unsafe
                 # for harmony/multimodal workers (model type is fixed per deploy).
                 if (
                     self._strip_gen_message_history
@@ -557,7 +577,11 @@ class OpenAIDisaggregatedService(OpenAIService):
                     and request.messages
                     and len(request.messages) > 1
                 ):
-                    request.messages = request.messages[-1:]
+                    request.messages = [
+                        message
+                        for message in request.messages[:-1]
+                        if _declares_message_tools(message)
+                    ] + request.messages[-1:]
         else:
             # no ctx response, it's either a generation-only request or a generation-first disagg request
             request.disaggregated_params = DisaggregatedParams(
@@ -620,7 +644,7 @@ class OpenAIDisaggregatedService(OpenAIService):
         return None, True
 
     async def _check_gen_only_disagg(self, request: UCompletionRequest) -> bool:
-        if os.getenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY") == "1":
+        if envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY:
             # Hard-code first token, ctx_request_id for testing
             request.disaggregated_params = DisaggregatedParams(
                 request_type="generation_only",

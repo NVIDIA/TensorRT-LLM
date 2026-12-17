@@ -103,6 +103,7 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
         identity=MoEImplId(PROVIDER_TRTLLM, TECHNIQUE_CUTEDSL, KERNEL_FUSED_FC12, "nvfp4"),
         scheduler_kind=MoESchedulerKind.EXTERNAL_COMM,
         capabilities=MoEStaticCapability(
+            supports_graph_padding_trim=True,
             supports_dwdp=True,
             supports_eplb=True,
             supports_apply_router_weight_on_input=True,

@@ -15,10 +15,14 @@ import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
-from tensorrt_llm.llmapi.mpi_session import split_mpi_env
+from tensorrt_llm.executor.mpi_session import split_mpi_env
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
+
+if TYPE_CHECKING:
+    from tensorrt_llm.llmapi.llm import LLM
 
 
 class FrontendStartupCancelled(RuntimeError):
@@ -56,9 +60,7 @@ def _init_multi_frontend_mode(llm_args: dict, enabled: bool) -> MultiFrontendMod
             )
         return MultiFrontendMode(1, False)
 
-    mode = MultiFrontendMode(
-        llm_args.get("num_serve_frontends", 1), os.getenv("TLLM_EXECUTOR_ATTACH_INFO") is not None
-    )
+    mode = MultiFrontendMode(llm_args.get("num_serve_frontends", 1), envs.TLLM_EXECUTOR_ATTACH_INFO)
     if mode.is_launcher and llm_args.get("orchestrator_type") is not None:
         raise ValueError(
             "num_serve_frontends > 1 requires the default (classic IPC) "
@@ -80,7 +82,7 @@ def _input_processor_runs_without_gpu(llm) -> bool:
 
 
 def _spawn_attached_frontends(
-    llm,
+    llm: "LLM",
     num_frontends: int,
     *,
     extra_env: dict[str, str] | None = None,
@@ -105,8 +107,9 @@ def _spawn_attached_frontends(
     affinity_sockets maps a frontend id to the affinity socket the launcher
     bound for it (_frontend_affinity_sockets). Each child inherits its own
     socket; the launcher closes its copy and removes it from the dict.
+
     """
-    from tensorrt_llm.executor.proxy import GenerationExecutorProxy
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
 
     executor = getattr(llm, "_executor", None)
     if (
@@ -167,6 +170,11 @@ def _spawn_attached_frontends(
     return children
 
 
+def _frontend_ready_timeout_s() -> float:
+    """The launcher's budget for each attached-frontend startup phase."""
+    return envs.TLLM_FRONTEND_READY_TIMEOUT
+
+
 def _wait_attached_frontends_ready(
     children: list,
     ready_fds: list,
@@ -174,7 +182,7 @@ def _wait_attached_frontends_ready(
     report_failure: Callable[[int, str, str], None] | None = None,
 ) -> None:
     """Block until every attached frontend writes its READY byte."""
-    timeout = float(os.getenv("TLLM_FRONTEND_READY_TIMEOUT", "300"))
+    timeout = _frontend_ready_timeout_s()
     deadline = time.monotonic() + timeout
     pending = dict(zip(ready_fds, children))
     with selectors.DefaultSelector() as selector:
@@ -219,12 +227,12 @@ def _wait_attached_frontends_ready(
 def _signal_frontend_ready(multi_frontend: MultiFrontendMode) -> None:
     """Report READY to the launcher over the inherited pipe.
 
-    Called once everything fallible in an attached frontend's startup
-    (port bind, executor attach, LLM and OpenAIServer construction,
-    middleware registration) has succeeded; the launcher blocks group
-    startup on this byte (see _wait_attached_frontends_ready).
+    The launcher holds group startup until every attached frontend sends this
+    byte. An HTTP frontend sends it after constructing its server and then waits
+    for the launcher to serve (AttachedFrontendWatchdog.wait_until_ready). An
+    OpenEngine frontend sends it after its gRPC server has started.
     """
-    ready_fd = os.environ.pop("TLLM_FRONTEND_READY_FD", None)
+    ready_fd = envs.consume("TLLM_FRONTEND_READY_FD")
     if not (multi_frontend.is_attached_frontend and ready_fd):
         return
     fd = int(ready_fd)
@@ -311,8 +319,8 @@ def _frontend_affinity_sockets(
     reserved: dict[int, socket.socket] = {}
     try:
         if ports and multi_frontend.is_attached_frontend:
-            frontend_id = int(os.environ["TLLM_EXECUTOR_FRONTEND_ID"])
-            inherited_fd = os.environ.pop("TLLM_FRONTEND_AFFINITY_FD", None)
+            frontend_id = envs.TLLM_EXECUTOR_FRONTEND_ID
+            inherited_fd = envs.consume("TLLM_FRONTEND_AFFINITY_FD")
             if inherited_fd is not None:
                 own = socket.socket(fileno=int(inherited_fd))
                 own.set_inheritable(False)

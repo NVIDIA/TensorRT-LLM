@@ -167,6 +167,7 @@ def test_get_comm_is_cached(ray_mode: None, monkeypatch: pytest.MonkeyPatch) -> 
     rebuilt = MnnvlMemory.get_comm(changed_mapping)
 
     assert rebuilt is not first
+    assert isinstance(rebuilt, ProcessGroupComm)
     assert rebuilt._pg is changed_mapping.tp_group_pg
 
 
