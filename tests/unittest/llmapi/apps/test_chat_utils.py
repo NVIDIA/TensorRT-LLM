@@ -1442,23 +1442,31 @@ class TestEmbedsParts:
         assert torch.equal(loaded, embedding)
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("small", [False, True], ids=["archives", "minimum"])
-    async def test_decoded_bytes_are_charged(self, small: bool) -> None:
+    @pytest.mark.parametrize("kind", ["archives", "minimum", "view"])
+    async def test_decoded_bytes_are_charged(self, kind: str) -> None:
         import torch
 
-        data = _b64_tensor(torch.zeros(1, 1) if small else torch.zeros(128, 256))
+        small = kind == "minimum"
+        tensor = torch.zeros(1, 1) if small else torch.zeros(128, 256)
+        data = _b64_tensor(tensor[:1] if kind == "view" else tensor)
         archive = len(base64.b64decode(data))
         # Two parts pass the base64 check, whose allowance for line breaks
         # lets unwrapped text decode past the limit, but not the decoded one,
-        # which charges whole archives, not only their storage. Small parts
-        # pass the base64 check's rounded minimum, but each decoded one
-        # counts as the whole minimum.
-        limit = 2 * (_chat_utils._MM_EMBEDS_MIN_PART_BYTES if small else archive) - 1
-        mm_tracker = _limited_tracker(limit)
+        # which charges whole archives, not only their storage, and a view
+        # its whole storage. Small parts pass the base64 check's rounded
+        # minimum, but each decoded one counts as the whole minimum.
+        budget = 2 * (_chat_utils._MM_EMBEDS_MIN_PART_BYTES if small else archive)
         part = {"type": "image_embeds", "image_embeds": {"data": data}}
+        mm_tracker = _limited_tracker(budget - 1)
         loads = [parse_chat_message_content_part(part, mm_tracker)["data"] for _ in range(2)]
         with pytest.raises(ValueError, match="exceed the"):
             await asyncio.gather(*loads)
+        # Both fit a budget of exactly their charge.
+        mm_tracker = _limited_tracker(budget)
+        loads = [parse_chat_message_content_part(part, mm_tracker)["data"] for _ in range(2)]
+        expected = tensor[:1] if kind == "view" else tensor
+        for loaded in await asyncio.gather(*loads):
+            assert torch.equal(loaded, expected)
 
     @pytest.mark.asyncio
     async def test_at_most_eight_parts_of_a_request_decode_at_once(self, mm_tracker, monkeypatch):
