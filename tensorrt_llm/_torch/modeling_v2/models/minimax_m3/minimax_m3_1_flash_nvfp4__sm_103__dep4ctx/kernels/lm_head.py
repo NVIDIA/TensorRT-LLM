@@ -94,6 +94,7 @@ def _eligible(x: torch.Tensor, lm_head: torch.nn.Module) -> bool:
         and w.dim() == 2
         and w.stride(1) == 1
         and getattr(lm_head, "bias", None) is None
+        and getattr(lm_head, "output_dtype", None) in (None, torch.bfloat16)
         and not getattr(lm_head, "has_any_quant", False)
         and getattr(lm_head, "padding_size", 0) == 0
         and getattr(lm_head, "tp_size", 1) == 1
@@ -112,8 +113,8 @@ def logits(x: torch.Tensor, lm_head: torch.nn.Module) -> Optional[torch.Tensor]:
 
     Args:
         x: [M, H] BF16 with unit column stride.
-        lm_head: The LM head `Linear`: unquantized BF16 [vocab, H] weight with unit column stride, no bias, no
-            vocabulary padding and no tensor parallelism.
+        lm_head: The LM head `Linear`: unquantized BF16 [vocab, H] weight with unit column stride, no bias, BF16
+            output, no vocabulary padding and no tensor parallelism.
 
     Returns:
         [M, vocab] FP32, or None when M is outside 1..MAX_ROWS, M is in `STOCK_ROWS` or an operand breaks the

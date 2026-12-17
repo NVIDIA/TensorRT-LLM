@@ -55,6 +55,8 @@ class FusedAddRMSNormMXFP8Kernel(FusedAddRMSNormKernel):
     def __init__(self, dtype, H: int, weight_bias: float = 0.0, sm_version=None):
         super().__init__(dtype, H, weight_bias, sm_version)
         assert self.cluster_n == 1, f"cluster_n {self.cluster_n} unsupported"
+        # The MXFP8 epilogue stores every column of the tile, so the tile must be exactly one row.
+        assert self.cols_per_tile == H, (self.cols_per_tile, H)
         assert self.vec_size == 8 and self.threads_per_row % 4 == 0, (
             self.vec_size,
             self.threads_per_row,

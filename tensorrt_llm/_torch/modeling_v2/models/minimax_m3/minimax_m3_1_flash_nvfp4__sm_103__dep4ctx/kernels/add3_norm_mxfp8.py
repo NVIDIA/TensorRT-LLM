@@ -371,7 +371,7 @@ def addnorm_applicable(
         addend is not None
         and addend.dtype == input.dtype == residual.dtype == torch.bfloat16
         and addend.shape == input.shape == residual.shape
-        and addend.device == input.device
+        and addend.device == input.device == residual.device
         and addend.is_contiguous()
         and input.is_contiguous()
         and residual.is_contiguous()
