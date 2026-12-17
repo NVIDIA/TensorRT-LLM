@@ -208,18 +208,19 @@ startup or at load time with an error that names it. Only plain DFlash drafts
 can differ in width from the target. DFlash 2, LiLiCorr, DSpark and Laguna
 drafts reject such a config.
 
-On one GPU, the drafter of a narrower draft can fold `output_adapter` into a
-copy of the target's LM head. The fold applies when the LM head is a dense
-BF16 head without a bias and `output_adapter` is BF16. The copy holds the
-product of the two weights, with shape `[vocab_size, hidden_size]`. The draft
-logits then come from one GEMM, which reads `hidden_size` values for each
-vocabulary entry instead of `target_hidden_size`. The copy uses
-`vocab_size * hidden_size` more BF16 values, for example about 620 MB for a
-Qwen3-8B target and a draft with `hidden_size` 2048. Folding changes the BF16
-rounding of the draft logits, so it can change the draft tokens. The target
-still verifies each draft token. The output is not guaranteed to be identical
-to the output without the fold. Set `TRTLLM_DFLASH_FOLD_LM_HEAD=0` to keep
-the two GEMMs. In other configurations, the drafter always keeps them.
+When the draft is narrower than the target and runs on one GPU, TRT-LLM folds
+`output_adapter` into the LM head. This needs a dense BF16 LM head without a
+bias and a BF16 `output_adapter`. At load time, TRT-LLM multiplies the two
+weights into a folded head of shape `[vocab_size, hidden_size]`. The folded
+head is a separate tensor in GPU memory, next to the target's LM head. The
+draft logits then come from one GEMM that reads `hidden_size` instead of
+`target_hidden_size` values for each vocabulary entry. For example, Qwen3-8B
+has a vocabulary of 151936 and a `target_hidden_size` of 4096. For a draft
+with `hidden_size` 2048, the folded head uses about 620 MB, and each draft
+step reads it instead of the 1.24 GB target head. The fold changes the BF16
+rounding of the draft logits, so the draft tokens and the output can change.
+The target still verifies each draft token. Other configurations, and
+`TRTLLM_DFLASH_FOLD_LM_HEAD=0`, keep the two GEMMs.
 
 #### DFlash draft KV cache
 
