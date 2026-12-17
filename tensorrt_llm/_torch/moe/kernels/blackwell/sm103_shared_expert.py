@@ -6,7 +6,7 @@ from typing import Any
 
 import torch
 
-from ...autotuner import (
+from ....autotuner import (
     AutoTuner,
     DistributedTuningStrategy,
     DynamicTensorSpec,
@@ -18,11 +18,9 @@ from ...autotuner import (
 # Match sm103LowMMoe.h and the template dispatch in sm103FastSharedFc2.cu.
 _HIDDEN = 5120
 _FC1_MAX_ROWS = 8
-_FC2_MAX_ROWS = 48
 _FC2_WIDTHS = (320, 576, 640)
 _FC2_CTAS = (20, 32, 40, 80, 160)
-# Match the CuTe producer's row buckets above one tile during warmup and capture.
-_SHARED_FC2_BUCKETS = (1, 2, 4, 6, _FC1_MAX_ROWS, 16, 32, _FC2_MAX_ROWS)
+_SHARED_FC2_BUCKETS = (1, 2, 4, 6, _FC1_MAX_ROWS)
 # Reuse the autotuner's per-device flush buffer for cold-L2 decode GEMMs.
 _COLD_L2_FLUSH_BYTES = 256 << 20
 
@@ -30,11 +28,11 @@ _COLD_L2_FLUSH_BYTES = 256 << 20
 def _sm103_shared_inputs_supported(
     x: torch.Tensor, w13: torch.Tensor, s13: torch.Tensor, limit: float
 ) -> bool:
-    from ..fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
+    from ...fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 
     return (
         x.ndim == 2
-        and x.shape[0] > 0
+        and 0 < x.shape[0] <= _FC1_MAX_ROWS
         and x.shape[1] == _HIDDEN
         and x.dtype == torch.bfloat16
         and x.is_contiguous()
@@ -54,13 +52,10 @@ def _sm103_shared_inputs_supported(
     )
 
 
-def _sm103_shared_fc2_supported(
-    rows: int, w13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor
-) -> bool:
+def _sm103_shared_fc2_supported(w13: torch.Tensor, w2: torch.Tensor, s2: torch.Tensor) -> bool:
     k = w13.shape[0] // 2
     return (
-        rows <= _FC2_MAX_ROWS
-        and k in _FC2_WIDTHS
+        k in _FC2_WIDTHS
         and w2.shape == (_HIDDEN, k)
         and w2.dtype == torch.float8_e4m3fn
         and w2.is_contiguous()
@@ -95,7 +90,7 @@ class SharedFc2FastCtasRunner(TunableRunner):
     """Time the shared-expert pair so FC2 weight prefetch overlaps the actual FC1.
 
     Tactics encode (FC2 CTAs, release_before_wait). Zero CTAs select CuTe.
-    A cache miss (-1) selects the native grid only for a single row tile.
+    A cache miss (-1) selects 80 CTAs for the single row tile.
 
     Args:
         limit: Positive SwiGLU clamp.
@@ -134,7 +129,7 @@ class SharedFc2FastCtasRunner(TunableRunner):
         x, w13, s13, w2, s2 = inputs
         if not (
             _sm103_shared_inputs_supported(x, w13, s13, self.limit)
-            and _sm103_shared_fc2_supported(x.shape[0], w13, w2, s2)
+            and _sm103_shared_fc2_supported(w13, w2, s2)
         ):
             return []
         # Zero keeps the CuTe down projection in the race.
@@ -145,17 +140,10 @@ class SharedFc2FastCtasRunner(TunableRunner):
         ]
 
     def forward(self, inputs: list[torch.Tensor], *, tactic: Any = -1, **kwargs) -> torch.Tensor:
-        from ...modules.low_m_gemm import mxfp8_lowm_linear
+        from ....modules.low_m_gemm import mxfp8_lowm_linear
 
         x, w13, s13, w2, s2 = inputs
-        if tactic == -1:
-            # One token tile can hide the FC2 weight loads under FC1. For multiple
-            # tiles keep the CuTe projection until the tuner finds a faster grid.
-            ctas, release_before_wait = (
-                (80, self.pdl) if x.shape[0] <= _FC1_MAX_ROWS else (0, False)
-            )
-        else:
-            ctas, release_before_wait = tactic
+        ctas, release_before_wait = (80, self.pdl) if tactic == -1 else tactic
         if self.native_fc1 and x.shape[0] <= _FC1_MAX_ROWS:
             hidden = _sm103_shared_fc1(x, w13, s13, self.limit, self.pdl, release_before_wait)
         else:
@@ -187,8 +175,8 @@ def run_sm103_shared_expert(
         native_fc1: Enable the native gate/up projection.
         tune_fc2: Profile the pair during autotuning and use its cached tactic during decode.
     """
-    from ...flashinfer_utils import get_env_enable_pdl
-    from ...modules.low_m_gemm import mxfp8_lowm_linear
+    from ....flashinfer_utils import get_env_enable_pdl
+    from ....modules.low_m_gemm import mxfp8_lowm_linear
 
     w13, s13, w2, s2 = weights
     if native_fc1 and not hasattr(torch.ops.trtllm, "sm103_fast_shared_fc1_swiglu"):
@@ -196,7 +184,7 @@ def run_sm103_shared_expert(
     if not _sm103_shared_inputs_supported(x, w13, s13, limit):
         return None
     pdl = get_env_enable_pdl()
-    if tune_fc2 and _sm103_shared_fc2_supported(x.shape[0], w13, w2, s2):
+    if tune_fc2 and _sm103_shared_fc2_supported(w13, w2, s2):
         runner = SharedFc2FastCtasRunner(limit, native_fc1, pdl)
         inputs = [x, *weights]
         tuner = AutoTuner.get()
@@ -205,7 +193,7 @@ def run_sm103_shared_expert(
             return runner.forward(inputs)
         _, tactic = tuner.choose_one(runner.op_name, [runner], runner.tuning_config, inputs)
         return runner.forward(inputs, tactic=tactic)
-    if native_fc1 and x.shape[0] <= _FC1_MAX_ROWS:
+    if native_fc1:
         hidden = _sm103_shared_fc1(x, w13, s13, limit, pdl, release_before_wait=False)
         out = mxfp8_lowm_linear(hidden, w2, s2)
         assert isinstance(out, torch.Tensor)

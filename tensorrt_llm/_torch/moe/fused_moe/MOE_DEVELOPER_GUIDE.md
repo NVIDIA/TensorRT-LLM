@@ -188,10 +188,11 @@ runner cannot check the post-dispatch row count until the step runs.
 
 The built-in [DeepSeek-V4.1](../../models/modeling_deepseekv41.py) model enables
 `sm103_fast_shared_fc1` and `sm103_fast_shared_fc2` through `MoEDecodeOptions`.
-For each shared expert call, [the shared expert](../kernels/sm103_shared_expert.py)
+For up to eight rows, [the shared expert](../kernels/blackwell/sm103_shared_expert.py)
 checks the device, tensor layout and shard dimensions.
 On SM103, `SharedFc2FastCtasRunner` tunes the FP8 down projection and the
-FC1 release order for 1–48 rows. Each eligible rank profiles independently.
+FC1 release order. Larger batches stay on CuTe and skip the pair lookup.
+Each eligible rank profiles independently.
 Distributed callers must set `RuntimeHooks.merge_tuned_tactics_across_ranks`
 so the executor merges tactics before graph capture.
 At TP4/EP4 with attention TP, DSpark with five draft tokens and NVFP4 routed

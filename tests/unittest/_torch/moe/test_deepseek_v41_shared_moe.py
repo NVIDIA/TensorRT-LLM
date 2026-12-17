@@ -56,7 +56,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_base import MoEImplBase
 from tensorrt_llm._torch.moe.fused_moe.impl_contract import MOE_DECODE_OPTIONS, MoEDecodeOptions
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import TrtllmGenFusedMoEBase
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
-from tensorrt_llm._torch.moe.kernels.sm103_shared_expert import SharedFc2FastCtasRunner
+from tensorrt_llm._torch.moe.kernels.blackwell.sm103_shared_expert import SharedFc2FastCtasRunner
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scope
 from tensorrt_llm._torch.utils import AuxStreamType, Fp4QuantizedTensor
 from tensorrt_llm._utils import mpi_comm, mpi_rank, mpi_world_size

@@ -15,12 +15,12 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
 )
 from tensorrt_llm._torch.modules.low_m_gemm import mxfp8_lowm_linear
 from tensorrt_llm._torch.moe.fused_moe.trtllm_gen import decode_moe
-from tensorrt_llm._torch.moe.kernels.sm103_shared_expert import SharedFc2FastCtasRunner
+from tensorrt_llm._torch.moe.kernels.blackwell.sm103_shared_expert import SharedFc2FastCtasRunner
 from tensorrt_llm.llmapi.llm_args import DSparkDecodingConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-pytestmark = pytest.mark.skipif(
+requires_sm103 = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 3),
     reason="Requires SM103",
 )
@@ -32,11 +32,14 @@ def _weight(n: int, k: int) -> tuple[torch.Tensor, torch.Tensor]:
     return w, s
 
 
+@pytest.mark.cpu_only
 def test_sm103_shared_fc2_dspark_scope() -> None:
     """Keep the original projection only for the affected routed expert and decode layout."""
     keep_stock = DeepseekV4MoE._keep_stock_shared_fc2
     mapping = Mapping(world_size=4, tp_size=4, moe_ep_size=4, moe_tp_size=1)
     assert not keep_stock(ModelConfig(mapping=mapping), QuantAlgo.NVFP4)
+    four = ModelConfig(mapping=mapping, spec_config=DSparkDecodingConfig(max_draft_len=4))
+    assert not keep_stock(four, QuantAlgo.NVFP4)
     config = ModelConfig(mapping=mapping, spec_config=DSparkDecodingConfig(max_draft_len=5))
     assert keep_stock(config, QuantAlgo.NVFP4)
     assert not keep_stock(config, QuantAlgo.W4A8_MXFP4_MXFP8)
@@ -44,6 +47,7 @@ def test_sm103_shared_fc2_dspark_scope() -> None:
 
 
 @pytest.mark.parametrize("m,k,pdl", [(1, 320, False), (9, 576, True), (48, 640, True)])
+@requires_sm103
 @torch.inference_mode()
 def test_sm103_shared_fc2_ab_bitwise(m: int, k: int, pdl: bool) -> None:
     """Cover a partial tile, the ninth K chunk and the two-part K reduction."""
@@ -58,6 +62,7 @@ def test_sm103_shared_fc2_ab_bitwise(m: int, k: int, pdl: bool) -> None:
         assert torch.equal(out.view(torch.int16), expected.view(torch.int16)), (m, k, ctas)
 
 
+@requires_sm103
 @torch.inference_mode()
 def test_sm103_shared_fc2_rejects_invalid_inputs() -> None:
     w, s = _weight(5120, 320)
@@ -77,6 +82,7 @@ def test_sm103_shared_fc2_rejects_invalid_inputs() -> None:
         op(h.flatten()[1:321].view(1, 320), w, s, 40)
 
 
+@requires_sm103
 @torch.inference_mode()
 def test_sm103_shared_fc2_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Preserve FC1-only binaries and skip tuning on unsupported devices."""
@@ -115,7 +121,16 @@ def test_sm103_shared_fc2_fallbacks(monkeypatch: pytest.MonkeyPatch) -> None:
         patch.setattr(tuner, "choose_one", lambda *args: pytest.fail("unexpected SM103 tuning"))
         assert torch.equal(run(), full_tp_shared_expert_forward(x, weights, 10.0))
 
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            "tensorrt_llm._torch.moe.kernels.blackwell.sm103_shared_expert.run_sm103_shared_expert",
+            lambda *args, **kwargs: pytest.fail("unexpected pair dispatch above eight rows"),
+        )
+        x = x.new_empty((9, 5120)).normal_()
+        assert torch.equal(run(), full_tp_shared_expert_forward(x, weights, 10.0))
 
+
+@requires_sm103
 @torch.inference_mode()
 def test_sm103_shared_fc2_tuning_and_graph(monkeypatch: pytest.MonkeyPatch) -> None:
     """Profile the pair, then replay with changed inputs and the selected dependency order."""
@@ -152,12 +167,12 @@ def test_sm103_shared_fc2_tuning_and_graph(monkeypatch: pytest.MonkeyPatch) -> N
     config = runner.tuning_config
     assert config.distributed_tuning_strategy is DistributedTuningStrategy.INDEPENDENT
     bucket = config.dynamic_tensor_specs[0].map_to_tuning_buckets
-    assert [bucket(m) for m in (8, 9, 16, 17, 33, 48)] == [8, 16, 16, 32, 48, 48]
+    assert [bucket(m) for m in range(1, 9)] == [1, 2, 4, 4, 6, 6, 8, 8]
     inputs = [x, *weights]
     tactics = runner.get_valid_tactics(inputs, None)
     assert set(tactics) == {(c, e) for c in (0, 20, 32, 40, 80, 160) for e in (False, True)}
     assert not runner.get_valid_tactics([x, *weights[:-1], weights[-1][:-1]], None)
-    assert not runner.get_valid_tactics([x.new_empty((49, 5120)), *weights], None)
+    assert not runner.get_valid_tactics([x.new_empty((9, 5120)), *weights], None)
     for tactic in tactics:
         assert torch.equal(runner.forward(inputs, tactic=tactic), expected), tactic
     with autotune(True, skip_dynamic_tuning_buckets=True, quiet=True):
@@ -180,6 +195,7 @@ def test_sm103_shared_fc2_tuning_and_graph(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 @pytest.mark.parametrize("m,native_fc1", [(8, True), (8, False), (9, True)])
+@requires_sm103
 @torch.inference_mode()
 def test_sm103_shared_fc2_producer_graph(
     monkeypatch: pytest.MonkeyPatch, m: int, native_fc1: bool

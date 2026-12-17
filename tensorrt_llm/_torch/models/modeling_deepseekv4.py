@@ -2145,8 +2145,12 @@ def full_tp_shared_expert_forward(
     if (is_blackwell_datacenter() or sm107_fusion) and swiglu_out_supported(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
-        if (use_sm103_fast_fc1 or use_sm103_fast_fc2) and swiglu_limit is not None:
-            from ..moe.kernels.sm103_shared_expert import run_sm103_shared_expert
+        if (
+            (use_sm103_fast_fc1 or use_sm103_fast_fc2)
+            and 1 <= x.shape[0] <= 8
+            and swiglu_limit is not None
+        ):
+            from ..moe.kernels.blackwell.sm103_shared_expert import run_sm103_shared_expert
 
             result = run_sm103_shared_expert(
                 x, weights, swiglu_limit, native_fc1=use_sm103_fast_fc1, tune_fc2=use_sm103_fast_fc2
