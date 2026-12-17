@@ -56,6 +56,8 @@ def _coordinator(manager: Mock, receive: Mock) -> DisaggTransferCoordinator:
 def _manager() -> Mock:
     """Run the real admission and resource hooks with mocked cache allocation."""
     manager = Mock(spec=KVCacheManagerV2)
+    # A spec'd mock answers class attributes with truthy mocks; this manager keeps no ledger.
+    manager._reserves_completion = False
     manager._sharing = None  # no lender: free_resources closes and removes the cache itself
     manager._host_history_reservations = None
     manager.impl = Mock()
@@ -64,6 +66,9 @@ def _manager() -> Mock:
     manager._on_allocation_stream = set()
     manager._allocation_ready = {}
     manager._pending_preemption = {}
+    # No completion reservation: the bound ledgers are empty.
+    manager._disagg_completion_pool_counts = {}
+    manager._disagg_completion_limits = {}
     manager.is_draft = False
     manager.kv_connector_manager = None
     manager.enable_block_reuse = False
@@ -75,6 +80,7 @@ def _manager() -> Mock:
     manager.kv_cache_map = {}
     manager.prepare_context_cache.return_value = 0
     manager.prepare_disagg_gen_init = MethodType(KVCacheManagerV2.prepare_disagg_gen_init, manager)
+    manager.completion_admission_blocked.return_value = False
     manager._prepare_disagg_gen_init_cache = MethodType(
         KVCacheManagerV2._prepare_disagg_gen_init_cache, manager
     )
@@ -246,6 +252,7 @@ def test_cancelled_admission_releases_event() -> None:
     ready = Mock()
     manager._disagg_receive_ready[request.py_request_id] = ready
     manager.conversation_manager = None
+    manager._retained_generation_allocations = {}
     manager._allocated_draft_lens = {}
     manager._inflight_draft_lens = {}
     manager._request_stats_enabled_ids = set()

@@ -30,7 +30,8 @@ from tensorrt_llm.bench.dataclasses.general import DatasetMetadata
 from tensorrt_llm.bench.dataclasses.statistics import (BenchmarkStatistics,
                                                        PercentileStats,
                                                        RequestRecord)
-from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.llmapi import (CapacitySchedulerPolicy, KvCacheConfig,
+                                 SchedulerConfig)
 from tensorrt_llm.logger import Logger
 from tensorrt_llm.models.modeling_utils import SpeculativeDecodingMode
 
@@ -210,6 +211,10 @@ class StatsKeeper:
         global_acceptance_length = sum(
             output_tokens) / total_decoding_iterations
         queue_time_total = last_queue_time - start_time
+        # Requests issued per nanosecond: N requests issued between the first
+        # and the last start timestamp span N - 1 inter-issue intervals.
+        issue_rate_ns = ((num_requests - 1) /
+                         queue_time_total if queue_time_total > 0 else 0.0)
 
         num_draft_tokens_percentiles = PercentileStats.from_iterable(
             num_draft_tokens) if num_draft_tokens else None
@@ -253,7 +258,7 @@ class StatsKeeper:
             generation_latency_percentiles=PercentileStats.from_iterable(
                 generation_latencies),
             token_percentiles=PercentileStats.from_iterable(output_tokens),
-            issue_rate_ns=queue_time_total / num_requests,
+            issue_rate_ns=issue_rate_ns,
             acceptance_length=global_acceptance_length,
             num_draft_tokens_percentiles=num_draft_tokens_percentiles,
             num_accepted_draft_tokens_percentiles=
@@ -465,6 +470,38 @@ class ReportUtility:
 
         kv_cache_mem_percent = kv_cache_mem_percent \
             if kv_cache_mem_percent is not None else None
+        use_kv_cache_manager_v2 = (
+            kv_cache_config.use_kv_cache_manager_v2 if
+            isinstance(kv_cache_config, KvCacheConfig) else kv_cache_config.get(
+                "use_kv_cache_manager_v2",
+                KvCacheConfig.model_fields["use_kv_cache_manager_v2"].default))
+        # The merged scheduler config is what the LLM ran with: a YAML
+        # scheduler_config block replaces the one built from the command line.
+        # An explicitly set policy runs as given; an unset one runs as
+        # MAX_UTILIZATION on V2 and the default on V1.
+        scheduler_config = self.kwargs.get("scheduler_config")
+        if scheduler_config is None:
+            scheduler_config = self.rt_cfg.settings_config.get_scheduler_config(
+            )
+        scheduling_policy = None
+        if isinstance(scheduler_config, SchedulerConfig):
+            if "capacity_scheduler_policy" in scheduler_config.model_fields_set:
+                scheduling_policy = scheduler_config.capacity_scheduler_policy
+        elif isinstance(scheduler_config, dict):
+            if "capacity_scheduler_policy" in scheduler_config:
+                # Parsed as the LLM parsed it; the report must not fail after
+                # the benchmark ran, so an unparsed value is shown as given.
+                try:
+                    scheduling_policy = SchedulerConfig.model_validate(
+                        scheduler_config).capacity_scheduler_policy
+                except ValueError:
+                    scheduling_policy = scheduler_config[
+                        "capacity_scheduler_policy"]
+        if scheduling_policy is None and use_kv_cache_manager_v2 is True:
+            scheduling_policy = CapacitySchedulerPolicy.MAX_UTILIZATION
+        elif scheduling_policy is None:
+            scheduling_policy = SchedulerConfig.model_fields[
+                "capacity_scheduler_policy"].default
 
         # Engine/Backend details
         engine_config = self.engine_config or {}
@@ -483,7 +520,7 @@ class ReportUtility:
             "world_size": self.rt_cfg.mapping["world_size"],
             "max_batch_size": self.rt_cfg.settings_config.max_batch_size,
             "max_num_tokens": self.rt_cfg.settings_config.max_num_tokens,
-            "scheduling_policy": self.rt_cfg.settings_config.scheduler_policy,
+            "scheduling_policy": scheduling_policy,
             "kv_cache_percentage": kv_cache_mem_percent,
             "issue_rate": self.convert_rate_to_s(self.statistics.issue_rate_ns)
         }
@@ -689,7 +726,7 @@ class ReportUtility:
             f"Max Runtime Tokens:     {world_info['max_num_tokens']}\n"
             f"Scheduling Policy:      {world_info['scheduling_policy']}\n"
             f"KV Memory Percentage:   {kv_cache_percentage}\n"
-            f"Issue Rate (req/sec):   {world_info['issue_rate']:.4E}\n"
+            f"Issue Rate (req/sec):   {world_info['issue_rate']:.4f}\n"
             f"\n")
 
         req_lat_info = "\n".join(

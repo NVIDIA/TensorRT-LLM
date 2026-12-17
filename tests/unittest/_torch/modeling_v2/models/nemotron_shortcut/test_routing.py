@@ -1,0 +1,798 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+from dataclasses import replace
+
+import pytest
+import torch
+
+from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import AdvancedFeature, MoeLoadBalancer
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import archs
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import routing as routing_module
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.manifest import (
+    WeightLayout,
+    build_manifest,
+)
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.routing import route
+from tensorrt_llm._torch.speculative.utils import update_spec_config_from_model_config
+from tensorrt_llm.functional import AllReduceStrategy
+from tensorrt_llm.llmapi.llm_args import (
+    KvCacheConfig,
+    LoadFormat,
+    LoraConfig,
+    MoeLoadBalancerConfig,
+    MTPDecodingConfig,
+    PrefillCudaGraphBackend,
+    TorchCompileConfig,
+    TorchLlmArgs,
+)
+from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.models.modeling_utils import QuantConfig
+from tensorrt_llm.quantization.mode import QuantAlgo
+
+pytestmark = pytest.mark.cpu_only
+
+
+@pytest.fixture(autouse=True)
+def _full_hbm(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: 279.8)
+
+
+@pytest.fixture(autouse=True)
+def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in ("TLLM_DISABLE_MPI", "RAY_LOCAL_WORLD_SIZE", "FORCE_DETERMINISTIC"):
+        monkeypatch.delenv(var, raising=False)
+
+
+def _route(
+    quant,
+    world,
+    moe_tp,
+    *,
+    state="auto",
+    stochastic=False,
+    rebalance=False,
+    max_attention_window: list[int] | None = None,
+    enable_locality_domains: bool = False,
+    attn_dp=False,
+    allreduce_strategy="AUTO",
+    model_allreduce_strategy=AllReduceStrategy.AUTO,
+    moe_load_balancer=None,
+    lora_config=None,
+    capability=(10, 3),
+    spec=None,
+    settings=None,
+    disable_mm_encoder=False,
+    attn_backend: str = "TRTLLM",
+    torch_compile_config: TorchCompileConfig | None = None,
+    prefill_cuda_graph_backend: PrefillCudaGraphBackend = PrefillCudaGraphBackend.DISABLED,
+    gpus_per_node: int = 8,
+    orchestrator_type: str | None = None,
+    enable_return_routed_experts: bool = False,
+    mutate=None,
+    load_format=None,
+    checkpoint_format=None,
+    **recipe,
+):
+    text_settings = dict(
+        architectures=[NemotronShortcutTextConfig.causal_lm_architecture],
+        dtype=torch.bfloat16,
+        num_attention_heads=8,
+        index_topk=2048,
+        residual_in_fp32=True,
+        moe_router_bias_space="logit",
+        gdp_g_clamp_value=20.0,
+        num_nextn_predict_layers=2,
+        mtp_use_repeated_layer=True,
+        moe_shortcut_disable_mtp=True,
+    )
+    text_settings.update(settings or {})
+    text = NemotronShortcutTextConfig(**text_settings)
+    if spec is not None:
+        update_spec_config_from_model_config(spec, text)
+    model = ModelConfig(
+        pretrained_config=text,
+        spec_config=spec,
+        lora_config=lora_config,
+        moe_load_balancer=moe_load_balancer,
+        allreduce_strategy=model_allreduce_strategy,
+        mapping=Mapping(
+            world_size=world,
+            tp_size=world,
+            moe_tp_size=moe_tp,
+            moe_ep_size=world // moe_tp,
+            enable_attention_dp=attn_dp,
+            gpus_per_node=gpus_per_node,
+        ),
+        quant_config=QuantConfig(quant_algo=quant, **recipe),
+    )
+    if quant in (QuantAlgo.MIXED_PRECISION, QuantAlgo.MXFP8):
+        layout = WeightLayout.from_config(replace(model, moe_load_balancer=None))
+        manifest = build_manifest(layout)
+        excluded = []
+        mixed_recipe = {"lm_head": QuantConfig(quant_algo="FP8")}
+        for name, shape in layout.matrix_shapes().items():
+            sources = {key for key, *_ in manifest[name]}
+            if name.endswith("_router") or (quant == QuantAlgo.MXFP8 and len(shape) != 3):
+                excluded.extend(key.removesuffix(".weight") for key in sources)
+            else:
+                for key in sources:
+                    mixed_recipe[key.rsplit(".", 1)[0]] = QuantConfig(
+                        quant_algo="NVFP4", group_size=16
+                    )
+        model.quant_config.exclude_modules = excluded
+        if quant == QuantAlgo.MIXED_PRECISION:
+            model.quant_config_dict = mixed_recipe
+    if mutate is not None:
+        mutate(model)
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        modeling_v2="require",
+        disable_mm_encoder=disable_mm_encoder,
+        enable_locality_domains=enable_locality_domains,
+        attn_backend=attn_backend,
+        torch_compile_config=torch_compile_config,
+        prefill_cuda_graph_backend=prefill_cuda_graph_backend,
+        allreduce_strategy=allreduce_strategy,
+        orchestrator_type=orchestrator_type,
+        enable_return_routed_experts=enable_return_routed_experts,
+        kv_cache_config=KvCacheConfig(
+            mamba_ssm_cache_dtype=state,
+            mamba_ssm_stochastic_rounding=stochastic,
+            enable_kv_pool_rebalance=rebalance,
+            max_attention_window=max_attention_window,
+        ),
+    )
+    if load_format is not None or checkpoint_format is not None:
+        args = args.model_copy(
+            update={
+                "load_format": load_format or args.load_format,
+                "checkpoint_format": checkpoint_format,
+            }
+        )
+    return route(model, args, capability)
+
+
+@pytest.mark.parametrize(
+    "quant,kv,state,world,moe_tp,capability,target",
+    [
+        (None, None, "auto", 4, 2, (10, 3), "bf16__sm_10x__default"),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            4,
+            2,
+            (10, 3),
+            "nvfp4__sm_10x__default",
+        ),
+        (QuantAlgo.MXFP8, None, "auto", 4, 2, (10, 3), "mxfp8__sm_10x__default"),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            2,
+            2,
+            (10, 0),
+            "nvfp4__sm_10x__default",
+        ),
+        (QuantAlgo.MXFP8, None, "auto", 4, 2, (10, 0), "mxfp8__sm_10x__default"),
+        (None, None, "auto", 4, 2, (10, 7), "bf16__sm_10x__default"),
+        (QuantAlgo.MXFP8, None, "auto", 2, 2, (10, 7), "mxfp8__sm_10x__default"),
+        (QuantAlgo.MXFP8, None, "auto", 4, 2, (10, 7), "mxfp8__sm_10x__default"),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            1,
+            1,
+            (10, 7),
+            "nvfp4__sm_10x__default",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            2,
+            2,
+            (10, 7),
+            "nvfp4__sm_10x__default",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            QuantAlgo.NVFP4,
+            "float32",
+            4,
+            2,
+            (10, 7),
+            "nvfp4__sm_10x__default",
+        ),
+    ],
+)
+def test_qualified_mapping_uses_default(quant, kv, state, world, moe_tp, capability, target):
+    cls = _route(quant, world, moe_tp, state=state, kv_cache_quant_algo=kv, capability=capability)
+    assert cls.__module__.split(".")[-2] == target
+
+
+@pytest.mark.parametrize("cap,gpn", [((10, 0), 4), ((10, 3), 4), ((10, 3), 8)])
+@pytest.mark.parametrize("attn_dp", [False, True])
+@pytest.mark.parametrize("moe_tp", [1, 2, 4, 8])
+def test_8gpu_bf16_24_layouts_route(cap: tuple[int, int], gpn: int, attn_dp: bool, moe_tp: int):
+    cls = _route(None, 8, moe_tp, attn_dp=attn_dp, capability=cap, gpus_per_node=gpn)
+    assert cls.__module__.split(".")[-2] == "bf16__sm_10x__default"
+
+
+@pytest.mark.parametrize(
+    "quant,world,cap,gpn,match",
+    [
+        (None, 8, (10, 0), 8, "supports only 2x4"),
+        (None, 8, (10, 0), 2, "supports only 2x4"),
+        (None, 8, (10, 3), 1, "supports only 2x4"),
+        (None, 8, (10, 3), 3, "supports only 2x4"),
+        (None, 8, (9, 0), 4, "requires SM100, SM103 or SM107"),
+        (None, 4, (10, 0), 4, "requires eight GPUs"),
+        (None, 4, (10, 3), 2, "2x4 eight-rank BF16"),
+        (QuantAlgo.MXFP8, 4, (10, 3), 2, "2x4 eight-rank BF16"),
+        (QuantAlgo.MXFP8, 8, (10, 3), 4, "2x4 eight-rank BF16"),
+    ],
+)
+def test_rejects_unvalidated_8gpu_and_multinode_layouts(quant, world, cap, gpn, match):
+    with pytest.raises(NoTarget, match=match):
+        _route(quant, world, 2, capability=cap, gpus_per_node=gpn)
+
+
+@pytest.mark.parametrize("orch", ["ray", "rpc"], ids=["orchestrator_ray", "orchestrator_rpc"])
+def test_rejects_8gpu_bf16_non_mpi_orchestrator(monkeypatch, orch):
+    with pytest.raises(NoTarget, match="default MPI orchestrator"):
+        _route(None, 8, 1, capability=(10, 0), gpus_per_node=4, orchestrator_type=orch)
+    monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
+    with pytest.raises(NoTarget, match="default MPI orchestrator"):
+        _route(None, 8, 1, capability=(10, 3), gpus_per_node=8)
+
+
+def _mtp(k=None, s=None, c=None, **kw):
+    return MTPDecodingConfig(max_draft_len=k, draft_len_schedule=s, max_concurrency=c, **kw)
+
+
+def _gate(w: int):
+    return _mtp(1, acceptance_rate_window_size=w, acceptance_rate_threshold=0.5)
+
+
+def _lb(n: int | None = None):
+    return MoeLoadBalancerConfig(num_slots=n, layer_updates_per_iter=0)
+
+
+_RELAXED = _mtp(1, use_relaxed_acceptance_for_thinking=True, relaxed_topk=2, relaxed_delta=0.5)
+
+
+@pytest.mark.parametrize(
+    "cap,gpn,kw,match",
+    [
+        ((10, 0), 4, {"spec": _mtp(1, {1: 1})}, "fixed draft"),
+        ((10, 3), 8, {"spec": _mtp(2, {2: 2, 4: 0})}, "fixed draft"),
+        ((10, 0), 4, {"spec": _mtp(2, {2: 2, 3: 1})}, "fixed draft"),
+        ((10, 3), 8, {"spec": _mtp(1, c=1)}, "fixed draft"),
+        ((10, 0), 4, {"spec": _mtp(c=1)}, "fixed draft"),
+        ((10, 0), 4, {"attn_dp": True, "spec": _mtp(1, {1: 1})}, "fixed draft"),
+        ((10, 3), 8, {"attn_dp": True, "spec": _mtp(c=4)}, "fixed draft"),
+        ((10, 0), 4, {"attn_dp": True, "spec": _gate(1)}, "acceptance-rate"),
+        ((10, 3), 8, {"spec": _RELAXED}, "use_relaxed_acceptance_for_thinking"),
+        ((10, 0), 4, {"enable_return_routed_experts": True}, "enable_return_routed_experts=True"),
+        ((10, 0), 4, {"moe_load_balancer": _lb()}, "explicit num_slots"),
+        ((10, 3), 8, {"attn_dp": True, "moe_load_balancer": _lb()}, "explicit num_slots"),
+    ],
+)
+def test_rejects_8gpu_bf16_unsupported_options(cap, gpn, kw, match):
+    args = {k: v.model_copy(deep=True) if k == "spec" else v for k, v in kw.items()}
+    with pytest.raises(NoTarget, match=match):
+        _route(None, 8, 1, capability=cap, gpus_per_node=gpn, **args)
+
+
+@pytest.mark.parametrize(
+    "world,moe_tp,cap,gpn,kw",
+    [
+        (8, 1, (10, 0), 4, {"spec": _mtp(1)}),
+        (8, 1, (10, 3), 8, {"attn_dp": True, "spec": _mtp(1)}),
+        (8, 1, (10, 3), 8, {"spec": _gate(1)}),
+        (8, 1, (10, 0), 4, {"attn_dp": True, "spec": _gate(0)}),
+        (8, 1, (10, 0), 4, {"moe_load_balancer": _lb(16)}),
+        (8, 8, (10, 3), 8, {"moe_load_balancer": _lb()}),
+        (4, 2, (10, 3), 8, {"spec": _mtp(2, {2: 2, 3: 1})}),
+        (4, 2, (10, 3), 8, {"spec": _mtp(1, c=1)}),
+        (4, 2, (10, 3), 8, {"attn_dp": True, "spec": _mtp(1, {1: 1})}),
+        (4, 2, (10, 3), 8, {"spec": _RELAXED, "enable_return_routed_experts": True}),
+    ],
+)
+def test_admits_8gpu_fixed_and_4gpu_preserved_options(world, moe_tp, cap, gpn, kw):
+    args = {k: v.model_copy(deep=True) if k == "spec" else v for k, v in kw.items()}
+    cls = _route(None, world, moe_tp, capability=cap, gpus_per_node=gpn, **args)
+    assert cls.__module__.split(".")[-2] == "bf16__sm_10x__default"
+
+
+@pytest.mark.parametrize("backend", ["VANILLA", "FLASHINFER"])
+def test_rejects_unsupported_attention_backend(backend: str) -> None:
+    with pytest.raises(NoTarget, match="attn_backend='TRTLLM'"):
+        _route(None, 4, 2, attn_backend=backend)
+
+
+@pytest.mark.parametrize(
+    "compile_config,prefill_backend",
+    [
+        (TorchCompileConfig(), PrefillCudaGraphBackend.DISABLED),
+        (None, PrefillCudaGraphBackend.PIECEWISE),
+    ],
+)
+def test_rejects_torch_compile_and_piecewise_prefill(
+    compile_config: TorchCompileConfig | None, prefill_backend: PrefillCudaGraphBackend
+) -> None:
+    with pytest.raises(NoTarget, match="torch_compile_config=None"):
+        _route(
+            None,
+            4,
+            2,
+            torch_compile_config=compile_config,
+            prefill_cuda_graph_backend=prefill_backend,
+        )
+
+
+def test_accepts_breakable_prefill() -> None:
+    cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
+    assert cls.__module__.split(".")[-2] == "bf16__sm_10x__default"
+    config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
+    )
+    # The shared resolver warns about eager prefill instead of declining the target.
+    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
+    assert refusals == []
+    assert warnings == [
+        f"{cls.__name__}'s PrefillTarget does not support prefill_cuda_graph_backend='breakable'"
+    ]
+
+
+@pytest.mark.parametrize(
+    "quant,kv", [(QuantAlgo.MIXED_PRECISION, QuantAlgo.FP8), (None, QuantAlgo.NVFP4)]
+)
+def test_rejects_unsupported_quantized_kv(quant, kv):
+    with pytest.raises(NoTarget, match="Quantized KV"):
+        _route(quant, 4, 2, kv_cache_quant_algo=kv)
+
+
+@pytest.mark.parametrize("quant,world", [(None, 2), (QuantAlgo.MIXED_PRECISION, 8)])
+def test_rejects_unqualified_mapping(quant, world):
+    with pytest.raises(NoTarget, match="text decoder mapping"):
+        _route(quant, world, 2)
+
+
+@pytest.mark.parametrize(
+    "settings,match",
+    [
+        ({"head_dim": 96}, "unsupported mixer, residual or expert settings"),
+        ({"gdp_conv_kernel": 5}, "unsupported mixer, residual or expert settings"),
+        ({"index_topk": 10}, "top-k divisible by four"),
+    ],
+)
+def test_rejects_unsupported_mixer_geometry(settings, match):
+    with pytest.raises(NoTarget, match=match):
+        _route(None, 4, 2, settings=settings)
+
+
+def test_rejects_explicit_incompatible_mxfp8_scale_block():
+    with pytest.raises(NoTarget, match="32-element scale blocks"):
+        _route(QuantAlgo.MXFP8, 4, 2, group_size=64)
+
+
+def test_rejects_mtp_sampler_with_negative_padding_ids():
+    spec = MTPDecodingConfig(max_draft_len=2, use_rejection_sampling=True)
+    with pytest.raises(NoTarget, match="token IDs in every draft row"):
+        _route(None, 4, 2, spec=spec)
+
+
+@pytest.mark.parametrize("state,stochastic", [("bfloat16", False), ("float32", True)])
+def test_requires_fp32_recurrent_state(state, stochastic):
+    with pytest.raises(NoTarget, match="FP32 recurrent state"):
+        _route(None, 4, 2, state=state, stochastic=stochastic)
+
+
+def test_requires_qualified_gpu():
+    with pytest.raises(NoTarget, match="SM100, SM103 or SM107"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, capability=(9, 0))
+
+
+@pytest.mark.parametrize(
+    "quant,world", [(None, 4), (QuantAlgo.MXFP8, 2), (QuantAlgo.MIXED_PRECISION, 1)]
+)
+def test_sm100_rejects_weights_that_exceed_hbm(quant, world):
+    with pytest.raises(NoTarget, match="checkpoint requires"):
+        _route(quant, world, 1, capability=(10, 0))
+
+
+@pytest.mark.parametrize(
+    "kwargs,requirement",
+    [
+        ({"rebalance": True}, "enable_kv_pool_rebalance=False"),
+        ({"max_attention_window": [128]}, "max_attention_window=None"),
+        ({"max_attention_window": [128, 256]}, "max_attention_window=None"),
+        ({"enable_locality_domains": True}, "enable_locality_domains=False"),
+    ],
+)
+def test_rejects_unsupported_cache_layout(kwargs, requirement) -> None:
+    with pytest.raises(NoTarget, match=requirement):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,expected_dir,match",
+    [
+        (None, 4, 2, None, "BF16 Nemotron Shortcut checkpoint requires"),
+        (QuantAlgo.MXFP8, 2, 2, None, "MXFP8 Nemotron Shortcut checkpoint requires"),
+        (QuantAlgo.MXFP8, 4, 2, "mxfp8__sm_10x__default", None),
+        (QuantAlgo.MIXED_PRECISION, 1, 1, None, "NVFP4 Nemotron Shortcut checkpoint requires"),
+        (QuantAlgo.MIXED_PRECISION, 2, 2, "nvfp4__sm_10x__default", None),
+    ],
+)
+def test_sm107_parts_under_256gib_take_gb200_layouts(
+    monkeypatch: pytest.MonkeyPatch,
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    expected_dir: str | None,
+    match: str | None,
+) -> None:
+    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: 165.0)
+    kv = QuantAlgo.NVFP4 if quant == QuantAlgo.MIXED_PRECISION else None
+    options = dict(state="float32" if kv else "auto", kv_cache_quant_algo=kv, capability=(10, 7))
+    if expected_dir is not None:
+        target = _route(quant, world, moe_tp, **options)
+        assert target.__module__.split(".")[-2] == expected_dir
+    else:
+        with pytest.raises(NoTarget, match=match):
+            _route(quant, world, moe_tp, **options)
+
+
+@pytest.mark.parametrize(
+    "memory_gib,admitted",
+    [(255.9, False), (256.0, True)],
+    ids=["below_256gib", "at_256gib"],
+)
+def test_sm107_bf16_memory_threshold_boundary(
+    monkeypatch: pytest.MonkeyPatch, memory_gib: float, admitted: bool
+) -> None:
+    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: memory_gib)
+    if admitted:
+        target = _route(None, 4, 2, capability=(10, 7))
+        assert target.__module__.split(".")[-2] == "bf16__sm_10x__default"
+    else:
+        with pytest.raises(NoTarget, match="BF16 Nemotron Shortcut checkpoint requires"):
+            _route(None, 4, 2, capability=(10, 7))
+
+
+@pytest.mark.parametrize(
+    "memory_gib,gpn,match",
+    [
+        (165.0, 4, "BF16 Nemotron Shortcut checkpoint requires"),
+        (279.8, 4, "2x4 eight-rank BF16"),
+        (279.8, 8, "Unsupported BF16 text decoder mapping"),
+    ],
+    ids=["sub256_2x4", "full256_2x4", "full256_1x8"],
+)
+def test_sm107_rejects_8gpu_bf16(
+    monkeypatch: pytest.MonkeyPatch, memory_gib: float, gpn: int, match: str
+) -> None:
+    monkeypatch.setattr(routing_module, "_device_memory_gib", lambda: memory_gib)
+    with pytest.raises(NoTarget, match=match):
+        _route(None, 8, 2, capability=(10, 7), gpus_per_node=gpn)
+
+
+@pytest.mark.parametrize(
+    "quant,world,attn_dp",
+    [
+        (QuantAlgo.MIXED_PRECISION, 4, False),
+        (QuantAlgo.MIXED_PRECISION, 4, True),
+        (QuantAlgo.MIXED_PRECISION, 2, False),
+        (QuantAlgo.MXFP8, 4, False),
+    ],
+    ids=["nvfp4-tp4", "nvfp4-dep4", "nvfp4-tp2", "mxfp8-tp4"],
+)
+def test_sm107_rejects_online_expert_placement(quant: QuantAlgo, world: int, attn_dp: bool) -> None:
+    lb = MoeLoadBalancerConfig(num_slots=16 + world, layer_updates_per_iter=1)
+    with pytest.raises(NoTarget, match="Online expert placement is not validated on SM"):
+        _route(quant, world, 1, attn_dp=attn_dp, capability=(10, 7), moe_load_balancer=lb)
+
+
+@pytest.mark.parametrize("media", [False, True], ids=["causal_lm", "vlm"])
+@pytest.mark.parametrize("requested_dtype", ["auto", "nvfp4"])
+def test_sm107_retains_nvfp4_kv_cache_for_nvfp4_target(
+    monkeypatch: pytest.MonkeyPatch, media: bool, requested_dtype: str
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    monkeypatch.setattr(model_loader.torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(model_loader, "get_sm_version", lambda: 107)
+    settings = {"media_config": {"vision_config": {}, "image_token_id": 1}} if media else None
+    target_cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        kv_cache_quant_algo=QuantAlgo.NVFP4,
+        capability=(10, 7),
+        settings=settings,
+        disable_mm_encoder=media,
+    )
+    assert getattr(target_cls, "supports_nvfp4_kv_cache", False) is True
+    assert not getattr(_route(None, 4, 2, capability=(10, 7)), "supports_nvfp4_kv_cache", False)
+    assert not getattr(
+        _route(QuantAlgo.MXFP8, 4, 2, capability=(10, 7)), "supports_nvfp4_kv_cache", False
+    )
+
+    layer_quant = QuantConfig(quant_algo=QuantAlgo.NVFP4, kv_cache_quant_algo=QuantAlgo.NVFP4)
+    model_config = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(dtype=torch.bfloat16),
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.MIXED_PRECISION, kv_cache_quant_algo=QuantAlgo.NVFP4
+        ),
+        quant_config_dict={"layer0": layer_quant},
+        modeling_v2_target=target_cls,
+    )
+    model_loader.validate_and_set_kv_cache_quant(model_config, requested_dtype)
+    assert model_config.quant_config.kv_cache_quant_algo == QuantAlgo.NVFP4
+    assert model_config.quant_config_dict["layer0"].kv_cache_quant_algo == QuantAlgo.NVFP4
+
+
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,attn_dp,cap,updates,mtp",
+    [
+        (QuantAlgo.MIXED_PRECISION, 4, 1, True, (10, 0), 1, False),
+        (QuantAlgo.MIXED_PRECISION, 2, 1, False, (10, 3), 1, True),
+        (QuantAlgo.MXFP8, 4, 1, False, (10, 0), 1, False),
+        (QuantAlgo.MXFP8, 2, 1, False, (10, 3), 1, False),
+        (None, 4, 2, False, (10, 3), 0, False),
+    ],
+    ids=[
+        "nvfp4-dep4-sm100",
+        "nvfp4-tp2_ep2-mtp",
+        "mxfp8-tp4_ep4-sm100",
+        "mxfp8-tp2_ep2",
+        "bf16-static",
+    ],
+)
+def test_admits_expert_placement(
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    attn_dp: bool,
+    cap: tuple[int, int],
+    updates: int,
+    mtp: bool,
+) -> None:
+    spec = MTPDecodingConfig(max_draft_len=2) if mtp else None
+    ep = world // moe_tp
+    placement = list(range(16)) + list(range(ep))
+    assignments = {2: placement, 3: placement, 6: placement} if mtp else None
+    lb = MoeLoadBalancerConfig(
+        num_slots=len(placement),
+        layer_updates_per_iter=updates,
+        initial_global_assignments=assignments,
+    )
+    cls = _route(
+        quant, world, moe_tp, attn_dp=attn_dp, capability=cap, spec=spec, moe_load_balancer=lb
+    )
+    config = ModelConfig(
+        pretrained_config=NemotronShortcutTextConfig(
+            architectures=[NemotronShortcutTextConfig.causal_lm_architecture]
+        ),
+        mapping=Mapping(
+            world_size=world,
+            tp_size=world,
+            moe_tp_size=moe_tp,
+            moe_ep_size=world // moe_tp,
+            enable_attention_dp=attn_dp,
+        ),
+        moe_load_balancer=lb,
+    )
+    assert MoeLoadBalancer.gap(cls, config, TorchLlmArgs(model="/tmp/dummy_model")) is None
+
+
+@pytest.mark.parametrize(
+    "quant,world,moe_tp,kwargs,match",
+    [
+        (
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
+            "moe_tensor_parallel_size=1",
+        ),
+        (
+            QuantAlgo.MXFP8,
+            4,
+            1,
+            {
+                "attn_dp": True,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+            },
+            "MXFP8 online expert placement",
+        ),
+        (
+            None,
+            4,
+            1,
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)},
+            "host shared-memory capacity",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            2,
+            1,
+            {
+                "spec": MTPDecodingConfig(max_draft_len=2),
+                "moe_load_balancer": MoeLoadBalancerConfig(
+                    num_slots=18,
+                    layer_updates_per_iter=1,
+                    initial_global_assignments={
+                        2: list(range(16)) + [0, 1],
+                        3: list(range(16)) + [0, 1],
+                    },
+                ),
+            },
+            "MTP layer at index 6",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            2,
+            1,
+            {
+                "load_format": LoadFormat.DUMMY,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1),
+            },
+            "load_format=DUMMY",
+        ),
+        (
+            QuantAlgo.MIXED_PRECISION,
+            2,
+            1,
+            {
+                "checkpoint_format": "MX",
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1),
+            },
+            "checkpoint_format=MX",
+        ),
+    ],
+    ids=["moe_tp>1", "mxfp8-attn_dp", "bf16", "mtp-missing-layer", "dummy-load", "mx-load"],
+)
+def test_rejects_unsupported_online_expert_placement(
+    quant: QuantAlgo | None,
+    world: int,
+    moe_tp: int,
+    kwargs: dict[str, object],
+    match: str,
+) -> None:
+    with pytest.raises(NoTarget, match=match):
+        _route(quant, world, moe_tp, **kwargs)
+
+
+def test_rejects_online_layout_outside_allowlist(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut import routing
+
+    monkeypatch.setitem(
+        routing._ONLINE_EPLB_LAYOUTS,
+        ((10, 3), QuantAlgo.MIXED_PRECISION),
+        frozenset({(4, False, 1, 4)}),
+    )
+    lb = MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=1)
+    with pytest.raises(NoTarget, match="not validated"):
+        _route(QuantAlgo.MIXED_PRECISION, 2, 1, moe_load_balancer=lb, capability=(10, 3))
+
+
+def test_allreduce_strategy_and_disabled_mm_encoder() -> None:
+    for strategy in ("UB", "LOWPRECISION"):
+        with pytest.raises(NoTarget, match=f"allreduce_strategy={strategy}"):
+            _route(QuantAlgo.MIXED_PRECISION, 4, 2, allreduce_strategy=strategy)
+    with pytest.raises(NoTarget, match="allreduce_strategy=UB"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            allreduce_strategy="AUTO",
+            model_allreduce_strategy=AllReduceStrategy.UB,
+        )
+    # Attention DP and single-rank execution do not run attention-TP all-reduce.
+    _route(QuantAlgo.MIXED_PRECISION, 4, 2, attn_dp=True, allreduce_strategy="UB")
+    _route(QuantAlgo.MIXED_PRECISION, 1, 1, allreduce_strategy="UB")
+    # Multimodal checkpoints keep the VLM class even when disable_mm_encoder=True.
+    vlm_cls = _route(
+        QuantAlgo.MIXED_PRECISION,
+        4,
+        2,
+        settings={"media_config": {"vision_config": {}, "image_token_id": 1}},
+        disable_mm_encoder=True,
+    )
+    assert vlm_cls.__name__.endswith("ForConditionalGeneration")
+
+
+@pytest.mark.parametrize(
+    "overrides,match",
+    [
+        ({"attn_dp": True}, "attention DP over more than two ranks"),
+        ({"lora_config": LoraConfig(lora_target_modules=["attn_q"])}, "LoRA"),
+        (
+            {
+                "moe_tp": 1,
+                "moe_load_balancer": MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1),
+            },
+            "FORCE_DETERMINISTIC=1 does not support online expert placement",
+        ),
+        (
+            {"moe_load_balancer": MoeLoadBalancerConfig(num_slots=18, layer_updates_per_iter=0)},
+            "replicated expert placement slots",
+        ),
+    ],
+)
+def test_force_deterministic_rejects_non_batch_invariant_modes(
+    monkeypatch: pytest.MonkeyPatch, overrides: dict[str, object], match: str
+) -> None:
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    opts = dict(overrides)
+    moe_tp = opts.pop("moe_tp", 2)
+    with pytest.raises(NoTarget, match=match):
+        _route(QuantAlgo.MIXED_PRECISION, 4, moe_tp, **opts)
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        (lambda model: model.quant_config_dict.pop("lm_head"), "calibrated FP8 output head"),
+        (
+            lambda model: model.quant_config.exclude_modules.append("lm_head"),
+            "calibrated FP8 output head",
+        ),
+        (
+            lambda model: setattr(model.pretrained_config, "moe_latent_size", 96),
+            "local NVFP4 K=96",
+        ),
+        (
+            lambda model: model.quant_config_dict.update(
+                {"unexpected.projection": QuantConfig(quant_algo="NVFP4", group_size=16)}
+            ),
+            "Unexpected ModelOpt text projection rules",
+        ),
+        (
+            lambda model: model.quant_config_dict.pop(
+                "model.language_model.layers.0.mixer.in_proj"
+            ),
+            "Missing ModelOpt projection recipe",
+        ),
+    ],
+)
+def test_rejects_incomplete_mixed_recipe_before_construction(change, match):
+    with pytest.raises(NoTarget, match=match):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, mutate=change)
+
+
+def test_rejects_non_covering_static_expert_placement():
+    slots = MoeLoadBalancerConfig(num_slots=8, layer_updates_per_iter=0)
+    with pytest.raises(NoTarget, match="must cover every logical expert"):
+        _route(None, 4, 2, moe_load_balancer=slots)
+
+
+def test_rejects_incompatible_vision_before_encoder_construction():
+    media = {
+        "vision_config": {"hidden_act": "gelu"},
+        "vision_feature_layer": -1,
+        "multimodal_projector_bias": False,
+        "projector_hidden_act": "gelu",
+    }
+    with pytest.raises(NoTarget, match="Pixtral axial image tower"):
+        _route(None, 4, 2, settings={"media_config": media})
+
+
+def test_served_archs_sets_agree() -> None:
+    assert {f"sm_{a}{b}" for a, b in archs.SERVED} == {arch.value for arch in archs.SERVED_ARCHS}
+    assert archs.SERVED_SMS == tuple(a * 10 + b for a, b in sorted(archs.SERVED))
+    assert set(archs.BF16_FOUR_RANK_SMS) <= set(archs.SERVED_SMS)
+    assert archs.served(archs.SM_107) and not archs.served((9, 0))
+    assert archs.served_names() == "SM100, SM103 or SM107"

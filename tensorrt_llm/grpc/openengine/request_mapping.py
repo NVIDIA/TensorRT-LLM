@@ -24,11 +24,16 @@ from tensorrt_llm.inputs.media_io import (
 )
 from tensorrt_llm.inputs.multimodal import _validate_media_io_kwargs
 from tensorrt_llm.inputs.multimodal_data import AudioData
-from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+from tensorrt_llm.inputs.registry import INPUT_PROCESSOR_REGISTRY, BaseMultimodalInputProcessor
 from tensorrt_llm.sampling_params import GuidedDecodingParams, SamplingParams
 
-from .bindings import generation_pb2
-from .capabilities import MediaCapabilities, resolve_media_capabilities, supported_guides
+from .bindings import encoding_pb2, generation_pb2
+from .capabilities import (
+    ADAPTER_GUIDES,
+    MediaCapabilities,
+    resolve_media_capabilities,
+    supported_guides,
+)
 from .errors import MediaUnavailableError, UnsupportedFeatureError
 
 # Cap on the number of stop conditions. Each one costs a KMP automaton per
@@ -205,6 +210,8 @@ def _top_n_candidates(selection: Any, name: str) -> int:
 def _guided_decoding_from_request(
     request: generation_pb2.GenerateRequest,
     guided_backend: str | None = None,
+    *,
+    allowed_guides: frozenset[str] | None = None,
 ) -> GuidedDecodingParams | None:
     if not request.HasField("guided"):
         return None
@@ -218,12 +225,20 @@ def _guided_decoding_from_request(
     guide = guided.WhichOneof("guide")
     if guide is None:
         return None
+    if guide not in ADAPTER_GUIDES:
+        raise UnsupportedFeatureError(
+            f"guided decoding mode '{guide}' is not supported by the TRT-LLM OpenEngine adapter"
+        )
     # Reject here rather than letting the grammar compiler fail it in-band, so
     # the client gets an actionable status.
-    if guide not in supported_guides(guided_backend):
+    if allowed_guides is None:
+        allowed_guides = supported_guides(guided_backend)
+        source = f"'{guided_backend or 'configured'}' grammar backend"
+    else:
+        source = "remote engine"
+    if guide not in allowed_guides:
         raise UnsupportedFeatureError(
-            f"guided decoding mode '{guide}' is not supported by the "
-            f"'{guided_backend or 'configured'}' grammar backend"
+            f"guided decoding mode '{guide}' is not supported by the {source}"
         )
     if guide == "json_schema":
         return GuidedDecodingParams(json=guided.json_schema)
@@ -241,8 +256,18 @@ def _guided_decoding_from_request(
 def sampling_params_from_request(
     request: generation_pb2.GenerateRequest,
     guided_backend: str | None = None,
+    *,
+    allowed_guides: frozenset[str] | None = None,
 ) -> SamplingParams:
-    """Translate portable OpenEngine generation options to TensorRT-LLM."""
+    """Translate OpenEngine generation options into TensorRT-LLM sampling parameters.
+
+    Args:
+        request: The OpenEngine request to translate.
+        guided_backend: Local grammar backend used when allowed_guides is None.
+        allowed_guides: Guide kinds accepted by the remote engine and the adapter.
+            When provided, this set overrides guided_backend. An empty set rejects
+            requests that specify a guide.
+    """
     kwargs: dict[str, Any] = {}
     num_sequences = 1
     provided_fields: set[str] = set()
@@ -316,7 +341,9 @@ def sampling_params_from_request(
             raise ValueError(f"extra.{_DETOKENIZE_EXTRA_KEY} must be a boolean")
         kwargs["detokenize"] = detokenize.bool_value
 
-    guided_decoding = _guided_decoding_from_request(request, guided_backend)
+    guided_decoding = _guided_decoding_from_request(
+        request, guided_backend, allowed_guides=allowed_guides
+    )
     if guided_decoding is not None:
         kwargs["guided_decoding"] = guided_decoding
 
@@ -404,7 +431,7 @@ def _metadata_from_context(
 
 
 def _base_input_from_request(
-    request: generation_pb2.GenerateRequest, llm: Any
+    request: generation_pb2.GenerateRequest | encoding_pb2.EncodeRequest, llm: Any
 ) -> str | dict[str, list[int]]:
     input_kind = request.WhichOneof("input")
     if input_kind == "prompt":
@@ -430,6 +457,11 @@ def _media_io_for_model(
         preferences = input_processor.get_preferred_media_io_kwargs() or {}
         _validate_media_io_kwargs(preferences)
         defaults = preferences.get(modality)
+        if modality == "video":
+            selector = INPUT_PROCESSOR_REGISTRY.video_frame_selector(input_processor)
+            if selector is not None:
+                runtime_kwargs = {**(runtime_kwargs or {}), "select_video_frames": selector}
+
     return media_io_type.create(defaults, runtime_kwargs)
 
 
@@ -597,10 +629,11 @@ _MEDIA_HANDLERS: dict[int, _MediaHandler] = {
 }
 
 
-def media_capabilities_for_model(llm: Any) -> MediaCapabilities:
+def media_capabilities_for_model(llm: Any, *, encoder_handoff: bool = False) -> MediaCapabilities:
     return resolve_media_capabilities(
         llm,
         {handler.name for handler in _MEDIA_HANDLERS.values() if handler.runtime_available()},
+        encoder_handoff=encoder_handoff,
     )
 
 
@@ -612,14 +645,15 @@ def _modality_name(modality: int) -> str:
 
 
 def _prepare_input_from_request(
-    request: generation_pb2.GenerateRequest,
+    request: generation_pb2.GenerateRequest | encoding_pb2.EncodeRequest,
     llm: Any,
     media_capabilities: MediaCapabilities | None = None,
 ) -> _PreparedInput:
     """Validate request media without starting any fetch or decode work."""
-    media_io_kwargs = request.extra.fields.get("media_io_kwargs")
-    if media_io_kwargs is not None:
-        _validate_media_io_kwargs(media_io_kwargs.struct_value)
+    if isinstance(request, generation_pb2.GenerateRequest):
+        media_io_kwargs = request.extra.fields.get("media_io_kwargs")
+        if media_io_kwargs is not None:
+            _validate_media_io_kwargs(media_io_kwargs.struct_value)
     inputs = _base_input_from_request(request, llm)
     if not request.media:
         return _PreparedInput(inputs, (), None)
@@ -690,27 +724,52 @@ def _validate_media_placeholders(
     processor = llm.input_processor
     if not isinstance(processor, BaseMultimodalInputProcessor):
         return
-    if not processor.requires_input_placeholders(tokenized=not isinstance(prepared.inputs, str)):
+    is_tokenized = not isinstance(prepared.inputs, str)
+    if not processor.requires_input_placeholders(tokenized=is_tokenized):
         return
     tokenizer = llm.tokenizer
     prompt_ids = (
         tokenizer.encode(prepared.inputs, add_special_tokens=add_special_tokens)
-        if isinstance(prepared.inputs, str)
+        if not is_tokenized
         else prepared.inputs["prompt_token_ids"]
     )
+    selected_alt_sequence: dict[str, tuple[int, ...]] = {}
+    precounted_sequences: dict[tuple[int, ...], int] = {}
+    if is_tokenized:
+        for modality in {handler.name for _, handler in prepared.media}:
+            alt_sequences = tuple(
+                tuple(sequence)
+                for sequence in processor.get_alternative_placeholder_token_ids(modality)
+                if sequence
+            )
+            if not alt_sequences:
+                continue
+            alt_counts = _count_token_sequences(prompt_ids, alt_sequences)
+            present_alts = [sequence for sequence in alt_sequences if alt_counts[sequence] > 0]
+            if len(present_alts) > 1:
+                raise ValueError(f"mixed {modality} placeholder token sequences in prompt")
+            if len(present_alts) == 1:
+                selected_alt_sequence[modality] = present_alts[0]
+                precounted_sequences[present_alts[0]] = alt_counts[present_alts[0]]
+
     item_counts: Counter[str] = Counter()
     expected_sequences: Counter[tuple[int, ...]] = Counter()
     for _, handler in prepared.media:
         item_counts[handler.name] += 1
-        placeholder = prepared.capabilities.placeholder(handler.name, item_counts[handler.name])
-        sequence = tuple(tokenizer.encode(placeholder, add_special_tokens=False))
-        if not sequence:
-            raise ValueError(f"{handler.name} placeholder must encode to at least one token")
+        sequence = selected_alt_sequence.get(handler.name)
+        if sequence is None:
+            placeholder = prepared.capabilities.placeholder(handler.name, item_counts[handler.name])
+            sequence = tuple(tokenizer.encode(placeholder, add_special_tokens=False))
+            if not sequence:
+                raise ValueError(f"{handler.name} placeholder must encode to at least one token")
         expected_sequences[sequence] += 1
 
-    actual_sequences = _count_token_sequences(prompt_ids, expected_sequences)
+    missing_sequences = [seq for seq in expected_sequences if seq not in precounted_sequences]
+    actual_sequences = (
+        _count_token_sequences(prompt_ids, missing_sequences) if missing_sequences else {}
+    )
     for sequence, expected in expected_sequences.items():
-        actual = actual_sequences[sequence]
+        actual = precounted_sequences.get(sequence, actual_sequences.get(sequence, 0))
         if actual != expected:
             raise ValueError(
                 f"media placeholder count does not match media items: expected {expected}, "

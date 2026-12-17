@@ -40,6 +40,8 @@ set(TRTLLM_FMHA_PARAMS_USAGE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionFeature.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionVariant.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionOp.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/nanobind/thop/bindings.cpp")
 set(TRTLLM_FMHA_PARAMS_SCHEMA_ARGS "")
 foreach(_schema ${TRTLLM_FMHA_PARAMS_SCHEMAS})
@@ -216,7 +218,6 @@ set(TRTLLM_LINK_LIBS
     ${CUBLASLT_LIB}
     ${CURAND_LIB}
     ${CMAKE_DL_LIBS}
-    kernels_src
     flash_mla_src
     context_attention_src
     decoder_attention_src
@@ -240,19 +241,12 @@ set(TRTLLM_LINK_LIBS
     compressorKernels_src
     csa2_sparse_context_src
     csa2_sparse_decode_src
+    csa2_indexer_sm103_src
+    csa2_sm103_kernels_src
     fusedSamplingKernels_src
     mhcKernels_src
     ${DECODER_SHARED_TARGET_0}
     ${DECODER_SHARED_TARGET_1})
-if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
-  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} low_latency_gemm_src)
-  message(STATUS "USING_OSS_CUTLASS_LOW_LATENCY_GEMM")
-endif()
-
-if(USING_OSS_CUTLASS_FP4_GEMM)
-  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} fp4_gemm_src)
-  message(STATUS "USING_OSS_CUTLASS_FP4_GEMM")
-endif()
 
 if(USING_OSS_CUTLASS_MOE_GEMM)
   set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} moe_gemm_src)
@@ -296,6 +290,8 @@ set_target_properties(
 
 include(tllm_cutlass_runtime)
 tllm_localize_cutlass_runtime_helpers(${SHARED_TARGET})
+include(tllm_cubin_archive)
+tllm_configure_cubin_lrodata_layout(${SHARED_TARGET})
 
 # Keep statically linked NVRTC symbols local so they cannot be interposed by a
 # dynamic NVRTC loaded elsewhere in the process.
@@ -379,17 +375,14 @@ set(TLLM_FACADE_COMPONENT_TARGETS
     tllm_runtime_worker_pool
     userbuffers_src)
 
+if(BUILD_PYT)
+  list(APPEND TLLM_FACADE_COMPONENT_TARGETS tllm_common_profiler_metadata)
+endif()
+
 foreach(component ${TLLM_FACADE_COMPONENT_TARGETS} fp8_blockscale_gemm_src
                   ${INTERNAL_CUTLASS_KERNELS_TARGET})
   target_link_libraries(${SHARED_TARGET}
                         PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,${component}>)
-endforeach()
-
-foreach(component IN LISTS TLLM_KERNEL_COMPONENT_TARGETS)
-  target_link_libraries(${SHARED_TARGET}
-                        PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,${component}>)
-  set_property(TARGET ${SHARED_TARGET}
-               PROPERTY LINK_LIBRARY_OVERRIDE_${component} WHOLE_ARCHIVE)
 endforeach()
 
 # Components also link each other normally; retain all component exports here.
@@ -398,8 +391,8 @@ foreach(component IN LISTS TLLM_FACADE_COMPONENT_TARGETS)
                PROPERTY LINK_LIBRARY_OVERRIDE_${component} WHOLE_ARCHIVE)
 endforeach()
 
-# Link kernel_src and cutlass_src. static internal cutlass lib overridden.
-target_link_libraries(${SHARED_TARGET} PUBLIC kernels_src cutlass_src)
+# Keep aggregate dependencies private and retain the explicit facade exports.
+tllm_link_kernel_facade(${SHARED_TARGET})
 
 if(TARGET ${UCX_WRAPPER_TARGET})
   add_dependencies(${SHARED_TARGET} ${UCX_WRAPPER_TARGET})
@@ -418,6 +411,28 @@ if(NOT WIN32)
   # $PREFIX/lib/python3.12/site-packages/tensorrt_llm/libs
   set_target_properties(${SHARED_TARGET}
                         PROPERTIES BUILD_RPATH "$ORIGIN;$ORIGIN/../../../..")
+endif()
+
+set(TRTLLM_X86_64_PC32_WINDOW_MAX_PCT
+    "85"
+    CACHE
+      STRING
+      "Maximum allowed percentage of the 2 GiB x86_64 R_X86_64_PC32 window for libtensorrt_llm.so (0 disables)."
+)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+   AND CMAKE_READELF
+   AND TRTLLM_X86_64_PC32_WINDOW_MAX_PCT GREATER 0)
+  add_custom_command(
+    TARGET ${SHARED_TARGET}
+    POST_BUILD
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${TRTLLM_REPO_ROOT_DIR}/scripts/check_elf_section_layout.py"
+      "$<TARGET_FILE:${SHARED_TARGET}>" --readelf "${CMAKE_READELF}"
+      --max-window-pct "${TRTLLM_X86_64_PC32_WINDOW_MAX_PCT}"
+    COMMENT "Checking x86_64 PC32 section window of libtensorrt_llm.so"
+    VERBATIM)
 endif()
 
 if(BUILD_PYT)

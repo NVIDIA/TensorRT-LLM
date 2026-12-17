@@ -17,7 +17,7 @@ from unittest.mock import patch
 
 import pytest
 
-from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.mapping import Mapping, MpiTopology
 
 pytestmark = pytest.mark.cpu_only
 
@@ -26,6 +26,79 @@ pytestmark = pytest.mark.cpu_only
 def _force_mpi_topology_mapping():
     with patch("tensorrt_llm.mapping.mpi_disabled", return_value=False):
         yield
+
+
+def test_ulysses_rejects_attention_dp() -> None:
+    with pytest.raises(ValueError, match="Ulysses.*attention DP"):
+        Mapping(world_size=4,
+                tp_size=2,
+                cp_size=2,
+                cp_config={"cp_type": "ULYSSES"},
+                enable_attention_dp=True)
+
+
+def test_mpi_rank_offset_survives_derived_mappings() -> None:
+    mapping = MpiTopology(world_size=4,
+                          rank=7,
+                          mpi_rank_offset=4,
+                          tp_size=2,
+                          pp_size=2)
+    assert (mapping.tp_rank, mapping.pp_rank) == (1, 1)
+    assert mapping.tp_group == [6, 7]
+    assert mapping.pp_group == [5, 7]
+    assert mapping.next_pp_rank() == 5
+    assert mapping.prev_pp_rank() == 5
+    assert Mapping.from_dict(mapping.to_dict()) == mapping
+    assert mapping.split_tp(2).tp_group == [7]
+    mapping.rank = 5
+    assert mapping.prev_pp_rank() == 7
+    with pytest.raises(ValueError, match="between 4 and 7"):
+        mapping.rank = 3
+
+    helix = MpiTopology(world_size=4,
+                        rank=6,
+                        mpi_rank_offset=4,
+                        tp_size=2,
+                        cp_size=2,
+                        cp_config={"cp_type": "HELIX"})
+    assert (helix.tp_rank, helix.cp_rank) == (1, 0)
+    assert helix.cp_group == [6, 7]
+    assert helix.repurpose_helix_cp_to_tp().tp_group == [4, 5, 6, 7]
+
+
+def test_helix_workspace_reused_across_attention_dp_modes() -> None:
+    from tensorrt_llm._torch.distributed.ops import HelixAllToAllNative
+
+    without_adp = Mapping(world_size=4,
+                          rank=0,
+                          tp_size=2,
+                          cp_size=2,
+                          cp_config={"cp_type": "HELIX"},
+                          enable_attention_dp=False)
+    with_adp = Mapping(world_size=4,
+                       rank=0,
+                       tp_size=2,
+                       cp_size=2,
+                       cp_config={"cp_type": "HELIX"},
+                       enable_attention_dp=True)
+
+    assert without_adp == with_adp
+    assert hash(without_adp) == hash(with_adp)
+
+    with (patch.object(HelixAllToAllNative, "_cache", {}),
+          patch("tensorrt_llm._torch.distributed.ops.MnnvlMemory.initialize"),
+          patch(
+              "tensorrt_llm._torch.distributed.ops._tllm_internal.thop.get_helix_workspace_size_per_rank",
+              return_value=8),
+          patch("tensorrt_llm._torch.distributed.ops.HelixCpMnnvlMemory") as
+          memory_type,
+          patch(
+              "tensorrt_llm._torch.distributed.ops.torch.ops.trtllm.initialize_helix_workspace"
+          ),
+          patch("tensorrt_llm._torch.distributed.ops.torch.cuda.synchronize")):
+        workspace = HelixAllToAllNative.get(without_adp)
+        assert workspace is HelixAllToAllNative.get(with_adp)
+        memory_type.assert_called_once()
 
 
 @pytest.mark.parametrize(

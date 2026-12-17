@@ -233,13 +233,33 @@ class AdaLayerNormContinuous(nn.Module):
             self.norm = RMSNorm(hidden_size=embedding_dim, eps=eps, has_weights=elementwise_affine)
         else:
             raise ValueError(f"unknown norm_type {norm_type}")
+        self._batch_invariant_compile = False
 
-    @maybe_compile()
-    def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self._batch_invariant_compile = enabled
+
+    def _forward_impl(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
         emb = self.linear(self.silu(conditioning_embedding).to(x.dtype))
         scale, shift = torch.chunk(emb, 2, dim=1)
         x = self.norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
         return x
+
+    @maybe_compile()
+    def _forward_default(
+        self, x: torch.Tensor, conditioning_embedding: torch.Tensor
+    ) -> torch.Tensor:
+        return self._forward_impl(x, conditioning_embedding)
+
+    @maybe_compile(options={"batch_invariant": True})
+    def _forward_batch_invariant(
+        self, x: torch.Tensor, conditioning_embedding: torch.Tensor
+    ) -> torch.Tensor:
+        return self._forward_impl(x, conditioning_embedding)
+
+    def forward(self, x: torch.Tensor, conditioning_embedding: torch.Tensor) -> torch.Tensor:
+        if self._batch_invariant_compile:
+            return self._forward_batch_invariant(x, conditioning_embedding)
+        return self._forward_default(x, conditioning_embedding)
 
 
 # ===========================================================================
@@ -1291,6 +1311,9 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
         # Bound their retained graphs without evicting live CFG output tensors.
         runner.register_extra_key_fn("request_batch", request_batch_key, max_graphs=16)
 
+    def set_batch_invariant_compile(self, enabled: bool) -> None:
+        self.norm_out.set_batch_invariant_compile(enabled)
+
     def post_load_weights(self) -> None:
         for name, module in self.named_modules():
             if isinstance(module, Linear):
@@ -1345,7 +1368,11 @@ class QwenImageTransformer2DModel(BaseDiffusionModel):
 
         # Project text tokens.
         encoder_hidden_states = self.txt_norm(encoder_hidden_states)
-        encoder_hidden_states = self.txt_in(encoder_hidden_states)
+        encoder_hidden_states = (
+            self.txt_in(encoder_hidden_states)
+            if request_batch is None
+            else request_batch.apply_to_text(self.txt_in, encoder_hidden_states)
+        )
 
         text_seq_len = encoder_hidden_states.shape[1]
 

@@ -27,9 +27,11 @@ from tensorrt_llm._torch.disaggregation.native.transfer import (
     _rank_info_auth_tag,
     _validate_rank_info_auth_key,
 )
+from tensorrt_llm._torch.disaggregation.orchestration.cancellation import ReceiveCancellation
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
 from tensorrt_llm.bindings import LlmRequestState
+from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
 
 pytestmark = pytest.mark.cpu_only
 
@@ -44,6 +46,8 @@ def _make_receiver() -> Receiver:
     # receiver shut down so its destructor can safely run during any later test.
     receiver._sessions_lock = threading.Lock()
     receiver._shutdown = True
+    receiver._sender_ep_instance_map = {}
+    receiver._registrations = {}
     return receiver
 
 
@@ -102,6 +106,7 @@ def test_rank_info_server_accepts_once_with_valid_tag():
     server._handle_rank_info_request(b"client", request)
     server._messenger.send.assert_called_once_with([b"client", b"rank-info"])
 
+    assert isinstance(server._messenger, Mock)
     server._messenger.reset_mock()
     server._handle_rank_info_request(b"client", request)
     server._messenger.send.assert_called_once_with([b"client", MessageType.AUTHENTICATION_ERROR])
@@ -133,14 +138,16 @@ def test_receiver_rejects_pre_recovery_protocol_before_registration() -> None:
     receiver._rank_info_auth_key = None
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     receiver._registrar = Mock()
     receiver._get_or_connect_dealer = Mock()
     messenger = Mock()
     messenger.receive.return_value = [msgpack.packb({"protocol_version": 3})]
 
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
-        with pytest.raises(PeerIncompatibleError, match="local=4, peer=3"):
+        with pytest.raises(
+            PeerIncompatibleError,
+            match=f"local={NATIVE_TRANSFER_PROTOCOL_VERSION}, peer=3",
+        ):
             receiver._get_sender_info(Mock())
 
     assert _ENDPOINT in receiver._incompatible_peers
@@ -154,9 +161,7 @@ def test_receiver_rank_info_exchange(key):
     receiver._rank_info_timeout_s = 60.0
     receiver._rank_info_auth_key = key
     receiver._incompatible_peers = {}
-    receiver._sender_ep_instance_map = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     receiver._registrar = Mock()
     sender_info = Mock(sender_endpoints=[], protocol_version=NATIVE_TRANSFER_PROTOCOL_VERSION)
     messenger = Mock()
@@ -219,6 +224,7 @@ def test_full_cache_preserves_live_challenges():
     with patch(f"{_TRANSFER_MODULE}._RANK_INFO_CHALLENGE_CACHE_SIZE", 1):
         server._handle_rank_info_request(b"client", [MessageType.REQUEST_INSTANCE_INFO])
         pending = server._rank_info_auth_challenges[b"client"]
+        assert isinstance(server._messenger, Mock)
         server._messenger.reset_mock()
         server._handle_rank_info_request(b"other", [MessageType.REQUEST_INSTANCE_INFO])
         server._messenger.send.assert_called_once_with([b"other", MessageType.AUTHENTICATION_ERROR])
@@ -289,7 +295,6 @@ def test_receiver_reports_full_cache_as_busy_not_version_mismatch():
     receiver._rank_info_timeout_s = 60.0
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     messenger = Mock()
     messenger.receive.return_value = [MessageType.AUTHENTICATION_ERROR]
     with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=messenger):
@@ -336,7 +341,6 @@ def test_receiver_rejects_mismatched_authentication_modes(key, reply):
     receiver._rank_info_auth_key = key
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     messenger = Mock()
     messenger.receive.return_value = reply
     with (
@@ -371,6 +375,7 @@ def test_rank_info_admission_waits_for_asymmetric_receive_fences(
 
     for rank in range(2):
         tc = object.__new__(KvCacheTransceiverV2)
+        tc._init_receive_cancellation_state()
         tc.kv_transfer_timeout_ms = None
         tc._gen_need_sync = True
         tc._init_gen_idle_poll(idle_skip)
@@ -381,9 +386,9 @@ def test_rank_info_admission_waits_for_asymmetric_receive_fences(
         tc._ever_had_recv_session = False
         tc._validate_bridge_req = Mock(return_value=True)
         tc._start_async_receive = Mock()
-        tc._transfer_worker = Mock()
+        tc._transfer_worker = Mock(begin_rank_info=Mock(return_value=None))
         if rank == rejected_rank:
-            tc._transfer_worker.prepare_rank_info.side_effect = error_type("peer rejected")
+            tc._transfer_worker.begin_rank_info.side_effect = error_type("peer rejected")
         req = SimpleNamespace(
             py_request_id=7,
             request_id=7,
@@ -397,6 +402,8 @@ def test_rank_info_admission_waits_for_asymmetric_receive_fences(
         coordinator._defer_unready_gen_receives = True
         coordinator._unpublished_gen_receives = {7: (req, fence)}
         coordinator._retiring_gen_receives = {}
+        coordinator._pending_gen_cancellation_intents = {}
+        coordinator._peer_failed_gen_cancellations = set()
         coordinator._stamp_gen_transfer_start = Mock()
         coordinator.inflight_cancel_active = Mock(return_value=False)
         coordinator._check_transfer_errors = Mock()
@@ -418,11 +425,11 @@ def test_rank_info_admission_waits_for_asymmetric_receive_fences(
         poll_both()
         for tc in transceivers:
             tc._start_async_receive.assert_not_called()
-        transceivers[0]._transfer_worker.prepare_rank_info.assert_called_once()
-        transceivers[1]._transfer_worker.prepare_rank_info.assert_not_called()
+        transceivers[0]._transfer_worker.begin_rank_info.assert_called_once()
+        transceivers[1]._transfer_worker.begin_rank_info.assert_not_called()
         # A duplicate local dispatch also must not enter a collective or redo admission.
         transceivers[0].request_and_receive_async(requests[0])
-        transceivers[0]._transfer_worker.prepare_rank_info.assert_called_once()
+        transceivers[0]._transfer_worker.begin_rank_info.assert_called_once()
         assert histories == [[tuple, list], [tuple, list]]
 
         fences[1].query.return_value = True
@@ -464,6 +471,7 @@ def test_receive_start_failure_preserves_collectives_and_ownership(
 
     def make_transceiver(rank):
         tc = object.__new__(KvCacheTransceiverV2)
+        tc._init_receive_cancellation_state()
         tc._gen_need_sync = True
         tc._init_gen_idle_poll(idle_skip)
         tc._gen_allgather = lambda payload: gather(rank, payload)
@@ -569,6 +577,7 @@ def test_receive_start_failure_preserves_collectives_and_ownership(
 
 def test_cancel_pending_rank_info_admission_does_not_publish():
     tc = object.__new__(KvCacheTransceiverV2)
+    tc._init_receive_cancellation_state()
     req = SimpleNamespace(py_request_id=7, request_id=7, py_disaggregated_params=None)
     tc._pending_rank_info_admissions = {7: (req, None)}
     tc._wait_reqs, tc._send_sessions, tc._recv_sessions = {}, {}, {}
@@ -579,6 +588,278 @@ def test_cancel_pending_rank_info_admission_does_not_publish():
     tc._start_async_receive.assert_not_called()
 
 
+@pytest.mark.parametrize("last_waiter", ["cancel", "shutdown", "timeout"])
+def test_shared_rank_info_handshake_survives_one_cancellation(last_waiter: str) -> None:
+    receiver = _make_receiver()
+    receiver._rank_info_auth_key = _AUTH_KEY
+    receiver._rank_info_timeout_s = 1.0
+    receiver._incompatible_peers = {}
+    tc = object.__new__(KvCacheTransceiverV2)
+    tc._init_receive_cancellation_state()
+    tc._pending_rank_info_admissions = {}
+    tc._recv_reqs, tc._send_reqs = {}, {}
+    tc._wait_reqs, tc._send_sessions, tc._recv_sessions = {}, {}, {}
+    tc._gen_allgather = lambda vote: [vote, vote]
+    tc._transfer_worker = object.__new__(TransferWorker)
+    tc._transfer_worker._receiver = receiver
+    tc._start_async_receive = Mock()
+    tc._validate_bridge_req = Mock(return_value=True)
+    first, second = [
+        SimpleNamespace(
+            py_request_id=rid,
+            request_id=rid,
+            py_disaggregated_params=DisaggregatedParams(ctx_info_endpoint=_ENDPOINT),
+            set_kv_cache_transfer_start=Mock(),
+        )
+        for rid in (7, 8)
+    ]
+    dealer = Mock()
+    dealer.receive.side_effect = TimeoutError()
+    with (
+        patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=dealer),
+        patch(f"{_TRANSFER_MODULE}.time") as clock,
+    ):
+        clock.monotonic.return_value = 100.0
+        tc.request_and_receive_async(first)
+        tc.request_and_receive_async(second)
+        assert tc._poll_rank_info_admissions([]) == ([], [])
+        dealer.send.assert_called_once_with([MessageType.REQUEST_INSTANCE_INFO])
+        assert tc.cancel_request(first)
+        dealer.stop.assert_not_called()
+        if last_waiter == "cancel":
+            assert tc.cancel_request(second)
+        elif last_waiter == "shutdown":
+            tc._close_sessions_for_shutdown()
+        else:
+            clock.monotonic.return_value = 101.0
+            assert tc._poll_rank_info_admissions([]) == ([], [8])
+            assert second.state == LlmRequestState.DISAGG_TRANS_ERROR
+
+    dealer.stop.assert_called_once_with()
+    assert not tc._pending_rank_info_admissions
+    assert not receiver._registrations
+    assert not receiver._incompatible_peers
+    tc._start_async_receive.assert_not_called()
+
+
+def test_agent_recovery_invalidates_local_success_before_peer_vote() -> None:
+    receiver = _make_receiver()
+    receiver._incompatible_peers = {}
+    receiver._rank_info_auth_key = _AUTH_KEY
+    receiver._rank_info_timeout_s = 10.0
+    receiver._sender_ep_instance_map[_ENDPOINT] = Mock()
+    tc = object.__new__(KvCacheTransceiverV2)
+    tc._init_receive_cancellation_state()
+    tc._agent_recovery = True
+    tc._transfer_worker = object.__new__(TransferWorker)
+    tc._transfer_worker._receiver = receiver
+    tc._start_async_receive = Mock()
+    req = SimpleNamespace(py_disaggregated_params=DisaggregatedParams(ctx_info_endpoint=_ENDPOINT))
+    tc._pending_rank_info_admissions = {7: (req, None)}
+    remote = {}
+    tc._gen_allgather = lambda local: [local, ([], remote)]
+    assert tc._poll_rank_info_admissions([]) == ([], [])
+
+    receiver._sender_ep_instance_map.clear()
+    remote[7] = None
+    dealer = Mock()
+    dealer.receive.side_effect = [TimeoutError(), [MessageType.AUTHENTICATION_ERROR]]
+    with patch(f"{_TRANSFER_MODULE}.ZMQMessenger", return_value=dealer):
+        assert tc._poll_rank_info_admissions([]) == ([], [])
+        assert tc._poll_rank_info_admissions([]) == ([], [7])
+    tc._start_async_receive.assert_not_called()
+    dealer.stop.assert_called_once_with()
+
+
+@pytest.mark.parametrize("prior_start_failure", [False, True])
+@pytest.mark.parametrize("session_first", [False, True])
+def test_protected_cancel_joins_keyed_admission_and_retains_peer_access(
+    prior_start_failure, session_first
+):
+    """Keyed TP progress votes cancellation without publishing or releasing its pages.
+
+    One rank retains a local CUDA fence and the other a published destination.
+    A healthy admission must still progress through the same collective sequence.
+    """
+    barrier = threading.Barrier(2, timeout=5)
+    payloads = [None, None]
+    histories = [[], []]
+    transceivers, requests, healthy = [], [], []
+    fence = Mock(query=Mock(return_value=False))
+    owner = Mock(settle=Mock(return_value=True), close=Mock(return_value=True))
+    session = Mock(
+        _enforce_physical_ownership=True,
+        status=SessionStatus.INIT,
+        resources_drained=Mock(return_value=False),
+        close=Mock(return_value=True),
+    )
+
+    def gather(rank, payload):
+        histories[rank].append(type(payload))
+        payloads[rank] = payload
+        barrier.wait()
+        result = list(payloads)
+        barrier.wait()
+        return result
+
+    for rank in range(2):
+        tc = object.__new__(KvCacheTransceiverV2)
+        tc._init_receive_cancellation_state()
+        tc._context_first_ownership = True
+        tc._gen_need_sync = True
+        tc._init_gen_idle_poll(True)
+        tc._gen_allgather = lambda payload, rank=rank: gather(rank, payload)
+        tc._recv_sessions, tc._recv_reqs = {}, {}
+        tc._cancelled_receive_fences = {}
+        tc._transfer_worker = Mock(create_receive_retirement=Mock(return_value=owner))
+        tc._start_async_receive = Mock()
+        req = SimpleNamespace(
+            py_request_id=7,
+            request_id=7,
+            is_generation_only_request=True,
+            py_disaggregated_params=DisaggregatedParams(
+                disagg_request_id=7, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST
+            ),
+            state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            py_kv_receive_cancel_outcome=None,
+        )
+        next_req = SimpleNamespace(py_request_id=8, request_id=8)
+        tc._pending_rank_info_admissions = {7: (req, None), 8: (next_req, None)}
+        tc._rank_info_start_failures = {7: req} if prior_start_failure else {}
+        if rank == 1:
+            tc._recv_sessions[7] = session
+        assert (
+            tc.cancel_gen_logically(req, fence if rank == 0 else None)
+            is ReceiveCancellation.PENDING
+        )
+        assert 7 not in tc._pending_rank_info_admissions
+        assert histories[rank] == []
+        transceivers.append(tc)
+        requests.append(req)
+        healthy.append(next_req)
+
+    def poll_both():
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(tc.check_gen_transfer_status, 0) for tc in transceivers]
+            return [future.result(timeout=10) for future in futures]
+
+    with patch(
+        "tensorrt_llm._torch.disaggregation.transceiver.disagg_diagnostics."
+        "DISAGG_TRANSFER_DIAGNOSTICS_ENABLED",
+        False,
+    ):
+        poll_both()
+        assert histories == [[tuple, dict, list]] * 2
+        for tc, req, next_req in zip(transceivers, requests, healthy):
+            assert tc._cancelled_gen_receives[7].outcome is (
+                ReceiveCancellation.FAILED if prior_start_failure else ReceiveCancellation.CANCELLED
+            )
+            assert tc._recv_reqs[7] is req
+            assert req.py_kv_receive_cancel_outcome is None
+            tc._start_async_receive.assert_called_once_with(next_req)
+        session.close.assert_not_called()
+        owner.close.assert_not_called()
+
+        if session_first:
+            session.resources_drained.return_value = True
+        else:
+            fence.query.return_value = True
+        poll_both()
+        for tc, req in zip(transceivers, requests):
+            assert tc._recv_reqs[7] is req
+            assert req.py_kv_receive_cancel_outcome is None
+        session.close.assert_not_called()
+        owner.close.assert_not_called()
+
+        session.resources_drained.return_value = True
+        fence.query.return_value = True
+        poll_both()
+        assert histories == [[tuple, dict, list, tuple, list, tuple, list]] * 2
+        for tc, req, next_req in zip(transceivers, requests, healthy):
+            assert req.py_kv_receive_cancel_outcome is (
+                ReceiveCancellation.FAILED if prior_start_failure else ReceiveCancellation.CANCELLED
+            )
+            assert not tc._recv_reqs
+            assert not tc._cancelled_gen_receives
+            assert not tc._rank_info_start_failures
+            assert tc.cancel_gen_logically(req) is req.py_kv_receive_cancel_outcome
+            tc.request_and_receive_async(req)
+            tc._start_async_receive.assert_called_once_with(next_req)
+        session.close.assert_called_once()
+        owner.close.assert_called_once()
+        poll_both()
+        assert histories == [[tuple, dict, list, tuple, list, tuple, list]] * 2
+
+
+@pytest.mark.parametrize("entry_point", ["cancel_gen_logically", "cancel_request"])
+def test_protected_cancel_preserves_rejected_rank_info_outcome(entry_point):
+    """A queued abort cannot hide or double-count one rank's admission failure."""
+    barrier = threading.Barrier(2, timeout=5)
+    payloads = [None, None]
+    transceivers, requests = [], []
+
+    def gather(rank, payload):
+        payloads[rank] = payload
+        barrier.wait()
+        result = list(payloads)
+        barrier.wait()
+        return result
+
+    for rank in range(2):
+        tc = object.__new__(KvCacheTransceiverV2)
+        tc._init_receive_cancellation_state()
+        tc._context_first_ownership = True
+        tc._gen_need_sync = True
+        tc._gen_allgather = lambda payload, rank=rank: gather(rank, payload)
+        tc._init_gen_idle_poll(True)
+        tc._recv_sessions, tc._recv_reqs = {}, {}
+        tc._cancelled_receive_fences = {}
+        req = SimpleNamespace(
+            py_request_id=7,
+            request_id=7,
+            is_generation_only_request=True,
+            is_context_only_request=False,
+            py_disaggregated_params=DisaggregatedParams(
+                disagg_request_id=7, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST
+            ),
+            state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            py_kv_receive_cancel_outcome=None,
+            py_kv_transfer_timed_out=False,
+        )
+        tc._pending_rank_info_admissions = {
+            7: (req, "peer authentication rejected" if rank == 1 else None)
+        }
+        tc._start_async_receive = Mock()
+        assert getattr(tc, entry_point)(req) is (
+            ReceiveCancellation.PENDING if entry_point == "cancel_gen_logically" else False
+        )
+        transceivers.append(tc)
+        requests.append(req)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(tc._poll_rank_info_admissions, []) for tc in transceivers]
+        assert [result.result(timeout=10) for result in futures] == [([], []), ([], [])]
+    for tc, req in zip(transceivers, requests):
+        assert req.state == LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+        assert req.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+        assert not tc._pending_rank_info_admissions
+        assert not tc._recv_reqs
+        assert tc.cancel_gen_logically(req) is ReceiveCancellation.FAILED
+        coordinator = DisaggTransferCoordinator(
+            transceiver=tc,
+            transfer_manager=Mock(),
+            kv_cache_manager=None,
+            dist=SimpleNamespace(world_size=2),
+            effects=Mock(),
+            registry=SimpleNamespace(canceled_request_ids=lambda: [7]),
+            enable_attention_dp=False,
+            enable_transfer_metrics=True,
+        )
+        assert coordinator.request_cancellation(req)
+        assert coordinator.request_cancellation(req)
+        assert coordinator.transfer_outcomes == (0, 1, 0)
+        tc._start_async_receive.assert_not_called()
+
+
 @pytest.mark.parametrize("after_challenge", [False, True])
 def test_rank_info_timeout_uses_one_deadline_and_closes_socket(after_challenge):
     receiver = _make_receiver()
@@ -586,7 +867,6 @@ def test_rank_info_timeout_uses_one_deadline_and_closes_socket(after_challenge):
     receiver._rank_info_auth_key = _AUTH_KEY
     receiver._incompatible_peers = {}
     receiver._extract_info_endpoint = Mock(return_value=_ENDPOINT)
-    receiver._should_register_peer = Mock(return_value=True)
     messenger = Mock()
     messenger.receive.side_effect = (
         [[MessageType.AUTHENTICATION_CHALLENGE, b"n" * 32], TimeoutError()]
@@ -690,3 +970,143 @@ def test_sync_rank_info_admission_rejects_all_ranks_before_publication(rejected_
             assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
         assert not tc._recv_sessions
         assert not tc._recv_reqs
+
+
+def test_one_rank_timeout_enrolls_unpublished_peer_without_starting_its_clock(monkeypatch):
+    """Peer timeout closes publication while a local admission fence remains held."""
+    from tensorrt_llm._torch.disaggregation.orchestration import coordinator as coordinator_module
+
+    monkeypatch.setenv("TRTLLM_DISAGG_ENABLE_INFLIGHT_CANCEL", "0")
+    monkeypatch.delenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", raising=False)
+    monkeypatch.delenv("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY", raising=False)
+    now = [0.0]
+    monkeypatch.setattr(coordinator_module.time, "monotonic", lambda: now[0])
+    barrier = threading.Barrier(2, timeout=5)
+    payloads, histories = [None, None], [[], []]
+    coordinators, transceivers, requests, healthy_requests = [], [], [], []
+    fence = Mock(query=Mock(return_value=False))
+    owner = Mock(settle=Mock(return_value=True), close=Mock(return_value=True))
+
+    def gather(rank, payload):
+        histories[rank].append(type(payload))
+        payloads[rank] = payload
+        barrier.wait()
+        result = list(payloads)
+        barrier.wait()
+        return result
+
+    for rank in range(2):
+        tc = object.__new__(KvCacheTransceiverV2)
+        tc._init_receive_cancellation_state()
+        tc._context_first_ownership = True
+        tc._gen_need_sync = True
+        tc._init_gen_idle_poll(True)
+        tc._gen_allgather = lambda payload, rank=rank: gather(rank, payload)
+        tc._recv_sessions, tc._recv_reqs = {}, {}
+        tc._cancelled_receive_fences = {}
+        tc._transfer_worker = Mock(create_receive_retirement=Mock(return_value=owner))
+        tc._start_async_receive = Mock()
+        tc.kv_transfer_timeout_ms = 1000
+        tc._ever_had_recv_session = False
+        req = SimpleNamespace(
+            py_request_id=7,
+            request_id=7,
+            is_generation_only_request=True,
+            is_context_only_request=False,
+            is_child=False,
+            parent_request_id=None,
+            py_disaggregated_params=DisaggregatedParams(
+                disagg_request_id=700, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST
+            ),
+            state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS,
+            is_disagg_generation_transmission_in_progress=True,
+            py_kv_receive_cancel_outcome=None,
+            py_kv_transfer_timed_out=False,
+            py_kv_transfer_start_time=0.0 if rank == 0 else None,
+        )
+        tc._pending_rank_info_admissions = {700: (req, None)} if rank == 0 else {}
+        healthy = SimpleNamespace(**vars(req))
+        healthy.py_request_id = healthy.request_id = 8
+        healthy.py_disaggregated_params = DisaggregatedParams(
+            disagg_request_id=800, schedule_style=DisaggScheduleStyle.CONTEXT_FIRST
+        )
+        healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
+        healthy.is_disagg_generation_transmission_in_progress = False
+        healthy.py_kv_transfer_start_time = None
+        active_requests = [req, healthy]
+        registry = SimpleNamespace(
+            active_requests=lambda active=active_requests: active,
+            canceled_request_ids=lambda: [],
+        )
+        coordinator = DisaggTransferCoordinator(
+            transceiver=tc,
+            transfer_manager=Mock(),
+            kv_cache_manager=None,
+            dist=SimpleNamespace(world_size=2, tp_size=2, pp_size=1, cp_size=1),
+            effects=Mock(),
+            registry=registry,
+            enable_attention_dp=False,
+            defer_unready_gen_receives=True,
+            enable_transfer_metrics=True,
+        )
+        if rank == 1:
+            coordinator._unpublished_gen_receives[7] = (req, fence)
+            coordinator._report_deferred_gen_receives()
+        transceivers.append(tc)
+        coordinators.append(coordinator)
+        requests.append(req)
+        healthy_requests.append(healthy)
+
+    def poll_both() -> None:
+        """Poll both ranks without hiding a peer exception behind a broken barrier."""
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(coordinator.poll_gen_transfers) for coordinator in coordinators]
+            errors = [future.exception(timeout=10) for future in futures]
+            for error in errors:
+                if error is not None and not isinstance(error, threading.BrokenBarrierError):
+                    raise error
+            for future in futures:
+                future.result(timeout=10)
+
+    with patch(
+        "tensorrt_llm._torch.disaggregation.transceiver.disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED",
+        False,
+    ):
+        now[0] = 2.0
+        coordinators[0]._retire_legacy_timed_out_gen_transfers()
+        assert requests[0].py_kv_transfer_timed_out
+        assert not requests[1].py_kv_transfer_timed_out
+        assert not transceivers[0]._pending_rank_info_admissions
+        poll_both()  # Peer learns intent and hands off its still-unready fence.
+        assert not coordinators[1]._unpublished_gen_receives
+        assert 700 in transceivers[1]._cancelled_gen_receives
+        poll_both()  # Every actual owner now supplies the first complete vote.
+        for tc, coordinator, req in zip(transceivers, coordinators, requests):
+            assert tc._cancelled_gen_receives[700].outcome is ReceiveCancellation.FAILED
+            assert tc._recv_reqs[700] is req
+            assert req.py_kv_receive_cancel_outcome is None
+            tc._start_async_receive.assert_not_called()
+            coordinator._effects.fail_requests.assert_not_called()
+        assert requests[1].py_kv_transfer_start_time is None
+        assert not requests[1].py_kv_transfer_timed_out
+        owner.close.assert_not_called()
+        fence.query.return_value = True
+        poll_both()
+        for tc, coordinator, req, healthy in zip(
+            transceivers, coordinators, requests, healthy_requests
+        ):
+            assert req.py_kv_receive_cancel_outcome is ReceiveCancellation.FAILED
+            assert req.state == LlmRequestState.DISAGG_TRANS_ERROR
+            coordinator._effects.fail_requests.assert_called_once_with(
+                "Error in kv cache transfer for generation requests", [req], charge_budget=False
+            )
+            assert coordinator.transfer_outcomes == (0, 0, 1)
+            assert healthy in coordinator._registry.active_requests()
+            assert healthy.state == LlmRequestState.GENERATION_IN_PROGRESS
+            assert not healthy.py_kv_transfer_timed_out
+            assert healthy.py_kv_receive_cancel_outcome is None
+            assert not tc._recv_reqs
+            tc._start_async_receive.assert_not_called()
+        assert requests[1].py_kv_transfer_start_time is None
+        owner.close.assert_called_once_with()
+        assert histories[0] == histories[1]

@@ -21,7 +21,18 @@ import math
 import os
 import weakref
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    List,
+    Literal,
+    NamedTuple,
+    Optional,
+    Protocol,
+    Tuple,
+    Union,
+    cast,
+)
 
 import torch
 from fla.modules import ShortConvolution
@@ -75,6 +86,36 @@ class _KDAPrefillState:
     recurrent_in: torch.Tensor | None
     staged_state: torch.Tensor | None
     use_indexed_state: bool
+
+
+class _FlaRecurrentKda(Protocol):
+    """FLA recurrent kernel calls that request the final state."""
+
+    def __call__(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        *,
+        A_log: torch.Tensor | None = ...,
+        dt_bias: torch.Tensor | None = ...,
+        initial_state: torch.Tensor | None = ...,
+        output_final_state: Literal[True],
+        use_qk_l2norm_in_kernel: bool = ...,
+        use_gate_in_kernel: bool = ...,
+        use_beta_sigmoid_in_kernel: bool = ...,
+        lower_bound: float | None = ...,
+        state_v_first: bool = ...,
+    ) -> tuple[torch.Tensor, torch.Tensor]: ...
+
+
+def _get_fla_recurrent_kda() -> _FlaRecurrentKda:
+    from fla.ops.kda import fused_recurrent_kda
+
+    # FLA's input_guard annotation also includes its one-argument decorator factory.
+    return cast(_FlaRecurrentKda, fused_recurrent_kda)
 
 
 def _meta_safe_cast_dtype(module: nn.Module, dtype: torch.dtype) -> None:
@@ -179,9 +220,16 @@ def _extract_kda_extra_attrs(layer_idx: str):
 
 
 def kda_core_inplace(hidden_states: torch.Tensor, layer_idx: str, output: torch.Tensor) -> None:
-    """Run the metadata-dependent KDA core and write it into ``output``."""
+    """Run the metadata-dependent KDA core and write it into ``output``.
+
+    Clear the unused tail of the post-normalization KDA core before projecting
+    the full graph buffer, whose reused padding may be non-finite. This does
+    not define padding from other graph breaks.
+    """
     metadata, kda_layer = _extract_kda_extra_attrs(layer_idx)
     kda_layer._forward_impl(hidden_states, metadata, output=output)
+    if output.shape[0] > metadata.num_tokens:
+        output[metadata.num_tokens :].zero_()
 
 
 maybe_bcg_kda_core_inplace = eager_on_graph(kda_core_inplace)
@@ -378,6 +426,24 @@ class KimiKDALinearAttention(nn.Module):
             kda_layers[self.layer_idx_str] = weakref.ref(self)
             self.register_to_config = True
 
+    def validate_breakable_cuda_graph(self) -> None:
+        """Validate KDA requirements before BCG capture."""
+        if not self._use_indexed_ssm_pool:
+            raise ValueError(
+                "Kimi K3 breakable CUDA graph requires TLLM_KDA_ENABLE_INDEXED_STATE_POOL=1"
+            )
+        if self._dispatch.decode_kernel_path != "optimized" or not self.use_full_rank_gate:
+            raise ValueError(
+                "Kimi K3 breakable CUDA graph requires optimized KDA decode "
+                "with head_dim=128 and use_full_rank_gate=True on a supported GPU"
+            )
+        if (
+            self._qkvg_proj_weight is None and self.qkvg_proj is None
+        ) or self._bfa_proj_weight is None:
+            raise ValueError(
+                "Kimi K3 breakable CUDA graph requires finalized QKVG/BFA decode weights"
+            )
+
     def finalize_decode_weights(self) -> None:
         """Build fused projection weights and decode constants after weight load.
 
@@ -518,10 +584,13 @@ class KimiKDALinearAttention(nn.Module):
         (``prequantized_input``): verify-only batches (:meth:`_is_verify_only_batch`) outside
         the breakable CUDA graph, without padding rows (the operand must cover exactly the
         batch's tokens), whose fused q/k/v/g projection takes a prequantized operand for that
-        many rows. The producer and :meth:`forward` both decide by this method."""
+        many rows. Not a ragged verify step, whose projection reads the rows of the uniform
+        layout instead of the batch's. The producer and :meth:`forward` both decide by this
+        method."""
         return (
             self._qkvg_takes_prequantized is not None
             and self._is_verify_only_batch(attn_metadata)
+            and not getattr(attn_metadata, "is_ragged_verify", False)
             and attn_metadata.num_tokens == num_rows
             and not (self.register_to_config and is_in_breakable_cuda_graph())
             and self.qkvg_takes_prequantized(num_rows)
@@ -566,6 +635,10 @@ class KimiKDALinearAttention(nn.Module):
         otherwise this method returns an allocated core tensor. A
         verify-only batch without ``output`` may instead return the fused
         verify epilogue's MXFP8 core (see ``forward_verify_fused``).
+
+        A ragged verify step (``attn_metadata.is_ragged_verify``: generation
+        request ``i`` carries ``n_i`` rows instead of ``1 + draft_len``) is
+        verified in the uniform layout and returns the core of its own rows.
         """
         mamba_metadata = attn_metadata.mamba_metadata
         num_prefills = attn_metadata.num_contexts
@@ -611,11 +684,14 @@ class KimiKDALinearAttention(nn.Module):
                 cores.append(prefill_core)
         if num_decodes > 0:
             decode_rows = num_tokens - num_ctx_tokens
+            # A ragged verify step packs each request's verified rows, so its row count
+            # does not tell plain decode from verification.
+            ragged_verify = getattr(attn_metadata, "is_ragged_verify", False)
             # The KDA MTP replay's recurrent checkpoint lags its accepted
             # history, so every generation row, including a draft-free step,
             # goes through the replay.
             use_mtp_replay = self._has_kda_mtp_replay(layer_cache)
-            if decode_rows == num_decodes and not use_mtp_replay:
+            if decode_rows == num_decodes and not ragged_verify and not use_mtp_replay:
                 decode_core = self.forward_decode(
                     hidden_states[num_ctx_tokens:num_tokens],
                     conv_pool,
@@ -634,13 +710,29 @@ class KimiKDALinearAttention(nn.Module):
             else:
                 # Speculative verification: each generation request carries
                 # 1 + draft_len tokens (drafts are padded to the static max,
-                # so T is uniform). Per-step states go to the manager's
+                # so T is uniform; a ragged step is padded to that layout
+                # below). Per-step states go to the manager's
                 # SpeculativeState scratch buffers — never the live pools —
                 # and kv_cache_manager.update_mamba_states() promotes the
                 # accepted step after sampling.
-                assert decode_rows % num_decodes == 0, (
-                    f"ragged generation batch: {decode_rows} tokens for {num_decodes} requests"
-                )
+                verify_states = hidden_states[num_ctx_tokens:num_tokens]
+                verify_output = output[num_ctx_tokens:num_tokens] if output is not None else None
+                kept_rows = None
+                if ragged_verify:
+                    # Request i verifies only its first n_i rows. Run the uniform layout
+                    # with its last row repeated in the rows past n_i: only the golden
+                    # token's state is committed (fused), the accepted step's promoted
+                    # (sequential) or the accepted rows' history kept (MTP replay), and
+                    # the accepted count is capped at n_i, so neither the outputs nor
+                    # the per-draft records of the repeated rows are ever read.
+                    num_steps = self._uniform_verify_steps(layer_cache)
+                    source_rows, kept_rows = attn_metadata.ragged_uniform_rows(num_steps)
+                    verify_states = verify_states.index_select(0, source_rows)
+                else:
+                    assert decode_rows % num_decodes == 0, (
+                        f"ragged generation batch: {decode_rows} tokens for {num_decodes} requests"
+                    )
+                    num_steps = decode_rows // num_decodes
                 replay_kwargs = {}
                 verify_state_indices = generation_state_indices
                 verify_replay_indices = generation_replay_state_indices
@@ -654,16 +746,19 @@ class KimiKDALinearAttention(nn.Module):
                         raise RuntimeError("KDA MTP replay requires the dummy-request mask")
                     replay_kwargs["replay_is_dummy"] = dummy_mask[num_prefills:batch_size]
                 verify_core = self.forward_verify(
-                    hidden_states[num_ctx_tokens:num_tokens],
-                    decode_rows // num_decodes,
+                    verify_states,
+                    num_steps,
                     layer_cache,
                     conv_pool,
                     ssm_pool,
                     verify_state_indices,
-                    output=(output[num_ctx_tokens:num_tokens] if output is not None else None),
+                    # The core of a ragged step is in the uniform layout, not the buffer's.
+                    output=None if ragged_verify else verify_output,
                     # The MXFP8 core cannot be concatenated with a prefill
-                    # core or stored into the BCG buffer.
-                    allow_prequantized_output=output is None and num_prefills == 0,
+                    # core, stored into the BCG buffer or gathered by row.
+                    allow_prequantized_output=(
+                        output is None and num_prefills == 0 and not ragged_verify
+                    ),
                     replay_slot_indices=verify_replay_indices,
                     # The MXFP8 input covers every row of a verify-only batch.
                     prequantized_input=(
@@ -673,6 +768,10 @@ class KimiKDALinearAttention(nn.Module):
                     ),
                     **replay_kwargs,
                 )
+                if ragged_verify:
+                    verify_core = self._store_core(
+                        verify_core.index_select(0, kept_rows), verify_output
+                    )
                 if output is None:
                     cores.append(verify_core)
         if output is not None:
@@ -1285,7 +1384,7 @@ class KimiKDALinearAttention(nn.Module):
             new_conv_k = torch.cat([conv_k[:, :, 1:], k_proj.transpose(1, 2)], dim=-1)
             new_conv_v = torch.cat([conv_v[:, :, 1:], v_proj.transpose(1, 2)], dim=-1)
         else:
-            from fla.ops.kda import fused_recurrent_kda
+            fused_recurrent_kda = _get_fla_recurrent_kda()
 
             conv_q = _kda_expand_fla_conv_cache(conv_q)
             conv_k = _kda_expand_fla_conv_cache(conv_k)
@@ -1338,6 +1437,23 @@ class KimiKDALinearAttention(nn.Module):
         # fallback kernel is [B, 1, H, V]. Prefill returns [tokens, H, V],
         # so a mixed batch can cat the two cores only after this reshape.
         return self._store_core(out, output)
+
+    def _uniform_verify_steps(self, layer_cache) -> int:
+        """Rows per request (1 golden + drafts) of the uniform verify layout that
+        ``layer_cache`` is sized for: the MTP replay keeps that many candidate rows per
+        request, the fused kernel's replay caches hold exactly that many drafts, the
+        sequential path's intermediate buffers one state per row."""
+        if self._has_kda_mtp_replay(layer_cache):
+            return layer_cache.candidate_x.shape[1]
+        if self._has_kda_replay_caches(layer_cache):
+            return 1 + layer_cache.kda_k_cache.shape[1]
+        intermediate_ssm = layer_cache.intermediate_ssm
+        if intermediate_ssm is None:
+            raise RuntimeError(
+                "ragged speculative verification requires the KDA replay caches or the "
+                "cache manager's intermediate verification buffers"
+            )
+        return intermediate_ssm.shape[1]
 
     def forward_verify(
         self,
@@ -1765,7 +1881,8 @@ class KimiKDALinearAttention(nn.Module):
         accepted step's state after sampling.
         """
         from einops import rearrange
-        from fla.ops.kda import fused_recurrent_kda
+
+        fused_recurrent_kda = _get_fla_recurrent_kda()
 
         intermediate_conv = layer_cache.intermediate_conv_window
         intermediate_ssm = layer_cache.intermediate_ssm

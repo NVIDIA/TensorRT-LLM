@@ -222,21 +222,20 @@ class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheMana
     @override
     def __init__(
         self,
-        *args,
+        *,
         kda_replay_num_spec: int | None = None,
         use_replay_state_update: bool = False,
-        **kwargs,
+        **pool_args,
     ) -> None:
         # Stochastic rounding applies to an fp16 recurrent state only; the K3.1
         # KDA state is fp32 (routing.py).
-        kwargs.pop("mamba_ssm_stochastic_rounding", None)
-        _set_draft_window(kwargs)
+        pool_args.pop("mamba_ssm_stochastic_rounding", None)
+        _set_draft_window(pool_args)
         super().__init__(
-            *args,
             kda_replay_num_spec=kda_replay_num_spec,
             kda_draft_records=False,
             use_replay_state_update=use_replay_state_update,
-            **kwargs,
+            **pool_args,
         )
         self._gates_gen_init_admission = not self._has_cp_helix
 
@@ -409,10 +408,25 @@ class K31HybridCacheManager(UnifiedDraftCacheMixin, _EngineKimiK3HybridCacheMana
         # A request without history: its allocation also covers the drafter's scratch.
         floor_tokens = self._draft_page_floor_tokens() + self._standalone_draft_reserve
         floor = BatchDesc([KVCacheDesc(capacity=floor_tokens, history_length=0)])
-        return replace(config, constraints=[*config.constraints, floor])
+        config = replace(config, constraints=[*config.constraints, floor])
+        if self._draft_kv_factor == 2 and len(config.cache_tiers) > 1 and config.typical_step:
+            # Keep one hot draft window per live sequence. Historical recurrent snapshots
+            # still need their state slots, and their draft windows live on the cold tier.
+            capacity = self._get_typical_request_capacity(self.kv_cache_config)
+            live = self._max_resident_sequences()
+            snapshots = len(config.typical_step.kv_caches) - live
+            return replace(
+                config,
+                cold_typical_step=config.cold_typical_step or config.typical_step,
+                typical_step=BatchDesc(
+                    [KVCacheDesc(capacity, max(0, capacity - 1))] * live
+                    + [KVCacheDesc(0, 0)] * snapshots
+                ),
+            )
+        return config
 
     def _advance_history(self, request, kv_cache, history_length: int) -> None:
-        if not kv_cache.resize(None, history_length):
+        if not kv_cache.resize(None, history_length, complete_optional_recovery=True):
             raise ValueError(
                 f"Failed to advance the KV cache history of request {request.py_request_id} to "
                 f"{history_length} tokens"

@@ -35,7 +35,7 @@ import functools
 import os
 import sys
 from dataclasses import dataclass
-from typing import Callable, NamedTuple, Optional, Tuple
+from typing import Callable, ClassVar, NamedTuple, Optional, Tuple
 
 import numpy as np
 import torch
@@ -77,6 +77,7 @@ from .kernels.msa_utils import (
 from .msa_decode import M31MsaDecodeFmha
 from .msa_indexer import (
     MsaIndexer,
+    PrefillProxyRule,
     cutedsl_score_runner,
     prefill_context_scorer_accepts,
     proxy_plan_kwargs,
@@ -269,6 +270,9 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     msa_n_valid_blocks: Optional[torch.Tensor] = None
     # Decode-step preparation the model opted into (RuntimeHooks.msa).
     msa_policy: MsaRuntimePolicy = MsaRuntimePolicy()
+    # The target's prefill indexer proxy rule (MiniMaxM31MsaSparseAttention.with_prefill_proxy); None plans the plain
+    # proxy pass.
+    prefill_proxy_rule: ClassVar[Optional[PrefillProxyRule]] = None
     # Short-sequence steps (MsaRuntimePolicy.short_sequence_identity): every query token has at most topk valid
     # blocks, so the selection is the identity table [kv_heads, tokens, topk] = (i < n_valid ? i : -1), staged here
     # by prepare(). _msa_short_ok says whether this step staged it.
@@ -1015,7 +1019,7 @@ class MiniMaxM31MsaSparseAttentionMetadata(_StockMsaMetadata):
     ) -> dict:
         """Prefill proxy arguments shared with the inline planner through proxy_plan_kwargs."""
         return proxy_plan_kwargs(
-            self.msa_policy, fmha_sm100, qo_lens_cpu, kv_lens_cpu, rows, page_size
+            self.prefill_proxy_rule, fmha_sm100, qo_lens_cpu, kv_lens_cpu, rows, page_size
         )
 
     def _msa_proxy_plan_rows(self) -> Optional[Tuple[int, int]]:
@@ -1684,6 +1688,18 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
     # This family's MSA context and generation FMHA libraries, ahead of the registry's.
     prepended_fmha_lib_classes = (M31MsaDecodeFmha, M31MsaPrefillFmha)
 
+    @classmethod
+    def with_prefill_proxy(cls, rule: PrefillProxyRule) -> type:
+        """A subclass whose step metadata plans the prefill indexer proxy pass under ``rule``. A target declares it as
+        its ``RuntimeHooks.attention_backend_cls``, so the step metadata the engine builds carries the rule; the
+        target's attention layers keep this class, whose forward reads the rule from that metadata."""
+        metadata = type(
+            cls.Metadata.__name__,
+            (cls.Metadata,),
+            {"__module__": cls.Metadata.__module__, "prefill_proxy_rule": rule},
+        )
+        return type(cls.__name__, (cls,), {"__module__": cls.__module__, "Metadata": metadata})
+
     def __init__(
         self,
         layer_idx: int,
@@ -1952,7 +1968,7 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
 
             nvfp4_pages = idx_k_cache
         if configured_for_nvfp4 and not decode_reader:
-            # AGG_NVFP4_INDEXK: gather the step's NVFP4 pages into contiguous E4M3 pages (the keys vLLM's NVFP4
+            # NVFP4 index-K: gather the step's NVFP4 pages into contiguous E4M3 pages (the keys vLLM's NVFP4
             # prefill indexer scores) and point both page tables at that copy; the scorers below run unchanged.
             # Eager only: the gather sizes itself from the host lengths.
             if torch.cuda.is_current_stream_capturing():
@@ -2103,7 +2119,7 @@ class MiniMaxM31MsaSparseAttention(_StockMsaAttention):
             kv_lens_cpu=metadata.msa_kv_lens_cpu,
             qo_offset_cpu=metadata.msa_qo_offset_cpu,
             proxy_plan=proxy_plan,
-            proxy_policy=metadata.msa_policy,
+            proxy_rule=metadata.prefill_proxy_rule,
             max_score=max_score,
             n_valid_blocks=n_valid_blocks,
             require_cutedsl=span is not None,

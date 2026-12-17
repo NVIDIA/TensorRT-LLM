@@ -65,6 +65,7 @@ from tensorrt_llm.serve.anthropic_protocol import (
     AnthropicUsage,
     anthropic_sse,
 )
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
     ChatCompletionResponse,
@@ -511,8 +512,6 @@ def _convert_tool_choice(
     if choice is None:
         # check_tool_choice validator defaults to "auto" when tools are set.
         return "auto" if tools else None
-    if choice.disable_parallel_tool_use and choice.type != "none":
-        raise AnthropicRequestError("tool_choice.disable_parallel_tool_use=true is not supported")
     if choice.type == "none":
         return "none"
     if tools is None:
@@ -629,6 +628,11 @@ def convert_anthropic_request(request: AnthropicMessagesRequest) -> ChatCompleti
         chat_request["tools"] = [t.model_dump() for t in tools]
     if tool_choice is not None:
         chat_request["tool_choice"] = tool_choice
+    choice = request.tool_choice
+    if choice is not None and choice.disable_parallel_tool_use and choice.type != "none":
+        # At most one tool_use block: the chat pipeline ends generation after
+        # the first tool call where the tool-call format allows it.
+        chat_request["parallel_tool_calls"] = False
     if request.temperature is not None:
         chat_request["temperature"] = request.temperature
     if request.top_p is not None:
@@ -1498,7 +1502,10 @@ async def _reframe_openai_stream(
         for frame in reframer.error(str(e)):
             yield frame
     except Exception as e:  # noqa: BLE001 - stream must end with an event
-        logger.error(f"Anthropic stream reframing failed: {e}\n{traceback.format_exc()}")
+        logger.error(
+            f"Anthropic stream reframing failed: {sanitize_opaque_state_text(str(e))}\n"
+            f"{sanitize_opaque_state_text(traceback.format_exc())}"
+        )
         if done:
             # The response was complete at [DONE], so a failure while reading
             # the rest of the upstream is logged and the message still closes.

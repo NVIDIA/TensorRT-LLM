@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
+import torch
 
 from tensorrt_llm._torch.modeling_v2 import NoTarget
 from tensorrt_llm._torch.models.modeling_qwen3_5 import Qwen3_5MoeForCausalLM, Qwen3_5MoeVLModel
@@ -82,3 +83,111 @@ def test_modeling_v2_only_architecture_reports_route_refusal_in_auto(monkeypatch
         "'KimiK31ForConditionalGeneration' has no built-in fallback, and no modeling_v2 target "
         "matches this deployment: sm_100 is not validated yet"
     )
+
+
+def test_v2_only_basic_feature_check_runs_after_model_defaults(monkeypatch, tmp_path):
+    """V2-only pre-resolution in load_config_with_defaults defers _features checks until defaults apply."""
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm._torch.modeling_v2._features import KvCacheBlockReuse
+    from tensorrt_llm._torch.modeling_v2._router_index import (
+        _ROUTES,
+        _V2_ONLY_ARCHITECTURES,
+        modeling_v2_resolve,
+    )
+
+    @KvCacheBlockReuse.unsupported()
+    class _V2OnlyNoReuse(DecoderModelForCausalLM):
+        @classmethod
+        def get_model_defaults(cls, llm_args):
+            return {"kv_cache_config": {"enable_block_reuse": False}}
+
+    arch = "V2OnlyNoReuseForCausalLM"
+    monkeypatch.setitem(_ROUTES, arch, lambda config, llm_args, cap: _V2OnlyNoReuse)
+    monkeypatch.setattr(_router_index, "_V2_ONLY_ARCHITECTURES", {*_V2_ONLY_ARCHITECTURES, arch})
+    monkeypatch.setattr(_router_index, "_RESOLVED_MODES", _router_index._RESOLVED_MODES.copy())
+    monkeypatch.setattr(
+        model_loader.AutoModelForCausalLM, "_resolve_class", staticmethod(lambda config: None)
+    )
+    monkeypatch.setattr(model_loader, "get_registered_model_class", lambda a: None)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **k: (10, 3))
+
+    checkpoint_loader = MagicMock()
+    config = checkpoint_loader.load_config.return_value
+    config.pretrained_config.architectures = [arch]
+    config.pretrained_config.hybrid_override_pattern = None
+    config.moe_tactic = None
+    config.spec_config = None
+    config.moe_load_balancer = None
+    config.mapping = SimpleNamespace(enable_attention_dp=False, moe_ep_size=1)
+
+    args = TorchLlmArgs(model=str(tmp_path), modeling_v2="require")
+    assert args.kv_cache_config.enable_block_reuse is True
+    updated_args, _ = model_loader.ModelLoader.load_config_with_defaults(
+        str(tmp_path), args, checkpoint_loader
+    )
+    assert updated_args.kv_cache_config.enable_block_reuse is False
+    assert modeling_v2_resolve(config, updated_args) is _V2OnlyNoReuse
+
+    explicit_reuse = TorchLlmArgs(
+        model=str(tmp_path), modeling_v2="require", kv_cache_config={"enable_block_reuse": True}
+    )
+    model_loader.ModelLoader.load_config_with_defaults(
+        str(tmp_path), explicit_reuse, checkpoint_loader
+    )
+    with pytest.raises(ValueError, match="enable_block_reuse"):
+        modeling_v2_resolve(config, explicit_reuse)
+
+
+def test_override_layer_num_applies_before_mamba_ssm_dtype_validation(monkeypatch, tmp_path):
+    """TLLM_OVERRIDE_LAYER_NUM must adjust num_hidden_layers before recurrent-state validation."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm.mapping import Mapping
+    from tensorrt_llm.models.modeling_utils import QuantConfig
+
+    def _make_config() -> ModelConfig:
+        pretrained = SimpleNamespace(
+            architectures=["Glm5NextForCausalLM"],
+            model_type="glm5_next_text",
+            vocab_size=163840,
+            hidden_size=64,
+            num_attention_heads=4,
+            num_key_value_heads=4,
+            num_hidden_layers=5,
+            dtype=torch.bfloat16,
+            torch_dtype=torch.bfloat16,
+            kv_lora_rank=32,
+            qk_rope_head_dim=8,
+            index_head_dim=16,
+            linear_attn_config={
+                "head_dim": 8,
+                "num_heads": 4,
+                "short_conv_kernel_size": 4,
+                "kda_layers": [1, 3],
+                "full_attn_layers": [2, 4],
+            },
+            layer_types=["linear_attention", "deepseek_sparse_attention"] * 2,
+        )
+        return ModelConfig(pretrained_config=pretrained, quant_config=QuantConfig())
+
+    args = TorchLlmArgs(model=str(tmp_path), modeling_v2="off")
+    loader = model_loader.ModelLoader(
+        llm_args=args,
+        mapping=Mapping(),
+        spec_config=None,
+        sparse_attention_config=None,
+        max_num_tokens=128,
+        max_seq_len=128,
+    )
+    checkpoint_loader = MagicMock()
+    checkpoint_loader.load_config.side_effect = lambda **kwargs: _make_config()
+
+    monkeypatch.delenv("TLLM_OVERRIDE_LAYER_NUM", raising=False)
+    with pytest.raises(ValueError, match="layer_types must contain num_hidden_layers entries"):
+        loader._load_and_validate_config(str(tmp_path), checkpoint_loader)
+
+    monkeypatch.setenv("TLLM_OVERRIDE_LAYER_NUM", "4")
+    validated = loader._load_and_validate_config(str(tmp_path), checkpoint_loader)
+    assert validated.pretrained_config.num_hidden_layers == 4
+    assert validated.quant_config.mamba_ssm_cache_dtype == torch.float32
+    assert validated.get_num_mamba_layers() == 2

@@ -40,6 +40,17 @@ jobs:
       - name: Test stale pull request cleanup workflow
         run: node .github/scripts/cleanup_stale_prs.test.js
 
+      - name: Test L0_Test.groovy fat-builder PIP_INDEX_URL forwarding
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ ! -f tests/unittest/scripts/test_l0_fat_build_pip_index.groovy ]; then
+            echo "Skipping Groovy fat-builder test: tests/unittest/scripts/test_l0_fat_build_pip_index.groovy not present at checked-out ref"
+            exit 0
+          fi
+          gradle_home="${GRADLE_HOME:-$(dirname "$(dirname "$(readlink -f "$(command -v gradle)")")")}"
+          java -cp "${gradle_home}/lib/*" groovy.ui.GroovyMain tests/unittest/scripts/test_l0_fat_build_pip_index.groovy jenkins/L0_Test.groovy
+
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'

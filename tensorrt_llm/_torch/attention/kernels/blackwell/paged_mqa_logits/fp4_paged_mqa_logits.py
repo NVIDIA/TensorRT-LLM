@@ -64,6 +64,11 @@ from cutlass.cute.nvgpu.tcgen05 import find_tmem_tensor_col_offset
 from cutlass.cutlass_dsl import BaseDSL, T, dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from tensorrt_llm._torch.kernels.blackwell.utils import (
+    TRTLLM_ENABLE_PDL,
+    griddepcontrol_launch_dependents,
+)
+
 from .mqa_logits_util import (
     atom_token_offset,
     atom_tokens_after,
@@ -75,6 +80,9 @@ from .mqa_logits_util import (
 # CuTe DSL CUDA 13 validates rounding modes as string literals. The string
 # form is also accepted by older wrappers, so keep it version-independent.
 _RND_RN = "rn"
+
+# L2::evict_first cache policy for single-use streaming paged KV TMA loads.
+_TMA_L2_EVICT_FIRST = 0x12F0000000000000
 
 
 # Reduction identities for emit_block_meta; must match the GVR kernel's
@@ -563,6 +571,7 @@ class FP4MQALogitsKernel:
         use_relu_trick: bool = True,
         row_heads: int = 0,
         emit_block_max: bool = False,
+        use_pdl: bool = TRTLLM_ENABLE_PDL,
     ):
         # The epilogue FMA works on head groups of 4. The N tile itself only
         # needs the tcgen05 rule (8 <= N <= N_max, N % 8 == 0); the SF layouts
@@ -728,6 +737,7 @@ class FP4MQALogitsKernel:
         # epilogue; x+|x| overflows to inf for finite x >= 2^127, which
         # unbounded scales and weights can reach.
         self.use_relu_trick = use_relu_trick
+        self.use_pdl = bool(use_pdl)
         # ``row_heads`` < num_heads: each query row holds num_heads / row_heads
         # rows of row_heads consecutive heads, each written as its own logits
         # row (out_rows per sequence) and reduced in DeepGEMM's add order,
@@ -2348,6 +2358,7 @@ class FP4MQALogitsKernel:
                         tAsA_0[(None, i, stage)],
                         tma_bar_ptr=bar,
                         mcast_mask=a_mcast_mask,
+                        cache_policy=cutlass.Int64(_TMA_L2_EVICT_FIRST),
                     )
                     cute.copy(
                         tma_atom_sf_kv,
@@ -2427,6 +2438,7 @@ class FP4MQALogitsKernel:
                         tAsA_1[(None, i, stage)],
                         tma_bar_ptr=bar,
                         mcast_mask=a_mcast_mask,
+                        cache_policy=cutlass.Int64(_TMA_L2_EVICT_FIRST),
                     )
                     cute.copy(
                         tma_atom_sf_kv,
@@ -4451,6 +4463,8 @@ class FP4MQALogitsKernel:
             # value inside this warp-specialized branch.
             tmem.relinquish_alloc_permit()
             tmem.free(tmem_ptr, num_tmem_alloc_cols_total)
+            if cutlass.const_expr(self.use_pdl):
+                griddepcontrol_launch_dependents()
 
         else:
             cute.arch.warpgroup_reg_dealloc(24)

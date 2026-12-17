@@ -33,14 +33,16 @@ sized for otherwise, and writes past its end once it has wrapped.
 Recording runs until :func:`stop_stack_recording`, which executor shutdown
 calls, so the slowdown does not outlive the executor that asked for it.
 
-Only allocations made after recording starts carry a stack, so turn it on
-before reproducing the problem; it cannot be applied to an OOM after the
-fact. It covers the PyTorch allocator only; memory a library obtains from
-CUDA directly is outside its reach.
+Only allocations made while stack recording is active carry a stack (in full
+mode, live startup allocations also carry Python stacks recorded during the
+startup tagging window); it cannot be applied to an OOM after the fact. It
+covers the PyTorch allocator only; memory a library obtains from CUDA directly
+is outside its reach.
 """
 
 from __future__ import annotations
 
+import os
 import re
 
 import torch
@@ -59,10 +61,26 @@ __all__ = [
 ]
 
 #: Frames from these paths say how memory was allocated, not who wanted it.
-_SKIP = ("/torch/", "/memory/monitor/", "<frozen", "/contextlib.py", "/functools.py")
+_SKIP = (
+    "/torch/",
+    "/memory/monitor/",
+    "<frozen",
+    "/contextlib.py",
+    "/functools.py",
+    "/torchinductor_",
+)
 _PACKAGE = "/tensorrt_llm/"
 #: Paths that hold installed libraries and the standard library.
 _LIBRARY_PATHS = ("/site-packages/", "/dist-packages/", "/lib/python3")
+
+
+def _skip_frame(filename: str) -> bool:
+    if any(s in filename for s in _SKIP):
+        return True
+    inductor_dir = os.environ.get("TORCHINDUCTOR_CACHE_DIR", "").rstrip("/")
+    if inductor_dir and (filename == inductor_dir or filename.startswith(inductor_dir + "/")):
+        return True
+    return False
 
 
 def stacks_enabled() -> bool:
@@ -127,7 +145,9 @@ def site_of(frames: list[dict]) -> str | None:
     frame = None
     for candidate in frames:
         filename = candidate.get("filename", "")
-        if any(s in filename for s in _SKIP):
+        if not filename or filename == "??" or _skip_frame(filename):
+            continue
+        if not (filename.endswith(".py") or (filename.startswith("<") and filename.endswith(">"))):
             continue
         if not _is_library(filename):
             frame = candidate

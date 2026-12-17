@@ -32,6 +32,8 @@ from tensorrt_llm._torch.models.modeling_dspark import (
     precompute_dspark_freqs_cis,
 )
 
+pytestmark = pytest.mark.cpu_only
+
 
 @pytest.mark.parametrize("start_positions", [(1, 3, 20), (5, 5, 5), (2, 7, 200)])
 def test_batched_topk_matches_scalar(start_positions):

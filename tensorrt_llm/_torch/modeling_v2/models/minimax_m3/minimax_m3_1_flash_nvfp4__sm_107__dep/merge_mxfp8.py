@@ -34,9 +34,7 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import mxfp8_gemm_autotuned
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.gemm import (
     mxfp8_cute_pinned_tactics as _pin,
 )
-from tensorrt_llm._torch.modules import linear as _linear
 from tensorrt_llm._torch.modules.linear import Linear, MXFP8LinearMethod
-from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm.logger import logger
 
 from . import gemm_provider as _provider
@@ -120,9 +118,8 @@ def buffers(rows: int, device: torch.device) -> Optional[Tuple[torch.Tensor, tor
 
 class DepMergeMxfp8LinearMethod(MXFP8LinearMethod):
     """MXFP8LinearMethod that runs its GEMM on the decode's MXFP8 hand-off when its input is the published LC2 output
-    (the operands the stock apply would quantize, bit for bit); every other call is the stock apply. The GEMM half
-    below is ``MXFP8LinearMethod.apply``'s; a change there must be made here too. A subclass takes another producer's
-    hand-off by naming its slot, consumer, producer and log."""
+    (the operands the stock apply would quantize, bit for bit); every other call is the stock apply. A subclass takes
+    another producer's hand-off by naming its slot, consumer, producer and log."""
 
     slot = SLOT
     consumer = "o_proj"
@@ -155,8 +152,9 @@ class DepMergeMxfp8LinearMethod(MXFP8LinearMethod):
         )
         if output is not None:
             return output if bias is None else output + bias
-        if self.uses_mxfp8_backend_autotune:
-            # Profiling is controlled by flashinfer_mxfp8_autotune.
+        if self._autotune_dispatch():
+            # Profiling is controlled by flashinfer_mxfp8_autotune; the native and CuTe DSL dispatch scopes keep their
+            # own GEMM.
             output = mxfp8_gemm_autotuned(
                 act_e4m3,
                 act_sf,
@@ -166,40 +164,8 @@ class DepMergeMxfp8LinearMethod(MXFP8LinearMethod):
                 module.mxfp8_allowed_backends,
             )
         else:
-            use_flashinfer = self.backend == "flashinfer" or (
-                self.backend == "auto"
-                and not is_torch_compiling()
-                and (
-                    _linear._FLASHINFER_MXFP8_AUTOTUNE_ACTIVE.get()
-                    or (
-                        self._flashinfer_autotuned
-                        and _linear._FLASHINFER_MXFP8_DECODE_GRAPH_CAPTURE_ACTIVE.get()
-                    )
-                )
-            )
-            if use_flashinfer:
-                flashinfer_mxfp8 = self._flashinfer_mxfp8
-                assert flashinfer_mxfp8 is not None
-                output = flashinfer_mxfp8(
-                    act_e4m3, act_sf, module.weight, module.weight_scale, module.dtype
-                )
-            else:
-                gemm = (
-                    torch.ops.trtllm.mxfp8_mxfp8_gemm_autotuned
-                    if self.needs_native_autotune
-                    else torch.ops.trtllm.mxfp8_mxfp8_gemm
-                )
-                output = gemm(
-                    act_e4m3,
-                    act_sf,
-                    module.weight,
-                    module.weight_scale,
-                    module._mxfp8_alpha,
-                    module.dtype,
-                )
-        if bias is not None:
-            output = output + bias
-        return output
+            output = self._gemm_quantized(module, act_e4m3, act_sf)
+        return output if bias is None else output + bias
 
 
 def install(layers: Iterable[torch.nn.Module], serves) -> int:

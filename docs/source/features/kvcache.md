@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved. -->
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # KV Cache System
 
 The KV cache stores previously computed key-value pairs for reuse during generation in order to avoid redundant calculations. The TensorRT LLM KV cache system also supports reuse across requests and uses a suite of tools like offloading and prioritized eviction to increase reuse. It supports variable attention window sizes and Multi-Head Attention (MHA) optimization techniques such as MQA and GQA.
@@ -77,7 +80,7 @@ scheduler_config:
 ### Selecting the KV Cache Manager
 
 ```{warning}
-KV cache manager V1 (`use_kv_cache_manager_v2: false`, or `auto` when it resolves to V1) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use KV cache manager V2, the default, for supported features. Sleep mode (`sleep_config`) still requires V1 until V2 support is available; keep V1 for this feature during migration.
+KV cache manager V1 (`use_kv_cache_manager_v2: false`, or `auto` when it resolves to V1) is deprecated as of TensorRT-LLM 1.4 (2026-11) and will be removed after the 3-month migration period. Use KV cache manager V2, the default, for supported features. V2 supports sleep with the restrictions listed in [Sleep and wakeup with V2](#sleep-and-wakeup-with-v2).
 ```
 
 TensorRT LLM ships two KV cache manager implementations. `use_kv_cache_manager_v2`
@@ -149,6 +152,60 @@ applies.
 
 For the native V2 cold-storage representation and codec extension contract, see
 [KVCacheManagerV2 Cold-Page Codec Design](../developer-guide/kv-cache-cold-page-codec.md).
+
+### Capacity Scheduling Policy with KV Cache Manager V2
+
+The V2 scheduler runs `MAX_UTILIZATION` unless
+`scheduler_config.capacity_scheduler_policy` sets `GUARANTEED_NO_EVICT`
+explicitly. The field's declared default is also `GUARANTEED_NO_EVICT`, but the
+V2 scheduler has always run that default as `MAX_UTILIZATION`. Honouring it
+would move every V2 deployment that never chose the policy to
+reservation-based admission, with fewer requests running at once, so an unset
+field keeps `MAX_UTILIZATION`.
+
+With `GUARANTEED_NO_EVICT`, a request is admitted only while every admitted
+request can still finish on the GPU: its prompt, its output up to
+`max_new_tokens`, and speculative padding. Admitted requests are then never
+suspended or preempted for pages. A request that does not fit waits. Requests
+that arrived after it wait behind it even when they would fit, so that smaller
+requests cannot starve it, whatever the `context_scheduling_policy`; requests
+that arrived before it are not held back. A request that can never fit fails
+alone, and the LLM API raises `RequestError` for it. On arrival the error names
+the blocks it needs, for example `KV_CACHE_MANAGER requires 300 KV cache blocks
+to complete the request, which exceeds its capacity of 256 blocks
+(prompt_len=..., max_new_tokens=..., beam_width=1).` A request that passed
+that check but no longer fits once CUDA graph padding caches hold part of the
+pool fails at admission with `Request <id> needs 300 KV cache blocks to
+complete (...), but at most 256 are idle beside the CUDA graph padding and
+attention DP dummy caches; ...`. Admission leaves the GPU headroom above
+`kv_cache_config.max_util_for_resume` free. Cache tiers below GPU still take
+reusable pages of finished requests. On a disaggregated generation server the
+policy supersedes the completion reservation enabled by
+`TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION` or the model's opt-in, and logs a
+warning when both apply.
+
+The V2 scheduler logs a warning and runs `MAX_UTILIZATION` instead when the
+deployment has any of the following:
+
+* `max_beam_width` above 1, or pipeline parallelism.
+* Windowed layers, including the windowed pools of mixed-precision KV and some
+  sparse attention layouts, or recurrent (Mamba) layers.
+* A separate draft KV cache or a cross-attention KV cache.
+* `enable_kv_pool_rebalance`.
+
+#### Choosing Between the Policies
+
+`GUARANTEED_NO_EVICT` trades concurrency for predictability. Every admitted
+request runs to completion without being suspended or recomputed, but each one
+holds room for its full `max_new_tokens`, so fewer requests run at once when
+outputs end well before that limit. `MAX_UTILIZATION` admits more requests and
+suspends or recomputes some of them when the pool fills.
+
+To compare the two, run both policies on the same request trace and KV cache
+budget, with an arrival rate, output caps and early stopping that match
+production. First check the startup log for a fallback to `MAX_UTILIZATION`.
+Then compare output tokens per second and p95 time to first token, alongside
+the decode batch size and the number of paused requests.
 
 ### Mixed-Precision KV Cache (Prototype)
 
@@ -377,6 +434,24 @@ only the currently validated image-routing support. See the
 for capability requirements and consumer handling.
 
 
+### DeepSeek v4.1 SWA Cache Dtype
+
+DeepSeek v4.1 CSA2 selects persistent sliding-window attention (SWA) storage from
+`KvCacheConfig.dtype`. With explicit `fp8`, each 512-dimensional SWA row contains
+512 E4M3 bytes at one process-wide power-of-two scale (unit by default;
+`TRTLLM_CSA2_SWA_FP8_AMAX` sets it) and no scale footer. With
+`fp8_ds_mla`, SWA retains the MXFP8 layout: 512 E4M3 payload bytes and 16 UE8M0
+scale bytes (one per 32 channels). Omitted / `auto` and `bfloat16` retain that
+legacy 528-byte SWA layout. The dtype also selects the default attention provider;
+see [DeepSeek-V4.1 CSA2](sparse-attention.md#deepseek-v41-csa2).
+
+This choice does not change the NVFP4 MAIN cache or INDEX layout. Attention
+compute/staging precision and MXFP8 projection quantization are independent of
+the persistent SWA encoding. Disaggregated context and generation instances must
+use matching SWA layouts; transfers do not convert between them, and a peer whose
+layout differs is rejected when it registers. With `fp8`, they must also share the
+storage scale: a peer with another `TRTLLM_CSA2_SWA_FP8_AMAX` exponent is rejected too.
+
 ### Enable Offloading to Host Memory
 
 Before a block is evicted from GPU memory, it can optionally be offloaded to host (CPU) memory. The block remains reusable until it is evicted from host memory. When an offloaded block is reused, it is first copied back into GPU memory. Offloading is controlled with property ```host_cache_size``` which specifies how much host memory (in bytes) should be allocated for offloading. The default is 0.
@@ -592,6 +667,104 @@ claims instead of after a claim wait.
 - A transfer that never completes keeps its staging buffers and chunk claims
   until the process exits.
 
+### Sleep and Wakeup with V2
+
+`SleepConfig` retains the selected V2 manager; it does not automatically fall back
+to V1. Unsupported KV sleep configurations fail explicitly. See
+[V2 compatibility](sleep-wakeup.md#v2-compatibility) and the
+[Ray failure contract](sleep-wakeup.md#python-api) before enabling KV release.
+
+V2 `CPU` or `PINNED` preservation requires a nonzero HOST or DISK cache tier below
+all GPU cache levels. A configuration with no such tier is rejected before memory
+dispatch; use KV `NONE`/`MEMSET` to discard contents instead. Configuring a cold
+tier does not reserve capacity or replace the native post-drain capacity check.
+
+Sleep places held GPU pages before reusable pages, using the same capacity plan
+as native preflight. It protects existing held cold pages while reusable pages
+compete for the remaining HOST/DISK capacity. Normal inference eviction is unchanged.
+To back up the full GPU cache in HOST, give the host tier a quota at least as large as the combined GPU cache quota
+for each KV manager on each rank, including draft managers, by setting
+`kv_cache_config.host_cache_size`; speculative decoding splits this budget between
+the target and draft managers. Automatic host sizing uses the minimum across ranks
+and may choose a smaller quota because of available host memory or pinned-memory
+limits. A smaller host tier logs a warning before release: reusable pages may then
+be dropped, and the release fails if live pages of retained internal requests do
+not fit in the configured tiers. Weights-only release and KV `NONE`/`MEMSET`
+release do not use this native host-tier backup capacity; ordinary host-tier sizing and
+sparse-attention requirements still apply.
+
+The `kv_cache` entry in `sleep_config.restore_modes` controls the native KV pool
+policy. Torch buffers have a separate backup policy, described below the table.
+
+| Mode | Sleep | Wakeup |
+| --- | --- | --- |
+| `CPU`, `PINNED` | Suspend internal requests and evict GPU pages through the configured host and optional disk tiers. Reusable pages may be dropped under capacity pressure. | Restore GPU pool capacity and resume internal requests. Reusable pages return to GPU on demand. |
+| `NONE` | Discard KV contents and reusable prefixes and release GPU and HOST pool backing. Torch buffers still use host backup, as described below. | Restore pool capacities and initialize fresh backing before the executor recreates its internal caches. User KV is not restored. |
+| `MEMSET` | Discard KV contents and reusable prefixes as for `NONE`. | Zero the restored GPU pools and materialized host pages before the executor recreates its internal caches. |
+
+Torch GPU buffers allocated during V2 manager construction are separate from the
+native KV pools. These buffers include metadata and scratch storage, such as Mamba
+in-forward staging rows when enabled. With `NONE` or `MEMSET`, these buffers use
+`CPU` preservation instead: sleep copies their contents to host memory, and wakeup
+restores them at the same GPU virtual addresses. With `CPU` or `PINNED`, they retain
+the selected runtime restore mode. These host backups are additional to the
+`kv_cache_config.host_cache_size` quota and add copy cost on each sleep/wake cycle.
+Thus, discarding native KV contents does not eliminate all host backup or copy costs.
+
+V2 uses its existing pinned host tier for both `CPU` and `PINNED`; these modes
+provide the same KV-cache policy and do not promise to retain every reusable
+prefix. Other memory tags retain their runtime restore-mode behavior. Live pages
+held by native callers cannot be dropped; an inability to place those pages in
+the configured tiers fails the sleep operation. In preservation modes, capacity
+preflight excludes GPU pages held only by the executor padding and diagnostic
+guard caches scheduled for retirement. It also counts HOST or DISK slots freed
+by those caches as available. Pages with any other holder still count.
+
+Fresh GPU backing is zeroed in every V2 mode before preserved pages are restored.
+This prevents masked attention tails and internal replay counters from reading
+uninitialized data. Other memory tags keep their selected restore-mode behavior.
+
+Sleep drains user requests and retires GPU readers before changing memory.
+The executor releases its padding and diagnostic guard caches before native pool
+release. Wakeup, or recovery from a failed release, recreates these caches through
+normal initialization before acknowledging completion. Required padding variants
+and guard reservations must all succeed; reconstruction failure keeps admission
+closed. Cache identities need not survive, but captured graphs and their stable
+storage interfaces must. Slot IDs may change; CUDA graphs consume the
+updated indices through stable metadata buffers. GPU pool virtual addresses
+remain reserved throughout sleep. Both hot and cold GPU pools release their
+physical backing and recover their capacities on wakeup. Encoded cold pages retain
+their representation when moved from GPU to host. Discard modes also release HOST
+pool backing without migrating its contents to disk; independent disk staging
+buffers are retained. HOST virtual addresses remain reserved, and HOST backing
+is restored before cache pages.
+
+The current native implementation can retain `Batch` rows, sparse arena leases,
+and graph-visible addresses. Object retention is an internal implementation
+detail, not a sleep/wake compatibility guarantee. Preserving sleep also saves
+the bounded sparse GPU arena to temporary host memory, including units not yet
+written back to host pages. This memory is
+additional to the configured cold host-tier quota and is freed after wakeup.
+Discard sleep resets arena residency instead. Wakeup restores pool and arena
+backing, resumes members, and republishes their indices before execution.
+Batch mutation and sparse fetch are not permitted while memory is released.
+
+V2 KV sleep is rejected with a cache transceiver or a KV-moving
+connector because sleep/wake does not rebuild their memory registrations. This
+connector restriction also applies to host-staged transfers until connector
+sleep/wake compatibility is qualified. Capacity-only connectors move no KV and
+do not prevent sleep. These restrictions do not affect weights-only release.
+An attached KV cache lender also prevents KV sleep because its retained leases,
+staging copies, and backend access have no sleep/wake lifecycle.
+MiniMax-M3 rejects KV sleep with sparse KV offload or optional index-V buffers.
+The index-V buffers are indexed by KV slot outside the native pools and are not
+remapped when restored pages change slots. Fused KDA MTP replay on Kimi K3 and
+GLM5-Next also rejects KV sleep; this restriction does not apply to ordinary
+KDA replay. These configurations can still release weights without releasing KV.
+Mixed V1/V2 target and draft managers reject KV sleep before draining, but allow
+weights-only release. Mixed-precision KV with `SleepConfig` remains unsupported
+until its pool restoration is qualified.
+
 ### Partial Reuse
 
 Partial reuse of a block can happen when some but not all tokens are matched. It is enabled by default. Set `enable_partial_reuse=False` to stop matching part of a cached block.
@@ -703,8 +876,10 @@ attention lifecycle with the largest window. Conversion to `BlockStored`, `Block
 `AllBlocksCleared` is centralized at iteration and reset publication boundaries, keeping
 internal lifecycle details contained and avoiding Python callbacks from native cache operations.
 
-**Multimodal payloads.** `token_ids` can contain integers and hexadecimal digest strings;
-integer-only consumers are incompatible. Each `mm_keys[i]` describes the multimodal segments
+**Multimodal and prompt-embedding payloads.** `token_ids` can contain integers and hexadecimal
+digest strings; integer-only consumers are incompatible. A digest string stands for a multimodal
+item position or, with the V2 manager, a [prompt embedding](prompt-embeds.md) position, keyed
+by that row and its placeholder id. Each `mm_keys[i]` describes the multimodal segments
 in `block_hashes[i]`, using the `hash`, `start_offset`, and optional `uuid` fields defined
 above. As in buffered V2 events, `hash` remains the item digest; `uuid` preserves the
 externally supplied identity without changing block hashes. An absent UUID is omitted

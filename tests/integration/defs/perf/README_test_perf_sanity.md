@@ -496,12 +496,12 @@ The official post-merge pipeline runs every perf-sanity stage once every N build
 
 | Cases | N |
 |-------|---|
-| Key models: DeepSeek-V4.1-Flash, Kimi-K3, MiniMax-M3, GLM-5.3-Flash and Mistral Large 4 (all modes) | 2 |
-| Every other perf-sanity case | 4 |
+| Key models: DeepSeek-V4.1-Flash, Mistral Large 4, Kimi-K3 modeling_v2, and MiniMax-M3 modeling_v2 | 2 |
+| Every other perf-sanity case (including V1 cases of MiniMax-M3, Kimi-K3, and GLM-5.3-Flash) | 4 |
 
 The cadence is encoded in the stage name: `Stage-k_of_N` runs when the parent `BUILD_NUMBER % N == k % N`. For example, `-1_of_4` runs at remainder 1, `-2_of_4` at remainder 2, and `-4_of_4` at remainder 0. Stages without this suffix are not filtered by build number.
 
-`buildStageConfigs()` accepts a name template such as `Stage-{split}_of_4`. With three actual pytest splits, it generates only `-1_of_4`, `-2_of_4`, and `-3_of_4`; the fourth slot launches no stage of that list. Shard IDs larger than N wrap modulo N, so `-3_of_2` runs with `-1_of_2`. A stage with a single split is a literal stage entry that names its slot `k`, chosen so that every build carries a similar GPU load; each DeepSeek-V4-Pro `e2e` stage takes the slot of the `gen_only_no_context` stage of the same config. A test list holds cases of one frequency: where key-model and other cases share a topology, the key-model cases are in a `_key_models` list with a `-KeyModels-` stage.
+`buildStageConfigs()` accepts a name template such as `Stage-{split}_of_4`. With three actual pytest splits, it generates only `-1_of_4`, `-2_of_4`, and `-3_of_4`; the fourth slot launches no stage of that list. Shard IDs larger than N wrap modulo N, so `-3_of_2` runs with `-1_of_2`. A stage with a single split is a literal stage entry that names its slot `k`, chosen so that every build carries a similar GPU load. A test list holds cases of one frequency: where key-model and other cases share a topology, the key-model cases are in a `_key_models` list with a `-KeyModels-` stage.
 
 Post-merge perf-sanity stages (stages whose names contain both `PerfSanity` and `Post-Merge`) run automatically only in the official post-merge pipeline. In any other pipeline, including a PR's `/bot run --post-merge`, such a stage runs only when `--stage-list` or `--extra-stage` names it. A PR's `/bot run --post-merge` still runs the pre-merge perf-sanity stages, as a plain `/bot run` does.
 
@@ -594,6 +594,10 @@ A disaggregated test runs **four srun steps** within a single multi-node SLURM j
 | Benchmark client | `BENCHMARK` | No | Runs benchmark pytest, single process |
 
 All four srun steps share the same `srunArgs` array, but `--mpi=pmix` is added **only** to the CTX/GEN worker srun commands in `slurm_launch_draft.sh` (not in srunArgs). This prevents unwanted MPI initialization in the disagg server and benchmark processes. See the MPI/PMI section in `jenkins/scripts/perf/README.md` for details.
+
+### Single-node runs
+
+A disagg config with `hardware.single_node: true` runs all of its workers on one node. `jenkins/scripts/perf/local/submit.py` then requests one node and one pytest task without `DISAGG_SERVING_TYPE`, and the test starts every role itself: each ctx and gen worker runs on its own slice of the visible GPUs (`CUDA_VISIBLE_DEVICES`), the disagg server runs alongside them, and the benchmark runs in the pytest process. A plain `pytest` run on one node takes the same path. The test is skipped when the node has fewer GPUs than the workers need. Only e2e without DWDP is supported. Configs without the flag keep the per-role SLURM launch, even when their workers would fit on one node.
 
 ## Quick Reference for AI Agents
 

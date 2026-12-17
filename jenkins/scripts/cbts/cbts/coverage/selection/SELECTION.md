@@ -286,10 +286,13 @@ Missing or untrusted coverage keeps cases running; empty stages are not re-added
 
 ## 8. Where the DB comes from
 
-Only one producer exists: the `LLM/main/L0_PostMerge` job. Selection uses only the final
+The `LLM/main/L0_PostMerge` job can contain builds from main and release branches.
+Selection accepts only builds whose `build_info.txt` records `branch=main`.
+Missing branch metadata or another branch makes a build ineligible.
+Selection uses only the final
 `cbts_pystart_report.tar.gz`, which includes single-node single-GPU and multi-GPU coverage.
 A build with only early architecture archives is skipped. The compact DB in the final report
-is validated and used directly. Each candidate describes one revision of `main`
+is validated and used directly. Each accepted candidate describes one revision of `main`
 (`artifact.COVERAGE_BRANCH`).
 
 ### 8.1 Resolution
@@ -299,15 +302,16 @@ run Tier 1                                      → Tier-2 residual paths
 GitHub compare main...<PR head>                 → PR base commit
 read helper, pin at <PR number>/<PR head>:
    read                                          → reuse its coverage build
-   absent from both locations                    → resolve the newest build below
+   absent                                        → resolve the newest build below
    refused / failed in transfer / malformed      → decline Tier 2
 when no pin:
    Jenkins REST lastBuild                        → newest build number N
    for b in N .. N-49:                            (_MAX_PROBE)
       read helper --exists, final report          → skip b when absent,
                                                     or when a read fails in transfer
-      GET build_info.txt, parse `commit=`         → sha; skip when absent
-      first final report with a known sha        → latest coverage DB
+      GET build_info.txt, check `branch=main`     → skip other or unknown branches
+      parse `commit=`                            → sha; skip when absent
+      first accepted final report with a sha     → latest coverage DB
    Python writes the build/commit pin locally
    Jenkins uploads that file                      → stable for this PR head
 compare <sha>...<PR base>                        → record topology and absolute distance
@@ -320,7 +324,7 @@ cherry-pick it onto the DB revision
 
 The pin lives under
 `LLM/main/cbts/coverage-db-pins/v1/<PR number>/<PR head>/cbts_db_pin.json`. A new PR head has no
-pin and therefore receives the freshest final report available at its first CBTS run. Repeated
+pin and therefore receives the freshest eligible main report at its first CBTS run. Repeated
 `/bot run` commands for the same head reuse that build even after newer post-merge DBs appear.
 `artifact.py --resolve-pin` owns pin lookup, schema validation, build selection, local pin
 creation, and fail-closed reasons. It reads the pin with the read helper
@@ -329,12 +333,12 @@ identity and uses Jenkins' authenticated artifact uploader when Python reports
 `pin_upload_required`. Lookup, validation,
 and first-write upload fail closed; CBTS never silently substitutes a newer build when a pin
 cannot be read or written. Preparation also verifies that the pinned build's `build_info.txt`
-still names the commit recorded in the pin, so an overwritten or corrupted build cannot silently
-change a repeated run. A pinned build without a final report declines Tier 2; it does not
+still records `branch=main` and the pinned commit. This prevents silent changes to repeated runs.
+A pinned build without a final report declines Tier 2; it does not
 switch to early archives or another build.
 
 The final report covers both CPU architectures. Early architecture archives are not selection inputs.
-For an unpinned head, builds are probed newest first and the first final report with commit
+For an unpinned head, builds are probed newest first. The first final report with main branch and commit
 metadata is the only DB considered. The selector does not substitute an older DB merely because
 it is closer to the PR base or because the selected DB conflicts with the PR diff.
 

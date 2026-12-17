@@ -3,7 +3,6 @@
 
 import copy
 import math
-import os
 from functools import partial
 from itertools import chain
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -33,8 +32,6 @@ from .modeling_multimodal_utils import (find_input_mm_embeds, fuse_input_embeds,
                                         get_multimodal_embeddings)
 from .modeling_siglip import SiglipVisionModel
 from .modeling_utils import register_auto_model
-
-DISAGG = os.getenv('TLLM_MULTIMODAL_DISAGGREGATED', '0') == '1'
 
 
 def select_best_resolution(original_size: tuple,
@@ -1045,7 +1042,7 @@ class HCXVisionForCausalLM(PreTrainedModel):
         self.model_config = model_config
         if hasattr(self, "llm"):
             return
-        if not DISAGG:
+        if not model_config.disable_mm_encoder:
             vision_model_config = copy.deepcopy(model_config)
             vision_model_type = self.model_config.pretrained_config.vision_config[
                 "model_type"]
@@ -1071,7 +1068,7 @@ class HCXVisionForCausalLM(PreTrainedModel):
         language_weights = _filter_weights(weights, "language_model.")
         self.llm.load_weights(language_weights)
 
-        if not DISAGG:
+        if not self.model_config.disable_mm_encoder:
             self.mm_encoder.load_weights(weights)
 
     @property
@@ -1106,14 +1103,13 @@ class HCXVisionForCausalLM(PreTrainedModel):
         multimodal_params = kwargs.get("multimodal_params", [])
         mm_embeds = []
         if len(multimodal_params) > 0:
-            if not DISAGG:
+            if not self.model_config.disable_mm_encoder:
                 mm_embeds = get_multimodal_embeddings(
                     encoder_forward_fn=self.mm_encoder.forward,
                     multimodal_params=multimodal_params[:num_context_requests])
             else:
                 raise NotImplementedError(
-                    "HCXVisionForCausalLM does not support disaggregated inference yet. Please unset "
-                    f"the TLLM_MULTIMODAL_DISAGGREGATED environment variable, or set it to '0'."
+                    "HCXVisionForCausalLM cannot encode media with disable_mm_encoder=True."
                 )
             mm_embeds = find_input_mm_embeds(
                 mm_embeds, multimodal_params[:num_context_requests])

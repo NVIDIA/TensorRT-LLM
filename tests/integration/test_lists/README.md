@@ -38,12 +38,12 @@ Copy the test path and command-line options, omitting `ISOLATION`,
 node ID and prevents matching if left in:
 
 ```yaml
-- accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_fp8_block_scales[latency] TIMEOUT (90) ISOLATION
+- accuracy/test_llm_api_pytorch.py::TestDeepSeekR1::test_fp8_blockscale[latency] TIMEOUT (90) ISOLATION
 - unittest/executor/test_base_worker.py ISOLATION
 ```
 
 ```text
-accuracy/test_llm_api_pytorch.py::TestQwen3_8B::test_fp8_block_scales[latency] SKIP (Known issue in this test)
+accuracy/test_llm_api_pytorch.py::TestDeepSeekR1::test_fp8_blockscale[latency] SKIP (Known issue in this test)
 unittest/executor/test_base_worker.py SKIP (Known issue in this file)
 ```
 
@@ -176,6 +176,9 @@ entries. Routine single-test additions only need the rules in
   in `agg_unit_mem_df.csv` (capped at 8 workers, defaulting unmatched entries to
   serial) and honors `LLM_TEST_PARALLEL_OVERRIDE`. Do not assume a regrouped
   entry inherits an old worker count or is safe at a smaller entry's factor.
+  In an entry with workers, tests marked `no_xdist` run in a serial phase after
+  the workers finish; mark tests that need the GPU to themselves, such as
+  checks of device-wide free memory.
 - **Check CBTS and downstream keys:** inspect the generated filtered test-db
   (stages, retained tests, split counts, and any domain rules tied to explicit
   registrations). Renaming entries can also change report, waiver, and duration

@@ -14,7 +14,7 @@
 """Resolve which post-merge CBTS touch DBs to use.
 
 Candidates are recent builds of `<ARTIFACT_BASE>` with a final coverage report.
-The newest complete build wins. A squashed PR commit must
+The newest complete build with `branch=main` wins. A squashed PR commit must
 cherry-pick cleanly for Tier 2's residual paths at that DB's revision;
 otherwise Tier 2 declines. Revision
 metadata comes from the forge compare API and needs `GITHUB_API_TOKEN`, the
@@ -56,7 +56,7 @@ FULL_TARBALL_NAME = "cbts_pystart_report.tar.gz"
 # sqlite at the tar root, and the selection JSON `prepare` drops beside it.
 DB_NAME = "cbts_touchmap.sqlite"
 META_NAME = "cbts_coverage_db.json"
-# Per-build metadata carrying `commit=<sha>`; absent on some builds.
+# Per-build metadata carrying `commit=<sha>` and `branch=<name>`; absent on some builds.
 BUILD_INFO_NAME = "build_info.txt"
 
 # Stable coverage selection per PR head. Jenkins uploads newly created pin files
@@ -76,9 +76,8 @@ _GITHUB_COMPARE = "https://api.github.com/repos/NVIDIA/TensorRT-LLM/compare"
 _JENKINS_BASE = "https://prod.blsm.nvidia.com/sw-tensorrt-top-1/job/LLM/job/main/job/L0_PostMerge"
 
 # `build_info.txt`, the coverage archives, and the pins are read with the read helper,
-# jenkins/scripts/fetch_build_artifact.sh, which looks for each file in the primary artifact
-# location (LLM_ARTIFACTS_PRIMARY) first and in the other one only when it is absent there,
-# authenticating to artifactory.nvidia.com with the ARTIFACTORY_NETRC file.
+# jenkins/scripts/fetch_build_artifact.sh, which reads each file from artifactory.nvidia.com,
+# authenticating with the ARTIFACTORY_NETRC file.
 _FETCH_BUILD_ARTIFACT = Path(__file__).resolve().parents[5] / "fetch_build_artifact.sh"
 # Exit codes of the read helper that this module acts on, by the names the helper gives them;
 # tests/unittest/scripts/test_fetch_build_artifact.py checks that they match.
@@ -104,7 +103,7 @@ class ArtifactError(Exception):
 
 
 class ArtifactAuthError(ArtifactError):
-    """The read helper exited with FETCH_REJECTED: the primary location rejected the request."""
+    """The read helper exited with FETCH_REJECTED: the location rejected the request."""
 
 
 class ArtifactTransferError(ArtifactError):
@@ -153,10 +152,10 @@ def _helper_failure(artifact_path: str, status: int) -> ArtifactError:
 
 
 def _fetch_build_artifact(artifact_path: str) -> Optional[bytes]:
-    """Content of a build artifact read with the read helper, or None when neither location has it.
+    """Content of a build artifact read with the read helper, or None when the artifact is absent.
 
     The helper's stdout is discarded, since this command's stdout carries JSON; its stderr, which
-    names the location that served the file or says why it could not, goes to the job log.
+    says that the file was served or why it could not be, goes to the job log.
 
     Raises:
         ArtifactAuthError: The helper exited with FETCH_REJECTED.
@@ -182,25 +181,21 @@ def _fetch_build_artifact(artifact_path: str) -> Optional[bytes]:
 
 
 def build_commit(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[str]:
-    """Revision a build ran, from its `build_info.txt`, or None when unavailable.
+    """Return the build revision only when `build_info.txt` identifies the coverage branch.
 
     A read that fails in transfer counts as unavailable, so `select_tarball` skips that build as it
-    skips one without the file. A rejection by the primary location still raises: every other
-    build's read would be rejected too. The helper reports a rejection by the secondary location as
-    a transfer failure, so that build is skipped.
+    skips one without the file. A rejection still raises: every other build's read would be
+    rejected too.
 
-    While artifactory.nvidia.com is down or unreachable, each read that has to go there, of the
-    pin, of this file, or of a coverage archive, fails in transfer after the helper's three
-    attempts: about 6 s when it refuses connections or answers 5xx at once, about 96 s when
-    connections time out, and about 15 min when no data arrives (curl ends an attempt after 300 s
-    below 1 byte/s). While it is the primary location (the default), every read goes there. A
-    pre-merge L0_MergeRequest run calls this command with `--resolve-pin` in its Setup Environment
-    stage, before it starts any build. `resolve_pin` reads the pin first, so the run waits for
-    that one read, and the coverage tier declines without probing a build. The probe pays for a
-    failed read once for each of the last `_MAX_PROBE` builds, whose first coverage archive
-    cannot be read, only when no pin's read comes before it or the outage starts after that read.
-    After a rollback to urm, only files that urm does not hold are read there, and the probe
-    stops at the newest complete build that urm holds.
+    While artifactory.nvidia.com is down or unreachable, each read, of the pin, of this file, or
+    of a coverage archive, fails in transfer after the helper's three attempts: about 6 s when it
+    refuses connections or answers 5xx at once, about 96 s when connections time out, and about
+    15 min when no data arrives (curl ends an attempt after 300 s below 1 byte/s). A pre-merge
+    L0_MergeRequest run calls this command with `--resolve-pin` in its Setup Environment stage,
+    before it starts any build. `resolve_pin` reads the pin first, so the run waits for that one
+    read, and the coverage tier declines without probing a build. The probe pays for a failed
+    read once for each of the last `_MAX_PROBE` builds, whose first coverage archive cannot be
+    read, only when no pin's read comes before it or the outage starts after that read.
 
     Raises:
         ArtifactError: As `_fetch_build_artifact` raises it, except `ArtifactTransferError`;
@@ -214,11 +209,18 @@ def build_commit(build: int, artifact_base: str = ARTIFACT_BASE) -> Optional[str
         return None
     if not data:
         return None
+    fields = {}
     for line in data.decode("utf-8", "replace").splitlines():
         key, _, value = line.partition("=")
-        if key.strip() == "commit" and value.strip():
-            return value.strip()
-    return None
+        fields[key.strip()] = value.strip()
+    if fields.get("branch") != COVERAGE_BRANCH:
+        print(
+            f"[artifact] build {build}: built from {fields.get('branch') or 'an unknown branch'}, "
+            f"not {COVERAGE_BRANCH}",
+            file=sys.stderr,
+        )
+        return None
+    return fields.get("commit") or None
 
 
 def _coverage_archive_path(build: int, name: str, artifact_base: str = ARTIFACT_BASE) -> str:
@@ -229,10 +231,10 @@ def _coverage_archive_path(build: int, name: str, artifact_base: str = ARTIFACT_
 def _coverage_archive_location(
     build: int, name: str, artifact_base: str = ARTIFACT_BASE
 ) -> Optional[str]:
-    """URL of one of a build's coverage archives, or None when neither location has it.
+    """URL of one of a build's coverage archives, or None when the archive is absent.
 
-    The read helper's --exists prints "<url> <sha1>" for the location that holds the archive; its
-    stderr, which names that location or says why it could not tell, goes to the job log.
+    The read helper's --exists prints "<url> <sha1>" for the archive; its stderr, which says that
+    the archive was found or why it could not tell, goes to the job log.
 
     Raises:
         ArtifactAuthError: The helper exited with FETCH_REJECTED.
@@ -280,7 +282,7 @@ def _download_coverage_archive(
 ) -> Optional[Path]:
     """Download one of a build's coverage archives into `dest_dir` with the read helper.
 
-    Returns the archive, `dest_dir/<name>`, or None when neither location has it. The helper's
+    Returns the archive, `dest_dir/<name>`, or None when the archive is absent. The helper's
     stdout is discarded and its stderr goes to the job log, as `_fetch_build_artifact` does.
 
     Raises:
@@ -342,7 +344,7 @@ def resolve_pin(
 ) -> dict:
     """Reuse a PR-head coverage pin or create the local file Jenkins must upload.
 
-    The pin is read with the read helper, and one is created only when neither location has it.
+    The pin is read with the read helper, and one is created only when the pin is absent.
     A read that fails in transfer leaves that unknown and declines; so does a pin that does not
     match this PR head or the schema.
 
@@ -635,10 +637,11 @@ def select_tarball(
     jenkins_base: str = _JENKINS_BASE,
     max_probe: int = _MAX_PROBE,
 ) -> Optional[dict]:
-    """Newest final report with measurable PR-base topology.
+    """Newest main-branch final report with measurable PR-base topology.
 
     A build is skipped when one of its coverage archives is absent, or when reading one fails in
     transfer, as it is when reading its `build_info.txt` fails.
+    Missing branch metadata or a branch other than COVERAGE_BRANCH also excludes a build.
 
     Raises:
         ArtifactError: As `_coverage_archive_location` or `build_commit` raises it, except

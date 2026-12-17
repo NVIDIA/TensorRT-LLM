@@ -25,7 +25,6 @@ from diffusers.models.embeddings import TimestepEmbedding, Timesteps
 from tqdm import tqdm
 
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
-from tensorrt_llm._torch.modules.layer_norm import LayerNorm
 from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.flux.attention import (
@@ -39,6 +38,7 @@ from tensorrt_llm._torch.visual_gen.models.flux.joint_proj import (
 from tensorrt_llm._torch.visual_gen.models.flux.pos_embed_flux import FluxPosEmbed
 from tensorrt_llm._torch.visual_gen.models.flux.transformer_flux import (
     AdaLayerNormContinuous,
+    _FluxLayerNorm,
     _remap_checkpoint_keys,
 )
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
@@ -265,8 +265,10 @@ class Flux2TransformerBlock(nn.Module):
         tp_size = config.mapping.tp_size if config and config.mapping else 1
 
         # Layer norms (TRT-LLM - without elementwise affine, modulation provides scale/shift)
-        self.norm1 = LayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
-        self.norm1_context = LayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
+        self.norm1 = _FluxLayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
+        self.norm1_context = _FluxLayerNorm(
+            hidden_size=dim, eps=eps, has_weights=False, has_bias=False
+        )
 
         # Joint attention
         self.attn = FluxJointAttention(
@@ -406,6 +408,7 @@ class Flux2SingleTransformerBlock(nn.Module):
         force_dynamic_quant: bool = False,
         config: Optional[DiffusionModelConfig] = None,
         layer_idx: int = 0,
+        module_name: Optional[str] = None,
     ):
         super().__init__()
         self.config = config
@@ -413,7 +416,7 @@ class Flux2SingleTransformerBlock(nn.Module):
         self.dim = dim
 
         # Layer norm (TRT-LLM - without elementwise affine)
-        self.norm = LayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
+        self.norm = _FluxLayerNorm(hidden_size=dim, eps=eps, has_weights=False, has_bias=False)
 
         # Parallel attention with fused QKV+MLP
         self.attn = Flux2ParallelSelfAttention(
@@ -425,7 +428,7 @@ class Flux2SingleTransformerBlock(nn.Module):
             eps=eps,
             config=config,
             layer_idx=layer_idx,
-            module_name=f"single_transformer_blocks.{layer_idx}.attn",
+            module_name=module_name or f"single_transformer_blocks.{layer_idx}.attn",
         )
 
     def forward(
@@ -668,6 +671,7 @@ class Flux2Transformer2DModel(BaseDiffusionModel):
                     force_dynamic_quant=force_dynamic_quant,
                     config=model_config,
                     layer_idx=num_layers + i,  # Continue numbering from dual-stream blocks
+                    module_name=f"single_transformer_blocks.{i}.attn",
                 )
                 for i in range(num_single_layers)
             ]

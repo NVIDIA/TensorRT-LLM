@@ -25,6 +25,7 @@ import tensorrt_llm._torch.models.multimodal_encoder_data_parallel as dp_module
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_encoder import MultimodalEncoderMixin
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+    EncoderGroup,
     MultimodalEncoderContractError,
     MultimodalModelMixin,
     _build_request_multimodal_input,
@@ -41,6 +42,7 @@ from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
     resolve_mm_encoder_output_budget,
     setup_mm_encoder_attn_metadata,
     setup_mm_encoder_cuda_graphs,
+    slice_attached_embedding,
     validate_mm_encoder_scheduling_compatibility,
 )
 from tensorrt_llm._torch.pyexecutor.llm_request import (
@@ -51,6 +53,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     make_mm_encoder_transient_cache_key,
     release_consumed_mm_items,
 )
+from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
     MultimodalItemPartition,
@@ -312,7 +315,7 @@ def test_engine_captures_encoder_graphs_with_original_token_budget(
     monkeypatch.setattr(
         model_engine, "resolve_mrope_position_deltas_cache", Mock(return_value=None)
     )
-    monkeypatch.setattr(model_engine, "is_hybrid_linear", Mock(return_value=False))
+    monkeypatch.setattr(model_engine, "declares_recurrent_state", Mock(return_value=False))
     scheduler = (
         SimpleNamespace(
             encoder_max_num_tokens=65536,
@@ -357,8 +360,8 @@ def test_engine_captures_encoder_graphs_with_original_token_budget(
 
 
 @pytest.mark.parametrize(
-    ("encoder_max_num_tokens", "max_num_tokens", "tower_budget"),
-    [(None, 4096, 4096), (1024, 4096, 1024), (None, None, 128)],
+    ("encoder_max_num_tokens", "max_num_tokens", "tower_budget", "encoder_batch_size"),
+    [(None, 4096, 4096, None), (1024, 4096, 1024, 2), (None, None, 128, None)],
     ids=["configured", "encoder_budget", "resolved"],
 )
 def test_mm_encoder_builder_sizes_the_towers_with_the_configured_token_budget(
@@ -366,11 +369,13 @@ def test_mm_encoder_builder_sizes_the_towers_with_the_configured_token_budget(
     encoder_max_num_tokens: int | None,
     max_num_tokens: int | None,
     tower_budget: int,
+    encoder_batch_size: int | None,
 ) -> None:
     """A merged item fits a prompt shorter than its patches, so the clamped budget is too small."""
     from tensorrt_llm._torch.pyexecutor.engine import model_setup
 
-    model = SimpleNamespace(model_config=SimpleNamespace())
+    model = torch.nn.Module()
+    model.model_config = SimpleNamespace(mm_encoder_only=True, extra_attrs={})
     loader = Mock()
     loader.load.return_value = (model, None)
     for name in ("init_process_setup", "configure_autotuner_nvmmh", "prepare_loaded_model"):
@@ -382,12 +387,12 @@ def test_mm_encoder_builder_sizes_the_towers_with_the_configured_token_budget(
         model_setup, "compile_model", Mock(return_value=SimpleNamespace(model=model))
     )
     monkeypatch.setattr(model_setup.MultimodalEncoderRunner, "create", Mock())
-    setup_metadata, setup_graphs = Mock(), Mock()
-    monkeypatch.setattr(model_setup, "setup_mm_encoder_attn_metadata", setup_metadata)
+    setup_graphs = Mock()
     monkeypatch.setattr(model_setup, "setup_mm_encoder_cuda_graphs", setup_graphs)
     llm_args = SimpleNamespace(
         max_num_tokens=max_num_tokens,
         encoder_max_num_tokens=encoder_max_num_tokens,
+        encoder_max_batch_size=encoder_batch_size,
         get_runtime_sizes=lambda: (1, max_num_tokens, 128, 1),
         multimodal_config=None,
         cuda_graph_config=None,
@@ -399,7 +404,8 @@ def test_mm_encoder_builder_sizes_the_towers_with_the_configured_token_budget(
     ) as built:
         assert built.max_num_tokens == 128
 
-    assert setup_metadata.call_args.args[2] == tower_budget
+    assert built.model_config.extra_attrs["encoder_max_num_tokens"] == tower_budget
+    assert built.model_config.extra_attrs["encoder_batch_size"] == (encoder_batch_size or 1)
     assert setup_graphs.call_args.kwargs["max_num_tokens"] == tower_budget
 
 
@@ -699,6 +705,42 @@ def test_item_encoder_classifies_output_count_contract_error() -> None:
         mm_item_scheduler.forward_items([request], {request.request_id: [0]})
 
 
+def test_custom_builder_validates_output_before_cache_publication() -> None:
+    def build(params):
+        return {"pixels": torch.cat([mp.multimodal_data["image"]["pixel_values"] for mp in params])}
+
+    tower = Mock(side_effect=lambda pixels: pixels[[0, 0, 1]])
+    model = MultimodalModelMixin()
+    model.mm_encoder_groups = [EncoderGroup(("image",), tower, build)]
+    model.multimodal_data_device_paths = []
+    model.model_config = SimpleNamespace(torch_dtype=torch.float32)
+    scheduler = bare_mm_item_scheduler(model)
+    scheduler.bytes_per_embedding = 4
+    requests = [make_mm_request(i, [1]) for i in (1, 2)]
+    for request in requests:
+        image = request.py_multimodal_data["image"]
+        image["pixel_values"].fill_(request.request_id)
+        image["image_sizes"] = [[1, 1]]
+        _bind_items(scheduler, request, row_bytes=4)
+    selected = {r.request_id: [0] for r in requests}
+
+    with pytest.raises(
+        MultimodalEncoderRequestError, match="returned 3 embeddings.*expects 2"
+    ) as error:
+        scheduler.forward_items(requests, selected)
+
+    assert isinstance(error.value.__cause__, MultimodalEncoderContractError)
+    assert error.value.request_ids == {1, 2}
+    assert scheduler.encoder_cache.current_bytes == 0
+    assert all(not is_multimodal_encoder_ready(r) for r in requests)
+    tower.side_effect = lambda pixels: pixels
+    scheduler.forward_items(requests, selected)
+    assert tower.call_count == 2
+    for request in requests:
+        key = request.py_mm_encoder_state.item_cache_keys[0]
+        assert scheduler.encoder_cache.get(key).item() == request.request_id
+
+
 def test_item_encoder_drains_replayed_host_functions_first() -> None:
     """The item path drains replayed host functions before it runs the encoder."""
     calls = []
@@ -936,7 +978,8 @@ def test_item_encoder_closes_window_scope_before_request_errors(
 @pytest.mark.parametrize("invalid_output", ["rows", "width", "dtype", "rank", "type"])
 def test_item_encoder_validates_all_outputs_before_commit(invalid_output: str) -> None:
     class _Model(MultimodalModelMixin):
-        embedding_dtype = torch.bfloat16
+        model_config = SimpleNamespace(torch_dtype=torch.bfloat16)
+        text_embedding_layer = torch.nn.Embedding(1, 4, dtype=torch.float32)
 
         def prepare_multimodal_encoder_inputs(
             self, _: Sequence[tuple[MultimodalParams, int]]
@@ -965,7 +1008,8 @@ def test_item_encoder_validates_all_outputs_before_commit(invalid_output: str) -
         "type": "NoneType",
     }[invalid_output]
     scheduler = bare_mm_item_scheduler(_Model())
-    scheduler.bytes_per_embedding = 8
+    scheduler.bytes_per_embedding = resolve_bytes_per_mm_encoder_embedding(scheduler.model)
+    assert scheduler.bytes_per_embedding == 8
     producers = [make_mm_request(request_id, [4]) for request_id in (1, 2, 3)]
     for request in producers:
         _bind_items(scheduler, request)
@@ -1143,6 +1187,157 @@ def test_cache_hit_only_request_omits_raw_inputs_from_llm_payload() -> None:
     assert "image" in request.py_multimodal_data
 
 
+class _FloatModel(MultimodalModelMixin):
+    embedding_dtype = torch.float32
+
+
+def _attached_request(
+    embedding: torch.Tensor | list[torch.Tensor], embed_mask_cumsum: list[int]
+) -> LlmRequest:
+    return make_llm_request(
+        1,
+        multimodal_data={
+            "multimodal_embedding": embedding,
+            "multimodal_embed_mask_cumsum": torch.tensor(embed_mask_cumsum),
+        },
+        input_tokens=list(range(len(embed_mask_cumsum))),
+    )
+
+
+@pytest.mark.parametrize("as_list", [False, True], ids=["tensor", "list"])
+@pytest.mark.parametrize(
+    ("window", "rows"),
+    [((0, 8), (0, 5)), ((0, 3), (0, 2)), ((3, 8), (2, 5)), ((3, 5), (2, 2)), ((2, 7), (1, 4))],
+    ids=["whole", "first_chunk", "reused_prefix", "text_only_chunk", "inside_both_items"],
+)
+def test_attached_embedding_is_sliced_to_the_forward_rows(
+    as_list: bool, window: tuple[int, int], rows: tuple[int, int]
+) -> None:
+    mm_item_scheduler = bare_mm_item_scheduler(_FloatModel())
+    mm_item_scheduler.bytes_per_embedding = 8
+    attachment = torch.arange(10, dtype=torch.float16).reshape(5, 2)
+    embedding = [attachment[:2], attachment[2:]] if as_list else attachment
+    # Two image-A slots, a text-only gap, then three image-B slots.
+    request = _attached_request(embedding, [0, 1, 2, 2, 2, 3, 4, 5])
+    initialize_multimodal_encoder_request(request, max_num_tokens=8)
+    runtime = MultimodalRuntimeData(
+        embed_mask_cumsum=request.py_multimodal_data["multimodal_embed_mask_cumsum"],
+        past_seen_token_num=window[0],
+        chunk_end_pos=window[1],
+    )
+
+    multimodal_data = mm_item_scheduler.build_multimodal_data_for_llm(request, runtime)
+
+    output = multimodal_data["multimodal_embedding"]
+    # A list stays per-item views for the batch to join on the device.
+    assert isinstance(output, list) is as_list
+    pieces = output if as_list else [output]
+    assert all(piece.dtype == torch.float32 for piece in pieces)
+    # Host rows are cast straight into the pinned staging for the H2D copy.
+    assert all(piece.is_pinned() is prefer_pinned() for piece in pieces if piece.numel())
+    torch.testing.assert_close(torch.cat(pieces), attachment[rows[0] : rows[1]].float())
+    assert multimodal_data["multimodal_embedding_is_chunk"]
+    # The request keeps the whole attachment for later chunks.
+    assert request.py_multimodal_data["multimodal_embedding"] is embedding
+    assert "multimodal_embedding_is_chunk" not in request.py_multimodal_data
+
+
+def test_encoder_output_stored_on_a_raw_request_is_not_sliced() -> None:
+    """Chunked prefill stores a raw request's encoder output on it; the model's
+    gather slices that itself (EVS videos recount their rows there)."""
+    request = _attached_request(torch.ones(5, 2), [0, 1, 2, 2, 2, 3, 4, 5])
+    request.py_multimodal_data["video"] = {"pixel_values_videos": torch.ones(1)}
+    runtime = MultimodalRuntimeData(
+        embed_mask_cumsum=request.py_multimodal_data["multimodal_embed_mask_cumsum"],
+        past_seen_token_num=2,
+        chunk_end_pos=7,
+    )
+
+    assert slice_attached_embedding(request.py_multimodal_data, runtime) is (
+        request.py_multimodal_data
+    )
+
+
+def test_attached_items_on_different_devices_are_attached_whole() -> None:
+    mm_item_scheduler = bare_mm_item_scheduler(_FloatModel())
+    mm_item_scheduler.bytes_per_embedding = 8
+    embedding = [torch.ones(2, 2), torch.ones(3, 2, device="meta")]
+    request = _attached_request(embedding, [0, 1, 2, 2, 2, 3, 4, 5])
+    initialize_multimodal_encoder_request(request, max_num_tokens=8)
+    runtime = MultimodalRuntimeData(
+        embed_mask_cumsum=request.py_multimodal_data["multimodal_embed_mask_cumsum"],
+        past_seen_token_num=2,
+        chunk_end_pos=7,
+    )
+
+    multimodal_data = mm_item_scheduler.build_multimodal_data_for_llm(request, runtime)
+
+    assert multimodal_data is request.py_multimodal_data
+    assert "multimodal_embedding_is_chunk" not in multimodal_data
+
+
+class _OptOutModel(_FloatModel):
+    slices_attached_embeddings = False
+
+
+@pytest.mark.parametrize(
+    "model, embedding", [(_OptOutModel(), torch.ones(5, 2)), (_FloatModel(), [0])]
+)
+def test_attachment_the_scheduler_cannot_slice_is_attached_whole(model, embedding) -> None:
+    request = _attached_request(embedding, [0, 1, 2, 2, 2, 3, 4, 5])
+    cumsum = request.py_multimodal_data["multimodal_embed_mask_cumsum"]
+    runtime = MultimodalRuntimeData(
+        embed_mask_cumsum=cumsum, past_seen_token_num=2, chunk_end_pos=7
+    )
+    built = bare_mm_item_scheduler(model).build_multimodal_data_for_llm(request, runtime)
+    assert built is request.py_multimodal_data
+
+
+def test_attached_embedding_without_row_placement_is_attached_whole() -> None:
+    mm_item_scheduler = bare_mm_item_scheduler(_FloatModel())
+    request = make_llm_request(1, multimodal_data={"multimodal_embedding": torch.ones(2, 2)})
+    initialize_multimodal_encoder_request(request, max_num_tokens=8)
+
+    assert mm_item_scheduler.build_multimodal_data_for_llm(request) is request.py_multimodal_data
+
+
+@pytest.mark.parametrize("embed_mask_cumsum", [[0, 1, 2, 2], [0, 1, 2, 3, 4, 5, 6]])
+def test_attached_embedding_rows_must_fill_prompt_embedding_slots(
+    embed_mask_cumsum: list[int],
+) -> None:
+    request = _attached_request(torch.ones(5, 2), embed_mask_cumsum)
+    with pytest.raises(ValueError, match="have 5 rows but the prompt has"):
+        initialize_multimodal_encoder_request(request, max_num_tokens=8)
+
+
+def test_child_sequences_share_the_attached_embedding() -> None:
+    sampling_config = tensorrt_llm.bindings.SamplingConfig()
+    sampling_config.num_return_sequences = 2
+    attachment = [torch.ones(2, 2), torch.zeros(3, 2)]
+    parent = LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[0, 1, 2],
+        sampling_config=sampling_config,
+        is_streaming=False,
+        py_multimodal_data={
+            "multimodal_embedding": attachment,
+            "multimodal_embed_mask_cumsum": torch.tensor([0, 1, 2]),
+        },
+    )
+
+    parent.create_child_request(2)
+
+    child_data = parent.child_requests[0].py_multimodal_data
+    assert child_data is not parent.py_multimodal_data
+    assert child_data["multimodal_embedding"] is not attachment
+    assert all(a is b for a, b in zip(child_data["multimodal_embedding"], attachment))
+    assert (
+        child_data["multimodal_embed_mask_cumsum"]
+        is not parent.py_multimodal_data["multimodal_embed_mask_cumsum"]
+    )
+
+
 class MultimodalSetupTestCase(unittest.TestCase):
     def test_build_request_multimodal_input_skips_when_cache_disabled(self) -> None:
         request = LlmRequest(
@@ -1241,6 +1436,11 @@ def test_empty_rank_participates_in_collective_encoder_step(collective):
         # The embedding weight gives the scope a CUDA tensor.
         (scope_inputs,) = scopes
         assert any(value is model.text_embedding_layer.weight for value in scope_inputs)
+
+        model.model_config = ModelConfig()
+        model.model_config.extra_attrs.update(encoder_max_num_tokens=24, encoder_batch_size=2)
+        scheduler.forward_items([], {})
+        model._forward_multimodal_encoder_items.assert_called_with([], max_tokens=24, max_items=2)
     model._forward_multimodal_encoder_items.reset_mock()
     model.peer_has_inputs = 0
     scheduler.forward_items([], {})
@@ -1290,6 +1490,8 @@ def test_item_encoder_transfers_only_its_assigned_pixels(
             self.text_embedding = torch.nn.Embedding(1, self.embedding_dim)
             self.residuals: list[MultimodalParams] = []
             self._encoder_forward_context = self._time_encoder
+            self.mm_encoder_groups = [EncoderGroup(("image",), self.encode_pixels)]
+            self.batches: list[list[float]] = []
 
         @property
         def text_embedding_layer(self) -> torch.nn.Embedding:
@@ -1315,11 +1517,10 @@ def test_item_encoder_transfers_only_its_assigned_pixels(
             self.residuals.append(residual)
             return residual
 
-        def encode_multimodal_inputs(self, params: Sequence[MultimodalParams]) -> torch.Tensor:
+        def encode_pixels(self, pixel_values: torch.Tensor) -> torch.Tensor:
             assert active_rank.inside_encoder
-            return torch.cat(
-                [param.multimodal_data["image"]["pixel_values"][:, :2] for param in params]
-            )
+            self.batches.append(pixel_values[:, 0].tolist())
+            return pixel_values[:, :2]
 
         @contextmanager
         def _time_encoder(self) -> Iterator[None]:
@@ -1383,16 +1584,29 @@ def test_item_encoder_transfers_only_its_assigned_pixels(
             requests.append(request)
             scheduled[request_id] = list(range(len(costs)))
 
+        params = [request.py_multimodal_params for request in requests]
+        reads = model.config_reads
+        with model._time_encoder():
+            reference = model.encode_multimodal_inputs(params)
+        encoder_reads = model.config_reads - reads
+        assert model.batches == [[10, 20, 21, 22]]
+        model.batches.clear()
+
         reads = model.config_reads
         scheduler.forward_items(requests, scheduled)
         if encoder_dp_size is None:
-            assert model.config_reads == reads
-        for request in requests:
+            # Only the grouped encoder itself reads the model config for its limits.
+            assert model.config_reads - reads == encoder_reads
+        expected_batch = [[10, 20], [21, 22]][rank] if encoder_dp_size == 2 else [10, 20, 21, 22]
+        assert model.batches == [expected_batch]
+        for request, embeddings in zip(requests, reference.split([1, 3]), strict=True):
             state = request.py_mm_encoder_state
             assert all(state.item_ready)
             expected = request.py_multimodal_data["image"]["pixel_values"][:, :2]
             outputs = torch.cat([scheduler.encoder_cache.get(key) for key in state.item_cache_keys])
-            torch.testing.assert_close(outputs, expected)
+            assert torch.equal(outputs, expected)
+            assert torch.equal(outputs, embeddings)
+        assert torch.equal(model._run_multimodal_encoder(params), reference)
         return model
 
     with ThreadPoolExecutor(2) as ranks:
@@ -1529,11 +1743,16 @@ class _ModalityTpModel(MultimodalModelMixin):
     supports_mm_encoder_data_parallel = True
     embedding_dtype = torch.float32
 
-    def __init__(self, rank: int, group: _ThreadTpGroup, fail_after_image=None) -> None:
+    def __init__(
+        self, rank: int, group: _ThreadTpGroup, fail_after_image=None, *, dp_size: int = 1
+    ) -> None:
+        world_size = len(group.slots)
         self.model_config = ModelConfig(
-            mapping=Mapping(world_size=2, rank=rank, tp_size=2, enable_attention_dp=True),
+            mapping=Mapping(
+                world_size=world_size, rank=rank, tp_size=world_size, enable_attention_dp=True
+            ),
             multimodal_config=MultimodalConfig(
-                encoder_data_parallel_size=1, encoder_cache_max_bytes=0
+                encoder_data_parallel_size=dp_size, encoder_cache_max_bytes=0
             ),
         )
         make_multimodal_encoder_model_config(self.model_config)
@@ -1564,14 +1783,104 @@ class _ModalityTpModel(MultimodalModelMixin):
         )
 
 
-def _modality_input(modality: str, value: float) -> list[tuple[MultimodalParams, list[int], str]]:
+class _GroupedTpModel(_ModalityTpModel):
+    embedding_dim = 2
+    text_embedding_layer = torch.nn.Embedding(1, 2)
+    encode_multimodal_inputs = MultimodalModelMixin.encode_multimodal_inputs
+
+
+def _modality_input(
+    modality: str, value: float, width: int = 2
+) -> list[tuple[MultimodalParams, list[int], str]]:
     data = {
-        modality: {"pixel_values": torch.full((1, 2), value)},
+        modality: {"pixel_values": torch.full((1, width), value)},
         MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
-            [(modality, 0)], encoder_token_lengths=[4], output_embedding_lengths=[1]
+            [(modality, 0)],
+            encoder_token_lengths=[4],
+            output_embedding_lengths=[1],
+            input_partitions={modality: {"pixel_values": MultimodalItemPartition.batched()}},
         ),
     }
     return [(MultimodalParams(multimodal_data=data), [1], modality)]
+
+
+def test_shared_encoder_tp_batches_image_and_video_from_different_owners() -> None:
+    group = _ThreadTpGroup(2)
+    inputs = [_modality_input("video", 100.0), _modality_input("image", 200.0)]
+
+    def build(params: list[MultimodalParams]) -> dict[str, torch.Tensor]:
+        # The tower takes images before videos, opposite to the owners' order.
+        pixels = [
+            param.multimodal_data[modality]["pixel_values"]
+            for modality in ("image", "video")
+            for param in params
+            if modality in param.multimodal_data
+        ]
+        return {"pixels": torch.cat(pixels)}
+
+    def run(rank: int) -> list[torch.Tensor]:
+        model = _GroupedTpModel(rank, group)
+
+        def encode(pixels: torch.Tensor) -> torch.Tensor:
+            assert group.allgather(rank, pixels[:, 0].tolist()) == [[200, 100], [200, 100]]
+            return pixels
+
+        tower = Mock(side_effect=encode)
+        model.mm_encoder_groups = [EncoderGroup(("image", "video"), tower, build)]
+        output = model._forward_multimodal_encoder_items(inputs[rank], max_tokens=8, max_items=2)
+        tower.assert_called_once()
+        return output
+
+    with patch.object(dp_module, "Distributed", group), ThreadPoolExecutor(2) as ranks:
+        outputs = list(ranks.map(run, range(2)))
+    torch.testing.assert_close(outputs, [[torch.full((1, 2), value)] for value in (100.0, 200.0)])
+
+
+@pytest.mark.parametrize("dp_size", [1, 2], ids=["shared_tp", "hybrid_dp_tp"])
+def test_shared_encoder_tp_shares_failure_before_next_image_shape(dp_size: int) -> None:
+    world = _ThreadTpGroup(2 * dp_size)
+    replicas = [world] if dp_size == 1 else [_ThreadTpGroup(2) for _ in range(dp_size)]
+    images = _modality_input("image", 100.0)
+    if dp_size == 2:
+        # Equal costs place the middle image on the other replica, which has one call.
+        images += _modality_input("image", 200.0)
+    images += _modality_input("image", 300.0, width=3)
+
+    def communicator(mapping: Mapping):
+        group = world if mapping.tp_size == len(world.slots) else replicas[mapping.pp_rank]
+
+        def gather(value, **_):
+            return group.allgather(mapping.tp_rank, value)
+
+        return SimpleNamespace(tp_allgather=gather, tp_allgather_int64=gather)
+
+    def run(rank: int) -> str:
+        model = _GroupedTpModel(rank, world, dp_size=dp_size)
+
+        def encode(pixel_values: torch.Tensor) -> torch.Tensor:
+            width = pixel_values.shape[1]
+            peers = replicas[rank // 2].allgather(rank % 2, ("encoder TP", width))
+            if any(peer != peers[0] for peer in peers):
+                raise _MismatchedCollective
+            if rank == 0:
+                raise RuntimeError("rank 0 failed after the first image forward")
+            return pixel_values
+
+        tower = Mock(side_effect=encode)
+        model.mm_encoder_groups = [EncoderGroup(("image",), tower)]
+        with pytest.raises(EncoderDpError, match="Multimodal encoder failed") as error:
+            model._forward_multimodal_encoder_items(
+                images if rank == 0 else [], max_tokens=12, max_items=3
+            )
+        tower.assert_called_once()
+        return str(error.value)
+
+    with (
+        patch.object(dp_module.Distributed, "get", communicator),
+        ThreadPoolExecutor(2 * dp_size) as ranks,
+    ):
+        errors = list(ranks.map(run, range(2 * dp_size)))
+    assert len(set(errors)) == 1
 
 
 @pytest.mark.parametrize("failure", ["system_error", "request_error"])

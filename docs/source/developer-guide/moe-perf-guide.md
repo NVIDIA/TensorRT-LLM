@@ -107,7 +107,7 @@ Default selection (`AUTO`)
 ├─ TRTLLM_FORCE_COMM_METHOD set              → that method
 │     (forced: no fallback if it fails to initialize)
 │
-└─ else, try in order — keep the first that initializes on this platform
+└─ else, try in order — keep the first supported strategy
        │
        ├─ NVLINK_ONE_SIDED     needs MNNVL, and moe_ep_size == world_size
        │
@@ -115,12 +115,14 @@ Default selection (`AUTO`)
        │     (candidates below are skipped when not divisible)
        │
        ├─ NVLINK_TWO_SIDED     needs MNNVL
-       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations
+       ├─ NCCL_EP              needs NCCL-EP 0.2+, BF16 activations, NCCL Device API and GIN between LSA teams
        ├─ DEEPEP               needs BF16 activations
        ├─ DEEPEPLOWLATENCY     needs BF16 activations, top_k <= 16
        │
        └─ ALLGATHER            final fallback
 ```
+
+NCCL EP requires NCCL Device API support and, across multiple load/store-accessible (LSA) teams (NVLink load/store domains), GPU-Initiated Networking (GIN). Unsupported capabilities skip NCCL EP and log the reason at INFO as `NCCL EP disabled: ...`. A communicator initialization or capability-query error aborts AUTO selection; set `TRTLLM_FORCE_COMM_METHOD` to another method to skip NCCL EP. Capability selection assumes uniform NCCL configuration and platform capabilities across EP ranks.
 
 To override the default, set `TRTLLM_FORCE_COMM_METHOD` on every rank:
 
@@ -131,6 +133,27 @@ TRTLLM_FORCE_COMM_METHOD=DEEPEPLOWLATENCY \
 ```
 
 The value must be one of the strategy names in the table above.
+
+##### Opt-in prefill ReduceScatter tuning
+
+The MPI-based NCCL ReduceScatter operators can use a separate communicator with a minimum of 64 CTAs for equal-split BF16 outputs from 2 to 16 MiB on SM103 groups of exactly eight ranks with NVLS disabled. Selection depends on dtype and output size, not the prefill/decode phase: in-window decode messages can use it, and out-of-window prefill messages do not. This tuning is disabled by default. To enable it, set these variables consistently on every rank before starting the workers:
+
+```bash
+export TRTLLM_ENABLE_PREFILL_REDUCESCATTER=1
+export NCCL_LAUNCH_ORDER_IMPLICIT=1
+```
+
+Only the value `1` enables `TRTLLM_ENABLE_PREFILL_REDUCESCATTER`; leaving it unset or setting it to `0` keeps the base communicator without the extra allocation or eligibility vote. The vote also requires implicit launch ordering (`NCCL_LAUNCH_ORDER_IMPLICIT=1`) and NCCL NVLS off on every rank. TRT-LLM sets `NCCL_NVLS_ENABLE=0` when the variable is unset and its NVLS fabric probe fails; otherwise, NVLS must already be off for another reason.
+
+Where TRT-LLM leaves NCCL NVLS on, for example on IMEX-provisioned GB300 NVL72, do not set `NCCL_NVLS_ENABLE=0` just to enable this tuning. It turns NVLS off for every NCCL collective in the process, and that configuration has not been measured against the NVLS-on default. The vote reads the environment, not NCCL's active transport state; if another component initializes NCCL first, do not infer that NVLS is off from TRT-LLM's later environment update.
+
+`NCCL_LAUNCH_ORDER_IMPLICIT=1` orders launches across communicators, including the AllGather and ReduceScatter operations that chunked MoE schedules on different streams. It affects every NCCL user in the process, not just this operator. Unless every rank logs `ReduceScatter tuning enabled` (an INFO line, normally during warmup; set `TLLM_LOG_LEVEL=INFO` if your log level hides it), unset both variables in the recipe, because implicit ordering otherwise adds process-wide launch ordering without enabling the tuning. Benchmark the representative workload before opting in.
+
+The tuned communicator is created at the first eager ReduceScatter of each eligible group, regardless of that message's dtype or size, and stays allocated when later messages bypass it. KV-cache sizing accounts for it only when that allocation occurs in the KV-cache estimation run. If estimation is skipped (`TRTLLM_SKIP_KV_CACHE_ESTIMATION=1`, or the startup log says KV-cache estimation is disabled), it instead consumes memory left free after the KV cache is sized. Leave room in whichever limit controls the cache (`free_gpu_memory_fraction`, `max_tokens`, or `max_gpu_total_bytes`); there is no separate serve/API warm-up step before final sizing. Compare the memory monitor's `NCCL communicators` item with the option off and on (`TLLM_MEM_MONITOR=1`), using `TLLM_MEM_MONITOR_INTERVAL` for later reports if the first eager ReduceScatter happens after startup.
+
+`NCCL_MIN_CTAS` and the deprecated `NCCL_MIN_NCHANNELS` override communicator-level CTA hints. With either set, this option cannot establish a higher channel floor than the base communicator and can add memory without that benefit. Avoid the extra communicator in that configuration. Reported latency and memory measurements use a single eight-B300 node with NVLS disabled; they do not establish results for NVLS-enabled, larger, or multi-node groups.
+
+Runtime eligibility is limited to NCCL versions greater than or equal to 2.31.0 and less than 2.32.7. The upper bound is the first unverified release, not a release known to fix the upstream regression. Ragged reductions, other dtypes, outputs outside the size window, and groups that fail eligibility retain the base path. The setting is ignored when MPI is disabled (`TLLM_DISABLE_MPI=1`, including the Ray executor), where the frontend uses process-group operators instead.
 
 ##### `NVLINK_ONE_SIDED`: how arrival is detected
 
@@ -163,7 +186,7 @@ TensorRT-LLM provides many MoE implementations, differing in supported quantizat
 |---|---|---|
 | `CUTLASS` | SM80+ | unquantized, FP8 QDQ, FP8 block-scale, NVFP4, W4A16_NVFP4, W4A8_AWQ, W8A16, MXFP4, MXFP8 |
 | `TRTLLM` | SM100 / SM103 / SM107 | NVFP4, FP8 block-scale, W4A8_NVFP4_FP8 (SM100 / SM103), W4A16_MXFP4, W4A8_MXFP4_FP8, W4A8_MXFP4_MXFP8, BF16 |
-| `CUTEDSL` | SM100 / SM103 / SM107, SM120 / SM121 (CUTLASS prefill / FlashInfer decode) | NVFP4, BF16 (SM107), W4A16_NVFP4 (SM120 / SM121) |
+| `CUTEDSL` | SM100 / SM103 / SM107, SM120 / SM121 (CUTLASS prefill / FlashInfer decode) | NVFP4, BF16 (SM107), MXFP8 (SM100 / SM103 / SM107; fused FC1 + FC2, `hidden_size % 512 == 0`, no EPLB), W4A16_NVFP4 (SM120 / SM121) |
 | `CUTEDSL_FC12` | SM107 | NVFP4 |
 | `DEEPGEMM` | SM100 / SM103 / SM107 | FP8 block-scale |
 | `DENSEGEMM` | SM100 / SM103 | NVFP4 |
@@ -250,7 +273,7 @@ Every implementation a tactic can pin, generated from the implementation registr
 | `trtllm.cutedsl.grouped_gemm.nvfp4` | `cutedsl.grouped_gemm.nvfp4` | `CUTEDSL` | 5 | CuTe DSL NVFP4 grouped GEMM: gather + FC1 + fused activation, then FC2 + finalize; SM100/SM103/SM107. |
 | `trtllm.cutedsl.grouped_gemm.nvfp4_plus` | `nvfp4_plus` | `CUTEDSL` | 6 | CuTe DSL NVFP4_PLUS (E2M1 with UE5M3 scales per 32 values) grouped GEMM: gather + FC1 + fused SwiGLU, then FC2 + finalize; SM107. |
 | `trtllm.cutedsl.grouped_gemm.none` | `cutedsl.none` | `CUTEDSL` | 7 | CuTe DSL BF16 grouped GEMM on Rubin (SM107): gather + FC1 + fused SwiGLU, then FC2 + fused finalize. |
-| `trtllm.cutedsl.fused_fc12.mxfp8` | `cutedsl.mxfp8` | `CUTEDSL` | 9 | Rubin (SM107) MXFP8 fused FC1 + SwiGLU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
+| `trtllm.cutedsl.fused_fc12.mxfp8` | `cutedsl.mxfp8` | `CUTEDSL` | 9 | Rubin (SM107) / Blackwell (SM100/SM103) MXFP8 fused FC1 + SwiGLU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
 | `trtllm.cutedsl.fused_fc12.nvfp4` | `fused_fc12.nvfp4` | `CUTEDSL_FC12` | 8 | Rubin (SM107) NVFP4 fused FC1 + SwiGLU/SiTU + FC2 + finalize persistent CuTe DSL grouped GEMM. |
 | `deepgemm.cuda.grouped_gemm.fp8_block_scales` | `deepgemm.grouped_gemm` | `DEEPGEMM` | 17 | DeepGEMM masked grouped GEMM over FP8 block scales, SM100/SM103/SM107. |
 | `trtllm.cutedsl.dense_gemm.nvfp4` | `dense_gemm` | `DENSEGEMM` | 18 | CuTe DSL dense GEMM with fused SwiGLU over NVFP4, SM100/SM103 min-latency. |
@@ -618,9 +641,9 @@ Every server of a DWDP group must set the same `enable_dense`: setup compares it
 
 ### MoE Perf Dashboard
 
-The **MoE Perf Dashboard** publishes MoE performance of typical workloads on key models. The recommended configuration in this guide is summarized from these sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
+The **MoE Perf Dashboard** publishes the latest sweep results for typical workloads on key models. The backend recommendations in this guide are based on the `1.4.0rc3` sweeps. Browse it at [MoE Perf Dashboard](./moe-perf-dashboard.md).
 
-Covered Models with MoE Configuration:
+MoE configurations used for the `1.4.0rc3` backend recommendations
 
 | Model | `num_experts` | `top_k` | `hidden_size` | `intermediate_size` |
 |---|---|---|---|---|
