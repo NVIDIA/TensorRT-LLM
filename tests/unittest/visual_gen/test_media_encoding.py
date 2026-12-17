@@ -337,14 +337,21 @@ def test_ffmpeg_encoder_passes_the_preset_variable_to_an_mp4(tmp_path, monkeypat
     assert _preset_and_crf(_encoded_command(tmp_path)) == ("veryfast", "23")
 
 
-def test_an_ffmpeg_avi_keeps_medium_and_crf_23(tmp_path, monkeypatch):
+def test_an_ffmpeg_avi_uses_the_server_preset_and_crf_23(tmp_path, monkeypatch):
+    # A save's own settings are for MP4; the AVI takes the server's preset, as before them.
     monkeypatch.setenv(_PRESET_ENV, "veryfast")
     token = encoding._x264_settings.set(encoding.X264Settings(preset="slow", crf=18))
     try:
         cmd = _encoded_command(tmp_path, "out.avi")
     finally:
         encoding._x264_settings.reset(token)
-    assert _preset_and_crf(cmd) == ("medium", "23")
+    assert _preset_and_crf(cmd) == ("veryfast", "23")
+
+
+def test_an_ffmpeg_avi_refuses_a_bad_server_preset(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "turbo")
+    with pytest.raises(ValueError, match="TRTLLM_VIDEO_ENCODING_X264_PRESET"):
+        _encoded_command(tmp_path, "out.avi")
 
 
 def test_ffmpeg_encoder_passes_the_saves_preset_and_crf(tmp_path, monkeypatch):

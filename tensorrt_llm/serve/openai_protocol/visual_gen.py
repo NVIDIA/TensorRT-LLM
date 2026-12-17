@@ -429,11 +429,12 @@ class VideoJob(OpenAIBaseModel):
         exclude=True,
         description="Server-side saved path (internal; excluded from the wire)."
     )
-    output_paths: Optional[List[str]] = Field(
-        default=None,
+    output_paths: List[str] = Field(
+        default_factory=list,
         exclude=True,
         description=
-        "Server-side paths for n>1 (internal; excluded from the wire).")
+        ("Server-side paths of the files the job wrote (internal; excluded from the wire). "
+         "A delete removes these files and no other."))
     # exclude=True internal timings, never on the wire (status/list
     # model_dump() stays status-only). ``request_started`` carries the
     # steady-clock ``server_arrival_time``; the background task computes

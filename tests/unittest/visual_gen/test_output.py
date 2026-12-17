@@ -1097,14 +1097,18 @@ def _saved_x264_per_file(output, path, **save_kwargs):
 @pytest.mark.parametrize(
     ("names", "save_kwargs", "expected"),
     [
-        ("out.avi", {"format": "avi", "x264_crf": 18}, [("medium", "23")]),
-        ("out.avi", {"format": "mp4"}, [("medium", "23")]),
-        ("out.avi", {"x264_crf": 18}, [("medium", "23")]),
-        (["a.avi", "b.mp4"], {"x264_crf": 18}, [("medium", "23"), ("ultrafast", "18")]),
+        ("out.avi", {"format": "avi", "x264_crf": 18}, [("ultrafast", "23")]),
+        ("out.avi", {"format": "mp4"}, [("ultrafast", "23")]),
+        ("out.avi", {"x264_crf": 18}, [("ultrafast", "23")]),
+        (
+            ["a.avi", "b.mp4"],
+            {"x264_preset": "veryslow", "x264_crf": 18},
+            [("ultrafast", "23"), ("veryslow", "18")],
+        ),
     ],
     ids=["explicit-avi", "mp4-format-avi-path", "inferred-avi", "mixed-batch"],
 )
-def test_mp4_settings_leave_avi_on_the_ffmpeg_defaults(
+def test_mp4_settings_leave_avi_on_the_server_preset_and_crf_23(
     tmp_path, monkeypatch, names, save_kwargs, expected
 ):
     monkeypatch.setenv(_PRESET_ENV, "ultrafast")
@@ -1190,9 +1194,22 @@ def test_saves_that_write_no_mp4_ignore_the_mp4_settings(tmp_path, name):
     assert Path(saved).exists()
 
 
-def test_an_avi_save_ignores_the_mp4_settings(tmp_path):
+def test_an_avi_save_refuses_an_invalid_mp4_setting(tmp_path):
     output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
-    assert _saved_x264_per_file(output, tmp_path / "out.avi", x264_crf=99) == [("medium", "23")]
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match="x264_crf=99"),
+    ):
+        output.save(tmp_path / "out.avi", x264_crf=99)
+    get_encoder.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_avi_save_ignores_valid_mp4_settings(tmp_path, monkeypatch):
+    monkeypatch.delenv(_PRESET_ENV, raising=False)
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    saved = _saved_x264_per_file(output, tmp_path / "out.avi", x264_preset="veryslow", x264_crf=18)
+    assert saved == [("medium", "23")]
 
 
 @pytest.mark.parametrize(

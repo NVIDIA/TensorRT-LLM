@@ -84,6 +84,7 @@ from tensorrt_llm.llmapi.reasoning_parser import (
     ReasoningParserFactory, detect_auto_reasoning_parser)
 from tensorrt_llm.logger import logger, severity_map
 from tensorrt_llm.mapping import CpType
+from tensorrt_llm.media.encoding import _x264_preset
 from tensorrt_llm.serve import OpenAIDisaggServer, OpenAIServer, envs
 from tensorrt_llm.serve._frontend_processes import (
     _frontend_affinity_sockets, _init_multi_frontend_mode,
@@ -1231,8 +1232,9 @@ def launch_visual_gen_server(
         media_load_workers: Size of the pool that reads uploads and
             ``format='path'`` references.
     """
-    # Refuse a misconfigured path-response switch before the model loads.
+    # Refuse a misconfigured path-response switch or MP4 preset before the model loads.
     check_path_response_policy()
+    _x264_preset()
 
     # Only global rank 0 serves HTTP; in external multi-rank launch ranks > 0
     # must become workers before binding, else every rank on a multi-GPU node

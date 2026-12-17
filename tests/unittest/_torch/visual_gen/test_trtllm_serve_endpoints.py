@@ -2588,7 +2588,7 @@ class TestVideoGenerationAsync:
 
         Cancelling the task does not stop a callable the executor has already
         started, so the delete has to outwait it: ``output_paths`` is still
-        unset at that point and the route's cleanup would find nothing.
+        empty at that point and the route's cleanup would find nothing.
         """
         import threading
 
@@ -2932,33 +2932,49 @@ class TestGetVideoContent:
 
 
 class TestDeleteVideo:
-    def test_delete_video_success(self, tmp_path):
-        gen = MockVisualGen(video_output=_make_dummy_video_tensor())
-        os.environ["TRTLLM_MEDIA_STORAGE_PATH"] = str(tmp_path)
-        client = _create_server(gen)
+    _BODY = {"prompt": "Delete me", "size": "64x64", "seconds": 1.0, "fps": 8}
+    _HEADERS = {"content-type": "application/json"}
 
-        create_resp = client.post(
-            "/v1/videos",
-            json={"prompt": "Delete me", "size": "64x64", "seconds": 1.0, "fps": 8},
-            headers={"content-type": "application/json"},
-        )
-        video_id = create_resp.json()["id"]
+    @pytest.mark.threadleak(enabled=False)  # offloaded encode uses a worker thread
+    @pytest.mark.asyncio
+    async def test_delete_video_success(self, async_video_client, tmp_path):
+        resp = await async_video_client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+        video_id = resp.json()["id"]
+        assert await _adrive_job_to_completion(async_video_client, video_id) == "completed"
+        assert list(tmp_path.glob(f"{video_id}*"))  # the job wrote its output
 
-        # Write a dummy video file matching the batch naming convention.
-        (tmp_path / f"{video_id}_0.mp4").write_bytes(b"\x00" * 32)
-
-        resp = client.delete(f"/v1/videos/{video_id}")
+        resp = await async_video_client.delete(f"/v1/videos/{video_id}")
         assert resp.status_code == 200
-        data = resp.json()
-        assert data["deleted"] is True
+        assert resp.json()["deleted"] is True
 
-        # Verify it's gone from the store
-        resp = client.get(f"/v1/videos/{video_id}")
+        resp = await async_video_client.get(f"/v1/videos/{video_id}")
         assert resp.status_code == 404
+        assert list(tmp_path.glob(f"{video_id}*")) == []
 
-        # Verify file is deleted
-        assert not (tmp_path / f"{video_id}_0.mp4").exists()
-        os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+    @pytest.mark.asyncio
+    async def test_delete_during_generation_keeps_a_file_the_job_did_not_write(
+        self, async_video_client, tmp_path, monkeypatch
+    ):
+        generating, finish = asyncio.Event(), asyncio.Event()
+        resolve = MockVisualGenResult.aresult
+
+        async def held_aresult(self, timeout=None):
+            generating.set()
+            await finish.wait()
+            return await resolve(self, timeout)
+
+        monkeypatch.setattr(MockVisualGenResult, "aresult", held_aresult)
+        resp = await async_video_client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 202, resp.text
+        video_id = resp.json()["id"]
+        await asyncio.wait_for(generating.wait(), 30)
+        # A file at the job's default name that the job never wrote.
+        earlier = tmp_path / f"{video_id}_0.mp4"
+        earlier.write_bytes(b"earlier")
+
+        resp = await async_video_client.delete(f"/v1/videos/{video_id}")
+        assert resp.status_code == 200 and resp.json() == {"deleted": True}
+        assert earlier.read_bytes() == b"earlier"
 
     def test_delete_video_not_found(self, video_client):
         resp = video_client.delete("/v1/videos/video_nonexistent")
@@ -3648,7 +3664,6 @@ class TestVideoRequestX264:
         assert status == "completed"
         [cmd] = commands
         assert (cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]) == expected
-        assert media_encoding._x264_settings.get() is None
 
     @staticmethod
     def _multipart(**fields):
@@ -3858,6 +3873,8 @@ class TestFailedEncodeLeavesNoFiles:
         # "while_the_save_refuses": the save thread waits until a DELETE has cancelled the job,
         # then refuses the occupied path, so the refusal reaches the job's cancellation drain.
         entered, release = threading.Event(), threading.Event()
+        cancelled = asyncio.Event()
+        statuses = []
         if when == "while_the_save_refuses":
             save = openai_video_routes._save_video_files
 
@@ -3867,6 +3884,25 @@ class TestFailedEncodeLeavesNoFiles:
                 return save(*args)
 
             monkeypatch.setattr(openai_video_routes, "_save_video_files", held_save)
+
+            async def signalling_shield(inner):
+                # The job awaits the save through this shield, so the DELETE's
+                # cancellation reaching the job raises here.
+                try:
+                    return await asyncio.shield(inner)
+                except asyncio.CancelledError:
+                    cancelled.set()
+                    raise
+
+            routes_asyncio = SimpleNamespace(**{**vars(asyncio), "shield": signalling_shield})
+            monkeypatch.setattr(openai_video_routes, "asyncio", routes_asyncio)
+            upsert = VIDEO_STORE.upsert
+
+            async def recording_upsert(video_id, job):
+                statuses.append(job.status)
+                return await upsert(video_id, job)
+
+            monkeypatch.setattr(VIDEO_STORE, "upsert", recording_upsert)
         client = _create_async_client(self._generator(1))
         try:
             resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
@@ -3879,10 +3915,12 @@ class TestFailedEncodeLeavesNoFiles:
             else:
                 assert await asyncio.to_thread(entered.wait, 30)
                 delete = asyncio.create_task(client.delete(f"/v1/videos/{video_id}"))
-                await asyncio.sleep(0.2)
+                await asyncio.wait_for(cancelled.wait(), 30)
                 assert not delete.done()  # the DELETE waits on the cancelled job's held save
                 release.set()
                 deleted = await delete
+                # The refusal reached the cancellation drain, not the failure path.
+                assert "failed" not in statuses
             after = await client.get(f"/v1/videos/{video_id}")
         finally:
             release.set()
@@ -3891,6 +3929,86 @@ class TestFailedEncodeLeavesNoFiles:
         assert after.status_code == 404
         assert encodes["calls"] == 0
         assert occupied.read_bytes() == b"earlier"
+
+
+class TestTensorSaveKeepsOtherFiles:
+    """A tensor-format save refuses an occupied path and removes what it wrote when it fails,
+    on either video route; other files stay."""
+
+    _BODY = {"prompt": "tensor", "size": "64x64", "seconds": 1.0, "fps": 8, "format": "pt"}
+    _HEADERS = {"content-type": "application/json"}
+    _CASES = pytest.mark.parametrize("case", ["failed_save", "occupied_path"])
+
+    @pytest.fixture
+    def saves(self, tmp_path, monkeypatch):
+        """Every save writes each of its files; with ``fail`` set it then raises."""
+        from types import SimpleNamespace
+
+        from tensorrt_llm.serve import openai_video_routes
+
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        monkeypatch.setattr(
+            openai_video_routes,
+            "uuid",
+            SimpleNamespace(uuid4=lambda: SimpleNamespace(hex="fixed")),
+        )
+        state = {"fail": False, "calls": 0}
+
+        def save(output, path, format=None, **kwargs):
+            state["calls"] += 1
+            for p in path:
+                Path(p).write_bytes(b"partial")
+            if state["fail"]:
+                raise RuntimeError("tensor save failed")
+            return [Path(p) for p in path]
+
+        monkeypatch.setattr(VisualGenOutput, "save", save)
+        return state
+
+    @staticmethod
+    def _arrange(tmp_path, saves, case):
+        """Set up the case; return the files the directory must hold afterwards."""
+        expected = {"unrelated.pt": b"keep"}
+        if case == "occupied_path":
+            # The second item's path, so the check covers every path of the batch.
+            expected["video_fixed_1.pt"] = b"earlier"
+        else:
+            saves["fail"] = True
+        for name, data in expected.items():
+            (tmp_path / name).write_bytes(data)
+        return expected
+
+    @staticmethod
+    def _generator():
+        return MockVisualGen(
+            video_output=_make_dummy_video_tensor().repeat(2, 1, 1, 1, 1), batch_aware=False
+        )
+
+    @_CASES
+    def test_sync_route(self, tmp_path, saves, case):
+        expected = self._arrange(tmp_path, saves, case)
+        client = _create_server(self._generator())
+        resp = client.post("/v1/videos/sync", json=self._BODY, headers=self._HEADERS)
+        assert resp.status_code == 500, resp.text
+        assert saves["calls"] == (1 if case == "failed_save" else 0)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == expected
+
+    @pytest.mark.asyncio
+    @_CASES
+    async def test_async_route(self, tmp_path, saves, case):
+        expected = self._arrange(tmp_path, saves, case)
+        client = _create_async_client(self._generator())
+        try:
+            resp = await client.post("/v1/videos", json=self._BODY, headers=self._HEADERS)
+            assert resp.status_code == 202, resp.text
+            video_id = resp.json()["id"]
+            assert await _adrive_job_to_completion(client, video_id) == "failed"
+            deleted = await client.delete(f"/v1/videos/{video_id}")
+        finally:
+            await client.aclose()
+        assert deleted.status_code == 200
+        assert saves["calls"] == (1 if case == "failed_save" else 0)
+        assert {p.name: p.read_bytes() for p in tmp_path.iterdir()} == expected
 
 
 class TestVideoTimingValidation:

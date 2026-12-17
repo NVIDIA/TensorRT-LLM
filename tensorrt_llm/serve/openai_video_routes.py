@@ -151,10 +151,6 @@ def _x264_save_kwargs(request: VideoGenerationRequest) -> dict:
     return dict(x264_preset=request.x264_preset, x264_crf=request.x264_crf)
 
 
-class _OccupiedVideoPathError(FileExistsError):
-    """A request's video output path was taken before its save started; nothing was written."""
-
-
 def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: dict) -> list:
     """Encode one request's videos to its own new paths; if the save fails, remove what it wrote.
 
@@ -169,11 +165,29 @@ def _save_video_files(output: "VisualGenOutput", paths_in: list, save_kwargs: di
     written = [_video_container(p, fmt)[1] for p in targets]
     occupied = [p for p in written if os.path.lexists(p)]
     if occupied:
-        raise _OccupiedVideoPathError(f"Video output path already exists: {occupied[0]}")
+        raise FileExistsError(f"Video output path already exists: {occupied[0]}")
     try:
         return output.save(paths_in, **save_kwargs)
     except Exception:
         for path in written:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+        raise
+
+
+def _save_tensor_files(output: "VisualGenOutput", paths: list, fmt: str) -> list:
+    """Write one request's tensor payloads to its own new paths; if the save fails, remove them.
+
+    As for encoded video, an occupied path (a file or a link, even a dangling one) is refused
+    before anything is written.
+    """
+    occupied = [p for p in paths if os.path.lexists(p)]
+    if occupied:
+        raise FileExistsError(f"Video output path already exists: {occupied[0]}")
+    try:
+        return output.save(paths, format=fmt)
+    except Exception:
+        for path in paths:
             with contextlib.suppress(OSError):
                 os.unlink(path)
         raise
@@ -291,7 +305,7 @@ class _VideoRoutesMixin:
                 tensor_paths = [
                     self.media_storage_path / f"{video_id}_{i}{ext}" for i in range(batch_size)
                 ]
-                saved_paths = output.save(tensor_paths, format=request_format)
+                saved_paths = _save_tensor_files(output, tensor_paths, request_format)
                 target = saved_paths[0]
                 latency = time.perf_counter() - sync_video_start
                 logger.info(
@@ -377,7 +391,9 @@ class _VideoRoutesMixin:
         ``populate_by_name=True`` config.
 
         Multipart payloads come in as strings; Pydantic coerces them to
-        the declared field types. ``extra_params`` accepts a
+        the declared field types, except ``x264_crf``, which is strict: the
+        parser converts a base-10 integer string to an int first, and the
+        model rejects any other string. ``extra_params`` accepts a
         JSON-encoded object as its string form so multipart callers can
         pass model-specific knobs.
         """
@@ -590,7 +606,7 @@ class _VideoRoutesMixin:
                     self.media_storage_path / f"{video_id}_{i}.{request_format}"
                     for i in range(batch_size)
                 ]
-                saved_paths = output.save(tensor_paths, format=request_format)
+                saved_paths = _save_tensor_files(output, tensor_paths, request_format)
             else:
                 resolved_fmt, _ = resolve_video_format(request_format)
                 batch_size = output.video.shape[0] if output.video.dim() == 5 else 1
@@ -616,12 +632,6 @@ class _VideoRoutesMixin:
                     try:
                         for path in await save_future:
                             Path(path).unlink(missing_ok=True)
-                    except _OccupiedVideoPathError:
-                        # The save wrote nothing: keep the DELETE off the file at its path.
-                        job = await VIDEO_STORE.get(video_id)
-                        if job:
-                            job.output_paths = []
-                            await VIDEO_STORE.upsert(video_id, job)
                     except Exception:
                         pass
                     raise
@@ -660,9 +670,6 @@ class _VideoRoutesMixin:
                 job.status = "failed"
                 job.completed_at = int(time.time())
                 job.error = str(e)
-                if isinstance(e, _OccupiedVideoPathError):
-                    # The job wrote no file: a DELETE must not take the one at its path.
-                    job.output_paths = []
                 await VIDEO_STORE.upsert(video_id, job)
 
     async def list_videos(self, raw_request: Request) -> Response:
@@ -762,8 +769,7 @@ class _VideoRoutesMixin:
 
             # Use the stored output path when present, otherwise probe the
             # well-known output suffixes for this video_id — try both the
-            # bare ``{vid}{ext}`` and the batch-indexed ``{vid}_0{ext}``
-            # names, matching the convention ``delete_video`` uses.
+            # bare ``{vid}{ext}`` and the batch-indexed ``{vid}_0{ext}`` names.
             video_path = None
             if job.output_path and os.path.exists(job.output_path):
                 video_path = Path(job.output_path)
@@ -846,29 +852,12 @@ class _VideoRoutesMixin:
                     await task
                 except (asyncio.CancelledError, Exception):
                     pass
-                # The task may have recorded what it wrote while it drained.
+                # The task may have recorded what it wrote before the cancel reached it.
                 job = await VIDEO_STORE.get(video_id) or job
 
-            # Delete all generated video files (batch-aware).
-            paths_to_delete: list[str] = []
-            # An empty list (not None) records a job that wrote no file.
-            if job.output_paths is not None:
-                paths_to_delete.extend(job.output_paths)
-            elif job.output_path:
-                paths_to_delete.append(job.output_path)
-            else:
-                # Fall back to checking common extensions for either the
-                # single-file name or the batch-indexed name.
-                for ext in _KNOWN_VIDEO_OUTPUT_SUFFIXES:
-                    for name in (f"{video_id}{ext}", f"{video_id}_0{ext}"):
-                        candidate = self.media_storage_path / name
-                        if os.path.exists(candidate):
-                            paths_to_delete.append(str(candidate))
-                            break
-                    if paths_to_delete:
-                        break
-
-            for video_path in paths_to_delete:
+            # Delete only the files the job recorded writing (batch-aware), never
+            # a file that was already at one of its default names.
+            for video_path in job.output_paths:
                 if os.path.exists(video_path):
                     os.remove(video_path)
 

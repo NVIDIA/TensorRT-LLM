@@ -688,7 +688,11 @@ class DiffusionExecutor:
             self.memory_monitor.arm()
             logger.info(f"Worker {self.device_id}: Pipeline ready")
             if self.rank == 0:
-                self._log_engine()
+                # The record describes the load; failing to write it must not fail the load.
+                try:
+                    self._log_engine()
+                except Exception as e:
+                    logger.warning(f"Worker {self.device_id}: visual_gen_engine not written: {e!r}")
 
             # Sync all workers
             dist.barrier()
@@ -815,10 +819,15 @@ class DiffusionExecutor:
         try:
             self.process_request(req)
         finally:
-            if self.rank == 0:
-                self._log_denoise(req)
-            self.pipeline.denoise_progress = None
-            self._output_media = None
+            try:
+                if self.rank == 0:
+                    self._log_denoise(req)
+            except Exception as e:
+                # The record describes the request; failing to write it must not stop the loop.
+                logger.warning(f"Worker {self.device_id}: visual_gen_denoise not written: {e!r}")
+            finally:
+                self.pipeline.denoise_progress = None
+                self._output_media = None
 
     def _log_engine(self) -> None:
         """One ``visual_gen_engine`` line: the settings the loaded pipeline runs with.

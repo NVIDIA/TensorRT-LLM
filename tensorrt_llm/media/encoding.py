@@ -90,7 +90,7 @@ def _x264_preset() -> X264Preset:
 
 
 def _default_x264_settings() -> X264Settings:
-    """The MP4 settings a save uses for what it does not set: the preset above and CRF 23."""
+    """libx264 settings for what a save does not set: the preset above and CRF 23."""
     return X264Settings(preset=_x264_preset())
 
 
@@ -427,11 +427,12 @@ class _FfmpegCliEncoder(_VideoEncoder):
                 audio_output_args = ["-c:a", "aac"]
 
             ffmpeg_path = _get_ffmpeg_path()
-            # The x264 settings are for MP4 output; other containers keep medium and CRF 23.
+            # A save's own x264 settings apply to MP4 output; other containers use the
+            # server's preset and CRF 23.
             if output_path.lower().endswith(".mp4"):
                 x264 = _x264_settings.get() or _default_x264_settings()
             else:
-                x264 = X264Settings()
+                x264 = _default_x264_settings()
             cmd = [
                 ffmpeg_path,
                 "-y",

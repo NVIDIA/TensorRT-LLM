@@ -14,6 +14,7 @@
 # limitations under the License.
 """The JSON lines that record the work a VisualGen server did: engine settings and requests."""
 
+import contextlib
 import datetime
 import json
 import queue
@@ -297,6 +298,56 @@ def test_denoise_line_records_the_media_each_request_got_back(merged):
         assert (line["completed"], line["total"], line["loops"]) == (3, 3, 1)
     # The record is read before the handoff and leaves the media the client gets as it was.
     assert [tuple(r.output.video.shape) for r in responses] == [(1, 17, 48, 64, 3)] * len(lines)
+
+
+def test_a_denoise_record_that_fails_is_a_warning_and_the_request_completes():
+    request = DiffusionRequest(request_id=6, prompt=["a"], params=VisualGenParams(seed=2, **_ASKED))
+    with (
+        patch.object(DiffusionExecutor, "_log_denoise", side_effect=TypeError("bad field")),
+        patch.object(executor_module.logger, "warning") as warning,
+    ):
+        lines, responses = _run(_RunPipeline(), request)
+    # _run checks that the per-request state was reset.
+    assert lines == []
+    [response] = responses
+    assert response.error_msg is None and response.output is not None
+    assert "visual_gen_denoise not written" in warning.call_args.args[0]
+
+
+def test_an_engine_record_that_fails_is_a_warning_and_the_load_completes(monkeypatch):
+    pipeline = SimpleNamespace(
+        default_generation_params={},
+        extra_param_specs={},
+        supports_image_edit=False,
+        ref_slot_specs={},
+    )
+
+    class Loader:
+        def __init__(self, args, device):
+            pass
+
+        def load(self, skip_warmup):
+            return pipeline
+
+    barriers = []
+    monkeypatch.setattr(executor_module, "PipelineLoader", Loader)
+    monkeypatch.setattr(executor_module.dist, "barrier", lambda: barriers.append(True))
+    executor = DiffusionExecutor.__new__(DiffusionExecutor)
+    executor.rank = 0
+    executor.device_id = 0
+    executor.memory_monitor = SimpleNamespace(
+        startup=contextlib.nullcontext, claim_weights=lambda pipeline: None, arm=lambda: None
+    )
+    executor.visual_gen_args = VisualGenArgs()
+    executor.response_queue = queue.Queue()
+    with (
+        patch.object(DiffusionExecutor, "_log_engine", side_effect=AttributeError("no config")),
+        patch.object(executor_module.logger, "warning") as warning,
+    ):
+        executor._load_pipeline()
+    assert barriers == [True]
+    assert executor.response_queue.get_nowait().output["status"] == "READY"
+    assert "visual_gen_engine not written" in warning.call_args.args[0]
 
 
 def test_denoise_line_after_a_failure_gives_the_requested_values():
