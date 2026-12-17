@@ -48,8 +48,8 @@ Kernel body (qk_kernel): the setup of the CTA and one role per warp, each a func
     * A CTA takes a contiguous range of tiles in the order (batch, head), 128-token block, q then k; every role walks
       that range with its own copy of the tile iterator (_first_tile, _next_tile). Where q and k differ in length,
       the blocks past the shorter tensor hold a tile of the longer one alone.
-    * With valid prefix lengths the CTAs share the live tiles in the same order (_live_tiles), and the load warp
-      stores zero block scales for the other tiles (_zero_scales).
+    * With seq lengths, or lengths of k, the CTAs share the live tiles in the same order (_live_tiles,
+      _live_k_tiles), and the load warp stores zero block scales for the other tiles (_zero_scales).
     * The state object holds what the roles share: the thread's warp and lane, the shared-memory and TMEM addresses,
       the tile range and the trace-time constants.
 
@@ -318,15 +318,20 @@ def _tile_origin(st):
     return bh, st.t0 - bh * st.nb2
 
 
-@cute.jit
 def _tile_at(st, rem):
-    """Return (kind, sblk) of tile rem of a (batch, head): the q and the k tile of each block that both tensors have,
-    then the tiles of the blocks past the shorter one."""
+    """Return (kind, sblk) of tile rem of a (batch, head) of all tiles (_pair_at)."""
+    return _pair_at(rem, st.NB, st.NBK)
+
+
+@cute.jit
+def _pair_at(rem, nbq, nbk):
+    """Return (kind, sblk) of tile rem of a (batch, head) of nbq q blocks and nbk k blocks: the q and the k tile of
+    each block that both have, then the tiles of the blocks past the shorter one."""
     kind = rem & 1
     sblk = rem >> 1
-    paired = cutlass.min(st.NB, st.NBK)
+    paired = cutlass.min(nbq, nbk)
     if rem >= 2 * paired:
-        kind = Int32(st.NBK > st.NB)
+        kind = Int32(nbk > nbq)
         sblk = rem - paired
     return kind, sblk
 
@@ -349,6 +354,18 @@ def _live_blocks(st, b):
     return _blocks(st.lens, cutlass.min(b, st.B - 1), st.SQ)
 
 
+def _k_blocks(st, b):
+    """The k blocks of batch element b that the pass visits: those below its valid keys with st.k_lens, else NBK."""
+    if cutlass.const_expr(st.k_lens is None):
+        return st.NBK
+    return _uniform_blocks(st.k_lens, cutlass.min(b, st.B - 1), st.SK)
+
+
+def _uniform_blocks(lens, b, SQ):
+    """_blocks as a warp-uniform value, so the tile iterator stays in uniform registers."""
+    return cute.arch.make_warp_uniform(_blocks(lens, b, SQ))
+
+
 def _key_live(st, kind, tok, b):
     """With st.kv_lens: whether token tok of a q (kind 0) or k tile of batch element b is below its valid length."""
     if cutlass.const_expr(st.kv_lens.q is not None):
@@ -359,29 +376,33 @@ def _key_live(st, kind, tok, b):
 
 
 def _first_tile(st):
-    """Return the CTA's first tile as the iterator (kind, sblk, bh, h, b), fastest first: kind 0 for the q tile of a
-    block and 1 for its k tile, 128-token block sblk, (batch, head) index bh = b H + h, head h, batch b."""
-    if st.lens is not None:
+    """Return the CTA's first tile as the iterator (kind, sblk, bh, h, b, nbk), fastest first: kind 0 for the q tile of
+    a block and 1 for its k tile, 128-token block sblk, (batch, head) index bh = b H + h, head h, batch b, and the k
+    blocks of batch b that the pass visits (_k_blocks)."""
+    if st.k_lens is not None:
         return st.first
+    if st.lens is not None:
+        return *st.first, st.NBK
     bh, rem = _tile_origin(st)
     kind, sblk = _tile_at(st, rem)
     b = bh // st.H
     h = bh - b * st.H
-    return kind, sblk, bh, h, b
+    return kind, sblk, bh, h, b, st.NBK
 
 
 @cute.jit
-def _next_tile(st, kind, sblk, bh, h, b):
-    """Return the tile after (kind, sblk, bh, h, b): the k tile of the block, then the q tile of the next block, of the
-    next head, of the next batch; a block past the end of q or of k holds the tile of the other alone. The iterator
-    advances without divisions. With lengths a head ends with the last live block of its batch element, and the
-    batch elements without a valid token are passed over."""
+def _next_tile(st, kind, sblk, bh, h, b, nbk):
+    """Return the tile after (kind, sblk, bh, h, b, nbk): the k tile of the block, then the q tile of the next block,
+    of the next head, of the next batch; a block past the end of q or of k holds the tile of the other alone. The
+    iterator advances without divisions. With seq lengths a head ends with the last live block of its batch element,
+    and the batch elements without a valid token are passed over. With st.k_lens the k blocks end at nbk, which the
+    iterator reads once per batch element."""
     kind = kind ^ 1
-    if (kind == 1) & (sblk >= st.NBK):
+    if (kind == 1) & (sblk >= nbk):
         kind = Int32(0)
     if kind == 0:
         sblk = sblk + 1
-        blocks = cutlass.max(st.NB, st.NBK)
+        blocks = cutlass.max(st.NB, nbk)
         if cutlass.const_expr(st.lens is not None):
             blocks = _live_blocks(st, b)
         if sblk >= st.NB:
@@ -398,7 +419,9 @@ def _next_tile(st, kind, sblk, bh, h, b):
                     while (b < st.B) & (_live_blocks(st, b) == 0):
                         b = b + 1
                         bh = bh + st.H
-    return kind, sblk, bh, h, b
+                if cutlass.const_expr(st.k_lens is not None):
+                    nbk = _k_blocks(st, b)
+    return kind, sblk, bh, h, b, nbk
 
 
 @cute.jit
@@ -485,7 +508,10 @@ def _stage_basis(st, ut_addrs, bh, ucount):
     its UFULL."""
     us = _u_stage(ucount, st.u_stages)
     reg_rows = U_REG_ROWS
-    if cutlass.const_expr(st.lens is not None and (st.QK_DTYPE == "nvfp4" or st.qk_smoothing)):
+    if cutlass.const_expr(
+        (st.lens is not None or st.k_lens is not None)
+        and (st.QK_DTYPE == "nvfp4" or st.qk_smoothing)
+    ):
         reg_rows = U_REG_ROWS_LENS
     mbar_wait_bounded(st.bars + 8 * (B_UEMPTY + us), (_u_rounds(ucount, st.u_stages) + 1) & 1)
     for blk in cutlass.range_constexpr(st.urows // QK_BLOCK):
@@ -528,7 +554,7 @@ def _load_warp(st, ut_addrs, scales):
     tKs, tKg = _x_views(st, st.tma_k, gK)
     bh_prev = Int32(-1)
     ucount = Int32(-1)
-    kind, sblk, bh, h, b = _first_tile(st)
+    kind, sblk, bh, h, b, nbk = _first_tile(st)
     bh_staged = Int32(-1)
     slot = Int32(1)
     for i in cutlass.range(st.n):
@@ -574,40 +600,55 @@ def _load_warp(st, ut_addrs, scales):
                 ucount = ucount + 1
                 bh_prev = bh
                 _stage_basis(st, ut_addrs, bh, ucount)
-        kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
-    if cutlass.const_expr(st.lens is not None):
+        kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
+    if cutlass.const_expr(st.lens is not None or st.k_lens is not None):
         _zero_scales(st, scales)
 
 
 @cute.jit
 def _zero_scales(st, scales):
-    """Load warp, with lengths: store zero block scales for the tiles without a valid token among the CTA's range of
-    all tiles, which no role visits. scales: the global addresses of (q_sfv, k_sfv)."""
-    z = Uint32(0)
+    """Load warp, with lengths: store zero block scales for the tiles of the CTA's range of all tiles that no role
+    visits: those without a valid token, or with st.k_lens the k tiles past the valid keys. scales: the global
+    addresses of (q_sfv, k_sfv)."""
     bidx, _, _ = cute.arch.block_idx()
     gdim, _, _ = cute.arch.grid_dim()
     # the CTA's range of all tiles, from the kernel parameters
     t0_all = (bidx * st.ntiles) // gdim
     end = ((bidx + 1) * st.ntiles) // gdim
-    # per (batch, head) of the range: its tiles from the first block without a valid token on
     for bh in cutlass.range(t0_all // st.nb2, (end + st.nb2 - 1) // st.nb2):
         t0 = bh * st.nb2
-        for t in cutlass.range(
-            cutlass.max(t0_all, t0 + 2 * _live_blocks(st, bh // st.H)),
-            cutlass.min(end, t0 + st.nb2),
-        ):
-            rem = t - t0
-            base = scales[0]
-            if rem & 1 == 1:
-                base = scales[1]
-            if cutlass.const_expr(st.QK_DTYPE == "mxfp8"):
-                t_off = _mxf8_scale_tile(st, rem & 1, bh, rem >> 1)
-                for c in cutlass.range(st.lane, st.mxf8_sf_bytes // 16, 32):
-                    store_vector(gptr(Uint32, base + t_off + Int64(c * 16), 16), (z, z, z, z))
-            else:
-                base = base + _scale_tile(st, rem & 1, bh, rem >> 1) * Int64(2)
-                for c in cutlass.range(st.lane, st.sfv_tile // 8, 32):
-                    store_vector(gptr(Uint32, base + Int64(c * 16), 16), (z, z, z, z))
+        if cutlass.const_expr(st.k_lens is None):
+            # the tiles of the (batch, head) from the first block without a valid token on
+            for t in cutlass.range(
+                cutlass.max(t0_all, t0 + 2 * _live_blocks(st, bh // st.H)),
+                cutlass.min(end, t0 + st.nb2),
+            ):
+                rem = t - t0
+                _zero_tile(st, scales, rem & 1, bh, rem >> 1)
+        else:
+            # the k tiles of the (batch, head) past the valid keys, at their places among all tiles (_pair_at)
+            paired = cutlass.min(st.NB, st.NBK)
+            for sblk in cutlass.range(_k_blocks(st, bh // st.H), st.NBK):
+                t = t0 + cutlass.select_(sblk < paired, 2 * sblk + 1, paired + sblk)
+                if (t >= t0_all) & (t < end):
+                    _zero_tile(st, scales, Int32(1), bh, sblk)
+
+
+@cute.jit
+def _zero_tile(st, scales, kind, bh, sblk):
+    """Load warp: store zero block scales for tile (kind, sblk) of (batch, head) bh."""
+    z = Uint32(0)
+    base = scales[0]
+    if kind == 1:
+        base = scales[1]
+    if cutlass.const_expr(st.QK_DTYPE == "mxfp8"):
+        t_off = _mxf8_scale_tile(st, kind, bh, sblk)
+        for c in cutlass.range(st.lane, st.mxf8_sf_bytes // 16, 32):
+            store_vector(gptr(Uint32, base + t_off + Int64(c * 16), 16), (z, z, z, z))
+    else:
+        base = base + _scale_tile(st, kind, bh, sblk) * Int64(2)
+        for c in cutlass.range(st.lane, st.sfv_tile // 8, 32):
+            store_vector(gptr(Uint32, base + Int64(c * 16), 16), (z, z, z, z))
 
 
 # ------------------------------------------------------------------------------------------------ MMA warp
@@ -797,8 +838,9 @@ def _mma_warp(st):
             _qk_rotation(st, Int32(0), idesc1)
     bh_prev = Int32(-1)
     ucount = Int32(-1)
-    if cutlass.const_expr(st.lens is not None):
-        kind, sblk, bh, h, b = _first_tile(st)
+    live = st.lens is not None or st.k_lens is not None
+    if cutlass.const_expr(live):
+        kind, sblk, bh, h, b, nbk = _first_tile(st)
         rem = Int32(0)
     else:
         bh, rem = _tile_origin(st)
@@ -810,8 +852,8 @@ def _mma_warp(st):
         if cutlass.const_expr(st.qk_smoothing):
             if i + 1 < st.n:
                 # the kind of tile i + 1: q and k tiles alternate only over the blocks that both tensors have
-                if cutlass.const_expr(st.lens is not None):
-                    next_kind = _next_tile(st, kind, sblk, bh, h, b)[0]
+                if cutlass.const_expr(live):
+                    next_kind = _next_tile(st, kind, sblk, bh, h, b, nbk)[0]
                 else:
                     next_rem = rem + 1
                     if next_rem == st.nb2:
@@ -848,7 +890,14 @@ def _mma_warp(st):
             if cutlass.const_expr(st.urows > 0):
                 if (i + 1 == st.n) or ((kind == 1) & (sblk + 1 == _live_blocks(st, b))):
                     tc_commit(st.bars + 8 * (B_UEMPTY + us))
-            kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
+            kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
+        elif cutlass.const_expr(st.k_lens is not None):
+            # with lengths of k the last one is the tile before the next (batch, head)
+            nxt = _next_tile(st, kind, sblk, bh, h, b, nbk)
+            if cutlass.const_expr(st.urows > 0):
+                if (i + 1 == st.n) or (nxt[2] != bh):
+                    tc_commit(st.bars + 8 * (B_UEMPTY + us))
+            kind, sblk, bh, h, b, nbk = nxt
         else:
             rem = rem + 1
             if rem == st.nb2:
@@ -897,7 +946,7 @@ def _compensation_warps_mxf8(st, codes: tuple, scales: tuple) -> None:
     row = lq * 32 + st.lane
     tl = (lq * 32) << 16
     sf_row_off = Int64((row & 31) * 16 + (row >> 5) * 4)
-    kind, sblk, bh, h, b = _first_tile(st)
+    kind, sblk, bh, h, b, nbk = _first_tile(st)
     rstride = Int64(st.H) * Int64(st.row_bytes)
     thr_off = Int64(row) * rstride
     comp_mxf8_blocks = (st.channels - HEAD_DIM) // MXFP8_BLOCK
@@ -949,7 +998,7 @@ def _compensation_warps_mxf8(st, codes: tuple, scales: tuple) -> None:
         if cutlass.const_expr(comp_mxf8_blocks > 0):
             sf_dst = scale_base + _mxf8_scale_tile(st, kind, bh, sblk) + Int64(512) + sf_row_off
             cute.arch.store(gptr(Uint32, sf_dst), sf_word)
-        kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
+        kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
 
 
 @cute.jit
@@ -975,7 +1024,7 @@ def _compensation_warps(st, codes, scales, gmax):
     mq2 = Float32(0.0)
     mk1 = Float32(0.0)
     mk2 = Float32(0.0)
-    kind, sblk, bh, h, b = _first_tile(st)
+    kind, sblk, bh, h, b, nbk = _first_tile(st)
     rstride = Int64(st.H) * Int64(128)
     thr_off = Int64(row) * rstride
     for i in cutlass.range(st.n):
@@ -1056,7 +1105,7 @@ def _compensation_warps(st, codes, scales, gmax):
                     store_vector(gptr(Uint32, rest + Int64(blocks * 8), 8), (z, z))
                 for zb in cutlass.range_constexpr(blocks + blocks % 2, st.comp_blocks, 2):
                     store_vector(gptr(Uint32, rest + Int64(zb * 8), 16), (z, z, z, z))
-        kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
+        kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
     _reduce_maxima(
         st, gmax, ((GMAX_Q + 1, mq1), (GMAX_Q + 2, mq2), (GMAX_K + 1, mk1), (GMAX_K + 2, mk2))
     )
@@ -1096,7 +1145,7 @@ def _math_warps_mxf8(st, codes, scales):
     cq = n_pair * 2 + (st.lane >> 4)
     tl = (lq * 32 + row_half * 16) << 16
     sf_byte_off = Int64(row_lane * 16 + lq * 4 + cq)
-    kind, sblk, bh, h, b = _first_tile(st)
+    kind, sblk, bh, h, b, nbk = _first_tile(st)
     rstride = Int64(st.H) * Int64(st.row_bytes)
     thr_off = Int64(row) * rstride
     for i in cutlass.range(st.n):
@@ -1133,7 +1182,7 @@ def _math_warps_mxf8(st, codes, scales):
         sc_u8 = Uint32(cutlass.select_(live, ue8m0.to(Uint32), Uint32(0))).to(Uint8)
         sf_dst = scale_base + _mxf8_scale_tile(st, kind, bh, sblk) + sf_byte_off
         cute.arch.store(gptr(Uint8, sf_dst), sc_u8)
-        kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
+        kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
 
 
 @cute.jit
@@ -1157,7 +1206,7 @@ def _math_warps(st, codes, scales, gmax):
     tl = (lq * 32 + row_half * 16) << 16
     mq0 = Float32(0.0)
     mk0 = Float32(0.0)
-    kind, sblk, bh, h, b = _first_tile(st)
+    kind, sblk, bh, h, b, nbk = _first_tile(st)
     rstride = Int64(st.H) * Int64(128)
     thr_off = Int64(row) * rstride
     for i in cutlass.range(st.n):
@@ -1217,7 +1266,7 @@ def _math_warps(st, codes, scales, gmax):
             mk0 = cute.arch.fmax(mk0, m01)
         else:
             mq0 = cute.arch.fmax(mq0, m01)
-        kind, sblk, bh, h, b = _next_tile(st, kind, sblk, bh, h, b)
+        kind, sblk, bh, h, b, nbk = _next_tile(st, kind, sblk, bh, h, b, nbk)
     _reduce_maxima(st, gmax, ((GMAX_Q, mq0), (GMAX_K, mk0)))
 
 
@@ -1253,7 +1302,8 @@ def _qk_body(
       Q-residual term and that of the K-residual term.
     * lens: None, or the addresses of the valid lengths (constants.Lens). The block scales of the tokens past the
       length of their batch element are zero and stay out of the maxima. With seq lengths the CTAs share the live
-      tiles (_live_tiles); other lengths (kv_lens) bound each token (_key_live), and the pass visits all the tiles.
+      tiles (_live_tiles); other lengths (kv_lens) bound each token (_key_live), and with lengths of k the CTAs share
+      the q tiles and the k tiles below the valid keys (_live_k_tiles).
     * HEAD_GROUPS: the Q heads per head of k (_load_warp).
     * smoothing: None, or (records, rotation_t) for fused Q/K smoothing.
     """
@@ -1267,6 +1317,7 @@ def _qk_body(
         lens, kv_lens = None, lens
     elif cutlass.const_expr(lens is not None):
         lens = lens.seq
+    k_lens = None if kv_lens is None else kv_lens.kv
 
     smem = utils.SmemAllocator()
     # The layout sets the projection footprint. CuTe emits an exclusive allocation on SM107 above 512 columns.
@@ -1338,6 +1389,9 @@ def _qk_body(
     if cutlass.const_expr(lens is not None):
         batch = ntiles // (nb2 * H)
         n, first = _live_tiles(lens, SQ, H, batch, bidx, gdim)
+    elif cutlass.const_expr(k_lens is not None):
+        batch = ntiles // (nb2 * H)
+        n, first = _live_k_tiles(k_lens, SK, NB, H, batch, bidx, gdim)
     st = State(
         warp=warp,
         lane=lane,
@@ -1363,6 +1417,7 @@ def _qk_body(
         # problem and B is the batch size
         lens=lens,
         kv_lens=kv_lens,
+        k_lens=k_lens,
         first=first,
         ntiles=ntiles,
         B=batch,
@@ -1467,6 +1522,29 @@ def _live_tiles(lens, SQ, H, batch, bidx, gdim):
     h = local // cutlass.max(per_head, Int32(1))
     rem = local - h * per_head
     return n, (rem & 1, rem >> 1, b * H + h, h, b)
+
+
+@cute.jit
+def _live_k_tiles(k_lens, SK, NB, H, batch, bidx, gdim):
+    """With lengths of k: _live_tiles over the q tiles of every block and the k tiles of the blocks below the valid
+    keys of each batch element."""
+    total = Int32(0)
+    for b in cutlass.range(batch):
+        total = total + H * (NB + _uniform_blocks(k_lens, b, SK))
+    l0 = (bidx * total) // gdim
+    n = ((bidx + 1) * total) // gdim - l0
+    # the batch element that holds live tile l0, and the live tiles before it
+    b = Int32(0)
+    before = Int32(0)
+    nbk = _uniform_blocks(k_lens, b, SK)
+    while (b < batch) & (l0 >= before + H * (NB + nbk)):
+        before = before + H * (NB + nbk)
+        b = b + 1
+        nbk = _uniform_blocks(k_lens, cutlass.min(b, batch - 1), SK)
+    local = l0 - before
+    h = local // (NB + nbk)
+    kind, sblk = _pair_at(local - h * (NB + nbk), NB, nbk)
+    return n, (kind, sblk, b * H + h, h, b, nbk)
 
 
 @cute.kernel
