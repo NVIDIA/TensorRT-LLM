@@ -27,9 +27,19 @@ function(tllm_configure_cuda_elf target)
   if(applied)
     return()
   endif()
+  set(gold_error
+      "GNU gold cannot parse INSERT AFTER in cuda_fatbin.ld. Use GNU ld (BFD) or LLVM lld."
+  )
+  set(mold_error
+      "mold cannot use cuda_fatbin.ld as a section layout script. Use GNU ld (BFD) or LLVM lld."
+  )
   get_target_property(target_linker_type "${target}" LINKER_TYPE)
   foreach(linker_type "${CMAKE_LINKER_TYPE}" "${target_linker_type}")
-    if(linker_type AND NOT linker_type MATCHES "^(SYSTEM|BFD|LLD)$")
+    if(linker_type STREQUAL "GOLD")
+      message(FATAL_ERROR "${target}: ${gold_error}")
+    elseif(linker_type STREQUAL "MOLD")
+      message(FATAL_ERROR "${target}: ${mold_error}")
+    elseif(linker_type AND NOT linker_type MATCHES "^(SYSTEM|BFD|LLD)$")
       message(
         WARNING
           "${target}: CUDA ELF layout is tested with GNU ld (BFD) and LLVM lld. Linker type ${linker_type} is untested."
@@ -41,8 +51,12 @@ function(tllm_configure_cuda_elf target)
     OUTPUT_VARIABLE linker_version
     ERROR_VARIABLE linker_error
     RESULT_VARIABLE linker_result)
-  if(NOT linker_result EQUAL 0 OR NOT linker_version MATCHES
-                                  "(GNU ld[ (]|LLD )")
+  if(linker_version MATCHES "^GNU gold[ (]")
+    message(FATAL_ERROR "${target}: ${gold_error}")
+  elseif(linker_version MATCHES "^mold ")
+    message(FATAL_ERROR "${target}: ${mold_error}")
+  elseif(NOT linker_result EQUAL 0 OR NOT linker_version MATCHES
+                                      "(GNU ld[ (]|LLD )")
     message(
       WARNING
         "${target}: CUDA ELF layout is tested with GNU ld (BFD) and LLVM lld. The configured linker is untested: ${linker_version}${linker_error}"

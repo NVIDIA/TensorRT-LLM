@@ -178,8 +178,9 @@ endif()
 @pytest.mark.parametrize(
     "setting",
     [
-        "set(CMAKE_LINKER_TYPE GOLD)",
-        "set_property(TARGET probe PROPERTY LINKER_TYPE GOLD)",
+        'set(CMAKE_CXX_USING_LINKER_UNTESTED "-fuse-ld=bfd")\nset(CMAKE_LINKER_TYPE UNTESTED)',
+        'set(CMAKE_CXX_USING_LINKER_UNTESTED "-fuse-ld=bfd")\n'
+        "set_property(TARGET probe PROPERTY LINKER_TYPE UNTESTED)",
         'set(CMAKE_LINKER "${CMAKE_COMMAND}")',
     ],
 )
@@ -193,6 +194,37 @@ def test_cuda_layout_warns_for_untested_linkers(tmp_path: Path, setting: str) ->
     diagnostic = " ".join(result.stderr.split())
     assert "CUDA ELF layout is tested with GNU ld (BFD) and LLVM lld." in diagnostic
     assert "untested" in diagnostic
+
+
+@pytest.mark.parametrize("linker", ["GOLD", "MOLD"])
+@pytest.mark.parametrize("selection", ["global", "target", "version"])
+def test_cuda_layout_rejects_incompatible_linkers(
+    tmp_path: Path, linker: str, selection: str
+) -> None:
+    if selection == "global":
+        setting = f"set(CMAKE_LINKER_TYPE {linker})"
+    elif selection == "target":
+        setting = f"set_property(TARGET probe PROPERTY LINKER_TYPE {linker})"
+    else:
+        tool = tmp_path / "linker"
+        version = "GNU gold (GNU Binutils) 1.16" if linker == "GOLD" else "mold 2.30.0"
+        tool.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n")
+        tool.chmod(0o755)
+        setting = f'set(CMAKE_LINKER "{tool}")'
+    build = _project(
+        tmp_path,
+        "add_library(probe SHARED probe.cpp)\n" + setting + "\ntllm_configure_cuda_elf(probe)\n",
+    )
+    result = _configure(tmp_path, build)
+    assert result.returncode != 0
+    diagnostic = " ".join(result.stderr.split())
+    reason = (
+        "GNU gold cannot parse INSERT AFTER in cuda_fatbin.ld."
+        if linker == "GOLD"
+        else "mold cannot use cuda_fatbin.ld as a section layout script."
+    )
+    assert reason in diagnostic
+    assert "Use GNU ld (BFD) or LLVM lld." in diagnostic
 
 
 def test_cuda_layout_rejects_archive_policy_application(tmp_path: Path) -> None:
