@@ -36,7 +36,12 @@ pytestmark = pytest.mark.cpu_only
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    for var in ("TLLM_DISABLE_MPI", "RAY_LOCAL_WORLD_SIZE", "FORCE_DETERMINISTIC"):
+    for var in (
+        "TLLM_DISABLE_MPI",
+        "RAY_LOCAL_WORLD_SIZE",
+        "FORCE_DETERMINISTIC",
+        "TLLM_SHORTCUT_BREAKABLE_PREFILL",
+    ):
         monkeypatch.delenv(var, raising=False)
 
 
@@ -299,7 +304,7 @@ def test_rejects_torch_compile_and_piecewise_prefill(
         )
 
 
-def test_accepts_breakable_prefill() -> None:
+def test_accepts_breakable_prefill(monkeypatch: pytest.MonkeyPatch) -> None:
     cls = _route(None, 4, 2, prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE)
     assert cls.__module__.split(".")[-2] == "bf16__sm_103__default"
     config = ModelConfig(pretrained_config=NemotronShortcutTextConfig())
@@ -307,7 +312,11 @@ def test_accepts_breakable_prefill() -> None:
         model="/tmp/dummy_model",
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
     )
-    # The shared resolver warns about eager prefill instead of declining the target.
+    refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
+    assert refusals == []
+    assert warnings == []
+    # Opting out via env warns on PrefillTarget while DecodeTarget stays silent.
+    monkeypatch.setenv("TLLM_SHORTCUT_BREAKABLE_PREFILL", "0")
     refusals, warnings = AdvancedFeature.partition_gaps(cls, config, args)
     assert refusals == []
     assert warnings == [
@@ -631,3 +640,43 @@ def test_rejects_incompatible_vision_before_encoder_construction():
     }
     with pytest.raises(NoTarget, match="Pixtral axial image tower"):
         _route(None, 4, 2, settings={"media_config": media})
+
+
+def test_fp16_gdp_state_requires_linear_mtp_replay(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16")
+    spec = MTPDecodingConfig(max_draft_len=2)
+    target = _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec)
+    assert target.__name__ == "ShortcutNvfp4ForCausalLM"
+    monkeypatch.setenv("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "0")
+    with pytest.raises(NoTarget, match="FP16 GDP recurrent state requires linear MTP"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, state="float16", spec=spec)
+
+
+def test_breakable_prefill_graph_rejects_eplb_lora_and_deterministic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bcg = PrefillCudaGraphBackend.BREAKABLE
+    target = _route(QuantAlgo.MIXED_PRECISION, 4, 2, prefill_cuda_graph_backend=bcg)
+    assert target.__name__ == "ShortcutNvfp4ForCausalLM"
+
+    lb = MoeLoadBalancerConfig(num_slots=16, layer_updates_per_iter=1)
+    with pytest.raises(NoTarget, match="online expert placement"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            1,
+            moe_load_balancer=lb,
+            prefill_cuda_graph_backend=bcg,
+        )
+    with pytest.raises(NoTarget, match="LoRA adapters"):
+        _route(
+            QuantAlgo.MIXED_PRECISION,
+            4,
+            2,
+            lora_config=LoraConfig(lora_target_modules=["attn_q"]),
+            prefill_cuda_graph_backend=bcg,
+        )
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+    with pytest.raises(NoTarget, match="FORCE_DETERMINISTIC=1"):
+        _route(QuantAlgo.MIXED_PRECISION, 4, 2, prefill_cuda_graph_backend=bcg)

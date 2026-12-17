@@ -11,7 +11,7 @@ import torch
 
 from tensorrt_llm._torch.configs.nemotron_shortcut import NemotronShortcutTextConfig
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.llmapi.llm_args import LoadFormat
+from tensorrt_llm.llmapi.llm_args import LoadFormat, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import (
@@ -140,13 +140,36 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             "sizes they start with, and a rebalance can grow the pools past them; set "
             "kv_cache_config.enable_kv_pool_rebalance=False."
         )
-    if (
-        effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype) != torch.float32
-        or cache.mamba_ssm_stochastic_rounding
-    ):
+    ssm_dtype = effective_mamba_ssm_cache_dtype(model_config, cache.mamba_ssm_cache_dtype)
+    if ssm_dtype not in (torch.float32, torch.float16) or cache.mamba_ssm_stochastic_rounding:
         raise NoTarget(
-            "The text decoder requires FP32 recurrent state without stochastic rounding."
+            "The text decoder requires FP32 recurrent state (or replay-backed FP16) without "
+            "Mamba stochastic rounding."
         )
+    if ssm_dtype == torch.float16:
+        tp_eff = 1 if mapping.enable_attention_dp else mapping.tp_size
+        draft_len = getattr(spec, "max_draft_len", 0) or 0 if spec is not None else 0
+        linear_draft = spec is not None and getattr(
+            spec,
+            "is_linear_tree",
+            draft_len == (getattr(spec, "max_total_draft_tokens", 0) or 0),
+        )
+        tokens_per_step = int(getattr(spec, "tokens_per_gen_step", 0)) if spec is not None else 0
+        replay_eligible = (
+            spec is not None
+            and linear_draft
+            and not getattr(spec, "draft_len_schedule", None)
+            and 2 <= tokens_per_step <= 8
+            and mapping.pp_size == 1
+            and cfg.gdp_num_heads % tp_eff == 0
+            and (cfg.gdp_num_heads // tp_eff) % 2 == 0
+            and os.environ.get("TRTLLM_NEMOTRON_SHORTCUT_GDP_REPLAY", "1") != "0"
+            and os.environ.get("FORCE_DETERMINISTIC", "0") != "1"
+        )
+        if not replay_eligible:
+            raise NoTarget(
+                "FP16 GDP recurrent state requires linear MTP with GDP replay decode enabled."
+            )
     # MV2-EXCEPTION(routing): 2x4 BF16 TP8 uses NCCL (1x8 SM103 stays AUTO).
     is_8gpu_bf16 = (
         compute_capability in ((10, 0), (10, 3))
@@ -239,6 +262,19 @@ def route(model_config: Any, llm_args: Any, compute_capability: tuple[int, int])
             raise NoTarget(
                 "FORCE_DETERMINISTIC=1 does not support replicated expert placement slots."
             )
+    if llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.BREAKABLE:
+        if online_eplb:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support online expert placement; "
+                "graph replay runs captured EPLB waits outside Python forward_scope tracking."
+            )
+        if model_config.lora_config is not None:
+            raise NoTarget(
+                "Breakable prefill CUDA graphs do not support LoRA adapters; captured graph "
+                "buckets omit per-request LoRA projections."
+            )
+        if os.getenv("FORCE_DETERMINISTIC", "0") == "1":
+            raise NoTarget("FORCE_DETERMINISTIC=1 does not support breakable prefill CUDA graphs.")
     if online_eplb:
         if mapping.moe_tp_size > 1:
             raise NoTarget(
