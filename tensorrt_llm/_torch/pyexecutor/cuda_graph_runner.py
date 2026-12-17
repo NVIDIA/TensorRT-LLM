@@ -996,10 +996,10 @@ class CUDAGraphRunner:
         the step's shape and the variants already settled, whatever the
         earlier ones are.
         """
+        if self._capture_allowed or key in self.graph_metadata:
+            return key
         shape = key._replace(variants=())
         for index in reversed(range(len(key.variants))):
-            if self._capture_allowed or key in self.graph_metadata:
-                return key
             settled = key.variants[index + 1:]
             captured = sorted({
                 captured_key.variants[index]
@@ -1013,6 +1013,8 @@ class CUDAGraphRunner:
                 key.variants[index], captured))
             key = key._replace(variants=key.variants[:index] + (value, ) +
                                settled)
+            if index and key in self.graph_metadata:
+                return key
         return key
 
     def _ragged_verify_bucket(self, batch: ScheduledRequests) -> Optional[int]:
