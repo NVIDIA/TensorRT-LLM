@@ -104,7 +104,7 @@ proposed and not implemented yet.
 | `DecodeCudaGraph` | `cuda_graph_config` | in code | none. Serving it includes running the dummy rows that `cuda_graph_config.enable_padding` adds to a batch; a `PrefillTarget` serves it without doing anything, since the graph captures only steps without context rows. |
 | `ChunkedPrefill` | `enable_chunked_prefill` | in code | none (MiniMax-M3.1 refuses a windowed DSpark drafter with chunked prefill and no host KV cache in `route`) |
 | `OverlapScheduler` | `disable_overlap_scheduler=False` | in code | none (GLM-5.2 sm103 tp8 fast paths fall back without it) |
-| `KvCacheBlockReuse` | `kv_cache_config.enable_block_reuse` | in code | Kimi K3 MXFP4 sm100 tp16 (both) declare `unsupported`; the Kimi K3 NVFP4 sm107 targets serve it. DeepSeek-V4.1 (`dep2`, `dep`, `tep8`), Qwen3.8-Flash-Next (NVFP4 and FP8), and MiniMax-M3.1 (`tp2`, `tp4`, `tp8`, `tp2ctx`, `dep2ctx`, `dep`) serve it. |
+| `KvCacheBlockReuse` | `kv_cache_config.enable_block_reuse` | in code | Kimi K3 MXFP4 sm100 tp16 (both) and Inkling-2-Small NVFP4 sm103 tep4 declare `unsupported`; the Kimi K3 NVFP4 sm107 targets serve it. DeepSeek-V4.1 (`dep2`, `dep`, `tep8`), Qwen3.8-Flash-Next (NVFP4 and FP8), and MiniMax-M3.1 (`tp2`, `tp4`, `tp8`, `tp2ctx`, `dep2ctx`, `dep`) serve it. |
 
 ### Advanced features
 
