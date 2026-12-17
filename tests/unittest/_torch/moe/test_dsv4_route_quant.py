@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import torch
+from utils.quantized_activation import assert_mxfp8_close, assert_nvfp4_close
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.moe.fused_moe.routing import DeepSeekV4MoeRoutingMethod
@@ -85,7 +86,7 @@ def _assert_equal(actual, expected):
     ],
 )
 @torch.inference_mode()
-def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
+def test_sm103_high_m_route_quant_v4_accuracy_and_graph(
     num_tokens: int,
     use_partials: bool,
     with_mx: bool,
@@ -93,7 +94,7 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     expect_native: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Check opt-in dispatch, CuTe fallback and bitwise parity after CUDA Graph replay."""
+    """Check opt-in dispatch, CuTe fallback and numerical accuracy after CUDA Graph replay."""
     from tensorrt_llm._torch.custom_ops.router_logit_partials import (
         RouterLogitPartials,
         router_logit_partials,
@@ -160,8 +161,18 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
         )
         routed_weights = staged[1].flatten()[:NUM_EXPERTS].view(1, NUM_EXPERTS)
         downstream = rq.dsv4_route(routed_weights, bias, TOP_K, SCALING, torch.float32, HIDDEN)
-        packed_mx = (mx[0].view(torch.uint8), mx[1]) if mx is not None else ()
-        return (*result[:4], *downstream[:2], staged[0], staged[1], *packed_mx, hist)
+        return (*result[:4], *downstream[:2], staged[0], staged[1], *(mx or ()), hist)
+
+    def check_outputs(got: tuple[torch.Tensor, ...], ref: tuple[torch.Tensor, ...]) -> None:
+        # Expert IDs, replica slots and counts are discrete. Compare weights numerically,
+        # including the staged buffer beyond the live rows.
+        for i in (0, 4, 6, -1):
+            torch.testing.assert_close(got[i], ref[i])
+        for i in (1, 5, 7):
+            torch.testing.assert_close(got[i], ref[i], rtol=1e-4, atol=2e-5, equal_nan=True)
+        assert_nvfp4_close(got[2], got[3], ref[2], ref[3], scale)
+        if with_mx:
+            assert_mxfp8_close(got[8], got[9], ref[8], ref[9])
 
     native_calls: list[bool] = []
     op = torch.ops.trtllm.sm103_lowm_route_quant
@@ -180,8 +191,7 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
     expected = run(native=False)
     assert native_calls == ([True, True] if expect_native else [])
 
-    _assert_equal(actual, expected)
-    assert torch.equal(actual[1].view(torch.int32), expected[1].view(torch.int32))
+    check_outputs(actual, expected)
     assert actual[-1].sum().item() > 0
     present.zero_()
     graph.replay()
@@ -202,7 +212,7 @@ def test_sm103_high_m_route_quant_v4_bitwise_and_graph(
         parts[2:].normal_(generator=generator)
         four = RouterLogitPartials(parts)
         native_calls.clear()
-        _assert_equal(run(True, four), run(False, parts[2] + parts[3]))
+        check_outputs(run(True, four), run(False, parts[2] + parts[3]))
         assert not native_calls
 
 

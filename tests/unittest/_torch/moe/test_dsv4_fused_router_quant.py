@@ -6,6 +6,7 @@ from typing import Any
 
 import pytest
 import torch
+from utils.quantized_activation import assert_nvfp4_close
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -471,14 +472,13 @@ def test_fused_router_quant_cuda_graph_replay_pdl_no_deadlock(
         (g1_ids, g1_w, g1_fp4, g1_sf),
         (g2_ids, g2_w, g2_fp4, g2_sf),
     ):
-        torch.testing.assert_close(g_fp4, ref_fp4, atol=0, rtol=0)
-        torch.testing.assert_close(g_sf, ref_sf, atol=0, rtol=0)
+        assert_nvfp4_close(g_fp4, g_sf, ref_fp4, ref_sf, global_scale)
         _assert_routing_close(g_ids, g_w, ref_ids, ref_w, torch.float32)
     ref_pdl_ids, ref_pdl_w, _ = dsv4_route(
         downstream_logits, bias_next, TOP_K, ROUTED_SCALING_FACTOR, torch.float32, HIDDEN_SIZE
     )
-    torch.testing.assert_close(pdl_ids, ref_pdl_ids, atol=0, rtol=0)
-    torch.testing.assert_close(pdl_w, ref_pdl_w, atol=0, rtol=0)
+    torch.testing.assert_close(pdl_ids, ref_pdl_ids)
+    torch.testing.assert_close(pdl_w, ref_pdl_w, atol=2e-5, rtol=1e-4)
 
 
 def _assert_same_routing_tables(

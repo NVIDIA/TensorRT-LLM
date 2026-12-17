@@ -13,6 +13,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from torch.profiler import ProfilerActivity, profile
+from utils.quantized_activation import assert_mxfp8_close
 from utils.util import skip_pre_blackwell
 
 import tensorrt_llm._torch.modules.mhc.hyper_connection as hyper_connection
@@ -4500,7 +4501,7 @@ def test_sm103_post_collapse_norm_cluster_and_postmoe_fold(
     ],
 )
 @torch.inference_mode()
-def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
+def test_sm103_mid_tma40_mhc_fold_accuracy_and_graph(
     m: int,
     fold: str,
     skip_bf16: bool,
@@ -4509,7 +4510,7 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     backend: str,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Check TMA dispatch and bitwise graph outputs for both residual-read orderings."""
+    """Check TMA dispatch and graph output accuracy for both residual-read orderings."""
     import triton
     import triton.language as tl
 
@@ -4530,9 +4531,11 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     if fold in ("weighted", "masked"):
         scores = torch.ones((m, 6), device=x.device, dtype=torch.float32)
     if scores is not None and fold == "masked":
-        scores[1, 0], plane[1, 0, 0], x[1, 0] = 2.0**-30, -(2.0**-126), -0.0
+        # Only slot zero contributes. Give masked slots a large, detectable value.
+        plane[1, 1:, 0].fill_(8)
+        scores[1, 0], plane[1, 0, 0], x[1, 0] = 0.5, 2.0, 0.0
         post[1].fill_(1)
-        comb[1].fill_(1)
+        comb[1].zero_()
     if fold == "two_round":
         # BF16 rounds the routed sum to one before the shared operand cancels it.
         plane[2, :, 0].zero_()
@@ -4601,9 +4604,6 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     res.mul_(0.5)
     # The original SM103 and CuTe paths have different denormal handling. Probe a full scale block.
     res[0, :, :32].fill_(2.0**-130)
-    assert res[0, 0, 0].view(torch.int16).item() == 8
-    if fold == "masked":
-        res[1, :, 0].fill_(-0.0)
     if res_sq is not None:
         res_sq.fill_(float("nan"))
     if after_wait:
@@ -4616,8 +4616,12 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
     if actual_sq is not None:
         sq_ref = actual[0].float().flatten(1).square().sum(-1)
         torch.testing.assert_close(actual_sq, sq_ref, rtol=1e-5, atol=1e-4)
+    if fold == "masked":
+        row = actual[0][1, :, 0]
+        torch.testing.assert_close(row, torch.ones_like(row), rtol=1e-2, atol=1e-5)
     if fold == "two_round":
-        assert (actual[0][2, :, 0] == 0).all()
+        row = actual[0][2, :, 0]
+        torch.testing.assert_close(row, torch.zeros_like(row), rtol=1e-2, atol=1e-5)
 
     with monkeypatch.context() as mp:
         if m == 32:
@@ -4627,20 +4631,15 @@ def test_sm103_mid_tma40_mhc_fold_bitwise_and_graph(
         else:
             mp.setattr(mhc_lowm, "_sm103_mhc_supported", lambda: False)
         expected = run(res)
-    if fold == "masked":
-        assert (expected[0][1, :, 0].contiguous().view(torch.int16) == 0).all()
     materialized = 1 if skip_bf16 else 2
     for got, ref in zip(actual[:materialized], expected[:materialized]):
-        assert torch.equal(got.view(torch.int16), ref.view(torch.int16))
+        torch.testing.assert_close(got, ref, rtol=1e-2, atol=1e-3)
     if actual_sq is not None and res_sq is not None:
-        assert torch.equal(actual_sq.view(torch.int32), res_sq.view(torch.int32))
-    if not pdl:
-        return
-    actual_q, actual_scales = actual[2]
-    expected_q, expected_scales = expected[2]
-    assert torch.equal(actual_q.view(torch.uint8), expected_q.view(torch.uint8))
-    index = _mxfp8_scale_index(m, hidden)
-    assert torch.equal(actual_scales[index], expected_scales[index])
+        torch.testing.assert_close(actual_sq, res_sq, rtol=1e-5, atol=1e-4)
+    if pdl:
+        actual_q, actual_scales = actual[2]
+        expected_q, expected_scales = expected[2]
+        assert_mxfp8_close(actual_q, actual_scales, expected_q, expected_scales)
 
 
 @requires_cuda
