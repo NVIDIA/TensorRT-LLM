@@ -525,9 +525,9 @@ acceptance themselves does not raise the event either.
 
 ## Family cache–kernel variant contracts
 
-Each recurrent family owns an explicit `VerifyMode` enum and exposes it on both its cache manager
-and its per-layer cache payload, so family metadata and mixers dispatch directly on the selected
-storage variant without probing attributes or guessing from optional tensors:
+Each recurrent family defines a `VerifyMode` enum. Both the cache manager and its per-layer
+cache payload expose this mode. Family metadata and mixers dispatch directly on the selected
+storage variant without probing attributes or inferring behavior from optional tensors.
 
 | Family | Enum (defined / re-exported) | Manager & layer-cache property | Variants | Shared startup gate |
 |---|---|---|---|---|
@@ -549,15 +549,21 @@ Rules:
   `Glm5NextCacheManager`. All readers (V1/V2 mixers, metadata, and `modeling_v2` targets) dispatch
   on `mamba2_verify_mode`, `gdn_verify_mode`, or `kda_verify_mode` directly; only the orthogonal
   all-layer commit capability `use_gdn_cached_replay_all_layer_commit` remains a separate boolean.
-- **Non-speculative views and modes.** Without speculative decoding, each V2 family manager returns
-  a two-tensor `MambaLayerCache` view (`conv` and `temporal`) that exposes the family's
+  Metadata adapters also tolerate an absent family mode when a foreign or test manager does not
+  expose one.
+- **Non-speculative views and readiness.** Without speculative decoding, each V2 family manager
+  returns a two-tensor `MambaLayerCache` view (`conv` and `temporal`) that exposes the family's
   `INTERMEDIATE` mode. On the manager, `mamba2_verify_mode` and `gdn_verify_mode` return `None`
   without speculative decoding, while `kda_verify_mode` returns `KDAVerifyMode.INTERMEDIATE`.
+  On the Helix16 checkpoint manager, `kda_verify_mode` reports `KDAVerifyMode.CHECKPOINT` once
+  checkpoint storage is selected, while a per-layer view reports `CHECKPOINT` only after its
+  checkpoint buffers are bound.
 - **V1 compatibility protocol.** V1 managers (`legacy.py`) implement `mamba2_verify_mode`,
   `gdn_verify_mode`, `kda_verify_mode`, `all_layer_state_pools()`, `inforward_snapshot_plan`,
   `replay_layer_group_id`, and `intermediate_state_indices`. `PythonMambaCacheManager.State` and
   `SpeculativeState` implement the per-layer mode properties and `uniform_verify_steps`. Call
-  `uniform_verify_steps` on a per-layer cache from `at_layer_idx()`, because whole-pool
+  `uniform_verify_steps` only on a sliced per-layer view from `at_layer_idx()` with bound
+  verification buffers. Plain `State` views and unbound views raise `RuntimeError`, and whole-pool
   `SpeculativeState` tensors keep the layer axis at dimension 0.
 
 ## Disaggregation

@@ -9429,6 +9429,7 @@ def test_v2_kda_draft_records_replace_the_replay_caches(kda_replay_num_spec):
             from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
             assert layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+            assert layer_cache.uniform_verify_steps == 3
             assert layer_cache.kda_conv_q.shape == (cache_size, 48, 6)
             assert layer_cache.kda_k_cache is None
             assert layer_cache.kda_g_cache is None
@@ -10608,7 +10609,7 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
         )
 
     per_slot = fla_cache_manager.estimate_gdn_replay_bytes_per_slot(
-        None, mapping, flashinfer_ring=False, spec_config=spec_config
+        None, mapping, shares_state_slot=False, spec_config=spec_config
     )
     coupled = manager_cls._extra_state_bytes_per_rank(None, mapping, spec_config=spec_config)
     assert (per_slot, coupled) == ((0, declared) if flashinfer_ring else (declared, 0))
@@ -10630,7 +10631,7 @@ def test_gdn_replay_cache_estimate_matches_declared_buffers(
     assert fixed_bytes(spec_config=spec_config, is_disagg=True) == 0
     assert (
         fla_cache_manager.estimate_gdn_replay_bytes_per_slot(
-            None, mapping, flashinfer_ring=False, spec_config=spec_config, is_disagg=True
+            None, mapping, shares_state_slot=False, spec_config=spec_config, is_disagg=True
         )
         == 0
     )

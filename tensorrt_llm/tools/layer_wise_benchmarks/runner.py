@@ -48,7 +48,6 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import (
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
     MambaHybridCacheManagerV2,
-    MixedMambaHybridCacheManager,
     resolve_mamba_state_layout,
 )
 from tensorrt_llm._torch.pyexecutor.model_loader import (
@@ -1248,24 +1247,6 @@ class Runner:
                 # spec_config=None: it only feeds `num_draft_layers`, and the masks
                 # above come from `layer_indices` instead.
                 mamba_params = extract_mamba_kv_cache_params(model_config, spec_config=None)
-                kimi_extra_kwargs = {}
-                if spec_config is not None and issubclass(
-                    kv_cache_manager_cls, MixedMambaHybridCacheManager
-                ):
-                    # Multi-token verify reads per-slot replay caches when the fused
-                    # kernel is available, else the legacy per-step buffers.
-                    from tensorrt_llm._torch.modules.kimi_kda._kda_kernels import (
-                        kda_mtp_replay_num_spec,
-                    )
-
-                    kda_replay_num_spec = kda_mtp_replay_num_spec(
-                        spec_config.tokens_per_gen_step - 1,
-                        head_k_dim=mamba_params.state_size,
-                        head_dim=mamba_params.head_dim,
-                        conv_kernel=mamba_params.conv_kernel,
-                    )
-                    if kda_replay_num_spec is not None:
-                        kimi_extra_kwargs["kda_replay_num_spec"] = kda_replay_num_spec
                 kv_cache_manager = kv_cache_manager_cls(
                     # mamba (KDA) cache parameters
                     mamba_params.state_size,
@@ -1290,9 +1271,9 @@ class Runner:
                     mapping=mapping,
                     dtype=kv_cache_dtype,
                     spec_config=spec_config,
-                    # KDA conv state is [Q | K | V]: the qwen3_next section layout.
-                    model_type="qwen3_next",
-                    **kimi_extra_kwargs,
+                    # Legacy managers resolve KDA replay and translate to the qwen3_next
+                    # [Q | K | V] convolution section layout.
+                    model_type="kimi_linear",
                 )
         elif is_nemotron_hybrid(config):
             mamba_layer_mask = [

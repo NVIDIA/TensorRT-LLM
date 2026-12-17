@@ -1022,7 +1022,7 @@ class K31KDALinearAttention(nn.Module):
 
     def _sync_kda_replay_conv_window(self, layer_cache, slot_indices, conv_pool) -> None:
         """Seed the fused verify's replay convolution windows from the live pool after it advanced."""
-        if layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             copy_kda_replay_conv_window(
                 conv_pool,
                 layer_cache.kda_conv_q,
@@ -1200,9 +1200,9 @@ class K31KDALinearAttention(nn.Module):
 
     def _verify_rows(self, x2d: torch.Tensor, num_steps: int, layer_cache):
         """``(requests, [requests, steps, hidden] view, total rows)`` of a verify, after checking its preconditions."""
-        assert layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY, (
-            "Kimi K3.1 KDA verify needs the cache manager's replay caches"
-        )
+        assert (
+            layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+        ), "Kimi K3.1 KDA verify needs the cache manager's replay caches"
         assert self._qkvg_proj_weight is not None, "KDA forward before finalize_decode_weights"
         num_generations = x2d.shape[0] // num_steps
         return (

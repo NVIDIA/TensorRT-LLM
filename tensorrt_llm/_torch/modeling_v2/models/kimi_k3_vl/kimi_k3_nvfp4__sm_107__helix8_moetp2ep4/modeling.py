@@ -1579,7 +1579,7 @@ class K3KDALinearAttention(nn.Module):
         inputs whenever prefill or plain decode advances it. No-op without replay caches (no
         speculative decoding, or a context-only server).
         """
-        if layer_cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
+        if layer_cache is None or layer_cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
             return
         layer_cache.commit_conv_window(slot_indices, conv_pool)
 
@@ -1962,7 +1962,7 @@ class K3KDALinearAttention(nn.Module):
         ``forward_verify_context_only`` instead (the manager marks such a server with
         ``kda_context_only``, passed in as ``context_only``).
         """
-        if layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             return self.forward_verify_fused(
                 x2d,
                 num_steps,

@@ -963,11 +963,19 @@ class PythonMambaCacheManager(BaseResourceManager):
         return self._has_replay_state_update_metadata()
 
     def get_replay_state_update_metadata(self) -> Optional[ReplayStateUpdateMetadata]:
-        if not self._has_replay_state_update_metadata():
+        cache = self.mamba_cache
+        if (
+            not self._use_replay_state_update
+            or not isinstance(cache, self.SpeculativeState)
+            or cache.prev_num_accepted_tokens is None
+            or cache.cache_buf_idx is None
+            or self.replay_step_width is None
+            or self.replay_history_size is None
+        ):
             return None
         return ReplayStateUpdateMetadata(
-            prev_num_accepted_tokens=(self.mamba_cache.prev_num_accepted_tokens),
-            cache_buf_idx=self.mamba_cache.cache_buf_idx,
+            prev_num_accepted_tokens=cache.prev_num_accepted_tokens,
+            cache_buf_idx=cache.cache_buf_idx,
             replay_step_width=self.replay_step_width,
             replay_history_size=self.replay_history_size,
         )
@@ -1467,6 +1475,7 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
 
     inforward_snapshot_plan = None
     replay_layer_group_id = None
+    mamba_layer_offsets: Dict[int, int]
     all_ssm_states: Optional[torch.Tensor] = None
     all_conv_states: Optional[torch.Tensor] = None
     _use_replay_state_update: bool = False

@@ -1852,15 +1852,12 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
                 pairs.append((getattr(payload, name), getattr(state, name)[layer]))
         else:
             pairs.append((payload.intermediate_ssm, state.intermediate_ssm[layer]))
-        if kind == "kda_intermediate":
+        if kind in ("kda_intermediate", "intermediate", "gdn"):
             assert not hasattr(payload, "mamba_ssm_rand_seed")
         else:
-            assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
-            if kind == "intermediate":
-                assert payload.mamba_ssm_rand_seed is None
-            else:
-                assert isinstance(state, (Mamba2State, ReplayHistory, GDNReplayState))
-                assert payload.mamba_ssm_rand_seed is state.rand_seed
+            assert isinstance(payload, Mamba2LayerCache)
+            assert isinstance(state, (Mamba2State, ReplayHistory))
+            assert payload.mamba_ssm_rand_seed is state.rand_seed
     for view, source in pairs:
         assert view.data_ptr() == source.data_ptr()
         assert view.shape == source.shape
@@ -1923,22 +1920,27 @@ def test_replay_and_intermediate_are_independent_algorithms():
     state = GDNIntermediateState()
     assert not {"rand_seed", "_seed_request_counter", "_seed_rank_offset"}.intersection(vars(state))
     assert not hasattr(state, "_promote_conv")
+    for replay_state in (
+        GDNCachedReplayState(3),
+        GDNFlashInferRingReplayState(3),
+        GDNMtpReplayState(3),
+    ):
+        assert not {"rand_seed", "_seed_request_counter", "_seed_rank_offset"}.intersection(
+            vars(replay_state)
+        )
 
 
-@pytest.mark.parametrize("replay_cls", [ReplayHistory, GDNCachedReplayState])
-def test_mamba_seed_reset_matches_between_intermediate_and_replay(replay_cls):
+def test_mamba_seed_reset_matches_between_intermediate_and_replay():
     layout = replace(_layout(), mapping=Mapping(world_size=2, tp_size=2, rank=1))
     views = _state_views()
-    intermediate, replay = Mamba2State(stochastic_rounding=True), replay_cls(3)
+    intermediate, replay = Mamba2State(stochastic_rounding=True), ReplayHistory(3)
     for state in (intermediate, replay):
         state.bind(layout, views.all_ssm_states, views.all_conv_states)
     torch.testing.assert_close(intermediate.rand_seed, replay.rand_seed)
     original = intermediate.rand_seed.clone()
     replay.prev_num_accepted_tokens.fill_(7)
     replay.cache_buf_idx.fill_(1)
-    history = [replay.old_x, replay.old_B, replay.old_dt]
-    if replay_cls is ReplayHistory:
-        history.append(replay.old_dA_cumsum)
+    history = [replay.old_x, replay.old_B, replay.old_dt, replay.old_dA_cumsum]
     for buffer in history:
         buffer.fill_(4)
     slots = torch.tensor([3, 1])
@@ -1954,10 +1956,38 @@ def test_mamba_seed_reset_matches_between_intermediate_and_replay(replay_cls):
         assert torch.all(buffer[:, [0, 2, 4]] == 4)
     for state in (intermediate, replay):
         cache = state.make_layer_cache(0, views.all_conv_states[0], views.all_ssm_states[0])
-        assert isinstance(cache, (Mamba2LayerCache, GDNLayerCache))
+        assert isinstance(cache, Mamba2LayerCache)
         assert cache.mamba_ssm_rand_seed is state.rand_seed
         state.shutdown()
         assert state.rand_seed is None
+
+
+def test_gdn_cached_replay_reset_clears_history_without_seed_buffer():
+    layout = replace(_layout(), mapping=Mapping(world_size=2, tp_size=2, rank=1))
+    views = _state_views()
+    replay = GDNCachedReplayState(3)
+    replay.bind(layout, views.all_ssm_states, views.all_conv_states)
+    assert not hasattr(replay, "rand_seed")
+    assert replay.prev_num_accepted_tokens is not None
+    assert replay.cache_buf_idx is not None
+    replay.prev_num_accepted_tokens.fill_(7)
+    replay.cache_buf_idx.fill_(1)
+    history = [replay.old_x, replay.old_B, replay.old_dt]
+    for buffer in history:
+        assert isinstance(buffer, torch.Tensor)
+        buffer.fill_(4)
+    slots = torch.tensor([3, 1])
+    replay.reset_slots(slots, [3, 1])
+    assert replay.prev_num_accepted_tokens.tolist() == [7, 0, 7, 0, 7]
+    assert replay.cache_buf_idx.tolist() == [1, 0, 1, 0, 1]
+    for buffer in history:
+        assert isinstance(buffer, torch.Tensor)
+        assert torch.count_nonzero(buffer[:, slots]) == 0
+        assert torch.all(buffer[:, [0, 2, 4]] == 4)
+    cache = replay.make_layer_cache(0, views.all_conv_states[0], views.all_ssm_states[0])
+    assert isinstance(cache, GDNLayerCache)
+    assert not hasattr(cache, "mamba_ssm_rand_seed")
+    replay.shutdown()
 
 
 @pytest.mark.parametrize(
@@ -3042,15 +3072,17 @@ def test_gdn_mixin_all_layer_state_pools_caches_and_invalidates(monkeypatch, man
 
     stack_calls = 0
 
-    def fake_stack(views):
+    def alias_stack(views):
         nonlocal stack_calls
         stack_calls += 1
-        return torch.stack(views, dim=0)
+        ref = views[0]
+        layer_stride = (views[1].data_ptr() - ref.data_ptr()) // ref.element_size()
+        return ref.as_strided((len(views), *ref.shape), (layer_stride, *ref.stride()))
 
-    monkeypatch.setattr(fla_cm, "_stack_state_views", fake_stack)
+    monkeypatch.setattr(fla_cm, "_stack_state_views", alias_stack)
     monkeypatch.setattr(MambaHybridCacheManagerV2, "_restore_memory_bindings", lambda self: None)
-    ssm_pool = torch.zeros(2, 5, 2, 4, 4)
-    conv_pool = torch.zeros(2, 5, 24, 3)
+    ssm_pool = torch.ones(2, 5, 2, 4, 4)
+    conv_pool = torch.ones(2, 5, 24, 3)
     manager = object.__new__(manager_cls)
     manager.all_ssm_states = list(ssm_pool.unbind(0))
     manager.all_conv_states = list(conv_pool.unbind(0))
@@ -3066,6 +3098,14 @@ def test_gdn_mixin_all_layer_state_pools_caches_and_invalidates(monkeypatch, man
     assert first is not None and stack_calls == 2
     assert manager.all_layer_state_pools() is first and stack_calls == 2
     assert not hasattr(manager, "_gdn_stacked_pools")
+
+    # Resetting a slot through the stacked views writes directly into the backing pools.
+    first[0][:, 0].zero_()
+    first[1][:, 0].zero_()
+    assert torch.count_nonzero(ssm_pool[:, 0]) == 0
+    assert torch.all(ssm_pool[:, 1:] == 1)
+    assert torch.count_nonzero(conv_pool[:, 0]) == 0
+    assert torch.all(conv_pool[:, 1:] == 1)
 
     # _restore_memory_bindings clears the cache even when base pointers stay unchanged.
     manager._restore_memory_bindings()
@@ -3281,7 +3321,6 @@ def test_v1_verify_mode_does_not_call_get_replay_state_update_metadata(monkeypat
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
 @pytest.mark.parametrize(
     "head_v_dim,head_k_dim,conv_window,expected_mode",
     [
@@ -3292,14 +3331,14 @@ def test_v1_verify_mode_does_not_call_get_replay_state_update_metadata(monkeypat
     ],
 )
 def test_kda_real_selector_gates_head_dims_and_conv_kernel(
-    monkeypatch, manager_cls, head_v_dim, head_k_dim, conv_window, expected_mode
+    monkeypatch, head_v_dim, head_k_dim, conv_window, expected_mode
 ):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
 
     monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: True)
     monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", lambda: 7)
 
-    manager = object.__new__(manager_cls)
+    manager = object.__new__(KimiK3HybridCacheManager)
     manager.spec_config = SimpleNamespace(decoding_type="MTP", tokens_per_gen_step=4)
     manager._requested_num_spec = None
     manager._requested_draft_records = False
@@ -3328,9 +3367,52 @@ def test_kda_real_selector_gates_head_dims_and_conv_kernel(
 
 
 @pytest.mark.cpu_only
+def test_kda_mixer_validates_conv_width_and_gates_optimized_decode(monkeypatch):
+    from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
+    from tensorrt_llm._torch.modules.kimi_kda.kimi_kda_mixer import KimiKDALinearAttention
+
+    monkeypatch.setattr(_kda_kernels, "is_kda_optimized_supported", lambda: True)
+    monkeypatch.setattr(_kda_kernels, "is_intree_prefill_available", lambda: True)
+    monkeypatch.setattr(_kda_kernels, "is_intree_mtp_available", lambda: True)
+
+    def make_cfg(conv_size: int):
+        return SimpleNamespace(
+            hidden_size=256,
+            rms_norm_eps=1e-5,
+            linear_attn_config={
+                "num_heads": 2,
+                "head_dim": 128,
+                "short_conv_kernel_size": conv_size,
+                "gate_lower_bound": -5.0,
+            },
+        )
+
+    for bad_width in (1, 5):
+        with pytest.raises(ValueError, match="widths 2 through 4"):
+            with torch.device("meta"):
+                KimiKDALinearAttention(make_cfg(bad_width), layer_idx=0)
+
+    with torch.device("meta"):
+        three_tap = KimiKDALinearAttention(make_cfg(3), layer_idx=0)
+        four_tap = KimiKDALinearAttention(make_cfg(4), layer_idx=0)
+
+    assert three_tap._dispatch.prefill_kernel_path == "fla"
+    assert three_tap._dispatch.decode_kernel_path == "fla"
+    assert three_tap._dispatch.verify_kernel_path == "fla"
+    assert four_tap._dispatch.prefill_kernel_path == "optimized"
+    assert four_tap._dispatch.decode_kernel_path == "optimized"
+    assert four_tap._dispatch.verify_kernel_path == "optimized"
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("manager_cls", [Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager])
-@pytest.mark.parametrize("with_bias", [False, True])
-def test_gdn_manager_rejects_biased_conv_for_mtp_replay(monkeypatch, manager_cls, with_bias):
+@pytest.mark.parametrize(
+    "with_bias,explicit_mtp",
+    [(False, None), (True, None), (True, True)],
+)
+def test_gdn_manager_rejects_biased_conv_for_mtp_replay(
+    monkeypatch, manager_cls, with_bias, explicit_mtp
+):
     from tensorrt_llm._torch import cute_dsl_utils
     from tensorrt_llm._torch.modules.fla import cache_manager as fla_cm
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
@@ -3356,7 +3438,12 @@ def test_gdn_manager_rejects_biased_conv_for_mtp_replay(monkeypatch, manager_cls
 
     model = _Model(layer)
     spec_config = SimpleNamespace(decoding_type="MTP", tokens_per_gen_step=4)
-    manager = manager_cls(model=model, spec_config=spec_config, use_replay_state_update=True)
+    manager = manager_cls(
+        model=model,
+        spec_config=spec_config,
+        use_replay_state_update=True,
+        gdn_mtp_replay=explicit_mtp,
+    )
     manager.spec_config = spec_config
     manager.local_num_mamba_layers = 2
     manager._global_n_groups = 4
@@ -3377,7 +3464,6 @@ def test_gdn_manager_rejects_biased_conv_for_mtp_replay(monkeypatch, manager_cls
     manager._speculative_state = state
     if with_bias:
         assert manager._gdn_mtp_layer_unsupported_reason is not None
-        assert manager.gdn_mtp_replay is False
         assert isinstance(state, GDNCachedReplayState)
         assert manager.gdn_verify_mode is GDNVerifyMode.CACHED_REPLAY
     else:
@@ -3389,50 +3475,59 @@ def test_gdn_manager_rejects_biased_conv_for_mtp_replay(monkeypatch, manager_cls
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "manager_kind,head_k_dim,head_dim,conv_kernel,expected_num_spec",
+    "head_k_dim,head_dim,conv_kernel,expected_num_spec",
     [
-        ("mixed", 64, 64, 4, None),
-        ("mixed", 128, 128, 3, None),
-        ("mixed", 128, 128, 4, 3),
-        ("cpp", 128, 128, 4, None),
+        (64, 64, 4, None),
+        (128, 128, 3, None),
+        (128, 128, 4, 3),
     ],
 )
-def test_legacy_replay_options_forward_kda_geometry_and_conv(
-    monkeypatch, manager_kind, head_k_dim, head_dim, conv_kernel, expected_num_spec
+def test_mixed_v1_constructor_forwards_kda_geometry_and_conv(
+    monkeypatch, head_k_dim, head_dim, conv_kernel, expected_num_spec
 ):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
-    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.legacy import (
-        CppMambaHybridCacheManager,
-        MixedMambaHybridCacheManager,
-        _resolve_legacy_replay_options,
-    )
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import legacy
 
     monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: True)
     monkeypatch.setattr(_kda_kernels, "kda_mtp_max_num_spec", lambda: 7)
 
-    manager_cls = (
-        MixedMambaHybridCacheManager if manager_kind == "mixed" else CppMambaHybridCacheManager
-    )
+    mamba_init, kv_init = Mock(), Mock()
+    monkeypatch.setattr(legacy.MambaCacheManager, "__init__", mamba_init)
+    monkeypatch.setattr(legacy.KVCacheManager, "__init__", kv_init)
+
     spec_config = SimpleNamespace(decoding_type="MTP", tokens_per_gen_step=4)
-    model_type, use_replay, num_spec = _resolve_legacy_replay_options(
-        manager_cls,
-        "kimi_linear",
-        spec_config,
+    legacy.MixedMambaHybridCacheManager(
+        head_k_dim,
+        conv_kernel,
+        4,
+        4,
+        head_dim,
+        1,
+        [True, False],
+        torch.bfloat16,
         torch.float32,
-        False,
-        False,
-        head_k_dim=head_k_dim,
+        SimpleNamespace(enable_block_reuse=False),
+        legacy.CacheTypeCpp.SELF,
+        num_layers=1,
+        layer_mask=[False, True],
+        num_kv_heads=2,
         head_dim=head_dim,
-        conv_kernel=conv_kernel,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=2,
+        mapping=Mapping(world_size=1, tp_size=1, pp_size=1),
+        spec_config=spec_config,
+        model_type="kimi_linear",
     )
-    assert model_type == "qwen3_next"
-    assert use_replay is False
-    assert num_spec == expected_num_spec
+    kwargs = mamba_init.call_args.kwargs
+    assert kwargs["model_type"] == "qwen3_next"
+    assert kwargs["use_replay_state_update"] is False
+    assert kwargs["kda_replay_num_spec"] == expected_num_spec
+    kv_init.assert_called_once()
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("manager_cls", [KimiK3HybridCacheManager, Glm5NextCacheManager])
-def test_kda_sizing_resolves_model_draft_records(monkeypatch, manager_cls):
+def test_kda_sizing_resolves_model_draft_records_and_gates_geometry(monkeypatch):
     from tensorrt_llm._torch.modules.kimi_kda import _kda_kernels
     from tensorrt_llm._torch.modules.kimi_kda import cache_manager as kda_cm
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig
@@ -3461,7 +3556,7 @@ def test_kda_sizing_resolves_model_draft_records(monkeypatch, manager_cls):
     kv_cache_config = KvCacheConfig(max_tokens=1024, enable_block_reuse=False)
     model = SimpleNamespace(model=SimpleNamespace(kda_draft_records=True))
 
-    fixed_bytes = manager_cls._estimate_fixed_region_bytes(
+    fixed_bytes = Glm5NextCacheManager._estimate_fixed_region_bytes(
         model_config,
         mapping,
         max_batch_size=4,
@@ -3469,7 +3564,7 @@ def test_kda_sizing_resolves_model_draft_records(monkeypatch, manager_cls):
         spec_config=spec_config,
         model=model,
     )
-    extra_bytes = manager_cls._extra_state_bytes_per_rank(
+    extra_bytes = Glm5NextCacheManager._extra_state_bytes_per_rank(
         model_config,
         mapping,
         spec_config=spec_config,
@@ -3485,7 +3580,7 @@ def test_kda_sizing_resolves_model_draft_records(monkeypatch, manager_cls):
     assert extra_bytes == expected_record_bytes > 0
 
     # An explicit False override takes precedence over model.model.kda_draft_records.
-    override_fixed = manager_cls._estimate_fixed_region_bytes(
+    override_fixed = Glm5NextCacheManager._estimate_fixed_region_bytes(
         model_config,
         mapping,
         max_batch_size=4,
@@ -3494,7 +3589,7 @@ def test_kda_sizing_resolves_model_draft_records(monkeypatch, manager_cls):
         model=model,
         kda_draft_records=False,
     )
-    override_extra = manager_cls._extra_state_bytes_per_rank(
+    override_extra = Glm5NextCacheManager._extra_state_bytes_per_rank(
         model_config,
         mapping,
         spec_config=spec_config,
@@ -3503,3 +3598,88 @@ def test_kda_sizing_resolves_model_draft_records(monkeypatch, manager_cls):
     )
     assert override_fixed > 0
     assert override_extra == 0
+
+    # Unsupported geometry falls back to intermediate storage with zero replay bytes.
+    source.conv_kernel = 3
+    assert (
+        Glm5NextCacheManager._estimate_fixed_region_bytes(
+            model_config,
+            mapping,
+            max_batch_size=4,
+            kv_cache_config=kv_cache_config,
+            spec_config=spec_config,
+            model=model,
+            kda_draft_records=False,
+        )
+        == 0
+    )
+    assert (
+        Glm5NextCacheManager._extra_state_bytes_per_rank(
+            model_config,
+            mapping,
+            spec_config=spec_config,
+            model=model,
+        )
+        == 0
+    )
+
+
+@pytest.mark.cpu_only
+def test_gdn_replay_sizing_honors_explicit_use_replay_override(monkeypatch):
+    from tensorrt_llm._torch.modules.fla import cache_manager as fla_cm
+
+    source = SimpleNamespace(
+        num_heads=4,
+        n_groups=4,
+        head_dim=128,
+        state_size=128,
+        conv_kernel=4,
+        dtype=torch.bfloat16,
+        mamba_ssm_cache_dtype=torch.bfloat16,
+        mamba_ssm_stochastic_rounding=False,
+    )
+    monkeypatch.setattr(fla_cm, "get_sm_version", lambda: 100)
+    monkeypatch.setattr(fla_cm, "is_gdn_flashinfer_replay_enabled", lambda: False)
+    monkeypatch.setattr(
+        fla_cm,
+        "_get_local_mamba_cache_layout",
+        lambda model_config, mapping, **kw: (source, 1, 0),
+    )
+
+    model_config = SimpleNamespace(quant_config=None)
+    mapping = Mapping(world_size=1, rank=0, tp_size=1, pp_size=1)
+    spec_config = SimpleNamespace(decoding_type="MTP", tokens_per_gen_step=4)
+
+    monkeypatch.setattr(fla_cm, "is_gdn_replay_enabled", lambda: True)
+    auto_bytes = fla_cm.estimate_gdn_replay_bytes_per_slot(
+        model_config, mapping, shares_state_slot=False, spec_config=spec_config
+    )
+    assert auto_bytes > 0
+    assert (
+        fla_cm.estimate_gdn_replay_bytes_per_slot(
+            model_config,
+            mapping,
+            shares_state_slot=False,
+            spec_config=spec_config,
+            use_replay_state_update=False,
+        )
+        == 0
+    )
+
+    monkeypatch.setattr(fla_cm, "is_gdn_replay_enabled", lambda: False)
+    assert (
+        fla_cm.estimate_gdn_replay_bytes_per_slot(
+            model_config, mapping, shares_state_slot=False, spec_config=spec_config
+        )
+        == 0
+    )
+    assert (
+        fla_cm.estimate_gdn_replay_bytes_per_slot(
+            model_config,
+            mapping,
+            shares_state_slot=False,
+            spec_config=spec_config,
+            use_replay_state_update=True,
+        )
+        == auto_bytes
+    )

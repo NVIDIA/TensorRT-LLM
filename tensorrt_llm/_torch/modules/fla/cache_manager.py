@@ -27,13 +27,8 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _is_disagg_context_server,
     _mamba_effective_tp_size,
     _promote_intermediate_states,
-    _reset_mamba_seed_buffer,
     _resolve_base_geometry_from_source,
     _stack_state_views,
-    allocate_mamba_seed_buffer,
-)
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
-    compute_deterministic_mamba_seed as compute_deterministic_mamba_seed,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
@@ -166,10 +161,6 @@ class GDNLayerCache(MambaLayerCache):
     )
     intermediate_conv_window: torch.Tensor | None = None
     intermediate_ssm: torch.Tensor | None = None
-    mamba_ssm_rand_seed: torch.Tensor | None = field(
-        default=None,
-        metadata={"slot_shared": True},
-    )
     prev_num_accepted_tokens: torch.Tensor | None = field(
         default=None,
         metadata={"slot_shared": True},
@@ -305,9 +296,6 @@ class GDNReplayState(ABC):
         self._stacked_conv: torch.Tensor | None = None
         self.intermediate_conv: torch.Tensor | None = None
         self.intermediate_indices: torch.Tensor | None = None
-        self.rand_seed: torch.Tensor | None = None
-        self._seed_request_counter = 0
-        self._seed_rank_offset = 0
         self.replay_step_width = tokens_per_gen_step
         self.replay_history_size = max(MIN_REPLAY_HISTORY_SIZE, tokens_per_gen_step)
         # Whether the GDN layers verify drafts with the fused kernels, which commit
@@ -367,11 +355,6 @@ class GDNReplayState(ABC):
         self._conv_states = tuple(conv_states)
         self._stacked_conv = _stack_state_views(conv_states)
         self._linear_steps = not getattr(context.spec_config, "use_dynamic_tree", False)
-        self._seed_rank_offset = (
-            context.mapping.tp_rank * 1_000_003
-            + context.mapping.pp_rank * 1_000_033
-            + context.mapping.rank * 1_009
-        )
         if not context.mamba_pp_layers:
             return
 
@@ -392,7 +375,6 @@ class GDNReplayState(ABC):
         self.intermediate_indices = torch.arange(
             context.max_batch_size, dtype=torch.int32, device=device
         )
-        self.rand_seed = allocate_mamba_seed_buffer(cache_size, self._seed_rank_offset, device)
 
         if self._pool_layers is not None:
             self._bind_pool_history()
@@ -454,19 +436,10 @@ class GDNReplayState(ABC):
         host_slots: list[int],
         replay_slots: torch.Tensor | None = None,
     ) -> None:
-        """Reset context requests' replay history and refresh their state-slot seeds."""
+        """Reset context requests' replay history."""
         if self.prev_num_accepted_tokens is None:
             return
         self.reset_replay_slots(slots if replay_slots is None else replay_slots)
-        if self.rand_seed is not None:
-            self._seed_request_counter += 1
-            _reset_mamba_seed_buffer(
-                self.rand_seed,
-                slots,
-                host_slots,
-                counter=self._seed_request_counter,
-                rank_offset=self._seed_rank_offset,
-            )
 
     @abstractmethod
     def update(self, batch: MambaAcceptanceBatch, replay_slots: torch.Tensor | None = None) -> None:
@@ -538,7 +511,6 @@ class GDNReplayState(ABC):
         self._stacked_conv = None
         self.intermediate_conv = None
         self.intermediate_indices = None
-        self.rand_seed = None
         self.prev_num_accepted_tokens = None
         self.cache_buf_idx = None
         self._replay_meta = None
@@ -701,7 +673,6 @@ class GDNCachedReplayState(GDNReplayState):
     @override
     def _layer_cache_fields(self, layer_offset: int) -> dict[str, torch.Tensor | None]:
         return {
-            "mamba_ssm_rand_seed": self.rand_seed,
             "intermediate_conv_window": self.intermediate_conv[layer_offset],
             "prev_num_accepted_tokens": self.prev_num_accepted_tokens,
             "cache_buf_idx": self.cache_buf_idx,
@@ -849,7 +820,6 @@ class GDNFlashInferRingReplayState(GDNReplayState):
     @override
     def _layer_cache_fields(self, layer_offset: int) -> dict[str, torch.Tensor | None]:
         return {
-            "mamba_ssm_rand_seed": self.rand_seed,
             "intermediate_conv_window": self.intermediate_conv[layer_offset],
             "prev_num_accepted_tokens": self.prev_num_accepted_tokens,
             "cache_buf_idx": self.cache_buf_idx,
@@ -961,11 +931,6 @@ class GDNMtpReplayState(GDNReplayState):
         self._ssm_states = tuple(ssm_states)
         self._conv_states = tuple(conv_states)
         self._linear_steps = True
-        self._seed_rank_offset = (
-            context.mapping.tp_rank * 1_000_003
-            + context.mapping.pp_rank * 1_000_033
-            + context.mapping.rank * 1_009
-        )
         if not context.mamba_pp_layers:
             return
         num_heads, _, _ = context.ssm_state_shape
@@ -988,7 +953,6 @@ class GDNMtpReplayState(GDNReplayState):
         self.intermediate_indices = torch.arange(
             context.max_batch_size, dtype=torch.int32, device=device
         )
-        self.rand_seed = allocate_mamba_seed_buffer(cache_size, self._seed_rank_offset, device)
         if self._pool_layers is not None:
             self._bind_pool_history()
         else:
@@ -1057,7 +1021,6 @@ class GDNMtpReplayState(GDNReplayState):
         # old_x / old_B / old_dt carry the U / K / cumulative-G histories and
         # prev_num_accepted_tokens the accepted history length.
         return {
-            "mamba_ssm_rand_seed": self.rand_seed,
             "intermediate_conv_window": self.intermediate_conv[layer_offset],
             "prev_num_accepted_tokens": self.prev_num_accepted_tokens,
             "old_x": self.old_x[layer_offset],
@@ -1418,7 +1381,13 @@ def _estimated_gdn_replay_state(
     geometry = _resolve_base_geometry_from_source(source, mapping, conv_state_layout="q_k_v")
     if geometry.ssm_state_encoding is not None:
         return None
-    use_replay, _ = _gdn_replay_gate(spec_config, geometry.ssm_state_dtype)
+    requested_replay = kwargs.get("use_replay_state_update")
+    if requested_replay is False:
+        return None
+    if requested_replay is True:
+        use_replay = True
+    else:
+        use_replay, _ = _gdn_replay_gate(spec_config, geometry.ssm_state_dtype)
     if not use_replay:
         return None
     layout = geometry.to_estimation_layout(
@@ -1452,17 +1421,17 @@ def _estimated_gdn_replay_state(
 
 
 def estimate_gdn_replay_bytes_per_slot(
-    model_config, mapping: Mapping, *, flashinfer_ring: bool, **kwargs
+    model_config, mapping: Mapping, *, shares_state_slot: bool, **kwargs
 ) -> int:
-    """Estimate the replay bytes per slot of the Triton history or of the FlashInfer rings.
+    """Estimate replay bytes per slot for fixed replay storage or state-slot sharing.
 
-    Returns 0 unless the manager selects the requested kind of replay.
+    Returns 0 when the selected replay variant does not match ``shares_state_slot``.
     """
     estimate = _estimated_gdn_replay_state(model_config, mapping, **kwargs)
     if estimate is None:
         return 0
     state, layout = estimate
-    if state.replay_shares_state_slot != flashinfer_ring:
+    if state.replay_shares_state_slot != shares_state_slot:
         return 0
     return sum(
         dtype.itemsize * math.prod(shape)
@@ -1764,7 +1733,7 @@ class Qwen35HybridCacheManager(
             return 0
         return GDNReplayRegion.estimate_fixed_bytes(
             estimate_gdn_replay_bytes_per_slot(
-                model_config, mapping, flashinfer_ring=False, **kwargs
+                model_config, mapping, shares_state_slot=False, **kwargs
             ),
             mapping,
             max_batch_size,
@@ -1775,9 +1744,9 @@ class Qwen35HybridCacheManager(
     @classmethod
     @override
     def _extra_state_bytes_per_rank(cls, model_config, mapping: Mapping, **kwargs) -> int:
-        # FlashInfer rings share every recurrent-state slot.
+        # Replay variants that share every recurrent-state slot (FlashInfer rings).
         return estimate_gdn_replay_bytes_per_slot(
-            model_config, mapping, flashinfer_ring=True, **kwargs
+            model_config, mapping, shares_state_slot=True, **kwargs
         )
 
 

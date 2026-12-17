@@ -164,7 +164,7 @@ class KimiK3DSparkWorker(DSparkWorker):
         if (
             not isinstance(mgr, KimiK3HybridCacheManager)
             or type(mgr).update_mamba_states is not KimiK3HybridCacheManager.update_mamba_states
-            or mgr.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
+            or mgr.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY
             or mgr._kda_replay.prev_num_accepted_tokens is None
             or getattr(mgr, "_dummy_request_mask", None) is None
             or mamba_metadata is None

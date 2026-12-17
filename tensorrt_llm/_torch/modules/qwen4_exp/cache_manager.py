@@ -989,7 +989,7 @@ class Qwen4ExpHybridCacheManager(
             return 0
         return GDNReplayRegion.estimate_fixed_bytes(
             estimate_gdn_replay_bytes_per_slot(
-                model_config, mapping, flashinfer_ring=False, **kwargs
+                model_config, mapping, shares_state_slot=False, **kwargs
             ),
             mapping,
             max_batch_size,
@@ -1105,9 +1105,9 @@ class Qwen4ExpHybridCacheManager(
     @classmethod
     @override
     def _extra_state_bytes_per_rank(cls, model_config, mapping, **kwargs) -> int:
-        # FlashInfer rings share every recurrent-state slot.
+        # Replay variants that share every recurrent-state slot (FlashInfer rings).
         ring_bytes = estimate_gdn_replay_bytes_per_slot(
-            model_config, mapping, flashinfer_ring=True, **kwargs
+            model_config, mapping, shares_state_slot=True, **kwargs
         )
         if kwargs.get("is_draft", False):
             return ring_bytes
