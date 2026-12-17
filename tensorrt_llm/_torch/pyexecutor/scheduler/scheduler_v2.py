@@ -36,7 +36,8 @@ from ..llm_request import (
     get_draft_token_length,
     rewind_context_after_cache_drop,
 )
-from . import adp_decode_defer, ctx_decoder_batch
+from . import ctx_decoder_batch
+from .adp_decode_defer import DecodeDeferPolicy
 from .prefix_wait_planner import PrefixWaitPlanner
 from .resident_decode import ResidentDecodePolicy
 from .scheduler import (
@@ -677,8 +678,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Resident decode seats (resident_decode.ResidentDecodePolicy); see
         # set_resident_decode_policy.
         self._resident_decode: Optional[ResidentDecodePolicy] = None
+        # The attention-DP decode deferral (adp_decode_defer); see
+        # set_decode_defer_policy.
+        self._decode_defer: Optional[DecodeDeferPolicy] = None
         # Generation requests held out of this pass by the attention-DP decode
-        # deferral (adp_decode_defer); set per schedule_request.
+        # deferral; set per schedule_request.
         self._decode_hold_ids: frozenset = frozenset()
         # Generation requests the last pass kept resident without scheduling them (beyond the resident decode
         # forward cap, or held by the decode deferral): they keep their KV cache, and their drafter keeps its slot.
@@ -711,6 +715,14 @@ class KVCacheV2Scheduler(RequestScheduler):
         sequence slot kept) and are not scheduled this step.
         """
         self._resident_decode = policy
+
+    def set_decode_defer_policy(self, policy: DecodeDeferPolicy) -> None:
+        """Hold the generation requests ``policy`` selects out of each pass.
+
+        The attention-DP router that owns ``policy`` plans its holds at the
+        rank-state exchange before each pass.
+        """
+        self._decode_defer = policy
 
     @property
     def held_generation_ids(self) -> frozenset[int]:
@@ -978,7 +990,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             active_requests, resident_candidates = self._resident_decode_order(
                 resident_decode, active_requests, inflight_request_ids
             )
-        decode_defer = adp_decode_defer.active_policy()
+        decode_defer = self._decode_defer
         if decode_defer is not None:
             self._decode_hold_ids = frozenset(
                 decode_defer.select(

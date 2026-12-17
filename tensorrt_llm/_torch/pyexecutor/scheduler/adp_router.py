@@ -384,12 +384,6 @@ def decode_requests(active_requests) -> list:
     ]
 
 
-def decode_work(active_requests) -> Tuple[int, int]:
-    """Requests in generation and their prompt tokens: the rank's decode work this step."""
-    reqs = decode_requests(active_requests)
-    return len(reqs), sum(int(req.py_orig_prompt_len) for req in reqs)
-
-
 def is_retiring_request(request) -> bool:
     """True if ``request`` has produced its final token and is being torn down."""
     return request.state == LlmRequestState.GENERATION_TO_COMPLETE
@@ -429,11 +423,9 @@ class ADPRouter(ABC):
     def __init__(self, dist: Distributed, has_seq_slot_headroom: bool = False):
         self.dist = dist
         self.exclude_retiring_requests = has_seq_slot_headroom
-        # Decode deferral (adp_decode_defer), armed by generation-worker routers.
-        # Each executor builds one router, so a new router clears the policy an
-        # earlier executor of this process published.
+        # Decode deferral (adp_decode_defer), armed by generation-worker routers
+        # of a model that opts in; the executor hands it to its scheduler.
         self.decode_defer: Optional[adp_decode_defer.DecodeDeferPolicy] = None
-        adp_decode_defer.set_active_policy(None)
 
     def admission_rank(self, req_item: RequestQueueItem) -> Optional[int]:
         """The only rank a waiting request may be admitted on, or ``None`` for any.
@@ -452,6 +444,7 @@ class ADPRouter(ABC):
         attention_dp_config=None,
         async_transfer_manager=None,
         kv_balanced_admission_planner=None,
+        decode_defer: bool = False,
     ) -> "ADPRouter":
         """Factory method to create the appropriate ADP router.
 
@@ -464,6 +457,11 @@ class ADPRouter(ABC):
             async_transfer_manager: PyExecutor's AsyncTransferManager, used by
                 KVCacheAwareADPRouter to account for KV-transfer-in-progress
                 requests in per-rank load.  Ignored by DefaultADPRouter.
+            kv_balanced_admission_planner: The model's KV-balanced admission
+                planner (``RuntimeHooks.kv_balanced_admission_planner``), or None.
+            decode_defer: Whether the model opts into the decode deferral
+                (``RuntimeHooks.adp_decode_defer``); used by DefaultADPRouter
+                with KV-balanced admission only.
 
         Returns:
             A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
@@ -530,6 +528,7 @@ class ADPRouter(ABC):
                 attention_dp_config is not None and attention_dp_config.enable_kv_balanced_admission
             ),
             kv_balanced_admission_planner=kv_balanced_admission_planner,
+            decode_defer=decode_defer,
         )
 
     @abstractmethod
@@ -995,6 +994,7 @@ class DefaultADPRouter(ADPRouter):
         has_seq_slot_headroom: bool = False,
         kv_balanced_admission: bool = False,
         kv_balanced_admission_planner=None,
+        decode_defer: bool = False,
     ):
         super().__init__(dist, has_seq_slot_headroom=has_seq_slot_headroom)
         self.kv_balanced_admission = kv_balanced_admission
@@ -1015,16 +1015,16 @@ class DefaultADPRouter(ADPRouter):
                 f"KV-balanced admission uses the step-cost score "
                 f"({self.admission_score_tokens} KV tokens per request)"
             )
-        if kv_balanced_admission:
-            # A generation worker: hold requests of the most expensive rank out
-            # of a step when that shortens the step enough (adp_decode_defer).
+        if kv_balanced_admission and decode_defer:
+            # A generation worker of a model that opts in: hold requests of the
+            # most expensive rank out of a step when that shortens the step
+            # enough (adp_decode_defer).
             pp_size = getattr(dist, "pp_size", 1)
             self.decode_defer = adp_decode_defer.DecodeDeferPolicy.for_rank(
                 rank=dist.tp_rank,
                 world=dist.tp_size,
                 pipeline_parallel=isinstance(pp_size, int) and pp_size > 1,
             )
-            adp_decode_defer.set_active_policy(self.decode_defer)
         # Request id -> admitting rounds it was passed over in the window.
         self._kv_balance_skipped_rounds: Dict[int, int] = {}
 

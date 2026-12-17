@@ -443,6 +443,10 @@ class RuntimeHooks:
     # Replaces the attention-DP KV-balanced admission's window and planner
     # (attention_dp_config.enable_kv_balanced_admission); None keeps the engine's.
     kv_balanced_admission_planner: Optional[KvBalancedAdmissionPlanner] = None
+    # Attention-DP generation worker with KV-balanced admission: each step, the most expensive rank holds requests out
+    # of the step when that shortens the step enough (scheduler/adp_decode_defer.py). Its step cost model is fitted on
+    # the model that sets this field.
+    adp_decode_defer: bool = False
     # A subclass of the KV cache manager class the engine resolves for the model's own KV cache; the
     # engine builds this subclass instead (KvCacheCreator rejects a class that is not a subclass). A
     # separate draft model's KV cache manager is resolved from the draft model and does not use it.

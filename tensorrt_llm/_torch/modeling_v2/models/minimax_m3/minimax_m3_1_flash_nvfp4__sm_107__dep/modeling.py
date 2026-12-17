@@ -235,6 +235,9 @@ def dep_runtime_hooks() -> RuntimeHooks:
         # executor thread on two dedicated cores.
         disagg_gen_completion_reservation=True,
         executor_thread_pin_cores=2,
+        # With KV-balanced admission, the most expensive rank holds requests out of a step when that shortens the
+        # step enough; the deferral's step cost model is fitted on this model's generation steps.
+        adp_decode_defer=True,
         ctx_batch_wait_skip=True,
         postlaunch_admission=True,
         gpu_timestamps=True,

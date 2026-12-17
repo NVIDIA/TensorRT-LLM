@@ -1864,7 +1864,7 @@ class PyExecutor:
         # Router is built after async_transfer_manager so KVCacheAwareADPRouter
         # can receive the transfer-manager reference at construction time.
         router_hooks = runtime_hooks_of(model_engine.model)
-        router_hook_kwargs = {}
+        router_hook_kwargs = {"decode_defer": router_hooks.adp_decode_defer}
         if router_hooks.kv_balanced_admission_planner is not None:
             router_hook_kwargs[
                 "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner
@@ -1902,6 +1902,10 @@ class PyExecutor:
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
+        # The decode deferral the router plans is applied by the V2 scheduler.
+        if (router.decode_defer is not None
+                and isinstance(self.scheduler, KVCacheV2Scheduler)):
+            self.scheduler.set_decode_defer_policy(router.decode_defer)
         if hasattr(router, "set_publish_uncached_estimate"):
             router.set_publish_uncached_estimate(
                 getattr(self.scheduler, "ctx_demote_uncached_tokens", 0) > 0)

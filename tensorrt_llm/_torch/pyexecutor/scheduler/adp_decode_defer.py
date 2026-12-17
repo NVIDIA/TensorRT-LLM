@@ -41,9 +41,11 @@ per KV token, with defaults fitted on MiniMax-M3.1 generation steps at 64-80
 rows per rank. Holding a request pays off when many requests share a step, so
 the policy arms only on generation workers with at least ``min_world`` ranks.
 
-On by default on generation workers with at least ``DEFAULT_MIN_WORLD``
+Only a model that opts in (``RuntimeHooks.adp_decode_defer``) arms it, on a
+generation worker with KV-balanced admission and at least ``DEFAULT_MIN_WORLD``
 attention-DP ranks, with the default ``DecodeStepCostModel`` and
-``DEFAULT_MIN_GAP_ITERS``.
+``DEFAULT_MIN_GAP_ITERS``. The router owns the policy and its executor hands it
+to the scheduler (``KVCacheV2Scheduler.set_decode_defer_policy``).
 
 Kept free of executor types so the planner can be tested and replayed on the
 CPU.
@@ -339,17 +341,3 @@ class DecodeDeferPolicy:
         for rid in chosen:
             self._last_held[rid] = self._passes
         return set(chosen)
-
-
-# The generation worker's policy: armed by its attention-DP router, read by its
-# scheduler (one rank per process). Every router clears it when it is built.
-_ACTIVE: Optional[DecodeDeferPolicy] = None
-
-
-def set_active_policy(policy: Optional[DecodeDeferPolicy]) -> None:
-    global _ACTIVE
-    _ACTIVE = policy
-
-
-def active_policy() -> Optional[DecodeDeferPolicy]:
-    return _ACTIVE

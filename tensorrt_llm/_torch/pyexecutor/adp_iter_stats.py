@@ -228,6 +228,21 @@ def _restore_specdec_stats(
     return stats
 
 
+def _idle_kv_cache_stats(geometry: RankKvCacheStats) -> RankKvCacheStats:
+    """A KV snapshot of a rank that has used no block: ``geometry``'s pool size, all of it free, no activity."""
+    return RankKvCacheStats(
+        max_num_blocks=geometry.max_num_blocks,
+        free_num_blocks=geometry.max_num_blocks,
+        used_num_blocks=0,
+        tokens_per_block=geometry.tokens_per_block,
+        alloc_total_blocks=0,
+        alloc_new_blocks=0,
+        reused_blocks=0,
+        missed_blocks=0,
+        cache_hit_rate=0.0,
+    )
+
+
 def _kv_cache_stats_text(snapshot: RankKvCacheStats | None) -> str:
     """A rank's ``kvCacheStats`` row text, as serializing its restored stats would write it."""
     if snapshot is None:
@@ -307,16 +322,23 @@ class ADPIterStatsBuffer:
         self,
         rank: int,
         snapshot: Optional[RankKvCacheStats],
-        fallback: Optional[RankKvCacheStats],
+        rank0_snapshot: Optional[RankKvCacheStats],
     ) -> Optional[RankKvCacheStats]:
-        """``snapshot``, else (when the model opts in) this rank's last one, else ``fallback`` (rank 0's of this
-        iteration)."""
+        """``snapshot``, else (when the model opts in) this rank's last one, else an idle snapshot of this rank.
+
+        The idle snapshot has every block of the pool free and every cumulative counter at zero, so a stats
+        consumer adds nothing to this rank's counters. Only its pool geometry (``max_num_blocks``,
+        ``tokens_per_block``) comes from ``rank0_snapshot``; without that, the row carries none.
+        """
         if not self.fill_idle_kv_cache_stats:
             return snapshot
-        if snapshot is None:
-            return self._last_kv_cache_stats.get(rank, fallback)
-        self._last_kv_cache_stats[rank] = snapshot
-        return snapshot
+        if snapshot is not None:
+            self._last_kv_cache_stats[rank] = snapshot
+            return snapshot
+        last = self._last_kv_cache_stats.get(rank)
+        if last is not None or rank0_snapshot is None:
+            return last
+        return _idle_kv_cache_stats(rank0_snapshot)
 
     @staticmethod
     def make_payload(stats: IterationStats) -> RankIterStatsPayload:

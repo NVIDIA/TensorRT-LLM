@@ -30,7 +30,6 @@ from _torch.pyexecutor.kv_cache.test_kv_cache_v2_scheduler import (
     make_scheduler,
 )
 
-from tensorrt_llm._torch.pyexecutor.scheduler import adp_decode_defer
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_decode_defer import (
     DecodeDeferPolicy,
     DecodeStepCostModel,
@@ -40,13 +39,6 @@ from tensorrt_llm._torch.pyexecutor.scheduler.resident_decode import ResidentDec
 pytestmark = pytest.mark.cpu_only
 
 PROMPT = 100
-
-
-@pytest.fixture(autouse=True)
-def _no_active_defer_policy():
-    adp_decode_defer.set_active_policy(None)
-    yield
-    adp_decode_defer.set_active_policy(None)
 
 
 def _gen(rid, out_tokens=1, prompt=PROMPT):
@@ -94,10 +86,12 @@ def test_resident_seats_leave_context_and_disagg_requests_alone():
     assert ids(out.context_requests) == [7]
 
 
-def _defer_policy():
+def _defer_scheduler():
+    """A scheduler and the decode deferral policy it applies."""
     policy = DecodeDeferPolicy(rank=0, world=32, model=DecodeStepCostModel(), min_gap_iters=0)
-    adp_decode_defer.set_active_policy(policy)
-    return policy
+    sched = make_scheduler(make_kv_cache_manager(), max_batch_size=16, max_num_tokens=200)
+    sched.set_decode_defer_policy(policy)
+    return sched, policy
 
 
 def _plan(policy, decoding, count):
@@ -106,13 +100,8 @@ def _plan(policy, decoding, count):
     policy._pending = count
 
 
-def _defer_scheduler():
-    return make_scheduler(make_kv_cache_manager(), max_batch_size=16, max_num_tokens=200)
-
-
 def test_planned_request_is_held_once_and_the_holds_rotate():
-    policy = _defer_policy()
-    sched = _defer_scheduler()
+    sched, policy = _defer_scheduler()
     reqs = [_gen(i, prompt=1000 + i) for i in range(4)]
     _plan(policy, reqs, 1)
     out = sched.schedule_request(reqs, set())
@@ -128,12 +117,9 @@ def test_planned_request_is_held_once_and_the_holds_rotate():
 
 
 def test_attention_dp_dummy_and_a_lone_request_always_step():
-    policy = _defer_policy()
+    sched, policy = _defer_scheduler()
     dummy = _gen(0, prompt=10**9)
     dummy.is_attention_dp_dummy = True
     real = _gen(1)
     _plan(policy, [dummy, real], 1)
-    assert ids(_defer_scheduler().schedule_request([dummy, real], set()).generation_requests) == [
-        0,
-        1,
-    ]
+    assert ids(sched.schedule_request([dummy, real], set()).generation_requests) == [0, 1]

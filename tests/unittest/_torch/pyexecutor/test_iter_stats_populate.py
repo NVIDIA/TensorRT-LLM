@@ -1812,6 +1812,59 @@ def test_attention_dp_fanout_clears_when_rank0_stats_object_missing():
     assert buffer._rank0_kv_iter_stats == {}
 
 
+@pytest.mark.parametrize("fill", [False, True])
+def test_attention_dp_idle_row_kv_stats_stay_rank_local(fill: bool) -> None:
+    """An idle rank's row never carries rank 0's KV counters.
+
+    Without the fill the row carries none. With it the row repeats the rank's own last
+    snapshot; before the rank has one, it is a snapshot with no activity.
+    """
+    buffer = ADPIterStatsBuffer()
+    buffer.fill_idle_kv_cache_stats = fill
+    rank1_kv = []
+    for iter_id, rank1_offset in ((9, None), (10, 10), (11, None)):
+        rank0_stats = _make_adp_iteration_stats(iter_id=iter_id, num_context_requests=1)
+        rank0_stats.kv_cache_stats = _make_kv_cache_snapshot(0)
+        buffer.queue(rank0_stats, is_rank0=True)
+        if rank1_offset is None:
+            rank1_payload = RankIterStatsPayload(has_iter_stats=1, iter_stats_iter=iter_id)
+        else:
+            rank1_stats = _make_adp_iteration_stats(iter_id=iter_id)
+            rank1_stats.kv_cache_stats = _make_kv_cache_snapshot(rank1_offset)
+            rank1_payload = ADPIterStatsBuffer.make_payload(rank1_stats)
+        states = [
+            RankState(rank=0, iter_stats=buffer.next_payload()),
+            RankState(rank=1, iter_stats=rank1_payload),
+        ]
+        rows = [json.loads(row) for row in buffer.finalize(states, is_rank0=True)]
+        assert [row["attentionDpRank"] for row in rows] == [0, 1]
+        assert rows[0]["kvCacheStats"]["allocTotalBlocks"] == 50
+        rank1_kv.append(rows[1]["kvCacheStats"])
+
+    first_idle, measured, later_idle = rank1_kv
+    assert measured["allocTotalBlocks"] == 60
+    assert measured["maxNumBlocks"] == 120
+    if not fill:
+        assert first_idle is None
+        assert later_idle is None
+        return
+    # Before its first snapshot: rank 0's pool size, every block free, every counter zero.
+    assert first_idle["maxNumBlocks"] == 100
+    assert first_idle["freeNumBlocks"] == 100
+    assert first_idle["tokensPerBlock"] == 16
+    for key in (
+        "usedNumBlocks",
+        "allocTotalBlocks",
+        "allocNewBlocks",
+        "reusedBlocks",
+        "missedBlocks",
+    ):
+        assert first_idle[key] == 0
+    assert first_idle["cacheHitRate"] == 0.0
+    # Afterwards: the rank's own last snapshot.
+    assert later_idle == measured
+
+
 def test_attention_dp_fanout_aligns_non_rank0_to_rank0_iter():
     """Verify non-rank0 buffers synthesize zero payloads to align to rank 0."""
     rank1_stats = _make_adp_iteration_stats(iter_id=10, num_context_requests=3)

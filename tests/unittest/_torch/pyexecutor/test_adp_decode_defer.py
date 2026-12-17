@@ -23,25 +23,18 @@ import numpy as np
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
-from tensorrt_llm._torch.pyexecutor.scheduler import adp_decode_defer
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_decode_defer import (
     DecodeDeferPolicy,
     DecodeStepCostModel,
     plan_decode_deferral,
 )
-from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter, decode_work
+from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import ADPRouter, DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
+from tensorrt_llm.llmapi.llm_args import AttentionDpConfig
 
 pytestmark = pytest.mark.cpu_only
 
 MODEL = DecodeStepCostModel()
-
-
-@pytest.fixture(autouse=True)
-def _clean_policy():
-    adp_decode_defer.set_active_policy(None)
-    yield
-    adp_decode_defer.set_active_policy(None)
 
 
 def _step_eq(n, kv, held, model=MODEL):
@@ -147,41 +140,57 @@ def _dist(rank, world):
     return dist
 
 
-def test_decode_work_counts_generation_requests_only():
+def test_rank_state_counts_generation_requests_only():
+    router = DefaultADPRouter(dist=_dist(0, 32), kv_balanced_admission=True, decode_defer=True)
     reqs = [
-        Mock(state=LlmRequestState.GENERATION_IN_PROGRESS, py_orig_prompt_len=100),
-        Mock(state=LlmRequestState.DISAGG_GENERATION_INIT, py_orig_prompt_len=1000),
-        Mock(state=LlmRequestState.GENERATION_IN_PROGRESS, py_orig_prompt_len=30),
+        Mock(state=LlmRequestState.GENERATION_IN_PROGRESS, py_orig_prompt_len=100, py_request_id=0),
+        Mock(
+            state=LlmRequestState.DISAGG_GENERATION_INIT, py_orig_prompt_len=1000, py_request_id=1
+        ),
+        Mock(state=LlmRequestState.GENERATION_IN_PROGRESS, py_orig_prompt_len=30, py_request_id=2),
         Mock(
             state=LlmRequestState.GENERATION_IN_PROGRESS,
             py_orig_prompt_len=5,
+            py_request_id=3,
             is_attention_dp_dummy=True,
         ),
     ]
-    assert decode_work(reqs) == (2, 130)
+    state = router._build_local_rank_state(reqs, None, None, 0)
+    assert (state.num_decode_requests, state.num_decode_tokens) == (2, 130)
 
 
 @pytest.mark.parametrize(
     "world,kv_balanced,armed", [(32, True, True), (8, True, False), (32, False, False)]
 )
-def test_router_arms_on_large_generation_workers(world, kv_balanced, armed):
-    router = DefaultADPRouter(dist=_dist(0, world), kv_balanced_admission=kv_balanced)
+def test_router_arms_on_large_generation_workers_of_an_opted_in_model(world, kv_balanced, armed):
+    router = DefaultADPRouter(
+        dist=_dist(0, world), kv_balanced_admission=kv_balanced, decode_defer=True
+    )
     assert (router.decode_defer is not None) == armed
-    # A router publishes its policy (None when off) for its scheduler.
-    assert adp_decode_defer.active_policy() is router.decode_defer
 
 
-def test_a_later_router_clears_the_policy_of_an_earlier_executor():
-    earlier = DefaultADPRouter(dist=_dist(0, 32), kv_balanced_admission=True)
-    assert adp_decode_defer.active_policy() is earlier.decode_defer is not None
-    later = DefaultADPRouter(dist=_dist(0, 32), kv_balanced_admission=False)
-    assert later.decode_defer is None
-    assert adp_decode_defer.active_policy() is None
+def test_model_without_the_hook_gets_no_deferral():
+    """KV-balanced admission alone (a model that does not set RuntimeHooks.adp_decode_defer) defers nothing."""
+    adp_config = AttentionDpConfig(enable_kv_balanced_admission=True)
+    router = ADPRouter.create(
+        dist=_dist(0, 32), has_seq_slot_headroom=False, attention_dp_config=adp_config
+    )
+    assert isinstance(router, DefaultADPRouter)
+    assert router.kv_balanced_admission
+    assert router.decode_defer is None
+    assert router.rank_state_payload_width(False) == len(RankState(rank=0).serialize(False))
+    opted_in = ADPRouter.create(
+        dist=_dist(0, 32),
+        has_seq_slot_headroom=False,
+        attention_dp_config=adp_config,
+        decode_defer=True,
+    )
+    assert opted_in.decode_defer is not None
 
 
 def test_router_gathers_decode_work_and_plans():
     world = 32
-    router = DefaultADPRouter(dist=_dist(5, world), kv_balanced_admission=True)
+    router = DefaultADPRouter(dist=_dist(5, world), kv_balanced_admission=True, decode_defer=True)
     active = [
         Mock(
             state=LlmRequestState.GENERATION_IN_PROGRESS,
