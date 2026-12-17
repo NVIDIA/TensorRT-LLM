@@ -93,6 +93,8 @@ def test_llama4_image_rows_over_prompt_embeds(
     model = object.__new__(Llama4ForConditionalGeneration)
     image = torch.full((2, 4), 5.0)
     object.__setattr__(model, "mm_encoder", SimpleNamespace(forward=lambda params: [image]))
+    # forward runs the encoder unless the worker disables it.
+    object.__setattr__(model, "model_config", SimpleNamespace(disable_mm_encoder=False))
     inputs_embeds = torch.arange(16.0).reshape(4, 4)
     text = inputs_embeds[[0, 3]].clone()
 

@@ -858,6 +858,12 @@ if IS_CUTLASS_DSL_AVAILABLE:
     import cutlass
     import cutlass.cute as cute
 
+    def _current_cu_stream(tensor: torch.Tensor) -> cuda.CUstream:
+        if tensor.is_cuda:
+            return cuda.CUstream(
+                torch._C._cuda_getCurrentRawStream(tensor.get_device()))
+        return cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+
     from ..kernels.blackwell import fp8_block_scale_low_m_gemm as fp8_low_m
     from ..kernels.blackwell import kimi_k3_attn_res
     from ..kernels.blackwell.blockwise_gemm.blockwise_gemm import \
@@ -3739,8 +3745,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              cute.AddressSpace.gmem,
                              assumed_align=16)
 
-            torch_stream = torch.cuda.current_stream()
-            stream = cuda.CUstream(torch_stream.cuda_stream)
+            stream = _current_cu_stream(a)
 
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
@@ -3840,10 +3845,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             compiled_gemm(*exec_args, stream=stream)
             return c
 
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell",
-        mutates_args=("output", ),
-        device_types="cuda")
+        mutates_args=("output", ))
     def cute_dsl_nvfp4_grouped_gemm_finalize_inplace_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -4699,8 +4703,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             global_sf_ptr = make_ptr(cutlass.Float32, global_sf.data_ptr(),
                                      cute.AddressSpace.gmem)
 
-            torch_stream = torch.cuda.current_stream()
-            stream = cuda.CUstream(torch_stream.cuda_stream)
+            stream = _current_cu_stream(a)
 
             if isinstance(tactic, tuple):
                 mma_tiler_mn, cluster_shape_mn, raster_along_m = tactic
@@ -4814,10 +4817,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             return c, c_sf
 
-    @torch.library.custom_op(
+    @fast_custom_op(
         "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
-        mutates_args=(),
-        device_types="cuda")
+        mutates_args=())
     def cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,
@@ -10919,7 +10921,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                              c_tensor.data_ptr(),
                              cute.AddressSpace.gmem,
                              assumed_align=16)
-            stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+            stream = _current_cu_stream(a_tensor)
 
             cache_key = (use_2cta_instrs, mma_tiler_mn, cluster_shape_mn,
                          raster_along, swizzle_size)
@@ -10968,9 +10970,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         assert output.stride(2) == 1, "output N dim must be contiguous"
 
     # a/b: bf16, output: fp8 e4m3 (scale 1.0), possibly a strided column slice
-    @torch.library.custom_op("trtllm::cute_dsl_bf16_bmm_fp8out_blackwell",
-                             mutates_args=("output", ),
-                             device_types="cuda")
+    @fast_custom_op("trtllm::cute_dsl_bf16_bmm_fp8out_blackwell",
+                    mutates_args=("output", ))
     def cute_dsl_bf16_bmm_fp8out_blackwell(
         input: torch.Tensor,
         weight: torch.Tensor,

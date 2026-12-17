@@ -15,7 +15,7 @@
 
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
@@ -78,7 +78,7 @@ class DisaggregatedParams:
     first_gen_log_probs: Optional[List] = None
     first_gen_logits: Optional[List] = None
     ctx_request_id: Optional[int] = None
-    opaque_state: Optional[bytes] = None
+    opaque_state: Optional[bytes] = field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
     # If disagg_request_id is set, both context and generation requests will use it as underlying request id.
     disagg_request_id: Optional[int] = None

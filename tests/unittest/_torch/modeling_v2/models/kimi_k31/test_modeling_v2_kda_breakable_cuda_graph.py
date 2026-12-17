@@ -23,12 +23,12 @@ from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 pytestmark = pytest.mark.cpu_only
 
 #: The targets whose KDA layer registers itself in the model extra attributes' ``kda_layers``.
-_TARGETS = (
-    "kimi_k31_pro_mxfp4__sm_103__dep",
-    "kimi_k31_pro_mxfp4__sm_103__tep",
-    "kimi_k31_pro_mxfp4__sm_10x__default",
-    "kimi_k31_pro_nvfp4__sm_10x__default",
-)
+_KDA_LAYER_CLASSES = {
+    "kimi_k31_pro_mxfp4__sm_103__dep": "K31KDALinearAttention",
+    "kimi_k31_pro_mxfp4__sm_103__tep": "K31KDALinearAttention",
+    "kimi_k31_pro_mxfp4__sm_10x__default": "K31KdaLayer",
+    "kimi_k31_pro_nvfp4__sm_10x__default": "K31KdaLayer",
+}
 
 
 def _kda_layer(target: str, extra_attrs: dict, monkeypatch):
@@ -49,8 +49,9 @@ def _kda_layer(target: str, extra_attrs: dict, monkeypatch):
             gate_lower_bound=-5.0,
         ),
     )
+    layer_class = getattr(modeling, _KDA_LAYER_CLASSES[target])
     with MetaInitMode():
-        return modeling.K31KdaLayer(cfg, layer_idx=0, extra_attrs=extra_attrs)
+        return layer_class(cfg, layer_idx=0, extra_attrs=extra_attrs)
 
 
 def _engine(extra_attrs: dict) -> ModelEngine:
@@ -65,7 +66,7 @@ def _engine(extra_attrs: dict) -> ModelEngine:
     return engine
 
 
-@pytest.mark.parametrize("target", _TARGETS)
+@pytest.mark.parametrize("target", _KDA_LAYER_CLASSES)
 def test_engine_checks_registered_kda_layer(target, monkeypatch) -> None:
     extra_attrs = {}
     layer = _kda_layer(target, extra_attrs, monkeypatch)

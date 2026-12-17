@@ -2543,6 +2543,7 @@ class ModelConfig(Generic[TConfig]):
         if moe_tactic is None:
             moe_backend = moe_selection.resolve_backend(architecture,
                                                         quant_config)
+            kwargs['moe_backend'] = moe_backend
             moe_request = MoESelection(backend=moe_backend).request()
         else:
             # A tactic is the whole request; its literal is settled below,
@@ -2578,9 +2579,8 @@ class ModelConfig(Generic[TConfig]):
                 # experts do not narrow it.
                 tactic_layer_quant_config = cls._without_mtp_layers(
                     layer_quant_config, pretrained_config.num_hidden_layers)
-            moe_backend = moe_selection.resolve_backend(
+            kwargs['moe_backend'] = moe_selection.resolve_backend(
                 architecture, quant_config, tactic_layer_quant_config)
-        kwargs['moe_backend'] = moe_backend
         kwargs['moe_backend_requested'] = requested_moe_backend
 
         model_config = cls(pretrained_config=pretrained_config,
@@ -2791,8 +2791,9 @@ class ModelConfig(Generic[TConfig]):
 
         Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
         and invalidated whenever ``pretrained_config``, ``quant_config``,
-        ``modeling_v2_target``, a resolved declaration provider, or any field
-        tracked by ``_recurrent_spec_cache_fingerprint`` changes.
+        ``modeling_v2_target``, a declaration or dtype policy on the outer or
+        nested configs, or any tracked field changes. These fields include
+        the SSM cache dtype and the stochastic rounding flag.
         """
         # Imported lazily: the model registry imports this module.
         from tensorrt_llm._torch.models.modeling_utils import \
@@ -2872,8 +2873,9 @@ def _recurrent_spec_cache_fingerprint(
     modeling_v2_target: Optional[type] = None,
 ) -> tuple:
     """Value fingerprint for in-place mutations on the same config objects."""
-    from tensorrt_llm._torch.models.modeling_utils import \
-        _resolve_recurrent_state_spec_provider
+    from tensorrt_llm._torch.models.modeling_utils import (
+        _resolve_recurrent_state_dtype_provider,
+        _resolve_recurrent_state_spec_provider)
 
     text_cfg = getattr(pretrained_config, "text_config", None)
     llm_cfg = getattr(pretrained_config, "llm_config", None)
@@ -2881,13 +2883,14 @@ def _recurrent_spec_cache_fingerprint(
     def _config_fields(cfg: Any) -> Optional[tuple]:
         if cfg is None:
             return None
-        return (_resolve_recurrent_state_spec_provider(cfg), ) + tuple(
-            _freeze_fingerprint_value(getattr(cfg, field_name, None))
-            for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
+        return (_resolve_recurrent_state_spec_provider(cfg),
+                _resolve_recurrent_state_dtype_provider(cfg)) + tuple(
+                    _freeze_fingerprint_value(getattr(cfg, field_name, None))
+                    for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
 
     return (
-        getattr(quant_config, "mamba_ssm_cache_dtype", None)
-        if quant_config is not None else None,
+        getattr(quant_config, "mamba_ssm_cache_dtype", None),
+        getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
         _config_fields(pretrained_config),
         _config_fields(text_cfg),
         _config_fields(llm_cfg),

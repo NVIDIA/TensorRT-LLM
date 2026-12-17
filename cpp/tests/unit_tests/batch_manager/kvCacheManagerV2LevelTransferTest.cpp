@@ -579,4 +579,195 @@ TEST(KvCacheManagerV2LevelTableTest, SharedPrefixUsesBeamZeroPageIndices)
     cudaStreamDestroy(stream);
 }
 
+TEST(KvCacheManagerV2LevelTableTest, RecomputedNativePageUpgradesEncodedGpuLevelOnCommit)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // Request A commits block 0 and demotes it to gpu.lo; Request B recomputes block 0 in native gpu.hi and commits
+    // while A is still active on gpu.lo. The radix tree must upgrade to native gpu.hi for future Request C while A
+    // safely keeps its gpu.lo reference.
+    auto cfg = makeExplicitTieredConfig(4,
+        {
+            GpuCacheTierConfig{.quota = 8 * kPageBytes, .transfer = {1}},
+            GpuCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0},
+        });
+    cfg.enablePartialCommit = false;
+    auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
+    auto& storage = manager->storage();
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+    auto const tokens = makeTokenVec(500, 4);
+    auto cacheA = manager->createKvCache({}, {}, RequestIdType{1});
+    auto cacheB = manager->createKvCache({}, {}, RequestIdType{2});
+    ASSERT_TRUE(cacheA->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheB->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheA->resize(4, 4));
+    ASSERT_TRUE(cacheB->resize(4, 4));
+
+    auto const hotPg = storage.getPoolGroupIndex(kHotLevel, LifeCycleId{0});
+    int const slotA = cacheA->getBasePageIndices(LayerGroupId{0})[0];
+    int const slotB = cacheB->getBasePageIndices(LayerGroupId{0})[0];
+    auto const addrA = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotPg, SlotId{slotA}, PoolIndex{0}));
+    auto const addrB = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotPg, SlotId{slotB}, PoolIndex{0}));
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(addrA), 0x11, kPageBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaMemsetAsync(reinterpret_cast<void*>(addrB), 0xBB, kPageBytes, stream), cudaSuccess);
+    ASSERT_EQ(cudaStreamSynchronize(stream), cudaSuccess);
+
+    // A commits block 0 and moves it to gpu.lo.
+    cacheA->commit(toSpan(tokens));
+    auto moved = KvCache::transferBlocks({cacheA.get()}, {{BlockOrdinal{0}}}, CacheLevel{1});
+    ASSERT_EQ(moved.size(), 1U);
+    ASSERT_EQ(moved[0].moved, std::vector<BlockOrdinal>{BlockOrdinal{0}});
+    ASSERT_EQ(cacheA->pageInfo(LayerGroupId{0})[0].level, 1);
+
+    // B commits its recomputed native gpu.hi block 0 while A still holds gpu.lo.
+    cacheB->commit(toSpan(tokens));
+    auto const infoA = cacheA->pageInfo(LayerGroupId{0});
+    auto const infoB = cacheB->pageInfo(LayerGroupId{0});
+    EXPECT_TRUE(infoA[0].committed);
+    EXPECT_TRUE(infoA[0].full);
+    EXPECT_EQ(infoA[0].level, 1);
+    EXPECT_EQ(infoA[0].restoreLevel, 1);
+    EXPECT_EQ(infoB[0].level, 0);
+
+    // T1: Detached encoded reader A must survive repeated suspend()/resume() without LogicError or debug poison.
+    for (int iter = 0; iter < 10; ++iter)
+    {
+        cacheA->suspend();
+        ASSERT_TRUE(cacheA->resume(reinterpret_cast<CUstream>(stream)));
+        auto const postResumeA = cacheA->pageInfo(LayerGroupId{0});
+        ASSERT_EQ(postResumeA.size(), 1U);
+        EXPECT_EQ(postResumeA[0].level, 1);
+        EXPECT_EQ(postResumeA[0].restoreLevel, 1);
+    }
+
+    // A new Request C matching the same tokens must receive the upgraded native gpu.hi copy (0xBB).
+    auto cacheC = manager->createKvCache({}, toSpan(tokens), RequestIdType{3});
+    ASSERT_TRUE(cacheC->resume(reinterpret_cast<CUstream>(stream)));
+    auto const infoC = cacheC->pageInfo(LayerGroupId{0});
+    ASSERT_EQ(infoC.size(), 1U);
+    EXPECT_EQ(infoC[0].level, 0);
+    int const slotC = cacheC->getBasePageIndices(LayerGroupId{0})[0];
+    auto const addrC = std::get<MemAddress>(storage.slotAddress(kHotLevel, hotPg, SlotId{slotC}, PoolIndex{0}));
+    std::vector<uint8_t> bytesC(kPageBytes, 0);
+    ASSERT_EQ(cudaMemcpy(bytesC.data(), reinterpret_cast<void const*>(addrC), kPageBytes, cudaMemcpyDeviceToHost),
+        cudaSuccess);
+    EXPECT_TRUE(std::all_of(bytesC.begin(), bytesC.end(), [](uint8_t b) { return b == 0xBB; }));
+
+    cacheC->close();
+    cacheB->close();
+    cacheA->close();
+    auto const hotStats = manager->getStorageStatistics(kHotLevel);
+    auto const loStats = manager->getStorageStatistics(CacheLevel{1});
+    EXPECT_EQ(
+        hotStats[PoolGroupIndex{0}].free + hotStats[PoolGroupIndex{0}].evictable, hotStats[PoolGroupIndex{0}].total);
+    EXPECT_EQ(loStats[PoolGroupIndex{0}].free + loStats[PoolGroupIndex{0}].evictable, loStats[PoolGroupIndex{0}].total);
+
+    manager->shutdown();
+    cudaStreamDestroy(stream);
+}
+
+TEST(KvCacheManagerV2LevelTableTest, UpgradeEvictionQueuedEncodedPageSurvivesHostEvictionAndResume)
+{
+    ASSERT_EQ(cudaSetDevice(0), cudaSuccess);
+    // T2: Request A demotes block 0 to gpu.lo and suspends (page is queued for eviction into host.lo).
+    // Request B recomputes block 0 in native gpu.hi and commits (upgrading radix tree).
+    // Request C fills gpu.lo to trigger eviction to host.lo, then A resumes cleanly and D sees B's native gpu.hi.
+    auto cfg = makeExplicitTieredConfig(4,
+        {
+            GpuCacheTierConfig{.quota = 8 * kPageBytes, .transfer = {1}},
+            GpuCacheTierConfig{.quota = 2 * (kPageBytes / 2), .codecIndex = 0, .evict = {2}},
+            HostCacheTierConfig{.quota = 8 * (kPageBytes / 2), .codecIndex = 0, .restore = {1}},
+        });
+    cfg.enablePartialCommit = false;
+    auto manager = std::make_shared<KvCacheManager>(cfg, nullptr, std::make_unique<HalvingColdPageCodec>(2));
+    cudaStream_t stream{};
+    ASSERT_EQ(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), cudaSuccess);
+
+    auto const tokens = makeTokenVec(900, 4);
+    auto cacheA = manager->createKvCache({}, {}, RequestIdType{1});
+    auto cacheB = manager->createKvCache({}, {}, RequestIdType{2});
+    ASSERT_TRUE(cacheA->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheB->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheA->resize(4, 4));
+    ASSERT_TRUE(cacheB->resize(4, 4));
+
+    cacheA->commit(toSpan(tokens));
+    ASSERT_EQ(KvCache::transferBlocks({cacheA.get()}, {{BlockOrdinal{0}}}, CacheLevel{1})[0].moved,
+        (std::vector<BlockOrdinal>{BlockOrdinal{0}}));
+    cacheA->suspend();
+    ASSERT_TRUE(cacheA->pageInfo(LayerGroupId{0})[0].queued);
+
+    // B upgrades block 0 in radix tree while A's detached gpu.lo copy was queued for eviction.
+    cacheB->commit(toSpan(tokens));
+    EXPECT_EQ(cacheB->pageInfo(LayerGroupId{0})[0].level, 0);
+
+    // C fills every gpu.lo slot, forcing A's suspended detached gpu.lo page out to host.lo.
+    int const loTotal = static_cast<int>(manager->getStorageStatistics(CacheLevel{1})[PoolGroupIndex{0}].total);
+    ASSERT_GE(loTotal, 2);
+    auto const tokensC = makeTokenVec(1200, loTotal * 4);
+    auto cacheC = manager->createKvCache({}, {}, RequestIdType{3});
+    ASSERT_TRUE(cacheC->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheC->resize(loTotal * 4, loTotal * 4));
+    cacheC->commit(toSpan(tokensC));
+    std::vector<BlockOrdinal> cBlocks;
+    cBlocks.reserve(static_cast<size_t>(loTotal));
+    for (int i = 0; i < loTotal; ++i)
+    {
+        cBlocks.emplace_back(i);
+    }
+    ASSERT_EQ(KvCache::transferBlocks({cacheC.get()}, {cBlocks}, CacheLevel{1})[0].moved.size(),
+        static_cast<size_t>(loTotal));
+    EXPECT_EQ(cacheA->pageInfo(LayerGroupId{0})[0].level, 2);
+    EXPECT_EQ(cacheA->pageInfo(LayerGroupId{0})[0].restoreLevel, 1);
+
+    // Release C so gpu.lo has room, then A must resume cleanly from host.lo -> gpu.lo!
+    cacheC->close();
+    ASSERT_TRUE(cacheA->resume(reinterpret_cast<CUstream>(stream)));
+    EXPECT_EQ(cacheA->pageInfo(LayerGroupId{0})[0].level, 1);
+
+    // New Request D matching tokens must still see B's upgraded native gpu.hi page.
+    auto cacheD = manager->createKvCache({}, toSpan(tokens), RequestIdType{4});
+    ASSERT_TRUE(cacheD->resume(reinterpret_cast<CUstream>(stream)));
+    EXPECT_EQ(cacheD->pageInfo(LayerGroupId{0})[0].level, 0);
+
+    cacheD->close();
+    cacheB->close();
+    cacheA->close();
+    for (int lvl = 0; lvl < 3; ++lvl)
+    {
+        auto const st = manager->getStorageStatistics(CacheLevel{lvl});
+        EXPECT_EQ(st[PoolGroupIndex{0}].free + st[PoolGroupIndex{0}].evictable, st[PoolGroupIndex{0}].total);
+    }
+
+    // H4: Close a suspended request directly while its upgraded gpu.lo page is detached and queued for eviction ->
+    // its old gpu.lo slot must return to `free` (not stay stranded in `evictable`), while B stays reusable at gpu.hi.
+    auto const tokens2 = makeTokenVec(2400, 4);
+    auto cacheA2 = manager->createKvCache({}, {}, RequestIdType{5});
+    auto cacheB2 = manager->createKvCache({}, {}, RequestIdType{6});
+    ASSERT_TRUE(cacheA2->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheB2->resume(reinterpret_cast<CUstream>(stream)));
+    ASSERT_TRUE(cacheA2->resize(4, 4));
+    ASSERT_TRUE(cacheB2->resize(4, 4));
+    cacheA2->commit(toSpan(tokens2));
+    ASSERT_EQ(KvCache::transferBlocks({cacheA2.get()}, {{BlockOrdinal{0}}}, CacheLevel{1})[0].moved.size(), 1U);
+    cacheA2->suspend();
+    ASSERT_TRUE(cacheA2->pageInfo(LayerGroupId{0})[0].queued);
+    auto const loBeforeUpgrade = manager->getStorageStatistics(CacheLevel{1})[PoolGroupIndex{0}];
+    cacheB2->commit(toSpan(tokens2));
+    // Close A2 immediately without resuming it -> detached queued gpu.lo page must be excluded and freed!
+    cacheA2->close();
+    auto const loAfterClose = manager->getStorageStatistics(CacheLevel{1})[PoolGroupIndex{0}];
+    EXPECT_EQ(loAfterClose.free, loBeforeUpgrade.free + 1);
+    EXPECT_EQ(loAfterClose.evictable, loBeforeUpgrade.evictable - 1);
+    auto cacheC2 = manager->createKvCache({}, toSpan(tokens2), RequestIdType{7});
+    ASSERT_TRUE(cacheC2->resume(reinterpret_cast<CUstream>(stream)));
+    EXPECT_EQ(cacheC2->pageInfo(LayerGroupId{0})[0].level, 0);
+    cacheC2->close();
+    cacheB2->close();
+
+    manager->shutdown();
+    cudaStreamDestroy(stream);
+}
+
 } // namespace

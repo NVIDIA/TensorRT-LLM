@@ -145,13 +145,6 @@ KvCache::KvCache(KvCacheManager& manager, ReuseScope reuseScope, std::optional<L
 
 KvCache::~KvCache()
 {
-    // A closed cache that no Batch holds has nothing to release, so it skips the API lock and cannot
-    // deadlock with a lossless host-drop eviction waiting on this thread. close() already took it out
-    // of the living caches.
-    if (mClosed.load(std::memory_order_acquire) && mBatch == nullptr)
-    {
-        return;
-    }
     // A sleep transition may already be visiting this cache, even if another manager has poisoned KVCM2.
     OptionalGilRelease const gilRelease;
     auto const apiLock = mManager->lockExclusive();
@@ -1372,7 +1365,6 @@ void KvCache::close()
         mGroupHistoryLengths.clear();
     }
     mStatus = Status::CLOSED;
-    mClosed.store(true, std::memory_order_release);
     _onPageStorageChanged();
     mManager->unregisterKvCache(this);
 }
@@ -3075,13 +3067,15 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
             }
             bool isLocked = std::holds_alternative<SharedPageLock>(bp);
             auto const& storage = mManager->storage();
+            bool const upgradeEncoded = existingPage != nullptr && storage.usesExplicitRouting()
+                && storage.cacheFormat(existingPage->cacheLevel) != kNativeFormat;
             if (existingPage != nullptr && existingPage->cacheLevel != kHotLevel
-                && (storage.hasRemoteLevel()
+                && (storage.hasRemoteLevel() || upgradeEncoded
                     || (!storage.isReadInPlaceLevel(existingPage->cacheLevel)
                         && storage.lockLevel(*existingPage) != kHotLevel)))
             {
-                // Keep the recomputed page. Restoring the old copy could need a slot in a full read-in-place
-                // pool or trigger remote I/O. Other requests retain their references to the old copy.
+                // Keep the recomputed native page when the tree holds an encoded/remote/non-hot-lockable copy.
+                // Other active requests retain their SharedPtr references to the old copy.
                 if (auto* lock = std::get_if<SharedPageLock>(&bp))
                 {
                     auto up = dynamicPointerCast<UncommittedPage>(lock->page());
@@ -3093,7 +3087,7 @@ void KvCache::_commitBlock(int ord, bool isLast, bool commitSsm, bool moveSsm, b
                         // Kept until ours took over its retention, as reusing it would have kept it.
                         SharedPtr<Page> const supersededPage
                             = superseded != nullptr ? superseded->sharedFromThis() : SharedPtr<Page>{};
-                        if (superseded != nullptr && superseded->scheduledForEviction())
+                        if (superseded != nullptr && superseded->scheduledForEviction() && !superseded->holder.lock())
                         {
                             superseded->manager->excludeFromEviction(*superseded);
                         }

@@ -725,6 +725,7 @@ def test_kda_mtp_replay_history_follows_a_suspended_request(slot_taken):
         assert torch.equal(got, want), f"verify round {round_idx}"
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
     "cache", ["replay_state", "other_state", "attention", "no_cache", "event_only"]
 )

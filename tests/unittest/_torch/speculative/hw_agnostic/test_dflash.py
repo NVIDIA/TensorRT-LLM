@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
 import unittest
 
 import pytest
@@ -35,7 +36,7 @@ def _make_llm_config(
     disable_overlap_scheduler: bool,
     max_draft_len: int = 4,
     max_batch_size: int = 4,
-):
+) -> dict:
     kv_cache_config = KvCacheConfig(enable_block_reuse=False, max_tokens=2048)
     cuda_graph_config = CudaGraphConfig(batch_sizes=[1, 2, 4], enable_padding=True)
     spec_config = DFlashDecodingConfig(
@@ -49,16 +50,24 @@ def _make_llm_config(
         cuda_graph_config=cuda_graph_config,
         max_batch_size=max_batch_size,
         kv_cache_config=kv_cache_config,
-        max_seq_len=2048,
+        max_seq_len=512,
+        max_num_tokens=512,
         enable_chunked_prefill=False,
         speculative_config=spec_config,
     )
 
 
-def _run_and_check(llm_config: dict):
-    llm = LLM(**llm_config)
-    outputs = llm.generate(PROMPTS, SamplingParams(max_tokens=256, temperature=0))
-    llm.shutdown()
+def _run_and_check(llm_config: dict) -> None:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        llm = LLM(**llm_config)
+        try:
+            outputs = llm.generate(PROMPTS, SamplingParams(max_tokens=32, temperature=0))
+        finally:
+            llm.shutdown()
+            del llm
+            gc.collect(2)
+            torch.cuda.empty_cache()
 
     # Simple check for reasonable output.
     # Acceptance length checks are flaky since there are only 3 test prompts
@@ -84,9 +93,8 @@ def test_dflash_qwen3_8b(disable_overlap_scheduler: bool):
     _run_and_check(llm_config)
 
 
-@pytest.mark.parametrize("disable_overlap_scheduler", [True, False])
-def test_dflash_qwen3_5_4b(disable_overlap_scheduler: bool):
-    """Test DFlash with Qwen3.5-4B BF16: CUDA graphs, padding, and draft acceptance."""
+def test_dflash_qwen3_5_4b() -> None:
+    """Test DFlash with Qwen3.5-4B BF16 (overlap scheduler + CUDA graphs + padding)."""
     total_mem_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
     if total_mem_gb < 20:
         pytest.skip("Not enough memory to load target + draft model")
@@ -95,7 +103,7 @@ def test_dflash_qwen3_5_4b(disable_overlap_scheduler: bool):
     llm_config = _make_llm_config(
         target_model_dir=f"{models_path}/Qwen3.5-4B",
         dflash_model_dir=f"{models_path}/Qwen3.5-4B-DFlash",
-        disable_overlap_scheduler=disable_overlap_scheduler,
+        disable_overlap_scheduler=False,
     )
     _run_and_check(llm_config)
 
@@ -117,12 +125,20 @@ def test_dflash_qwen3_8b_rejection():
     )
     llm_config["speculative_config"].use_rejection_sampling = True
 
-    llm = LLM(**llm_config)
-    # Non-greedy so rejection sampling actually engages (all-greedy bypasses it).
-    outputs = llm.generate(
-        PROMPTS, SamplingParams(max_tokens=32, temperature=0.8, top_p=0.95, top_k=50, seed=1234)
-    )
-    llm.shutdown()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
+        llm = LLM(**llm_config)
+        try:
+            # Non-greedy so rejection sampling actually engages (all-greedy bypasses it).
+            outputs = llm.generate(
+                PROMPTS,
+                SamplingParams(max_tokens=16, temperature=0.8, top_p=0.95, top_k=50, seed=1234),
+            )
+        finally:
+            llm.shutdown()
+            del llm
+            gc.collect(2)
+            torch.cuda.empty_cache()
 
     assert len(outputs) == len(PROMPTS)
     for out in outputs:

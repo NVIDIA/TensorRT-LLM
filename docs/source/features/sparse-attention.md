@@ -397,6 +397,11 @@ generation instances of a disaggregated deployment must use the same dtype, and 
 `fp8` the same `TRTLLM_CSA2_SWA_FP8_AMAX` storage scale: a peer whose SWA records differ
 is rejected when it registers.
 
+CSA2 context preparation uses the main Python bindings to pack shared KV staging
+offsets and scan mapped page-table bounds on the CPU. Small shared plans are
+packed in Python. Packing and page scanning fall back independently when their
+native helper is unavailable or declines the input.
+
 Candidate-consumer layers (index-source layers after the checkpoint's
 `candidate_source_layer_id`; the released checkpoint has them) score their
 candidates with DeepGEMM sparse MQA logits. A checkpoint with such layers needs

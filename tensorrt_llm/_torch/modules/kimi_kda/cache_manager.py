@@ -19,6 +19,8 @@ if sys.version_info[:2] >= (3, 12):
 else:
     from typing_extensions import override
 
+from tensorrt_llm._torch.kda_prefill_schedule import KdaCopySite
+from tensorrt_llm._torch.pyexecutor.device_copy import upload
 from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
@@ -32,8 +34,13 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _host_slots_to_device,
     _is_disagg_context_server,
     _promote_intermediate_states,
+    _reset_mamba_seed_buffer,
     _resolve_base_geometry_from_source,
     _stack_state_views,
+    allocate_mamba_seed_buffer,
+)
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
+    compute_deterministic_mamba_seed as compute_deterministic_mamba_seed,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
     MambaHybridCacheManagerV2,
@@ -41,6 +48,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
+from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
@@ -57,44 +65,7 @@ from .replay_region import REPLAY_STATE_REGION, KDAReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
-
-_MAMBA_SSM_SEED_MASK = (1 << 62) - 1
-_MAMBA_SSM_UINT64_MASK = (1 << 64) - 1
-_MAMBA_SSM_SEED_BASE = 0x6A09E667F3BCC908
-_MAMBA_SSM_SEED_MIX_COUNTER = 0x2545F4914F6CDD1D
-_MAMBA_SSM_SEED_MIX_SLOT = 0x1B873593CC9E2D51
-_MAMBA_SSM_SEED_MIX_RANK = 0x9E3779B97F4A7C15
-
-
-def _splitmix64(value: int) -> int:
-    """Return the SplitMix64 finalizer for ``value``."""
-    value = (value + 0x9E3779B97F4A7C15) & _MAMBA_SSM_UINT64_MASK
-    value ^= value >> 30
-    value = (value * 0xBF58476D1CE4E5B9) & _MAMBA_SSM_UINT64_MASK
-    value ^= value >> 27
-    value = (value * 0x94D049BB133111EB) & _MAMBA_SSM_UINT64_MASK
-    value ^= value >> 31
-    return value & _MAMBA_SSM_UINT64_MASK
-
-
-def compute_deterministic_mamba_seed(counter: int, slot: int, rank_offset: int) -> int:
-    """Return a reproducible, nonzero int64 Philox seed."""
-    folded = (
-        _MAMBA_SSM_SEED_BASE
-        + counter * _MAMBA_SSM_SEED_MIX_COUNTER
-        + slot * _MAMBA_SSM_SEED_MIX_SLOT
-        + rank_offset * _MAMBA_SSM_SEED_MIX_RANK
-    ) & _MAMBA_SSM_UINT64_MASK
-    seed = _splitmix64(folded) & _MAMBA_SSM_SEED_MASK
-    return seed or 1
-
-
-def allocate_mamba_seed_buffer(
-    cache_size: int, rank_offset: int, device: torch.device
-) -> torch.Tensor:
-    """Allocate the graph-stable per-slot Philox seed buffer."""
-    seeds = [compute_deterministic_mamba_seed(0, slot, rank_offset) for slot in range(cache_size)]
-    return torch.tensor(seeds, dtype=torch.int64, device=device)
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -813,19 +784,12 @@ class KDAReplayState:
         if self.rand_seed is None or not host_slots:
             return
         self._seed_request_counter += 1
-        seeds = [
-            compute_deterministic_mamba_seed(
-                self._seed_request_counter,
-                slot,
-                self._seed_rank_offset,
-            )
-            for slot in host_slots
-        ]
-        slots = _host_slots_to_device(host_slots, self.rand_seed.device)
-        self.rand_seed[slots] = torch.tensor(
-            seeds,
-            dtype=torch.int64,
-            device=self.rand_seed.device,
+        _reset_mamba_seed_buffer(
+            self.rand_seed,
+            _host_slots_to_device(host_slots, self.rand_seed.device),
+            host_slots,
+            counter=self._seed_request_counter,
+            rank_offset=self._seed_rank_offset,
         )
 
     def reset_slots(
@@ -1527,7 +1491,122 @@ def _insert_draft_pool_ratio(
     return ratio
 
 
-class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
+class KDAReplayHost:
+    """Shared slot lookup, suspension and host-draft acceptance for KDA managers."""
+
+    if TYPE_CHECKING:
+        kv_cache_map: dict[int, _KVCache]
+        _request_id_to_state_index: dict[int, int]
+        _request_id_to_is_dummy: dict[int, bool]
+
+        @property
+        def cuda_state_indices(self) -> torch.Tensor: ...
+        def _forget_state_index(self, request_id: int) -> None: ...
+
+    _kda_replay_region: KDAReplayRegion | None = None
+    _kda_replay: KDAReplayState | None = None
+
+    @property
+    def replay_layer_group_id(self) -> int | None:
+        region = self._kda_replay_region
+        return region.group_id if region is not None else None
+
+    @property
+    def cuda_replay_state_indices(self) -> torch.Tensor:
+        region = self._kda_replay_region
+        return (
+            region.cuda_indices(self.cuda_state_indices)
+            if region is not None
+            else self.cuda_state_indices
+        )
+
+    def get_replay_state_indices(
+        self, request_ids: list[int] | None = None
+    ) -> torch.Tensor | list[int]:
+        if request_ids is None:
+            return self.cuda_replay_state_indices
+        region = self._kda_replay_region
+        if region is None or region.group_id is None:
+            # The replay buffers share the recurrent-state slots.
+            return [self._request_id_to_state_index[rid] for rid in request_ids]
+        return region.request_indices(request_ids)
+
+    def suspend_request(self, request) -> None:
+        """Defer seeding a transferred request until it has an active slot again."""
+        replay = self._kda_replay
+        request_id = request.py_request_id
+        cache = self.kv_cache_map.get(request_id)
+        if (
+            replay is not None
+            and request_id in self._request_id_to_state_index
+            and cache is not None
+            and cache.is_active
+        ):
+            if request_id in replay.acceptance_pending:
+                raise RuntimeError(
+                    f"Request {request_id} is being suspended before update_resources "
+                    "recorded the acceptance of its last verify in its KDA replay state"
+                )
+            if request_id in replay.unseeded_requests:
+                # Its replay caches have not been seeded from the transferred
+                # state. Forget its slot so a transfer completion does not seed
+                # it while suspended; it is seeded when it resumes.
+                replay.unseeded_requests.remove(request_id)
+                replay.seed_on_resume.add(request_id)
+                self._forget_state_index(request_id)
+        super().suspend_request(request)
+
+    def _record_replay_request_acceptance(self, scheduled_batch: ScheduledRequests) -> None:
+        replay = self._kda_replay
+        if replay is None or replay.prev_num_accepted_tokens is None:
+            return
+        generation_requests = scheduled_batch.generation_requests
+        replay.acceptance_pending.difference_update(
+            request.py_request_id for request in generation_requests
+        )
+        drafted_requests = [
+            request
+            for request in generation_requests
+            if request.py_draft_tokens is not None and len(request.py_draft_tokens) > 0
+        ]
+        if not drafted_requests:
+            return
+        if len(drafted_requests) != len(generation_requests):
+            raise RuntimeError(
+                "Mixed drafted/undrafted generation batch is not supported "
+                "for KDA replay bookkeeping"
+            )
+        state_index_map = self._request_id_to_state_index
+        dummy_map = self._request_id_to_is_dummy
+        active_requests = [
+            request for request in generation_requests if request.py_request_id in state_index_map
+        ]
+        if not active_requests:
+            return
+        device = replay.prev_num_accepted_tokens.device
+        request_ids = [request.py_request_id for request in active_requests]
+        indices = self.get_replay_state_indices(request_ids)
+        accepted = [request.py_num_accepted_draft_tokens for request in active_requests]
+        replay_indices, accepted_drafts = (
+            upload(
+                KdaCopySite.DRAFT_ACCEPTANCE,
+                [*indices, *accepted],
+                dtype=torch.int32,
+                device=device,
+            )
+            .view(2, len(request_ids))
+            .unbind()
+        )
+        is_dummy_request = upload(
+            KdaCopySite.DRAFT_ACCEPTANCE,
+            [dummy_map.get(rid, False) for rid in request_ids],
+            dtype=torch.bool,
+            device=device,
+        )
+        replay.record_acceptance(replay_indices, accepted_drafts, is_dummy_request)
+
+
+class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCacheManagerV2):
     """KDA/MLA cache layout and K3-only replay lifecycle handling.
 
     With an NVFP4 KV cache the MLA latent cache takes the FP4 MLA V2 layout
@@ -1543,7 +1622,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     # GPU cache level. The KDA layers' recurrent state never goes there. Subclasses (the Modeling V2 targets'
     # managers) do not inherit this: they bring attention code of their own.
     cache_levels_attention_enters_staging = True
-    _kda_replay_region: KDAReplayRegion | None = None
     # Draft-owned attention layers kept after the target layers (layer_specs).
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     _kda_mtp_replay = False
@@ -1929,31 +2007,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
             )
         super()._setup_model_state()
 
-    @property
-    def replay_layer_group_id(self) -> int | None:
-        region = self._kda_replay_region
-        return region.group_id if region is not None else None
-
-    @property
-    def cuda_replay_state_indices(self) -> torch.Tensor:
-        region = self._kda_replay_region
-        return (
-            region.cuda_indices(self.cuda_state_indices)
-            if region is not None
-            else self.cuda_state_indices
-        )
-
-    def get_replay_state_indices(
-        self, request_ids: list[int] | None = None
-    ) -> torch.Tensor | list[int]:
-        if request_ids is None:
-            return self.cuda_replay_state_indices
-        region = self._kda_replay_region
-        if region is None or region.group_id is None:
-            # The replay buffers share the recurrent-state slots.
-            return [self._request_id_to_state_index[rid] for rid in request_ids]
-        return region.request_indices(request_ids)
-
     @override
     def _restore_memory_bindings(self) -> None:
         super()._restore_memory_bindings()
@@ -2049,31 +2102,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
                 ratio, block_bytes, full_history, keys.index(draft_keys.pop())
             ),
         )
-
-    @override
-    def suspend_request(self, request) -> None:
-        replay = self._kda_replay
-        request_id = request.py_request_id
-        cache = self.kv_cache_map.get(request_id)
-        if (
-            replay is not None
-            and request_id in self._request_id_to_state_index
-            and cache is not None
-            and cache.is_active
-        ):
-            if request_id in replay.acceptance_pending:
-                raise RuntimeError(
-                    f"Request {request_id} is being suspended before update_resources "
-                    "recorded the acceptance of its last verify in its KDA replay state"
-                )
-            if request_id in replay.unseeded_requests:
-                # Its replay caches have not been seeded from the transferred
-                # state. Forget its slot so a transfer completion does not seed
-                # it while suspended; it is seeded when it resumes.
-                replay.unseeded_requests.remove(request_id)
-                replay.seed_on_resume.add(request_id)
-                del self._request_id_to_state_index[request_id]
-        super().suspend_request(request)
 
     @override
     def _setup_state_indices(self, requests, num_contexts: int = 0) -> None:
@@ -2233,51 +2261,6 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
         ):
             self._record_replay_request_acceptance(scheduled_batch)
 
-    def _record_replay_request_acceptance(self, scheduled_batch: object) -> None:
-        replay = self._kda_replay
-        if replay.prev_num_accepted_tokens is None:
-            return
-        generation_requests = scheduled_batch.generation_requests
-        replay.acceptance_pending.difference_update(
-            request.py_request_id for request in generation_requests
-        )
-        drafted_requests = [
-            request
-            for request in generation_requests
-            if request.py_draft_tokens is not None and len(request.py_draft_tokens) > 0
-        ]
-        if not drafted_requests:
-            return
-        if len(drafted_requests) != len(generation_requests):
-            raise RuntimeError(
-                "Mixed drafted/undrafted generation batch is not supported "
-                "for KDA replay bookkeeping"
-            )
-        state_index_map = self._request_id_to_state_index
-        dummy_map = self._request_id_to_is_dummy
-        active_requests = [
-            request for request in generation_requests if request.py_request_id in state_index_map
-        ]
-        if not active_requests:
-            return
-        device = replay.prev_num_accepted_tokens.device
-        replay_indices = torch.tensor(
-            self.get_replay_state_indices([request.py_request_id for request in active_requests]),
-            dtype=torch.int32,
-            device=device,
-        )
-        accepted_drafts = torch.tensor(
-            [request.py_num_accepted_draft_tokens for request in active_requests],
-            dtype=torch.int32,
-            device=device,
-        )
-        is_dummy_request = torch.tensor(
-            [dummy_map.get(request.py_request_id, False) for request in active_requests],
-            dtype=torch.bool,
-            device=device,
-        )
-        replay.record_acceptance(replay_indices, accepted_drafts, is_dummy_request)
-
     @override
     def on_state_transfer_complete(self, request_ids: list[int]) -> None:
         replay = self._kda_replay
@@ -2289,6 +2272,26 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, MambaHybridCacheManagerV2):
     def seed_kda_replay_caches_for_disagg_gen(self, request_ids: list[int]) -> None:
         """Compatibility entry point; the executor uses the generic transfer hook."""
         self.on_state_transfer_complete(request_ids)
+
+
+def get_kimi_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype | None:
+    """Only the linear-attention variant stores KDA state."""
+    from tensorrt_llm._torch.pyexecutor.config_utils import is_kimi_linear
+
+    if not is_kimi_linear(pretrained_config):
+        return requested_dtype
+    return resolve_kda_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
+
+
+def resolve_kda_state_dtype(
+    pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+) -> torch.dtype:
+    """Choose and validate the cache dtype for a model with KDA layers."""
+    dtype = requested_dtype or resolve_kimi_ssm_cache_dtype(pretrained_config)
+    validate_kimi_state_cache_dtype(dtype, stochastic_rounding)
+    return dtype
 
 
 def resolve_kimi_ssm_cache_dtype(config) -> torch.dtype:
@@ -2383,6 +2386,7 @@ def get_kimi_cache_params(config, *, spec_config=None, quant_config=None):
 
 
 __all__ = [
+    "KDAReplayHost",
     "KDA_MTP_REPLAY_HISTORY_SIZE",
     "KDAIntermediateLayerCache",
     "KDAIntermediateState",
@@ -2395,6 +2399,7 @@ __all__ = [
     "create_kda_replay_state",
     "get_kda_replay_num_spec",
     "get_kimi_cache_params",
+    "get_kimi_state_dtype",
     "kda_mtp_replay_unsupported_reason",
     "resolve_kda_spec_options",
     "resolve_kimi_ssm_cache_dtype",
