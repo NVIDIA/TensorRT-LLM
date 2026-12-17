@@ -269,6 +269,7 @@ class KVCacheV2Scheduler(RequestScheduler):
     _lockstep_remote_managers: tuple = ()
 
     _ctx_decoder_held = False
+    _adp_prefill_hold = False
     # Holds since take_decision_counters (see RequestScheduler.take_decision_counters).
     _num_gen_init_cap_holds = 0
     _num_gen_init_transfer_budget_holds = 0
@@ -683,6 +684,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Decoder window whose final-window chunks this pass holds (ctx_decoder_batch.py); 0: none.
         self._ctx_decoder_hold_window = 0
         self._ctx_decoder_held = False
+        # Single-pass attention-DP prefill cadence hold: skip Phase 2 context admission while
+        # keeping all active requests visible to Phase 1 preemption and starvation tracking.
+        self._adp_prefill_hold = False
         self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
 
@@ -790,6 +794,10 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._num_ctx_decoder_hold_passes += self._ctx_decoder_held
         self._ctx_decoder_hold_window = int(window)
         self._ctx_decoder_held = False
+
+    def set_adp_prefill_hold(self, hold: bool) -> None:
+        """Hold all context admission for this pass (True) without hiding requests from Phase 1."""
+        self._adp_prefill_hold = bool(hold)
 
     def _ctx_decoder_hold_chunk(self, req: LlmRequest, chunk_size: int) -> int:
         """The chunk of a hold pass: unchanged, cut back to the final window, or 0 (held whole)."""
@@ -1476,7 +1484,9 @@ class KVCacheV2Scheduler(RequestScheduler):
                 uncounted_ids.add(req.py_request_id)
                 eligible_left -= 1
 
-        for starved_pass, ctx_requests in ((False, pending_ctx), (True, starved_ctx)):
+        adp_prefill_held = self._adp_prefill_hold and bool(pending_ctx or starved_ctx)
+        ctx_passes = () if self._adp_prefill_hold else ((False, pending_ctx), (True, starved_ctx))
+        for starved_pass, ctx_requests in ctx_passes:
             if starved_pass:
                 if not starved_ctx:
                     break
@@ -1650,8 +1660,9 @@ class KVCacheV2Scheduler(RequestScheduler):
             or evicted
             or recompute_paused
             or deferred_behind_contributor
-            # A decoder-batching hold defers a request by one pass on purpose.
+            # A decoder-batching or attention-DP cadence hold defers context on purpose.
             or self._ctx_decoder_held
+            or adp_prefill_held
         )
         if (
             self.remote_tail_phase is None
@@ -1670,14 +1681,19 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
 
         if self._ctx_demote_uncached_tokens:
-            # Iterations spent demoted. Rebuilt every iteration from the
-            # requests demoted in it, so it cannot leak.
-            self._ctx_demote_skips = {
-                rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
-            }
-            self._ctx_demote_released.intersection_update(
-                req.py_request_id for req in active_requests
-            )
+            active_ids = {req.py_request_id for req in active_requests}
+            if self._adp_prefill_hold:
+                # Preserve demotion counters across cadence hold passes while pruning finished ids.
+                self._ctx_demote_skips = {
+                    rid: cnt for rid, cnt in self._ctx_demote_skips.items() if rid in active_ids
+                }
+            else:
+                # Iterations spent demoted. Rebuilt every iteration from the
+                # requests demoted in it, so it cannot leak.
+                self._ctx_demote_skips = {
+                    rid: self._ctx_demote_skips.get(rid, 0) + 1 for rid in demoted_ids
+                }
+            self._ctx_demote_released.intersection_update(active_ids)
 
         # Phase and frozen-membership deferrals are not KV capacity stalls.
         self._detect_deadlock(

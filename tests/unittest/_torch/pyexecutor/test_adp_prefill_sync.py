@@ -23,6 +23,7 @@ from pydantic import ValidationError
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm.llmapi.llm_args import AttentionDpConfig
 
 pytestmark = pytest.mark.cpu_only
@@ -31,8 +32,9 @@ pytestmark = pytest.mark.cpu_only
 class _BarrierDist:
     """Thread-synchronized mock of ``Distributed.tp_allgather_int64``."""
 
-    def __init__(self, world_size: int):
+    def __init__(self, world_size: int, *, pp_size: int = 1):
         self.world_size = world_size
+        self.pp_size = pp_size
         self._barrier = threading.Barrier(world_size)
         self._slots = [None] * world_size
         self.call_counts = [0] * world_size
@@ -41,6 +43,8 @@ class _BarrierDist:
         parent = self
 
         class _RankDist:
+            pp_size = parent.pp_size
+
             def tp_allgather_int64(self, values):
                 parent.call_counts[rank] += 1
                 parent._slots[rank] = list(values)
@@ -50,6 +54,31 @@ class _BarrierDist:
                 return gathered
 
         return _RankDist()
+
+
+class _FakeV2Scheduler:
+    """Minimal scheduler exposing ``set_adp_prefill_hold`` and chunking config."""
+
+    def __init__(
+        self,
+        *,
+        max_num_tokens: int = 8192,
+        chunking_enabled: bool = True,
+        chunk_unit_size: int = 32,
+        supports_hold: bool = True,
+    ):
+        self.max_num_tokens = max_num_tokens
+        self.chunking_enabled = chunking_enabled
+        self.chunk_unit_size = chunk_unit_size
+        self.tokens_per_block = 32
+        self.adp_prefill_hold = False
+        self.hold_history: list[bool] = []
+        if supports_hold:
+            self.set_adp_prefill_hold = self._set_adp_prefill_hold
+
+    def _set_adp_prefill_hold(self, hold: bool) -> None:
+        self.adp_prefill_hold = bool(hold)
+        self.hold_history.append(self.adp_prefill_hold)
 
 
 def _ctx_req(req_id: int, remaining: int, *, uncached: int | None = None, reusable: int = 0):
@@ -84,6 +113,7 @@ def _make_executor(
     max_num_tokens=8192,
     chunking_enabled=True,
     chunk_unit_size=32,
+    supports_hold=True,
     enable_attention_dp=True,
     enable_balance=True,
     max_total_draft_tokens=3,
@@ -100,11 +130,11 @@ def _make_executor(
     exec_obj.max_total_draft_tokens = max_total_draft_tokens
     exec_obj.inflight_req_ids = set()
     exec_obj.dist = dist
-    inner = SimpleNamespace(
+    inner = _FakeV2Scheduler(
         max_num_tokens=max_num_tokens,
         chunking_enabled=chunking_enabled,
         chunk_unit_size=chunk_unit_size,
-        tokens_per_block=32,
+        supports_hold=supports_hold,
     )
     exec_obj.scheduler = SimpleNamespace(scheduler=inner)
     return exec_obj, inner
@@ -162,63 +192,113 @@ def test_default_off_issues_no_collective_and_preserves_inputs():
     dist = _BarrierDist(1)
     exec_obj, inner = _make_executor(dist.for_rank(0))
     reqs = [_ctx_req(1, 4096), _gen_req(2)]
-    out_reqs, saved_mnt, out_sched = exec_obj._apply_adp_prefill_sync(reqs)
-    assert out_reqs is reqs
-    assert saved_mnt is None
-    assert out_sched is None
+    active, held, saved_mnt, out_sched = exec_obj._apply_adp_prefill_sync(reqs)
+    assert (active, held, saved_mnt, out_sched) == (False, False, None, None)
+    assert inner.max_num_tokens == 8192
+    assert inner.adp_prefill_hold is False
+    assert dist.call_counts == [0]
+
+
+def test_pp_gt_1_disables_prefill_sync_and_falls_back_cleanly():
+    dist = _BarrierDist(1, pp_size=2)
+    exec_obj, inner = _make_executor(
+        dist.for_rank(0),
+        cadence=4,
+        balance_mode="median",
+    )
+    reqs = [_ctx_req(1, 4096), _gen_req(2)]
+    active, held, saved_mnt, out_sched = exec_obj._apply_adp_prefill_sync(reqs)
+    assert (active, held, saved_mnt, out_sched) == (False, False, None, None)
+    assert inner.max_num_tokens == 8192
+    assert inner.adp_prefill_hold is False
+    assert dist.call_counts == [0]
+
+
+@pytest.mark.parametrize(
+    ("chunking_enabled", "supports_hold"),
+    [
+        # Non-chunked prefill: returns active=False so legacy _balance_adp_requests stays active.
+        (False, True),
+        # Non-V2 scheduler without set_adp_prefill_hold: returns active=False so legacy stays active.
+        (True, False),
+    ],
+)
+def test_unsupported_scheduler_returns_inactive_so_legacy_balance_runs(
+    chunking_enabled, supports_hold
+):
+    dist = _BarrierDist(1)
+    exec_obj, inner = _make_executor(
+        dist.for_rank(0),
+        cadence=4,
+        chunking_enabled=chunking_enabled,
+        supports_hold=supports_hold,
+    )
+    reqs = [_ctx_req(1, 4096), *[_gen_req(10 + i) for i in range(16)]]
+    active, held, saved_mnt, out_sched = exec_obj._apply_adp_prefill_sync(reqs)
+    assert (active, held, saved_mnt, out_sched) == (False, False, None, None)
     assert inner.max_num_tokens == 8192
     assert dist.call_counts == [0]
 
 
-def test_hard_sync_cadence_holds_and_releases_all_ranks_together():
+def test_hard_sync_cadence_holds_and_releases_via_scheduler_switch_without_filtering():
     world_size = 4
     dist = _BarrierDist(world_size)
-    execs = [
+    pairs = [
         _make_executor(
             dist.for_rank(r),
             cadence=4,
             cadence_min_gen=4,
-        )[0]
+        )
         for r in range(world_size)
     ]
 
     def _step(rank: int):
-        # Only rank 0 has a pending context request; all ranks have >= 4 real gen requests.
+        exec_obj, inner = pairs[rank]
         reqs = [_gen_req(100 * rank + i) for i in range(4)]
         if rank == 0:
             reqs.append(_ctx_req(999, 5000))
-        ctx_counts = []
+        orig_len = len(reqs)
+        held_steps = []
         for _ in range(5):
-            filtered, saved_mnt, _ = execs[rank]._apply_adp_prefill_sync(reqs)
+            active, held, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
+            assert active is True
             assert saved_mnt is None
-            ctx_counts.append(sum(1 for r in filtered if r.state == LlmRequestState.CONTEXT_INIT))
-        return ctx_counts
+            # Request list must stay intact for scheduler preemption & starvation accounting.
+            assert len(reqs) == orig_len
+            assert inner.adp_prefill_hold is held
+            held_steps.append(held)
+            if held:
+                sched.set_adp_prefill_hold(False)
+            assert inner.adp_prefill_hold is False
+        return held_steps
 
     per_rank = _run_ranks(_step, world_size)
-    # Steps 1, 2, 3 hold CONTEXT_INIT; step 4 releases; step 5 holds again.
-    assert per_rank[0] == [0, 0, 0, 1, 0]
-    assert per_rank[1:] == [[0, 0, 0, 0, 0]] * 3
+    # Steps 1, 2, 3 hold context across ALL 4 ranks; step 4 releases; step 5 holds again.
+    assert per_rank == [[True, True, True, False, True]] * world_size
     assert dist.call_counts == [5] * world_size
 
 
-def test_cadence_bypasses_hold_below_min_gen_and_skips_post_balance_wait():
+def test_cadence_bypasses_hold_below_min_gen():
     world_size = 4
     dist = _BarrierDist(world_size)
-    execs = [
-        _make_executor(dist.for_rank(r), cadence=6, cadence_min_gen=8)[0] for r in range(world_size)
+    pairs = [
+        _make_executor(dist.for_rank(r), cadence=6, cadence_min_gen=8) for r in range(world_size)
     ]
 
     def _step(rank: int):
+        exec_obj, inner = pairs[rank]
         # Rank 3 has only 2 real gen requests (plus 20 dummy rows that must not count).
         real_n = 2 if rank == 3 else 16
         reqs = [_gen_req(100 * rank + i) for i in range(real_n)]
         if rank == 3:
             reqs.extend(_gen_req(500 + i, dummy=True) for i in range(20))
         reqs.append(_ctx_req(900 + rank, 4096))
-        filtered, _, _ = execs[rank]._apply_adp_prefill_sync(reqs)
-        return sum(1 for r in filtered if r.state == LlmRequestState.CONTEXT_INIT)
+        active, held, _, _ = exec_obj._apply_adp_prefill_sync(reqs)
+        assert active is True
+        assert inner.adp_prefill_hold is False
+        return held
 
-    assert _run_ranks(_step, world_size) == [1, 1, 1, 1]
+    assert _run_ranks(_step, world_size) == [False, False, False, False]
 
 
 @pytest.mark.parametrize(
@@ -254,7 +334,9 @@ def test_prefill_balance_mode_caps_and_restores_max_num_tokens(
         # 8 real gen reqs * (1 + 3 draft) = 32 gen tokens.
         reqs = [_gen_req(100 * rank + i) for i in range(8)]
         reqs.append(_ctx_req(900 + rank, pending_by_rank[rank]))
-        _, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
+        active, held, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
+        assert active is False
+        assert held is False
         observed = inner.max_num_tokens
         if saved_mnt is not None:
             sched.max_num_tokens = saved_mnt
@@ -279,8 +361,17 @@ def test_uncached_prefill_estimate_prefers_explicit_or_reusable_tokens():
     )
     # 50k context with 48k reusable -> pending uncached == 2000 -> rounded to 2016 + 1 gen == 2017.
     reqs = [_gen_req(1), _ctx_req(2, remaining=50000, reusable=48000)]
-    _, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
+    _, _, saved_mnt, sched = exec_obj._apply_adp_prefill_sync(reqs)
     assert saved_mnt == 8192
     assert inner.max_num_tokens == 1 + 2016
     sched.max_num_tokens = saved_mnt
     assert inner.max_num_tokens == 8192
+
+
+def test_scheduler_v2_set_adp_prefill_hold_flag():
+    sched = object.__new__(KVCacheV2Scheduler)
+    assert sched._adp_prefill_hold is False
+    sched.set_adp_prefill_hold(True)
+    assert sched._adp_prefill_hold is True
+    sched.set_adp_prefill_hold(False)
+    assert sched._adp_prefill_hold is False
