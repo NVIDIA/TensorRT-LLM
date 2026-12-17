@@ -26,7 +26,9 @@ from typing import Sequence
 
 import torch
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+
+from ...kernels.residual_mix import residual_mix
 
 #: The unweighted normalization of block states (Inkling2UnweightedRMSNorm's default).
 BLOCK_EPS = 1e-6
@@ -48,7 +50,8 @@ def rmsnorm_to_bf16(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.
 
 class Inkling2ResidualMix(OpWrapper):
     """`blocks` `[S, T, H]` fp32 (normalized), `partial` `[T, H]` (bf16 or fp32), `queries` `[Q, H]`
-    fp32, `norm_weights` Q weights `[H]` -> `[Q, T, H]` bf16, each mix through its RMSNorm."""
+    fp32, `norm_weights` the Q weights `[H]`, stacked `[Q, H]` or in a sequence -> `[Q, T, H]`
+    bf16, each mix through its RMSNorm. One Triton kernel (`kernels/residual_mix.py`)."""
 
     ARCHS = frozenset({Arch.SM_103})
 
@@ -81,16 +84,12 @@ class Inkling2ResidualMix(OpWrapper):
         norm_weights: Sequence[torch.Tensor],
         eps: float,
     ) -> torch.Tensor:
-        hidden = partial.shape[-1]
-        n_p = normalize_block(partial)
-        with true_fp32_matmul():
-            logits_b = torch.einsum("sth,qh->tqs", blocks, queries)
-            logit_p = (n_p @ queries.t()).unsqueeze(-1)
-        probs = torch.softmax(torch.cat([logits_b, logit_p], dim=-1) / math.sqrt(hidden), dim=-1)
-        with true_fp32_matmul():
-            mix = torch.einsum("tqs,sth->qth", probs[..., :-1].contiguous(), blocks)
-        mix = mix + probs[..., -1].t().unsqueeze(-1) * n_p.unsqueeze(0)
-        return torch.stack([rmsnorm_to_bf16(mix[i], w, eps) for i, w in enumerate(norm_weights)])
+        weights = (
+            norm_weights
+            if isinstance(norm_weights, torch.Tensor)
+            else torch.stack(tuple(norm_weights))
+        )
+        return residual_mix(blocks, partial, queries, weights, eps)
 
     def reference(
         self,
