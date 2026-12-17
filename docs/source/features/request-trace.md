@@ -34,17 +34,20 @@ TRTLLM_REQUEST_TRACE_DIR=/data/trace trtllm-serve <model> --port 8000
 ```
 
 Both the aggregated server and the disaggregated server record their own clients'
-requests. On a worker of a disaggregated deployment the internal hops the disaggregated
-server fans a request out to (`disaggregated_params.request_type` of `context_only` or
-`generation_only`) leave no trace, so one client request is recorded once, by the server
-the client talked to.
+requests. On a worker of a disaggregated deployment (`context`, `generation`, or
+`mm_encoder` role), internal hops from the disaggregated server (marked with the
+`x-trtllm-disagg-hop: 1` header or `disaggregated_params.request_type` of `context_only`
+or `generation_only`) leave no trace, so one client request is recorded once, by the
+server the client talked to. Client-facing servers never skip requests based on client-supplied
+`disaggregated_params`.
 
 Only requests that carry a body are recorded: a `POST`, `PUT` or `PATCH` whose body is not
-empty. `GET` routes (health, metrics, the model list) and body-less `POST`s (the
-disaggregated router's `/kv_cache_events` polls, `/start_profile`, `/steady_clock_offset`)
-leave no trace. In a multi-frontend deployment with the trace on in every frontend
-process, a request an attached frontend forwards to the launcher (`/v1/messages/batches`)
-is recorded by both processes; the two request lines share a `body_sha256`.
+empty. `GET` routes (health, metrics, the model list), internal cluster-storage `/set`
+writes, and body-less `POST`s (the disaggregated router's `/kv_cache_events` polls,
+`/start_profile`, `/steady_clock_offset`) leave no trace. In a multi-frontend deployment
+with the trace on in every frontend process, a request an attached frontend forwards to
+the launcher (`/v1/messages/batches`) is recorded by both processes; the two request lines
+share a `body_sha256`.
 
 ## Layout
 
@@ -74,8 +77,8 @@ the process does not survive is still on disk.
 | `server_arrival_time` | The arrival stamp the server takes for its performance metrics, on the same steady clock, so a line can be matched to a perf-metrics record. Not a wall clock. |
 | `method`, `route` | HTTP method and URL path. |
 | `headers` | Request headers as ordered `[name, value]` pairs, repeats kept, credential values replaced by `[redacted]`. |
-| `body` | The decoded body: JSON, or msgpack when the request carried `x-trtllm-msgpack: 1`. A body that does not decode is recorded as text with a `body_parse_error` field. |
-| `body_sha256` | SHA-256 of the body bytes as received, so a retry can be told from a new request. |
+| `body` | The decoded body: JSON, or msgpack when the request carried `x-trtllm-msgpack: 1`. A body that does not decode is recorded as text with a `body_parse_error` field. `null` when the body exceeds the pre-read cap (32 MiB), in which case `body_truncated` is `true` and `body_bytes` records the declared or observed byte count. |
+| `body_sha256` | SHA-256 of the body bytes as received, so a retry can be told from a new request. Absent when `body_truncated` is `true`. |
 | `body_complete` | Present and `false` only when the handler answered before the body was fully received. |
 | `sampling` | The generation knobs the client sent (`max_tokens`, `max_output_tokens`, `temperature`, `top_p`, `stream`, `reasoning_effort`, `tool_choice`, ...), keyed as sent and only when sent. |
 
@@ -92,7 +95,7 @@ Written when the reply has ended, however it ended.
 | `http_status` | The HTTP status sent, or `null` when no reply started. |
 | `disconnected` | Present and `true` when the server saw the client disconnect before the reply was complete, whatever the `status`. A non-streaming handler that notices the disconnect still hands its reply to the server, which accepts it silently; such a reply is `completed` and `disconnected`. (A disconnect message after the reply is complete is how an ASGI server answers any later `receive`, and is not recorded.) |
 | `headers` | Response headers as sent, redacted like request headers. Absent when no reply started. |
-| `response` | `{"kind": "sse_text", "body": "<the frames>"}` for a stream, `{"kind": "json", "body": <object>}` for a JSON reply, `{"kind": "text", "body": "..."}` for anything else. The body is exactly what the server sent, after every other built-in middleware ran (the performance-metrics headers and SSE event included); whether the client read all of it is not knowable on the server (see `disconnected`). Absent when no reply started. |
+| `response` | `{"kind": "sse_text", "body": "<the frames>"}` for a stream, `{"kind": "json", "body": <object>}` for a JSON reply, `{"kind": "binary", "size_bytes": <int>, "sha256": "<hex>"}` for binary media (video, image, audio, `application/octet-stream`), `{"kind": "text", "body": "..."}` for anything else. The body is exactly what the server sent, after every other built-in middleware ran (the performance-metrics headers and SSE event included); whether the client read all of it is not knowable on the server (see `disconnected`). Absent when no reply started. |
 | `error` | `"<ExceptionType>: <message>"` when the handler raised or a send failed. |
 | `finish_reasons`, `usage` | Lifted from a completion reply (a JSON `chat.completion` or `text_completion`, or the `chat.completion.chunk` frames of a chat stream): the finish reason of each choice, and the `usage` object when the reply carries one (a chat stream does so only when the client asked for it with `stream_options.include_usage`). Completions streams and Messages replies carry no summary. |
 | `response_status`, `incomplete_reason`, `error_code`, `response_id`, `usage`, `max_output_tokens`, `output_item_types`, `output_call_ids` | Lifted from the terminal object of a Responses API reply, so a reader can tell a finished generation from a truncated or failed one without parsing the body. The terminal event is looked for among the stream's last eight frames (it is normally the last one; the performance-metrics event or a relay's error frame may follow it). |

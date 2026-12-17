@@ -64,6 +64,7 @@ from tensorrt_llm.serve._base.sharded_jsonl_writer import ShardedJsonlRecordWrit
 from tensorrt_llm.serve.conversation_id import extract_conversation_id_from_headers
 
 __all__ = [
+    "INTERNAL_DISAGG_HOP_HEADER",
     "PROMPT_TOKEN_DIGEST_ENCODING",
     "REQUEST_TRACE_DIR_ENV",
     "REQUEST_TRACE_IDENTITY_ENV",
@@ -81,6 +82,8 @@ __all__ = [
 REQUEST_TRACE_DIR_ENV = "TRTLLM_REQUEST_TRACE_DIR"
 #: ``<module>:<callable>`` that adds deployment-specific fields to each request line.
 REQUEST_TRACE_IDENTITY_ENV = "TRTLLM_REQUEST_TRACE_IDENTITY"
+#: Header the disaggregated orchestrator stamps on worker hops so workers skip them.
+INTERNAL_DISAGG_HOP_HEADER = "x-trtllm-disagg-hop"
 
 #: ``(headers, body, route) -> fields``. ``headers`` is the request's case-insensitive
 #: header multidict (unredacted), ``body`` the decoded request body (a JSON value, the text
@@ -90,6 +93,11 @@ IdentityPlugin = Callable[[Mapping[str, str], Any, str], Optional[Mapping[str, A
 
 # Methods whose requests carry a body; a GET (health, metrics, model list) leaves no trace.
 _TRACED_METHODS = frozenset(("POST", "PUT", "PATCH"))
+# Internal cluster-storage mutation path with its own strict body cap; never client traffic.
+_UNTRACED_PATHS = frozenset(("/set",))
+# Upper bound on pre-reading a request body ahead of the app, matching route body limits so
+# oversized requests reach downstream 413 checks without buffering unbounded payloads.
+_MAX_PREREAD_BODY_BYTES = 32 * 1024 * 1024
 # The request_type values the disaggregated server stamps on the hops it fans one client
 # request out to. "context_and_generation" rides on client-facing requests and stays traced.
 _INTERNAL_DISAGG_REQUEST_TYPES = frozenset(("context_only", "generation_only"))
@@ -384,12 +392,16 @@ def resolve_session(headers: Mapping[str, str], body: Any) -> str:
     return sanitize_session_key(conversation_id)
 
 
-def is_internal_disaggregated_hop(body: Any) -> bool:
+def is_internal_disaggregated_hop(body: Any, headers: Optional[Mapping[str, str]] = None) -> bool:
     """True for a hop the disaggregated server generated rather than client traffic.
 
-    Read off the body because nothing else separates the two on a worker. Unknown values
-    read as client traffic: a request is recorded rather than dropped when in doubt.
+    Checks the internal hop header set by ``OpenAIHttpClient`` (which also covers
+    conditional-disaggregation requests where ``disaggregated_params`` was cleared) and
+    falls back to ``disaggregated_params.request_type``. Unknown values read as client
+    traffic: a request is recorded rather than dropped when in doubt.
     """
+    if headers is not None and headers.get(INTERNAL_DISAGG_HOP_HEADER) == "1":
+        return True
     if not isinstance(body, dict):
         return False
     params = body.get("disaggregated_params")
@@ -507,6 +519,8 @@ def classify_ending(
             return "error"
         return "completed"
     if not started:
+        if send_failed:
+            return "client_disconnected"
         if failed:
             return "client_disconnected" if disconnected else "error"
         if cancelled and not disconnected:
@@ -529,21 +543,37 @@ def _response_kind(headers: Iterable[tuple[bytes, bytes]]) -> str:
         return "sse_text"
     if b"json" in content_type:
         return "json"
+    media = content_type.split(b";", 1)[0].strip()
+    if media and not (
+        media.startswith(b"text/")
+        or media
+        in (b"application/xml", b"application/javascript", b"application/x-www-form-urlencoded")
+        or media.endswith((b"+xml", b"+text"))
+    ):
+        return "binary"
     return "text"
 
 
 def response_payload(
     headers: Iterable[tuple[bytes, bytes]], chunks: Sequence[bytes]
 ) -> dict[str, Any]:
-    """The reply as the server sent it: ``{"kind": ..., "body": ...}``.
+    """The reply as the server sent it: ``{"kind": ..., ...}``.
 
-    ``sse_text`` holds the stream's frames as one text, ``json`` the decoded JSON body and
-    ``text`` anything else (a JSON body that does not parse included), decoded as UTF-8
-    with replacement. The chunks are joined before decoding, so a multi-byte character
-    split across two chunks survives.
+    ``sse_text`` holds the stream's frames as one text, ``json`` the decoded JSON body,
+    ``binary`` the byte count and SHA-256 of non-text media (e.g. video, image, or
+    ``application/octet-stream``) without lossy UTF-8 replacement, and ``text`` anything
+    else (a JSON body that does not parse included), decoded as UTF-8 with replacement.
+    The chunks are joined before decoding, so a multi-byte character split across two
+    chunks survives.
     """
     kind = _response_kind(headers)
     data = b"".join(chunks)
+    if kind == "binary":
+        return {
+            "kind": "binary",
+            "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        }
     if kind == "json":
         try:
             return {"kind": kind, "body": json.loads(data)}
@@ -769,13 +799,17 @@ def _request_digest(raw_body: bytes) -> dict[str, Any]:
 
 
 def _reply_fields(
-    trace_id: str, route: str, headers: list[tuple[bytes, bytes]], chunks: Sequence[bytes]
+    trace_id: str,
+    route: str,
+    headers: list[tuple[bytes, bytes]],
+    chunks: Sequence[bytes],
+    binary_payload: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """The response line's reply fields: joined, decoded and summarized on the writer thread.
 
     A failing summary costs the summary, never the line.
     """
-    payload = response_payload(headers, chunks)
+    payload = binary_payload if binary_payload is not None else response_payload(headers, chunks)
     fields: dict[str, Any] = {"headers": redact_headers(headers), "response": payload}
     try:
         fields.update(summarize_reply(payload, route))
@@ -790,6 +824,7 @@ def _response_fields(
     headers: Optional[list[tuple[bytes, bytes]]],
     chunks: Sequence[bytes],
     facts: Optional[RequestTraceFacts],
+    binary_payload: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """The response line's deferred fields, on the writer thread: the reply and the facts.
 
@@ -798,7 +833,7 @@ def _response_fields(
     """
     fields: dict[str, Any] = {}
     if headers is not None:
-        fields.update(_reply_fields(trace_id, route, headers, chunks))
+        fields.update(_reply_fields(trace_id, route, headers, chunks, binary_payload))
     if facts is not None:
         try:
             fields.update(facts.as_fields())
@@ -862,23 +897,39 @@ class RequestTrace:
             "body",
             "body_parse_error",
             "body_complete",
+            "body_truncated",
+            "body_bytes",
             "body_sha256",
             "sampling",
         )
     )
 
-    def __init__(self, writer: RequestTraceWriter, identity: Optional[IdentityPlugin] = None):
+    def __init__(
+        self,
+        writer: RequestTraceWriter,
+        identity: Optional[IdentityPlugin] = None,
+        *,
+        skip_internal_disagg_hops: bool = False,
+    ):
         """Keep the writer the lines go to and the optional identity plugin.
 
         Args:
             writer: Where the lines go.
             identity: Adds fields to each request line; see :data:`IdentityPlugin`.
+            skip_internal_disagg_hops: True on disaggregated workers so internal hops
+                from the disaggregated server leave no duplicate trace. False on
+                client-facing servers so clients cannot bypass tracing via body fields.
         """
         self._writer = writer
         self._identity = identity
+        self._skip_internal_disagg_hops = skip_internal_disagg_hops
         self._identity_failures = 0
         self._refused_keys = 0
         self._failures = 0
+
+    @property
+    def skip_internal_disagg_hops(self) -> bool:
+        return self._skip_internal_disagg_hops
 
     def note_failure(self, step: str, error: BaseException) -> None:
         """Count a failure inside the trace's own code; the first and every 1000th is logged.
@@ -897,7 +948,7 @@ class RequestTrace:
             )
 
     @classmethod
-    def from_env(cls) -> Optional["RequestTrace"]:
+    def from_env(cls, *, skip_internal_disagg_hops: bool = False) -> Optional["RequestTrace"]:
         """The trace the environment asks for, or None when the directory is unset.
 
         Reads ``TRTLLM_REQUEST_TRACE_DIR`` and ``TRTLLM_REQUEST_TRACE_IDENTITY`` when
@@ -909,7 +960,11 @@ class RequestTrace:
             return None
         identity_spec = envs.TRTLLM_REQUEST_TRACE_IDENTITY.strip()
         identity = load_identity_plugin(identity_spec) if identity_spec else None
-        return cls(RequestTraceWriter(output_dir), identity=identity)
+        return cls(
+            RequestTraceWriter(output_dir),
+            identity=identity,
+            skip_internal_disagg_hops=skip_internal_disagg_hops,
+        )
 
     @property
     def writer(self) -> RequestTraceWriter:
@@ -930,6 +985,8 @@ class RequestTrace:
         body: Any,
         parse_error: Optional[str],
         body_complete: bool,
+        body_truncated: bool = False,
+        body_bytes: Optional[int] = None,
     ) -> str:
         """Queue the request line and return the session key its response line shares.
 
@@ -955,11 +1012,16 @@ class RequestTrace:
             record["body_parse_error"] = parse_error
         if not body_complete:
             record["body_complete"] = False
+        if body_truncated:
+            record["body_truncated"] = True
+            if body_bytes is not None:
+                record["body_bytes"] = body_bytes
         sampling = sampling_as_sent(body)
         if sampling is not None:
             record["sampling"] = sampling
         self._add_identity(record, headers, body, route)
-        record[_DEFERRED_FIELDS] = functools.partial(_request_digest, raw_body)
+        if not body_truncated:
+            record[_DEFERRED_FIELDS] = functools.partial(_request_digest, raw_body)
         self._writer.submit(record)
         return session
 
@@ -1011,6 +1073,7 @@ class RequestTrace:
         error: Optional[BaseException],
         disconnected: bool,
         facts: Optional[RequestTraceFacts] = None,
+        binary_payload: Optional[dict[str, Any]] = None,
     ) -> None:
         """Queue the response line: how the request ended and the reply as sent.
 
@@ -1033,12 +1096,23 @@ class RequestTrace:
             record["error"] = f"{type(error).__name__}: {_sanitize_error_text(str(error))}"
         if headers is not None or facts is not None:
             record[_DEFERRED_FIELDS] = functools.partial(
-                _response_fields, trace_id, route, headers, chunks, facts
+                _response_fields, trace_id, route, headers, chunks, facts, binary_payload
             )
         self._writer.submit(record)
 
 
 # -- middleware ---------------------------------------------------------------------
+
+
+def _parse_content_length(scope: Scope) -> Optional[int]:
+    """Non-negative declared ``Content-Length`` from ASGI headers, or None."""
+    for name, value in scope.get("headers", []):
+        if name.lower() == b"content-length":
+            text = value.decode("latin-1").strip()
+            if text.isascii() and text.isdigit():
+                return int(text)
+            return None
+    return None
 
 
 class _TracedRequest:
@@ -1059,6 +1133,8 @@ class _TracedRequest:
         self.trace_id = f"tr_{uuid.uuid4().hex}"
         self._body = bytearray()
         self._body_complete = False
+        self._body_truncated = False
+        self._body_bytes = 0
         self._request_recorded = False
         self._request_failed = False
         self._skipped = False
@@ -1069,16 +1145,42 @@ class _TracedRequest:
         self._http_status: Optional[int] = None
         self._response_headers: Optional[list[tuple[bytes, bytes]]] = None
         self._chunks: list[bytes] = []
+        self._binary_hasher: Optional[Any] = None
+        self._binary_bytes = 0
         self._send_error: Optional[BaseException] = None
         self._app_error: Optional[BaseException] = None
         self._facts: Optional[RequestTraceFacts] = None
         self._finished = False
 
+    def on_body_limit_exceeded(
+        self,
+        *,
+        declared_bytes: Optional[int] = None,
+        observed_bytes: Optional[int] = None,
+        complete: bool = False,
+    ) -> None:
+        try:
+            self._body_truncated = True
+            self._body = bytearray()
+            self._body_bytes = (
+                observed_bytes if observed_bytes is not None else (declared_bytes or 0)
+            )
+            self._body_complete = complete
+            self._record_request()
+        except Exception as error:
+            self._trace.note_failure("request line", error)
+
     def on_received(self, message: Message) -> None:
         try:
             kind = message["type"]
             if kind == "http.request":
-                self._body += message.get("body", b"")
+                chunk = message.get("body", b"")
+                if self._body_truncated:
+                    self._body_bytes += len(chunk)
+                    if not message.get("more_body", False):
+                        self._body_complete = True
+                    return
+                self._body += chunk
                 if not message.get("more_body", False):
                     self._body_complete = True
                     self._record_request()
@@ -1099,9 +1201,17 @@ class _TracedRequest:
                 self._response_headers = [
                     (bytes(name), bytes(value)) for name, value in message.get("headers", [])
                 ]
+                if _response_kind(self._response_headers) == "binary":
+                    self._binary_hasher = hashlib.sha256()
+                    self._binary_bytes = 0
                 self._record_request()
             elif kind == "http.response.body":
-                self._chunks.append(bytes(message.get("body", b"")))
+                chunk = bytes(message.get("body", b""))
+                if self._binary_hasher is not None:
+                    self._binary_hasher.update(chunk)
+                    self._binary_bytes += len(chunk)
+                else:
+                    self._chunks.append(chunk)
                 if not message.get("more_body", False):
                     self._completed = True
         except Exception as error:
@@ -1121,6 +1231,30 @@ class _TracedRequest:
         """
         if self._request_recorded or self._request_failed or self._skipped:
             return
+        headers = Headers(scope=self._scope)
+        if self._trace.skip_internal_disagg_hops and headers.get(INTERNAL_DISAGG_HOP_HEADER) == "1":
+            self._skipped = True
+            return
+        if self._body_truncated:
+            try:
+                self._session = self._trace.record_request(
+                    trace_id=self.trace_id,
+                    scope=self._scope,
+                    raw_body=b"",
+                    body=None,
+                    parse_error=None,
+                    body_complete=self._body_complete,
+                    body_truncated=True,
+                    body_bytes=self._body_bytes,
+                )
+            except Exception as error:
+                self._request_failed = True
+                self._trace.note_failure("request line", error)
+                return
+            self._request_recorded = True
+            self._facts = RequestTraceFacts()
+            self._scope.setdefault("state", {})["request_trace"] = self._facts
+            return
         raw_body = bytes(self._body)
         if not raw_body:
             # A body-less POST (the disaggregated router's polls, a profiler switch) has
@@ -1128,8 +1262,10 @@ class _TracedRequest:
             self._skipped = True
             return
         try:
-            body, parse_error = decode_request_body(raw_body, Headers(scope=self._scope))
-            if is_internal_disaggregated_hop(body):
+            body, parse_error = decode_request_body(raw_body, headers)
+            if self._trace.skip_internal_disagg_hops and is_internal_disaggregated_hop(
+                body, headers
+            ):
                 self._skipped = True
                 return
             self._session = self._trace.record_request(
@@ -1171,6 +1307,15 @@ class _TracedRequest:
                 failed=self._app_error is not None
                 and not isinstance(self._app_error, asyncio.CancelledError),
             )
+            binary_payload = (
+                {
+                    "kind": "binary",
+                    "size_bytes": self._binary_bytes,
+                    "sha256": self._binary_hasher.hexdigest(),
+                }
+                if self._binary_hasher is not None
+                else None
+            )
             self._trace.record_response(
                 trace_id=self.trace_id,
                 session=self._session,
@@ -1182,6 +1327,7 @@ class _TracedRequest:
                 error=error,
                 disconnected=self._disconnected,
                 facts=self._facts,
+                binary_payload=binary_payload,
             )
         except Exception as error:
             self._trace.note_failure("response line", error)
@@ -1190,28 +1336,41 @@ class _TracedRequest:
 class RequestTraceMiddleware:
     """Pure ASGI middleware that records each request and the reply the server sent.
 
-    The request body is read before the app runs and replayed to it message by message,
-    so the request line exists before the handler starts whether or not the handler reads
-    the body. Once the replay is exhausted, ``receive`` is the server's own: every later
-    message -- ``http.disconnect`` above all -- passes through unchanged, with nothing
-    awaited besides the server's callable, so ``Request.is_disconnected()`` and
-    Starlette's disconnect listener keep working, which a wrapping middleware (FastAPI's
-    ``@app.middleware("http")``) breaks. ``send`` is observed the same way: every message
-    goes out unchanged and is recorded once the server accepted it (uvicorn accepts a
-    reply for a client that already left, so the response line also says whether a
-    disconnect was seen). Registered inside ``ServerArrivalTimeMiddleware`` and outside
-    ``PerfMetricsMiddleware`` (serve/middleware/register.py), so the request line carries
-    the arrival stamp and the response line the reply with everything the perf-metrics
-    middleware added. Nothing the trace does can change the reply: its hooks are guarded,
-    and a failure inside them costs a line, never the request.
+    The request body is read before the app runs (up to ``max_preread_bytes``) and
+    replayed to it message by message, so the request line exists before the handler starts
+    whether or not the handler reads the body, while oversized payloads reach downstream
+    413 checks without unbounded buffering. Once the replay is exhausted, ``receive`` is
+    the server's own: every later message -- ``http.disconnect`` above all -- passes
+    through unchanged, with nothing awaited besides the server's callable, so
+    ``Request.is_disconnected()`` and Starlette's disconnect listener keep working, which a
+    wrapping middleware (FastAPI's ``@app.middleware("http")``) breaks. ``send`` is
+    observed the same way: every message goes out unchanged and is recorded once the server
+    accepted it (uvicorn accepts a reply for a client that already left, so the response
+    line also says whether a disconnect was seen). Registered inside
+    ``ServerArrivalTimeMiddleware`` and outside ``PerfMetricsMiddleware``
+    (serve/middleware/register.py), so the request line carries the arrival stamp and the
+    response line the reply with everything the perf-metrics middleware added. Nothing the
+    trace does can change the reply: its hooks are guarded, and a failure inside them costs
+    a line, never the request.
     """
 
-    def __init__(self, app: ASGIApp, trace: RequestTrace) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        trace: RequestTrace,
+        *,
+        max_preread_bytes: int = _MAX_PREREAD_BODY_BYTES,
+    ) -> None:
         self.app = app
         self._trace = trace
+        self._max_preread_bytes = max_preread_bytes
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or str(scope.get("method", "")).upper() not in _TRACED_METHODS:
+        if (
+            scope["type"] != "http"
+            or str(scope.get("method", "")).upper() not in _TRACED_METHODS
+            or scope.get("path") in _UNTRACED_PATHS
+        ):
             await self.app(scope, receive, send)
             return
         traced = _TracedRequest(self._trace, scope)
@@ -1233,12 +1392,25 @@ class RequestTraceMiddleware:
             traced.on_sent(message)
 
         try:
-            while True:
-                message = await receive()
-                replay.append(message)
-                traced.on_received(message)
-                if message["type"] != "http.request" or not message.get("more_body", False):
-                    break
+            declared_length = _parse_content_length(scope)
+            if declared_length is not None and declared_length > self._max_preread_bytes:
+                traced.on_body_limit_exceeded(declared_bytes=declared_length)
+            else:
+                buffered_bytes = 0
+                while True:
+                    message = await receive()
+                    replay.append(message)
+                    if message["type"] == "http.request":
+                        buffered_bytes += len(message.get("body", b""))
+                        if buffered_bytes > self._max_preread_bytes:
+                            traced.on_body_limit_exceeded(
+                                observed_bytes=buffered_bytes,
+                                complete=not message.get("more_body", False),
+                            )
+                            break
+                    traced.on_received(message)
+                    if message["type"] != "http.request" or not message.get("more_body", False):
+                        break
             await self.app(scope, receive_traced, send_traced)
         except BaseException as error:
             traced.on_app_error(error)

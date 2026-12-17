@@ -51,6 +51,7 @@ from tensorrt_llm.serve.disagg_auth import (
     request_requires_internal_disagg_auth,
     sanitize_opaque_state_text,
 )
+from tensorrt_llm.serve.middleware.request_trace import INTERNAL_DISAGG_HOP_HEADER
 from tensorrt_llm.serve.multi_frontend import frontend_of_conversation
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionRequest,
@@ -894,6 +895,7 @@ class OpenAIHttpClient(OpenAIClient):
             # body through Request.json(); the header picks the decoder.
             body = _encode_request_body(request)
             headers = dict(MSGPACK_HEADERS)
+            headers[INTERNAL_DISAGG_HOP_HEADER] = "1"
             if self._request_perf_metrics:
                 headers[RETURN_METRICS_HEADER] = "1"
             headers.update(self._get_request_headers(request))

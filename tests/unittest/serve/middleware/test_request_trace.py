@@ -47,6 +47,7 @@ from tensorrt_llm.serve.middleware.arrival_time import ServerArrivalTimeMiddlewa
 from tensorrt_llm.serve.middleware.perf_metrics import PerfMetricsMiddleware
 from tensorrt_llm.serve.middleware.register import register_middlewares
 from tensorrt_llm.serve.middleware.request_trace import (
+    INTERNAL_DISAGG_HOP_HEADER,
     REQUEST_TRACE_DIR_ENV,
     REQUEST_TRACE_IDENTITY_ENV,
     RequestTrace,
@@ -56,6 +57,7 @@ from tensorrt_llm.serve.middleware.request_trace import (
     load_identity_plugin,
     prompt_token_digest,
     redact_headers,
+    response_payload,
     sanitize_session_key,
     summarize_reply,
 )
@@ -67,8 +69,12 @@ CHAT = "/v1/chat/completions"
 DISCONNECT = {"type": "http.disconnect"}
 
 
-def make_trace(tmp_path, identity=None):
-    return RequestTrace(RequestTraceWriter(str(tmp_path), shard_suffix="-w"), identity=identity)
+def make_trace(tmp_path, identity=None, *, skip_internal_disagg_hops=False):
+    return RequestTrace(
+        RequestTraceWriter(str(tmp_path), shard_suffix="-w"),
+        identity=identity,
+        skip_internal_disagg_hops=skip_internal_disagg_hops,
+    )
 
 
 def lines(tmp_path, kind):
@@ -506,29 +512,35 @@ def test_request_body_decoding_precedence_and_error_statuses(tmp_path):
 
 def test_skipped_requests_leave_no_trace(tmp_path):
     """GET requests, bodyless POSTs (e.g. /kv_cache_events), and internal disagg hops are skipped."""
-    trace = make_trace(tmp_path)
-    app = traced_app(trace)
+    worker_dir = tmp_path / "worker"
+    worker_trace = make_trace(worker_dir, skip_internal_disagg_hops=True)
+    worker_app = traced_app(worker_trace)
 
-    @app.get("/health")
+    @worker_app.get("/health")
     async def health():
         return {"ok": True}
 
-    @app.get("/v1/models")
+    @worker_app.get("/v1/models")
     async def models():
         return {"data": []}
 
-    @app.post("/kv_cache_events")
+    @worker_app.post("/kv_cache_events")
     async def kv_cache_events():
         return {"events": []}
 
-    @app.post(CHAT)
+    @worker_app.post("/set")
+    async def cluster_set(request: Request):
+        return {"bytes": len(await request.body())}
+
+    @worker_app.post(CHAT)
     async def chat(request: Request):
         return {}
 
-    with TestClient(app) as client:
+    with TestClient(worker_app) as client:
         assert client.get("/health").status_code == 200
         assert client.request("GET", "/v1/models", content=b'{"a":1}').status_code == 200
         assert client.post("/kv_cache_events").status_code == 200
+        assert client.post("/set", json={"key": "k", "value": "v"}).status_code == 200
         assert (
             client.post(CHAT, content=b"", headers={"content-type": "application/json"}).status_code
             == 200
@@ -547,14 +559,48 @@ def test_skipped_requests_leave_no_trace(tmp_path):
         )
         assert (
             client.post(
+                CHAT,
+                json={"model": "m", "messages": []},
+                headers={INTERNAL_DISAGG_HOP_HEADER: "1"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
                 CHAT, json={"disaggregated_params": {"request_type": "context_and_generation"}}
             ).status_code
             == 200
         )
 
-    reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    reqs, resps = lines(worker_dir, "requests"), lines(worker_dir, "responses")
     assert len(reqs) == len(resps) == 1
     assert reqs[0]["body"]["disaggregated_params"] == {"request_type": "context_and_generation"}
+
+    client_dir = tmp_path / "client"
+    client_app = traced_app(make_trace(client_dir))
+
+    @client_app.post(CHAT)
+    async def client_chat(request: Request):
+        return {}
+
+    with TestClient(client_app) as client:
+        assert (
+            client.post(
+                CHAT, json={"disaggregated_params": {"request_type": "context_only"}}
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                CHAT,
+                json={"model": "m"},
+                headers={INTERNAL_DISAGG_HOP_HEADER: "1"},
+            ).status_code
+            == 200
+        )
+
+    client_reqs, client_resps = lines(client_dir, "requests"), lines(client_dir, "responses")
+    assert len(client_reqs) == len(client_resps) == 2
 
 
 # -- sessions -----------------------------------------------------------------------
@@ -834,6 +880,10 @@ async def test_disconnect_scenarios(tmp_path, scenario):
         (dict(started=True, completed=False, http_status=200, cancelled=True), "cancelled"),
         (dict(started=True, completed=False, http_status=200, failed=True), "error"),
         (dict(started=True, completed=False, http_status=200), "error"),
+        (
+            dict(started=False, completed=False, http_status=None, send_failed=True, failed=True),
+            "client_disconnected",
+        ),
     ],
 )
 def test_classify_ending(observed, expected):
@@ -1245,3 +1295,127 @@ def test_prompt_token_digest_accepts_int32_buffer_without_iterating():
             raise AssertionError("buffer should not be iterated")
 
     assert prompt_token_digest(_LazyInt32Buf()) == prompt_token_digest(ids)
+
+
+@pytest.mark.asyncio
+async def test_oversized_content_length_skips_preread_so_app_rejects_413_unread(tmp_path):
+    trace = make_trace(tmp_path)
+    receive_calls = 0
+
+    async def receive():
+        nonlocal receive_calls
+        receive_calls += 1
+        return body_message(b"x" * 100, more_body=False)
+
+    async def app(scope, app_receive, app_send):
+        await app_send(start_message(status=413, content_type=b"application/json"))
+        await app_send(chunk_message(b'{"error":"too large"}', more_body=False))
+
+    scope = http_scope(headers=[("content-length", "100")])
+    send, _ = collecting_send()
+    await trace.start()
+    try:
+        await RequestTraceMiddleware(app, trace, max_preread_bytes=32)(scope, receive, send)
+    finally:
+        await trace.close()
+
+    assert receive_calls == 0
+    (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert req["body"] is None
+    assert req["body_truncated"] is True
+    assert req["body_bytes"] == 100
+    assert req["body_complete"] is False
+    assert "body_sha256" not in req
+    assert resp["status"] == "rejected_413" and resp["http_status"] == 413
+
+
+@pytest.mark.asyncio
+async def test_oversized_chunked_body_stops_preread_before_draining_remaining_chunks(tmp_path):
+    trace = make_trace(tmp_path)
+    chunks = [
+        body_message(b"a" * 20, more_body=True),
+        body_message(b"b" * 20, more_body=True),
+        body_message(b"c" * 20, more_body=False),
+    ]
+    reads = 0
+
+    async def receive():
+        nonlocal reads
+        msg = chunks[reads]
+        reads += 1
+        return msg
+
+    async def app(scope, app_receive, app_send):
+        seen_bytes = 0
+        while True:
+            msg = await app_receive()
+            seen_bytes += len(msg.get("body", b""))
+            if seen_bytes > 32:
+                await app_send(start_message(status=413, content_type=b"application/json"))
+                await app_send(chunk_message(b'{"error":"too large"}', more_body=False))
+                return
+            if not msg.get("more_body", False):
+                break
+
+    send, _ = collecting_send()
+    await trace.start()
+    try:
+        await RequestTraceMiddleware(app, trace, max_preread_bytes=32)(http_scope(), receive, send)
+    finally:
+        await trace.close()
+
+    # Stopped pre-reading at chunk 2 (40 > 32); chunk 3 was never drained from the socket.
+    assert reads == 2
+    (req,), (resp,) = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert req["body"] is None
+    assert req["body_truncated"] is True
+    assert req["body_bytes"] == 40
+    assert req["body_complete"] is False
+    assert resp["status"] == "rejected_413"
+
+
+@pytest.mark.asyncio
+async def test_binary_response_recorded_as_sha256_without_utf8_corruption(tmp_path):
+    trace = make_trace(tmp_path)
+    raw_video = b"\x00\x00\x00\x18ftypmp42\xff\xfe\xfd\x80\x81"
+
+    async def app(scope, receive, send):
+        await send(start_message(status=200, content_type=b"video/mp4"))
+        await send(chunk_message(raw_video[:8], more_body=True))
+        await send(chunk_message(raw_video[8:], more_body=False))
+
+    send, _ = collecting_send()
+    await run_asgi(trace, app, http_scope(), queued_receive(body_message(b'{"prompt":"v"}')), send)
+    (resp,) = lines(tmp_path, "responses")
+    assert resp["status"] == "completed"
+    assert resp["response"] == {
+        "kind": "binary",
+        "size_bytes": len(raw_video),
+        "sha256": hashlib.sha256(raw_video).hexdigest(),
+    }
+    assert response_payload([(b"content-type", b"application/octet-stream")], [raw_video]) == {
+        "kind": "binary",
+        "size_bytes": len(raw_video),
+        "sha256": hashlib.sha256(raw_video).hexdigest(),
+    }
+
+
+@pytest.mark.asyncio
+async def test_send_failure_on_response_start_classified_as_client_disconnected(tmp_path):
+    trace = make_trace(tmp_path)
+
+    async def app(scope, receive, send):
+        await send(start_message(status=200, content_type=b"application/json"))
+
+    async def broken_send(message):
+        raise OSError("broken pipe on response start")
+
+    with pytest.raises(OSError, match="broken pipe"):
+        await run_asgi(
+            trace, app, http_scope(), queued_receive(body_message(b'{"a":1}')), broken_send
+        )
+
+    (resp,) = lines(tmp_path, "responses")
+    assert resp["status"] == "client_disconnected"
+    assert resp["http_status"] is None
+    assert resp["error"].startswith("OSError:")

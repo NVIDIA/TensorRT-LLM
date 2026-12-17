@@ -1092,7 +1092,12 @@ class OpenAIServer(_VideoRoutesMixin):
         self._perf_metrics_writer = PerfMetricsJsonlWriter(
             perf_metrics_output_dir, server_kind)
         # None unless TRTLLM_REQUEST_TRACE_DIR is set; see serve/middleware/request_trace.py.
-        self._request_trace = RequestTrace.from_env()
+        self._request_trace = RequestTrace.from_env(
+            skip_internal_disagg_hops=server_role in (
+                ServerRole.CONTEXT,
+                ServerRole.GENERATION,
+                ServerRole.MM_ENCODER,
+            ))
         # Multi-frontend serving: see serve/multi_frontend.py.
         self._multi_frontend = multi_frontend_serving
         self._frontend_affinity_ready = (multi_frontend_serving is None or
