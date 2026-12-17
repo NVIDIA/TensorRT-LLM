@@ -3,9 +3,10 @@
 """The one-model speculative sampler's probabilities (softmax with temperature, then the top-p renorm) and CUDA-graph
 padding-row fills.
 
-* Probabilities (`compute_probs`): a call without top-k of 1..8 rows (16 co-resident CTAs per row) runs as the
-  family's `minimax_m31_fused_softmax_topp` (`ops/m31_fused_softmax_topp`), one launch that is bit for bit the
-  softmax below followed by the top-p renorm below. Other calls return None and run the two steps.
+* Probabilities (`sampler/ops/flashinfer.set_compute_probs_override`): a call without top-k of 1..8 rows (16
+  co-resident CTAs per row) runs as the family's `minimax_m31_fused_softmax_topp` (`ops/m31_fused_softmax_topp`),
+  one launch that is bit for bit the softmax below followed by the top-p renorm below. Other calls return None and run
+  the two steps.
 * Softmax (`set_softmax_override`): FlashInfer's Path A shapes (1..128 rows, vocab >= 24576) run as the family's
   `minimax_m31_softmax_mc` (FlashInfer's Map kernel, then its Reduce prologue in `softmax_write_ctas` CTAs per
   row), the softmax arithmetic the fused launch has. Other shapes keep FlashInfer's call.
@@ -25,8 +26,8 @@ padding-row fills.
   write; the real rows are neither read nor written.
 
 The workspaces (the renorm's `TOPP_MAX_ROWS` rows of `minimax_m31_topp_renorm_det_v3_ws_bytes()`, zeroed, which
-the kernel leaves ready for its next launch; the softmax partials) are allocated once, at load, outside any CUDA-graph
-capture.
+the kernel leaves ready for its next launch; the softmax partials; the fused launch's rows) are allocated once, at load,
+outside any CUDA-graph capture.
 """
 
 from __future__ import annotations
@@ -140,7 +141,7 @@ def softmax(logits: torch.Tensor, temperature) -> Optional[torch.Tensor]:
 
 
 def compute_probs(logits, temperatures, top_k, top_p) -> Optional[torch.Tensor]:
-    """The sampler's probabilities (module docstring), or None for the two steps."""
+    """The sampler's probabilities override (module docstring), or None for the two steps."""
     if top_k is not None or top_p is None:
         return None
     return _fused.fused_softmax_topp(logits, temperatures, top_p)
@@ -229,6 +230,7 @@ def prepare() -> None:
     _State.fill_op = ops.minimax_m31_fill_padding_rows
     _sampler_flashinfer.set_top_p_renorm_override(top_p_renorm)
     _sampler_flashinfer.set_softmax_override(softmax)
+    _sampler_flashinfer.set_compute_probs_override(compute_probs)
     _spec_interface.set_padding_rows_fill_override(pad_rows_fill)
     _spec_interface.set_cheap_padding_rows(True)
 
@@ -244,4 +246,9 @@ def reserve(device: torch.device) -> int:
             2 * SOFTMAX_MAX_ROWS * slices, dtype=torch.float32, device=device
         )
         _State.sms = torch.cuda.get_device_properties(device).multi_processor_count
-    return _State.workspace.numel() + _State.partials.numel() * _State.partials.element_size()
+    fused = _fused.prebuild(device)
+    return (
+        _State.workspace.numel()
+        + _State.partials.numel() * _State.partials.element_size()
+        + (0 if fused is None else fused.numel())
+    )

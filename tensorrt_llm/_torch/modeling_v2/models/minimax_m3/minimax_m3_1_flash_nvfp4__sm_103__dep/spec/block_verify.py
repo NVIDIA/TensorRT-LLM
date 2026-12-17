@@ -1,7 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Block verification of a decode step in three launches plus the stock residual sums and the stock emitted-token
-draw, bit for bit `speculative/block_verification.block_verify` (`verify`, after `bind`).
+draw, bit for bit `speculative/block_verification.block_verify`, through
+`SpecWorkerBase.enable_block_verify_override`.
 
 The stock path runs about 200 small kernels per decode step (draft-row gather, uniform hashing, capped ratios,
 look-ahead residuals, distribution checks, emitted row and output assembly). Here:
@@ -158,3 +159,11 @@ def verify(
     out_counts = torch.empty((batch,), dtype=torch.int32, device=device)
     _Ops.assemble(draft_tokens, accepted_len, emitted, vocab, out_tokens, out_counts)
     return out_tokens, out_counts
+
+
+def install(worker) -> bool:
+    """Bind this ModelCore's ops and install `verify` on `worker`; once, at load."""
+    from .. import native_ops
+
+    bind(native_ops)
+    return worker.enable_block_verify_override(verify)

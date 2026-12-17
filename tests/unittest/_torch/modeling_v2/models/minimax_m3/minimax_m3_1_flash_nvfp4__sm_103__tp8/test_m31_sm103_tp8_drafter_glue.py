@@ -583,7 +583,13 @@ def test_drafter_mlp_hook():
     glue = _mod("dspark_drafter_glue")
     g = torch.Generator(device="cuda").manual_seed(0)
     mlp = _GatedMlp(1024, 2304, g, _stock_silu_and_mul())
-    hook = glue.DrafterMlp([mlp])
+    draft_model = SimpleNamespace(model=SimpleNamespace(layers=[SimpleNamespace(mlp=mlp)]))
+    installed = {}
+    worker = SimpleNamespace(
+        enable_drafter_mlp=lambda dm, fn: installed.setdefault("mlp", fn) is not None
+    )
+    assert glue.DrafterMlp.install(worker, draft_model)
+    hook = installed["mlp"]
     x = torch.randn(7, 1024, generator=g, device="cuda").bfloat16()
     assert _equal(hook(mlp, x, None), mlp(x))
     # An MLP it was not installed for keeps the stock forward.

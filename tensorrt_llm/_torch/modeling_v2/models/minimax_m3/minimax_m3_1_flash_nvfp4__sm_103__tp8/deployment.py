@@ -24,6 +24,8 @@ WORLD = 8
 MOE_BACKEND = "TRTLLM"
 #: The DSpark drafter's draft tokens per step; the decode kernels are written for 1 + 7 rows per request.
 DRAFT_LEN = 7
+#: The largest `max_batch_size` admitted: the served batch size, which the decode CUDA graph is captured at.
+MAX_BATCH_SIZE = 1
 
 
 def topology_matches(mapping: Any) -> bool:
@@ -61,6 +63,7 @@ def refused(
     sparse: Any,
     spec_config: Optional[Any],
     speculation_miss: Optional[str],
+    max_batch_size: Optional[int],
 ) -> List[str]:
     """What this ModelCore does not run for a deployment of the MiniMax-M3.1-Flash checkpoint; empty when admitted.
 
@@ -73,6 +76,7 @@ def refused(
         spec_config: The speculative decoding config, or None.
         speculation_miss: Why `spec_config` is not the standalone MiniMax DSpark drafter (the family's check), or
             None when it is.
+        max_batch_size: `max_batch_size` of the deployment.
     """
     refused_reasons = []
     if tuple(compute_capability) != SM:
@@ -85,6 +89,8 @@ def refused(
     if backend != MOE_BACKEND:
         refused_reasons.append(f"MoE backend {backend or 'unset'}, not {MOE_BACKEND}")
     refused_reasons.extend(_caches_refused(kv_cache_is_nvfp4, sparse))
+    if max_batch_size is None or not 1 <= int(max_batch_size) <= MAX_BATCH_SIZE:
+        refused_reasons.append(f"max_batch_size {max_batch_size}, not 1..{MAX_BATCH_SIZE}")
     if spec_config is None:
         refused_reasons.append(
             "no speculative decoding (needs the standalone MiniMax DSpark drafter)"

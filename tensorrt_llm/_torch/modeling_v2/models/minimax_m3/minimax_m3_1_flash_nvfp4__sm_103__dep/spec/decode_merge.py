@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """The drafter's windowed block decode and its later-key merge, with the decode's log-sum-exp folded into the merge
-(`decode_merge`, after `bind`).
+(`DFlashWorker.enable_decode_merge`).
 
 On a non-causal sliding-window drafter layer the trtllm-gen causal decode with `return_lse` runs the attention and
 then `ComputeLSEFromMDKernel`, which turns the attention's softmax stats into the base-2 log-sum-exp that the
@@ -23,6 +23,7 @@ HND layer cache of bf16 or FP8 E4M3 with contiguous int32 block tables and lengt
 
 from __future__ import annotations
 
+import functools
 from typing import Tuple
 
 import torch
@@ -129,3 +130,14 @@ def decode_merge(
         from_stats=True,
     )
     return True
+
+
+def install(worker, draft_model, pdl_max_requests: int) -> bool:
+    """Bind this ModelCore's decode op and install `decode_merge` for `draft_model` on `worker`; once, at load."""
+    from .. import native_ops
+
+    bind(native_ops)
+    return worker.enable_decode_merge(
+        draft_model,
+        functools.partial(decode_merge, draft_model=draft_model, pdl_max_requests=pdl_max_requests),
+    )

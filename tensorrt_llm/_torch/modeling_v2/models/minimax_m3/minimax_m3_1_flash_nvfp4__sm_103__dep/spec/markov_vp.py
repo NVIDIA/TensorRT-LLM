@@ -25,24 +25,25 @@ rows of the group on its chunks:
     the chunk statistics).
 Row parameters (anchor, temperature, seed, offset, padding) are exchanged once per call.
 
-Deferred q: a captured block writes no q. It keeps the q kernel's inputs (chunk statistics, padding flags, temperatures,
-slot ids, row and position counts) in buffers of its own and arms a flag; the next forward launches the same q
-arithmetic for every pending (row, chunk, position) at its start (`forward_start`, called at the top of the ModelCore's
-forward): a captured generation-only forward on a side stream under the target layers, joined at the DSpark worker's
-entry (`join_deferred_q`); an eager forward, or one with context requests, on its own stream first. `flush_deferred_q`
-writes it before the padding one-hot rows. Every q value is the block's (the same kernel body on the same operands): a
-rank rewrites its head staging only after the next drafter head's first barrier, which every rank reaches only after its
-join, and its bias only in its next block; every reader of draft_probs (verification, the drafter's own writes) runs in
-the worker, after the join. If a forward is captured without the launch, no block defers in this process; a block that
-does not defer writes its q on a side stream.
+Deferred q: a captured block writes no q. It keeps the q kernel's inputs (chunk statistics, padding flags,
+temperatures, slot ids, row and position counts) in buffers of its own and arms a flag; the next forward launches the
+same q arithmetic for every pending (row, chunk, position) at its start (`forward_start`, called at the top of the
+ModelCore's forward): a captured generation-only forward on a side stream under the target layers, joined at the DSpark
+worker's entry (`join_deferred_q`); an eager forward, or one with context requests, on its own stream first.
+`SpecMetadata.draft_probs_flush` (`flush_deferred_q`) writes it before the padding one-hot rows. Every q value is
+the block's (the same kernel body on the same operands): a rank rewrites its head staging only after the next drafter
+head's first barrier, which every rank reaches only after its join, and its bias only in its next block; every reader
+of draft_probs (verification, the drafter's own writes) runs in the worker, after the join. If a forward is captured
+without the launch, no block defers in this process; a block that does not defer writes its q on a side stream.
 
 Collective: taken only inside decode CUDA graphs whose drafter head call kept its shards (`ready`: the setup, the row
 count, the head's verified row counts and the operands' dtypes and layouts, all rank-uniform; every launch and exchange
-here depends only on the row and position counts). Every rank of the group must take the sampled graph together, so
-whether a step drafts sampled has to be agreed over the group before the CUDA-graph key. Setup (symmetric buffers,
-pointer tables, geometry) runs once, eagerly and collectively, at the start of the first CUDA-graph warmup forward of a
-decode step, which every rank reaches in lockstep, right after the head's own setup; every graph captured after it
-carries the deferred q's launch. Every spin is bounded (device trap after `SPIN_LIMIT` polls).
+here depends only on the row and position counts). Whether a step drafts sampled is agreed over the group before the
+CUDA-graph key (`RuntimeHooks.adp_group_sampling_agreement`), so every rank of the group takes the sampled graph
+together. Setup (symmetric buffers, pointer tables, geometry) runs once, eagerly and collectively, at the start of the
+first CUDA-graph warmup forward of a decode step, which every rank reaches in lockstep, right after the head's own
+setup; every graph captured after it carries the deferred q's launch. Every spin is bounded (device trap after
+`SPIN_LIMIT` polls).
 """
 
 from __future__ import annotations
@@ -70,7 +71,7 @@ EVICT = "evict_first"
 _PARAM_WORDS = 8  # anchor, temperature, seed lo / hi, offset lo / hi, padding, (unused)
 _TAG = "[M3.1 sm103 DEP]"
 
-_NUM_POS = [0]  # draft positions K of the deployment (0: the single-rank block runs)
+_NUM_POS = [0]  # draft positions K of the deployment (install)
 _VP = None  # _VPState after setup
 _SETUP_DONE = False
 _LOGGED = set()
@@ -425,6 +426,14 @@ def _q_clear_kernel(meta_ptr):
 
 class _VPState:
     pass
+
+
+def install(model) -> int:
+    """Fix the block's position count K at load (the DSpark worker's draft length); returns 1 when the block can be
+    taken (1 <= K <= KMAX), else 0 (the single-rank block always runs)."""
+    num_pos = int(getattr(model.spec_worker, "max_draft_len", 0) or 0)
+    _NUM_POS[0] = num_pos if 1 <= num_pos <= KMAX else 0
+    return int(_NUM_POS[0] > 0)
 
 
 def _geometry(vocab: int, me: int) -> dict:
@@ -859,8 +868,8 @@ def join_deferred_q() -> None:
 
 
 def flush_deferred_q(draft_probs) -> None:
-    """A pending q first, on the current stream, before a draft_probs write outside a forward, so the write lands
-    after it as it would after its block."""
+    """`SpecMetadata.draft_probs_flush`: a pending q first, on the current stream, before a draft_probs write
+    outside a forward, so the write lands after it as it would after its block."""
     vp = _VP
     if vp is None or torch.cuda.is_current_stream_capturing():
         return
@@ -870,10 +879,12 @@ def flush_deferred_q(draft_probs) -> None:
 
 
 def forward_start(model, attn_metadata, spec_metadata) -> None:
-    """At the top of the ModelCore's forward: the collective setup in the first CUDA-graph warmup forward of a decode
-    step (the head's setup first), and the pending deferred q."""
+    """At the top of the ModelCore's forward: the flush hook on the step's metadata, the collective setup in the first
+    CUDA-graph warmup forward of a decode step (the head's setup first), and the pending deferred q."""
     if is_torch_compiling():
         return
+    if spec_metadata is not None and spec_metadata.draft_probs_flush[0] is None:
+        spec_metadata.draft_probs_flush[0] = flush_deferred_q
     num_contexts = getattr(attn_metadata, "num_contexts", 0)
     if (
         not _SETUP_DONE

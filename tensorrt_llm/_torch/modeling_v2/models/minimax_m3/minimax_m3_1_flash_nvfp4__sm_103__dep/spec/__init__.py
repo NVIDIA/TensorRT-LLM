@@ -5,7 +5,8 @@
 `markov_vp`), the step tail (`tail`) and block verification (`block_verify`), the drafter's step glue (`glue`)
 with its windowed block decode and later-key merge (`decode_merge`, `later_key_merge`), MXFP8 projections
 (`drafter_mxfp8`) and their producers' MXFP8 hand-offs (`drafter_fused_mxfp8`), the spec sampler's top-p renorm
-and padding-row fills (`sampler`) and the speculative step fold (`step_fold`).
+and padding-row fills (`sampler`) and the speculative step fold (`step_fold`). The drafter's KV pool is FP8 E4M3
+(`DFlashForCausalLM.draft_kv_dtype`), declared before the KV cache is created.
 
 `prepare` (process-wide, before the base model builds its layers), `install` (after it) and `finalize` (once the
 weights are loaded, before the executor sizes its KV pool) are called by the ModelCore; `step_fold` is its
@@ -17,9 +18,23 @@ from __future__ import annotations
 
 from typing import Dict
 
+import torch
+
 from tensorrt_llm._torch.speculative import dspark as _spec_dspark
 
-from . import drafter_mxfp8, glue, lmhead_tp, logits, markov, markov_vp, sampler, tail, worker
+from . import (
+    block_verify,
+    drafter_fused_mxfp8,
+    drafter_mxfp8,
+    glue,
+    lmhead_tp,
+    logits,
+    markov,
+    markov_vp,
+    sampler,
+    tail,
+    worker,
+)
 from .step_fold import DepStepFold
 
 __all__ = ["finalize", "forward_start", "install", "prepare", "step_fold"]
@@ -40,13 +55,19 @@ def prepare(plan) -> None:
 
 
 def install(model, plan) -> Dict[str, int]:
-    """The target's and the drafter's logits processors and the DSpark worker with its draft-forward KV
-    bookkeeping."""
-    return {
+    """The target's and the drafter's logits processors, the DSpark worker with its step tail, block verification,
+    batched slot writes and vocab-parallel Markov block, and the drafter's FP8 E4M3 KV pool."""
+    counts = {
         "logits processors": logits.install(model),
-        "DSpark worker": int(worker.install(model)),
-        "KV bookkeeping": int(tail.install(model.spec_worker)),
+        "DSpark worker": int(worker.install(model, glue.DRAFT_PDL_MAX_REQUESTS[plan.world_size])),
+        "step tail": int(tail.install(model.spec_worker)),
+        "block verification": int(block_verify.install(model.spec_worker)),
+        "batched slot writes": int(model.spec_worker.enable_batch_slot_writes(True)),
+        "vocab-parallel Markov block": markov_vp.install(model),
     }
+    model.draft_model.draft_kv_dtype = torch.float8_e4m3fn
+    counts["FP8 draft KV pool"] = 1
+    return counts
 
 
 def forward_start(model, attn_metadata, spec_metadata) -> None:
@@ -56,14 +77,15 @@ def forward_start(model, attn_metadata, spec_metadata) -> None:
 
 
 def finalize(model, plan) -> Dict[str, int]:
-    """The drafter's MXFP8 projections and step glue, and the renorm workspace on the model's device. Once per
-    model."""
+    """The drafter's MXFP8 projections with their producers' hand-offs and step glue, and the renorm workspace on
+    the model's device. Once per model."""
     if getattr(model, "_dep_spec_finalized", None) is not None:
         return model._dep_spec_finalized
     draft = model.draft_model
     device = next(model.parameters()).device
     counts = {
         "drafter MXFP8 projections": drafter_mxfp8.install(draft),
+        "drafter MXFP8 hand-offs": drafter_fused_mxfp8.install(model.spec_worker, draft),
         "drafter glue": sum(glue.install(model.spec_worker, draft, plan.world_size).values()),
         "sampler workspace bytes": sampler.reserve(device),
     }

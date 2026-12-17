@@ -154,6 +154,7 @@ from .ops.moe.m3_router_tc import m3_router_tc
 from .ops.mx_gemv import d16p_qkvfold as _d16p_fold
 from .ops.mx_gemv import op as mx_gemv
 from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm
+from .ops.sampling import m31_fused_probs as _fused_probs
 from .ops.sampling import m31_softmax_mc as _softmax_mc
 from .ops.sampling import m31_topp_det as _topp_det
 
@@ -489,17 +490,21 @@ _SAMPLER_STATE: Dict[str, bool] = {}
 
 def _install_sampler_overrides() -> None:
     """Install the spec sampler's kernels on the engine's override points: the deterministic top-p renorm (up to
-    `m31_topp_det.MAX_ROWS` rows), the softmax with a multi-CTA write pass (up to `m31_softmax_mc.MAX_ROWS` rows) and
-    the in-place CUDA-graph padding-row fill. Each override hands every call outside its kernel's contract back to the
-    stock op."""
+    `m31_topp_det.MAX_ROWS` rows), the softmax with a multi-CTA write pass (up to `m31_softmax_mc.MAX_ROWS` rows), both
+    of them in one launch for one request's draft / verify rows (the compute-probs override, `m31_fused_probs`) and
+    the in-place CUDA-graph padding-row fill. Each override hands every call outside its
+    kernel's contract back to the stock op."""
     if _SAMPLER_STATE:
         return
     set_top_p_renorm_override(_topp_det.top_p_renorm_det)
     set_softmax_override(_softmax_mc.softmax_mc)
+    _fused_probs.install()
     padding_rows_fill = _row_ops.fill_padding_rows_op() is not None
     if padding_rows_fill:
         _spec_interface.set_padding_rows_fill_override(_padding_rows_fill)
-    _SAMPLER_STATE.update(topp_det=True, softmax_mc=True, padding_rows_fill=padding_rows_fill)
+    _SAMPLER_STATE.update(
+        topp_det=True, softmax_mc=True, fused_probs=True, padding_rows_fill=padding_rows_fill
+    )
     logger.info(f"[M3.1 sm103 tp4] spec sampler kernels installed: {_SAMPLER_STATE}")
 
 
@@ -507,6 +512,7 @@ def _prebuild_sampler_overrides() -> None:
     """The overrides' persistent workspaces on this rank's device, allocated before warmup and any graph capture."""
     _topp_det.prebuild()
     _softmax_mc.prebuild()
+    _fused_probs.prebuild()
 
 
 _PAD_FILL_DTYPES = (torch.float32, torch.bfloat16, torch.float16)

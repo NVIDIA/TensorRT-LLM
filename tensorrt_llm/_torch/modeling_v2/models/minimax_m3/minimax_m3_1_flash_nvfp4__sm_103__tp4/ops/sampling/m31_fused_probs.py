@@ -11,7 +11,9 @@ length 7: the draft's 7 rows and the verify's 8), so `compute_probs` takes those
 that are inside the fused op's contract, and returns None otherwise, keeping the two steps (two requests: 14 / 16
 rows, where every row is renormed).
 
-`prebuild` allocates the fused op's workspace before warmup and any graph capture.
+`install` sets it as the sampler's compute-probs override (`sampler/ops/flashinfer.set_compute_probs_override`)
+once the softmax and top-p renorm overrides are installed; `prebuild` allocates the fused op's workspace before
+warmup and any graph capture.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from typing import Optional
 import torch
 
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops import m31_fused_softmax_topp as _fused
+from tensorrt_llm._torch.pyexecutor.sampler.ops import flashinfer as _sampler_flashinfer
 
 from . import m31_topp_det as _topp_det
 
@@ -45,6 +48,12 @@ def compute_probs(
     ):
         return None
     return _fused.fused_softmax_topp(logits, temperatures, top_p)
+
+
+def install() -> None:
+    """Set `compute_probs` as the sampler's compute-probs override. Call after the softmax and top-p renorm overrides
+    it reproduces are installed."""
+    _sampler_flashinfer.set_compute_probs_override(compute_probs)
 
 
 def prebuild() -> None:

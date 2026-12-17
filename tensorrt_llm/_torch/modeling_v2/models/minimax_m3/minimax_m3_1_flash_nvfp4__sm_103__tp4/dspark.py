@@ -12,7 +12,8 @@ order) arms the worker's drafter hooks and sets up:
   drafter attention and these kernels launch with PDL;
 * the drafter's qkv / o / gate_up / down projections on this target's MXFP8 GEMV (`mxdraft`; drafter-only
   precision) and each boundary's all-reduce + add + RMSNorm in one launch (`ops/comm/m31_draft_ar_norm`);
-* the drafter fc as column shards + a tagged-word all-gather (`ops/gemm/m31_fc_shard`);
+* the drafter fc as column shards + a tagged-word all-gather (`ops/gemm/m31_fc_shard`), run on a side stream beside
+  the verify together with hidden_norm and the context K / V GEMM (`PrepOverlap`);
 * the greedy draft's one-launch Markov chain (`dspark_s4`); sampled drafts are drawn ancestrally, temperature only,
   through the engine's ancestral block override (`_draw_block`): on the vocab shard (`dspark_sharded_draw`), else
   by the family's replicated block draw;
@@ -50,6 +51,9 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     dspark_ctx_store as _ctx_store,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
+    dspark_qkv_epilogue as _qkv_epilogue,
+)
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark import (
     strict_accept as _strict_accept,
 )
 from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_block_tables import (
@@ -66,7 +70,7 @@ from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.dspark.dspark_qk_norm
     qk_norm_rope,
     qk_norm_rope_append,
 )
-from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.step_copy import rows_copy
+from tensorrt_llm._torch.modeling_v2.models.minimax_m3.ops.step_copy import pdl_clone, rows_copy
 from tensorrt_llm._torch.models.modeling_speculative import (
     external_drafter_config_kwargs,
     get_draft_model,
@@ -86,11 +90,13 @@ from .dspark_sharded_draw import KMAX, ShardedMarkovDraw
 from .mxdraft import route_mx_linears
 from .ops import m3_step_nodes as _step_nodes
 from .ops import m3_verify_bookkeep as _vbk
+from .ops.activation.m31_drafter_mlp import drafter_mlp
 from .ops.comm.m31_draft_ar_norm import DraftArNorm, stock_norm_applies
 from .ops.dspark.dspark_ctx_advance import advance_ctx_and_read_view
 from .ops.embedding.m3_embedding import m3_embedding
 from .ops.gemm import m31_head_pin
 from .ops.gemm.m31_fc_shard import FcShard
+from .ops.mx_gemv import op as _mx_gemv
 
 # capacity: fixed: allgather_cast.MAX_ROWS, the verify rows of 8 requests at draft length 7.
 A1_MAX_ROWS = 64
@@ -385,8 +391,15 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         if self.enable_fused_qk_norm_rope(draft_model, qk_norm_rope):
             self.enable_fused_qk_norm_rope_append(draft_model, qk_norm_rope_append)
         self.enable_attention_pdl(draft_model, True)
+        # The first draft layer's residual clone in a captured step as a PDL copy kernel, and each drafter MLP's
+        # silu_and_mul launched with PDL.
+        self.enable_residual_clone(draft_model, pdl_clone)
+        self.enable_drafter_mlp(draft_model, drafter_mlp)
         _allgather_cast.LAUNCH_PDL = True
         route_mx_linears(draft_model, [b * k for b in range(1, MAX_FAST_BATCH + 1)])
+        # The drafter qkv GEMV with the q / k norm + RoPE + K / V append in its epilogue, where it reproduces the GEMV.
+        if _qkv_epilogue.route_mx_qk_norm_rope(draft_model, _mx_gemv):
+            self.enable_fused_qkv_norm_rope_append(draft_model, _qkv_epilogue.qkv_norm_rope_append)
         self._prebuild_ar_norm_fold(draft_model)
         self.prebuild_s4(lm_head, draft_model)
         # The verify.
@@ -401,8 +414,11 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         _vbk.warm_up(device)
         self._vbk_ready = True
         m31_head_pin.install(m31_head_pin.HeadPin.build(lm_head, self.mapping.tp_rank))
-        # The drafter prep: the fc shard and its gather; the context store.
+        # The drafter prep: the fc shard, its gather and the side stream; the context store that takes the K / V the
+        # side stream computed.
         self._prebuild_fc_shard(draft_model)
+        self._prebuild_prep_overlap(draft_model)
+        self.enable_target_rows_projection(self._project_target_rows)
         self.enable_fused_ctx_store(self._ctx_store)
         # Sampled drafts: drawn ancestrally through the block override.
         set_ancestral_block_override(_draw_block)
@@ -535,6 +551,23 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         if shard is not None:
             shard.set_ll_gather()
         draft_model._dflash_fc_shard = shard
+
+    def _prebuild_prep_overlap(self, draft_model) -> None:
+        """PrepOverlap's stream, where its prep is exactly the drafter's projection: the fc shard with the tagged-word
+        gather, the engine's `project_target_hidden` with the unsplit fc. Decided by the set-ups above (agreed across
+        ranks), so no collective here."""
+        from tensorrt_llm._torch.models.modeling_dflash import DFlashForCausalLM
+
+        shard = getattr(draft_model, "_dflash_fc_shard", None)
+        if (
+            shard is not None
+            and shard._ll is not None
+            and getattr(draft_model, "_dflash_fc_split", None) is None
+            and getattr(draft_model, "_fc_input_slice", None) is None
+            and type(draft_model).project_target_hidden is DFlashForCausalLM.project_target_hidden
+            and getattr(draft_model, "hidden_norm", None) is not None
+        ):
+            self._overlap_side = torch.cuda.Stream(device=torch.cuda.current_device())
 
     # ----------------------------------------------------------------------------------------- per-step hooks
 

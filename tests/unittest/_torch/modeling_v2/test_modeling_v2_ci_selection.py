@@ -276,6 +276,18 @@ _WAIVED_ACCURACY_TARGETS: dict[str, str] = {
         "(28 Rubin GPUs on seven trays); no CI stage or QA functional launcher starts this "
         "deployment (multi-node perf coverage runs via qa/llm_perf_multinode.yml)"
     ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep": (
+        "a disaggregated DEP16 or DEP32 generation server (16 or 32 GB300 GPUs on four or eight trays) "
+        "behind attention-DP context servers; no CI stage or QA functional launcher starts this deployment"
+    ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp4": (
+        "the 4-GPU GB300 decode worker of a disaggregated deployment with an NVFP4 index-K cache and the DSpark "
+        "drafter; no CI stage starts this deployment"
+    ),
+    "minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__tp8": (
+        "the 8-GPU GB300 decode worker of a disaggregated deployment with an NVFP4 index-K cache and the DSpark "
+        "drafter; no CI stage starts this deployment"
+    ),
 }
 
 

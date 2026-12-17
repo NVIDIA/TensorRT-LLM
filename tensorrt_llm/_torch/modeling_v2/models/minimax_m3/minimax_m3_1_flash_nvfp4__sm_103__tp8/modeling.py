@@ -110,6 +110,7 @@ from .ops.moe.m3_router_tc import m3_router_tc
 from .ops.mx_gemv import op as mx_gemv
 from .ops.norm.m3_embedding_firstnorm import DecodeEmbedding, m3_embedding_firstnorm
 from .ops.sampling import m31_chain_spec_mc as _chain_spec_mc
+from .ops.sampling import m31_fused_probs as _fused_probs
 from .ops.sampling import m31_softmax_mc as _softmax_mc
 from .ops.sampling import m31_topp_det as _topp_det
 
@@ -3546,6 +3547,9 @@ def _install_sampler_overrides() -> None:
     if _softmax_mc.softmax_mc_op() is not None:
         _sampler_flashinfer.set_softmax_override(_softmax_mc.softmax_mc)
         engaged.append("softmax")
+    fused_probs = _fused_probs.install()
+    if fused_probs:
+        engaged.append("fused softmax + top-p")
     if _chain_spec_mc.chain_spec_mc_op() is not None:
         _spec_interface.set_chain_speculative_sampling_override(_chain_spec_mc.chain_spec_mc)
         engaged.append("rejection")
@@ -3559,6 +3563,7 @@ def _install_sampler_overrides() -> None:
     _SAMPLER_STATE.update(
         topp=_topp_det.topp_det_op() is not None,
         softmax=_softmax_mc.softmax_mc_op() is not None,
+        fused_probs=fused_probs,
         rejection=_chain_spec_mc.chain_spec_mc_op() is not None,
     )
     logger.info(f"[M3 dispatch] spec sampler overrides: {', '.join(engaged) or 'none built'}")
@@ -3570,6 +3575,8 @@ def _prebuild_sampler_overrides() -> None:
         _topp_det.prebuild()
     if _SAMPLER_STATE.get("softmax"):
         _softmax_mc.prebuild()
+    if _SAMPLER_STATE.get("fused_probs"):
+        _fused_probs.prebuild()
     if _SAMPLER_STATE.get("rejection"):
         _chain_spec_mc.prebuild()
 

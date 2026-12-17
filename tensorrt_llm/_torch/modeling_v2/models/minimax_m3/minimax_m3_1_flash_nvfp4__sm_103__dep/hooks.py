@@ -66,6 +66,8 @@ def dep_runtime_hooks() -> RuntimeHooks:
         # drawn by `spec.markov`) and writes the context one-hot draft-probability rows without a host sync; both are
         # engine paths a model can only declare.
         dspark_ancestral_override=True,
+        # The vocab-parallel Markov draws need every attention-DP rank to take the same greedy or sampled graph.
+        adp_group_sampling_agreement=True,
         context_onehot_index_fill=True,
         draft_pool_fixes=True,
         draft_kv_reserve_guard=True,
