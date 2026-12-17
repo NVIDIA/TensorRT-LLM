@@ -305,6 +305,30 @@ class RepositoryReferenceIndex:
                         break
         return importers
 
+    @staticmethod
+    def _script_name(node: ast.AST) -> str | None:
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            return node.value.rsplit("/", 1)[-1]
+        return None
+
+    def test_launchers(self, scripts: set[str]) -> set[str]:
+        """Find tests and helpers that name a candidate script in a string literal."""
+        names = {Path(path).name for path in scripts}
+        launchers: set[str] = set()
+        if not names:
+            return launchers
+        for path in (self.repo_root / "tests").rglob("*.py"):
+            try:
+                source = path.read_text(encoding="utf-8")
+                if ".py" not in source or not any(name in source for name in names):
+                    continue
+                tree = ast.parse(source)
+            except (OSError, UnicodeDecodeError, SyntaxError):
+                continue
+            if any(self._script_name(node) in names for node in ast.walk(tree)):
+                launchers.add(path.relative_to(self.repo_root).as_posix())
+        return launchers
+
     def static_importer_paths(
         self, defining_path: str, *, include_launchers: bool = False
     ) -> set[str]:
@@ -335,12 +359,7 @@ class RepositoryReferenceIndex:
                 module_targets = targets
             for node in ast.walk(tree):
                 # Some tests pass a sibling script to a multi-process launcher.
-                if (
-                    include_launchers
-                    and isinstance(node, ast.Constant)
-                    and isinstance(node.value, str)
-                    and node.value.rsplit("/", 1)[-1] == target_leaf + ".py"
-                ):
+                if include_launchers and self._script_name(node) == target_leaf + ".py":
                     importers.add(module.path)
                     break
                 if isinstance(node, (ast.Import, ast.ImportFrom)) and (
