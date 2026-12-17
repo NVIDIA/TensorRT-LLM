@@ -556,6 +556,16 @@ def sm120_tp4_refused(
             f"moe_intermediate_size {inter} (the sm120 target splits the shared expert's intermediate dimension over "
             f"tp {mapping.tp_size} and each routed expert's over moe tp {mapping.moe_tp_size} into 128-column blocks)"
         )
+    # the decode kernels' per-rank widths: the routed experts' fc2 waits on at most 32 fc1 column tiles of 128
+    # (`routed_decode.KCOLS_MAX`), and the shared expert's split gate | up launch counts at most 128 tiles of 32 rows
+    # of its 128-padded piece (`shared_decode.COUNTER_WORDS`)
+    routed_cols = inter // max(mapping.moe_tp_size, 1)
+    shared_piece = -(-(inter // mapping.tp_size) // 128) * 128
+    if routed_cols > 32 * 128 or 2 * shared_piece // 32 > 128:
+        refused.append(
+            f"moe_intermediate_size {inter} (the sm120 decode kernels take at most {32 * 128} routed columns per "
+            f"moe tp rank and a {128 * 32 // 2}-wide shared expert piece)"
+        )
     # the shared expert is built `moe_intermediate_size` wide and loaded as that slice of the checkpoint's matrices
     shared = getattr(text, "n_shared_experts", None)
     if shared != 1:

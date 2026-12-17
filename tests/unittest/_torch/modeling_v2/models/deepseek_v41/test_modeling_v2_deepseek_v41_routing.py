@@ -263,6 +263,8 @@ CASES = [
     *(_sm120(f"sm120-swiglu-limit-{v}", f"swiglu_limit {v}",
              pretrained=lambda v=v: _sm120_config(dict(swiglu_limit=v)))
       for v in (0.0, -1.0, float("nan"), float("inf"))),
+    _sm120("sm120-wide-experts", "moe_intermediate_size 8704",
+           pretrained=lambda: _sm120_config(dict(moe_intermediate_size=8704))),
     # ---- layouts and shapes no target was written for ----------------------------------------------------------
     _case("other-width", "tep8", r"shape \(40, 7168, 384, 1280\)", spec=None,
           pretrained=lambda: _config(dict(hidden_size=7168))),
