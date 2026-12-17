@@ -541,7 +541,12 @@ def test_completed_run_score_threshold(tmp_path):
 def test_dflash_acceptance_length_counts_only_completed_scored_requests(tmp_path, second, expected):
     problems = [_problem(0), _problem(1)]
     ledger = _ledger(tmp_path / "ledger.jsonl", problems)
-    ledger.append(_record(problems[0], status=records.ERROR))
+    failed = _record(problems[0], status=records.ERROR)
+    failed["speculative_decoding"] = {
+        "num_spec_steps": 10,
+        "total_accepted_draft_tokens": 70,
+    }
+    ledger.append(failed)
     for problem, stats in zip(
         problems, [{"num_spec_steps": 1, "total_accepted_draft_tokens": 4}, second]
     ):
