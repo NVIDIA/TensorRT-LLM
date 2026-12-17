@@ -21,6 +21,7 @@ tests that run kernels need a Blackwell GPU. The kernels themselves are covered 
 test_attention_cute_dsl_plp.py and test_attention_cute_dsl_plp_fp6_fp8.py.
 """
 
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -329,6 +330,39 @@ def test_plp_backend_runs_the_kernels_of_the_launchers(qk_dtype: str) -> None:
     torch.cuda.synchronize()
     assert torch.isfinite(out.float()).all()
     assert torch.equal(out, expected)
+
+
+def _fp32_attention(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+    """FP32 attention of BF16 q [B, S_q, H, D] over k, v [B, S_k, H_kv, D], [B, S_q, H, D]."""
+    torch.backends.cuda.matmul.allow_tf32 = False
+    group = q.shape[2] // k.shape[2]
+    out = torch.empty(q.shape, dtype=torch.float32, device=q.device)
+    for head in range(q.shape[2]):
+        keys = k[:, :, head // group].float()
+        scores = q[:, :, head].float() @ keys.transpose(1, 2) / math.sqrt(q.shape[-1])
+        out[:, :, head] = scores.softmax(-1) @ v[:, :, head // group].float()
+    return out
+
+
+# Queries and keys of two video requests of Cosmos3-Super, which has 64 query heads on 8 K/V
+# heads: the keys are the queries and 300 text tokens.
+COSMOS3_SUPER_SIZES = [(2760, 3060), (11040, 11340)]
+# Largest relative L2 error of the whole output against FP32 attention on normal operands.
+COSMOS3_SUPER_ERROR_BOUND = 0.09
+
+
+@pytest.mark.parametrize("qk_dtype", QK_DTYPES)
+@pytest.mark.parametrize("queries, keys", COSMOS3_SUPER_SIZES)
+def test_plp_backend_matches_fp32_attention_at_cosmos3_sizes(
+    queries: int, keys: int, qk_dtype: str
+) -> None:
+    device = _require_blackwell()
+    q, k, v = _random_qkv(queries, keys, num_heads=64, num_kv_heads=8, device=device)
+    out = _backend(qk_dtype, num_heads=64, num_kv_heads=8).forward(q, k, v).float()
+    want = _fp32_attention(q, k, v)
+    assert torch.isfinite(out).all()
+    error = ((out - want).norm() / want.norm()).item()
+    assert error <= COSMOS3_SUPER_ERROR_BOUND, error
 
 
 def test_plp_backend_delegates_causal_attention() -> None:
