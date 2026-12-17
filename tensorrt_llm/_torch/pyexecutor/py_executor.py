@@ -451,15 +451,14 @@ def _fill_stall_timeout_sec() -> float:
 # Environment variable to control which ranks print step logging.
 # Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
 # Default: "0" (only rank 0 prints, matching existing behavior).
-# Track live PyExecutor instances so process-wide caches (e.g. MegaMoE) are
+# Track open PyExecutor instances so process-wide caches (e.g. MegaMoE) are
 # cleared on teardown only when no other open executor in the process remains.
 _LIVE_EXECUTORS: "weakref.WeakSet[PyExecutor]" = weakref.WeakSet()
 
 
 def has_live_py_executors() -> bool:
-    """Return whether any open PyExecutor instance is still live in this process."""
-    return any(not getattr(executor, "_closed", True)
-               for executor in list(_LIVE_EXECUTORS))
+    """Return whether this process has a PyExecutor that is not closed."""
+    return bool(_LIVE_EXECUTORS)
 
 
 PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
@@ -3683,6 +3682,7 @@ class PyExecutor:
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
+        _LIVE_EXECUTORS.discard(self)
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
         del self.model_engine

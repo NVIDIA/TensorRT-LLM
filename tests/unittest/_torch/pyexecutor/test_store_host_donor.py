@@ -1986,7 +1986,11 @@ def _shutdown_double(pe, order, donor):
     def event():
         return SimpleNamespace(set=lambda: None, wait=lambda: None)
 
-    executor = SimpleNamespace(
+    class _ExecutorDouble:
+        pass
+
+    executor = _ExecutorDouble()
+    for key, value in dict(
         _openengine_node_server=None,
         executor_request_queue=SimpleNamespace(enqueue_shutdown_request=lambda: None),
         shutdown_event=event(),
@@ -2010,7 +2014,8 @@ def _shutdown_double(pe, order, donor):
         _release_memory_monitor=lambda: None,
         _shutdown_resource_managers=lambda managers: None,
         _torch_mem_fraction=pe.PyExecutor._torch_mem_fraction,
-    )
+    ).items():
+        setattr(executor, key, value)
     executor._retire_store_host_donor = lambda: pe.PyExecutor._retire_store_host_donor(executor)
     # No model engine owns graphs here, so skip the MoE workspace release
     # (it needs the compiled custom ops).

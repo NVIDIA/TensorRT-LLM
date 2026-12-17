@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import threading
+import weakref
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -946,6 +947,7 @@ def test_pyexecutor_shutdown_tail_failure_is_retryable():
         },
         {
             "AsyncWorkerMixin": AsyncWorkerMixin,
+            "_LIVE_EXECUTORS": weakref.WeakSet(),
             "torch": SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: False)),
             "monitor_providers": SimpleNamespace(
                 unregister_providers_of=lambda manager: events.append("monitor_unregister")

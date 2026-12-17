@@ -1027,10 +1027,9 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
         ]
         assert w.engine is None
 
-    # 5. Verify the live PyExecutor helper tracks open vs closed executors.
+    # 5. Verify the live PyExecutor helper tracks open executors without iterating WeakSet.
     class _FakeExecutor:
-        def __init__(self, closed: bool) -> None:
-            self._closed = closed
+        pass
 
     live_set: weakref.WeakSet[object] = weakref.WeakSet()
     has_live = _extract_function(
@@ -1038,11 +1037,9 @@ def test_mpi_worker_releases_cutedsl_megamoe_caches_before_destroying_process_gr
         "has_live_py_executors",
         {"_LIVE_EXECUTORS": live_set},
     )
-    open_ex = _FakeExecutor(closed=False)
-    closed_ex = _FakeExecutor(closed=True)
-    live_set.add(closed_ex)
+    open_ex = _FakeExecutor()
     assert not has_live()
     live_set.add(open_ex)
     assert has_live()
-    open_ex._closed = True
+    live_set.discard(open_ex)
     assert not has_live()
