@@ -57,6 +57,8 @@ from ..modules.decoder_layer import DecoderLayer
 from ..modules.embedding import Embedding, LMHead
 from ..modules.expert_l2_prefetch import ExpertL2Prefetch
 from ..modules.fla.gdn_metadata import GDNMambaMetadata, gdn_metadata_for_batch
+from ..modules.fp8_block_fusion import (can_fuse_output_gate,
+                                        can_fuse_residual_norm)
 from ..modules.gated_mlp import GatedMLP
 from ..modules.linear import (FP8QDQLinearMethod, FP8RowwiseLinearMethod,
                               Linear, TensorParallelMode,
@@ -1484,6 +1486,25 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
     def _attach_expert_prefetch(self, prefetch: ExpertL2Prefetch) -> None:
         raise NotImplementedError
 
+    def _can_fuse_post_attention_block_quant(
+            self, hidden_states: torch.Tensor, residual: torch.Tensor,
+            lora_params: Optional[dict], kept_rows: Optional[DraftKeptRows],
+            spec_metadata: Optional[SpecMetadata]) -> bool:
+        """Whether this dense layer can pass block FP8 directly from norm to MLP."""
+        if (torch.compiler.is_compiling() or bool(lora_params)
+                or kept_rows is not None
+                or not isinstance(hidden_states, torch.Tensor)
+                or type(self) not in (Qwen3NextLinearDecoderLayer,
+                                      Qwen3NextFullAttentionDecoderLayer)
+                or self.mapping.tp_size != 1 or self.mapping.cp_size != 1
+                or self.mapping.pp_size != 1 or self.enable_attention_dp
+                or not isinstance(self.mlp, _DenseMlpAdapter)
+                or (spec_metadata is not None
+                    and spec_metadata.is_layer_capture(self.layer_idx))):
+            return False
+        norm, mlp = self.post_attention_layernorm, self.mlp.mlp
+        return can_fuse_residual_norm(norm, mlp, hidden_states, residual)
+
     def forward(
         self,
         position_ids: torch.IntTensor,
@@ -1505,6 +1526,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                 self.layer_idx):
             self.fusion_config.POST_MOE_FUSION = False
 
+        block_fp8 = None
         if self.fusion_config.PRE_MOE_FUSION:
             # all-reduce + residual + post_attention_layernorm in the output
             # projection (with the projection GEMM where it fuses).
@@ -1524,8 +1546,19 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
                 lora_params,
                 AllReduceParams(
                     enable_allreduce=not self.disable_attn_allreduce), **kwargs)
-            hidden_states, residual = self.post_attention_layernorm(
-                hidden_states, residual)
+            if self._can_fuse_post_attention_block_quant(
+                    hidden_states, residual, lora_params, kept_rows,
+                    spec_metadata):
+                from ..kernels.fused_ops.fp8_block_quant import \
+                    gemma_residual_norm_fp8_block_quant
+                logger.info_once("Using residual norm/block-FP8 input fusion",
+                                 key="qwen_residual_block_fp8")
+                norm = self.post_attention_layernorm
+                block_fp8 = gemma_residual_norm_fp8_block_quant(
+                    hidden_states, residual, norm.weight, norm.variance_epsilon)
+            else:
+                hidden_states, residual = self.post_attention_layernorm(
+                    hidden_states, residual)
 
         fp8 = None
         if isinstance(hidden_states, Fp8NormOutput):
@@ -1539,7 +1572,9 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             if kept_rows.all_rank_counts is not None:
                 attn_metadata.all_rank_num_tokens = kept_rows.all_rank_counts
         mlp_input = hidden_states
-        if fp8 is not None:
+        if block_fp8 is not None:
+            mlp_input = block_fp8
+        elif fp8 is not None:
             mlp_input = _Fp8HiddenStates(hidden_states, fp8)
 
         # The MoE-output all-reduce combines the shared expert, and finalizes
@@ -1687,9 +1722,32 @@ class Qwen3NextAttention(Qwen3Attention):
     # attention's KV stream, so that the two do not compete for DRAM.
     expert_prefetch: Optional[ExpertL2Prefetch] = None
 
-    def forward_impl(self, q: torch.Tensor, k: Optional[torch.Tensor],
-                     v: Optional[torch.Tensor], *args: object,
-                     **kwargs: object) -> torch.Tensor:
+    def _apply_output_gate_for_projection(
+        self, attention_output: torch.Tensor, gate: torch.Tensor, *,
+        has_lora: bool
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        if (not has_lora and self._fuse_qk_norm_rope_gate
+                and self.expert_prefetch is None
+                and self.sparse_attn_hooks is None
+                and not self.use_gqa_decode_fmha and self.mapping.tp_size ==
+                self.mapping.cp_size == self.mapping.pp_size == 1
+                and not self.mapping.enable_attention_dp
+                and self.num_heads == 24 and self.num_key_value_heads == 4
+                and self.head_dim == 256
+                and can_fuse_output_gate(self.o_proj, attention_output, gate)):
+            from ..kernels.fused_ops.fp8_block_quant import \
+                sigmoid_mul_fp8_block_quant
+            logger.info_once("Using attention output gate/block-FP8 fusion",
+                             key="qwen_output_gate_block_fp8")
+            return sigmoid_mul_fp8_block_quant(attention_output, gate)
+        return super()._apply_output_gate_for_projection(attention_output,
+                                                         gate,
+                                                         has_lora=has_lora)
+
+    def forward_impl(
+        self, q: torch.Tensor, k: Optional[torch.Tensor],
+        v: Optional[torch.Tensor], *args: object, **kwargs: object
+    ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """``Attention.forward_impl``, then this layer's expert prefetch (on
         its side stream).
 
@@ -1705,7 +1763,10 @@ class Qwen3NextAttention(Qwen3Attention):
         """
         attn_output = super().forward_impl(q, k, v, *args, **kwargs)
         if self.expert_prefetch is not None:
-            self.expert_prefetch.prefetch(self.layer_idx, attn_output.shape[0])
+            projected_input = attn_output[0] if isinstance(
+                attn_output, tuple) else attn_output
+            self.expert_prefetch.prefetch(self.layer_idx,
+                                          projected_input.shape[0])
         return attn_output
 
 
@@ -1893,6 +1954,13 @@ class Qwen3NextMTP(Qwen3NextFullAttentionDecoderLayer):
         # Zero residual of the fused fc all-reduce + input_layernorm
         # (cache_derived_state); its residual output is then the fc sum.
         self._fc_zero_residual: Optional[torch.Tensor] = None
+
+    @staticmethod
+    def takes_context_kept_rows(model_config: ModelConfig) -> bool:
+        """Whether eager context passes may omit unused post-attention rows."""
+        mapping = model_config.mapping
+        return (mapping.tp_size == mapping.cp_size == mapping.pp_size == 1
+                and not mapping.enable_attention_dp)
 
     @staticmethod
     def takes_kept_rows(model_config: ModelConfig) -> bool:

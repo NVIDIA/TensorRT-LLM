@@ -95,7 +95,7 @@ openai-harmony==0.0.4
 # 4.8.0 is the first final release exposing Rubin/SM107 (replaces the 4.8.0.dev0 pre-release pin).
 nvidia-cutlass-dsl[cu13]==4.8.0; python_version >= "3.10" # required by PrimTS task-scheduled kernels and Rubin CuTe DSL kernels
 nvidia-matmul-heuristics==0.2.0.6; python_version >= "3.10" # analytic GEMM heuristics for CuTe DSL autotuner tactic pruning
-quack-kernels==0.5.0; python_version >= "3.10" # required for MiniMax-M3 MSA, FlashAttention 4 and the VisualGen gate/up SwiGLU GEMM epilogue; only published release compatible with CUTLASS DSL >= 4.7
+quack-kernels==0.6.5; python_version >= "3.10" # required for MiniMax-M3 MSA, FlashAttention 4 and the VisualGen gate/up SwiGLU GEMM epilogue; supports CUTLASS DSL 4.8 without namespace aliases
 jinja2 # required for MinimaxM3 MSA
 plotly
 numexpr
@@ -104,7 +104,7 @@ mcp>=1.30.0,<2.0.0 # 2.0.0 removed mcp.server.fastmcp; scaffolding still uses th
 apache-tvm-ffi==0.1.13.post2; python_version < "3.14" # required by the CUTLASS DSL TVM-FFI provider
 apache-tvm-ffi==0.1.13.post3; python_version >= "3.14"
 torch-c-dlpack-ext==0.1.5 # used for reduce nvidia-cutlass-dsl host overhead, optional package for improved torch tensor calling perf
-flash-attn-4==4.0.0b19
+flash-attn-4==4.0.0b43
 mistral-common[opencv]>=1.13.0; python_version >= "3.11"
 mistral-common[opencv]>=1.12.0; python_version < "3.11" # 1.13.0 requires Python 3.11+
 torchao>=0.14.1,<0.16.0

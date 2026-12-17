@@ -698,6 +698,34 @@ def test_fused_gdn_conv_post_conv(
 
 
 @skip_no_cuda
+@pytest.mark.parametrize("tokens,block_t", [(1023, 16), (1024, 32)])
+def test_fused_gdn_conv_b300_large_prefill_t32(
+    monkeypatch: pytest.MonkeyPatch, tokens: int, block_t: int
+) -> None:
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("B300 prefill tile selection")
+    from tensorrt_llm._torch.modules.mamba import fused_gdn_conv
+
+    kernel = fused_gdn_conv._fused_gdn_conv_post_conv_kernel
+    launch = Mock(wraps=kernel.run)
+    monkeypatch.setattr(kernel, "run", launch)
+    torch.manual_seed(42)
+    actual, expected = _run_fused_gdn_conv_post_conv(
+        (2, 128, 4, 128),
+        (1, 31, 32, tokens - 64),
+        (True, False, True, True),
+        width=4,
+    )
+    launch.assert_called_once()
+    assert launch.call_args.kwargs["BLOCK_T"] == block_t
+    assert len(actual) == len(expected) == 5
+    for got, reference in zip(actual[:3], expected[:3]):
+        torch.testing.assert_close(got, reference, rtol=1e-2, atol=1e-2)
+    for got, reference in zip(actual[3:], expected[3:]):
+        torch.testing.assert_close(got, reference, rtol=1e-4, atol=1e-4)
+
+
+@skip_no_cuda
 def test_fused_gdn_conv_post_conv_pad_slot_and_strided_states():
     """Padded sequences keep their windows; conv windows may live in a strided pool view."""
     from tensorrt_llm._torch.modules.mamba import PAD_SLOT_ID

@@ -55,6 +55,8 @@ class FmhaPrewarmConfig:
 class Fmha(ABC):
     """Common runtime contract for TRT-LLM attention FMHA libraries."""
 
+    # Disable selection caching for the layer if support depends on unkeyed request data.
+    supports_selection_cache: ClassVar[bool] = True
     supports_skip_correction: ClassVar[bool] = False
     supports_block_sparse_inputs: ClassVar[bool] = False
     supports_per_tensor_fp8: ClassVar[bool] = False
@@ -174,7 +176,7 @@ class Fmha(ABC):
         ``_is_supported``. Libraries override only that hook for their
         request-specific restrictions.
 
-        Forward-varying selection conditions must be represented in
+        For cacheable libraries, forward-varying conditions must be represented in
         ``FmhaManager._make_cache_key``. Conditions omitted from that key must
         remain invariant for the attention instance. Size-based conditions
         must also preserve the same result throughout each FMHA cache grid

@@ -468,6 +468,7 @@ class Eagle3OneModelWorker(SpecWorkerBase):
     # Declared by the MTP draft model (set_draft_model): pass 0 takes the kept
     # rows; the recurrent-state promotion runs beside the draft loop.
     _draft_takes_kept_rows: bool = False
+    _draft_takes_context_kept_rows: bool = False
     _promotion_stream: Optional[torch.cuda.Stream] = None
     _promotion_done: Optional[torch.cuda.Event] = None
 
@@ -541,6 +542,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             and draft_model.folds_kv_lens_increment)
         self._draft_takes_kept_rows = (self.is_mtp_eagle and isinstance(
             draft_model, MTPForCausalLM) and draft_model.takes_kept_rows)
+        self._draft_takes_context_kept_rows = (
+            self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
+            and draft_model.takes_context_kept_rows)
         if (self.is_mtp_eagle and isinstance(draft_model, MTPForCausalLM)
                 and draft_model.promotes_target_state_beside
                 and not self._uses_external_shared_target_kv):
@@ -911,6 +915,47 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                              compact=kept_counts is None and use_epilogue
                              and not spec_metadata.is_layer_capture(0))
 
+    def _context_draft_kept_rows(
+            self, inputs: dict, spec_metadata: SpecMetadata,
+            attn_metadata: AttentionMetadata,
+            draft_model: nn.Module) -> Optional[DraftKeptRows]:
+        """Keep each context's last row and every generation row at pass 0.
+
+        Attention still processes all rows. The layer scatters its smaller
+        post-attention result back to the full shape consumed by the loop.
+        """
+        if (torch.compiler.is_compiling()
+                or torch.cuda.is_current_stream_capturing()
+                or self._uses_external_shared_target_kv
+                or self.sa_enhancer is not None
+                or spec_metadata.is_layer_capture(0)
+                or getattr(self.spec_config, "num_capture_layers", 0) != 0
+                or spec_metadata.all_rank_num_tokens is not None
+                or spec_metadata.all_rank_num_seqs is not None
+                or attn_metadata.all_rank_num_tokens is not None
+                or inputs.get("kept_rows") is not None):
+            return None
+        layer = draft_model.mtp_layers[0]
+        if (getattr(layer, "_compiled_call_impl", None) is not None
+                or hasattr(layer.forward, "_torchdynamo_orig_callable")):
+            return None
+        hidden = inputs["hidden_states"]
+        nctx = attn_metadata.num_contexts
+        ctx_tokens = attn_metadata.num_ctx_tokens
+        if (not isinstance(hidden, torch.Tensor) or not hidden.is_cuda
+                or hidden.dtype != torch.bfloat16 or hidden.ndim != 2
+                or not 0 < nctx < ctx_tokens <= hidden.shape[0]):
+            return None
+        context_rows = torch.cumsum(
+            attn_metadata.seq_lens_cuda[:nctx], dim=0, dtype=torch.int64) - 1
+        generation_rows = torch.arange(ctx_tokens,
+                                       hidden.shape[0],
+                                       dtype=torch.int64,
+                                       device=hidden.device)
+        return DraftKeptRows(torch.cat((context_rows, generation_rows)),
+                             None,
+                             compact=False)
+
     def _forward_linear_draft_loop(self,
                                    inputs,
                                    attn_metadata,
@@ -1027,6 +1072,18 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                         attn_metadata.num_ctx_tokens, use_epilogue)
                     if kept_rows is not None:
                         inputs["kept_rows"] = kept_rows
+                if (i == 0 and kept_rows is None and pick_rows is None
+                        and getattr(self, "_draft_takes_context_kept_rows",
+                                    False) and self.guided_decoder is None
+                        and attn_metadata.num_contexts > 0):
+                    kept_rows = self._context_draft_kept_rows(
+                        inputs, spec_metadata, attn_metadata, draft_model)
+                    if kept_rows is not None:
+                        inputs["kept_rows"] = kept_rows
+                        logger.info_once(
+                            f"MTP context pass 0 keeps {kept_rows.ids.numel()} "
+                            f"of {inputs['hidden_states'].shape[0]} post-attention rows",
+                            key="mtp_context_kept_rows")
                 try:
                     hidden_states, hidden_states_to_save = self._run_draft_forward(
                         draft_model, inputs, spec_metadata, i)

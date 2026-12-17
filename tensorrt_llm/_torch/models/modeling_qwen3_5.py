@@ -257,20 +257,30 @@ class Qwen35ConfigCompat:
         in_proj_qkvz on the bf16 path until FP8 block-scale TP loading is
         fixed for that layout.
         """
-        if "quantization_config" in text_config:
+        quant = text_config.get("quantization_config", config_dict.get("quantization_config"))
+        if not isinstance(quant, dict):
             return text_config
-        if "quantization_config" not in config_dict:
+        block_fp8 = Qwen35ConfigCompat._uses_block_fp8(quant)
+        if "quantization_config" in text_config and not block_fp8:
             return text_config
 
-        quantization_config = dict(config_dict["quantization_config"])
-        if "modules_to_not_convert" in quantization_config:
+        # Apply checkpoint defaults before ModelConfig applies explicit model_kwargs.
+        quantization_config = dict(quant)
+        if block_fp8 or "modules_to_not_convert" in quantization_config:
             modules = Qwen35ConfigCompat._normalize_exclude_modules(
-                quantization_config["modules_to_not_convert"]
+                quantization_config.get("modules_to_not_convert") or []
             )
             modules = Qwen35ConfigCompat._add_qkvz_bf16_workaround(text_config, modules)
             quantization_config["modules_to_not_convert"] = sorted(set(modules))
         text_config["quantization_config"] = quantization_config
         return text_config
+
+    @staticmethod
+    def _uses_block_fp8(quant: dict) -> bool:
+        """Match the Hugging Face FP8 block-scale formats that ModelConfig accepts."""
+        return quant.get("quant_method") == "fp8" and (
+            bool(quant.get("weight_block_size")) or quant.get("activation_scheme") == "static"
+        )
 
     @staticmethod
     def _normalize_exclude_modules(modules: list[str]) -> list[str]:
@@ -391,11 +401,11 @@ def _normalize_qwen35_quantization_config(model_config) -> None:
         return
 
     modules = quantization_config.get("modules_to_not_convert")
-    if modules is None:
+    if modules is None and not Qwen35ConfigCompat._uses_block_fp8(quantization_config):
         return
 
     text_config = getattr(model_config, "text_config", None)
-    normalized_modules = Qwen35ConfigCompat._normalize_exclude_modules(modules)
+    normalized_modules = Qwen35ConfigCompat._normalize_exclude_modules(modules or [])
     if text_config is not None:
         normalized_modules = Qwen35ConfigCompat._add_qkvz_bf16_workaround(
             text_config.to_dict(), normalized_modules
