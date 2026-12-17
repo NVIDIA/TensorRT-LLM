@@ -422,7 +422,6 @@ def echoRemoteLogTail(def pipeline, Map remote, String remotePath, int lines = 2
     try {
         def tailOut = LocalTimeout.convert("tail of the remote log") { Utils.exec(
             pipeline,
-            retryOnTimeout: true,
             script: Utils.sshUserCmd(remote,
                 "\"bash -c 'if [ -f \\\"${remotePath}\\\" ]; then tail -n ${lines} -- \\\"${remotePath}\\\"; " +
                 "else echo \\\"[log not found: ${remotePath}]\\\"; fi'\""),
@@ -433,6 +432,7 @@ def echoRemoteLogTail(def pipeline, Map remote, String remotePath, int lines = 2
     } catch (InterruptedException e) {
         throw e
     } catch (Exception tailEx) {
+        if (trtllm_utils.hasAgentOfflineFailure(tailEx)) throw tailEx
         pipeline.echo("Ignorable warning: could not tail ${remotePath} on ${remote.host}: ${tailEx.message}")
     }
 }
@@ -842,7 +842,6 @@ def uploadToSlurmWorkspace(pipeline, def remote, String workspace, List files) {
         pipeline.sh(label: "Stage files for the Slurm job workspace", script: scripts.stage)
         LocalTimeout.convert("upload the SLURM workspace files") { Utils.exec(
             pipeline,
-            retryOnTimeout: true,
             script: "cat '${stageDir}.tar' | " + Utils.sshUserCmd(remote, "\"${scripts.unpack}\""),
             numRetries: 3
         ) }
@@ -946,7 +945,6 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
 
         def slurmJobID = LocalTimeout.convert("read the SLURM job id") { Utils.exec(
             pipeline,
-            retryOnTimeout: true,
             // Try to grab the job id from ${jobWorkspace}/slurm_job_id.txt.
             // The slurm_run.sh will add the slurm job id in that file.
             script: Utils.sshUserCmd(
@@ -963,7 +961,6 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
 
             LocalTimeout.convert("cancel the SLURM job") { Utils.exec(
                 pipeline,
-                retryOnTimeout: true,
                 script: Utils.sshUserCmd(
                     remote,
                     "\"scancel ${slurmJobID} || true; sacct -j ${slurmJobID} --format=JobID,JobName%100,Partition%15,Account%15,State,ExitCode,NodeList%30 || true; scontrol show job ${slurmJobID} || true\""
@@ -1013,7 +1010,6 @@ def cleanUpSlurmResources(def pipeline, SlurmCluster cluster, String clusterName
         ].join(" ; ")
         LocalTimeout.convert("clean up the SLURM workspace") { Utils.exec(
             pipeline,
-            retryOnTimeout: true,
             script: Utils.sshUserCmd(
                 remote,
                 Utils.bashWrappedRemoteCmd(cleanupCommands)
@@ -1044,7 +1040,6 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
 
             LocalTimeout.convert("cancel the SLURM job") { Utils.exec(
                 pipeline,
-                retryOnTimeout: true,
                 script: Utils.sshUserCmd(
                     remote,
                     "\"scancel ${slurmJobID} || true; sacct -j ${slurmJobID} --format=JobID,JobName%100,Partition%15,Account%15,State,ExitCode,NodeList%30 || true; scontrol show job ${slurmJobID} || true\""
@@ -1070,7 +1065,6 @@ def cleanUpNodeResources(def pipeline, SlurmCluster cluster, String clusterName,
         ].join(" ; ")
         LocalTimeout.convert("clean up the node workspace") { Utils.exec(
             pipeline,
-            retryOnTimeout: true,
             script: Utils.sshUserCmd(
                 remote,
                 Utils.bashWrappedRemoteCmd(cleanupCommands)
@@ -1230,7 +1224,7 @@ def sweepOrphanedSlurmResources(pipeline) {
 // "OUT_OF_MEMORY", "CANCELLED" -- or null when it can't be determined.
 //
 // Best-effort: SSH/sacct errors return null so callers fall back to the
-// duration heuristic. Pipeline interruptions must still propagate.
+// duration heuristic. Propagate pipeline interruptions and agent loss.
 def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, String slurmJobID) {
     if (!isValidSlurmJobId(slurmJobID)) {
         return null
@@ -1244,7 +1238,6 @@ def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, S
             // only the leading token.
             def out = LocalTimeout.convert("query the SLURM job state") { Utils.exec(
                 pipeline,
-                retryOnTimeout: true,
                 script: Utils.sshUserCmd(remote, "\"sacct -j ${slurmJobID} --format=State -Pn -X || true\""),
                 returnStdout: true,
             ) }?.trim()
@@ -1255,6 +1248,7 @@ def querySlurmJobState(def pipeline, SlurmCluster cluster, String clusterName, S
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
+        if (trtllm_utils.hasAgentOfflineFailure(e)) throw e
         pipeline.echo("[INFRA-RETRY] Could not query SLURM job ${slurmJobID} state via sacct: ${e.message}")
     }
     return state
@@ -1317,7 +1311,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
 
             stage("Initialize Test") {
                 println("Selected Cluster: ${cluster.name}")
-                LocalTimeout.convert("create the agent job workspace") { Utils.exec(pipeline, retryOnTimeout: true, script: Utils.sshUserCmd(remote, "\"mkdir -p ${agentJobWorkspace}\""), numRetries: 3) }
+                LocalTimeout.convert("create the agent job workspace") { Utils.exec(pipeline, script: Utils.sshUserCmd(remote, "\"mkdir -p ${agentJobWorkspace}\""), numRetries: 3) }
 
                 if (cluster.fatBuilderArgs != null) {
                     LocalTimeout.run(pipeline, 30, "package download") {
@@ -1432,7 +1426,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                                 EOF
                             '''.replaceAll("\\n\\s*", "\n"))
                         }
-                        LocalTimeout.convert("create the enroot config directory") { Utils.exec(pipeline, retryOnTimeout: true, script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("mkdir -p '${enrootConfigDir}'"))) }
+                        LocalTimeout.convert("create the enroot config directory") { Utils.exec(pipeline, script: Utils.sshUserCmd(remote, Utils.bashWrappedRemoteCmd("mkdir -p '${enrootConfigDir}'"))) }
                         Utils.copyFileToRemoteHost(
                             pipeline,
                             remote,
@@ -1456,7 +1450,6 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     // Simple SSH check: just test the pre-computed literal path.
                     def fatCheckResult = LocalTimeout.convert("check the fat sqsh") { Utils.exec(
                         pipeline,
-                        retryOnTimeout: true,
                         returnStdout: true,
                         script: Utils.sshUserCmd(
                             remote,
@@ -1704,7 +1697,6 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                         def setupLogPath = "/home/svc_tensorrt/slurm-logs/slurm-${slurmJobID}-${nodeName}.out"
                         def enrootLog = LocalTimeout.convert("read the enroot setup log") { Utils.exec(
                             pipeline,
-                            retryOnTimeout: true,
                             script: CloudManager.sshUserCmdWithSlurmFrontendFailover(remotes, Utils.bashWrappedRemoteCmd("grep '\\[ENROOT\\]' ${setupLogPath} 2>/dev/null || true")),
                             returnStdout: true,
                             numRetries: 3
@@ -1722,6 +1714,7 @@ def runLLMTestlistWithAgent(pipeline, platform, testList, config=VANILLA_CONFIG,
                     } catch (InterruptedException e) {
                         throw e
                     } catch (Exception logEx) {
+                        if (trtllm_utils.hasAgentOfflineFailure(logEx)) throw logEx
                         echo "Ignorable warning: could not retrieve ${setupLogPath}: ${logEx.message}"
                     }
                     throw new InfraFailure(
@@ -3166,7 +3159,6 @@ def runLLMTestlistWithSbatch(pipeline, platform, testList, config=VANILLA_CONFIG
                     // generic "script returned exit code 1" the classifier can't act on.
                     slurmJobId = LocalTimeout.convert("read the SLURM job id") { Utils.exec(
                         pipeline,
-                        retryOnTimeout: true,
                         script: Utils.sshUserCmd(remote, "\"cat ${jobWorkspace}/slurm_job_id.txt 2>/dev/null || true\""),
                         returnStdout: true,
                         numRetries: 3
@@ -4266,7 +4258,6 @@ def readSlurmWorkspaceFile(def pipeline, Map remote, String path, String stageNa
     try {
         def value = LocalTimeout.convert("read a SLURM workspace file") { Utils.exec(
             pipeline,
-            retryOnTimeout: true,
             script: Utils.sshUserCmd(
                 remote,
                 Utils.bashWrappedRemoteCmd("cat ${path} 2>/dev/null || true")
@@ -4278,11 +4269,9 @@ def readSlurmWorkspaceFile(def pipeline, Map remote, String path, String stageNa
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
-        // A dead frontend must propagate so the enclosing withSlurmFrontendFailover
-        // fails over to another remote; swallowing it as "" would strand the stage on
-        // the unreachable frontend. Any other read failure (missing file, transient)
-        // is non-fatal -- the metadata is best-effort, so return "" and carry on.
-        if (CloudManager.isSlurmFrontendConnectionFailure(pipeline, e)) {
+        // Propagate agent loss and let the caller switch frontends on a connection failure.
+        // Other read errors leave the metadata unavailable.
+        if (trtllm_utils.hasAgentOfflineFailure(e) || CloudManager.isSlurmFrontendConnectionFailure(pipeline, e)) {
             throw e
         }
         echo "[INFRA-RETRY] ${stageName}: unable to read SLURM metadata file ${path}: ${e.toString()}"
@@ -4369,7 +4358,6 @@ def captureSlurmJobNodeList(def pipeline, SlurmCluster cluster, String clusterNa
 
             nodeList = LocalTimeout.convert("query the job node list") { Utils.exec(
                 pipeline,
-                retryOnTimeout: true,
                 script: Utils.sshUserCmd(
                     remote,
                     "\"bash -c 'sacct -j ${capturedJobID} --format=NodeList -Pn --allocations 2>/dev/null | head -1 || true'\""
@@ -4380,7 +4368,6 @@ def captureSlurmJobNodeList(def pipeline, SlurmCluster cluster, String clusterNa
             if (!nodeList) {
                 nodeList = LocalTimeout.convert("query the job node list") { Utils.exec(
                     pipeline,
-                    retryOnTimeout: true,
                     script: Utils.sshUserCmd(
                         remote,
                         "\"bash -c 'scontrol show job ${capturedJobID} 2>/dev/null | tr \" \" \"\\n\" | sed -n \"s/^NodeList=//p\" | head -1 || true'\""
@@ -4393,6 +4380,7 @@ def captureSlurmJobNodeList(def pipeline, SlurmCluster cluster, String clusterNa
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
+        if (trtllm_utils.hasAgentOfflineFailure(e)) throw e
         echo "[INFRA-RETRY] ${stageName}: unable to capture SLURM node list for job ${capturedJobID}: ${e.toString()}"
     }
 
