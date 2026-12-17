@@ -30,6 +30,7 @@
 #include <fstream>
 #include <memory>
 #include <sstream>
+#include <sys/stat.h>
 #include <utility>
 #include <vector>
 
@@ -220,28 +221,32 @@ public:
         std::shared_ptr<IpcCommunicator> communicator;
         CUresult allocationResult{};
         auto const handleType = detail::getIpcNvlsMemHandleType(&allocationResult);
-        // The kernel boot ID identifies a host across container hostname namespaces.
+        // Abstract Unix sockets require both a shared host and network namespace.
         constexpr size_t kHostIdLength = 36;
-        std::vector<int64_t> localMetadata(1 + kHostIdLength);
+        constexpr size_t kNamespaceIdOffset = 1 + kHostIdLength;
+        std::vector<int64_t> localMetadata(kNamespaceIdOffset + 2);
         localMetadata[0] = static_cast<int64_t>(handleType);
         if (handleType == CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
         {
             std::ifstream hostIdFile("/proc/sys/kernel/random/boot_id");
             std::string hostId;
             std::getline(hostIdFile, hostId);
-            if (hostId.size() == kHostIdLength)
+            struct stat namespaceStat = {};
+            if (hostId.size() == kHostIdLength && stat("/proc/thread-self/ns/net", &namespaceStat) == 0)
             {
                 std::copy(hostId.begin(), hostId.end(), localMetadata.begin() + 1);
+                localMetadata[kNamespaceIdOffset] = static_cast<int64_t>(namespaceStat.st_dev);
+                localMetadata[kNamespaceIdOffset + 1] = static_cast<int64_t>(namespaceStat.st_ino);
             }
         }
         auto const metadata = checkAllocationResult(allocationResult, localMetadata);
-        bool sameHost = localMetadata[1] != 0;
+        bool sameSocketNamespace = localMetadata[1] != 0;
         for (size_t offset = 1; offset < metadata.size(); offset += localMetadata.size() + 1)
         {
             TLLM_CHECK_WITH_INFO(metadata[offset] == static_cast<int64_t>(handleType),
                 "TorchDist NVLS ranks selected different IPC handle types; check FABRIC permissions on every rank");
-            sameHost
-                = sameHost && std::equal(localMetadata.begin() + 1, localMetadata.end(), metadata.begin() + offset + 1);
+            sameSocketNamespace = sameSocketNamespace
+                && std::equal(localMetadata.begin() + 1, localMetadata.end(), metadata.begin() + offset + 1);
         }
         if (handleType == CU_MEM_HANDLE_TYPE_FABRIC)
         {
@@ -249,10 +254,10 @@ public:
         }
         else
         {
-            if (!sameHost)
+            if (!sameSocketNamespace)
             {
                 throw IpcNvlsUnsupportedError(
-                    "TorchDist NVLS POSIX-FD requires all ranks on the same verified host; "
+                    "TorchDist NVLS POSIX-FD requires all ranks on the same verified host and network namespace; "
                     "cross-node groups require FABRIC handles");
             }
             communicator = std::make_shared<IpcSocketProcessGroupCommunicator>(mProcessGroup);
