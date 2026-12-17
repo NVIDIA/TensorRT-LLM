@@ -28,6 +28,7 @@ from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm._torch.visual_gen.batching import (
     BatchInfo,
     DynamicBatchScheduler,
+    NonBlockingBatchCollector,
     split_batch_output,
 )
 from tensorrt_llm._torch.visual_gen.memory_monitor import MemoryReportGatherer, WorkerMemoryMonitor
@@ -448,6 +449,8 @@ class DiffusionRequest:
     # ``DiffusionExecutor._broadcast_request``.
     ref_sizes: Optional[List[int]] = field(default=None, repr=False)
     batch_info: Optional[BatchInfo] = None
+    # The coordinator has already decided whether this worker call is a batch.
+    _batching_finalized: bool = field(default=False, repr=False)
 
     def refs_to_shm(self) -> None:
         """Move reference payloads into shared memory, in place (producer side).
@@ -650,6 +653,7 @@ class DiffusionExecutor:
             "default_generation_params": self.pipeline.default_generation_params,
             "extra_param_specs": self.pipeline.extra_param_specs,
             "supports_image_edit": self.pipeline.supports_image_edit,
+            "supports_dynamic_batching": self.pipeline.supports_dynamic_batching,
             "ref_slot_specs": self.pipeline.ref_slot_specs,
         }
 
@@ -1135,6 +1139,16 @@ class DiffusionRemoteClient:
         )
         # One worker request can publish several original request responses.
         self._ce_pending_response_ids: Set[int] = set()
+        self._ce_batch_collector = (
+            NonBlockingBatchCollector(
+                args.batching_config.max_batch_size,
+                args.batching_config.max_queue_delay_ms,
+            )
+            if self._ce_single_flight
+            and args.batching_config.max_batch_size > 1
+            and args.cache_config is None
+            else None
+        )
 
         try:
             # Generate shared HMAC keys for IPC authentication and bind the
@@ -1229,6 +1243,7 @@ class DiffusionRemoteClient:
             self.default_generation_params: Dict = {}
             self.extra_param_specs: Dict = {}
             self.supports_image_edit: bool = False
+            self.supports_dynamic_batching: bool = False
             self.ref_slot_specs: Dict = {}
 
             # --- Launch workers ---
@@ -1355,7 +1370,7 @@ class DiffusionRemoteClient:
         # queued-request transitions even if the dispatcher drains the queue
         # before the next poll.
         if req_ids:
-            self._iter_stats.record_enqueue(self.pending_requests.qsize())
+            self._iter_stats.record_enqueue(self._queued_request_count())
         return req_ids
 
     async def await_responses(
@@ -1483,15 +1498,32 @@ class DiffusionRemoteClient:
         except RuntimeError as e:
             logger.warning(f"DiffusionClient: Failed to release request {request.request_id}: {e}")
 
+    def _discard_ce_batch_candidates(self) -> None:
+        collector = getattr(self, "_ce_batch_collector", None)
+        if collector is not None:
+            for request in collector.drain_unsent():
+                self._discard_unsent_request(request)
+
+    def _queued_request_count(self) -> int:
+        collector = getattr(self, "_ce_batch_collector", None)
+        held = collector.queued_request_count if collector is not None else 0
+        return self.pending_requests.qsize() + held
+
     def _process_requests(self, max_requests: int = 1):
-        """Send a bounded burst before polling responses so queued peers can batch."""
+        """Send a bounded burst, or one prebatched CE-safe worker request."""
         req = None
         try:
             for index in range(max_requests):
                 if getattr(self, "_ce_pending_response_ids", None):
                     break
                 if self._request_to_send is None:
-                    req = self.pending_requests.get(timeout=POLL_TIMEOUT if index == 0 else 0)
+                    collector = getattr(self, "_ce_batch_collector", None)
+                    if collector is not None and getattr(self, "supports_dynamic_batching", False):
+                        ready, req = collector.try_next_request(self.pending_requests.get_nowait)
+                        if not ready:
+                            return
+                    else:
+                        req = self.pending_requests.get(timeout=POLL_TIMEOUT if index == 0 else 0)
                     if req is None:
                         try:
                             self._send_shutdown()
@@ -1506,9 +1538,12 @@ class DiffusionRemoteClient:
                 self._request_to_send = None
                 self._mark_ce_request_sent(req)
                 # The client tracks requests handed to workers as in flight.
-                self._iter_stats.record_request_started(
-                    req.request_id, self.pending_requests.qsize()
-                )
+                for request_id in (
+                    req.batch_info.request_ids if req.batch_info else (req.request_id,)
+                ):
+                    self._iter_stats.record_request_started(
+                        request_id, self._queued_request_count()
+                    )
         except queue.Empty:
             pass
         except zmq.Again:
@@ -1594,7 +1629,7 @@ class DiffusionRemoteClient:
                 # iteration-stats so ``numActiveRequests`` decrements.
                 if response.request_id != -1:
                     self._iter_stats.record_request_completed(
-                        response.request_id, self.pending_requests.qsize()
+                        response.request_id, self._queued_request_count()
                     )
                 return
             self.completed_responses[response.request_id] = response
@@ -1603,7 +1638,7 @@ class DiffusionRemoteClient:
         # uses request_id == -1 and is not tracked as a real request.
         if response.request_id != -1:
             self._iter_stats.record_request_completed(
-                response.request_id, self.pending_requests.qsize()
+                response.request_id, self._queued_request_count()
             )
         self.response_event.set()
 
@@ -1621,7 +1656,7 @@ class DiffusionRemoteClient:
 
     def get_current_iteration_snapshot(self) -> Dict:
         """Return a single snapshot of the current state (no buffering)."""
-        return self._iter_stats.current_snapshot(self.pending_requests.qsize())
+        return self._iter_stats.current_snapshot(self._queued_request_count())
 
     def _close_memory_report_gatherer(
         self, reason: str = MemoryReportGatherer.SHUTTING_DOWN
@@ -1667,6 +1702,7 @@ class DiffusionRemoteClient:
     def _cleanup_ipc(self):
         """Cleanup IPC."""
         logger.info("DiffusionClient: Cleaning up IPC")
+        self._discard_ce_batch_candidates()
         self._close_socket(self.requests_ipc)
         self._close_socket(self.responses_ipc)
 
@@ -1773,6 +1809,7 @@ class DiffusionRemoteClient:
                     _reap_worker_process(process)
         finally:
             self._discard_unsent_request(request_to_discard)
+            self._discard_ce_batch_candidates()
 
     def shutdown(self):
         """Shutdown client and workers."""
@@ -1924,6 +1961,9 @@ class DiffusionRemoteClient:
                         )
                         self.extra_param_specs = payload.get("extra_param_specs", {})
                         self.supports_image_edit = bool(payload.get("supports_image_edit", False))
+                        self.supports_dynamic_batching = bool(
+                            payload.get("supports_dynamic_batching", False)
+                        )
                         self.ref_slot_specs = payload.get("ref_slot_specs", {})
                     if self._worker_failure is not None:
                         raise RuntimeError(self._worker_failure)

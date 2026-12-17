@@ -18,6 +18,7 @@ from pydantic import ValidationError
 from tensorrt_llm._torch.visual_gen.batching import (
     BatchInfo,
     DynamicBatchScheduler,
+    NonBlockingBatchCollector,
     randn_tensor_for_batch,
     request_batch_key,
     split_batch_output,
@@ -449,6 +450,170 @@ def test_client_sends_a_bounded_burst_and_retries_backpressure_in_order():
     sent_ids = [call.args[0].request_id for call in client.requests_ipc.put_nowait.call_args_list]
     assert sent_ids == [0, 1, 1, 2]
     assert client._iter_stats.record_request_started.call_count == 3
+
+
+def test_ce_collector_keeps_the_coordinator_nonblocking_and_preserves_fifo():
+    now = [0.0]
+    pending = queue.Queue()
+    collector = NonBlockingBatchCollector(3, 50, clock=lambda: now[0])
+    first, second, third = _request(1), _request(2), _request(3, width=512)
+
+    pending.put(first)
+    assert collector.try_next_request(pending.get_nowait) == (False, None)
+    assert now[0] == 0  # The coordinator can service responses during the wait window.
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    client.pending_requests = pending
+    client._ce_batch_collector = collector
+    client._iter_stats = Mock()
+    client.get_current_iteration_snapshot()
+    client._iter_stats.current_snapshot.assert_called_once_with(1)
+
+    pending.put(second)
+    pending.put(third)
+    ready, merged = collector.try_next_request(pending.get_nowait)
+    assert ready and merged.batch_info.request_ids == (1, 2)
+    assert merged._batching_finalized
+    assert first.batch_info is None and not first._batching_finalized
+
+    # The incompatible third request waits at the front of the next flight.
+    assert collector.try_next_request(pending.get_nowait) == (False, None)
+    now[0] = 0.05
+    ready, following = collector.try_next_request(pending.get_nowait)
+    assert ready and following.request_id == 3 and following._batching_finalized
+    assert pending.empty()
+
+
+def test_ce_finalized_singleton_skips_the_workers_second_batch_wait():
+    now = [0.0]
+    pending = queue.Queue()
+    pending.put(_request(1))
+    collector = NonBlockingBatchCollector(4, 50, clock=lambda: now[0])
+
+    assert collector.try_next_request(pending.get_nowait) == (False, None)
+    now[0] = 0.05
+    ready, singleton = collector.try_next_request(pending.get_nowait)
+    assert ready and singleton.batch_info is None and singleton._batching_finalized
+
+    worker_queue = _Queue([(0, singleton)])
+    worker_scheduler = DynamicBatchScheduler(4, 50, clock=worker_queue.clock)
+    assert _next(worker_scheduler, worker_queue) is singleton
+    assert worker_queue.poll_timeouts == []
+
+
+def test_ce_batch_capability_reaches_the_coordinator():
+    async def check():
+        worker = DiffusionExecutor.__new__(DiffusionExecutor)
+        worker.pipeline = SimpleNamespace(
+            default_generation_params={},
+            extra_param_specs={},
+            supports_image_edit=False,
+            supports_dynamic_batching=True,
+            ref_slot_specs={},
+        )
+        client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+        client.lock = asyncio.Lock()
+        client._worker_failure = None
+        client.completed_responses = {-1: DiffusionResponse(-1, output=worker._ready_payload())}
+
+        await client._wait_ready_async()
+        assert client.supports_dynamic_batching is True
+
+    asyncio.run(check())
+
+
+def test_ce_coordinator_sends_one_batch_and_waits_for_all_output_copies(monkeypatch):
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    client.pending_requests = queue.Queue()
+    client._request_to_send = None
+    client._ce_single_flight = True
+    client._ce_pending_response_ids = set()
+    client._ce_batch_collector = NonBlockingBatchCollector(3, 0)
+    client.supports_dynamic_batching = True
+    client._iter_stats = Mock()
+    client.requests_ipc = SimpleNamespace(put_nowait=Mock())
+    for req in (_request(1), _request(2), _request(3, width=512)):
+        client.pending_requests.put(req)
+
+    client._process_requests(max_requests=3)
+    sent = client.requests_ipc.put_nowait
+    assert sent.call_count == 1
+    assert sent.call_args.args[0].batch_info.request_ids == (1, 2)
+    assert client._ce_pending_response_ids == {1, 2}
+    assert [call.args[0] for call in client._iter_stats.record_request_started.call_args_list] == [
+        1,
+        2,
+    ]
+
+    events = []
+    monkeypatch.setattr(PipelineOutput, "to_tensor", lambda out: events.append(("clone", out)))
+    client._synchronize_ce_output_clones = lambda out: events.append(("sync", out))
+    first_output, second_output = PipelineOutput(), PipelineOutput()
+
+    client._materialize_response(DiffusionResponse(1, output=first_output))
+    client._process_requests(max_requests=3)
+    assert sent.call_count == 1 and client._ce_pending_response_ids == {2}
+    assert events == [("clone", first_output), ("sync", first_output)]
+
+    client._materialize_response(DiffusionResponse(2, output=second_output))
+    client._process_requests(max_requests=3)
+    assert sent.call_count == 2 and sent.call_args.args[0].request_id == 3
+    assert events == [
+        ("clone", first_output),
+        ("sync", first_output),
+        ("clone", second_output),
+        ("sync", second_output),
+    ]
+    assert [call.args[0] for call in client._iter_stats.record_request_started.call_args_list] == [
+        1,
+        2,
+        3,
+    ]
+
+
+def test_ce_prebatched_request_survives_ipc_backpressure():
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    client.pending_requests = queue.Queue()
+    client._request_to_send = None
+    client._ce_single_flight = True
+    client._ce_pending_response_ids = set()
+    client._ce_batch_collector = NonBlockingBatchCollector(2, 0)
+    client.supports_dynamic_batching = True
+    client._iter_stats = Mock()
+    client._check_worker_liveness = Mock(return_value=None)
+    client.requests_ipc = SimpleNamespace(put_nowait=Mock(side_effect=[zmq.Again(), None]))
+    client.pending_requests.put(_request(1))
+    client.pending_requests.put(_request(2))
+
+    client._process_requests(max_requests=2)
+    retry = client._request_to_send
+    assert retry.batch_info.request_ids == (1, 2)
+    assert client.pending_requests.empty() and not client._ce_pending_response_ids
+    client._process_requests(max_requests=2)
+    assert client.requests_ipc.put_nowait.call_args_list[0].args[0] is retry
+    assert client.requests_ipc.put_nowait.call_args_list[1].args[0] is retry
+    assert client._ce_pending_response_ids == {1, 2}
+    assert [call.args[0] for call in client._iter_stats.record_request_started.call_args_list] == [
+        1,
+        2,
+    ]
+
+
+def test_ce_batch_candidate_is_discarded_on_cleanup():
+    client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
+    client._ce_batch_collector = NonBlockingBatchCollector(3, 0)
+    client._discard_unsent_request = Mock()
+    client._close_socket = Mock()
+    client.requests_ipc = client.responses_ipc = None
+    first, second = _request(1), _request(2, width=512)
+    second.ref_handles = [{"handle": "opaque"}]
+    pending = queue.Queue()
+    pending.put(first)
+    pending.put(second)
+    ready, request = client._ce_batch_collector.try_next_request(pending.get_nowait)
+    assert ready and request.request_id == 1
+
+    client._cleanup_ipc()
+    client._discard_unsent_request.assert_called_once_with(second)
 
 
 def test_abandoning_one_request_keeps_its_batch_peers():
