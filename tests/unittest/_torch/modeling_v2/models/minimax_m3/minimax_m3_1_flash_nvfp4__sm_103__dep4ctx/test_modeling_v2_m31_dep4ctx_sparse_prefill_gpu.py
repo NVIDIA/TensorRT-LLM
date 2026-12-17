@@ -3,8 +3,9 @@
 """The NVFP4 sparse prefill of `msa_ctx/prefill.py` equals the packaged entry point bit for bit.
 
 `run_nvfp4_sparse_prefill` is compared with the packaged `build_k2q_csr` and `sparse_atten_nvfp4_kv_func` on the same
-E4M3 queries, paged NVFP4 K and V and top-16 selection. Every query of the first request selects KV block 0, so that
-block spans several work items.
+queries (E4M3, and BF16, where the combine applies the V global scale), paged NVFP4 K and V and top-16 selection.
+K and V are the two planes of one page buffer, as the KV cache hands them out. Every query of the first request selects
+KV block 0, so that block spans several work items.
 """
 
 import importlib.util
@@ -35,7 +36,7 @@ class _Metadata:
     _msa_nvfp4_attn_validated = None
 
 
-def _step(gen):
+def _step(gen, q_dtype):
     batch = len(QO_LENS)
     pages_per_row = [-(-kv // PAGE) for kv in KV_LENS]
     total_pages = sum(pages_per_row) + 3
@@ -46,22 +47,15 @@ def _step(gen):
     for row, count in enumerate(pages_per_row):
         table[row, :count] = order[first : first + count].to(torch.int32)
         first += count
-    k = torch.randint(
+    kv = torch.randint(
         0,
         256,
-        (total_pages, HEADS_KV, PAGE, DIM // 2),
+        (total_pages, 2, HEADS_KV, PAGE, DIM // 2),
         dtype=torch.uint8,
         device="cuda",
         generator=gen,
     )
-    v = torch.randint(
-        0,
-        256,
-        (total_pages, HEADS_KV, PAGE, DIM // 2),
-        dtype=torch.uint8,
-        device="cuda",
-        generator=gen,
-    )
+    k, v = kv[:, 0], kv[:, 1]
     # E4M3 16-element scales between 0.5 and 2.
     scales = torch.randint(
         0x30,
@@ -72,9 +66,7 @@ def _step(gen):
         generator=gen,
     )
     tokens = sum(QO_LENS)
-    q = (torch.randn((tokens, HEADS_Q, DIM), device="cuda", generator=gen) * 0.5).to(
-        torch.float8_e4m3fn
-    )
+    q = (torch.randn((tokens, HEADS_Q, DIM), device="cuda", generator=gen) * 0.5).to(q_dtype)
     selection = torch.full((tokens, HEADS_KV, TOPK), -1, dtype=torch.int32, device="cuda")
     row = 0
     for qo, kv in zip(QO_LENS, KV_LENS):
@@ -101,9 +93,10 @@ def _scale(value):
     return buffer[:1]
 
 
-def test_sparse_prefill_matches_the_packaged_entry_point():
+@pytest.mark.parametrize("q_dtype", [torch.float8_e4m3fn, torch.bfloat16], ids=["e4m3", "bf16"])
+def test_sparse_prefill_matches_the_packaged_entry_point(q_dtype):
     gen = torch.Generator(device="cuda").manual_seed(0)
-    q, k, v, scales, table, selection = _step(gen)
+    q, k, v, scales, table, selection = _step(gen, q_dtype)
     # Non-unit global scales, so a launcher that drops either one fails the comparison.
     k_global, v_global = _scale(0.625), _scale(0.75)
     cu_q = torch.tensor([0, QO_LENS[0], sum(QO_LENS)], dtype=torch.int32, device="cuda")

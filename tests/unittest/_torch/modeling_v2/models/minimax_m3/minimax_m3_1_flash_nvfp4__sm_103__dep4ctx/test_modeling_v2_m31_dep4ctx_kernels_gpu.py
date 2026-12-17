@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """The dep4ctx LM head and MoE tail kernels against their references on sm_103, bit for bit.
 
-* `kernels/lm_head.logits` returns None exactly at `STOCK_ROWS` and above `MAX_ROWS`; otherwise its FP32 logits equal
+* `kernels/lm_head.logits` returns None exactly at 1 row and above 128 rows; otherwise its FP32 logits equal
   `lm_head(x).float()` with the MiniMax-M3.1 shape (vocab 200064, hidden 6144, BF16).
 * `DeferredTopkReduce.add_into` equals the FP32 top-k weighted reduce rounded to BF16, then the BF16 shared add. The
   reduce is a slot-order FP32 FMA: row 0 holds a score that BF16 cannot represent, chosen so that a separate multiply
@@ -33,6 +33,10 @@ _HIDDEN = 6144
 _TOPK = 4
 _EPS = 1e-6
 _ROWS = 4097
+# The LM head contract, stated here rather than read from the kernel module: the stock head runs at 1 row and above
+# 128 rows, the kernel at 2..128.
+_LM_HEAD_STOCK_ROWS = frozenset({1})
+_LM_HEAD_MAX_ROWS = 128
 # Swizzled 128x4 UE8M0 scale bytes of a [_ROWS, _HIDDEN] MXFP8 tensor: 4224 padded rows x 192 scale columns.
 _SF_BYTES = 4224 * (_HIDDEN // 32)
 
@@ -47,10 +51,10 @@ def test_lm_head_logits_match_stock_head():
     with torch.no_grad():
         head.weight.copy_(torch.randn(_VOCAB, _HIDDEN, device="cuda") * 0.02)
     generator = torch.Generator(device="cuda").manual_seed(0)
-    for rows in range(1, lm_head_kernel.MAX_ROWS + 2):
+    for rows in range(1, _LM_HEAD_MAX_ROWS + 2):
         x = torch.randn(rows, _HIDDEN, device="cuda", generator=generator).bfloat16()
         logits = lm_head_kernel.logits(x, head)
-        if rows in lm_head_kernel.STOCK_ROWS or rows > lm_head_kernel.MAX_ROWS:
+        if rows in _LM_HEAD_STOCK_ROWS or rows > _LM_HEAD_MAX_ROWS:
             assert logits is None, f"{rows} rows: the kernel ran where the stock head runs"
             continue
         assert logits is not None, f"{rows} rows: the kernel declined"
