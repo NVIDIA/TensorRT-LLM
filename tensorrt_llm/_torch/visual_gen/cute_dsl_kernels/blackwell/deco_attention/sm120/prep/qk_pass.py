@@ -61,7 +61,8 @@ from ..ptx.shared import (
     st_global_b32_v2_hint,
 )
 from ..valid_len import valid_len
-from .basis import kv_rows, of_side, row_addr, tok_addr
+from .basis import of_side
+from .kv import kv_rows, row_addr, tok_addr
 
 QK_THREADS = 256
 # most Q heads per K/V head for which the Q'/K' pass scores the keys (register limit)

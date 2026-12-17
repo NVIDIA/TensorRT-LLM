@@ -220,38 +220,19 @@ class DeCoAttention(AttentionBackend):
             raise ValueError(f"kv_pool must have shape [pages, 2, {self.num_kv_heads}, P, 128].")
         if not self.support_kv_cache_page_size(kv_pool.shape[3], q.dtype):
             raise NotImplementedError("Paged DeCo needs BF16 inputs and a supported page size.")
-        if tables.page_table.ndim != 2 or tables.page_table.shape[0] != q.shape[0]:
-            raise ValueError("page_table must have shape [batch, max_pages].")
         kernels = deco_attention
         assert kernels is not None
         kernels.capture_graph(q.device)
         q = _as_kernel_input(q)
-        batch_size, seq_len, num_heads, _ = q.shape
         config = self.quant_attention_config
         with torch.cuda.device(q.device):
-            num_bytes = kernels.paged_workspace_size(
-                batch_size,
-                seq_len,
-                num_heads,
-                kv_pool.shape[2],
-                tables.page_table.shape[1],
-                kv_pool.shape[3],
-                q.device,
-                config.v_dtype,
-                self._rank,
-                bases=config.basis,
-                qk=config.qk_dtype,
-                qk_smoothing=config.qk_smoothing,
-            )
-            workspace = torch.empty(num_bytes, dtype=torch.uint8, device=q.device)
             operands = kernels.prepare_paged(
                 q,
                 kv_pool,
                 tables.page_table,
                 tables.seq_lens_kv,
-                workspace,
-                config.v_dtype,
-                self._rank,
+                pv=config.v_dtype,
+                rank=self._rank,
                 bases=config.basis,
                 qk=config.qk_dtype,
                 qk_smoothing=config.qk_smoothing,

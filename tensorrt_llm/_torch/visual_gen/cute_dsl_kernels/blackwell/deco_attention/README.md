@@ -217,15 +217,11 @@ attention within each row. Token-by-token triangular masks are outside this inte
 
 ```python
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.deco_attention import (
-    attention, paged_workspace_size, prepare_paged,
+    attention, prepare_paged,
 )
 
 # q is [B, SQ, Hq, 128]. The BF16 pool is [physical_pages, 2, Hkv, P, 128].
-size = paged_workspace_size(
-    *q.shape[:3], kv_pool.shape[2], page_table.shape[1], kv_pool.shape[3], q.device
-)
-workspace = torch.empty(size, dtype=torch.uint8, device=q.device)
-operands = prepare_paged(q, kv_pool, page_table, seq_lens_kv, workspace)
+operands = prepare_paged(q, kv_pool, page_table, seq_lens_kv)
 out = attention(operands, torch.empty(q.shape, dtype=q.dtype, device=q.device))
 ```
 
@@ -241,12 +237,16 @@ out = attention(operands, torch.empty(q.shape, dtype=q.dtype, device=q.device))
   sampled token. The K Gram samples the visible prefix of that row. K and V are
   packed once per pair. The output uses the original head order. The limit is
   `B * Hkv <= 65535`.
-- Prepare reads the BF16 pages directly into the packed representation on every call.
-  The workspace includes the packed operands for the table capacity, plus space for
-  group statistics and folded queries. Query storage in the workspace serves as the
-  folded output after packing. The cache retains its BF16 format across steps.
-  A warmed CUDA graph can replay with different page IDs and lengths at fixed shapes.
-  The contiguous `prepare` entry point retains its existing per-query-head basis.
+- Preparation packs BF16 pages on every call. It sizes the workspace and draws K
+  samples using the page table capacity, then maps the samples to the live prefix.
+  Changing the table width can change the sampled keys even for the same prefix.
+  A warmed graph can replay with different page IDs and lengths at fixed shapes.
+- By default, `prepare_paged` allocates the workspace. To reuse storage across calls,
+  pass a contiguous uint8 `workspace` of `paged_workspace_size` bytes. The folded Q
+  storage doubles as the folded output after packing. Keep the workspace intact
+  until attention completes. Automatic allocation during capture requires
+  `torch.cuda.CUDAGraph`.
+- The contiguous `prepare` entry point retains its existing per-query-head basis.
 
 ## Method
 

@@ -86,17 +86,26 @@ def test_deco_paged_grouped(require_deco_kernels, qk, pv):
     assert not torch.equal(out[0, :, 3:], changed[0, :, 3:])
 
 
-def test_deco_paged_replay(require_deco_kernels):
+@pytest.mark.parametrize("group", [1, 3])
+def test_deco_paged_replay(require_deco_kernels, group):
     device = require_deco_kernels()
-    q, pool, table, lengths = _inputs(device, page_size=8, pages=3, seq_len=7, group=1)
+    q, pool, table, lengths = _inputs(device, page_size=8, pages=3, seq_len=7, group=group)
     workspace = _workspace(q, pool, table, rank=0, pv="fp8")
     out = torch.empty_like(q)
 
-    def run():
+    def run(workspace=None):
         ops = deco_attention.prepare_paged(q, pool, table, lengths, workspace, rank=0, pv="fp8")
         deco_attention.attention(ops, out)
 
+    # Grouped queries may need padding to a whole tile. Both workspace modes
+    # must preserve the original token and head order, including across replay.
+    run(workspace)
+    explicit = out.clone()
     run()
+    assert torch.equal(out, explicit)
+    ref = _reference(q, pool, table, lengths)
+    assert (F.cosine_similarity(out.float(), ref.float(), dim=-1) > 0.9).all()
+
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         run()
@@ -105,8 +114,18 @@ def test_deco_paged_replay(require_deco_kernels):
     lengths[1] = 1
     graph.replay()
     torch.testing.assert_close(out[0], torch.zeros_like(out[0]), atol=0, rtol=0)
-    expected = pool[table[1, 0], 1, :, 0]
+    expected = pool[table[1, 0], 1, :, 0].repeat_interleave(group, dim=0)
     torch.testing.assert_close(out[1], expected.expand_as(out[1]), atol=0.05, rtol=0.05)
     replayed = out.clone()
     run()
     assert torch.equal(out, replayed)
+
+
+def test_deco_paged_validation(require_deco_kernels):
+    device = require_deco_kernels()
+    q, pool, table, lengths = _inputs(device)
+    with pytest.raises(ValueError, match="seq_lens_kv"):
+        deco_attention.prepare_paged(q, pool, table, lengths.long())
+    workspace = _workspace(q, pool, table)
+    with pytest.raises(ValueError, match="workspace"):
+        deco_attention.prepare_paged(q, pool, table, lengths, workspace[:-1])

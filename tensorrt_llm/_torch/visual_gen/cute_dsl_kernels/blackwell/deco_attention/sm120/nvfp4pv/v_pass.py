@@ -39,15 +39,14 @@ from ..prep.basis import (
     bf16_f32,
     group16,
     key_count,
-    kv_rows,
     scan_max,
     scan_max_word,
     store_slot,
-    v_partition,
     v_rows,
     vpass_tiles,
     vscan_tiles,
 )
+from ..prep.kv import kv_rows, v_partition, v_scan_coords, v_scan_partition
 from ..ptx.nvfp4pv import e4m3_to_f32
 from ..ptx.shared import ld_global_nc_b32_hint_pred
 from ..valid_len import valid_len
@@ -166,26 +165,12 @@ def _vscan_gs(
     cta. lens_p: as in _vscan. head_groups: as in stage_rows."""
     NG = (SK + 15) >> 4
     slot = cta
-    if cutlass.const_expr(grouped):
-        ncta = ncta // (B * H)
-        bh = cta // ncta
-        cta = cta % ncta
-        nitems = NG * 16
-    else:
-        nitems = B * NG * H * 16
+    cta, ncta, tiles, group = v_scan_partition(cta, ncta, B, H, NG, grouped)
+    nitems = tiles * 16
     mx = Float32(0.0)
     for it in cutlass.range(cta * EIG_THREADS + tid, nitems, ncta * EIG_THREADS, unroll=1):
         cc = it & 15
-        rest = it >> 4
-        if cutlass.const_expr(grouped):
-            hh = bh % H
-            bb = bh // H
-            gg = rest
-        else:
-            hh = rest % H
-            rest = rest // H
-            gg = rest % NG
-            bb = rest // NG
+        bb, hh, gg = v_scan_coords(it >> 4, NG, H, group)
         k0 = gg * 16
         nk = valid_len(lens_p, bb, SK)
         cnt = cutlass.min(nk - k0, 16)
