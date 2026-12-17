@@ -1454,13 +1454,6 @@ class KvCacheCreator:
         used_fields = {
             "remote_cache_config": kv_cache_config.remote_cache_config
             is not None,
-            # Copy-path settings that KvCacheConfig accepts with
-            # use_kv_cache_manager_v2="auto": only V2 reads them.
-            "host_copy_threads": kv_cache_config.host_copy_threads > 1,
-            "copy_stream_busy_skip": kv_cache_config.copy_stream_busy_skip > 0,
-            "page_staging_mib": kv_cache_config.page_staging_mib != 64,
-            # A depth of 1 is the default single-stream path, which V1 also takes.
-            "page_staging_depth": kv_cache_config.page_staging_depth > 1,
         }
         for field in _KV_CACHE_HOST_HELPER_FIELDS:
             used_fields[field] = getattr(kv_cache_config, field)
@@ -6335,11 +6328,6 @@ def create_py_executor_resources(
         logger.warning(
             "scheduler_config.max_gen_init_admissions_per_pass is ignored: it "
             "needs the KV cache manager V2 scheduler")
-    if (not isinstance(kv_cache_manager, KVCacheManagerV2)
-            and scheduler_config is not None
-            and scheduler_config.context_demote_probe):
-        logger.warning("scheduler_config.context_demote_probe is ignored: it "
-                       "needs the KV cache manager V2 scheduler")
     gen_handoff_seat = (scheduler_config is not None
                         and scheduler_config.gen_handoff_seat)
     if gen_handoff_seat and not (isinstance(kv_cache_manager, KVCacheManagerV2)
@@ -6377,13 +6365,13 @@ def create_py_executor_resources(
         logger.warning("scheduler_config.context_demote_no_walk is ignored: it "
                        "needs the KV cache manager V2 scheduler")
         context_demote_no_walk = False
-    if context_demote_no_walk and (mapping.has_cp() or
+    if context_demote_no_walk and (mapping.has_pp() or mapping.has_cp() or
                                    (mapping.has_tp()
                                     and mapping.tp_group_shares_requests)):
         logger.warning(
             "scheduler_config.context_demote_no_walk is ignored on ranks that "
             "schedule in lock step (tensor parallelism without attention DP, "
-            "context parallelism)")
+            "context parallelism, pipeline parallelism)")
         context_demote_no_walk = False
 
     if (not isinstance(kv_cache_manager, KVCacheManagerV2)
@@ -6432,8 +6420,6 @@ def create_py_executor_resources(
                 if scheduler_config is not None else None),
             exact_context_demotion=runtime_hooks_of(
                 model_engine.model).exact_context_demotion,
-            context_demote_probe=(scheduler_config.context_demote_probe
-                                  if scheduler_config is not None else False),
             gen_handoff_seat=gen_handoff_seat,
             gen_init_pause_after_release=gen_init_pause_after_release,
             context_prefetch_hold=context_prefetch_hold,

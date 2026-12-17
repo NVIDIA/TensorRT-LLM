@@ -6408,18 +6408,6 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
             "disables it."),
         status="prototype")
 
-    context_demote_probe: bool = Field(
-        default=False,
-        description=(
-            "With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS "
-            "> 0, chunked prefill, KV cache manager V2): a context request "
-            "that has no router estimate of its uncached prefill, as on a "
-            "worker without the attention-DP conversation router, is measured "
-            "by the scheduler's reuse probe, once while it waits, and demoted "
-            "when more than the threshold is uncached. Off: such a request is "
-            "never demoted. Changes the context order only."),
-        status="prototype")
-
     gen_handoff_seat: bool = Field(
         default=False,
         description=(
@@ -6466,14 +6454,18 @@ class SchedulerConfig(StrictBaseModel, PybindMirror):
     context_demote_no_walk: bool = Field(
         default=False,
         description=(
-            "With context_demote_probe on: a waiting request whose "
-            "conversation's earlier prompt (kept by the scheduler for requests "
-            "it scheduled, up to the depth their prefill left reusable) proves "
-            "it short is classified without the probe's radix walk over its "
-            "whole prompt. A record that leaves the request long, or no record, "
-            "falls back to the probe; when the recorded blocks are no longer "
-            "cached the request is not demoted. Needs the FCFS context order. "
-            "Changes the context order only."),
+            "With long-prefill demotion probing on (disaggregated context "
+            "servers without attention DP, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS "
+            "> 0, chunked prefill, KV cache manager V2): a waiting request "
+            "whose conversation's earlier prompt (kept by the scheduler for "
+            "requests it scheduled, up to the depth their prefill left "
+            "reusable) proves it short is classified without the probe's radix "
+            "walk over its whole prompt. A record that leaves the request "
+            "long, or no record, falls back to the probe; when the recorded "
+            "blocks are no longer cached the request is not demoted. Needs the "
+            "FCFS context order and ranks that schedule independently (not "
+            "TP without attention DP, CP, or PP). Changes the context order "
+            "only."),
         status="prototype")
 
     @model_validator(mode="after")
@@ -7391,65 +7383,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "the GPU reports no host NUMA node or that node cannot hold the tiers of all "
         "co-located ranks. Only used by KV cache manager v2 in the PyTorch backend.",
         status="prototype")
-    host_cache_free_reserve_fraction: float = Field(
-        default=0.0,
-        ge=0.0,
-        le=0.25,
-        status="prototype",
-        description=
-        "Share of the host cache tier, 0 to 0.25, that evictions to the disk cache keep free ahead of need. A host "
-        "block freed by an eviction is usable only once it has been copied to disk, so on a full host tier every "
-        "block evicted from GPU, and the restore waiting for the GPU block it frees, waits for a disk write. With a "
-        "reserve, evictions run that far ahead of need. 0 evicts only what is needed. Requires a disk cache. Only "
-        "used by KV cache manager v2.")
-    host_copy_threads: PositiveInt = Field(
-        default=1,
-        le=64,
-        status="prototype",
-        description=
-        "Threads, the CUDA callback thread included, that one host-side KV cache copy (host to host between "
-        "host-memory cache levels, disk to disk, and host to/from disk when `disk_io_threads` is 0) spreads its "
-        "blocks over. GPU-to-host offloads and host-to-GPU restores run on the GPU and do not use it. CUDA runs "
-        "host callbacks one at a time, so "
-        "with 1 every later host callback, and every copy queued behind one, waits for the whole copy. The copy "
-        "still completes only once every block is copied. Process-wide: the first KV cache manager that sets a "
-        "value above 1 sets it for the life of the process. Only used by KV cache manager v2."
-    )
-    copy_stream_busy_skip: NonNegativeInt = Field(
-        default=0,
-        le=4096,
-        status="prototype",
-        description=
-        "Pooled CUDA streams that a KV cache block copy skips while they still have work pending (0: it takes "
-        "the next pooled stream, busy or not). A stream goes back to the pool once its work is submitted, so "
-        "without skipping, a restore can wait behind an unrelated copy still pending on the stream it is handed, "
-        "such as a disk write waiting for the disk I/O pool. Skipped streams go back to the pool, which grows "
-        "until enough streams are idle. Process-wide: the first KV cache manager that sets a nonzero value sets "
-        "it for the life of the process. Only used by KV cache manager v2. Refused together with "
-        "`page_staging_depth` above 1: that pair ran a context server out of GPU memory after about 30 "
-        "minutes.")
-    page_staging_mib: PositiveInt = Field(
-        default=64,
-        le=65536,
-        status="prototype",
-        description=
-        "Size in MiB of the pinned host buffer that KV cache blocks moving between GPU and the disk cache (or a "
-        "remote cache level) pass through. A move takes one stretch of the buffer at a time and waits for the "
-        "earlier move that used the same stretch, so a burst of restores from disk larger than the buffer runs "
-        "one buffer-full at a time. The buffer is never smaller than three of the largest cold blocks. Per KV "
-        "cache manager. Only used by KV cache manager v2.")
-    page_staging_depth: PositiveInt = Field(
-        default=1,
-        le=16,
-        status="prototype",
-        description=
-        "Stretches of the page staging buffer (`page_staging_mib`) that one move of KV cache blocks between GPU "
-        "and the disk cache keeps in flight. 1 copies one stretch after another, each as large as the buffer "
-        "allows. N > 1 cuts the move into stretches of at most 1/N of the buffer, issued round-robin on N CUDA "
-        "streams, so up to N of its disk reads or writes run at once and other moves still find room in the "
-        "buffer. Requires a disk cache. Per KV cache manager. Only used by KV cache manager v2. Refused "
-        "together with `copy_stream_busy_skip` above 0: that pair ran a context server out of GPU memory "
-        "after about 30 minutes.")
     disk_cache_size: Optional[NonNegativeInt] = Field(
         default=None,
         description=
@@ -8024,23 +7957,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_behind_mib requires disk_io_threads > 0"
             )
-        if self.host_copy_threads > 1 and self.use_kv_cache_manager_v2 is False:
-            raise ValueError(
-                "kv_cache_config.host_copy_threads requires use_kv_cache_manager_v2"
-            )
-        if self.copy_stream_busy_skip > 0 and self.use_kv_cache_manager_v2 is False:
-            raise ValueError(
-                "kv_cache_config.copy_stream_busy_skip requires use_kv_cache_manager_v2"
-            )
-        if self.page_staging_depth > 1 and self.copy_stream_busy_skip > 0:
-            raise ValueError(
-                "kv_cache_config.page_staging_depth > 1 cannot be combined with copy_stream_busy_skip > 0: "
-                "together they ran a context server out of GPU memory after about 30 minutes"
-            )
-        if self.page_staging_mib != 64 and self.use_kv_cache_manager_v2 is False:
-            raise ValueError(
-                "kv_cache_config.page_staging_mib requires use_kv_cache_manager_v2"
-            )
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),
@@ -8050,9 +7966,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 ("disk_protected_copy_fraction",
                  self.disk_protected_copy_fraction != 1.0),
                 ("disk_write_behind_mib", self.disk_write_behind_mib > 0),
-                ("host_cache_free_reserve_fraction",
-                 self.host_cache_free_reserve_fraction > 0.0),
-                ("page_staging_depth", self.page_staging_depth > 1),
             ) if value
         ]
         if disk_options:

@@ -4034,22 +4034,23 @@
         {
           "if": {
             "properties": {
-              "page_staging_depth": {
-                "minimum": 2,
+              "disk_write_behind_mib": {
+                "minimum": 1,
                 "type": "integer"
               }
             },
             "required": [
-              "page_staging_depth"
+              "disk_write_behind_mib"
             ]
           },
           "then": {
             "properties": {
-              "copy_stream_busy_skip": {
-                "maximum": 0
-              },
               "disk_cache_size": {
                 "exclusiveMinimum": 0,
+                "type": "integer"
+              },
+              "disk_io_threads": {
+                "minimum": 1,
                 "type": "integer"
               },
               "use_kv_cache_manager_v2": {
@@ -4059,7 +4060,8 @@
               }
             },
             "required": [
-              "disk_cache_size"
+              "disk_cache_size",
+              "disk_io_threads"
             ]
           }
         },
@@ -4152,15 +4154,6 @@
           "description": "Whether partially matched blocks that are in use can be reused after copying them.",
           "title": "Copy On Partial Reuse",
           "type": "boolean"
-        },
-        "copy_stream_busy_skip": {
-          "default": 0,
-          "description": "Pooled CUDA streams that a KV cache block copy skips while they still have work pending (0: it takes the next pooled stream, busy or not). A stream goes back to the pool once its work is submitted, so without skipping, a restore can wait behind an unrelated copy still pending on the stream it is handed, such as a disk write waiting for the disk I/O pool. Skipped streams go back to the pool, which grows until enough streams are idle. Process-wide: the first KV cache manager that sets a nonzero value sets it for the life of the process. Only used by KV cache manager v2. Refused together with `page_staging_depth` above 1: that pair ran a context server out of GPU memory after about 30 minutes.",
-          "maximum": 4096,
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Copy Stream Busy Skip",
-          "type": "integer"
         },
         "cross_kv_cache_fraction": {
           "anyOf": [
@@ -4358,15 +4351,6 @@
           "title": "Host Cache Bind To Gpu Numa Node",
           "type": "boolean"
         },
-        "host_cache_free_reserve_fraction": {
-          "default": 0.0,
-          "description": "Share of the host cache tier, 0 to 0.25, that evictions to the disk cache keep free ahead of need. A host block freed by an eviction is usable only once it has been copied to disk, so on a full host tier every block evicted from GPU, and the restore waiting for the GPU block it frees, waits for a disk write. With a reserve, evictions run that far ahead of need. 0 evicts only what is needed. Requires a disk cache. Only used by KV cache manager v2.",
-          "maximum": 0.25,
-          "minimum": 0.0,
-          "status": "prototype",
-          "title": "Host Cache Free Reserve Fraction",
-          "type": "number"
-        },
         "host_cache_size": {
           "anyOf": [
             {
@@ -4379,15 +4363,6 @@
           "default": null,
           "description": "Size of the host cache in bytes. If both `max_tokens` and `host_cache_size` are specified, memory corresponding to the minimum will be used.",
           "title": "Host Cache Size"
-        },
-        "host_copy_threads": {
-          "default": 1,
-          "description": "Threads, the CUDA callback thread included, that one host-side KV cache copy (host to host between host-memory cache levels, disk to disk, and host to/from disk when `disk_io_threads` is 0) spreads its blocks over. GPU-to-host offloads and host-to-GPU restores run on the GPU and do not use it. CUDA runs host callbacks one at a time, so with 1 every later host callback, and every copy queued behind one, waits for the whole copy. The copy still completes only once every block is copied. Process-wide: the first KV cache manager that sets a value above 1 sets it for the life of the process. Only used by KV cache manager v2.",
-          "exclusiveMinimum": 0,
-          "maximum": 64,
-          "status": "prototype",
-          "title": "Host Copy Threads",
-          "type": "integer"
         },
         "iteration_stats_interval": {
           "default": 1,
@@ -4548,24 +4523,6 @@
           "status": "prototype",
           "title": "Mixed Precision Reuse",
           "type": "string"
-        },
-        "page_staging_depth": {
-          "default": 1,
-          "description": "Stretches of the page staging buffer (`page_staging_mib`) that one move of KV cache blocks between GPU and the disk cache keeps in flight. 1 copies one stretch after another, each as large as the buffer allows. N > 1 cuts the move into stretches of at most 1/N of the buffer, issued round-robin on N CUDA streams, so up to N of its disk reads or writes run at once and other moves still find room in the buffer. Requires a disk cache. Per KV cache manager. Only used by KV cache manager v2. Refused together with `copy_stream_busy_skip` above 0: that pair ran a context server out of GPU memory after about 30 minutes.",
-          "exclusiveMinimum": 0,
-          "maximum": 16,
-          "status": "prototype",
-          "title": "Page Staging Depth",
-          "type": "integer"
-        },
-        "page_staging_mib": {
-          "default": 64,
-          "description": "Size in MiB of the pinned host buffer that KV cache blocks moving between GPU and the disk cache (or a remote cache level) pass through. A move takes one stretch of the buffer at a time and waits for the earlier move that used the same stretch, so a burst of restores from disk larger than the buffer runs one buffer-full at a time. The buffer is never smaller than three of the largest cold blocks. Per KV cache manager. Only used by KV cache manager v2.",
-          "exclusiveMinimum": 0,
-          "maximum": 65536,
-          "status": "prototype",
-          "title": "Page Staging Mib",
-          "type": "integer"
         },
         "pool_ratio": {
           "anyOf": [
@@ -8652,16 +8609,9 @@
         },
         "context_demote_no_walk": {
           "default": false,
-          "description": "With context_demote_probe on: a waiting request whose conversation's earlier prompt (kept by the scheduler for requests it scheduled, up to the depth their prefill left reusable) proves it short is classified without the probe's radix walk over its whole prompt. A record that leaves the request long, or no record, falls back to the probe; when the recorded blocks are no longer cached the request is not demoted. Needs the FCFS context order. Changes the context order only.",
+          "description": "With long-prefill demotion probing on (disaggregated context servers without attention DP, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill, KV cache manager V2): a waiting request whose conversation's earlier prompt (kept by the scheduler for requests it scheduled, up to the depth their prefill left reusable) proves it short is classified without the probe's radix walk over its whole prompt. A record that leaves the request long, or no record, falls back to the probe; when the recorded blocks are no longer cached the request is not demoted. Needs the FCFS context order and ranks that schedule independently (not TP without attention DP, CP, or PP). Changes the context order only.",
           "status": "prototype",
           "title": "Context Demote No Walk",
-          "type": "boolean"
-        },
-        "context_demote_probe": {
-          "default": false,
-          "description": "With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill, KV cache manager V2): a context request that has no router estimate of its uncached prefill, as on a worker without the attention-DP conversation router, is measured by the scheduler's reuse probe, once while it waits, and demoted when more than the threshold is uncached. Off: such a request is never demoted. Changes the context order only.",
-          "status": "prototype",
-          "title": "Context Demote Probe",
           "type": "boolean"
         },
         "context_prefetch_hold": {

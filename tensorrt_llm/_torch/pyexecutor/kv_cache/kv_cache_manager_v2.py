@@ -3758,12 +3758,7 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             if kv_cache_config.host_cache_bind_to_gpu_numa_node:
                 host_tier_numa_node = _host_tier_numa_node(int(host_quota), mapping)
-            cache_tiers.append(
-                HostCacheTierConfig(
-                    quota=int(host_quota),
-                    free_reserve_fraction=kv_cache_config.host_cache_free_reserve_fraction,
-                )
-            )
+            cache_tiers.append(HostCacheTierConfig(quota=int(host_quota)))
         self._donation_prefers_gpu_node = host_tier_numa_node is None
         disk_cache_size = kv_cache_config.disk_cache_size
         if disk_cache_size is not None and disk_cache_size > 0:
@@ -5703,10 +5698,6 @@ class KVCacheManagerV2(BaseResourceManager):
                 if kv_cache_config.cold_tier_offload_min_priority is None
                 else kv_cache_config.cold_tier_offload_min_priority
             ),
-            host_copy_threads=kv_cache_config.host_copy_threads,
-            copy_stream_busy_skip=kv_cache_config.copy_stream_busy_skip,
-            page_staging_mib=kv_cache_config.page_staging_mib,
-            page_staging_depth=kv_cache_config.page_staging_depth,
         )
 
     def _sync_gpu_quota_across_ranks(self, quota: int, max_util_for_resume: float) -> int:

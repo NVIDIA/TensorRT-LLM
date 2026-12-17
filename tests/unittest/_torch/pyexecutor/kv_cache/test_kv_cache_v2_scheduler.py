@@ -6788,7 +6788,7 @@ class TestLongContextDemotionExact:
             context_demote_uncached_tokens=1024,
             context_demote_max_iters=8,
             exact_context_demotion=False,
-            context_demote_probe=True,
+            context_demotion_probe=True,
             context_demote_no_walk=(mode == "no_walk"),
             enable_recompute_pause=False,
         )
@@ -6803,10 +6803,7 @@ class TestLongContextDemotionExact:
         for req in (older, newer):
             req.is_last_context_chunk = False
 
-        if mode == "cached_probe":
-            # Cached probe from an earlier pass before the prefix aged out.
-            sched._ctx_demote_probes[1] = 200
-        elif mode == "no_walk":
+        if mode == "no_walk":
             # Prior conversation turn recorded a 7_800-token committed prefix,
             # which has since aged out of the live reuse tree (reused_live[1] == 0).
             prior = self._req(99, 8_000, None)
@@ -6831,6 +6828,11 @@ class TestLongContextDemotionExact:
         # `older` starts while demoted.
         assert run_iteration() == [0]
         active.append(newer)
+        if mode == "cached_probe":
+            # Cached probe from an earlier pass before the prefix aged out.
+            newer.py_uncached_prefill_tokens = 200
+            newer.py_uncached_prefill_probed = True
+            sched._ctx_demote_probed_ids.add(1)
         if mode == "mid_pass_evict":
             # Probe sees 7_800 at _defer_long_context on pass 1, while prepare_context
             # finds no reuse (context_remaining_length stays 8_000); after that pass
@@ -6970,9 +6972,8 @@ class TestLongContextDemotion:
 
 
 class TestContextDemoteProbe:
-    """scheduler_config.context_demote_probe: a request without a router
-    estimate is measured by the scheduler's reuse probe, once while it waits,
-    instead of never being demoted."""
+    """context_demotion_probe: a request without a router estimate is measured by
+    the scheduler's reuse probe, once while it waits, instead of never being demoted."""
 
     def _make(self, probe=True, reused=None, prepared_remaining=None, **demote):
         """`reused`: probe result per request id. `prepared_remaining`: the exact
@@ -6995,7 +6996,7 @@ class TestContextDemoteProbe:
                 mgr,
                 max_num_tokens=1024,
                 ctx_chunk_config=(None, 64),
-                context_demote_probe=probe,
+                context_demotion_probe=probe,
                 **demote,
             )
         return sched, mgr
@@ -7006,6 +7007,7 @@ class TestContextDemoteProbe:
         )
         req.context_current_position = kv_start
         req.py_uncached_prefill_tokens = None  # no conversation router
+        req.py_uncached_prefill_probed = False
         return req
 
     def _probes_of(self, mgr, request_id):
@@ -7031,8 +7033,8 @@ class TestContextDemoteProbe:
         assert ids(out.context_requests) == [1, 0]
         assert forked.context_chunk_size == 200
         assert long_req.context_chunk_size == 768  # leftover 824, rounded to the chunk unit
-        # The probe sets no router estimate.
-        assert long_req.py_uncached_prefill_tokens is None
+        assert long_req.py_uncached_prefill_tokens == 10_000
+        assert long_req.py_uncached_prefill_probed is True
 
     def test_one_probe_per_waiting_request_bounded_by_max_iters(self):
         """Behind short requests that fill the budget, a long request without an
@@ -7047,9 +7049,9 @@ class TestContextDemoteProbe:
         assert long_req.context_chunk_size == 1024
         assert self._probes_of(mgr, 0) == 1
         assert 0 in sched._ctx_demote_released
-        # A request that leaves the active list leaves no probe behind.
+        # A request that leaves the active list leaves no probe tracking behind.
         sched.schedule_request([], set())
-        assert sched._ctx_demote_probes == {}
+        assert sched._ctx_demote_probed_ids == set()
 
     def test_started_prefill_is_judged_by_its_exact_remainder(self):
         sched, mgr = self._make()
@@ -7067,7 +7069,8 @@ class TestContextDemoteProbe:
         sched, mgr = self._make(reused={0: 0})
         long_req = self._req(0, 10_000)
         assert ids(sched.schedule_request([long_req], set()).context_requests) == [0]
-        assert sched._ctx_demote_probes == {0: 10_000}
+        assert long_req.py_uncached_prefill_tokens == 10_000
+        assert 0 in sched._ctx_demote_probed_ids
         long_req.context_current_position = 9_600
         long_req.context_remaining_length = 400
         long_req.is_first_context_chunk = False
@@ -7776,7 +7779,10 @@ class TestContextPrefetchHold:
         long_req, a, already, waiter, b, c = (
             self._req(i, 10_000 if i == 0 else 600) for i in range(6)
         )
-        sched._ctx_demote_probes = {1: 600, 2: 300, 4: 600, 5: 600}
+        a.py_uncached_prefill_tokens = 600
+        already.py_uncached_prefill_tokens = 300
+        b.py_uncached_prefill_tokens = 600
+        c.py_uncached_prefill_tokens = 600
         sched._pick_prefetch_candidates(
             [long_req, a, already, waiter, b, c], [], [], {0}, {3: None}
         )
@@ -7812,7 +7818,7 @@ class TestDemoteNoWalk:
             ctx_chunk_config=(None, 64),
             context_demote_uncached_tokens=1024,
             context_demote_max_iters=0,
-            context_demote_probe=probe,
+            context_demotion_probe=probe,
             context_demote_no_walk=no_walk,
         )
         return sched, mgr
@@ -7820,6 +7826,7 @@ class TestDemoteNoWalk:
     def _req(self, request_id, tokens, conversation="c0"):
         req = make_ctx_request(request_id, context_remaining_length=len(tokens))
         req.py_uncached_prefill_tokens = None
+        req.py_uncached_prefill_probed = False
         req.is_dummy_request = False
         req.multimodal_hashes = None
         req.cache_salt = None
@@ -7860,10 +7867,11 @@ class TestDemoteNoWalk:
         self._prefill(sched, writer)
         assert writer.context_current_position == 3000  # more than one chunk
         turn2 = turn1 + list(range(5000, 5500))
-        sched.schedule_request([self._req(1, turn2)], set())
+        turn2_req = self._req(1, turn2)
+        sched.schedule_request([turn2_req], set())
         assert self._walks(mgr, 1) == 0
         # 3500 tokens, 2998 proved reusable: 502 left, short.
-        assert sched._ctx_demote_probes[1] == 502
+        assert turn2_req.py_uncached_prefill_tokens == 502
         assert sched._ctx_prompt_records.stats["no_walk"] == 1
 
     @pytest.mark.parametrize("tail_start", [1000, 0])

@@ -1244,3 +1244,74 @@ def test_v2_scheduler_wiring_context_chunk_cap_and_demotion_probe(
     )
     assert captured["context_chunk_cap"] == cap
     assert captured["context_demotion_probe"] is expected_probe
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("tp_size", "pp_size", "cp_size", "expected_no_walk"),
+    [
+        (1, 1, 1, True),
+        (1, 2, 1, False),
+        (2, 1, 1, False),
+        (1, 1, 2, False),
+    ],
+)
+def test_v2_scheduler_wiring_context_demote_no_walk_lockstep_guard(
+    monkeypatch, tp_size, pp_size, cp_size, expected_no_walk
+):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    captured = {}
+
+    class _FakeScheduler:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    kv_mgr = object.__new__(KVCacheManagerV2)
+    kv_mgr.enable_block_reuse = True
+    kv_mgr.enable_joint_kv_cache_reuse = False
+    resources = {ResourceManagerType.KV_CACHE_MANAGER: kv_mgr}
+
+    monkeypatch.setattr(util_module, "set_low_latency_dispatch", lambda enabled: None)
+    monkeypatch.setattr(util_module, "KVCacheV2Scheduler", _FakeScheduler)
+    monkeypatch.setattr(util_module, "create_kv_cache_transceiver", Mock(return_value=None))
+    engine = SimpleNamespace(
+        mm_encoder_item_scheduling_enabled=False,
+        model=SimpleNamespace(
+            model_config=SimpleNamespace(
+                pretrained_config=SimpleNamespace(model_type="llama"), is_encoder_decoder=False
+            )
+        ),
+    )
+    scheduler_config = SchedulerConfig(
+        use_python_scheduler=True,
+        enable_prefix_aware_scheduling=True,
+        capacity_scheduler_policy=util_module.CapacitySchedulerPolicy.MAX_UTILIZATION,
+        waiting_queue_policy=util_module.WaitingQueuePolicy.FCFS,
+        context_demote_no_walk=True,
+    )
+    mapping = Mapping(
+        world_size=tp_size * pp_size * cp_size,
+        tp_size=tp_size,
+        pp_size=pp_size,
+        cp_size=cp_size,
+    )
+    llm_args = SimpleNamespace(
+        extra_resource_managers={},
+        env_overrides={},
+        cache_transceiver_config=None,
+    )
+    util_module.create_py_executor_resources(
+        dist=SimpleNamespace(),
+        resources=resources,
+        mapping=mapping,
+        llm_args=llm_args,
+        ctx_chunk_config=(None, 64),
+        model_engine=engine,
+        max_batch_size=2,
+        max_num_tokens=128,
+        max_num_sequences=4,
+        scheduler_config=scheduler_config,
+        cache_transceiver_config=None,
+    )
+    assert captured["context_demote_no_walk"] is expected_no_walk

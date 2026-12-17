@@ -768,11 +768,6 @@
       "path": "kv_cache_config.copy_on_partial_reuse"
     },
     {
-      "capture_policy": "int",
-      "kind": "value",
-      "path": "kv_cache_config.copy_stream_busy_skip"
-    },
-    {
       "capture_policy": "float|none",
       "kind": "value",
       "path": "kv_cache_config.cross_kv_cache_fraction"
@@ -885,19 +880,9 @@
       "path": "kv_cache_config.host_cache_bind_to_gpu_numa_node"
     },
     {
-      "capture_policy": "float",
-      "kind": "value",
-      "path": "kv_cache_config.host_cache_free_reserve_fraction"
-    },
-    {
       "capture_policy": "int|none",
       "kind": "value",
       "path": "kv_cache_config.host_cache_size"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
-      "path": "kv_cache_config.host_copy_threads"
     },
     {
       "capture_policy": "int",
@@ -1040,16 +1025,6 @@
       "capture_policy": "literal",
       "kind": "categorical",
       "path": "kv_cache_config.mixed_precision_reuse"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
-      "path": "kv_cache_config.page_staging_depth"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
-      "path": "kv_cache_config.page_staging_mib"
     },
     {
       "capture_policy": "list[float]|none",
@@ -1853,11 +1828,6 @@
       "capture_policy": "bool",
       "kind": "value",
       "path": "scheduler_config.context_demote_no_walk"
-    },
-    {
-      "capture_policy": "bool",
-      "kind": "value",
-      "path": "scheduler_config.context_demote_probe"
     },
     {
       "capture_policy": "bool",

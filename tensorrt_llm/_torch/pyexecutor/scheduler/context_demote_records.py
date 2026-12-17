@@ -14,7 +14,7 @@
 # limitations under the License.
 """A lower bound of a waiting request's reusable prefix from its conversation's earlier prompts.
 
-With long-prefill demotion and its reuse probe (scheduler_config.context_demote_probe) the
+With long-prefill demotion and its reuse probe (``context_demotion_probe``) the
 scheduler classifies a waiting first chunk by a radix walk over its whole prompt, one hash a
 block: 1.2-1.5 ms a request at agentic prompt lengths. A continuing turn of a conversation
 usually starts with the previous turn's prompt, whose prefix that turn's prefill committed. Here

@@ -613,8 +613,6 @@ def create_config(
     kv_buf_size: int = 8192,
     block_quant_buf_size: int | None = None,
     disk_tier_options: dict | None = None,
-    manager_options: dict | None = None,
-    host_tier_options: dict | None = None,
 ) -> KVCacheManagerConfig:
     layer_buffers = [
         BufferConfig(role=Role.KEY, size=kv_buf_size),
@@ -632,12 +630,11 @@ def create_config(
     assert gpu_quota > 0
     cache_tiers = [
         GpuCacheTierConfig(quota=gpu_quota),
-        HostCacheTierConfig(quota=host_quota, **(host_tier_options or {})),
+        HostCacheTierConfig(quota=host_quota),
         DiskCacheTierConfig(quota=disk_quota, path=disk_path, **(disk_tier_options or {})),
     ]
     cache_tiers = [t for t in cache_tiers if t.quota > 0]
     return KVCacheManagerConfig(
-        **(manager_options or {}),
         tokens_per_block=tokens_per_block,
         cache_tiers=[t for t in cache_tiers if t.quota > 0],
         layers=[
@@ -5916,8 +5913,6 @@ class TestKVCacheManagerV2(unittest.TestCase):
     manager: KVCacheManager
     _token_id_gen: Iterator[int]
     disk_tier_options: dict = {}
-    manager_options: dict = {}
-    host_tier_options: dict = {}
 
     def setUp(self) -> None:
         init_cuda_once()
@@ -5966,8 +5961,6 @@ class TestKVCacheManagerV2(unittest.TestCase):
             kv_buf_size,
             block_quant_buf_size,
             disk_tier_options=self.disk_tier_options,
-            manager_options=self.manager_options,
-            host_tier_options=self.host_tier_options,
         )
         self.engine = FakeEngine(self.cfg)
         self.manager = KVCacheManager(self.cfg)
@@ -12755,119 +12748,6 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
         self.assertEqual(stats["max_writers"], max(1, stats["threads"] // 2), stats)
 
 
-class TestNoBatchingDiskCopyPathOptions(TestNoBatchingDiskOptions):
-    """The disk-option tests again with host copy threads and busy-stream skipping on, plus the host free reserve.
-
-    Both are process-wide, and the first manager that sets one keeps it for the process, so setUp sets them through the
-    testing hooks as well and tearDown restores the defaults: the order of the test classes does not matter. With the
-    async I/O pool running, host <-> disk pieces stay on the pool; what the copy threads run here are the copies no
-    pool takes. Skipping hands each migration an idle stream, and the restores still pass refcheck.
-    """
-
-    manager_options = {"host_copy_threads": 16, "copy_stream_busy_skip": 4096}
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.assertGreater(_introspection.set_host_copy_threads_for_testing(16), 1)
-        _introspection.set_copy_stream_busy_skip_for_testing(4096)
-
-    def tearDown(self) -> None:
-        _introspection.set_host_copy_threads_for_testing(1)
-        _introspection.set_copy_stream_busy_skip_for_testing(0)
-        super().tearDown()
-
-    def test_restores_skip_streams_still_busy_with_delayed_writes(self) -> None:
-        # Background writes are delayed, so the write-through copies keep their streams busy. A pooled stream goes
-        # back to the pool as soon as its copy is submitted; a later migration skips the busy ones and the prefix,
-        # restored meanwhile, still passes refcheck.
-        self.disk_tier_options = {"num_io_threads": 4, "write_through": True}
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
-        self.assertEqual(self.cfg.host_copy_threads, 16)
-        self.assertEqual(self.cfg.copy_stream_busy_skip, 4096)
-        seq_len = 32 * 22
-        req_ids = itertools.count()
-        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
-        self._run_and_close(first)
-        skipped = _introspection.busy_copy_streams_skipped_for_testing()
-        _introspection.delay_background_disk_writes_for_testing(2.0)
-        try:
-            for _ in range(4):
-                self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
-            prompt = first.kv_cache.committed_tokens[: seq_len // 2]
-            reuse = self.Request(
-                next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32
-            )
-            self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
-            self._run_and_close(reuse)
-        finally:
-            _introspection.delay_background_disk_writes_for_testing(0.0)
-        counters = _introspection.disk_copy_counters(self.manager)
-        self.assertGreater(counters["write_through_pages"], 0)
-        # Not an exact count: whether a pooled stream is still busy when it comes up again depends on timing, and the
-        # pool is the native one, which Python cannot hold busy. This test is the refcheck under skipping; the skip
-        # itself is required deterministically by the gtest KvCacheManagerV2CopyUtilsTest.
-        # TemporaryStreamsSkipBusyPooledStreams, which makes every cached pooled stream busy first.
-        self.assertGreaterEqual(_introspection.busy_copy_streams_skipped_for_testing(), skipped)
-        self.manager.clear_reusable_blocks()
-
-    def test_a_manager_applies_both_settings_in_a_fresh_process(self) -> None:
-        # Both settings are process-wide and the first manager's value wins, and setUp presets them through the hooks,
-        # so the effective values the other tests read do not show that a manager applies its own. A fresh process
-        # does: nothing has set them there before the manager.
-        import subprocess
-        import textwrap
-
-        package = _introspection.__name__.rpartition(".")[0]
-        code = textwrap.dedent(
-            f"""
-            import importlib
-            import cuda.bindings.runtime as cudart
-            kv = importlib.import_module({package!r})
-            from {package} import _introspection
-            assert (_introspection.host_copy_threads(), _introspection.copy_stream_busy_skip()) == (1, 0)
-            # A fresh interpreter: make its CUDA context current first (init_cuda_once), as the
-            # manager requires one.
-            (err,) = cudart.cudaFree(0)
-            assert int(err) == int(cudart.cudaError_t.cudaSuccess), err
-            manager = kv.KVCacheManager(kv.KVCacheManagerConfig(
-                tokens_per_block=32,
-                cache_tiers=[kv.GpuCacheTierConfig(4 << 20)],
-                layers=[kv.AttentionLayerConfig(0, [kv.BufferConfig("key", 4096)])],
-                host_copy_threads=16,
-                copy_stream_busy_skip=4096,
-            ))
-            print("APPLIED", _introspection.host_copy_threads(), _introspection.copy_stream_busy_skip())
-            manager.shutdown()
-            """
-        )
-        result = subprocess.run(
-            [sys.executable, "-c", code], capture_output=True, text=True, timeout=900
-        )
-        self.assertEqual(result.returncode, 0, result.stderr[-4000:])
-        self.assertIn("APPLIED 16 4096", result.stdout)
-
-    def test_host_free_reserve_evicts_ahead_of_need(self) -> None:
-        # With a reserve, every pass that pages fall into the host tier through evicts until a quarter of each host
-        # pool group is free again, so the next pages falling to host take slots whose disk write has finished.
-        # Restores through the tiers still pass refcheck.
-        self.host_tier_options = {"free_reserve_fraction": 0.25}
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
-        self.assertEqual(self.cfg.cache_tiers[1].free_reserve_fraction, 0.25)
-        seq_len = 32 * 22
-        req_ids = itertools.count()
-        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
-        self._run_and_close(first)
-        for _ in range(7):
-            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
-        for stats in self.manager.get_storage_statistics(CacheLevel(1)):
-            self.assertGreaterEqual(stats.free, int(stats.total * 0.25), stats)
-        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
-        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
-        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
-        self._run_and_close(reuse)
-        self.manager.clear_reusable_blocks()
-
-
 @pytest.mark.cpu_only
 class TestKVCacheManagerConfigReplace(unittest.TestCase):
     """dataclasses.replace() on the KVCacheManagerConfig binding keeps every constructor field.
@@ -12877,21 +12757,9 @@ class TestKVCacheManagerConfigReplace(unittest.TestCase):
     sparse pool quota), so a constructor keyword missing from the spec is silently reset to its default there.
     """
 
-    _OPTIONS = {
-        "host_copy_threads": 4,
-        "copy_stream_busy_skip": 8,
-        "page_staging_mib": 1024,
-        "page_staging_depth": 4,
-    }
-
     @staticmethod
-    def _config(**options) -> KVCacheManagerConfig:
-        return create_config(32, 64 << 20, 64 << 20, 1 << 30, 2, None, 0, manager_options=options)
-
-    def test_replace_keeps_the_copy_path_and_page_staging_options(self) -> None:
-        cfg = self._config(**self._OPTIONS)
-        for rebuilt in (replace(cfg), replace(cfg, regions=[])):
-            self.assertEqual({k: getattr(rebuilt, k) for k in self._OPTIONS}, self._OPTIONS)
+    def _config() -> KVCacheManagerConfig:
+        return create_config(32, 64 << 20, 64 << 20, 1 << 30, 2, None, 0)
 
     def test_every_writable_constructor_field_is_in_the_field_spec(self) -> None:
         import inspect
@@ -12920,194 +12788,8 @@ class TestKVCacheManagerConfigReplace(unittest.TestCase):
         self.assertEqual(missing, [], "constructor fields that dataclasses.replace() would reset")
 
 
-class TestNoBatchingDiskPageStaging(TestNoBatchingDiskOptions):
-    """The disk-option tests again through a 1 MiB page staging ring with four stretches in flight per move.
-
-    The ring is never smaller than three of the largest cold pages, so at 1 MiB it holds only a few, and every move
-    between GPU and disk takes many stretches of it. With page_staging_depth 4 each move cuts them to a quarter of the
-    ring and issues them round-robin on four streams of its own, which the move's stream waits for. Both options are per
-    manager. The restores still pass refcheck.
-    """
-
-    manager_options = {"page_staging_mib": 1, "page_staging_depth": 4}
-
-    def setUp(self) -> None:
-        # Subclasses rerun TestNoBatchingDiskOptions' tests and their own, not this class's depth-4 tests.
-        name = self._testMethodName
-        if name not in type(self).__dict__ and name not in TestNoBatchingDiskOptions.__dict__:
-            self.skipTest("test is specific to TestNoBatchingDiskPageStaging")
-        super().setUp()
-
-    def _restore_prefix_from_disk(self) -> tuple[int, int]:
-        # Push the first request's prefix down to disk, then restore it; refcheck verifies the restored KV. Only a
-        # restore from disk keeps a copy (keep_copy_after_restore), so copies created by the restore show it read
-        # disk. Returns the disk -> GPU lane stretches issued before and after the restore: the restore may also
-        # evict pages to disk, whose stretches do not count here.
-        self.disk_tier_options = {"num_io_threads": 4, "keep_copy_after_restore": True}
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
-        seq_len = 32 * 22
-        req_ids = itertools.count()
-        first = self.new_request(next(req_ids), None, 256, seq_len - 256)
-        self._run_and_close(first)
-        for _ in range(7):
-            self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
-        before = _introspection.page_staging(self.manager)["lane_read_chunks"]
-        filled = _introspection.disk_copy_counters(self.manager)
-        prompt = first.kv_cache.committed_tokens[: seq_len // 2]
-        reuse = self.Request(next(req_ids), self.manager.create_kv_cache(None, prompt), prompt, 32)
-        self.assertGreater(reuse.kv_cache.num_committed_tokens, 0)
-        self._run_and_close(reuse)
-        restored = _introspection.disk_copy_counters(self.manager)
-        self.assertGreater(restored["created"], filled["created"])
-        self._assert_copies_balance(restored)
-        after = _introspection.page_staging(self.manager)["lane_read_chunks"]
-        self.manager.clear_reusable_blocks()
-        return before, after
-
-    def test_busy_skip_and_deep_staging_never_meet_in_one_process(self) -> None:
-        # Busy-stream skipping is process-wide. A manager asking for it is refused while one with page_staging_depth
-        # above 1 lives, and a manager with that depth is refused while a skip is in effect, whichever comes first.
-        self.disk_tier_options = {"num_io_threads": 4}
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
-        self.assertEqual(self.cfg.page_staging_depth, 4)
-        skipping = replace(self.cfg, copy_stream_busy_skip=64, page_staging_depth=1)
-        try:
-            with self.assertRaisesRegex((ValueError, RuntimeError), "pageStagingDepth > 1 live"):
-                KVCacheManager(skipping)
-            self.assertEqual(_introspection.copy_stream_busy_skip(), 0)  # left unchanged
-            self.manager.shutdown()
-            del self.manager
-            # The other order: a skip in effect (set by an earlier manager of the process) refuses the depth.
-            _introspection.set_copy_stream_busy_skip_for_testing(64)
-            with self.assertRaisesRegex(
-                (ValueError, RuntimeError), "cannot be combined with busy-stream skipping"
-            ):
-                KVCacheManager(self.cfg)
-            _introspection.set_copy_stream_busy_skip_for_testing(0)
-            # With the deep manager gone, the skip is taken.
-            manager = KVCacheManager(skipping)
-            manager.shutdown()
-        finally:
-            _introspection.set_copy_stream_busy_skip_for_testing(0)
-
-    def test_default_options_build_the_64_mib_ring(self) -> None:
-        # Without the options a manager builds the ring KV cache manager v2 always had.
-        self.manager_options = {}
-        self.disk_tier_options = {"num_io_threads": 4}
-        self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
-        self.assertEqual((self.cfg.page_staging_mib, self.cfg.page_staging_depth), (64, 1))
-        staging = _introspection.page_staging(self.manager)
-        self.assertEqual(
-            (
-                staging["bytes"],
-                staging["depth"],
-                staging["lane_chunks"],
-                staging["lane_read_chunks"],
-            ),
-            (64 << 20, 1, 0, 0),
-        )
-
-    def test_disk_moves_run_in_ring_stretches_on_extra_streams(self) -> None:
-        before, after = self._restore_prefix_from_disk()
-        self.assertEqual((self.cfg.page_staging_mib, self.cfg.page_staging_depth), (1, 4))
-        staging = _introspection.page_staging(self.manager)
-        self.assertEqual(staging["depth"], 4)
-        self.assertGreaterEqual(staging["bytes"], 1 << 20)
-        self.assertLess(staging["bytes"], 64 << 20)  # not the default ring
-        # The disk -> GPU restore ran in stretches on the move's extra streams.
-        self.assertGreater(after, before)
-
-
-class TestNoBatchingDiskSmallStagingRing(TestNoBatchingDiskPageStaging):
-    """The same through a 1 MiB ring with the default depth.
-
-    Every move takes ring-full after ring-full on its own stream, as with the default ring, only more of them.
-    """
-
-    manager_options = {"page_staging_mib": 1}
-
-    def test_disk_moves_stay_on_the_move_stream(self) -> None:
-        before, after = self._restore_prefix_from_disk()
-        staging = _introspection.page_staging(self.manager)
-        self.assertEqual(staging["depth"], 1)
-        self.assertLess(staging["bytes"], 64 << 20)
-        self.assertEqual((before, after), (0, 0))
-
-
 class TestResizeQuotaDiskOptions(TestResizeQuota):
     disk_tier_options = _ALL_DISK_OPTIONS
-
-
-class TestResizeQuotaHostReserve(TestResizeQuota):
-    # Shrinking the host tier defragments its overflow pages within the tier; a free-slot reserve must not send one
-    # of them to disk on the way (the defragmentation takes exactly the slots they need).
-    host_tier_options = {"free_reserve_fraction": 0.25}
-
-
-class TestForcedEvictionHostReserve(TestKVCacheManagerV2):
-    """A shrink's forced eviction takes exactly the pages it has to move.
-
-    The host free-slot reserve must not add evictions that a disk tier full of held pages
-    cannot take.
-    """
-
-    host_tier_options = {"free_reserve_fraction": 0.25}
-
-    def test_gpu_shrink_into_a_tight_host_over_a_disk_full_of_held_pages(self) -> None:
-        tokens_per_block = 32
-        # One full-attention layer: one pool group, a 2 MiB slot a page (1 MiB K + 1 MiB V).
-        page = 2 << 20
-        self.prepare(
-            3 * page, 8 * page, 8 * page, 1, None, 0, tokens_per_block, kv_buf_size=1 << 20
-        )
-        gpu, host, disk = CacheLevel(0), CacheLevel(1), CacheLevel(2)
-
-        def stats(level: CacheLevel):
-            (only,) = self.manager.get_storage_statistics(level)
-            return only
-
-        self.assertEqual([stats(lvl).total for lvl in (gpu, host, disk)], [3, 8, 8])
-        reserve = int(stats(host).total * 0.25)
-        # Shrinking the GPU from 3 slots to 1 moves 2 pages to the host: the host keeps exactly
-        # that many free slots, fewer than one page plus the reserve.
-        room = stats(gpu).total - 1
-        self.assertLess(room, 1 + reserve)
-        stream_holder = CachedCudaStream()
-        stream = cast(CudaStream, stream_holder.handle)
-        caches = []
-        try:
-            # One-page requests, each suspended: a new one pushes the oldest suspended page one
-            # tier down. Their pages are never committed, so they stay held and the disk tier
-            # cannot drop them. While the disk has room, the host reserve keeps `room` host slots
-            # free; the request that fills the disk stops the loop.
-            for _ in range(sum(stats(lvl).total for lvl in (gpu, host, disk))):
-                if stats(disk).free == 0 and stats(gpu).free == 0 and stats(host).free == room:
-                    break
-                kv_cache = self.manager.create_kv_cache()
-                caches.append(kv_cache)
-                self.assertTrue(kv_cache.resume(stream))
-                kv_cache.stop_committing()
-                self.assertTrue(kv_cache.resize(tokens_per_block, tokens_per_block))
-                kv_cache.suspend()
-            state = [(stats(lvl).free, stats(lvl).evictable) for lvl in (gpu, host, disk)]
-            self.assertEqual([free for free, _ in state], [0, room, 0], state)
-
-            # Two of the three GPU pages sit in slots past the new capacity, so whatever the
-            # eviction order, the shrink force-evicts at least one page into the host. With the
-            # reserve, the host would also evict pages to the full disk, which cannot take them.
-            self.assertTrue(self.manager.resize(gpu, page))
-            self.assertLessEqual(self.manager.get_quota(gpu), page)
-            self.assertEqual(stats(gpu).total, 1)
-            self.assertEqual(stats(gpu).free, 0)
-            self.assertEqual(stats(host).free, 0)
-            # Nothing reached the disk, and no page was dropped.
-            self.assertEqual(stats(disk).free, 0)
-            pages = [sum(_introspection.active_page_stats(c)[0]) for c in caches]
-            self.assertEqual(pages, [1] * len(caches))
-        finally:
-            for kv_cache in caches:
-                kv_cache.close()
-            self.manager.shutdown()
 
 
 class TestResizeQuotaDiskWriteBehind(TestResizeQuota):

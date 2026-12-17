@@ -159,7 +159,6 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.cold_tier_offload_min_priority` | `int\|none` | `value` |  |
 | `kv_cache_config.context_prefetch_blocks` | `int` | `value` |  |
 | `kv_cache_config.copy_on_partial_reuse` | `bool` | `value` |  |
-| `kv_cache_config.copy_stream_busy_skip` | `int` | `value` |  |
 | `kv_cache_config.cross_kv_cache_fraction` | `float\|none` | `value` |  |
 | `kv_cache_config.defer_context_only_release` | `bool` | `value` |  |
 | `kv_cache_config.deferred_release_thread` | `bool` | `value` |  |
@@ -179,9 +178,7 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.fp8_context_mla_kv_len_cap` | `int\|none` | `value` |  |
 | `kv_cache_config.free_gpu_memory_fraction` | `float\|none` | `value` |  |
 | `kv_cache_config.host_cache_bind_to_gpu_numa_node` | `bool` | `value` |  |
-| `kv_cache_config.host_cache_free_reserve_fraction` | `float` | `value` |  |
 | `kv_cache_config.host_cache_size` | `int\|none` | `value` |  |
-| `kv_cache_config.host_copy_threads` | `int` | `value` |  |
 | `kv_cache_config.iteration_stats_interval` | `int` | `value` |  |
 | `kv_cache_config.kv_cache_event_hash_algo` | `literal` | `categorical` | `auto`, `v1_block_key`, `v2_sha256`, `v2_sha256_64` |
 | `kv_cache_config.kv_events_config.buffer_steps` | `int` | `value` |  |
@@ -205,8 +202,6 @@ unset or when the safety sanitizer rejects the runtime value.
 | `kv_cache_config.max_util_for_resume` | `float` | `value` |  |
 | `kv_cache_config.mixed_precision_first_n` | `int` | `value` |  |
 | `kv_cache_config.mixed_precision_last_n` | `int` | `value` |  |
-| `kv_cache_config.page_staging_depth` | `int` | `value` |  |
-| `kv_cache_config.page_staging_mib` | `int` | `value` |  |
 | `kv_cache_config.pool_ratio` | `list[float]\|none` | `value` |  |
 | `kv_cache_config.sink_token_length` | `int\|none` | `value` |  |
 | `kv_cache_config.tokens_per_block` | `int` | `value` |  |
@@ -314,7 +309,6 @@ unset or when the safety sanitizer rejects the runtime value.
 | `scheduler_config.capacity_scheduler_policy` | `enum[CapacitySchedulerPolicy]` | `categorical` | `MAX_UTILIZATION`, `GUARANTEED_NO_EVICT`, `STATIC_BATCH` |
 | `scheduler_config.context_chunking_policy` | `enum[ContextChunkingPolicy]\|none` | `categorical` | `FIRST_COME_FIRST_SERVED`, `EQUAL_PROGRESS`, `FORCE_CHUNK` |
 | `scheduler_config.context_demote_no_walk` | `bool` | `value` |  |
-| `scheduler_config.context_demote_probe` | `bool` | `value` |  |
 | `scheduler_config.context_prefetch_hold` | `bool` | `value` |  |
 | `scheduler_config.context_scheduling_policy` | `enum[ContextSchedulingPolicy]` | `categorical` | `fcfs`, `shortest_uncached_first` |
 | `scheduler_config.context_starvation_iterations` | `int\|none` | `value` |  |
