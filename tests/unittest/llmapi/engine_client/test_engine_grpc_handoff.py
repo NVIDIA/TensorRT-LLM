@@ -50,6 +50,7 @@ def _req(
 def _signed(
     *,
     did: int = (1 << 40) + 77,
+    ctx_instance_id: str = "ctx-host-01",
     cid: int | None = 42,
     dp_rank: int | None = 0,
     tail: int | None = None,
@@ -65,7 +66,7 @@ def _signed(
 ) -> tuple[bytes, disagg_pb2.KvHandoff]:
     kv = disagg_pb2.KvHandoff(
         disagg_request_id=did,
-        ctx_instance_id="ctx-host-01",
+        ctx_instance_id=ctx_instance_id,
         ctx_endpoint="10.0.0.1:9001",
         transfer_backend="nixl",
         opaque_state=b"native-nixl-state",
@@ -238,6 +239,12 @@ def test_context_response_early_stop_skips_generation(finish_reason: int) -> Non
     assert not res.needs_generation and res.finish_reason == "stop"
     assert res.output_token_ids == [2] and res.completion_tokens == 1
     assert dp.opaque_state is None and dp.ctx_request_id is None
+    res_with_usage = h.decode_context_response(
+        finish_reason, row_tokens=[2], usage=output_pb2.Usage(completion_tokens=3)
+    )
+    assert res_with_usage.completion_tokens == 3
+    with pytest.raises(EngineProtocolError):
+        h.decode_context_response(finish_reason, row_tokens=())
 
 
 def test_context_response_remote_tail() -> None:
@@ -422,15 +429,30 @@ def test_generation_request_rejects_invalid_envelope_schedule_style(
 
 def test_envelope_mac_and_key_id_validation() -> None:
     raw_bad_mac_len = _signed(mac_override=b"\x01" * 16, key_id_override="k2026-01")[0]
+    raw_cf_mac_empty_kid = _signed(mac_override=b"\x02" * 32, key_id_override="")[0]
+    raw_cf_mac_blank_kid = _signed(mac_override=b"\x02" * 32, key_id_override="   ")[0]
+    raw_cf_empty_inst = _signed(ctx_instance_id="", key=None)[0]
+    raw_cf_blank_inst = _signed(ctx_instance_id="  \t ", key=None)[0]
     raw_gf_signed = _signed(schedule_style=2, key=_KEY)[0]
     raw_gf_mac_only = _signed(schedule_style=2, mac_override=b"\x02" * 32, key_id_override="")[0]
     raw_gf_kid_only = _signed(schedule_style=2, mac_override=b"", key_id_override="k2026-01")[0]
-    for raw_bad in (raw_bad_mac_len, raw_gf_signed, raw_gf_mac_only, raw_gf_kid_only):
+    raw_gf_blank_inst = _signed(schedule_style=2, ctx_instance_id=" ", key=None)[0]
+    proto_bad = (
+        raw_bad_mac_len,
+        raw_cf_mac_empty_kid,
+        raw_cf_mac_blank_kid,
+        raw_cf_empty_inst,
+        raw_cf_blank_inst,
+        raw_gf_mac_only,
+        raw_gf_kid_only,
+        raw_gf_blank_inst,
+    )
+    for raw_bad in (*proto_bad, raw_gf_signed):
         with pytest.raises(EngineValidationError) as exc:
             h.apply_generation_request_disagg(_req(), _gen_dp(raw_bad))
         assert exc.value.code == common_pb2.ERROR_CODE_HANDOFF_INVALID
         assert exc.value.field == "disagg.handoff"
-    for raw_proto_bad in (raw_bad_mac_len, raw_gf_kid_only):
+    for raw_proto_bad in proto_bad:
         with pytest.raises(EngineProtocolError):
             h.decode_context_response(
                 common_pb2.FINISH_REASON_CONTEXT_DONE, raw_signed_handoff=raw_proto_bad

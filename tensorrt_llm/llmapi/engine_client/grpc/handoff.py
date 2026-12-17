@@ -315,11 +315,17 @@ def _parse_handoff_readonly(
     signed, kv = disagg_pb2.SignedHandoff(), disagg_pb2.KvHandoff()
     try:
         signed.ParseFromString(raw if isinstance(raw, bytes) else raw_mv.tobytes())
-        if not signed.handoff_bytes or (signed.key_id and not signed.mac):
+        if (
+            not signed.handoff_bytes
+            or (signed.key_id and not signed.mac)
+            or (signed.mac and not signed.key_id.strip())
+        ):
             raise fail("SignedHandoff requires handoff_bytes and valid mac/key_id pairing.")
         if signed.mac and len(signed.mac) != 32:
             raise fail("SignedHandoff.mac must be 32 bytes when present.")
         kv.ParseFromString(signed.handoff_bytes)
+        if not kv.ctx_instance_id.strip():
+            raise fail("KvHandoff requires a non-empty ctx_instance_id.")
         if (
             require_unsigned_gen_first
             and int(kv.schedule_style) == int(common_pb2.SCHEDULE_STYLE_GENERATION_FIRST)
