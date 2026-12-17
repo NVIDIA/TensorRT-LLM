@@ -46,7 +46,7 @@ from cutlass.cute.typing import Int8, Int32, Int64, Float32
 from cutlass.base_dsl.arch import Arch
 from cutlass.cutlass_dsl import BaseDSL
 
-from .helpers import fmha_helpers as fmha_utils
+from .....kernels.k3r_mla_ctx import k3_context_fmha_helpers as fmha_utils
 
 """
 A fused multi-head attention (FMHA) example for the NVIDIA Blackwell SM100 architecture using CUTE DSL
@@ -197,6 +197,8 @@ class BlackwellFusedMultiHeadAttentionForward:
         # enable_correction_double_buffer, num_regs_*) and "persistent" (read by the caller, which passes it as
         # is_persistent).
         self.tuning = dict(tuning or {})
+        if self.tuning.get("q_stage", 2) != 2:
+            raise ValueError("the FMHA kernel is built for two Q tiles: q_stage must be 2")
 
         self.softmax0_warp_ids = (0, 1, 2, 3)
         self.softmax1_warp_ids = (4, 5, 6, 7)

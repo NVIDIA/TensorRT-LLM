@@ -59,14 +59,10 @@ from cutlass._mlir.dialects import llvm, nvvm
 from cutlass.cute.nvgpu import OperandMajorMode, cpasync, tcgen05
 from cutlass.cute.runtime import make_ptr
 from cutlass.cutlass_dsl import T, dsl_user_op
+from cutlass.memory import TmemAllocator
 
 from . import finalize
 from .sync import bits_to_f32, ld_cg_b32, ld_cg_v4
-
-try:
-    from cutlass.memory import TmemAllocator
-except ImportError:
-    from cutlass.utils import TmemAllocator
 
 HIDDEN = 3584
 INTER = 3072

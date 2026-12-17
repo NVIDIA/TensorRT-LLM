@@ -43,8 +43,8 @@ qkvg, g, the 16-B beta chunk its 8 heads share) into shared memory by TMA with
 onto a v1 mbarrier, waits for the primary phase and re-issues every box while a completion
 reports a sentinel; the setup items then read shared memory, and no software load touches a
 slot. With the software check (``input_tma`` off) the setup warps instead read every input
-as 16-B chunks with ``ld.relaxed.gpu`` loads; a chunk counts as written once its element 0
-is not the sentinel. While any lane of a warp holds an unwritten chunk, the whole warp
+as 16-B chunks with ``ld.relaxed.gpu`` loads; a chunk counts as written once none of its
+lanes is the sentinel. While any lane of a warp holds an unwritten chunk, the whole warp
 sleeps (exponential back-off) and reloads all of its chunks; after ``max_spins`` rounds it
 falls back to ``griddepcontrol.wait`` and takes the values it then reads. Both modes
 combine: the consumer of qkvg / g / beta is then also the producer of the core output, also
@@ -165,6 +165,16 @@ def _ld_relaxed_v4(addr, reload, *, loc=None, ip=None):
         ip=ip,
     )
     return [cutlass.Int32(llvm.extractvalue(T.i32(), res, [i], loc=loc, ip=ip)) for i in range(4)]
+
+
+def _has_neg_zero(words):
+    """True if a bf16 lane of the four words is the sentinel. A v4 load is not single-copy atomic, thus
+    check all lanes."""
+    bad = None
+    for w in words:
+        lane_bad = ((w & 0xFFFF) == BF16_NEG_ZERO) | (((w >> 16) & 0xFFFF) == BF16_NEG_ZERO)
+        bad = lane_bad if bad is None else bad | lane_bad
+    return bad
 
 
 @dsl_user_op
@@ -1311,7 +1321,7 @@ class KdaDecodeT1:
                 first = _ld_relaxed_v4(addrs[i], False)
                 for j in cutlass.range_constexpr(4):
                     words[4 * i + j] = first[j]
-            bad = bad | ((words[4 * i] & 0xFFFF) == BF16_NEG_ZERO)
+            bad = bad | _has_neg_zero([words[4 * i + j] for j in range(4)])
         pending = cute.arch.vote_any_sync(bad)
         sleep_ns = cutlass.Int32(SPIN_NS_MIN)
         rounds = cutlass.Int32(0)
@@ -1330,7 +1340,7 @@ class KdaDecodeT1:
                 w = _ld_relaxed_v4(addrs[i], True)
                 for j in cutlass.range_constexpr(4):
                     words[4 * i + j] = w[j]
-                bad = bad | ((words[4 * i] & 0xFFFF) == BF16_NEG_ZERO)
+                bad = bad | _has_neg_zero([words[4 * i + j] for j in range(4)])
             pending = cute.arch.vote_any_sync(bad) & (waited == 0)
 
 
@@ -1700,10 +1710,6 @@ def kda_decode_t1(
     if fgs_stats is not None:
         raise ValueError("kda_decode_t1: fgs_stats is not supported")
     input_tma = fgs_consumer and fgs_input_check == "tma"
-    if input_tma and not hasattr(cute.arch, "mbarrier_v1_init"):
-        raise ValueError(
-            "kda_decode_t1: fgs_input_check='tma' needs CuTe DSL 4.9 (TMA report_valid)"
-        )
     if fgs_consumer and heads % 8:
         raise ValueError("kda_decode_t1: fgs_consumer needs a head count divisible by 8")
     max_spins = 0

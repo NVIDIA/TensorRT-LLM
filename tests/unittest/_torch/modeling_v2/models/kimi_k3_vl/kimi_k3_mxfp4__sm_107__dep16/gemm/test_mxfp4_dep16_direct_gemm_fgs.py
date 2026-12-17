@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """FGS builds of the direct (register-prefetch) BF16 GEMM at the Kimi K3 ``fi_direct`` decode rows on SM107.
 
-Ready inputs: every build equals FlashInfer's ``run_direct_dense`` bitwise (producer builds up to -0.0). Hazards: the
-activation starts as the -0.0 sentinel and a writer kernel on another stream publishes it block by block, late and
-out of order; the consumer must reload (counted) and still match bitwise. Live pair: a producer build writes a slot
-that a consumer build reads, PDL-chained on one stream.
+Producer builds equal FlashInfer's ``run_direct_dense`` bitwise up to -0.0. Hazards: the activation starts as the -0.0
+sentinel and a writer kernel on another stream publishes it block by block, late and out of order; the consumer must
+reload (counted) and still match bitwise. Live pair: a producer build writes a slot that a consumer build reads,
+PDL-chained on one stream. The op's ready-input results are in the ``K3Linear`` cell test.
 """
 
 import dataclasses
@@ -94,29 +94,6 @@ def run(x, w, tactic, flags, counter=None, buf=None, fill=float("nan")):
         buf[m] = float("nan")
     fgs.run_direct_dense_fgs(x, w.t(), buf[:m], True, tactic, retry_counter=counter, **flags)
     return buf
-
-
-@pytest.mark.parametrize("name", list(CASES))
-def test_default_build_matches_flashinfer(name: str) -> None:
-    x, w, tactic = inputs(name)
-    ref = flashinfer(x, w, tactic)
-    got = run(x, w, tactic, DEFAULT)
-    torch.cuda.synchronize()
-    f = ref.float()
-    assert bool(torch.isfinite(f).all()) and f.abs().max().item() > 0
-    assert torch.equal(bits(got[:-1]), bits(ref))
-    assert bool(torch.isnan(got[-1].float()).all())
-
-
-@pytest.mark.parametrize("name,variant", [(n, v) for n in CASES for v in CONSUMERS])
-def test_ready_consumer_matches_flashinfer(name: str, variant: str) -> None:
-    x, w, tactic = inputs(name, seed=1)
-    ref = flashinfer(x, w, tactic)
-    counter = torch.zeros(fgs.RETRY_COUNTER_SLOTS, dtype=torch.int32, device="cuda")
-    got = run(x, w, tactic, CONSUMERS[variant], counter)
-    torch.cuda.synchronize()
-    assert torch.equal(bits(got[:-1]), bits(ref)), f"{name}/{variant} differs from FlashInfer"
-    assert counter.tolist() == [0, 0]
 
 
 def _negative_zero_inputs(name: str):

@@ -63,8 +63,9 @@ Hardware (TMA ``report_valid``) forms of the software waits above, each behind i
     ``initialize_workspace``, ``fill_lse_sentinel(lse_pad=...)``), the split kernel runs ``fence.proxy.async.global``
     before its release fence, and warp 0 of the reduction CTA TMA-loads one box of ``LSE_TMA_SPLITS`` entries per head
     row with ``report_valid`` (fp32 -0.0), re-issues while invalid, then ``fence.proxy.async.global`` before the
-    CTA reads the partial O with generic loads. Entries past the request's split count are never armed (the
-    workspace is zeroed once), so their stale values never report invalid.
+    CTA reads the partial O with generic loads. The box also covers the entries past the request's split count
+    (up to ``split_kv``). The workspace is shared by all batch graphs, so these entries can hold a stale sentinel:
+    ``fill_lse_sentinel`` writes +0.0 into them.
   * ``fgs_q_pace="try"``: the Q retry warp waits with ``mbarrier.try_wait`` (hardware timeout) instead of
     ``mbarrier_wait_primary`` + ``nanosleep`` between re-issues.
   * ``fgs_store="tma"``: the reduction output tile (R rows x 512 bf16) is staged in smem and stored by TMA.
@@ -76,9 +77,9 @@ Framework contract (sentinel = -0.0; bf16 0x8000, fp32 0x80000000):
   * The current cache rows of every MLA layer hold the sentinel before the latent append writes them
     (``fill_current_rows_sentinel``).
   * "lse": the partial LSE entries read by the reduction (rows < H, splits < the request's split count) hold the
-    sentinel before the split kernel writes them (``fill_lse_sentinel``; bytes ``lse_flag_bytes``). The partial O
-    region is never reset. "all": the whole read set, O and LSE (``fill_partials_sentinel``;
-    ``partial_read_set_bytes``).
+    sentinel before the split kernel writes them (``fill_lse_sentinel``; bytes ``lse_flag_bytes``); with the TMA
+    check, the other entries of the box hold +0.0. The partial O region is never reset. "all": the whole read
+    set, O and LSE (``fill_partials_sentinel``; ``partial_read_set_bytes``).
   * The attention output (W_UV input) holds the sentinel before the split kernel / reduction write it.
   * No producer of these buffers emits -0.0.
 """
@@ -392,6 +393,14 @@ class KimiK3MlaDecodeFgs(BlackwellMultiHeadLatentAttentionForwardFP16):
             )
         if fgs_store == "tma" and not fgs_reduction:
             raise ValueError("fgs_store='tma' stores the reduction output: it needs fgs_reduction")
+        if fgs_store == "tma" and fgs_partials != "lse":
+            raise ValueError(
+                "fgs_store='tma' uses the rows reduction, which checks only the LSE: it needs 'lse'"
+            )
+        if self._fgs_lse_tma and fgs_store == "thread" and fgs_red_rows == 1:
+            raise ValueError(
+                "fgs_lse_check='tma' with fgs_store='thread' needs fgs_red_rows 2 or 4"
+            )
         self._fgs_split = fgs_consumer or fgs_producer or pdl_early
         self._fgs_red = fgs_reduction or pdl_early
         if self._fgs_split or self._fgs_red:
@@ -616,7 +625,7 @@ class KimiK3MlaDecodeFgs(BlackwellMultiHeadLatentAttentionForwardFP16):
 
     @staticmethod
     def lse_flag_bytes(num_heads: int, splits_per_request, lse_pad: int = 1) -> int:
-        """Bytes ``fill_lse_sentinel`` writes (the partial LSE entries the reduction reads)."""
+        """Bytes of the partial LSE entries ``fill_lse_sentinel`` arms with the sentinel (the planned splits)."""
         return sum(num_heads * s * 4 * lse_pad for s in splits_per_request if s > 1)
 
     @cute.jit
@@ -2256,9 +2265,14 @@ def _fill_lse_kernel(
     k_tiles = (cache_seqs[b] + kv_tile - 1) // kv_tile
     per_cta = cutlass.max((k_tiles + local - 1) // local, 1)
     local = (k_tiles + per_cta - 1) // per_cta
-    read = local > 0
+    read = cutlass.Boolean(True)
     if cutlass.const_expr(block_split_kvs is not None):
-        read = read & (local != 1)
+        read = local != 1
+    # The TMA check reads all box entries inside split_kv, also the unplanned ones. A stale word from a step with a
+    # different layout can be the sentinel, so the unplanned box entries get +0.0.
+    width = local
+    if cutlass.const_expr(lse_pad > 1):
+        width = cutlass.min(split_kv, cutlass.Int32(LSE_TMA_SPLITS))
     if read:
         lse_base = (
             ws_base
@@ -2271,14 +2285,17 @@ def _fill_lse_kernel(
             * 4
         )
         tile_base = cutlass.Int64(bs) * cutlass.Int64(rows) * cutlass.Int64(split_kv)
-        for idx in cutlass.range(tidx, heads * local, _FILL_LSE_THREADS):
-            row = idx // local
-            split = idx - row * local
+        for idx in cutlass.range(tidx, heads * width, _FILL_LSE_THREADS):
+            row = idx // width
+            split = idx - row * width
+            word = cutlass.Int32(F32_SENTINEL)
+            if split >= local:
+                word = cutlass.Int32(0)
             _st_global_b32(
                 lse_base
                 + (tile_base + cutlass.Int64(row) * cutlass.Int64(split_kv) + cutlass.Int64(split))
                 * (4 * lse_pad),
-                F32_SENTINEL,
+                word,
             )
 
 
@@ -2410,9 +2427,10 @@ def fill_lse_sentinel(
     rows: int = 128,
     lse_pad: int = 1,
 ):
-    """Sentinel-fill only the partial LSE entries the reduction will read (``fgs_partials="lse"``; one launch,
-    one CTA per request and q tile, graph-capturable). Same arguments as ``fill_partials_sentinel``; ``lse_pad``
-    is the kernel's ``lse_pad`` (words per LSE entry)."""
+    """Sentinel-fill the planned partial LSE entries the reduction will read (``fgs_partials="lse"``; one launch,
+    one CTA per request and q tile, graph-capturable). With ``lse_pad > 1`` (TMA check) the unplanned entries of
+    the TMA box (splits below ``min(split_kv, LSE_TMA_SPLITS)``) get +0.0. Same arguments as
+    ``fill_partials_sentinel``; ``lse_pad`` is the kernel's ``lse_pad`` (words per LSE entry)."""
     batch = int(cache_seqs.shape[0])
     key = ("lse", block_split_kvs is None, kv_tile, rows, lse_pad)
     args = [

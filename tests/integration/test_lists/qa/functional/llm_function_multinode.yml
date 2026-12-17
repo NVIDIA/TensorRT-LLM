@@ -106,11 +106,8 @@ tests:
     launch:
       nodes: 4
   # ModelingV2 Kimi K3 MXFP4: aggregated DEP16 on 16 Rubin GPUs over four trays (SM107), fine-grained sync on
-  # (the default) and off.
+  # (the default). The block unit tests compare fine-grained sync on and off.
   - case: accuracy/modeling_v2/kimi_k3_vl/kimi_k3_mxfp4__sm_107__dep16/test_accuracy.py::TestModelingV2KimiK3Mxfp4Sm107Dep16::test_gsm8k[fgs_on]
-    launch:
-      nodes: 4
-  - case: accuracy/modeling_v2/kimi_k3_vl/kimi_k3_mxfp4__sm_107__dep16/test_accuracy.py::TestModelingV2KimiK3Mxfp4Sm107Dep16::test_gsm8k[fgs_off]
     launch:
       nodes: 4
   # ModelingV2 DeepSeek-V4.1-Flash on 8 GB300 GPUs (SM103) over two trays: the rows post-merge leaves out (tep8

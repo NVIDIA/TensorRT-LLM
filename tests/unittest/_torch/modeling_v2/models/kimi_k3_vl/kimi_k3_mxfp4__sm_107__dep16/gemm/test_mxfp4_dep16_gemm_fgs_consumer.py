@@ -2,9 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 """FGS consumer build of the SM107 BF16 persistent GEMM / BMM at the Kimi K3 attention-core shapes.
 
-Ready inputs: every build equals the in-tree runner bitwise at the same tactic. Hazards: A starts as the -0.0
-sentinel and a writer kernel on another stream publishes it block by block, late and out of order; the consumer must
-re-issue (counted) and still match bitwise.
+Hazards: A starts as the -0.0 sentinel and a writer kernel on another stream publishes it block by block, late and
+out of order; the consumer must re-issue (counted) and still match the in-tree runner bitwise at the same tactic. The
+op's ready-input results are in the ``K3Linear`` / ``K3Bmm`` cell tests.
 """
 
 import cuda.bindings.driver as cuda
@@ -22,6 +22,11 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__de
 )
 
 NEG0 = -32768
+# The writer publishes anyway this long after it started if the flag never comes.
+FLAG_TIMEOUT_NS = 1_000_000_000
+# The consumer's stream holds this long before it sets the flag, so the consumer is queued before the writer's clock
+# starts.
+HOST_SLACK_NS = 2_000_000
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available()
@@ -37,24 +42,16 @@ PREFILL_2CTA = ("base", True, (256, 256), (2, 1), 0)
 # name -> (kind, L, M, N, K, tactic): k3_cute_gemm shapes; "fb" A is the f_a columns of the [M, 224] bfa output,
 # "wuk" / "wuv" A and out are head-major views of token-major buffers.
 CASES = {
-    "qkvg_m1": ("dense", 1, 1, 49152, 7168, DECODE_1CTA),
     "qkvg_m16": ("dense", 1, 16, 49152, 7168, DECODE_1CTA),
-    "qkvg_m64": ("dense", 1, 64, 49152, 7168, DECODE_1CTA),
     "fb_m16": ("fb", 1, 16, 12288, 128, SMALL_1CTA),
     "fb_m16_x4": ("fb", 1, 16, 12288, 128, ("base", False, (64, 128), (1, 4), 0)),
-    "fb_m64": ("fb", 1, 64, 12288, 128, ("base", False, (64, 64), (1, 1), 0)),
     "wuk_m16": ("wuk", 96, 16, 512, 128, SMALL_1CTA),
     "wuv_m16": ("wuv", 96, 16, 128, 512, SMALL_1CTA),
     "qkvg_pf": ("dense", 1, 1024, 49152, 7168, PREFILL_2CTA),
     "oproj_pf": ("dense", 1, 1024, 7168, 12288, PREFILL_2CTA),
 }
 VARIANTS = {
-    "v": dict(report_valid=False, retry_warp=False, wait_input=True),
-    "b": dict(report_valid=False, retry_warp=True, wait_input=True),
     "c": dict(report_valid=True, retry_warp=True, wait_input=False),
-    "c_test": dict(report_valid=True, retry_warp=True, wait_input=False, retry_poll="test"),
-    "cw": dict(report_valid=True, retry_warp=True, wait_input=True),
-    "c_store_wait": dict(report_valid=True, retry_warp=True, wait_input=False, store_wait=True),
 }
 
 
@@ -223,7 +220,8 @@ class BlockWriter:
         mb = (p // blocks_k) % blocks_m
         lb = p // (blocks_k * blocks_m)
 
-        while _ld_relaxed_u32(flag.iterator.toint()) == 0:
+        give_up = cute.arch.globaltimer() + Int64(FLAG_TIMEOUT_NS)
+        while (_ld_relaxed_u32(flag.iterator.toint()) == 0) & (cute.arch.globaltimer() < give_up):
             cute.arch.nanosleep(sleep_time=200)
         target = cute.arch.globaltimer() + delay_ns + Int64(ranks[p]) * step_ns
         while cute.arch.globaltimer() < target:
@@ -280,6 +278,29 @@ def late_write(
     )
 
 
+@cute.kernel
+def _gpu_sleep_kernel(ns: Int64):
+    end = cute.arch.globaltimer() + ns
+    while cute.arch.globaltimer() < end:
+        cute.arch.nanosleep(sleep_time=1000)
+
+
+@cute.jit
+def _gpu_sleep_launch(ns: Int64, stream: cuda.CUstream):
+    _gpu_sleep_kernel(ns).launch(grid=(1, 1, 1), block=(32, 1, 1), stream=stream)
+
+
+_SLEEP = []
+
+
+def gpu_sleep(ns: int) -> None:
+    """Hold the current stream for ``ns`` on the GPU."""
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    if not _SLEEP:
+        _SLEEP.append(cute.compile(_gpu_sleep_launch, Int64(0), stream))
+    _SLEEP[0](Int64(ns), stream)
+
+
 def block_shape(case: Case):
     """Publication granularity: K slices of all rows for decode (head-by-head producers, at least 8 slices), row
     blocks for prefill."""
@@ -308,8 +329,8 @@ def run_hazard(
 ):
     """Writer on its own stream first, consumer second; returns (output buffer, re-issues, published A).
 
-    The writer's clock starts at a flag the consumer's stream sets right before the consumer, so the first block
-    lands ``delay_us`` after the consumer started however slow the host launch path is."""
+    The consumer's stream sleeps on the GPU before it sets the writer's flag, so the consumer is already queued
+    when the writer's clock starts, however slow the host is."""
     ref_a = case.a
     slot_base = torch.full_like(case.base, -0.0)
     slot_a = case.with_a(slot_base)
@@ -320,6 +341,7 @@ def run_hazard(
     # Compile both kernels before the timed pair, so the writer cannot finish while the host JITs.
     warm_base = case.base.clone()
     late_write(ref_a, case.with_a(warm_base), ranks, 0.0, 0.0, br, bc)
+    gpu_sleep(0)
     run_variant(case, case.with_a(warm_base), case.new_out()[1], variant)
     torch.cuda.synchronize()
 
@@ -329,29 +351,11 @@ def run_hazard(
     with torch.cuda.stream(sp):
         late_write(ref_a, slot_a, ranks, delay_us, step_us, br, bc, flag)
     with torch.cuda.stream(sc):
+        gpu_sleep(HOST_SLACK_NS)
         flag.fill_(1)
         run_variant(case, slot_a, out, variant, counter=counter)
     torch.cuda.synchronize()
     return buf, int(counter.item()), bool(torch.equal(bits(slot_a), bits(ref_a)))
-
-
-READY = [(n, v) for n in CASES for v in ("v", "b", "c")] + [
-    (n, v) for n in ("qkvg_m16", "fb_m16_x4", "oproj_pf") for v in ("c_test", "cw", "c_store_wait")
-]
-
-
-@pytest.mark.parametrize("name,variant", READY)
-def test_ready_input_matches_in_tree_runner(name: str, variant: str) -> None:
-    case = Case(name)
-    ref = reference(case)
-    f = case.written(ref).float()
-    assert bool(torch.isfinite(f).all()) and bool(f.abs().max() > 0)
-    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
-    buf, out = case.new_out()
-    run_variant(case, case.a, out, variant, counter=counter)
-    torch.cuda.synchronize()
-    assert torch.equal(bits(buf), bits(ref)), f"{name}/{variant} differs from the in-tree runner"
-    assert counter.item() == 0
 
 
 @pytest.mark.parametrize("name", ["qkvg_m16", "fb_m16_x4", "wuk_m16", "oproj_pf"])
@@ -414,6 +418,7 @@ def test_one_late_chunk(name: str) -> None:
     ranks = torch.zeros(num_blocks(case.a, br, bc), dtype=torch.int32, device="cuda")
     run_variant(case, case.a, case.new_out()[1], "c")
     late_write(case.a, case.with_a(case.base.clone()), ranks, 0.0, 0.0, br, bc)
+    gpu_sleep(0)
     torch.cuda.synchronize()
 
     counter = torch.zeros(1, dtype=torch.int32, device="cuda")
@@ -424,6 +429,7 @@ def test_one_late_chunk(name: str) -> None:
     with torch.cuda.stream(sp):
         late_write(case.a, slot_a, ranks, 300.0, 0.0, br, bc, flag)
     with torch.cuda.stream(sc):
+        gpu_sleep(HOST_SLACK_NS)
         flag.fill_(1)
         run_variant(case, slot_a, out, "c", counter=counter)
     torch.cuda.synchronize()

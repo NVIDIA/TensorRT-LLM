@@ -14,6 +14,7 @@ import torch
 pytest.importorskip("cutlass")
 
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.kernels.kda.fused_decode import (  # noqa: E501, E402
+    kda_decode_t1,
     pack_conv_weight,
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.ops.kda.kda_decode import (  # noqa: E501, E402
@@ -109,32 +110,8 @@ class _Step:
 
 
 def _build_kwargs(spec: dict) -> dict:
-    """The FGS arguments the KDA layer passes for the cell's build (``modeling._core_sync_kwargs`` and
-    ``_core_kwargs``)."""
-    build = spec["build"]
-    if build == "default":
-        return {}
-    kwargs = dict(fgs_producer=True, fgs_tma_store=spec["tma_store"])
-    if build in ("chain", "persistent"):
-        kwargs.update(fgs_consumer=True, fgs_input_check=spec["input_check"])
-    if build == "persistent":
-        sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-        split, span = 3, H // 3
-        order = [
-            h
-            for part in (range(70), range(70, H))
-            for h in sorted(part, key=lambda h: (h % span, h // span))
-        ]
-        kwargs.update(
-            fgs_head_group=split,
-            fgs_head_order=torch.tensor(order, dtype=torch.int32, device="cuda"),
-            fgs_smem_carveout=100,
-            fgs_persistent=True,
-            fgs_ctas=4 * sms,
-            fgs_prefetch_next=True,
-            fgs_late_gate=True,
-        )
-    return kwargs
+    """The FGS roles the KDA layer passes for the cell; the op picks the build from them and the rows."""
+    return {f"fgs_{role}": True for role in ("producer", "consumer") if spec.get(role)}
 
 
 def _run(step: _Step, op=kda_decode, **kwargs):
@@ -186,12 +163,13 @@ def test_certified_cells(cell) -> None:
 @torch.no_grad()
 def test_fgs_consumer_reads_inputs_that_land_while_it_runs(input_check: str) -> None:
     """qkvg, g and bfa start as -0.0 and another stream writes them after a delay; one row (96 CTAs) leaves SMs free
-    for the writer. Whether the consumer saw a sentinel depends on scheduling, so only the result is checked."""
+    for the writer. The op uses the software check only at 32 rows and more, so the test launches the kernel with each
+    check. Whether the consumer saw a sentinel depends on scheduling, so only the result is checked."""
     step = _Step(dict(rows=1), seed=3)
     ref, conv_ref, state_ref = _run(step)
     final = (step.qkvg.clone(), step.g.clone(), step.bfa.clone())
     kwargs = dict(fgs_consumer=True, fgs_input_check=input_check)
-    _run(step, **kwargs)
+    _run(step, kda_decode_t1, **kwargs)
     for buf in (step.qkvg, step.g, step.bfa):
         buf.fill_(-0.0)
     writer = torch.cuda.Stream()
@@ -200,7 +178,7 @@ def test_fgs_consumer_reads_inputs_that_land_while_it_runs(input_check: str) -> 
         for buf, value in zip((step.g, step.bfa, step.qkvg), (final[1], final[2], final[0])):
             torch.cuda._sleep(100_000)
             buf.copy_(value)
-    out, conv, state = _run(step, **kwargs)
+    out, conv, state = _run(step, kda_decode_t1, **kwargs)
     torch.cuda.synchronize()
     assert torch.equal(out, ref)
     assert torch.equal(state, state_ref) and torch.equal(conv, conv_ref)
@@ -208,7 +186,8 @@ def test_fgs_consumer_reads_inputs_that_land_while_it_runs(input_check: str) -> 
 
 @torch.no_grad()
 def test_fgs_producer_stores_no_negative_zero() -> None:
-    """Zero state and v with q < 0 make o = -0.0, which the default build stores; the producer stores +0.0."""
+    """Zero state and v with q < 0 make o = -0.0, which the default build stores; the producer stores +0.0 with each
+    store form, launched on the kernel at 4 rows."""
     step = _Step(dict(rows=4), seed=9)
     step.conv.zero_()
     step.state.zero_()
@@ -218,6 +197,6 @@ def test_fgs_producer_stores_no_negative_zero() -> None:
     ref, _, _ = _run(step)
     assert (ref.view(torch.int16) == NEG_ZERO).any()
     for tma_store in (True, False):
-        out, _, _ = _run(step, fgs_producer=True, fgs_tma_store=tma_store)
+        out, _, _ = _run(step, kda_decode_t1, fgs_producer=True, fgs_tma_store=tma_store)
         assert torch.equal(out, ref)
         assert not (out.view(torch.int16) == NEG_ZERO).any()

@@ -19,7 +19,7 @@ A step whose busiest rank has at most ``MAX_TOKENS_PER_RANK`` tokens runs the de
   until the combine launches; the CuTe DSL gate/up and down GEMMs up to ``SHARED_MAX_ROWS`` rows
   (``ops/moe/k3_shared_expert``), cuBLAS and the SiTU kernel above;
 * tail: the latent up projection with the shared output added in its epilogue (``ops/moe/k3_latent_up``); up to
-  ``TAIL_FGS_MAX_ROWS`` rows its weight stages load before the combine finishes.
+  the op's ``SPLITK_ROWS`` rows its weight stages load before the combine finishes.
 
 Fine-grained sync (``fgs.on``; the edge windows are ``fgs``'s):
 
@@ -91,8 +91,6 @@ SF_VEC = 32
 MAX_TOKENS_PER_RANK = 128
 #: Rows per rank the fc1_fc2 and recv_norm edges can serve.
 FGS_MAX_ROWS = 128
-#: Rows up to which the latent up projection runs as the fused-tail split-K GEMM.
-TAIL_FGS_MAX_ROWS = 32
 #: Rows up to which the fused router runs; the FP32 gate GEMM and noaux_tc above.
 ROUTER_MAX_ROWS = 64
 #: Rows of a mix slot (the mix_latent window ends here).
@@ -577,7 +575,11 @@ class K3MoE(nn.Module):
                     TOP_K,
                     gate.routed_scaling_factor,
                 )
-                route_ids = route_ids.to(torch.int32)
+                # The dispatch payload widths must match on every rank: the fused router's ranks send BF16 weights.
+                route_ids, route_weights = (
+                    route_ids.to(torch.int32),
+                    route_weights.to(torch.bfloat16),
+                )
             if multi_stream:
                 self.shared_gate_event.record()
             recv_x, recv_sf, recv_ids, recv_w = k3_cute_dispatch(
@@ -648,10 +650,6 @@ class K3MoE(nn.Module):
             disable_on_compile=True,
         )
         out = torch.empty_like(shared_out)
-        if m <= TAIL_FGS_MAX_ROWS:
-            return k3_moe_latent_up(
-                routed_out, self.routed_expert_up_proj.weight, out, shared_out, True
-            )
         return k3_moe_latent_up(routed_out, self.routed_expert_up_proj.weight, out, shared_out)
 
     def _forward_prefill(self, x: torch.Tensor, counts: List[int]) -> torch.Tensor:

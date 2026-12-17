@@ -29,8 +29,8 @@ import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cute.typing import Float32, Int32
 
+from ....kernels.k3r_mla_ctx import k3_context_fmha_helpers as fmha_utils
 from .context_fmha.fmha import BlackwellFusedMultiHeadAttentionForward
-from .context_fmha.helpers import fmha_helpers as fmha_utils
 
 BlackwellFusedMultiHeadAttentionForward.kernel.set_name_prefix(
     BlackwellFusedMultiHeadAttentionForward.__name__,

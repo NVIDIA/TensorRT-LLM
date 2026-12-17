@@ -107,7 +107,7 @@ def _moe(rank: int, x: torch.Tensor, ids: torch.Tensor, w: torch.Tensor) -> torc
 
 
 def _bits(t: torch.Tensor) -> torch.Tensor:
-    return t.contiguous().view(torch.uint8).reshape(t.shape[0], -1)
+    return t.contiguous().view(torch.uint8).flatten(1)
 
 
 def _rows_bytes(tensors) -> torch.Tensor:
@@ -306,11 +306,14 @@ def _run(executor, fn) -> None:
         assert not r["fails"], r
 
 
+# A rank stuck in a sync kernel hangs the MPI pool; the thread method ends the session with a failure.
+@pytest.mark.timeout(600, method="thread")
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
 def test_cute_exchange_cells(mpi_pool_executor) -> None:
     _run(mpi_pool_executor, _rank_cute)
 
 
+@pytest.mark.timeout(600, method="thread")
 @pytest.mark.parametrize("mpi_pool_executor", [WORLD], indirect=True)
 def test_one_sided_exchange_cells(mpi_pool_executor) -> None:
     _run(mpi_pool_executor, _rank_one_sided)

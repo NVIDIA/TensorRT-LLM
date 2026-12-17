@@ -258,6 +258,7 @@ _DECLINES = {
     "KDA heads": (_kda(head_dim=64), _llm_args(), "KDA layer"),
     "KDA gate bound": (_kda(gate_lower_bound=None), _llm_args(), "gate_lower_bound"),
     "layer kinds": (_without_layer_kind("kda_layers", 1), _llm_args(), "exactly one of"),
+    "no layer kinds": (_text(linear_attn_config=None), _llm_args(), "no linear_attn_config"),
     "output gate": (_text(mla_use_output_gate=False), _llm_args(), "output gate"),
     "SiTU betas": (_text(activation_situ_linear_beta=None), _llm_args(), "SiTU"),
     "routing": (_text(moe_router_activation_func="softmax"), _llm_args(), "sigmoid"),
@@ -309,6 +310,28 @@ _DECLINES = {
         ),
         "load_balancer",
     ),
+    "unfused finalize": (
+        _model_config(),
+        _llm_args(
+            moe_config=SimpleNamespace(
+                backend="AUTO",
+                model_fields_set=set(),
+                load_balancer=None,
+                disable_finalize_fusion=True,
+            )
+        ),
+        "disable_finalize_fusion",
+    ),
+    "deterministic MoE": (
+        _model_config(moe_disable_finalize_fusion=True),
+        _llm_args(),
+        "disable_finalize_fusion",
+    ),
+    "locality domains": (
+        _model_config(),
+        _llm_args(enable_locality_domains=True),
+        "enable_locality_domains",
+    ),
     "routed experts recorded": (
         _model_config(),
         _llm_args(enable_return_routed_experts=True),
@@ -319,6 +342,11 @@ _DECLINES = {
     "KV cache manager V1": (_model_config(), _kv(use_kv_cache_manager_v2=False), "V2"),
     "KV pool rebalance": (_model_config(), _kv(enable_kv_pool_rebalance=True), "rebalance"),
     "page size": (_model_config(), _kv(tokens_per_block=32), "64-token pages"),
+    "cold-page window": (
+        _model_config(),
+        _llm_args(kv_cache_compression_config=SimpleNamespace(mixed_precision_high_window=(4, 4))),
+        "mixed_precision_first_n/last_n",
+    ),
     "FP16 KDA state": (_model_config(), _kv(mamba_ssm_cache_dtype="float16"), "FP32"),
     "chunked prefill": (_model_config(), _llm_args(enable_chunked_prefill=True), "cached prefix"),
     "C++ transceiver": (_model_config(), _transceiver("NIXL", "CPP"), "Python NIXL"),

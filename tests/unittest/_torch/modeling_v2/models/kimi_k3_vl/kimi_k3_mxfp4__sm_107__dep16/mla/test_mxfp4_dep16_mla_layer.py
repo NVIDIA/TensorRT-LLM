@@ -215,7 +215,7 @@ def test_layer_against_reference(ctx_lens, gen_cached) -> None:
 def fgs_on(monkeypatch):
     for name in ("_edge_windows", "_owned", "MIN_ROWS", "MAX_ROWS", "MLA_MIN_ROWS", "MLA_MAX_ROWS"):
         monkeypatch.setattr(fgs, name, getattr(fgs, name))
-    for name in ("_declared", "_rows", "_declared_windows", "_counter_words", "_device_workspaces"):
+    for name in ("_declared", "_rows", "_declared_windows", "_device_workspaces"):
         monkeypatch.setattr(fgs, name, {})
     fgs.install(True)
     yield
@@ -228,7 +228,8 @@ def test_chain_matches_stock_path(fgs_on, rows) -> None:
     try:
         gen = torch.Generator(device="cuda").manual_seed(rows)
         layer = _layer(11)
-        cached = [200 + 37 * i for i in range(rows)]
+        # The cached rows plus the step's row must fit in MAX_SEQ.
+        cached = [200 + (37 * i) % (MAX_SEQ - 224) for i in range(rows)]
         for i, n in enumerate(cached):
             env.fill(i, n, gen)
         md = env.metadata((), cached)

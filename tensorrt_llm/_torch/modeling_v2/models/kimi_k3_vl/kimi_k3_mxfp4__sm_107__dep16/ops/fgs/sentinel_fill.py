@@ -8,11 +8,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ...kernels.fgs.sentinel_fill import (
-    sentinel_fill_,
-    sentinel_fill_bounded_,
-    sentinel_fill_spans_,
-)
+from ...kernels.fgs.sentinel_fill import sentinel_fill_, sentinel_fill_spans_
 
 # Sentinel words of the edge dtypes: bf16 -0.0 pairs, fp32 -0.0, int32 zero, E4M3 -0.0 bytes, UE8M0 NaN bytes.
 BF16_WORD = -0x7FFF8000
@@ -196,84 +192,5 @@ class SentinelFillSpans(OpWrapper):
             )
 
 
-class SentinelFillBounded(OpWrapper):
-    """Fill the used rows of ``bounds.numel()`` equally spaced slots with the repeated 32-bit ``word``; in place.
-
-    Slot ``s`` starts ``s * slot_bytes`` into the contiguous, 16-byte-aligned ``region`` and is filled for its first
-    ``min(bounds[s] * row_bytes, cap_bytes)`` bytes; ``bounds`` (int32, on the device) is read when the fill runs.
-    The byte counts must be multiples of 16.
-    """
-
-    ARCHS = frozenset({Arch.SM_107})
-    CELLS: tuple[Cell, ...] = (
-        Cell(
-            why="bf16 mix slots [64, 7168], bounds 1..64 rows used",
-            spec=dict(
-                slots=4,
-                rows=64,
-                width=7168,
-                dtype=torch.bfloat16,
-                word=BF16_WORD,
-                bounds=(1, 17, 64, 33),
-            ),
-        ),
-        Cell(
-            why="bounds above the slot rows are capped at the slot",
-            spec=dict(
-                slots=2, rows=8, width=7168, dtype=torch.bfloat16, word=BF16_WORD, bounds=(100, 0)
-            ),
-        ),
-        Cell(
-            why="E4M3 activation slots [128, 3072] with 61 slots: grid shared by many slots",
-            spec=dict(
-                slots=61,
-                rows=128,
-                width=3072,
-                dtype=torch.float8_e4m3fn,
-                word=E4M3_WORD,
-                bounds=tuple((7 * s) % 129 for s in range(61)),
-            ),
-        ),
-    )
-    note = """
-    One launch per 4 GiB of slots; at most BOUNDED_CTAS CTAs share the slots of
-    a launch. Compile (compile_sentinel_fill_bounded) before graph capture.
-    Bytes past each slot's bound, and the slot padding, are not written.
-    """
-
-    def __call__(
-        self,
-        region: torch.Tensor,
-        bounds: torch.Tensor,
-        slot_bytes: int,
-        cap_bytes: int,
-        row_bytes: int,
-        word: int,
-        max_ctas: int = 1 << 30,
-        threads: int = 256,
-    ) -> None:
-        sentinel_fill_bounded_(
-            region, bounds, slot_bytes, cap_bytes, row_bytes, word, max_ctas, threads
-        )
-
-    def reference(
-        self,
-        region: torch.Tensor,
-        bounds: torch.Tensor,
-        slot_bytes: int,
-        cap_bytes: int,
-        row_bytes: int,
-        word: int,
-        max_ctas: int = 1 << 30,
-        threads: int = 256,
-    ) -> None:
-        """Byte copy of the word over each slot's used rows; ``max_ctas`` and ``threads`` are ignored."""
-        flat = region.reshape(-1).view(torch.uint8)
-        for s, bound in enumerate(bounds.tolist()):
-            used = min(max(bound, 0) * row_bytes, cap_bytes)
-            _fill_reference(flat[s * slot_bytes : s * slot_bytes + used], word)
-
-
 sentinel_fill = SentinelFill()
 sentinel_fill_spans = SentinelFillSpans()
-sentinel_fill_bounded = SentinelFillBounded()

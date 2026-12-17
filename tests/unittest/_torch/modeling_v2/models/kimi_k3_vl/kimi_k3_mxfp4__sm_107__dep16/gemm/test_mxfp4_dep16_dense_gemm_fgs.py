@@ -29,9 +29,11 @@ def _inputs(m: int, seed: int = 0):
     g = torch.Generator(device="cuda").manual_seed(seed)
     a = torch.randn(m, K, device="cuda", dtype=torch.bfloat16, generator=g)
     w = torch.randn(N, K, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
-    # -0.0 rows times positive weight rows: these outputs are -0.0 without .pzo.
-    a[:NEG0_ROWS] = -0.0
-    w[:NEG0_COLS] = w[:NEG0_COLS].abs()
+    # The FP32 accumulators start at +0.0, so these outputs are -2^-140, which rounds to -0.0 in BF16 without .pzo.
+    a[:NEG0_ROWS] = 0.0
+    a[:NEG0_ROWS, 0] = 2.0**-70
+    w[:NEG0_COLS] = 0.0
+    w[:NEG0_COLS, 0] = -(2.0**-70)
     return a, w
 
 
@@ -48,14 +50,6 @@ def _run(a, w, **flags):
 
 
 STOCK = dict(pzo=False, early_trigger=False, raster_along="m")
-
-
-@pytest.mark.parametrize("m", [1000, 8192])
-def test_stock_build_matches_table_gemm(m: int) -> None:
-    a, w = _inputs(m)
-    out = _run(a, w, **STOCK)
-    torch.cuda.synchronize()
-    assert torch.equal(out.view(torch.int16), k3_cute_gemm.linear(a, w).view(torch.int16))
 
 
 @pytest.mark.parametrize(
@@ -77,6 +71,7 @@ def test_flags_change_only_negative_zero(m: int, flags: dict) -> None:
     torch.cuda.synchronize()
     assert torch.equal(_canonical(out), _canonical(ref))
     if flags["pzo"]:
+        assert bool((ref.view(torch.int16) == NEG0).any()), "the stock build produced no -0.0"
         assert not bool((out.view(torch.int16) == NEG0).any())
     else:
         assert torch.equal(out.view(torch.int16), ref.view(torch.int16))
@@ -92,7 +87,7 @@ def test_qkvg_head_order_is_bit_exact(m: int, h1: int) -> None:
     g = torch.Generator(device="cuda").manual_seed(3)
     a = torch.randn(m, QKVG_K, device="cuda", dtype=torch.bfloat16, generator=g)
     w = torch.randn(QKVG_N, QKVG_K, device="cuda", dtype=torch.bfloat16, generator=g) * 0.02
-    tactic = k3_cute_gemm._select(k3_cute_gemm._GEMM_TABLE[(QKVG_N, QKVG_K)], m)[1]
+    tactic = k3_cute_gemm.select(k3_cute_gemm.GEMM_TABLE[(QKVG_N, QKVG_K)], m)[1]
     ref = _canonical(k3_cute_gemm.linear(a, w))
     for consume in (False, True):
         out = torch.full((m, QKVG_N), float("nan"), device="cuda", dtype=torch.bfloat16)

@@ -5,6 +5,7 @@ snapshot and add sites, both norm roundings, the FGS builds the decoder layer ru
 The fused add must equal the ATen BF16 add bit for bit, and every FGS build must give the default build's bits. A
 second test feeds an FGS consumer an attention output that lands while it runs."""
 
+import functools
 import zlib
 
 import pytest
@@ -12,6 +13,16 @@ import torch
 
 pytest.importorskip("cutlass")
 
+import cuda.bindings.driver as cuda  # noqa: E402
+import cutlass.cute as cute  # noqa: E402
+from cutlass import Int32, Int64  # noqa: E402
+from cutlass._mlir.dialects import llvm  # noqa: E402
+from cutlass.cute.runtime import from_dlpack  # noqa: E402
+from cutlass.cutlass_dsl import T, dsl_user_op  # noqa: E402
+
+from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.kernels.norm.attn_res_mix import (  # noqa: E501, E402
+    default_config,
+)
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.ops.norm.attn_res_mix import (  # noqa: E501, E402
     HIDDEN,
     attn_res_mix,
@@ -26,6 +37,8 @@ NEG_ZERO = -0x8000
 PREV_SLOT_ROWS = 64
 # Rows word of the previous slot when the mix re-arms from it (its own rows when it re-arms "rows").
 PREV_SLOT_WORD = 40
+# The writer publishes anyway this long after it started if the consumer counts no re-read.
+REREAD_TIMEOUT_NS = 1_000_000_000
 
 
 def _driven_here() -> bool:
@@ -67,7 +80,6 @@ def _kwargs(spec: dict, x: dict) -> dict:
     kwargs = dict(
         out_norm_weight=x["out_w"],
         out_norm_eps=EPS,
-        norm_mode=spec["norm_mode"],
         addend=x["addend"] if spec["add"] else None,
     )
     if build == "default":
@@ -109,6 +121,53 @@ def _outputs(result) -> tuple:
     return result if isinstance(result, tuple) else (result,)
 
 
+@dsl_user_op
+def _ld_relaxed_u32(addr: Int64, *, loc=None, ip=None):
+    return Int32(
+        llvm.inline_asm(
+            T.i32(),
+            [addr.ir_value(loc=loc, ip=ip)],
+            "ld.relaxed.gpu.global.u32 $0, [$1];",
+            "=r,l",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+        )
+    )
+
+
+@cute.kernel
+def _reread_gate_kernel(counters: cute.Tensor, timed_out: cute.Tensor):
+    rereads = (counters.iterator + 1).toint()
+    give_up = cute.arch.globaltimer() + Int64(REREAD_TIMEOUT_NS)
+    while (_ld_relaxed_u32(rereads) == 0) & (cute.arch.globaltimer() < give_up):
+        cute.arch.nanosleep(sleep_time=500)
+    if _ld_relaxed_u32(rereads) == 0:
+        timed_out[0] = Int32(1)
+
+
+@cute.jit
+def _reread_gate(counters: cute.Tensor, timed_out: cute.Tensor, stream: cuda.CUstream):
+    _reread_gate_kernel(counters, timed_out).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+
+
+@functools.cache
+def _reread_gate_compiled():
+    """The gate, compiled once. It must outlive every launch: CuTe DSL unloads the library of a released compiled
+    function, and the unload waits for a running gate."""
+    counters = torch.zeros(4, dtype=torch.int32, device="cuda")
+    timed_out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    args = [from_dlpack(t, assumed_align=4) for t in (counters, timed_out)]
+    return cute.compile(_reread_gate, *args, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+
+
+def _wait_for_reread(counters: torch.Tensor, timed_out: torch.Tensor) -> None:
+    """Hold the current stream until the FGS consumer counts a re-read round in ``counters[1]``. After
+    ``REREAD_TIMEOUT_NS`` the stream continues and ``timed_out[0]`` becomes 1."""
+    args = [from_dlpack(t, assumed_align=4) for t in (counters, timed_out)]
+    _reread_gate_compiled()(*args, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
+
+
 @pytest.mark.parametrize("cell", attn_res_mix.CELLS, ids=[c.why for c in attn_res_mix.CELLS])
 @torch.no_grad()
 def test_certified_cells(cell) -> None:
@@ -138,7 +197,6 @@ def test_certified_cells(cell) -> None:
                 *args,
                 out_norm_weight=x["out_w"],
                 out_norm_eps=EPS,
-                norm_mode=spec["norm_mode"],
                 addend=kwargs["addend"],
             )
         )
@@ -149,17 +207,45 @@ def test_certified_cells(cell) -> None:
             assert not (t.view(torch.int16) == NEG_ZERO).any()
 
 
+@torch.no_grad()
+def test_fgs_producer_stores_positive_zero_for_negative_zero() -> None:
+    """-0.0 prefix and addend and a zero output norm weight make the default build store -0.0 in both outputs; the
+    producer build must store +0.0 there."""
+    tokens, candidates = 8, 5
+    prefix = torch.full((tokens, HIDDEN), -0.0, dtype=torch.bfloat16, device="cuda")
+    bank = torch.full((candidates - 1, tokens, HIDDEN), -1.0, dtype=torch.bfloat16, device="cuda")
+    zeros = torch.zeros(HIDDEN, dtype=torch.bfloat16, device="cuda")
+    ones = torch.ones(HIDDEN, dtype=torch.bfloat16, device="cuda")
+    args = (prefix, bank, zeros, ones, EPS)
+    kwargs = dict(out_norm_weight=zeros, out_norm_eps=EPS, addend=prefix.clone())
+    plain = _outputs(attn_res_mix(*args, **kwargs))
+    prod = _outputs(
+        attn_res_mix(
+            *args,
+            out=torch.empty_like(prefix),
+            updated=torch.empty_like(prefix),
+            fgs_producer=True,
+            **kwargs,
+        )
+    )
+    for a, b in zip(plain, prod):
+        assert bool((a.view(torch.int16) == NEG_ZERO).any()), "the default build stored no -0.0"
+        canon = a.view(torch.int16).clone()
+        canon[canon == NEG_ZERO] = 0
+        assert torch.equal(b.view(torch.int16), canon)
+
+
 @pytest.mark.parametrize("add", [True, False], ids=["add_norm", "snapshot_norm"])
 @pytest.mark.parametrize("tokens", [16, 1024], ids=["register", "pipe"])
 @torch.no_grad()
 def test_fgs_consumer_reads_an_attention_output_that_lands_while_it_runs(tokens: int, add: bool):
-    """The attention output starts as -0.0 and another stream writes it after a delay. Whether the consumer saw a
-    sentinel depends on scheduling, so only the result is checked."""
+    """The attention output starts as -0.0 and another stream writes it late, so the consumer must re-read a sentinel.
+    The ready-input call is the control."""
     x = _inputs(tokens, 3, seed=4)
     attn = x["addend"] if add else x["prefix"]
-    kwargs = dict(out_norm_weight=x["out_w"], out_norm_eps=EPS, norm_mode="flashinfer")
+    kwargs = dict(out_norm_weight=x["out_w"], out_norm_eps=EPS)
 
-    def call(attn_in):
+    def call(attn_in, counters):
         prefix = x["prefix"] if add else attn_in
         return _outputs(
             attn_res_mix(
@@ -172,19 +258,45 @@ def test_fgs_consumer_reads_an_attention_output_that_lands_while_it_runs(tokens:
                 out=torch.empty_like(prefix),
                 updated=torch.empty_like(prefix) if add else None,
                 fgs_consumer=True,
-                fgs_counters=torch.zeros(4, dtype=torch.int32, device="cuda"),
+                fgs_counters=counters,
                 **kwargs,
             )
         )
 
-    ref = call(attn)
+    ref = call(attn, torch.zeros(4, dtype=torch.int32, device="cuda"))
     late = torch.full_like(attn, -0.0)
+    counters = torch.zeros(4, dtype=torch.int32, device="cuda")
+    timed_out = torch.zeros(1, dtype=torch.int32, device="cuda")
     writer = torch.cuda.Stream()
     writer.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(writer):
-        torch.cuda._sleep(100_000)
+        if default_config(tokens)[0] == "pipe":
+            _wait_for_reread(counters, timed_out)
+        else:
+            # The register kernel counts re-reads only after the row is valid, so the writer waits a fixed GPU time.
+            torch.cuda._sleep(10_000_000)
         late.copy_(attn)
-    got = call(late)
+    got = call(late, counters)
     torch.cuda.synchronize()
+    assert timed_out.item() == 0, "the consumer counted no re-read before the writer's timeout"
+    assert counters[1].item() > 0, "the consumer read no sentinel"
     for a, b in zip(got, ref):
         assert torch.equal(a, b)
+
+
+def test_fgs_consumer_rejects_an_output_that_overlaps_the_input() -> None:
+    buf = torch.empty(4, HIDDEN, dtype=torch.bfloat16)
+    w = torch.ones(HIDDEN, dtype=torch.bfloat16)
+    args = (torch.empty(2, HIDDEN, dtype=torch.bfloat16), torch.empty(1, 2, HIDDEN), w, w, EPS)
+    kwargs = dict(out_norm_weight=w, out_norm_eps=EPS, fgs_consumer=True)
+    with pytest.raises(AssertionError, match="overlaps"):
+        attn_res_mix.is_valid(*args, addend=buf[:2], out=buf[1:3], **kwargs)
+    with pytest.raises(AssertionError, match="overlaps"):
+        attn_res_mix.is_valid(
+            *args,
+            addend=buf[1:3],
+            out=torch.empty(2, HIDDEN, dtype=torch.bfloat16),
+            updated=buf[:2],
+            **kwargs,
+        )
+    attn_res_mix.is_valid(*args, addend=buf[:2], out=buf[2:4], **kwargs)

@@ -3,8 +3,8 @@
 """Fine-grained sync (FGS) of the Kimi K3 decode layers: sentinel-armed edge slots and the edge table.
 
 Edge table. :func:`install` runs once, at model construction, before the layers declare their edges. With FGS on,
-every edge of ``DEFAULT_EDGES`` runs at the rows of its windows; an edge the table does not list (``kda.attn_o``) is
-off. With FGS off no edge runs and the layers run the same kernels without slots. Edge names: the KDA chain edges
+every edge of ``DEFAULT_EDGES`` runs at the rows of its windows; an edge the table does not list is off. With
+FGS off no edge runs and the layers run the same kernels without slots. Edge names: the KDA chain edges
 (``KDA_EDGES``); ``mla.chain`` for every mla.* slot of the decode MLA chain except ``mla.attn_o``, the chain's
 o_proj -> pre-MoE mix edge, which runs only at its own rows; ``moe.<edge>`` for the MoE edges, where
 ``moe.recv_norm`` also selects the combine inbox at its rows.
@@ -17,7 +17,7 @@ slot acquired with ``readers=n`` is released by the n-th consuming launch (:func
 
 Slot lifecycle. A producer writes into a slot of an :class:`EdgeWorkspace` that holds the exact sentinel (``-0.0``,
 i.e. ``0x8000`` per BF16/FP16 lane, ``0x80000000`` per FP32 lane and ``0x80`` per E4M3 byte; ``0xFF``, the NaN
-encoding, per UE8M0 scale byte held as uint8; zero per int32 counter word), and the consumer kernel retries tiles
+encoding, per UE8M0 scale byte held as uint8; zero per int32 word), and the consumer kernel retries tiles
 that still hold it. Kernels never write the sentinel; :class:`EdgeWorkspaces` owns the slot lifecycle:
 
 1. Registering a workspace allocates every slot once (never a caching-allocator temporary of the forward) and fills
@@ -40,9 +40,8 @@ that still hold it. Kernels never write the sentinel; :class:`EdgeWorkspaces` ow
 
 Leases of one workspace in a scope must share a row count: slot ``s`` of ``rows`` rows starts at ``s * rows`` rows,
 so the dirty slots of a step form one contiguous span. A reset covers only the rows the lease handed out, so a
-producer must write inside its lease. A ``bounded`` workspace narrows that further on the device: its leases carry a
-one-word ``bound`` that a kernel of the use sets to the rows it used, and the reset covers only that many rows.
-Committed KV history, recurrent and convolution state are not edge workspaces and are never reset here.
+producer must write inside its lease. Committed KV history, recurrent and convolution state are not edge workspaces
+and are never reset here.
 
 Model scope. Layers :func:`declare` their edges at construction, once per layer. The model forward runs under
 :func:`model_scope`, which registers the declared edges on first use (outside a CUDA graph capture) and brackets the
@@ -54,7 +53,6 @@ capture.
 
 from __future__ import annotations
 
-import functools
 import threading
 from contextlib import contextmanager
 from enum import Enum
@@ -64,10 +62,10 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from .kernels.fgs.sentinel_fill import compile_sentinel_fill_bounded, compile_sentinel_fill_spans
-from .ops.fgs.sentinel_fill import sentinel_fill, sentinel_fill_bounded, sentinel_fill_spans
+from .kernels.fgs.sentinel_fill import compile_sentinel_fill_spans
+from .ops.fgs.sentinel_fill import sentinel_fill, sentinel_fill_spans
 
-KDA_EDGES = ("kda.x_norm", "kda.qkvg", "kda.bfa", "kda.g", "kda.core_o", "kda.attn_o")
+KDA_EDGES = ("kda.x_norm", "kda.qkvg", "kda.bfa", "kda.g", "kda.core_o")
 MLA_CHAIN = "mla.chain"
 MLA_ATTN_O = "mla.attn_o"
 MOE_EDGES = ("moe.recv_norm", "moe.fc1_fc2", "moe.mix_latent")
@@ -92,9 +90,6 @@ MAX_ROWS = 64
 #: MLA chain row window: the ``mla.chain`` window (empty when FGS is off).
 MLA_MIN_ROWS = 1 << 30
 MLA_MAX_ROWS = 0
-#: Row window of the o_proj-input edges (``kda.core_o``, ``mla.gated``) used outside a chain.
-LAMPORT_MIN_ROWS = 16
-LAMPORT_MAX_ROWS = 16
 
 # Edge -> row windows of the installed table; empty when FGS is off.
 _edge_windows: Dict[str, Tuple[Tuple[int, int], ...]] = {}
@@ -105,8 +100,6 @@ _declared: Dict[str, Tuple[int, Set[int]]] = {}
 _rows: Dict[str, int] = {}
 # Edge name -> (min, max) rows its declaring modules acquire it for.
 _declared_windows: Dict[str, Tuple[int, int]] = {}
-# Counter edge name -> int32 words per slot (int32 slabs armed to zero instead of bf16 slots).
-_counter_words: Dict[str, int] = {}
 _local = threading.local()
 # One slot set per device: the executor runs forwards from several threads (memory profiling, warm-up, the step
 # loop), never concurrently, and a set per thread would keep a full copy of every edge's slots for each of them.
@@ -165,12 +158,6 @@ class EdgeLease:
     def __iter__(self) -> Iterator[object]:
         return iter((self.tensor, self.slot, self.gen))
 
-    @property
-    def bound(self) -> Optional[torch.Tensor]:
-        """int32 [1]: rows of the lease the use wrote (a bounded workspace re-arms only those), else None."""
-        bounds = self.workspace.bounds
-        return None if bounds is None else bounds[self.slot : self.slot + 1]
-
     def _label(self) -> str:
         return f"edge {self.workspace.name} slot {self.slot} gen {self.gen}"
 
@@ -199,7 +186,6 @@ class EdgeWorkspace:
         slots: int,
         device: torch.device,
         max_streams: int,
-        bounds: Optional[torch.Tensor] = None,
     ) -> None:
         if dtype not in _SENTINELS:
             raise ValueError(f"edge {name}: no sentinel for {dtype}")
@@ -219,8 +205,6 @@ class EdgeWorkspace:
         ]
         self._row_numel = numel // self.shape[0]
         self.packed = self._row_numel * element_size % 16 == 0
-        # int32 [slots]: rows each slot's last use wrote, set on the device; a bounded slot's reset covers only those.
-        self.bounds = bounds
         self._scope_rows: Optional[int] = None
         # Released leases awaiting a flush.
         self._dirty: List[Optional[EdgeLease]] = [None] * slots
@@ -299,16 +283,11 @@ class EdgeWorkspaces:
         shape: Tuple[int, ...],
         dtype: torch.dtype = torch.bfloat16,
         slots: int = 2,
-        bounded: bool = False,
-        bounds_from: Optional[str] = None,
     ) -> EdgeWorkspace:
         """Register (or return the matching) workspace and arm all its slots.
 
         Dim 0 is the row dimension leases can truncate; size it for the largest token count the edge serves.
-        ``slots`` must cover every use of the edge in one scope. ``bounded`` gives each lease a ``bound`` word and
-        re-arms only the rows it holds (rows of 16 bytes or a multiple). ``bounds_from`` names a registered bounded
-        workspace with as many slots whose bound words this one shares: the two are leased together, so slot ``s``
-        of both holds the rows of one use.
+        ``slots`` must cover every use of the edge in one scope.
         """
         existing = self._workspaces.get(name)
         if existing is not None:
@@ -320,36 +299,11 @@ class EdgeWorkspaces:
             return existing
         if torch.cuda.is_current_stream_capturing() or self.in_scope:
             raise RuntimeError(f"register edge {name} before capture and outside a scope")
-        bounds = None
-        if bounds_from is not None:
-            owner = self._workspaces.get(bounds_from)
-            if owner is None or owner.bounds is None or owner.num_slots != slots:
-                raise ValueError(
-                    f"edge {name}: {bounds_from} is not a registered bounded edge of {slots} slots"
-                )
-            bounds = owner.bounds
-        elif bounded:
-            bounds = torch.full((slots,), shape[0], dtype=torch.int32, device=self.device)
-        ws = EdgeWorkspace(
-            name,
-            shape,
-            dtype,
-            slots,
-            self.device,
-            self.max_streams_per_slot,
-            bounds,
-        )
-        if bounds is not None and ws._row_numel * ws.storage.element_size() % 16:
-            raise ValueError(
-                f"edge {name}: a bounded workspace needs rows of a multiple of 16 bytes"
-            )
+        ws = EdgeWorkspace(name, shape, dtype, slots, self.device, self.max_streams_per_slot)
         self._workspaces[name] = ws
         self.preinitialize((ws,))
         # The first flush may run inside a graph capture; compile before it.
-        if bounds is not None:
-            compile_sentinel_fill_bounded(self.reset_threads)
-        else:
-            compile_sentinel_fill_spans(self.reset_threads, self.reset_unroll)
+        compile_sentinel_fill_spans(self.reset_threads, self.reset_unroll)
         return ws
 
     def preinitialize(self, workspaces: Optional[Iterable[EdgeWorkspace]] = None) -> None:
@@ -509,7 +463,6 @@ class EdgeWorkspaces:
                 "bytes_per_slot": ws.bytes_per_slot,
                 "bytes": ws.storage_bytes,
                 "packed": ws.packed,
-                "bounded": ws.bounds is not None,
                 "events": ws.num_slots * (1 + self.max_streams_per_slot),
             }
             for ws in self._workspaces.values()
@@ -534,7 +487,6 @@ class EdgeWorkspaces:
                 if lease is None:
                     continue
                 leaked.append((ws.name, lease.slot, lease.gen))
-                lease._joins.clear()
                 lease._join(origin)
                 self._retire(lease)
         return leaked
@@ -544,9 +496,6 @@ class EdgeWorkspaces:
         # CUTE spans share launches.
         spans: List[Tuple[EdgeWorkspace, torch.Tensor]] = []
         for ws in {id(ws): ws for ws, _ in dirty}.values():
-            if ws.bounds is not None:
-                self._fill_bounded(ws, [lease for other, lease in dirty if other is ws])
-                continue
             base = ws.storage.data_ptr()
             element_size = ws.storage.element_size()
             ranges = sorted(
@@ -579,47 +528,6 @@ class EdgeWorkspaces:
                 self._fill(ws, tensor, backend)
         if cute_spans:
             sentinel_fill_spans(cute_spans, 1 << 30, self.reset_threads, self.reset_unroll)
-
-    def _fill_bounded(self, ws: EdgeWorkspace, leases: List[EdgeLease]) -> None:
-        # One launch per run of consecutive slots at a fixed spacing (packed slots of one scope are).
-        row_bytes = ws._row_numel * ws.storage.element_size()
-        word = _SENTINELS[ws.dtype][2]
-        leases = sorted(leases, key=lambda lease: lease.slot)
-        runs: List[List[EdgeLease]] = []
-        for lease in leases:
-            run = runs[-1] if runs else None
-            if (
-                run is not None
-                and lease.slot == run[-1].slot + 1
-                and lease.tensor.numel() == run[0].tensor.numel()
-                and (
-                    len(run) == 1
-                    or lease.tensor.data_ptr() - run[-1].tensor.data_ptr()
-                    == run[1].tensor.data_ptr() - run[0].tensor.data_ptr()
-                )
-            ):
-                run.append(lease)
-            else:
-                runs.append([lease])
-        base = ws.storage.data_ptr()
-        element_size = ws.storage.element_size()
-        for run in runs:
-            cap_bytes = run[0].tensor.numel() * element_size
-            slot_bytes = (
-                run[1].tensor.data_ptr() - run[0].tensor.data_ptr() if len(run) > 1 else cap_bytes
-            )
-            start = (run[0].tensor.data_ptr() - base) // element_size
-            end = start + ((len(run) - 1) * slot_bytes + cap_bytes) // element_size
-            sentinel_fill_bounded(
-                ws.storage[start:end],
-                ws.bounds[run[0].slot : run[0].slot + len(run)],
-                slot_bytes,
-                cap_bytes,
-                row_bytes,
-                word,
-                1 << 30,
-                self.reset_threads,
-            )
 
     def _fill(
         self, ws: EdgeWorkspace, tensor: torch.Tensor, backend: Optional[ResetBackend] = None
@@ -698,25 +606,12 @@ def chain() -> bool:
     return bool(_edge_windows)
 
 
-@functools.lru_cache(maxsize=None)
-def fgs_dsl() -> bool:
-    """Whether the CuTe DSL builds the FGS kernels (v1 mbarriers and the launch carveout)."""
-    import cutlass.cute as cute
-
-    return hasattr(cute.arch, "mbarrier_v1_init")
-
-
 def producer_early(rows: Optional[int] = None) -> bool:
     """Whether o_proj-input producers use their FGS producer build: only for ``rows`` inside the chain window
     (outside it a layer runs the stock kernels, no early trigger)."""
     if chain() and rows is not None:
         return MIN_ROWS <= rows <= MAX_ROWS
     return chain()
-
-
-def lamport_window() -> Tuple[int, int]:
-    """Row window of the o_proj-input edges used outside a chain."""
-    return max(MIN_ROWS, LAMPORT_MIN_ROWS), min(MAX_ROWS, LAMPORT_MAX_ROWS)
 
 
 def declare(
@@ -739,24 +634,6 @@ def declare(
             min(low, MIN_ROWS if min_rows is None else min_rows),
             max(high, MAX_ROWS if max_rows is None else max_rows),
         )
-
-
-def declare_counters(
-    name: str,
-    words: int,
-    layer_idx: int,
-    max_rows: Optional[int] = None,
-    min_rows: Optional[int] = None,
-) -> None:
-    """Declare an int32 counter slab of ``words`` words used once per step by ``layer_idx``.
-
-    Slots are armed to zero and re-armed like the bf16 edges. Producers add to the words after their stores,
-    consumers wait for an expected count; the slab is not a GEMM operand. ``words`` is the most any forward uses:
-    ``acquire_counters`` truncates to the words of the current forward.
-    """
-    if slots():
-        _counter_words[name] = max(words, _counter_words.get(name, 0))
-        declare(name, 1, layer_idx, max_rows=max_rows, min_rows=min_rows)
 
 
 def _workspaces() -> EdgeWorkspaces:
@@ -805,19 +682,14 @@ def model_scope(
         for name in missing:
             width = _declared[name][0]
             num_slots = len(users[name])
-            if name in _counter_words:
-                workspaces.workspace(name, (_counter_words[name], 1), torch.int32, slots=num_slots)
-                continue
             workspaces.workspace(
                 name, (_rows.get(name, MAX_ROWS), width), torch.bfloat16, slots=num_slots
             )
         logger.info(f"Kimi K3 FGS edge slots: {workspaces.ledger()}")
     elif missing:
-        logger.warning_once(
-            f"Kimi K3 FGS: edges {missing} are first used inside a CUDA graph capture and"
-            " cannot be registered there; their producers keep their own buffers (run one"
-            " eager forward first)",
-            key="k3_fgs_unregistered",
+        raise RuntimeError(
+            f"Kimi K3 FGS: edges {missing} are first used inside a CUDA graph capture and cannot be"
+            " registered there; run one eager forward before the capture"
         )
     if rows is not None and not any(
         low <= rows <= high for name, (low, high) in _declared_windows.items() if users[name]
@@ -866,43 +738,12 @@ def acquire(
         return None
     if not hasattr(_local, "live"):
         return None
-    if not fgs_dsl():
-        return None
     workspaces, live = _state()
     if not workspaces.in_scope:
         return None
     if name not in workspaces:
         return None
     lease = workspaces.acquire(name, rows=rows)
-    live[lease.tensor.data_ptr()] = lease
-    _local.readers[lease.tensor.data_ptr()] = readers
-    return lease
-
-
-def acquire_counters(
-    name: str,
-    rows: int,
-    words: int,
-    readers: int = 1,
-    window: Optional[Tuple[int, int]] = None,
-) -> Optional[EdgeLease]:
-    """The next zero-armed counter slot of ``name`` truncated to ``words`` int32 words (``lease.tensor`` is
-    [words, 1]), or None (same refusals as ``acquire`` except the GEMM ones)."""
-    low, high = (MIN_ROWS, MAX_ROWS) if window is None else window
-    if not slots():
-        return None
-    if not low <= rows <= high:
-        return None
-    if not slot_allowed(name, rows):
-        return None
-    if not hasattr(_local, "live"):
-        return None
-    workspaces, live = _state()
-    if not workspaces.in_scope:
-        return None
-    if name not in workspaces or name not in _counter_words:
-        return None
-    lease = workspaces.acquire(name, rows=words)
     live[lease.tensor.data_ptr()] = lease
     _local.readers[lease.tensor.data_ptr()] = readers
     return lease
@@ -934,6 +775,7 @@ def consumed(lease: EdgeLease) -> None:
     left = _local.readers.get(ptr, 1) - 1
     if left > 0:
         _local.readers[ptr] = left
+        lease._join(torch.cuda.current_stream())
     else:
         release(lease)
 

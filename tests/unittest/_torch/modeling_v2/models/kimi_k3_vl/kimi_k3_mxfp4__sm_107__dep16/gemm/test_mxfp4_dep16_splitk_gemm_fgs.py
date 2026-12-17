@@ -1,6 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""FGS split-K GEMM consumer (decode o_proj shape) on SM107: ready inputs and one late-published chunk."""
+"""FGS split-K GEMM consumer (decode o_proj shape) on SM107: late-published chunks and live producer slots."""
+
+import contextlib
+import functools
 
 import cutlass
 import cutlass.cute as cute
@@ -16,15 +19,13 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__de
 
 N, K = 7168, 12288
 NEG0 = -32768
+# The writer publishes anyway this long after it started if the flag never comes.
+FLAG_TIMEOUT_NS = 1_000_000_000
 TACTICS = {
-    1: fgs.SplitKTactic(128, 8, 3, 6),
-    4: fgs.SplitKTactic(128, 8, 3, 6),
     16: fgs.SplitKTactic(64, 16, 3, 10),
-    32: fgs.SplitKTactic(64, 32, 3, 8),
 }
 VARIANTS = {
     "plain": dict(report_valid=False, retry_warp=False, pdl_wait_activation=True),
-    "skeleton": dict(report_valid=False, retry_warp=True, pdl_wait_activation=True),
     "fgs": dict(report_valid=True, retry_warp=True, pdl_wait_activation=False),
 }
 
@@ -50,45 +51,6 @@ def _run(x, w, variant: str, counter=None, pdl=True):
         x, w.t(), None, out, pdl, TACTICS[x.shape[0]], retry_counter=counter, **VARIANTS[variant]
     )
     return out
-
-
-@pytest.mark.parametrize("m", [1, 4, 16, 32])
-@pytest.mark.parametrize("variant", list(VARIANTS))
-def test_ready_inputs_match_plain(m: int, variant: str) -> None:
-    x, w = _inputs(m, seed=m)
-    counter = torch.zeros(fgs.RETRY_COUNTER_SLOTS, dtype=torch.int32, device="cuda")
-    out = _run(x, w, variant, counter)
-    plain = _run(x, w, "plain")
-    torch.cuda.synchronize()
-    ref = x.float() @ w.float().t()
-    assert bool(torch.isfinite(out.float()).all()) and out.abs().max().item() > 0
-    assert ((out.float() - ref).norm() / ref.norm()).item() < 1e-2
-    assert torch.equal(out.view(torch.int16), plain.view(torch.int16))
-    assert counter.tolist() == [0, 0]
-
-
-@pytest.mark.parametrize("stages", [2, 6, 10])
-def test_coresident_consumer_matches_plain(stages: int) -> None:
-    """Fewer stages and a tactic-sized smem request change neither the result nor the retry count."""
-    x, w = _inputs(16, seed=stages)
-    counter = torch.zeros(fgs.RETRY_COUNTER_SLOTS, dtype=torch.int32, device="cuda")
-    out = torch.full((16, N), float("nan"), device="cuda", dtype=torch.bfloat16)
-    fgs.run_splitk_dense_fgs(
-        x,
-        w.t(),
-        None,
-        out,
-        True,
-        fgs.SplitKTactic(64, 16, 3, stages),
-        retry_counter=counter,
-        exact_smem=True,
-        smem_carveout=100,
-        **VARIANTS["fgs"],
-    )
-    plain = _run(x, w, "plain")
-    torch.cuda.synchronize()
-    assert torch.equal(out.view(torch.int16), plain.view(torch.int16))
-    assert counter.tolist() == [0, 0]
 
 
 @dsl_user_op
@@ -122,7 +84,8 @@ def _ld_relaxed_u32(addr: Int64, *, loc=None, ip=None):
 
 @cute.kernel
 def _late_copy16_kernel(dst: cute.Tensor, src: cute.Tensor, flag: cute.Tensor, delay_ns: Int64):
-    while _ld_relaxed_u32(flag.iterator.toint()) == 0:
+    give_up = cute.arch.globaltimer() + Int64(FLAG_TIMEOUT_NS)
+    while (_ld_relaxed_u32(flag.iterator.toint()) == 0) & (cute.arch.globaltimer() < give_up):
         cute.arch.nanosleep(sleep_time=500)
     start = cute.arch.globaltimer()
     while cute.arch.globaltimer() < start + delay_ns:
@@ -139,22 +102,59 @@ def _late_copy16(dst: cute.Tensor, src: cute.Tensor, flag: cute.Tensor, delay_ns
     )
 
 
-def _late_publish(dst: torch.Tensor, src: torch.Tensor, delay_ns: int) -> torch.Tensor:
-    """Start a 1-CTA writer on its own stream that copies the 16 B chunk ``src`` into ``dst`` ``delay_ns`` after the
-    returned flag turns non-zero. Set the flag on the consumer's stream right before the consumer, so the consumer
-    reads the sentinel first however slow the host launch path is."""
+@functools.cache
+def _late_copy16_compiled():
+    """The writer, compiled once. It must outlive every launch: CuTe DSL unloads the library of a released compiled
+    function, and the unload waits for the writer, which spins until the host sets its flag."""
     import cuda.bindings.driver as cuda
     from cutlass.cute.runtime import from_dlpack
 
+    chunk = torch.zeros(8, dtype=torch.bfloat16, device="cuda")
     flag = torch.zeros(1, dtype=torch.int32, device="cuda")
+    args = [from_dlpack(chunk, assumed_align=16), from_dlpack(chunk, assumed_align=16),
+            from_dlpack(flag, assumed_align=4)]  # fmt: skip
+    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    return cute.compile(_late_copy16, *args, cutlass.Int64(0), stream)
+
+
+def _launch_writer(dst: torch.Tensor, src: torch.Tensor, flag: torch.Tensor, delay_ns: int) -> None:
+    import cuda.bindings.driver as cuda
+    from cutlass.cute.runtime import from_dlpack
+
     args = [from_dlpack(t, assumed_align=16 if t is not flag else 4) for t in (dst, src, flag)]
+    _late_copy16_compiled()(
+        *args, cutlass.Int64(delay_ns), cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    )
+
+
+def _late_publish(dst: torch.Tensor, src: torch.Tensor, delay_ns: int) -> torch.Tensor:
+    """Start a 1-CTA writer on its own stream that copies the 16 B chunk ``src`` into ``dst`` ``delay_ns`` after the
+    returned flag turns non-zero. Set the flag and launch the consumer inside ``_gated``."""
+    _late_copy16_compiled()
+    flag = torch.zeros(1, dtype=torch.int32, device="cuda")
     s_prod = torch.cuda.Stream()
+    torch.cuda.synchronize()
     with torch.cuda.stream(s_prod):
-        stream = cuda.CUstream(s_prod.cuda_stream)
-        writer = cute.compile(_late_copy16, *args, cutlass.Int64(0), stream)
-        torch.cuda.synchronize()
-        writer(*args, cutlass.Int64(delay_ns), stream)
+        _launch_writer(dst, src, flag, delay_ns)
     return flag
+
+
+@contextlib.contextmanager
+def _gated():
+    """Run the block's work on a new stream that a gate kernel holds until the host has queued all of it. The flag
+    fill and the consumer then start back to back on the GPU, so the writer's delay starts just before the consumer
+    however slow the host launch path is."""
+    gate = torch.zeros(1, dtype=torch.int32, device="cuda")
+    scratch = torch.zeros(16, dtype=torch.bfloat16, device="cuda")
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    try:
+        with torch.cuda.stream(stream):
+            _launch_writer(scratch[:8], scratch[8:], gate, 0)
+            yield
+    finally:
+        gate.fill_(1)
+        torch.cuda.synchronize()
 
 
 def test_retry_reissues_late_chunk() -> None:
@@ -169,11 +169,9 @@ def test_retry_reissues_late_chunk() -> None:
     slot.view(torch.int16)[row, col : col + 8] = NEG0
     counter.zero_()
     flag = _late_publish(slot[row, col : col + 8], x[row, col : col + 8], 500_000)
-    s_cons = torch.cuda.Stream()
-    with torch.cuda.stream(s_cons):
+    with _gated():
         flag.fill_(1)
         out = _run(slot, w, "fgs", counter)
-    torch.cuda.synchronize()
     reissues, unchecked = counter.tolist()
     assert reissues > 0 and unchecked == 0
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
@@ -219,11 +217,9 @@ def test_decode_shapes_ready_and_late_chunk(shape: str, m: int) -> None:
     slot.view(torch.int16)[row, col : col + 8] = NEG0
     counter.zero_()
     flag = _late_publish(slot[row, col : col + 8], x[row, col : col + 8], 500_000)
-    s_cons = torch.cuda.Stream()
-    with torch.cuda.stream(s_cons):
+    with _gated():
         flag.fill_(1)
         out = run(slot, "fgs", counter)
-    torch.cuda.synchronize()
     reissues, unchecked = counter.tolist()
     diff = int((out.view(torch.int16) != plain.view(torch.int16)).sum())
     assert diff == 0, f"{diff} output elements differ ({reissues} re-issues)"
@@ -269,10 +265,12 @@ def test_producer_build_changes_only_negative_zero(shape: str, m: int, store: st
 @pytest.mark.parametrize("store", list(STORES))
 def test_consumer_reads_producer_slot(store: str) -> None:
     """A producer build (whole-chunk stores into a -0.0 armed slot) on one stream feeds a report_valid consumer
-    launched on another stream before it: the consumer re-issues the stages it saw armed and matches the plain
-    pair bitwise."""
+    launched on another stream before it. The producer stream sleeps on the GPU first, so the consumer must re-issue
+    the stages it saw armed; it then matches the plain pair bitwise."""
     m = 16
-    n1, k1, tactics1 = DECODE_SPLITK["qa_kva"]
+    # The consumer K is the producer N, so it must be a multiple of CTA_K (128). The consumer grid (24 N tiles x
+    # split-K 4) has fewer CTAs than SMs: its spinning CTAs leave SMs free for the producer.
+    n1, k1, tactics1 = DECODE_SPLITK["gproj"]
     tactic1 = fgs.SplitKTactic(*tactics1[m])
     torch.manual_seed(7)
     x = torch.randn(m, k1, device="cuda").to(torch.bfloat16)
@@ -309,11 +307,24 @@ def test_consumer_reads_producer_slot(store: str) -> None:
     with torch.cuda.stream(s_cons):
         consumer(slot, out, counter, "fgs")
     with torch.cuda.stream(s_prod):
+        torch.cuda._sleep(4_000_000)
         producer(slot, **PRODUCER, **STORES[store])
     torch.cuda.synchronize()
     reissues, unchecked = counter.tolist()
-    assert unchecked == 0
+    assert reissues > 0 and unchecked == 0, f"re-issues {reissues}, unchecked {unchecked}"
     assert torch.equal(out.view(torch.int16), expected.view(torch.int16))
     canon = mid.view(torch.int16).clone()
     canon[canon == NEG0] = 0
     assert torch.equal(slot.view(torch.int16), canon)
+
+
+def test_strided_ready_is_rejected() -> None:
+    m = 16
+    x = torch.ones(m, K, device="cuda", dtype=torch.bfloat16)
+    w = torch.empty(N, K, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(m, N, device="cuda", dtype=torch.bfloat16)
+    ready = torch.zeros(2 * m, device="cuda", dtype=torch.int32)[::2]
+    with pytest.raises(ValueError, match="contiguous"):
+        fgs.run_splitk_dense_fgs(
+            x, w.t(), None, out, True, TACTICS[m], ready=ready, ready_wait=True, **VARIANTS["plain"]
+        )

@@ -2,22 +2,84 @@
 # SPDX-License-Identifier: Apache-2.0
 """One-token KDA decode on the live conv and recurrent-state pools (CuTe DSL ``KdaDecodeT1``)."""
 
-from typing import Optional
+from typing import Dict
 
 import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.kda.fused_decode import kda_decode_t1, unsupported
+from ..gemm import k3_cute_gemm
 
 #: Kimi K3's KDA heads and head width at attention DP (every rank runs all heads).
 HEADS, HEAD_DIM = 96, 128
-#: Rows of the persistent, head-ordered core build (``fgs_persistent``) and its head group.
+#: Output width of the o_proj GEMM that reads the core's output.
+O_PROJ_N = 7168
+#: Rows of the persistent, head-ordered chained core: one wave of PERSISTENT_CTAS_PER_SM CTAs per SM, which leaves
+#: one o_proj CTA room on each SM, with the FIRST_HEADS heads the qkvg GEMM publishes first taken first.
 PERSISTENT_ROWS = (9, 16)
+PERSISTENT_CTAS_PER_SM = 4
+FIRST_HEADS = 70
+#: Rows where every head ends in the last wave: the software input check and 16-byte stores measure faster than
+#: TMA report_valid loads and TMA stores.
+SW_CHECK_ROWS = (32, 64)
+
+_head_orders: Dict[tuple, torch.Tensor] = {}
 
 
-def _cell(why: str, rows: int, build: str = "default", **spec) -> Cell:
-    return Cell(why=why, spec=dict(rows=rows, build=build, **spec))
+def _head_order(heads: int, split: int, device: torch.device) -> torch.Tensor:
+    """int32 [heads]: the head of each core group position. Heads ``[0, FIRST_HEADS)`` then the rest, each part
+    interleaved over ``split`` equal head ranges (``h mod (heads / split)`` major). Built on the first (eager)
+    call."""
+    key = (heads, FIRST_HEADS, split, str(device))
+    if key not in _head_orders:
+        span = heads // split
+        order = [
+            h
+            for part in (range(FIRST_HEADS), range(FIRST_HEADS, heads))
+            for h in sorted(part, key=lambda h: (h % span, h // span))
+        ]
+        _head_orders[key] = torch.tensor(order, dtype=torch.int32, device=device)
+    return _head_orders[key]
+
+
+def _o_proj_split(rows: int, heads: int) -> int:
+    """Split-K of the o_proj FGS consumer at ``rows``: 1 where the GEMM table runs the ``rubin`` build."""
+    entries = k3_cute_gemm.GEMM_TABLE.get((O_PROJ_N, heads * HEAD_DIM))
+    if entries is not None and k3_cute_gemm.select(entries, rows)[0] == "rubin":
+        return 1
+    return next((t[1][2] for t in k3_cute_gemm.FGS_TACTICS if rows <= t[0]), 3)
+
+
+def _fgs_build(
+    rows: int, output: torch.Tensor, producer: bool, consumer: bool
+) -> Dict[str, object]:
+    """The kernel build for ``rows``: the sync form, and the persistent grid for the chained core."""
+    tma = not SW_CHECK_ROWS[0] <= rows <= SW_CHECK_ROWS[1]
+    build: Dict[str, object] = {}
+    if producer:
+        build.update(fgs_producer=True, fgs_tma_store=tma)
+    if consumer:
+        build.update(fgs_consumer=True, fgs_input_check="tma" if tma else "sw")
+    if producer and consumer and PERSISTENT_ROWS[0] <= rows <= PERSISTENT_ROWS[1]:
+        heads = output.shape[1]
+        split = _o_proj_split(rows, heads)
+        sms = torch.cuda.get_device_properties(output.device).multi_processor_count
+        build.update(
+            fgs_head_group=split,
+            fgs_head_order=_head_order(heads, split, output.device),
+            fgs_smem_carveout=k3_cute_gemm.VSPLITK_CARVEOUT,
+            fgs_persistent=True,
+            fgs_ctas=PERSISTENT_CTAS_PER_SM * sms,
+            fgs_prefetch_next=True,
+            max_regs=0,
+            fgs_late_gate=True,
+        )
+    return build
+
+
+def _cell(why: str, rows: int, producer: bool = False, consumer: bool = False, **spec) -> Cell:
+    return Cell(why=why, spec=dict(rows=rows, producer=producer, consumer=consumer, **spec))
 
 
 class KdaDecode(OpWrapper):
@@ -46,8 +108,7 @@ class KdaDecode(OpWrapper):
             _cell(
                 f"{rows} rows: FGS producer into the persistent buffer ({store} store)",
                 rows,
-                "producer",
-                tma_store=store == "TMA",
+                producer=True,
             )
             for rows, store in ((8, "TMA"), (24, "TMA"), (32, "16-B"), (64, "16-B"))
         ),
@@ -55,26 +116,24 @@ class KdaDecode(OpWrapper):
             _cell(
                 f"{rows} rows: chained core, {check} input check and {store} store",
                 rows,
-                "chain",
-                input_check=check,
-                tma_store=store == "TMA",
+                producer=True,
+                consumer=True,
             )
             for rows, check, store in (
-                (8, "tma", "TMA"),
-                (17, "tma", "TMA"),
-                (31, "tma", "TMA"),
-                (32, "sw", "16-B"),
-                (48, "sw", "16-B"),
-                (64, "sw", "16-B"),
+                (8, "TMA", "TMA"),
+                (17, "TMA", "TMA"),
+                (31, "TMA", "TMA"),
+                (32, "software", "16-B"),
+                (48, "software", "16-B"),
+                (64, "software", "16-B"),
             )
         ),
         *(
             _cell(
                 f"{rows} rows: chained persistent core, 4 CTAs per SM, head-ordered groups, late gate",
                 rows,
-                "persistent",
-                input_check="tma",
-                tma_store=True,
+                producer=True,
+                consumer=True,
             )
             for rows in (9, 12, 16)
         ),
@@ -90,10 +149,12 @@ class KdaDecode(OpWrapper):
     The default build waits for its producers through PDL. fgs_producer stores
     the output in whole 16-B chunks, -0.0 mapped to +0.0, and releases its
     dependents at entry. fgs_consumer reads x, output_gate, raw_gate and
-    raw_beta as fine-grained-sync slots armed with -0.0: TMA report_valid
-    (input_check tma) or a software poll (sw). The persistent build runs one
-    wave of fgs_ctas CTAs over head groups in fgs_head_order. Every build
-    computes the same values; results are bit-identical between builds.
+    raw_beta as fine-grained-sync slots armed with -0.0. The op picks the
+    sync form by rows: TMA report_valid loads and TMA stores, or at
+    SW_CHECK_ROWS a software poll and 16-B stores. A producer that is also a
+    consumer at PERSISTENT_ROWS runs one persistent wave over head groups,
+    split as the o_proj split-K. Every build computes the same values;
+    results are bit-identical between builds.
 
     SiLU, sigmoid and exp use fast-math forms; the delta rule and the norm
     accumulate in FP32 in a fixed order. ARCHS lists sm_107 only: the FGS
@@ -120,16 +181,6 @@ class KdaDecode(OpWrapper):
         scale: float,
         fgs_producer: bool = False,
         fgs_consumer: bool = False,
-        fgs_input_check: str = "tma",
-        fgs_tma_store: bool = False,
-        fgs_persistent: bool = False,
-        fgs_head_group: Optional[int] = None,
-        fgs_head_order: Optional[torch.Tensor] = None,
-        fgs_ctas: Optional[int] = None,
-        fgs_prefetch_next: bool = False,
-        fgs_smem_carveout: Optional[int] = None,
-        max_regs: int = 0,
-        fgs_late_gate: bool = False,
     ) -> torch.Tensor:
         return kda_decode_t1(
             x,
@@ -147,18 +198,7 @@ class KdaDecode(OpWrapper):
             lower_bound=lower_bound,
             norm_eps=norm_eps,
             scale=scale,
-            fgs_producer=fgs_producer,
-            fgs_consumer=fgs_consumer,
-            fgs_input_check=fgs_input_check,
-            fgs_tma_store=fgs_tma_store,
-            fgs_persistent=fgs_persistent,
-            fgs_head_group=fgs_head_group,
-            fgs_head_order=fgs_head_order,
-            fgs_ctas=fgs_ctas,
-            fgs_prefetch_next=fgs_prefetch_next,
-            fgs_smem_carveout=fgs_smem_carveout,
-            max_regs=max_regs,
-            fgs_late_gate=fgs_late_gate,
+            **_fgs_build(x.shape[0], output, fgs_producer, fgs_consumer),
         )
 
     def reference(
@@ -181,19 +221,8 @@ class KdaDecode(OpWrapper):
         scale: float,
         fgs_producer: bool = False,
         fgs_consumer: bool = False,
-        fgs_input_check: str = "tma",
-        fgs_tma_store: bool = False,
-        fgs_persistent: bool = False,
-        fgs_head_group: Optional[int] = None,
-        fgs_head_order: Optional[torch.Tensor] = None,
-        fgs_ctas: Optional[int] = None,
-        fgs_prefetch_next: bool = False,
-        fgs_smem_carveout: Optional[int] = None,
-        max_regs: int = 0,
-        fgs_late_gate: bool = False,
     ) -> torch.Tensor:
-        """FP32 decode into ``output``, pools updated in place; the ``fgs_*`` and ``max_regs`` arguments only
-        schedule."""
+        """FP32 decode into ``output``, pools updated in place; the ``fgs_*`` arguments only schedule."""
         B = x.shape[0]
         heads = x.shape[1] // (3 * HEAD_DIM)
         d = heads * HEAD_DIM
@@ -247,16 +276,6 @@ class KdaDecode(OpWrapper):
         scale: float,
         fgs_producer: bool = False,
         fgs_consumer: bool = False,
-        fgs_input_check: str = "tma",
-        fgs_tma_store: bool = False,
-        fgs_persistent: bool = False,
-        fgs_head_group: Optional[int] = None,
-        fgs_head_order: Optional[torch.Tensor] = None,
-        fgs_ctas: Optional[int] = None,
-        fgs_prefetch_next: bool = False,
-        fgs_smem_carveout: Optional[int] = None,
-        max_regs: int = 0,
-        fgs_late_gate: bool = False,
     ) -> None:
         reason = unsupported(
             x,
@@ -279,10 +298,6 @@ class KdaDecode(OpWrapper):
         assert all(slot < min(state.shape[0], conv_state.shape[0]) for slot in live), (
             "state slot out of range"
         )
-        if fgs_head_order is not None:
-            assert sorted(fgs_head_order.tolist()) == list(range(output.shape[1])), (
-                "fgs_head_order must be a permutation of the heads"
-            )
 
 
 kda_decode = KdaDecode()

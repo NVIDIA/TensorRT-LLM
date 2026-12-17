@@ -1045,6 +1045,15 @@ def _mxfp4_dep16_engine_mismatch(
         )
     if moe.load_balancer is not None:
         return "moe_config.load_balancer set: the dep16 ModelCore has a static contiguous expert partition"
+    if getattr(moe, "disable_finalize_fusion", False) or getattr(
+        model_config, "moe_disable_finalize_fusion", False
+    ):
+        return (
+            "moe_config.disable_finalize_fusion (or FORCE_DETERMINISTIC) set: the dep16 ModelCore's routed experts "
+            "run the fused-finalize kernels"
+        )
+    if getattr(llm_args, "enable_locality_domains", False):
+        return "enable_locality_domains true: the dep16 ModelCore runs on one stream, without locality domains"
     if getattr(llm_args, "enable_return_routed_experts", False):
         return (
             "enable_return_routed_experts true: the dep16 ModelCore does not record routed experts"
@@ -1062,6 +1071,15 @@ def _mxfp4_dep16_engine_mismatch(
         return (
             f"kv_cache_config.tokens_per_block {kv.tokens_per_block}: the dep16 ModelCore's MLA kernels run "
             f"{_MXFP4_DEP16_TOKENS_PER_BLOCK}-token pages"
+        )
+    window = getattr(
+        getattr(llm_args, "kv_cache_compression_config", None), "mixed_precision_high_window", None
+    )
+    if window is not None:
+        return (
+            f"kv_cache_compression_config.mixed_precision_first_n/last_n={window} (the cold-page window): the "
+            "dep16 MLA reads the KV pool directly and does not copy each step's K/V into the history pages "
+            "(mixed_precision_kv_staging)"
         )
     if kv.mamba_ssm_cache_dtype not in ("auto", "float32"):
         return (
@@ -1100,12 +1118,13 @@ def _check_sm107_mxfp4(model_config: ModelConfig, llm_args: TorchLlmArgs) -> boo
         raise NoTarget(
             "the sm107 Kimi K3 MXFP4 ModelCore needs the composite checkpoint's text_config"
         )
-    for mismatch in (
-        _mxfp4_dep16_text_mismatch(text),
-        _mxfp4_dep16_quant_mismatch(model_config, text),
-        _mxfp4_dep16_layout_mismatch(model_config.mapping, llm_args),
-        _mxfp4_dep16_engine_mismatch(model_config, llm_args),
+    for check in (
+        lambda: _mxfp4_dep16_text_mismatch(text),
+        lambda: _mxfp4_dep16_quant_mismatch(model_config, text),
+        lambda: _mxfp4_dep16_layout_mismatch(model_config.mapping, llm_args),
+        lambda: _mxfp4_dep16_engine_mismatch(model_config, llm_args),
     ):
+        mismatch = check()
         if mismatch is not None:
             raise NoTarget(f"{_MXFP4_DEP16_TARGET}: {mismatch}")
     fgs = _mxfp4_dep16_fgs(llm_args)

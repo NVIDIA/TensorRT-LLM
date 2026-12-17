@@ -17,14 +17,32 @@ MAX_CANDIDATES = 12
 
 _DECODE_ROWS = (1, 2, 16, 17, 63, 64, 65, 127, 128)
 _PREFILL_ROWS = (213, 8192, 8256)
+#: Up to this many tokens the norm rounds twice, as the engine's fused C++ kernel does; above, once, as FlashInfer
+#: RMSNorm does.
+KIMI_NORM_MAX_TOKENS = 1
+
+
+def _norm_mode(tokens: int) -> str:
+    return "kimi" if tokens <= KIMI_NORM_MAX_TOKENS else "flashinfer"
 
 
 def _cell(why: str, tokens: int, candidates: int, **spec) -> Cell:
-    base = dict(
-        tokens=tokens, candidates=candidates, add=True, norm_mode="flashinfer", build="default"
-    )
+    base = dict(tokens=tokens, candidates=candidates, add=True, build="default")
     base.update(spec)
     return Cell(why=why, spec=base)
+
+
+def _byte_span(t: torch.Tensor) -> Tuple[int, int]:
+    """Start and end (exclusive) addresses of the bytes from the first to the last element of ``t``."""
+    last = sum((size - 1) * stride for size, stride in zip(t.shape, t.stride()))
+    return t.data_ptr(), t.data_ptr() + (last + 1) * t.element_size()
+
+
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.numel() == 0 or b.numel() == 0:
+        return False
+    (a0, a1), (b0, b1) = _byte_span(a), _byte_span(b)
+    return a0 < b1 and b0 < a1
 
 
 class AttnResMix(OpWrapper):
@@ -33,29 +51,25 @@ class AttnResMix(OpWrapper):
     The candidates are the K rows of ``bank`` [K, M, H], then the prefix: ``prefix`` [M, H], or
     ``bf16(prefix + addend)`` with ``addend``, which is also stored to ``updated``. Each candidate's logit is
     ``rsqrt(mean(v^2) + eps) * sum(v * rms_weight * res_weight)``; the softmax of the logits weights the candidates
-    and the mix is rounded to BF16. ``out`` is the RMSNorm of the mix with ``out_norm_weight``: one rounding
-    (``norm_mode="flashinfer"``) or ``bf16(f32(bf16(x * rstd)) * w)`` (``"kimi"``).
+    and the mix is rounded to BF16. ``out`` is the RMSNorm of the mix with ``out_norm_weight``:
+    ``bf16(f32(bf16(x * rstd)) * w)`` up to ``KIMI_NORM_MAX_TOKENS`` tokens, one rounding above.
     """
 
     ARCHS = frozenset({Arch.SM_107})
     CELLS: tuple[Cell, ...] = (
         *(
-            _cell(f"M={tokens}, N={n}: register kernel up to 64 rows, pipe kernel above", tokens, n)
+            _cell(
+                f"M={tokens}, N={n}: register kernel up to 64 rows, pipe kernel above"
+                + ("; the norm rounds twice" if tokens <= KIMI_NORM_MAX_TOKENS else ""),
+                tokens,
+                n,
+            )
             for tokens in _DECODE_ROWS + _PREFILL_ROWS
             for n in (2, 5, 9)
         ),
         *(
             _cell(f"M={tokens}, N={n}: snapshot layer (no add)", tokens, n, add=False)
             for tokens, n in ((1, 2), (16, 9), (300, 3), (8192, 9))
-        ),
-        *(
-            _cell(
-                f"M={tokens}, N={n}: the stock fused kernels' double rounding",
-                tokens,
-                n,
-                norm_mode="kimi",
-            )
-            for tokens, n in ((1, 2), (1, 9))
         ),
         _cell("M=1, N=12: the most candidates the kernels take", 1, 12),
         *(
@@ -125,7 +139,6 @@ class AttnResMix(OpWrapper):
         *,
         out_norm_weight: torch.Tensor,
         out_norm_eps: float,
-        norm_mode: str,
         addend: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
         updated: Optional[torch.Tensor] = None,
@@ -143,7 +156,7 @@ class AttnResMix(OpWrapper):
             addend=addend,
             out_norm_weight=out_norm_weight,
             out_norm_eps=out_norm_eps,
-            norm_mode=norm_mode,
+            norm_mode=_norm_mode(prefix.shape[0]),
             out=out,
             updated=updated,
             fgs_consumer=fgs_consumer,
@@ -162,7 +175,6 @@ class AttnResMix(OpWrapper):
         *,
         out_norm_weight: torch.Tensor,
         out_norm_eps: float,
-        norm_mode: str,
         addend: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
         updated: Optional[torch.Tensor] = None,
@@ -171,8 +183,8 @@ class AttnResMix(OpWrapper):
         fgs_counters: Optional[torch.Tensor] = None,
         rearm_prev: Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-        """FP32 mix, one BF16 rounding of the mix and of the norm (two for ``"kimi"``); ``fgs_consumer`` and
-        ``fgs_counters`` only schedule."""
+        """FP32 mix, one BF16 rounding of the mix and of the norm (two up to ``KIMI_NORM_MAX_TOKENS`` tokens);
+        ``fgs_consumer`` and ``fgs_counters`` only schedule."""
         M, H = prefix.shape
         last = prefix if addend is None else (prefix.float() + addend.float()).to(torch.bfloat16)
         q = rms_weight.float() * res_weight.float()
@@ -185,7 +197,7 @@ class AttnResMix(OpWrapper):
             mix[rows] = (torch.softmax(logits, 0).unsqueeze(-1) * v).sum(0).to(torch.bfloat16)
         x = mix.float()
         rstd = torch.rsqrt(x.square().mean(-1, keepdim=True) + out_norm_eps)
-        if norm_mode == "kimi":
+        if _norm_mode(M) == "kimi":
             y = (x * rstd).to(torch.bfloat16).float() * out_norm_weight.float()
         else:
             y = x * rstd * out_norm_weight.float()
@@ -218,7 +230,6 @@ class AttnResMix(OpWrapper):
         *,
         out_norm_weight: torch.Tensor,
         out_norm_eps: float,
-        norm_mode: str,
         addend: Optional[torch.Tensor] = None,
         out: Optional[torch.Tensor] = None,
         updated: Optional[torch.Tensor] = None,
@@ -229,12 +240,12 @@ class AttnResMix(OpWrapper):
     ) -> None:
         M, H = prefix.shape
         assert H == HIDDEN, f"hidden size {H}: the kernels are built for {HIDDEN}"
-        assert norm_mode in ("flashinfer", "kimi"), norm_mode
         if fgs_consumer:
             # The consumer may start before its producer ends: outputs must not alias its inputs.
             attn = addend if addend is not None else prefix
-            for t in (out, updated):
-                assert t is None or t.data_ptr() != attn.data_ptr(), "an output aliases the input"
+            written = (out, updated) if addend is not None else (out,)
+            for t in written:
+                assert t is None or not _overlaps(t, attn), "an output overlaps the input"
 
 
 attn_res_mix = AttnResMix()

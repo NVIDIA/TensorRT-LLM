@@ -101,10 +101,11 @@ class K3CuteDispatch(OpWrapper):
 
 
 def rmsnorm_reference(y: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """FP32 RMSNorm of BF16 rows, the weight applied to the BF16-rounded normalized value, rounded once."""
+    """FP32 RMSNorm of BF16 rows with the weight applied in FP32, rounded once to BF16 (FlashInfer's RMSNorm)."""
     yf = y.float()
-    normed = (yf * torch.rsqrt(yf.pow(2).mean(-1, keepdim=True) + eps)).to(torch.bfloat16)
-    return (normed.float() * weight.float()).to(torch.bfloat16)
+    return (yf * torch.rsqrt(yf.pow(2).mean(-1, keepdim=True) + eps) * weight.float()).to(
+        torch.bfloat16
+    )
 
 
 class K3CuteCombineNorm(OpWrapper):

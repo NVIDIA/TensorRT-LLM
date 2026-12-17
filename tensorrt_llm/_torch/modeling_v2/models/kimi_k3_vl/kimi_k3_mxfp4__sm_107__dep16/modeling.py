@@ -76,7 +76,6 @@ from .kv_cache import CountFirstAdmission, K3Dep16HybridCacheManager, KdaMetadat
 from .mla import K3GatedMLA
 from .moe import K3MoE
 from .moe import mix_out as moe_mix_out
-from .ops.gemm import k3_cute_gemm
 from .ops.gemm.k3_cute_gemm import linear
 from .ops.kda.gated_rmsnorm import gated_rmsnorm
 from .ops.kda.kda_decode import kda_decode
@@ -129,16 +128,6 @@ CORE = "kda.core_o"
 #: Decode steps of up to this many rows run the [f_a | b] -> f_b gate GEMMs on the auxiliary stream beside the
 #: [q | k | v | g] GEMM (outside a chain).
 KDA_BFA_MULTISTREAM_MAX_ROWS = 128
-# At these rows the chained core runs persistent: one wave of _CORE_CPS CTAs per SM, which leaves one o_proj CTA room
-# on each SM, with the _CORE_FIRST heads the qkvg GEMM publishes first taken first.
-_CORE_ROWS = (9, 16)
-_CORE_CPS = 4
-_CORE_FIRST = 70
-# At these rows every head ends in the core's last wave, where the software input check and 16-byte stores measure
-# faster than TMA report_valid loads and TMA stores.
-_CORE_SW_ROWS = (32, 64)
-
-_head_orders: Dict[tuple, torch.Tensor] = {}
 
 
 def _declare_chain(layer_idx: int, hidden: int, bfa_width: int, proj_size: int) -> None:
@@ -181,61 +170,6 @@ def _chain_project(
     linear(x2d, bfa_weight, bfa)
     linear(bfa[:, :head_dim], f_b_weight, g)
     return qkvg, bfa, g, tuple(leases)
-
-
-def _head_order(heads: int, first: int, split: int, device) -> torch.Tensor:
-    """int32 [heads]: the head of each core group position. Heads ``[0, first)`` then the rest, each part interleaved
-    over ``split`` equal head ranges (``h mod (heads / split)`` major). Built on the first (eager) call."""
-    key = (heads, first, split, str(device))
-    if key not in _head_orders:
-        span = heads // split
-        order = [
-            h
-            for part in (range(first), range(first, heads))
-            for h in sorted(part, key=lambda h: (h % span, h // span))
-        ]
-        _head_orders[key] = torch.tensor(order, dtype=torch.int32, device=device)
-    return _head_orders[key]
-
-
-def _o_proj_split(rows: int, heads: int) -> int:
-    """Split-K of the chained decode o_proj at ``rows``: the split-K FGS consumer's where the GEMM table runs a
-    split-K kernel, else 1 (the ``rubin`` build)."""
-    table = k3_cute_gemm._GEMM_TABLE.get((7168, heads * 128))
-    if table is not None and k3_cute_gemm._select(table, rows)[0] == "rubin":
-        return 1
-    return next((t[1][2] for t in k3_cute_gemm._FGS_TACTICS if rows <= t[0]), 3)
-
-
-def _core_kwargs(rows: int, heads: int) -> Dict[str, object]:
-    """Extra decode-core arguments when it produces a ``CORE`` slot: inside ``_CORE_ROWS`` a persistent grid of
-    ``_CORE_CPS`` CTAs per SM that publishes all rows of one head of each o_proj split-K slice per group, the heads
-    qkvg publishes first first, and the late output-gate wait (consumer build only)."""
-    if not fgs.chain() or not _CORE_ROWS[0] <= rows <= _CORE_ROWS[1]:
-        return {}
-    split = _o_proj_split(rows, heads)
-    device = torch.device("cuda", torch.cuda.current_device())
-    sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    return dict(
-        fgs_head_group=split,
-        fgs_head_order=_head_order(heads, _CORE_FIRST, split, device),
-        fgs_smem_carveout=k3_cute_gemm._VSPLITK_CARVEOUT,
-        fgs_persistent=True,
-        fgs_ctas=_CORE_CPS * sms,
-        fgs_prefetch_next=True,
-        max_regs=0,
-        fgs_late_gate=True,
-    )
-
-
-def _core_sync_kwargs(rows: int, consumer: bool) -> Dict[str, object]:
-    """The decode core's sync form as a producer (and, chained, a consumer): TMA ``report_valid`` loads and a TMA
-    store, or at ``_CORE_SW_ROWS`` the software input check and 16-byte stores."""
-    tma = not _CORE_SW_ROWS[0] <= rows <= _CORE_SW_ROWS[1]
-    kwargs: Dict[str, object] = dict(fgs_producer=True, fgs_tma_store=tma)
-    if consumer:
-        kwargs.update(fgs_consumer=True, fgs_input_check="tma" if tma else "sw")
-    return kwargs
 
 
 class K3KdaLayer(nn.Module):
@@ -505,19 +439,11 @@ class K3KdaLayer(nn.Module):
                 disable_on_compile=True,
             )
 
-        fgs_kwargs: Dict[str, object] = {}
-        if fgs.producer_early(B):
-            lease = (
-                fgs.acquire(
-                    CORE, B, window=None if chain_proj is not None else fgs.lamport_window()
-                )
-                if fgs_slot
-                else None
-            )
+        producer = fgs.producer_early(B)
+        if producer and chain_proj is not None:
+            lease = fgs.acquire(CORE, B)
             if lease is not None:
                 output = lease.tensor.view(B, H, hd)
-                fgs_kwargs.update(_core_kwargs(B, H))
-            fgs_kwargs.update(_core_sync_kwargs(B, consumer=chain_proj is not None))
         kda_decode(
             qkvg[:, : 3 * d],
             self._decode_conv_weight,
@@ -534,7 +460,8 @@ class K3KdaLayer(nn.Module):
             lower_bound=self.gate_lower_bound,
             norm_eps=self.o_norm.variance_epsilon,
             scale=hd**-0.5,
-            **fgs_kwargs,
+            fgs_producer=producer,
+            fgs_consumer=chain_proj is not None,
         )
         if chain_proj is not None:
             for lease in chain_proj[3]:
@@ -550,11 +477,7 @@ def _attn_res(
     output_norm: RMSNormWeight,
     **kwargs,
 ):
-    """The attention-residual mix of ``prefix`` (``+ addend``) over ``bank`` and the RMSNorm of ``output_norm``.
-
-    The norm rounds twice at one token, as the engine's fused C++ kernel does, and once elsewhere, as FlashInfer
-    RMSNorm does.
-    """
+    """The attention-residual mix of ``prefix`` (``+ addend``) over ``bank`` and the RMSNorm of ``output_norm``."""
     return attn_res_mix(
         prefix,
         bank,
@@ -563,7 +486,6 @@ def _attn_res(
         norm.variance_epsilon,
         out_norm_weight=output_norm.weight,
         out_norm_eps=output_norm.variance_epsilon,
-        norm_mode="kimi" if prefix.shape[0] <= 1 else "flashinfer",
         **kwargs,
     )
 

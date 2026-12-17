@@ -47,18 +47,14 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import torch
+from cutlass._mlir.dialects.nvvm import MBarrierScopeKind
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import from_dlpack, make_ptr
+from cutlass.experimental.primitives.nvvm_wrapper import MemOrder, fence_sync_restrict
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from tensorrt_llm._torch.kernels.rubin.dense_bf16_gemm_persistent import PersistentDenseGemmKernel
-
-try:
-    from cutlass._mlir.dialects.nvvm import MBarrierScopeKind
-    from cutlass.experimental.primitives.nvvm_wrapper import MemOrder, fence_sync_restrict
-except ImportError:  # CuTe DSL < 4.9: the consumer roles cannot be built.
-    MBarrierScopeKind = MemOrder = fence_sync_restrict = None
 
 # k3_cute_gemm table entries.
 O_PROJ_TACTIC = ("base", True, (256, 256), (2, 1), 0, 1)
@@ -107,10 +103,6 @@ class FgsDenseGemmKernel(PersistentDenseGemmKernel):
         )
         if report_valid and not retry_warp:
             raise ValueError("report_valid needs retry_warp to re-issue invalid stages")
-        if retry_warp and MBarrierScopeKind is None:
-            raise ValueError(
-                "the consumer roles need CuTe DSL 4.9 (v1 mbarriers, TMA report_valid)"
-            )
         if retry_poll not in ("try", "test"):
             raise ValueError(f"retry_poll must be 'try' or 'test', got {retry_poll!r}")
         self.pzo = pzo
@@ -1007,10 +999,8 @@ FgsDenseGemmKernel.kernel.set_name_prefix(
 
 @functools.lru_cache(maxsize=None)
 def _max_active_clusters(device_index: int, cluster_size: int) -> int:
-    try:
-        from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import get_max_activate_clusters
-    except ImportError:
-        return utils.HardwareInfo().get_max_active_clusters(cluster_size)
+    from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import get_max_activate_clusters
+
     with torch.cuda.device(device_index):
         return get_max_activate_clusters(cluster_size)
 
