@@ -979,10 +979,6 @@ def _rebuild_disagg_imported_cache(resource_manager: ResourceManager,
         ])
 
 
-def _root_request_id(request: LlmRequest) -> int:
-    return request.parent_request_id if request.is_child else request.py_request_id
-
-
 def _import_first_gen_tokens(req: LlmRequest, beam_width: int) -> None:
     """Append the context server's first token of each live beam to ``req``."""
     first_gen_tokens = req.context_phase_params.first_gen_tokens
@@ -16105,19 +16101,21 @@ class PyExecutor:
             request.py_encoder_output_ready_event = None
         group = getattr(request, "py_sequence_group", None)
         # A request terminated only to be paused resumes later: not retired.
-        group_ended_and_retired = (
+        group_retired = (
             group is not None
             and (request.is_finished
                  or request.state == LlmRequestState.DISAGG_TRANS_ERROR)
-            and (group.size == 1 or group.retire(request.py_request_id))
-            and group.error_sent is True)
+            and (group.size == 1 or group.retire(request.py_request_id)))
+        group_ended_and_retired = group_retired and group.error_sent is True
         if group_ended_and_retired:
             self._ended_sequence_groups().pop(id(group), None)
-        if self.gather_all_responses or self.dist.rank == 0:
-            self._response_channel.release(request.py_request_id)
+        # All sequences share the parent's Ray queue, even if the parent finishes first.
+        release_queue = group is None or group.size == 1 or group_retired
+        if release_queue and (self.gather_all_responses or self.dist.rank == 0):
+            key = (request.parent_request_id if getattr(
+                request, "is_child", False) else request.py_request_id)
+            self._response_channel.release(key)
             if group_ended_and_retired:
-                key = (request.parent_request_id if getattr(
-                    request, "is_child", False) else request.py_request_id)
                 if self._staged_responses:
                     # A staged response of the group must still meet the
                     # closed key.
@@ -16888,7 +16886,7 @@ class PyExecutor:
                     req, include_latest_logits=self._has_prepended_logits(req))
                 if response is None:
                     continue
-                new_responses.append((_root_request_id(req), response))
+                new_responses.append((req.py_request_id, response))
 
         if (ride_transfer_flush and self.enable_attention_dp
                 and self.dist.world_size != 1):
@@ -16936,7 +16934,7 @@ class PyExecutor:
             )
             if response is None:
                 continue
-            new_responses.append((_root_request_id(request), response))
+            new_responses.append((request.py_request_id, response))
 
         self._enqueue_responses(new_responses)
         self._flush_staged_responses()
@@ -17014,6 +17012,7 @@ class PyExecutor:
         perf_metrics_enabled = self.perf_manager.enabled
 
         for request in self.active_requests:
+            req_id = request.py_request_id
             # no responses for dummy request, and finish it
             if request.is_attention_dp_dummy:
                 requests_to_terminate.append(request)
@@ -17125,7 +17124,7 @@ class PyExecutor:
                     if first_gen_emit:
                         request.py_gen_first_emitted = True
                     request_done = is_finished
-                    new_responses.append((_root_request_id(request), response))
+                    new_responses.append((req_id, response))
 
             if request_done:
                 # PP=1-only early termination; release_transfer completes it
