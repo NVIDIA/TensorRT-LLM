@@ -477,7 +477,7 @@ def decode_request_body(raw: bytes, headers: Mapping[str, str]) -> tuple[Any, Op
                 raise ValueError("Non-JSON-compatible value in msgpack")
             return decoded, None
         return _parse_json_strict(raw), None
-    except (ValueError, RecursionError) as error:  # msgspec.DecodeError is a ValueError
+    except (ValueError, TypeError, RecursionError) as error:  # msgspec.DecodeError is a ValueError
         return raw.decode("utf-8", "replace"), f"{type(error).__name__}: {error}"
 
 
@@ -1162,7 +1162,10 @@ def _parse_content_length(scope: Scope) -> Optional[int]:
         if name.lower() == b"content-length":
             text = value.decode("latin-1").strip()
             if text.isascii() and text.isdigit():
-                return int(text)
+                try:
+                    return int(text.lstrip("0") or "0")
+                except ValueError:
+                    return None
             return None
     return None
 

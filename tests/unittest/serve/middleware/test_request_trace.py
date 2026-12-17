@@ -1610,11 +1610,20 @@ def test_non_finite_floats_in_json_and_msgpack_fall_back_to_parse_error(tmp_path
             ).status_code
             == 200
         )
+        assert (
+            client.post(
+                CHAT,
+                content=bytes.fromhex("818001"),
+                headers={"content-type": "application/json", "x-trtllm-msgpack": "1"},
+            ).status_code
+            == 200
+        )
 
     reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
-    assert len(reqs) == len(resps) == 6
-    for req in reqs:
+    assert len(reqs) == len(resps) == 7
+    for req in reqs[:-1]:
         assert req["body_parse_error"].startswith("ValueError:")
+    assert reqs[-1]["body_parse_error"].startswith("TypeError:")
     assert trace.writer.dropped["unserializable"] == 0
 
 
@@ -1635,3 +1644,34 @@ def test_sse_frame_with_non_finite_float_keeps_response_line_and_skips_bad_summa
     assert "1e400" in resp["response"]["body"]
     assert "usage" not in resp
     assert trace.writer.dropped["unserializable"] == 0
+
+
+@pytest.mark.asyncio
+async def test_long_content_length_headers_do_not_break_serving(tmp_path):
+    trace = make_trace(tmp_path)
+    seen_bodies: list[bytes] = []
+
+    async def app(scope, app_receive, app_send):
+        msg = await app_receive()
+        seen_bodies.append(msg.get("body", b""))
+        await app_send(start_message(status=200, content_type=b"application/json"))
+        await app_send(chunk_message(b'{"ok":true}', more_body=False))
+
+    middleware = RequestTraceMiddleware(app, trace, max_preread_bytes=64)
+    await trace.start()
+    try:
+        for header_val, payload in [
+            ("0" * 4500 + "1", b"a"),
+            ("9" * 4500, b'{"x":1}'),
+        ]:
+            scope = http_scope(headers=[("content-length", header_val)])
+            send, sent = collecting_send()
+            await middleware(scope, queued_receive(body_message(payload)), send)
+            assert sent[0]["status"] == 200
+    finally:
+        await trace.close()
+
+    assert seen_bodies == [b"a", b'{"x":1}']
+    reqs, resps = lines(tmp_path, "requests"), lines(tmp_path, "responses")
+    assert len(reqs) == len(resps) == 2
+    assert reqs[1]["body"] == {"x": 1}
