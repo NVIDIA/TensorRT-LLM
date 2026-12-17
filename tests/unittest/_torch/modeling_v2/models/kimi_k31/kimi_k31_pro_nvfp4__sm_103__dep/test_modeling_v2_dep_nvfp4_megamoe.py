@@ -910,7 +910,10 @@ def test_ep_subgroup_cache_invalidates_when_default_world_recreated(
     monkeypatch.setattr(dist.distributed_c10d, "_get_default_group", lambda: current_world[0])
 
     def _fake_new_group(ranks, backend=None, *, pg_options, device_id):
-        assert backend == "nccl" and pg_options.lazy_init
+        assert backend == "nccl"
+        assert getattr(pg_options, "lazy_init", False) is hasattr(
+            dist.ProcessGroupNCCL.Options(), "lazy_init"
+        )
         assert device_id == torch.device("cuda", 1)
         handle = (tuple(ranks), len(created))
         created.append(handle)

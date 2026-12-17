@@ -44,4 +44,6 @@ def test_process_group_uses_selected_cuda_device(
 
     arguments = initialize.call_args.kwargs
     assert arguments["device_id"] == torch.device("cuda", 1)
-    assert arguments["pg_options"].lazy_init
+    assert getattr(arguments["pg_options"], "lazy_init", False) is hasattr(
+        dist.ProcessGroupNCCL.Options(), "lazy_init"
+    )

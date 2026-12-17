@@ -65,5 +65,7 @@ def test_parallel_initialization_uses_launcher_world(
         ]
         for group in arguments:
             assert not group["use_local_synchronization"]
-            assert group["pg_options"].lazy_init
+            assert getattr(group["pg_options"], "lazy_init", False) is hasattr(
+                dist.ProcessGroupNCCL.Options(), "lazy_init"
+            )
     assert initialize.call_args.kwargs["world_size"] == launched

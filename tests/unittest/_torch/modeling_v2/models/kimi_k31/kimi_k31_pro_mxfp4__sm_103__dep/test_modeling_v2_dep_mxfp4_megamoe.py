@@ -34,7 +34,9 @@ def test_tray_process_group_keeps_nccl2_startup_policy(
     assert tray_weights.tray_process_group(mapping) is create_group.return_value
 
     options = create_group.call_args.kwargs["pg_options"]
-    assert options.lazy_init
+    assert getattr(options, "lazy_init", False) is hasattr(
+        dist.ProcessGroupNCCL.Options(), "lazy_init"
+    )
     create_group.assert_called_once_with(
         ranks=[4, 5, 6, 7],
         backend="nccl",

@@ -48,8 +48,8 @@ def lazy_init_supported(
     monkeypatch: pytest.MonkeyPatch,
     fresh_nccl_backend: None,
 ) -> bool:
-    if not request.param:
-        monkeypatch.setattr(dist.ProcessGroupNCCL, "Options", lambda: Mock(spec_set=["_timeout"]))
+    fields = ["_timeout", "lazy_init"] if request.param else ["_timeout"]
+    monkeypatch.setattr(dist.ProcessGroupNCCL, "Options", lambda: Mock(spec_set=fields))
     return request.param
 
 
@@ -109,7 +109,9 @@ class TestProcessGroupInitialization:
         assert process_group_init.call_args.kwargs.get("device_id") == (
             expected if assigned else None
         )
-        assert process_group_init.call_args.kwargs["pg_options"].lazy_init
+        assert getattr(
+            process_group_init.call_args.kwargs["pg_options"], "lazy_init", False
+        ) is hasattr(dist.ProcessGroupNCCL.Options(), "lazy_init")
         assert current_device.return_value == expected.index
         create_groups.assert_called_once()
         if assigned:
@@ -151,7 +153,9 @@ class TestProcessGroupInitialization:
         current_device.assert_not_called()
         process_group_init.assert_called_once()
         assert process_group_init.call_args.kwargs.get("device_id") is None
-        assert process_group_init.call_args.kwargs["pg_options"].lazy_init
+        assert getattr(
+            process_group_init.call_args.kwargs["pg_options"], "lazy_init", False
+        ) is hasattr(dist.ProcessGroupNCCL.Options(), "lazy_init")
 
     @pytest.mark.parametrize(
         ("backend", "lazy_init_supported"),
@@ -199,7 +203,9 @@ class TestProcessGroupInitialization:
         arguments = process_group_init.call_args.kwargs
         if selector == "1":
             assert arguments["device_id"] == torch.device("cuda", 1)
-            assert arguments["pg_options"].lazy_init
+            assert getattr(arguments["pg_options"], "lazy_init", False) is hasattr(
+                dist.ProcessGroupNCCL.Options(), "lazy_init"
+            )
         else:
             assert arguments["device_id"] is None
             assert "pg_options" not in arguments
@@ -236,18 +242,37 @@ class TestProcessGroupInitialization:
             assert arguments["ranks"] == [0]
             assert arguments["use_local_synchronization"]
             assert getattr(arguments["pg_options"], "lazy_init", False) is lazy_init_supported
+            assert arguments["pg_options"]._timeout == dist.distributed_c10d._get_default_timeout(
+                "nccl"
+            )
             if parent_device is None:
                 assert arguments["device_id"] == torch.device("cuda", 0)
             else:
                 assert "device_id" not in arguments
             with monkeypatch.context() as mesh_context:
+                parent = Mock(bound_device_id=parent_device)
+                parent_backend: Any = parent._get_backend.return_value
+                parent_backend.supports_splitting = True
+                parent_backend.options = Mock(lazy_init=True) if lazy_init_supported else object()
+                mesh_context.setattr(dist, "group", Mock(WORLD=parent))
                 mesh_context.setattr(dist, "get_backend", lambda group=None: "nccl")
-                assert pg_utils.device_mesh_backend_options((1,)) == {}
+                mesh_context.setattr(dist, "get_backend_config", lambda: "cuda:nccl,cpu:gloo")
+                mesh_context.setattr(dist, "get_world_size", lambda: 2)
+                mesh_options = pg_utils.device_mesh_backend_options((1, 2))
+                if parent_device is not None and not lazy_init_supported:
+                    assert mesh_options == {}
+                else:
+                    overrides = mesh_options["backend_override"]
+                    assert set(overrides) == {0}
+                    backend_spec, options = overrides[0]
+                    assert backend_spec == "cuda:nccl,cpu:gloo"
+                    assert getattr(options, "lazy_init", False) is lazy_init_supported
         finally:
             dist.destroy_process_group()
 
 
 def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
+    lazy_init_supported = hasattr(dist.ProcessGroupNCCL.Options(), "lazy_init")
     device = torch.device("cuda", 1 - rank)
     os.environ["LOCAL_RANK"] = str(rank)
     torch.cuda.set_device(device)
@@ -281,14 +306,18 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
             for group in mesh_groups:
                 backend: Any = group._get_backend(device)
                 assert group.bound_device_id == backend.bound_device_id == device
-                assert backend.options.lazy_init == (mode == "assigned")
-                assert backend.supports_splitting == (mode == "eager")
+                assert getattr(backend.options, "lazy_init", False) == (
+                    lazy_init_supported and mode == "assigned"
+                )
+                assert backend.supports_splitting == (not lazy_init_supported or mode == "eager")
         world = dist.group.WORLD
         assert torch.cuda.current_device() == device.index
         if mode != "gloo-parent":
             backend = world._get_backend(device)
             assert world.bound_device_id == backend.bound_device_id == device
-            assert backend.options.lazy_init == (mode != "eager")
+            assert getattr(backend.options, "lazy_init", False) == (
+                lazy_init_supported and mode != "eager"
+            )
 
         if mode == "gloo-parent":
             child = pg_utils.new_process_group([0, 1], backend="nccl2")
@@ -310,7 +339,9 @@ def _cuda_group_worker(rank: int, store_path: str, mode: str) -> None:
         assert isinstance(child, dist.ProcessGroup)
         child_backend: Any = child._get_backend(device)
         assert child.bound_device_id == child_backend.bound_device_id == device
-        assert child_backend.options.lazy_init == (mode != "eager")
+        assert getattr(child_backend.options, "lazy_init", False) == (
+            lazy_init_supported and mode != "eager"
+        )
         singleton = pg_utils.new_process_group([0], backend="nccl2")
 
         world_tensor = torch.full((8,), rank + 1, device="cpu" if mode == "gloo-parent" else device)

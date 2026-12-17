@@ -12,9 +12,9 @@ import pytest
 import torch
 
 __extra_import_path__ = [
-    "../../..",
-    "../../../../..",
-    "../../../../../moe",
+    "../..",
+    "../../../..",
+    "../../../../moe",
 ]  # _v41_util; _validating, _precision; _fp4_moe_test_utils
 from _fp4_moe_test_utils import _assert_moe_close, _rand_activation, _rand_nvfp4  # noqa: E402
 from _precision import true_fp32_matmul  # noqa: E402
@@ -24,7 +24,7 @@ from _validating import certifying  # noqa: E402,F401
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     dequantize_nvfp4,  # noqa: E501
 )
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.moe.cute_dsl_moe_nvfp4 import (  # noqa: E501
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.moe.cute_dsl_moe_nvfp4 import (
     cute_dsl_moe_layout,
     cute_dsl_moe_nvfp4,
 )

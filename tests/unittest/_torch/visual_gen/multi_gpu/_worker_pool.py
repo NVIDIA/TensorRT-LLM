@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Persistent rank-process pool for the multi-GPU (``torch.distributed``) tests in this package.
+"""Persistent rank-process pool for the multi-GPU (``torch.distributed``) VisualGen tests.
 
 The tests run their logic as ``fn(rank, world_size)`` on ``world_size``
 processes joined by ``dist.init_process_group``. Spawning those processes per
@@ -39,7 +39,7 @@ Failure contract
 
 Deadline
 --------
-The package conftest records each test's deadline at test setup from its
+The VisualGen conftest records each test's deadline at test setup from its
 effective pytest-timeout, minus three grace periods (reports, reap, GPU
 release) so the pool fails one test before pytest-timeout kills the whole
 pytest process. Every pool call in that test, spawn included, is bounded by
@@ -51,7 +51,7 @@ Reset between tests
 Ranks are seeded to ``_RNG_SEED`` before their first task. After a passing test
 body each rank restores ``os.environ`` to its post-spawn contents, re-seeds
 ``random``/``numpy``/``torch``/CUDA, clears the logger's log-once memory and
-Dynamo caches, resets the visual_gen mesh singletons and empties the CUDA
+Dynamo caches, resets cuDNN plans and the visual_gen mesh singletons and empties the CUDA
 allocator cache. Nothing in the reset is collective: a test may let some ranks
 return early while others keep computing, and the parent's wait for every
 rank's report is the fence (a rank stuck in a collective a test leaked never
@@ -60,7 +60,7 @@ created on top of the world group, and torch's current-mesh context stack, are
 destroyed at the start of the next task instead, when every rank is known to
 be idle: destroying a NCCL sub-group waits for the group's peers. Not covered:
 torch's default dtype, grad mode and backend flags, and any other module
-global a test mutates. A test that changes such state runs with
+global a test mutates. Tests must restore such state or run with
 ``reuse=False``.
 
 Lifetime
@@ -70,7 +70,7 @@ pytest run), ``module`` (the conftest shuts pools down at each test file's
 teardown), or ``test`` (fresh ranks for every ``run_distributed`` call, which
 is what ``mp.spawn`` did; a pytest test making several calls spawns several
 times). A pool is also retired when the parent's env / ``sys.path`` no longer
-match what the ranks froze at spawn. Under pytest-xdist workers the lifetime
+match what the ranks froze at spawn. XDG_CACHE_HOME is sent per task. Under pytest-xdist workers the lifetime
 is forced to ``test``, since parallel pytest processes would multiply live
 pools on the same GPUs.
 
@@ -229,11 +229,20 @@ def _destroy_extra_process_groups() -> None:
         resources.mesh_stack.clear()
 
 
+def reset_cudnn_plans() -> None:
+    """Clear in-memory plans without importing the model in unrelated tests."""
+    cudnn_conv = sys.modules.get("tensorrt_llm._torch.visual_gen.models.wan.cudnn_conv")
+    if cudnn_conv is not None:
+        cudnn_conv._plan_choices = None
+        cudnn_conv._convs.clear()
+
+
 def _reset_rank_state(env_snapshot: dict[str, str]) -> None:
     import torch
 
     os.environ.clear()
     os.environ.update(env_snapshot)
+    reset_cudnn_plans()
     _reseed()
 
     # Only touch singletons of modules the test actually loaded; importing
@@ -298,6 +307,7 @@ def _rank_main(
         )
         for name in preload:
             importlib.import_module(name)
+        importlib.import_module("test_common.magic_import")
         _reseed()
     except Exception:
         result_conn.send((_ERROR, traceback.format_exc()))
@@ -316,10 +326,16 @@ def _rank_main(
             break
         try:
             _destroy_extra_process_groups()  # the previous test's; all ranks are idle now
-            fn, args, kwargs = pickle.loads(payload)
+            fn, args, kwargs, cache_home = pickle.loads(payload)
+            if cache_home is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = cache_home
             fn(rank, world_size, *args, **kwargs)
             _reset_rank_state(env_snapshot)
-        except Exception:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException:  # pytest outcomes also carry useful failure diagnostics
             result_conn.send((_ERROR, traceback.format_exc()))
             # Stay parked: the parent kills the whole pool. Exiting here would
             # run NCCL destructors against peers that may be wedged.
@@ -376,7 +392,7 @@ class _Pool:
         self.world_size = world_size
         self.backend = backend
         self.preload = preload
-        self.snapshot = _spawn_snapshot()
+        self.snapshot = _pool_snapshot()
         self._ranks: list[_Rank] = []
 
     # ---- lifecycle ----
@@ -507,6 +523,7 @@ class _Pool:
         """
         pending = {r.result_conn: i for i, r in enumerate(self._ranks)}
         reports: dict[int, tuple[str, Any]] = {}
+        eof_ranks: set[int] = set()
         first_failure_at: float | None = None
 
         def note_failure() -> None:
@@ -541,15 +558,23 @@ class _Pool:
                 try:
                     status, detail = obj.recv()
                 except EOFError:  # rank died before reporting
-                    del pending[obj]
+                    eof_ranks.add(pending.pop(obj))
                     note_failure()
                     continue
                 reports[pending.pop(obj)] = (status, detail)
                 if status != expect:
                     note_failure()
 
-        if not pending and all(s == expect for s, _ in reports.values()):
+        if len(reports) == self.world_size and all(s == expect for s, _ in reports.values()):
             return
+        for i in eof_ranks:
+            proc = self._ranks[i].proc
+            if proc.is_alive():
+                now = time.monotonic()
+                remaining = _GRACE_SECONDS - (now - (first_failure_at or now))
+                if deadline_at is not None:
+                    remaining = min(remaining, deadline_at - now)
+                proc.join(timeout=max(0.0, remaining))
         failed = [i for i, (s, _) in reports.items() if s != expect]
         dead = [i for i, r in enumerate(self._ranks) if i not in reports and not r.proc.is_alive()]
         parts = []
@@ -595,6 +620,18 @@ def _retire(pool: _Pool, reason: str) -> None:
         raise WorkerPoolError(f"retired {pool.world_size}-rank {pool.backend} pool:\n{problems}")
 
 
+def _pool_snapshot() -> tuple[dict[str, str], list[str]]:
+    env, paths = _spawn_snapshot()
+    # The VisualGen fixture supplies a private directory for each task.
+    env.pop("XDG_CACHE_HOME", None)
+    return env, paths
+
+
+def end_of_module() -> None:
+    if lifetime() == "module":
+        shutdown_all()
+
+
 def _acquire(
     world_size: int, backend: str, preload: tuple[str, ...], deadline_at: float | None
 ) -> _Pool:
@@ -604,7 +641,7 @@ def _acquire(
         # Died while parked (OOM killer, NCCL watchdog): not this test's failure.
         _retire(pool, "rank died while idle")
         pool = None
-    if pool is not None and pool.snapshot != _spawn_snapshot():
+    if pool is not None and pool.snapshot != _pool_snapshot():
         _retire(pool, "env/sys.path changed since spawn")
         pool = None
     if pool is None:
@@ -679,7 +716,7 @@ def run_distributed(
     test.
     """
     # Everything that can fail without a rank existing comes first.
-    payload = pickle.dumps((fn, args, kwargs))
+    payload = pickle.dumps((fn, args, kwargs, os.environ.get("XDG_CACHE_HOME")))
     what = getattr(fn, "__name__", repr(fn))
     mode = lifetime()
     deadline_at = _deadline_for(timeout)
