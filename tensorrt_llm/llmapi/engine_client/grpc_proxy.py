@@ -8,11 +8,10 @@ import asyncio
 import concurrent.futures
 import copy
 import dataclasses
-import ipaddress
 import math
+import operator
 import os
 import queue as stdlib_queue
-import re
 import struct
 import threading
 import time
@@ -42,6 +41,14 @@ from tensorrt_llm.executor.zmq_wire.codec import (
     ZmqStepResponse,
     ZmqStepResult,
     _decode_frame_rows,
+)
+from tensorrt_llm.llmapi.engine_client._endpoint_config import (
+    ENGINE_CONTROL_TIMEOUT_ENV,
+    ENGINE_READY_TIMEOUT_ENV,
+    ENGINE_SERVER_INFO_DEBUG_ENV,
+    is_truthy_env_flag,
+    parse_engine_timeout_env,
+    validate_engine_endpoint,
 )
 from tensorrt_llm.llmapi.engine_client._error_policy import (
     PUBLIC_DECODE_ERROR_MESSAGE,
@@ -220,7 +227,6 @@ DEFAULT_ENGINE_LOST_TIMEOUT_S = 30.0
 HEALTH_POLL_SECONDS = 5.0
 
 _T = TypeVar("_T")
-_HOST_RE = re.compile(r"[A-Za-z0-9._-]+")
 _DEFAULT_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.max_send_message_length", 64 << 20),
     ("grpc.max_receive_message_length", 64 << 20),
@@ -231,97 +237,6 @@ _DEFAULT_CHANNEL_OPTIONS: tuple[tuple[str, int], ...] = (
     ("grpc.http2.bdp_probe", 1),
     ("grpc.http2.lookahead_bytes", 4 * 1024 * 1024),
 )
-
-
-def _is_valid_port(port_str: str) -> bool:
-    return port_str.isascii() and port_str.isdigit() and 0 < int(port_str) < 65536
-
-
-def _is_valid_host_port(host_port: str) -> bool:
-    host, sep, port = host_port.rpartition(":")
-    if not sep or not host:
-        return False
-    if host.startswith("[") and host.endswith("]"):
-        try:
-            ipaddress.IPv6Address(host[1:-1])
-            valid_host = True
-        except ValueError:
-            valid_host = False
-    else:
-        valid_host = _HOST_RE.fullmatch(host) is not None
-    return valid_host and _is_valid_port(port)
-
-
-def _is_valid_ipv4_port(host_port: str) -> bool:
-    host, sep, port = host_port.rpartition(":")
-    if not sep or not host or not _is_valid_port(port):
-        return False
-    try:
-        ipaddress.IPv4Address(host)
-    except ValueError:
-        return False
-    return True
-
-
-def _is_valid_ipv6_port(host_port: str) -> bool:
-    host, sep, port = host_port.rpartition(":")
-    if not sep or not host.startswith("[") or not host.endswith("]") or not _is_valid_port(port):
-        return False
-    try:
-        ipaddress.IPv6Address(host[1:-1])
-    except ValueError:
-        return False
-    return True
-
-
-def validate_engine_endpoint(raw_endpoint: str) -> str:
-    """Validate and return a normalized ``TLLM_ENGINE_ENDPOINT`` target string."""
-    endpoint = raw_endpoint.strip()
-    if not endpoint:
-        raise ValueError("TLLM_ENGINE_ENDPOINT must not be empty")
-    if any(ch.isspace() for ch in endpoint):
-        valid = False
-    elif endpoint.startswith("unix:///"):
-        valid = len(endpoint[len("unix:///") :].lstrip("/")) > 0
-    elif endpoint.startswith("unix:"):
-        rest = endpoint[len("unix:") :]
-        valid = len(rest) > 0 and not rest.startswith("//")
-    elif endpoint.startswith("unix-abstract:"):
-        valid = len(endpoint[len("unix-abstract:") :]) > 0
-    elif endpoint.startswith("dns:///"):
-        valid = _is_valid_host_port(endpoint[len("dns:///") :])
-    elif endpoint.startswith("ipv4:"):
-        parts = endpoint[len("ipv4:") :].split(",")
-        valid = bool(parts) and all(_is_valid_ipv4_port(p) for p in parts)
-    elif endpoint.startswith("ipv6:"):
-        parts = endpoint[len("ipv6:") :].split(",")
-        valid = bool(parts) and all(_is_valid_ipv6_port(p) for p in parts)
-    else:
-        valid = _is_valid_host_port(endpoint)
-    if not valid:
-        raise ValueError(
-            "TLLM_ENGINE_ENDPOINT must be host:port (with an IPv6 host in brackets "
-            "as in [::1]:8000), dns:///host:port, ipv4:/ipv6: or unix:///path, got "
-            f"{endpoint!r}"
-        )
-    return endpoint
-
-
-def parse_engine_timeout_env(env_name: str, default: float) -> float:
-    """Parse a positive finite timeout from an environment variable, or return ``default``."""
-    raw = os.getenv(env_name)
-    if raw is None:
-        return default
-    stripped = raw.strip()
-    if not stripped:
-        raise ValueError(f"{env_name} must be a finite number greater than 0, got {raw!r}")
-    try:
-        value = float(stripped)
-    except ValueError as exc:
-        raise ValueError(f"{env_name} must be a finite number greater than 0, got {raw!r}") from exc
-    if not (0.0 < value < float("inf")):
-        raise ValueError(f"{env_name} must be a finite number greater than 0, got {raw!r}")
-    return value
 
 
 def _sanitize_non_finite(value: object) -> object:
@@ -627,8 +542,14 @@ def _put_front(queue: object, item: object) -> None:
         put(item)
 
 
-# Bounded wait for the pending-result sweep at shutdown.
-_SHUTDOWN_SWEEP_TIMEOUT_S = 5.0
+_FRAME_ROW_VALUES = operator.attrgetter(
+    *(field.name for field in dataclasses.fields(wire_codec.FrameRow) if field.init)
+)
+
+
+def _copy_frame_row(row: wire_codec.FrameRow) -> wire_codec.FrameRow:
+    """Shallow-copy a FrameRow preserving every dataclass field without per-call introspection."""
+    return wire_codec.FrameRow(*_FRAME_ROW_VALUES(row))
 
 
 def _engine_fatal_message(row: wire_codec.FrameRow) -> str | None:
@@ -651,39 +572,6 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
     """
 
     is_external_grpc_engine: bool = True
-
-    @staticmethod
-    def _resolve_hub_tokenizer_dir(
-        tokenizer_spec: str,
-        *,
-        llm_args: object = None,
-    ) -> Path | None:
-        """Download metadata files for a Hub tokenizer repo spec without fetching weights."""
-        if not tokenizer_spec or tokenizer_spec.startswith((".", "/", "~")):
-            return None
-        from tensorrt_llm.llmapi.llm_utils import _REMOTE_METADATA_PATTERNS
-        from tensorrt_llm.llmapi.utils import download_hf_partial
-
-        patterns = list(_REMOTE_METADATA_PATTERNS)
-        if bool(getattr(llm_args, "trust_remote_code", False)):
-            patterns.append("*.py")
-        model_spec = getattr(llm_args, "model", None)
-        same_as_model = (
-            isinstance(model_spec, (str, Path)) and str(model_spec).strip() == tokenizer_spec
-        )
-        revision = getattr(llm_args, "tokenizer_revision", None) or (
-            getattr(llm_args, "revision", None) if same_as_model else None
-        )
-        try:
-            cached = download_hf_partial(
-                tokenizer_spec,
-                allow_patterns=patterns,
-                revision=revision,
-            )
-            return cached if cached.is_dir() else None
-        except Exception as exc:
-            logger.warning(f"Failed to download tokenizer metadata for {tokenizer_spec!r}: {exc}")
-            return None
 
     def __init__(
         self,
@@ -750,6 +638,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         # is safe even when __init__ raises early.
         self._closing = False
         self._shutdown_lock = threading.Lock()
+        self._retry_shutdown_sweep = False
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._channel: grpc.aio.Channel | None = None
@@ -802,12 +691,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         self._ready_timeout = (
             float(ready_timeout)
             if ready_timeout is not None
-            else parse_engine_timeout_env("TLLM_ENGINE_READY_TIMEOUT", DEFAULT_READY_TIMEOUT_S)
+            else parse_engine_timeout_env(ENGINE_READY_TIMEOUT_ENV, DEFAULT_READY_TIMEOUT_S)
         )
         self._control_timeout = (
             float(control_timeout)
             if control_timeout is not None
-            else parse_engine_timeout_env("TLLM_ENGINE_CONTROL_TIMEOUT", DEFAULT_CONTROL_TIMEOUT_S)
+            else parse_engine_timeout_env(ENGINE_CONTROL_TIMEOUT_ENV, DEFAULT_CONTROL_TIMEOUT_S)
         )
         if not (0.0 < self._ready_timeout < float("inf")):
             raise ValueError(
@@ -1201,10 +1090,20 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         for key in [k for k in list(self._frag_states) if k[0] == client_id]:
             self._frag_states.pop(key, None)
 
-    def _fail_all_pending_results(self, error: BaseException | str) -> None:
-        """Deliver a terminal error to every pending GenerationResult so none hangs."""
+    def _fail_all_pending_results(
+        self, error: BaseException | str, *, blocking: bool = True
+    ) -> bool:
+        """Fail all pending results. Return False if a lock prevents an immediate sweep."""
         async_queues_by_loop: dict[asyncio.AbstractEventLoop, list[_SyncQueue]] = {}
-        with self._results_lock:
+        if not self._results_lock.acquire(blocking=blocking):
+            return False
+        try:
+            # A GC finalizer can run while the caller holds a result queue's mutex.
+            if not blocking and any(
+                isinstance(result.queue, stdlib_queue.Queue) and result.queue.mutex.locked()
+                for result in self._results.values()
+            ):
+                return False
             pending = list(self._results.items())
             self._results.clear()
             self._client_to_handle.clear()
@@ -1243,6 +1142,8 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                         f"Failed to enqueue terminal error for request {client_id} "
                         f"(ignored): {queue_exc!r}"
                     )
+        finally:
+            self._results_lock.release()
 
         for ev_loop, queues in async_queues_by_loop.items():
             try:
@@ -1251,6 +1152,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 logger.warning(
                     "grpc_proxy: EventLoopShutdownError because caller event loop is not running"
                 )
+        return True
 
     def _set_fatal_error(self, error: BaseException) -> None:
         super()._set_fatal_error(error)
@@ -1666,6 +1568,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                             pb.common_pb2.ERROR_CODE_SLOW_CONSUMER,
                             f"Slow consumer queue overflow: {self._max_queued_responses} "
                             "unread responses buffered",
+                            retry_scope=retry_scope_for_phase(pb.common_pb2.PHASE_AGGREGATED),
                         ),
                         client_id,
                     )
@@ -1857,23 +1760,10 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             return row
         label, _seq_tokens = entries[idx]
         if isinstance(label, int) and label not in user_stop_token_ids:
-            return wire_codec.FrameRow(
-                handle=row.handle,
-                seq=row.seq,
-                tokens=row.tokens,
-                finish=pb.common_pb2.FINISH_REASON_END_ID,
-                row_flags=row.row_flags,
-                stop_index=wire_codec.NO_STOP_INDEX,
-                replace_from=row.replace_from,
-                cum_logprob=row.cum_logprob,
-                decoding_iter=row.decoding_iter,
-                cached_tokens=row.cached_tokens,
-                avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
-                lp_sampled=row.lp_sampled,
-                lp_rank=row.lp_rank,
-                lp_topk=row.lp_topk,
-                extra=row.extra,
-            )
+            remapped = _copy_frame_row(row)
+            remapped.finish = pb.common_pb2.FINISH_REASON_END_ID
+            remapped.stop_index = wire_codec.NO_STOP_INDEX
+            return remapped
         return row
 
     def _on_frame_rows(self, frame_seq: int, rows: list[wire_codec.FrameRow]) -> None:
@@ -1894,23 +1784,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
                 )
                 stop_meta = self._stop_entries_by_client.get(client_id)
                 if client_id != int(row.handle):
-                    row = wire_codec.FrameRow(
-                        handle=client_id,
-                        seq=row.seq,
-                        tokens=row.tokens,
-                        finish=row.finish,
-                        row_flags=row.row_flags,
-                        stop_index=row.stop_index,
-                        replace_from=row.replace_from,
-                        cum_logprob=row.cum_logprob,
-                        decoding_iter=row.decoding_iter,
-                        cached_tokens=row.cached_tokens,
-                        avg_decoded_tokens_per_iter=row.avg_decoded_tokens_per_iter,
-                        lp_sampled=row.lp_sampled,
-                        lp_rank=row.lp_rank,
-                        lp_topk=row.lp_topk,
-                        extra=row.extra,
-                    )
+                    remapped = _copy_frame_row(row)
+                    remapped.handle = client_id
+                    row = remapped
                 row = self._resolve_stop_sequence_row(row, stop_meta)
                 remapped_rows.append(row)
 
@@ -2812,8 +2688,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             "host_build": host_build,
             "instance_id": caps.disagg.instance_id if caps.HasField("disagg") else "",
         }
-        debug_val = os.getenv("TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG", "").strip().lower()
-        if debug_val in ("1", "true", "yes", "on"):
+        if is_truthy_env_flag(os.getenv(ENGINE_SERVER_INFO_DEBUG_ENV, "")):
             block["endpoint"] = self.endpoint
             block["session_id"] = int(self._session.session_id) if self._session else 0
         return block
@@ -2880,10 +2755,31 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         return self.endpoint.startswith(("unix:", "unix-abstract:"))
 
     def shutdown(self) -> None:
-        """Idempotently close session/channel, stop the event loop thread, and fail pending results."""
+        """Close the session/channel, stop the event-loop thread, and fail pending results.
+
+        Safe to call repeatedly once teardown succeeds. When both ``_results_lock`` and
+        every pending result queue mutex are free, pending results are failed inline before
+        returning; if either lock is held concurrently (for example during a GC finalizer
+        or an active consumer ``Queue.get``), the sweep is handed off to a daemon thread
+        and may complete shortly after ``shutdown()`` returns.
+
+        Raises:
+            RuntimeError: If a lock prevents an inline sweep and starting the background
+                cleanup thread fails; the proxy marks itself for retry so an explicit
+                ``shutdown()`` caller can retry after releasing the lock. The ``__del__``
+                finalizer suppresses this exception and has no subsequent caller to retry,
+                so pending results can remain unfailed if finalization hits thread-creation
+                failure (for example during interpreter shutdown).
+        """
         with self._shutdown_lock:
-            if self._closing and self._loop is None and self._thread is None:
+            if (
+                self._closing
+                and self._loop is None
+                and self._thread is None
+                and not self._retry_shutdown_sweep
+            ):
                 return
+            self._retry_shutdown_sweep = False
             self._closing = True
             self.doing_shutdown = True
             self._healthy = False
@@ -2966,13 +2862,9 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         )
 
     def _fail_pending_on_shutdown(self, error: EngineDeadError) -> None:
-        """Fail pending results without blocking on locks the calling thread may hold.
-
-        ``shutdown()`` can run from a GC finalizer on a thread that already holds
-        ``_results_lock`` or a result queue's mutex (the event-loop thread while it
-        delivers rows, or a caller inside ``abort_request``), so the sweep runs on a
-        short-lived thread and the caller waits for it only for a bounded time.
-        """
+        """Sweep inline when both locks are free, or defer to a daemon thread if busy."""
+        if self._fail_all_pending_results(error, blocking=False):
+            return
         sweeper = threading.Thread(
             target=self._fail_all_pending_results,
             args=(error,),
@@ -2982,10 +2874,12 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         try:
             sweeper.start()
         except RuntimeError:
-            # New threads cannot start during interpreter shutdown.
-            self._fail_all_pending_results(error)
-            return
-        sweeper.join(timeout=_SHUTDOWN_SWEEP_TIMEOUT_S)
+            # Never wait on a lock the finalizer may hold. Explicit shutdown() callers
+            # can retry after releasing the lock; __del__ suppresses this exception.
+            if not self._fail_all_pending_results(error, blocking=False):
+                with self._shutdown_lock:
+                    self._retry_shutdown_sweep = True
+                raise
 
     def __del__(self) -> None:
         try:

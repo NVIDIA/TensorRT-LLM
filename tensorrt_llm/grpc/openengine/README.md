@@ -40,6 +40,14 @@ TLLM_ENGINE_ENDPOINT=127.0.0.1:50051 trtllm-serve /models/my-model \
 Leave `TLLM_ENGINE_ENDPOINT` unset to run a local engine. Remote startup waits
 up to `TLLM_ENGINE_READY_TIMEOUT` (default 1800 seconds) for readiness.
 `TLLM_ENGINE_CONTROL_TIMEOUT` defaults to 5 seconds per control RPC.
+Set `TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` to a truthy value (`1`, `true`, `yes`,
+or `on`; unset means disabled) to include the remote endpoint and session ID in
+the HTTP `GET /server_info` engine diagnostics block.
+
+All four `TLLM_ENGINE_*` variables must be set in the process environment;
+YAML or `LLM(env_overrides=...)` entries that supply an unset endpoint or
+timeout variable, or that change an active process value (including enabling
+`TLLM_ENGINE_GRPC_SERVER_INFO_DEBUG` when unset), fail startup.
 
 - `GetServerInfo` reports the engine's parallelism, batch and token limits,
   KV block size and rank-targeting support. When the engine owns placement,

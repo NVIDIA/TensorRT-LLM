@@ -3108,6 +3108,14 @@ class KimiLinearForCausalLM(
         return "PYTHON"
 
     @staticmethod
+    def get_recurrent_state_dtype(
+        pretrained_config: Any, requested_dtype: torch.dtype | None, stochastic_rounding: bool
+    ) -> torch.dtype | None:
+        from ..modules.kimi_kda.cache_manager import get_kimi_state_dtype
+
+        return get_kimi_state_dtype(pretrained_config, requested_dtype, stochastic_rounding)
+
+    @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
