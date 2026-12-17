@@ -38,8 +38,8 @@ PyTorch cache, so the mapping that failed for lack of memory can succeed. A mapp
 down to zero free bytes, and only the driver-side allocation fails then. The driver also reports
 "out of memory" for a mapping while the device has plenty of free memory; emptying the PyTorch cache
 then gains nothing and unmaps pages PyTorch must map again, and a PyTorch mapping that fails is not
-retried. After a recovered transfer the reserve is refilled. The sender allocates the reserve when it
-first posts a transfer that can be retried, and releases it at shutdown.
+retried. The sender allocates the reserve after its first recovered re-post, refills it after each later
+recovered transfer, and releases it at shutdown.
 
 Settings (module constants): ``MAX_RETRIES`` retries per request (posts = 1 + this), a first backoff of
 ``BACKOFF_MS`` growing x4 per retry, no retry starting later than ``BUDGET_MS`` after the first post,
@@ -109,8 +109,8 @@ def is_retryable(detail: Optional[str]) -> bool:
 class MapReserve:
     """Device memory held outside PyTorch for transfer-agent peer mappings.
 
-    Allocated as physical chunks (cuMemCreate, never mapped) before the first transfer that can be
-    retried, so PyTorch's expandable segments cannot grow into it. A retry releases it with cuMemRelease (no
+    Allocated as physical chunks (cuMemCreate, never mapped) after the first recovered re-post, so
+    PyTorch's expandable segments cannot grow into it. A retry releases it with cuMemRelease (no
     device synchronization) so the failing mapping finds free memory; a recovered transfer refills it.
     """
 

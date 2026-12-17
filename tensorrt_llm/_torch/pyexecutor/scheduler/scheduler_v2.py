@@ -680,6 +680,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Generation requests held out of this pass by the attention-DP decode
         # deferral (adp_decode_defer); set per schedule_request.
         self._decode_hold_ids: frozenset = frozenset()
+        # Generation requests the last pass kept resident without scheduling them (beyond the resident decode
+        # forward cap, or held by the decode deferral): they keep their KV cache, and their drafter keeps its slot.
+        self._held_generation_ids: set[int] = set()
         self._retiring_gen_receives_probe: Callable[[], bool] = lambda: False
         # Registered by PyExecutor; see set_disagg_transfer_admission_controller.
         self._disagg_transfer_controller = None
@@ -708,6 +711,11 @@ class KVCacheV2Scheduler(RequestScheduler):
         sequence slot kept) and are not scheduled this step.
         """
         self._resident_decode = policy
+
+    @property
+    def held_generation_ids(self) -> frozenset[int]:
+        """Generation requests the last ``schedule_request`` kept resident without scheduling them."""
+        return frozenset(self._held_generation_ids)
 
     def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
         try:
@@ -965,6 +973,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._track_launched_context(active_requests)
         resident_decode = self._resident_decode
         resident_candidates = None
+        self._held_generation_ids = set()
         if resident_decode is not None:
             active_requests, resident_candidates = self._resident_decode_order(
                 resident_decode, active_requests, inflight_request_ids
@@ -1383,6 +1392,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # resumes from its host tokens when it runs again.
                     if getattr(req, "py_batch_idx", None) is not None:
                         self._clear_request_runtime_state(req)
+                    self._held_generation_ids.add(req.py_request_id)
                     req_it += 1
                     continue
                 if self._decode_hold_ids and req.py_request_id in self._decode_hold_ids:
@@ -1390,6 +1400,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # resident path, it runs on a later step from its host tokens.
                     if getattr(req, "py_batch_idx", None) is not None:
                         self._clear_request_runtime_state(req)
+                    self._held_generation_ids.add(req.py_request_id)
                     req_it += 1
                     continue
                 peft_pages = budget.peft_pages_needed(req)

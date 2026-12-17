@@ -537,6 +537,31 @@ def test_forced_resume_accounting_and_drafter_lifecycle(kind, settings):
     assert 4 not in worker._req_to_slot and len(worker._free_slots) == 1
 
 
+@pytest.mark.parametrize("kind", ["dflash", "dspark"])
+def test_requests_held_resident_by_the_scheduler_keep_their_drafter_slot(kind):
+    """A request the scheduler holds resident (resident decode seats or decode deferral) keeps its drafter slot."""
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    p = policy()
+    reqs = running(p, start_id=1)
+    scheduler = Mock(spec=KVCacheV2Scheduler)
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[:1], [], [], 1)
+    scheduler.held_generation_ids = frozenset({2})
+    ex = executor_for_preemption(p, reqs, scheduler)
+    worker, prepare = drafter(kind)
+    prepare([1, 2])
+    slots = dict(worker._req_to_slot)
+    worker._ctx_len[slots[2]] = 77
+
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert [req.py_request_id for req in scheduled.generation_requests] == [1]
+    assert scheduled.paused_in_place_ids == {2}
+    prepare([1], scheduled.paused_in_place_ids)
+    assert worker._req_to_slot == slots and int(worker._ctx_len[slots[2]]) == 77
+
+
 @pytest.mark.parametrize("settings", [ON, SLO])
 @pytest.mark.parametrize("force_resume", [False, True])
 @pytest.mark.parametrize("replay_only", [False, True])

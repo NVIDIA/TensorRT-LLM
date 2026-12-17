@@ -70,11 +70,9 @@ from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            should_use_separate_draft_kv_cache)
 from ..virtual_memory import scope as virtual_memory_scope
 from ._util import (KvCacheCreator, _adjust_torch_mem_fraction,
-                    context_only_torch_mem_safety_margin,
                     create_py_executor_instance, create_py_executor_resources,
-                    instantiate_sampler, is_agg_helix, is_context_only_server,
-                    is_disagg_enabled, is_mla,
-                    kv_cache_manager_v2_incompatible_features)
+                    instantiate_sampler, is_agg_helix, is_disagg_enabled,
+                    is_mla, kv_cache_manager_v2_incompatible_features)
 from .config_utils import (is_decode_only, is_minimax_m3,
                            resolve_cache_transceiver_config,
                            uses_fp4_mla_attention, uses_vswa_kv_cache_layout)
@@ -2026,11 +2024,8 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
-    context_only = is_context_only_server(model_engine, kv_connector_manager)
     torch_mem_fraction = _adjust_torch_mem_fraction(
-        context_only_torch_mem_safety_margin(
-            runtime_hooks_of(model_engine.model).torch_mem_safety_margin,
-            context_only))
+        runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
     if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
         py_executor.register_torch_mem_fraction(torch_mem_fraction)
 

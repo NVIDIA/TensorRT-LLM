@@ -238,8 +238,17 @@ def test_transient_backend_error_is_reposted_and_recovers(map_reserve: Mock) -> 
     assert sender._agent.submit_transfer_requests.call_count == 2
     sender._agent.submit_transfer_requests.assert_called_with(request)
     first.release.assert_called_once_with()
-    # The retry path allocates the map reserve on its first entry.
+    # The first recovered re-post allocates the map reserve.
     map_reserve.assert_called_once_with(0, xfer_retry.MAP_RESERVE_MB)
+
+
+def test_transfer_without_retry_does_not_allocate_map_reserve(map_reserve: Mock) -> None:
+    sender, mod = _sender([_status(True)])
+    task = _task(mod)
+
+    assert sender._submit_transfer(task, 3, _request(mod)) == (True, None)
+    map_reserve.assert_not_called()
+    assert task._native_inflight == 0
 
 
 def test_map_reserve_is_created_once_and_released(map_reserve: Mock) -> None:

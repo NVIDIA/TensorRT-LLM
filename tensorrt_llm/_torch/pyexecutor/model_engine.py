@@ -318,10 +318,9 @@ class ModelEngine:
                 self.moe_load_balancer = moe_load_balancer
         else:
             self.model = model
-        if runtime_hooks_of(self.model).top_p_renorm_deterministic:
-            from .sampler.ops.flashinfer import set_top_p_renorm_deterministic
+        from .sampler.ops.flashinfer import set_top_p_renorm_deterministic
 
-            set_top_p_renorm_deterministic(True)
+        set_top_p_renorm_deterministic(runtime_hooks_of(self.model).top_p_renorm_deterministic)
         self.spec_decode_fast_paths = _spec_decode_fast_paths(self.model)
         self.spec_samples_sharded_temperature = _spec_samples_sharded_temperature(self.model)
 

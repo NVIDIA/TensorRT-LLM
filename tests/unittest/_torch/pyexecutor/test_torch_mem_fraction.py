@@ -238,3 +238,16 @@ def test_py_executor_shutdown_continues_if_memory_fraction_query_fails(monkeypat
     assert executor._closed is True
     assert not hasattr(executor, "model_engine")
     assert py_executor_mod._ACTIVE_TORCH_MEM_FRACTIONS == {}
+
+
+@pytest.mark.parametrize(
+    "free_memory, expected",
+    [
+        (None, 60 * GiB),  # No declared free memory: main's budget.
+        (18 * GiB, 52 * GiB),  # Lowered to leave 18 GiB of the 70 GiB base free.
+        (5 * GiB, 60 * GiB),  # The budget already leaves it free.
+        (80 * GiB, 60 * GiB),  # A non-positive lowered budget falls back to main's budget.
+    ],
+)
+def test_context_only_kv_free_memory_lowers_the_kv_budget(free_memory, expected):
+    assert _util.context_only_kv_cache_memory(60 * GiB, 70 * GiB, free_memory) == expected

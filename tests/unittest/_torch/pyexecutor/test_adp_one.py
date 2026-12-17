@@ -286,7 +286,7 @@ def test_every_rank_agrees_whether_adp_one_runs(requested, digests, engaged):
 
     def rank_fn(rank):
         ex = _executor(dist.for_rank(rank), digest=digests[rank])
-        PyExecutor._agree_adp_exchanges(ex, requested=requested[rank], killed_parts=())
+        PyExecutor._agree_adp_exchanges(ex, requested=requested[rank])
         return (
             ex._adp_one,
             ex.model_engine.cuda_graph_runner.enable_adp_one.called,
@@ -322,7 +322,7 @@ def test_m31_dep_still_agrees_the_int64_exchange_and_adp_one():
     def rank_fn(rank):
         ex = _executor(_NativeInt64(**vars(dist.for_rank(rank))))
         ex._adp_one_requested = True
-        PyExecutor._agree_adp_exchanges(ex, killed_parts=())
+        PyExecutor._agree_adp_exchanges(ex)
         return ex._adp_one, ex.adp_router.uses_int64_rank_state_exchange()
 
     assert _run(2, rank_fn) == [(True, True)] * 2

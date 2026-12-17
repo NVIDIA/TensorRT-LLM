@@ -1131,9 +1131,6 @@ class SpecMetadata:
     # Verify a generation-only step's hidden states without the row gather
     # (deploy-time; RuntimeHooks.skip_verify_row_gather).
     skip_verify_row_gather: bool = False
-    # Re-upload a drafter's batch_indices / batch-to-slot map only when they
-    # change (RuntimeHooks.spec_batch_map_changed_only; read by DFlash).
-    batch_map_changed_only: bool = False
     # Advanced-sampling specialization (deploy-time; from DecodingBaseConfig.advanced_sampling_mode).
     advanced_sampling_mode: AdvancedSamplingMode = AdvancedSamplingMode.FULL
     # Whether the occurrence penalties are enabled (deploy-time; from

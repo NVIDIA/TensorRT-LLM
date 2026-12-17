@@ -1062,13 +1062,6 @@ def _emit_gen_ingress(self, requests) -> None:
             )
 
 
-def _gpu_times_kwargs(gpu_times_cache: Optional[dict]) -> dict:
-    """The emit gate's shared GPU time cache as a keyword argument, or none (main's call) when the gate is off."""
-    return {} if gpu_times_cache is None else {
-        "gpu_times_cache": gpu_times_cache
-    }
-
-
 @dataclasses.dataclass
 class PyExecutorResources:
     """Resources and capacities replaced between profiling and serving.
@@ -3159,10 +3152,6 @@ class PyExecutor:
         report(frozenset() if batch is None else frozenset(
             req.py_request_id
             for req in batch.scheduled_requests.context_requests))
-
-    def _postlaunch_admit_active(self) -> bool:
-        return self._postlaunch_in_loop and (self._postlaunch_build
-                                             or self._postlaunch_genprep)
 
     def _stage_postlaunch_items(self, items: list) -> list:
         """Stage this rank's routed generation-only items for a post-launch
@@ -7396,12 +7385,10 @@ class PyExecutor:
     # absorb a difference; the transport fields only choose how the per-step
     # exchanges run, and the stock form is always a safe common choice.
     _ADP_SCHEMA_FIELDS = ("rank_state_width", "kv_cache_load", "decode_defer")
-    _ADP_TRANSPORT_FIELDS = ("rstate_i64", "adp_one", "adp_one_fwd",
-                             "adp_one_ftr", "adp_one_votes", "graph_sizes")
+    _ADP_TRANSPORT_FIELDS = ("rstate_i64", "adp_one", "graph_sizes")
     _ADP_AGREEMENT_FIELDS = _ADP_SCHEMA_FIELDS + _ADP_TRANSPORT_FIELDS
 
-    def _local_adp_agreement(self, requested: bool,
-                             killed_parts: frozenset) -> List[int]:
+    def _local_adp_agreement(self, requested: bool) -> List[int]:
         """This rank's ``_ADP_AGREEMENT_FIELDS`` values."""
         router = getattr(self, "adp_router", None)
         tracker = getattr(self, "_kv_load_tracker", None)
@@ -7425,14 +7412,10 @@ class PyExecutor:
             int(decode_defer),
             int(rstate_i64),
             int(requested),
-            *(int(part not in killed_parts) for part in _ADP_ONE_PARTS),
             graph_sizes,
         ]
 
-    def _agree_adp_exchanges(
-            self,
-            requested: Optional[bool] = None,
-            killed_parts: Optional[Iterable[str]] = None) -> None:
+    def _agree_adp_exchanges(self, requested: Optional[bool] = None) -> None:
         """Agree once, at loop start, how the per-step attention-DP host exchanges run.
 
         Every multi-rank attention-DP rank enters this one fixed-size int64
@@ -7445,8 +7428,8 @@ class PyExecutor:
         keeps the stock exchanges: the pickled rank-state exchange and ADP-ONE
         off. Otherwise the int64 rank-state exchange runs when every rank asks
         for it, and each ADP-ONE part (padding + graph-shape exchange,
-        first-token gather skip, folded votes) when ADP-ONE is requested, every
-        rank can run it and the part is not in ``killed_parts``.
+        first-token gather skip, folded votes) when ADP-ONE is requested and
+        every rank can run it.
         """
         self._adp_one = False
         self._adp_one_ftr = False
@@ -7461,12 +7444,11 @@ class PyExecutor:
             # main's exchanges (the router's int64 rank-state gather) and runs
             # no startup collective, as on main.
             return
-        killed_parts = frozenset(() if killed_parts is None else killed_parts)
         mapping = self.dist.mapping
         structural = (mapping.pp_size == 1 and mapping.cp_size == 1
                       and not getattr(self, "_enable_remote_tail_adp", False))
         eligible = requested and structural
-        local = self._local_adp_agreement(requested, killed_parts)
+        local = self._local_adp_agreement(requested)
         rows = self.dist.tp_allgather_int64([*local, int(eligible)])
         num_fields = len(self._ADP_AGREEMENT_FIELDS)
         differing = [
@@ -7498,10 +7480,7 @@ class PyExecutor:
                 local[self._ADP_AGREEMENT_FIELDS.index("rstate_i64")])
             runnable = bool(requested
                             and rows[:, num_fields].astype(bool).all())
-            parts = {
-                part: runnable and part not in killed_parts
-                for part in _ADP_ONE_PARTS
-            }
+            parts = dict.fromkeys(_ADP_ONE_PARTS, runnable)
             if requested and not runnable:
                 logger.warning(
                     f"ADP-ONE requested but runnable on "
@@ -10907,7 +10886,6 @@ class PyExecutor:
         self._handle_canceled_requests()
         # Skip iter-1 emission when `_emit_first_token_responses` already
         # handled it.
-        # Main's call unless the disaggregated context emit gate shares a GPU time cache.
         finished_requests = self._handle_responses(
             emit_first_iter=not self.enable_early_first_token_response)
         attn_metadata = self.model_engine.attn_metadata
@@ -13639,6 +13617,9 @@ class PyExecutor:
                     retained_ids.add(req.py_request_id)
                     num_displaced -= 1
             scheduled_requests.paused_in_place_ids = frozenset(retained_ids)
+        if isinstance(self.scheduler, KVCacheV2Scheduler):
+            # Requests held resident this step keep their drafter slot as well.
+            scheduled_requests.paused_in_place_ids |= self.scheduler.held_generation_ids
         scheduled_requests.failed_requests = scheduler_output.failed_requests
 
         self._maybe_record_hang_diagnostic_phase("scheduled",

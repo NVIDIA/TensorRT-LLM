@@ -5294,18 +5294,16 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Tp2ctx(MiniMaxM3ForCausalLM):
     """
 
     # The step loop is the built-in model's. The late-compile detector arms after warmup, as on the generation
-    # targets: the server marks ready and logs any compile after it. The drafter re-uploads its batch maps only when
-    # they change. A pure context step (no generation rows) skips the overlap scheduler's KV-length correction, whose
-    # slices are empty, and the MSA KV-length metadata pass after it: no length moved, so the pass would rewrite the
-    # lengths, slots and valid-block counts with the values prepare() staged; the pass's inputs are then staged only
-    # if the pass is called.
+    # targets: the server marks ready and logs any compile after it. A pure context step (no generation rows) skips
+    # the overlap scheduler's KV-length correction, whose slices are empty, and the MSA KV-length metadata pass after
+    # it: no length moved, so the pass would rewrite the lengths, slots and valid-block counts with the values
+    # prepare() staged; the pass's inputs are then staged only if the pass is called.
     runtime_hooks = RuntimeHooks(
         sparse_attention=_msa_engine.sparse_attention_classes(),
         attention_backend_cls=_MSA_BACKEND_CLS,
         kv_cache_manager_cls=_MSA_KV_CACHE_MANAGER_CLS,
         late_compile_detect=True,
         context_skip_kv_lens_update=True,
-        spec_batch_map_changed_only=True,
         **M31_ENGINE_FEATURES,
         **M31_CTX_WORKER,
         msa=MsaRuntimePolicy(lazy_context_kv_update_inputs=True),

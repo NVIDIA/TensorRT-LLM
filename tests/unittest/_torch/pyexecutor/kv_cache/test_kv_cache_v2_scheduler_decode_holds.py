@@ -66,8 +66,11 @@ def _resident_scheduler(S, R, T=100, P=4):
 
 @pytest.mark.parametrize("S,R", [(1, 3), (2, 4)])
 def test_resident_forward_batch_is_capped_at_the_forward_cap(S, R):
-    out = _resident_scheduler(S, R).schedule_request([_gen(i) for i in range(R)], set())
+    sched = _resident_scheduler(S, R)
+    out = sched.schedule_request([_gen(i) for i in range(R)], set())
     assert ids(out.generation_requests) == list(range(S))
+    # The requests beyond the cap are reported as held, so their drafter keeps its slot.
+    assert sched.held_generation_ids == frozenset(range(S, R))
 
 
 def test_demoted_request_yields_to_a_newcomer_and_resumes_from_host_tokens():
@@ -116,8 +119,10 @@ def test_planned_request_is_held_once_and_the_holds_rotate():
     # The longest never-held prompt sits out; its overlap state is dropped.
     assert ids(out.generation_requests) == [0, 1, 2]
     assert reqs[3].py_batch_idx is None
+    assert sched.held_generation_ids == frozenset({3})
     # Without a new plan everyone steps.
     assert ids(sched.schedule_request(reqs, set()).generation_requests) == [0, 1, 2, 3]
+    assert sched.held_generation_ids == frozenset()
     _plan(policy, reqs, 1)
     assert ids(sched.schedule_request(reqs, set()).generation_requests) == [0, 1, 3]
 

@@ -2031,8 +2031,6 @@ class Sender(SenderBase):
                 # Reserve every group member until the worker can no longer write.
                 with task.lock:
                     task._native_inflight += 1
-            # The memory the re-post loop below releases before a re-post.
-            xfer_retry.init_map_reserve(self._device_id)
             try:
                 for index, member in enumerate(requests):
                     started_at = time.monotonic()
@@ -2089,6 +2087,9 @@ class Sender(SenderBase):
                         retry_index += 1
                         status = self._agent.submit_transfer_requests(member)
                     if retry_index:
+                        # Hold the map reserve from now on: memory is available again, and
+                        # later re-posts release it first.
+                        xfer_retry.init_map_reserve(self._device_id)
                         xfer_retry.note_recovered(
                             retry_index,
                             f"unique_rid={getattr(task, '_unique_rid', '?')} "

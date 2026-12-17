@@ -198,7 +198,6 @@ def dep_runtime_hooks() -> RuntimeHooks:
         pack_parallel_scatter=parallel_scatter,
         pack_in_graph=in_graph,
         pack_early_copy=early_copy,
-        spec_batch_map_changed_only=step,
         # The graph-shape exchange also agrees on the generation-only graph to replay, so a speculative step skips
         # the all-gather of the per-rank input counts that graph fixes.
         skip_adp_count_gather=step,

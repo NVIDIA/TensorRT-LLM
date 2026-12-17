@@ -721,9 +721,8 @@ class TestConsumePreviousBatch:
         manager.update_resources = MagicMock(side_effect=update_generation_resources)
         exe.resource_manager.update_resources.side_effect = update_resources
         exe.perf_manager = MagicMock()
-        # The disaggregated context emit gate passes its per-step GPU time cache (gpu_times_cache=...).
-        exe.perf_manager.compute_batch_gpu_times.side_effect = (
-            lambda requests, **kwargs: calls.append("compute_batch_gpu_times")
+        exe.perf_manager.compute_batch_gpu_times.side_effect = lambda requests: calls.append(
+            "compute_batch_gpu_times"
         )
 
         PyExecutor._consume_previous_batch_for_rebalance(exe)

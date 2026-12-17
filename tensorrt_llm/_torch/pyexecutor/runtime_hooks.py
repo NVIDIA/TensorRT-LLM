@@ -369,9 +369,6 @@ class RuntimeHooks:
     # counts join the step-input pack, and the spec sampler keeps its slot ids in
     # a device buffer it re-uploads only when they change.
     spec_small_h2d: bool = False
-    # The DFlash / standalone DSpark drafter re-uploads its batch_indices and batch-to-slot map only when they change
-    # (steady decode keeps both), instead of copying both every step.
-    spec_batch_map_changed_only: bool = False
     # Stage a decode step's inputs in fewer launches: attention metadata through a
     # private copy stream; a graph replay's ids, positions and speculative inputs in one launch each.
     stage_decode_inputs: bool = False
@@ -432,6 +429,10 @@ class RuntimeHooks:
     # peer buffers, kernel attribute and module loads), up to the memory free at that point. None keeps the
     # engine's default margin (1 GiB). The KV cache budget does not change.
     torch_mem_safety_margin: Optional[int] = None
+    # Disaggregated context-only server: device memory, in bytes, the KV cache budget leaves free after setup for the
+    # driver allocations that follow it (transfer-agent fragment pools and peer mappings, store transfer streams). A
+    # budget that already leaves it free, or that it would make non-positive, does not change. None keeps the budget.
+    context_only_kv_free_memory: Optional[int] = None
     # With long-prefill demotion on (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0), the
     # KV cache manager V2 scheduler classifies context requests by the prefix cache rather than
     # the router's estimate alone: an estimate above the threshold is checked once against the

@@ -31,6 +31,7 @@ from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
 from ..modules.logits_processor import LogitsProcessor
+from ..pyexecutor import device_copy
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.llm_request import ATTENTION_DP_DUMMY_REQUEST_ID
 from ..pyexecutor.resource_manager import BaseResourceManager, SpeculativeAcceptance
@@ -49,6 +50,12 @@ from .spec_tail_kernels import (
     store_context_latents,
 )
 from .vocab_parallel import VocabParallelHead, VocabShardedLogits
+
+
+class DFlashCopySite(device_copy.CopySiteEnum):
+    # DFlashWorker._write_ctx_len: the packed (slot, value) pairs of the context length, base page and stored-context
+    # tables, read at once by their scatters.
+    CTX_SLOT_UPDATES = ("dflash.ctx_slot_updates", device_copy.Direction.H2D)
 
 
 def _block_counts_are_full_rows(draft_kv_cache_manager) -> bool:
@@ -2770,8 +2777,11 @@ class DFlashWorker(SpecWorkerBase):
             for _, mapping, _ in entries:
                 flat.extend(mapping.keys())
                 flat.extend(int(value) for value in mapping.values())
-            packed = torch.tensor(flat, dtype=torch.long, pin_memory=pinned).to(
-                entries[0][0].device, non_blocking=True
+            packed = device_copy.upload(
+                DFlashCopySite.CTX_SLOT_UPDATES,
+                flat,
+                dtype=torch.long,
+                device=entries[0][0].device,
             )
             offset = 0
             for target, mapping, dtype in entries:

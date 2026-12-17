@@ -1882,10 +1882,12 @@ class KvCacheCreator:
 
         before_fraction = total_gpu_memory - peak_memory + allocated_bytes
         available_kv_mem = before_fraction * fraction
+        ctx_kv_free_memory = runtime_hooks_of(
+            self._model_engine.model).context_only_kv_free_memory
         ctx_kv_mem = context_only_kv_cache_memory(
             int(available_kv_mem), int(before_fraction),
-            is_context_only_server(self._model_engine,
-                                   self._kv_connector_manager))
+            ctx_kv_free_memory if is_context_only_server(
+                self._model_engine, self._kv_connector_manager) else None)
         if ctx_kv_mem < available_kv_mem:
             logger.info(
                 f"Context-only server: KV cache memory lowered from {available_kv_mem / (GB):.2f} "
@@ -6973,17 +6975,6 @@ def _try_infer_num_experts(model_config: ModelConfig) -> int:
 
 _DEFAULT_TORCH_MEM_SAFETY_MARGIN = 1024**3
 
-# A disaggregated context-only server keeps allocating device memory outside PyTorch after setup
-# (transfer-agent fragment pools and peer mappings, store transfer streams, library handles). The
-# PyTorch cap below only keeps its margin free, and PyTorch's expandable segments hold on to every
-# page they map, so with a small setup slack those allocations meet a full device: a peer mapping
-# fails (NIXL_ERR_BACKEND), and a PyTorch segment map racing them fails with a driver
-# out-of-memory error instead of the allocator's own release-and-retry. A context-only server
-# therefore sizes its KV cache to leave at least CTX_MIN_KV_SLACK bytes free after setup, and
-# caps PyTorch CTX_TORCH_MEM_MARGIN bytes below that free memory.
-CTX_MIN_KV_SLACK = 18 * 1024**3
-CTX_TORCH_MEM_MARGIN = 4 * 1024**3
-
 
 def is_context_only_server(model_engine, kv_connector_manager) -> bool:
     """Whether this executor serves only the disaggregated context phase.
@@ -6997,26 +6988,20 @@ def is_context_only_server(model_engine, kv_connector_manager) -> bool:
 
 
 def context_only_kv_cache_memory(available_kv_mem: int, kv_base_mem: int,
-                                 context_only: bool) -> int:
-    """The KV cache budget, lowered on a context-only server so that at least the context-only
-    slack (``CTX_MIN_KV_SLACK``) of ``kv_base_mem`` stays free after setup.
+                                 free_memory: Optional[int]) -> int:
+    """The KV cache budget, lowered so that ``free_memory`` bytes of ``kv_base_mem`` stay free
+    after setup (``RuntimeHooks.context_only_kv_free_memory`` on a context-only server).
 
-    ``kv_base_mem`` is the memory the fraction is applied to. A budget that already leaves the
-    slack is returned unchanged.
+    ``kv_base_mem`` is the memory the fraction is applied to. ``available_kv_mem`` is returned
+    unchanged when ``free_memory`` is None, when the budget already leaves it free, or when
+    the lowered budget would not be positive.
     """
-    if not context_only:
+    if free_memory is None:
         return available_kv_mem
-    return max(0, min(available_kv_mem, kv_base_mem - CTX_MIN_KV_SLACK))
-
-
-def context_only_torch_mem_safety_margin(margin: Optional[int],
-                                         context_only: bool) -> Optional[int]:
-    """The PyTorch cap margin for this server: at least the context-only margin
-    (``CTX_TORCH_MEM_MARGIN``) on a context-only server."""
-    if not context_only:
-        return margin
-    base = _DEFAULT_TORCH_MEM_SAFETY_MARGIN if margin is None else margin
-    return max(base, CTX_TORCH_MEM_MARGIN)
+    lowered = kv_base_mem - free_memory
+    if lowered <= 0:
+        return available_kv_mem
+    return min(available_kv_mem, lowered)
 
 
 def _adjust_torch_mem_fraction(
