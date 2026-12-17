@@ -175,6 +175,17 @@ def _collect_nested_tensors(
         for val in list(obj):
             _collect_nested_tensors(val, found, label, device_index, max_depth=max_depth - 1)
     else:
+        # PrimTS sparse MLA / DSA plans retain a wrapper whose workspace_buffer may
+        # still point to an older CUDA allocation after the shared workspace grows,
+        # and DSA plans also carry a graph-stable `lengths` device tensor.
+        wrapper = getattr(obj, "wrapper", None)
+        if wrapper is not None:
+            wrapper_ws = getattr(wrapper, "workspace_buffer", None)
+            if isinstance(wrapper_ws, torch.Tensor):
+                _append_storage_span(found, wrapper_ws, label, device_index=device_index)
+        lengths = getattr(obj, "lengths", None)
+        if isinstance(lengths, torch.Tensor):
+            _append_storage_span(found, lengths, label, device_index=device_index)
         # Block-sparse PrimTS wrappers expose tensor workspaces via plan_state / captured_plan_states.
         plan_state = getattr(obj, "plan_state", None)
         if plan_state is not None:
