@@ -8431,6 +8431,21 @@ def _rewind(env: _PagedAttnEnv, committed: int) -> None:
     env.k_history[0], env.v_history[0] = [k[:committed]], [v[:committed]]
 
 
+def _poison_positions(env: _PagedAttnEnv, rid: int, start: int, stop: int, code: int) -> None:
+    """Write ``code`` into every byte of request ``rid``'s slots at positions [start, stop)."""
+    raw = env.kv_cache.view(torch.uint8)
+    for pos in range(start, stop):
+        raw[env.pages[rid][pos // env.tokens_per_block], :, :, pos % env.tokens_per_block, :] = code
+
+
+def _rewind_and_poison_rejected(env: _PagedAttnEnv, committed: int) -> None:
+    """Make missed writes visible when the replacement rows have the same position-based K/V."""
+    end = env.cached_len(0)
+    _rewind(env, committed)
+    # Repeated 0xBF bytes give finite negative values in both BF16 and E4M3.
+    _poison_positions(env, 0, committed, end, code=0xBF)
+
+
 @pytest.mark.parametrize("kv_scale", [None, 2.0, 0.5], ids=["bf16", "s2", "s0.5"])
 @pytest.mark.parametrize("accepted", [2, 3, 4], ids=["commit511", "commit512", "commit513"])
 @pytest.mark.parametrize("window", [BEAM_WINDOW, None], ids=["sliding512", "full"])
@@ -8448,7 +8463,7 @@ def test_beam_verify_block_straddles_the_window_and_rolls_back(window, accepted,
     _beam_prefill(env, 508)
     _check_block(_beam_step(env, BEAM_P), 508, effective, "first block")
     committed = 508 + 1 + accepted
-    _rewind(env, committed)
+    _rewind_and_poison_rejected(env, committed)
     _check_block(_beam_step(env, BEAM_P), committed, effective, f"after committing {committed}")
     env.check_cache(0)
 
@@ -8825,17 +8840,10 @@ def test_beam_captured_verify_block_straddles_the_window_and_rolls_back(window, 
         step.replay(0, _beam_qkv(env, 508, BEAM_P)), 508, effective, "first block replayed"
     )
     committed = 508 + 1 + accepted
-    _rewind(env, committed)
+    _rewind_and_poison_rejected(env, committed)
     out = step.replay(0, _beam_qkv(env, committed, BEAM_P))
     _check_block(out, committed, effective, f"after committing {committed}, replayed")
     env.check_cache(0)
-
-
-def _poison_positions(env: _PagedAttnEnv, rid: int, start: int, stop: int, code: int) -> None:
-    """Write ``code`` into every byte of request ``rid``'s slots at positions [start, stop)."""
-    raw = env.kv_cache.view(torch.uint8)
-    for pos in range(start, stop):
-        raw[env.pages[rid][pos // env.tokens_per_block], :, :, pos % env.tokens_per_block, :] = code
 
 
 def _changed_slots(before: torch.Tensor, after: torch.Tensor) -> set:
