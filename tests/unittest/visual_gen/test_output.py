@@ -1041,11 +1041,12 @@ def _saved_x264_per_file(output, path, **save_kwargs):
 @pytest.mark.parametrize(
     ("names", "save_kwargs", "expected"),
     [
-        ("out.avi", {"format": "avi"}, [("medium", "23")]),
-        ("out.avi", {}, [("medium", "23")]),
-        (["a.avi", "b.mp4"], {}, [("medium", "23"), ("ultrafast", "18")]),
+        ("out.avi", {"format": "avi", "x264_crf": 18}, [("medium", "23")]),
+        ("out.avi", {"format": "mp4"}, [("medium", "23")]),
+        ("out.avi", {"x264_crf": 18}, [("medium", "23")]),
+        (["a.avi", "b.mp4"], {"x264_crf": 18}, [("medium", "23"), ("ultrafast", "18")]),
     ],
-    ids=["explicit-avi", "inferred-avi", "mixed-batch"],
+    ids=["explicit-avi", "mp4-format-avi-path", "inferred-avi", "mixed-batch"],
 )
 def test_mp4_settings_leave_avi_on_the_ffmpeg_defaults(
     tmp_path, monkeypatch, names, save_kwargs, expected
@@ -1054,7 +1055,7 @@ def test_mp4_settings_leave_avi_on_the_ffmpeg_defaults(
     batch = len(names) if isinstance(names, list) else 1
     output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
     path = [tmp_path / n for n in names] if isinstance(names, list) else tmp_path / names
-    assert _saved_x264_per_file(output, path, x264_crf=18, **save_kwargs) == expected
+    assert _saved_x264_per_file(output, path, **save_kwargs) == expected
     assert encoding._x264_settings.get() is None
 
 
@@ -1110,6 +1111,28 @@ def test_saves_that_write_no_mp4_ignore_the_mp4_settings(tmp_path, name):
 def test_an_avi_save_ignores_the_mp4_settings(tmp_path):
     output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
     assert _saved_x264_per_file(output, tmp_path / "out.avi", x264_crf=99) == [("medium", "23")]
+
+
+@pytest.mark.parametrize(
+    ("names", "save_kwargs"),
+    [
+        ("out.avi", {"format": "mp4", "x264_preset": "fast"}),
+        (["a.mp4", "b.avi"], {"format": "MP4", "x264_crf": 0}),
+        ("out", {"format": "mp4", "x264_crf": 23}),
+    ],
+    ids=["avi-path", "uppercase-format-mixed-batch", "extensionless-single"],
+)
+def test_explicit_mp4_with_x264_options_requires_mp4_destinations(tmp_path, names, save_kwargs):
+    batch = len(names) if isinstance(names, list) else 1
+    output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    path = [tmp_path / name for name in names] if isinstance(names, list) else tmp_path / names
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match=r"requires an \.mp4 destination"),
+    ):
+        output.save(path, **save_kwargs)
+    get_encoder.assert_not_called()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.parametrize(

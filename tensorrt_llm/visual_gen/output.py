@@ -20,6 +20,7 @@ from tensorrt_llm.media.encoding import (
     X264Preset,
     X264Settings,
     _resolve_batch_paths,
+    _video_container,
     _writes_mp4,
     _x264_preset,
     _x264_settings,
@@ -161,6 +162,8 @@ class VisualGenOutput:
                 output carries no media tensor at all, when the list
                 length does not match the batch size, or when the call
                 writes an MP4 with an invalid ``x264_preset`` or ``x264_crf``.
+                Also raised if a call sets ``format="mp4"`` and an x264 option
+                with a destination that would not produce an MP4.
             NotImplementedError: When the output is audio-only or contains
                 action data and a non-tensor format is requested.
         """
@@ -221,6 +224,18 @@ class VisualGenOutput:
             if is_batch:
                 batch_size = self.video.shape[0] if self.video.dim() == 5 else 1
                 paths = _resolve_batch_paths(paths, batch_size, f".{format}" if format else ".mp4")
+            if (
+                format is not None
+                and format.lower() == "mp4"
+                and (x264_preset is not None or x264_crf is not None)
+            ):
+                for candidate in paths:
+                    _, written_path = _video_container(candidate, format)
+                    if not written_path.lower().endswith(".mp4"):
+                        raise ValueError(
+                            f"format='mp4' with x264 settings requires an .mp4 destination, "
+                            f"got {written_path!r}."
+                        )
             if _writes_mp4(paths, format):
                 x264 = X264Settings(
                     preset=_x264_preset() if x264_preset is None else x264_preset,
