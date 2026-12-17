@@ -464,6 +464,40 @@ def cachedArtifactExists(String legacyPath, String netrcPath)
     error(artifactoryFailureMessage("aws", trtllm_utils.llmArtifactsRepoPath("aws", legacyPath), status, "read"))
 }
 
+// Whether a cached wheel on artifactory.nvidia.com carries the BOLT metadata required by this run.
+// Returns false on HTTP 404 (no properties on the artifact) or mismatched bolt.applied / bolt.ref.
+def cachedWheelHasRequiredBolt(String sourcePath, String netrcPath)
+{
+    def url = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/storage/${sourcePath.replace('+', '%2B')}?properties"
+    def propsFile = "${pwd(tmp: true)}/cached-wheel-props-${UUID.randomUUID().toString()}.json"
+    try {
+        def status = ""
+        withEnv([
+            "ARTIFACTORY_REQUEST_URL=${url}",
+            "ARTIFACTORY_REQUEST_NETRC=${netrcPath}",
+            "ARTIFACTORY_PROPS_OUT=${propsFile}",
+        ]) {
+            status = sh(label: "Artifactory GET properties", returnStdout: true, script: '''
+                set +x
+                curl -sS -o "$ARTIFACTORY_PROPS_OUT" -w '%{http_code}' --max-time 300 \
+                    --netrc-file "$ARTIFACTORY_REQUEST_NETRC" "$ARTIFACTORY_REQUEST_URL" || true
+            ''').trim()
+        }
+        echo "Cached artifact properties ${url}: HTTP status ${status}"
+        if (status == "404") {
+            return false
+        }
+        if (status != "200") {
+            error(artifactoryFailureMessage("aws", sourcePath, status, "read"))
+        }
+        def props = readJSON(file: propsFile, returnPojo: true).properties
+        return (props?.get('bolt.applied')?.contains('true') ?: false) &&
+            (!BOLT_PINNED_REF || (props?.get('bolt.ref')?.contains(BOLT_PINNED_REF) ?: false))
+    } finally {
+        sh(label: "Remove Artifactory properties file", script: "rm -f '${propsFile}'")
+    }
+}
+
 // Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com,
 // with the copy API of that instance. When one of them is absent there, the run rebuilds.
 def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
@@ -488,10 +522,18 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
                     def legacyPath = "${reuseArtifactPath}/${artifactKey}"
                     if (!cachedArtifactExists(legacyPath, netrcPath)) {
                         absent.add(legacyPath)
+                        continue
+                    }
+                    def spec = artifacts[artifactKey]
+                    if (spec instanceof Map && spec.requireBolt) {
+                        def sourcePath = "${sourceRoot}/${artifactKey}"
+                        if (!cachedWheelHasRequiredBolt(sourcePath, netrcPath)) {
+                            absent.add("${legacyPath} (missing required BOLT metadata)")
+                        }
                     }
                 }
                 if (absent) {
-                    error("Cached artifacts are not on aws: ${absent.join(', ')}")
+                    error("Cached artifacts are not reusable on aws: ${absent.join(', ')}")
                 }
                 def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
                 for (artifactKey in artifactKeys) {
@@ -601,10 +643,10 @@ def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, ru
     })
 }
 
-def consumesBoltForArch(cpuArch)
+def requiresBoltedWheelForArch(cpuArch)
 {
     def triples = BOLT_CONSUME_TRIPLES.split(",").collect { it.trim() }.findAll { it }
-    return BOLT_CONSUME_ENABLED && (!triples || cpuArch in triples)
+    return BOLT_CONSUME_ENABLED && (cpuArch in triples || (!triples && (BOLT_PINNED_REF || cpuArch != X86_64_TRIPLE)))
 }
 
 def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
@@ -612,16 +654,20 @@ def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
     def buildFlags = BUILD_CONFIGS[config]
     def tarName = buildFlags[TARNAME]
     def cpuArch = config.contains("linux_x86_64") ? X86_64_TRIPLE : AARCH64_TRIPLE
+    def requiresBoltedArtifact = requiresBoltedWheelForArch(cpuArch)
     def artifacts = [:]
     if (tarName) {
         artifacts[tarName] = tarName
+        if (!BOLT_PUBLISH_VARIANT && requiresBoltedArtifact) {
+            artifacts["unbolted-${tarName}"] = "unbolted-${tarName}"
+        }
         if (buildFlags[CPP_TEST_BUNDLE]) {
             artifacts["cpp-tests-${tarName}"] = "cpp-tests-${tarName}"
         }
     }
     if (buildFlags.containsKey("wheelDirectory") && wheelVersion) {
         def wheelName = "tensorrt_llm-${wheelVersion}-${buildFlags.pythonTag}-${buildFlags.pythonTag}-${buildFlags.platformTag}.whl"
-        artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = null
+        artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = requiresBoltedArtifact ? [requireBolt: true] : null
     }
     def runner = {
         artifacts.clear()
@@ -816,7 +862,7 @@ def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
     if (BOLT_CONSUME_ENABLED) {
         boltApplied = applyLatestBolt(pipeline, tarName ?: wheelPath, is_linux_x86_64, artifacts, optimizedWheel)
     }
-    if (publishWheel && (boltApplied || !consumesBoltForArch(cpuArch))) {
+    if (publishWheel && (boltApplied || !requiresBoltedWheelForArch(cpuArch))) {
         def publishedWheel = boltApplied && optimizedWheel ? optimizedWheel : wheelPath
         artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = [
             path: publishedWheel,
@@ -856,7 +902,7 @@ def applyLatestBolt(pipeline, artifact, is_linux_x86_64, artifacts=null, String 
             .collect { it?.toString()?.trim() }.findAll { it }.unique()
     def optimizedArtifact = isWheel ? "${artifact}.bolted" : "bolted-${artifact}"
     def outputWheelArg = outputWheel ? ' "$BOLT_OUTPUT_WHEEL"' : ""
-    def requiresBoltedWheel = (isWheel || outputWheel) && (triple in scopedTriples || !is_linux_x86_64)
+    def requiresBoltedWheel = (isWheel || outputWheel) && requiresBoltedWheelForArch(triple)
     def applied = false
     stage(isWheel ? "BOLT release wheel" : "BOLT consume") {
         def rc = 3
@@ -1022,11 +1068,13 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
 
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
     def reuseArtifactPath = env.reuseArtifactPath
-    // Cached canonical tarballs do not prove BOLT succeeded, and their initial
-    // artifact map does not include the bolted variant. DLFW release wheels
-    // require this run's successful optimization when BOLT consume is enabled.
-    if (reuseArtifactPath && (BOLT_PUBLISH_VARIANT || consumesBoltForArch(cpu_arch))) {
-        echo "[bolt-consume] ignoring reuseArtifactPath: required BOLT artifacts must be produced by this run"
+    // copyCachedArtifacts walks the artifact map as it stands BEFORE the build
+    // runs, and bolted-<tarName> is added to that map by applyLatestBolt during
+    // the build. So a cache hit would copy canonical only, report success, and
+    // leave the test stages fetching a variant that was never published.
+    if (reuseArtifactPath && BOLT_PUBLISH_VARIANT) {
+        echo "[bolt-consume] ignoring reuseArtifactPath: this run publishes " +
+             "bolted- variants, which a cached build has no way to supply"
         reuseArtifactPath = null
     }
 

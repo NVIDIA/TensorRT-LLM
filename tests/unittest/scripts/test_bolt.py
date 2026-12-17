@@ -481,6 +481,56 @@ def test_tar_export_requires_the_wheel_itself_to_be_bolted(
     assert not args.output.exists()
 
 
+def test_tar_export_isolates_profile_bundles_across_reused_workdir(
+    apply_bolt: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    first = _tar_apply_args(tmp_path / "run1", loose=True)
+    second = _tar_apply_args(tmp_path / "run2", loose=True)
+    (second.profiles / "libfoo.yaml").unlink()
+    bundles = []
+    for index, args in enumerate((first, second), start=1):
+        bundle = tmp_path / f"bundle{index}.tar.gz"
+        with tarfile.open(bundle, "w:gz") as archive:
+            archive.add(args.profiles, arcname="profiles")
+        bundles.append(bundle)
+    real_which = shutil.which
+    monkeypatch.setattr(
+        shutil,
+        "which",
+        lambda name: "/usr/bin/llvm-bolt" if name == "llvm-bolt" else real_which(name),
+    )
+    monkeypatch.setattr(apply_bolt, "is_bolt_applicable", lambda _path: True)
+    monkeypatch.setattr(apply_bolt, "bolt_elf", _fake_bolt)
+    reused_workdir = tmp_path / "work"
+    for args, bundle, expected_rc in (
+        (first, bundles[0], 0),
+        (second, bundles[1], 2),
+    ):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "apply_bolt.py",
+                "--tarball",
+                str(args.tarball),
+                "--profiles",
+                str(bundle),
+                "--output",
+                str(args.output),
+                "--output-wheel",
+                str(args.output_wheel),
+                "--workdir",
+                str(reused_workdir),
+            ],
+        )
+        assert apply_bolt.main() == expected_rc
+    assert first.output_wheel.is_file()
+    assert not second.output_wheel.exists()
+    assert not second.output.exists()
+    assert list(reused_workdir.glob("profiles-*")) == []
+    assert list(reused_workdir.glob("extract-*")) == []
+
+
 @pytest.mark.parametrize("wheel_count", [0, 2])
 def test_tar_export_requires_one_release_wheel(
     apply_bolt: ModuleType, tmp_path: Path, wheel_count: int

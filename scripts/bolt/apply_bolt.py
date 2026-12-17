@@ -445,6 +445,8 @@ def resolve_profiles(profiles: Path, workdir: Path) -> Path:
         return profiles
     if profiles.is_file() and profiles.name.endswith((".tar.zst", ".tar.gz", ".tgz")):
         dest = workdir / "profiles"
+        if dest.exists():
+            shutil.rmtree(dest)
         dest.mkdir(parents=True, exist_ok=True)
         log(f"Extracting profile bundle {profiles.name}")
         flag = "--zstd" if profiles.name.endswith(".tar.zst") else "-z"
@@ -547,112 +549,121 @@ def _apply(args: argparse.Namespace, workdir: Path) -> int:
             err("--output-wheel must be a separate .whl output path")
             return 2
 
-    profiles_dir = resolve_profiles(args.profiles, workdir)
-    log(
-        f"Profiles: {profiles_dir} "
-        f"({len(list(profiles_dir.glob('*.yaml')))} yaml, "
-        f"{len(list(profiles_dir.glob('*.fdata')))} fdata)"
-    )
-
-    # Every promoted bundle ships its manifest.json next to the profiles, so the
-    # check that says "these profiles came from a different build than the one
-    # you are optimizing" is available without the caller having to pass a path.
-    # It was opt-in, and nothing opted in, so the drift it exists to report has
-    # never actually been reported.
-    manifest = args.manifest
-    if manifest is None and (profiles_dir / "manifest.json").is_file():
-        manifest = profiles_dir / "manifest.json"
-
-    if args.wheel:
-        return bolt_standalone_wheel(
-            args.wheel, args.output, profiles_dir, args.strip, args.dry_run, manifest, args.strict
+    workdir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="profiles-", dir=workdir) as profiles_work:
+        profiles_dir = resolve_profiles(args.profiles, Path(profiles_work))
+        log(
+            f"Profiles: {profiles_dir} "
+            f"({len(list(profiles_dir.glob('*.yaml')))} yaml, "
+            f"{len(list(profiles_dir.glob('*.fdata')))} fdata)"
         )
 
-    # Extract the tarball into a fresh directory so a reused --workdir cannot leak old wheels
-    # and does not accumulate extracted trees across invocations.
-    workdir.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="extract-", dir=workdir) as extract_dir:
-        extract = Path(extract_dir)
-        log(f"Extracting {args.tarball.name}")
-        rc, out = run(["tar", "-xf", str(args.tarball), "-C", str(extract)])
-        if rc != 0:
-            err(f"failed to extract tarball: {out}")
-            return 2
-        roots = [p for p in extract.iterdir() if p.is_dir()]
-        tree = roots[0] if len(roots) == 1 else extract
-        log(f"Tarball root: {tree.name}")
+        # Every promoted bundle ships its manifest.json next to the profiles, so the
+        # check that says "these profiles came from a different build than the one
+        # you are optimizing" is available without the caller having to pass a path.
+        # It was opt-in, and nothing opted in, so the drift it exists to report has
+        # never actually been reported.
+        manifest = args.manifest
+        if manifest is None and (profiles_dir / "manifest.json").is_file():
+            manifest = profiles_dir / "manifest.json"
 
-        release_wheel = None
-        if output_wheel is not None:
-            release_wheels = sorted(tree.glob("tensorrt_llm-*.whl"))
-            if len(release_wheels) != 1 or not release_wheels[0].is_file():
-                err("--output-wheel requires exactly one release wheel at the tarball root")
-                return 2
-            release_wheel = release_wheels[0]
-            if output_wheel.name != release_wheel.name:
-                err("--output-wheel filename must match the release wheel; tags are preserved")
-                return 2
-            if not args.dry_run:
-                output_wheel.unlink(missing_ok=True)
-
-        if manifest:
-            verify_manifest(manifest, tree, args.strict)
-
-        total = 0
-        # 1) Loose ELFs in the layout (benchmarks/cpp, triton_backend, etc.).
-        for f in sorted(tree.rglob("*")):
-            if f.suffix == ".whl" or not f.is_file() or not is_elf(f):
-                continue
-            prof = profile_for(f.name, profiles_dir)
-            if prof is None:
-                continue
-            if not is_bolt_applicable(f):
-                raise BoltApplyError(
-                    f"{f.relative_to(tree)} has a profile but no .rela.text, so it was "
-                    "not built with ENABLE_BOLT_COMPATIBLE=ON. Optimizing it anyway "
-                    "produces a binary BOLT cannot reason about."
-                )
-            bolt_elf(f, prof, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run)
-            total += 1
-
-        # 2) Wheel(s).
-        for wheel in sorted(tree.rglob("tensorrt_llm-*.whl")):
-            bolted = process_wheel(
-                wheel, profiles_dir, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run
+        if args.wheel:
+            return bolt_standalone_wheel(
+                args.wheel,
+                args.output,
+                profiles_dir,
+                args.strip,
+                args.dry_run,
+                manifest,
+                args.strict,
             )
-            if wheel == release_wheel and bolted <= 0:
-                err("release wheel matched no profiles; refusing to export an un-BOLTed wheel")
+
+        # Extract the tarball into a fresh directory so a reused --workdir cannot leak old wheels
+        # and does not accumulate extracted trees across invocations.
+        with tempfile.TemporaryDirectory(prefix="extract-", dir=workdir) as extract_dir:
+            extract = Path(extract_dir)
+            log(f"Extracting {args.tarball.name}")
+            rc, out = run(["tar", "-xf", str(args.tarball), "-C", str(extract)])
+            if rc != 0:
+                err(f"failed to extract tarball: {out}")
                 return 2
-            total += bolted
+            roots = [p for p in extract.iterdir() if p.is_dir()]
+            tree = roots[0] if len(roots) == 1 else extract
+            log(f"Tarball root: {tree.name}")
 
-        if total == 0:
-            err("no ELFs matched a profile -- nothing bolted. Check --profiles names.")
-            return 2
-        log(f"Bolted {total} ELF(s) total (loose + wheel).")
+            release_wheel = None
+            if output_wheel is not None:
+                release_wheels = sorted(tree.glob("tensorrt_llm-*.whl"))
+                if len(release_wheels) != 1 or not release_wheels[0].is_file():
+                    err("--output-wheel requires exactly one release wheel at the tarball root")
+                    return 2
+                release_wheel = release_wheels[0]
+                if output_wheel.name != release_wheel.name:
+                    err("--output-wheel filename must match the release wheel; tags are preserved")
+                    return 2
+                if not args.dry_run:
+                    output_wheel.unlink(missing_ok=True)
 
-        if args.dry_run:
-            log("dry-run: skipping repack.")
-            return 0
+            if manifest:
+                verify_manifest(manifest, tree, args.strict)
 
-        # Repack the tarball under the new name. pigz writes the same gzip format as
-        # tar's own -z, using every core.
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        log(f"Repacking -> {args.output}")
-        compress = "--use-compress-program=pigz" if shutil.which("pigz") else "--gzip"
-        rc, out = run(["tar", "-C", str(extract), compress, "-cf", str(args.output), tree.name])
-        if rc != 0:
-            err(f"repack failed: {out}")
-            return 2
-        if output_wheel is not None:
-            output_wheel.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=output_wheel.parent, delete=False) as temporary:
-                temporary_wheel = Path(temporary.name)
-            try:
-                shutil.copy2(release_wheel, temporary_wheel)
-                os.replace(temporary_wheel, output_wheel)
-            finally:
-                temporary_wheel.unlink(missing_ok=True)
-            log(f"Exported bolted wheel: {output_wheel}")
+            total = 0
+            # 1) Loose ELFs in the layout (benchmarks/cpp, triton_backend, etc.).
+            for f in sorted(tree.rglob("*")):
+                if f.suffix == ".whl" or not f.is_file() or not is_elf(f):
+                    continue
+                prof = profile_for(f.name, profiles_dir)
+                if prof is None:
+                    continue
+                if not is_bolt_applicable(f):
+                    raise BoltApplyError(
+                        f"{f.relative_to(tree)} has a profile but no .rela.text, so it was "
+                        "not built with ENABLE_BOLT_COMPATIBLE=ON. Optimizing it anyway "
+                        "produces a binary BOLT cannot reason about."
+                    )
+                bolt_elf(f, prof, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run)
+                total += 1
+
+            # 2) Wheel(s).
+            for wheel in sorted(tree.rglob("tensorrt_llm-*.whl")):
+                bolted = process_wheel(
+                    wheel, profiles_dir, DEFAULT_BOLT_FLAGS, args.strip, args.dry_run
+                )
+                if wheel == release_wheel and bolted <= 0:
+                    err("release wheel matched no profiles; refusing to export an un-BOLTed wheel")
+                    return 2
+                total += bolted
+
+            if total == 0:
+                err("no ELFs matched a profile -- nothing bolted. Check --profiles names.")
+                return 2
+            log(f"Bolted {total} ELF(s) total (loose + wheel).")
+
+            if args.dry_run:
+                log("dry-run: skipping repack.")
+                return 0
+
+            # Repack the tarball under the new name. pigz writes the same gzip format as
+            # tar's own -z, using every core.
+            args.output.parent.mkdir(parents=True, exist_ok=True)
+            log(f"Repacking -> {args.output}")
+            compress = "--use-compress-program=pigz" if shutil.which("pigz") else "--gzip"
+            rc, out = run(["tar", "-C", str(extract), compress, "-cf", str(args.output), tree.name])
+            if rc != 0:
+                err(f"repack failed: {out}")
+                return 2
+            if output_wheel is not None:
+                output_wheel.parent.mkdir(parents=True, exist_ok=True)
+                with tempfile.NamedTemporaryFile(
+                    dir=output_wheel.parent, delete=False
+                ) as temporary:
+                    temporary_wheel = Path(temporary.name)
+                try:
+                    shutil.copy2(release_wheel, temporary_wheel)
+                    os.replace(temporary_wheel, output_wheel)
+                finally:
+                    temporary_wheel.unlink(missing_ok=True)
+                log(f"Exported bolted wheel: {output_wheel}")
     log(f"Done. Bolted tarball: {args.output}")
     return 0
 
