@@ -2,11 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 """The breakdown of each case from every rank's measurements, and its summary metrics.
 
-A case's times are means: over its timed iterations on each rank, then over the ranks. Means
-keep the segments adding up to the probed forward. The ranks start every timed forward after a
-barrier across their GPUs (the runner's start barrier). The segment of a rank holds all the work
-that the main stream of that rank waited for. This includes the wait of a collective for a slower
-rank. Thus the segments of the ranks are different even where their forwards agree.
+A case's forward times are means over its timed iterations and its ranks. The ranks start every
+timed forward after a barrier across their GPUs (the runner's start barrier).
+
+A segment's time is its time on the critical path of the ranks, the mean over the iterations. Each
+rank measures its probe times from the start of its own forward. A collective ends at almost the
+same time on all its ranks. Thus at the probes after collectives, the times of two ranks differ by
+one constant offset. These probes give the offsets of the ranks in each iteration
+(``_rank_offsets``), and put the times of all ranks on one clock. A segment's time is then the time
+from the last rank at its start to the last rank at its end. This is the time by which the segment
+delayed the forward. The wait of a rank for a slower rank thus goes to the segment that made the
+slower rank late, not to the collective. The segments add up to the forward from the last rank to
+start to the last rank to end. This differs from the mean probed forward by the skews of the ranks
+at the start and at the end.
 
 Every decoder layer has its time. A layer kind's module times are their means in the layers of the
 kind whose modules were probed (``cases.module_layers``). A module's time over all layers splits
@@ -20,9 +28,12 @@ metric.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import defaultdict
 from typing import Any, Dict, List, Mapping, Optional, Sequence
+
+import numpy as np
 
 from .cases import FORCE_ACCEPTED_TOKENS_ENV, BreakdownCase
 from .spec import FORWARD_END, OTHER
@@ -30,9 +41,71 @@ from .spec import FORWARD_END, OTHER
 #: The kind of the layers that have no kind in the breakdown spec of the ModelCore.
 DEFAULT_LAYER_KIND = "layer"
 
+#: Two probes agree on the offsets of the ranks when the offsets differ by this time or less (ms).
+_AGREE_MS = 0.002
+#: The smallest share of a forward's probes that gives the offsets of the ranks.
+_ALIGN_SHARE = 0.1
+#: A forward with this number of probes or fewer has no probes to align the ranks at.
+_MIN_ALIGN_PROBES = 3
+
 
 def _mean(values: Sequence[float]) -> float:
     return sum(values) / len(values)
+
+
+def _rank_offsets(times: np.ndarray) -> Optional[np.ndarray]:
+    """The offsets of the ranks' probe times from those of rank 0 in one forward, or None.
+
+    ``times`` holds the probe times of each rank in milliseconds, ``[ranks, probes]``. The offsets
+    are the medians of the time differences to rank 0 over one group of probes. A group is all the
+    probes near one probe, its center: on every rank, their differences are within a radius of the
+    center's. The radius is ``_AGREE_MS``, or the distance that holds ``_ALIGN_SHARE`` of the probes
+    when that is larger, as after a large eager all-reduce. The center has the smallest radius, and
+    of equal radii, the largest group. None when the forward has ``_MIN_ALIGN_PROBES`` probes or
+    fewer.
+    """
+    differences = (times - times[0]).T
+    probes, ranks = differences.shape
+    if ranks == 1:
+        return np.zeros(1)
+    if probes <= _MIN_ALIGN_PROBES:
+        return None
+    group = max(_MIN_ALIGN_PROBES, math.ceil(_ALIGN_SHARE * probes))
+    # The largest difference of two probes' offsets over the ranks.
+    distance = np.zeros((probes, probes))
+    for rank in range(1, ranks):
+        column = differences[:, rank]
+        np.maximum(distance, np.abs(column[:, None] - column[None, :]), out=distance)
+    radius = np.maximum(np.partition(distance, group - 1, axis=1)[:, group - 1], _AGREE_MS)
+    members = distance <= radius[:, None]
+    centers = np.flatnonzero(radius == radius.min())
+    center = centers[np.argmax(members[centers].sum(axis=1))]
+    return np.median(differences[members[center]], axis=0)
+
+
+def _critical_path_ms(measured: Sequence[Mapping[str, Any]]) -> List[float]:
+    """The time of each segment on the critical path of the ranks, the mean over the iterations.
+
+    In each iteration, the offsets of the ranks (``_rank_offsets``) put their probe times on the
+    clock of rank 0. A segment's time is then the time from the last rank at its start to the last
+    rank at its end. Without offsets, a segment's time is its mean over the ranks.
+    """
+    # [ranks, segments, iterations]
+    ms = np.array(
+        [[segment["ms"] for segment in result["segments"]] for result in measured], dtype=np.float64
+    )
+    ranks, _, iterations = ms.shape
+    # Each rank's probe times from the start of its forward.
+    stamps = np.concatenate([np.zeros((ranks, 1, iterations)), np.cumsum(ms, axis=1)], axis=1)
+    critical = []
+    for iteration in range(iterations):
+        times = stamps[:, :, iteration]
+        offsets = _rank_offsets(times)
+        if offsets is None:
+            critical.append(ms[:, :, iteration].mean(axis=0))
+        else:
+            critical.append(np.diff((times - offsets[:, None]).max(axis=0)))
+    return np.mean(critical, axis=0).tolist()
 
 
 def aggregate(
@@ -78,15 +151,15 @@ def _aggregate_case(
     module_layers: Optional[Sequence[int]],
 ) -> Dict[str, Any]:
     layout = [(segment["name"], segment["layer"]) for segment in measured[0]["segments"]]
+    iterations = len(measured[0]["probed_forward_ms"])
     for result in measured[1:]:
         if [(segment["name"], segment["layer"]) for segment in result["segments"]] != layout:
             raise RuntimeError(f"case {case.name}: the ranks fired different probes")
+        if len(result["probed_forward_ms"]) != iterations:
+            raise RuntimeError(f"case {case.name}: the ranks timed different numbers of forwards")
     forward = _mean([_mean(result["forward_ms"]) for result in measured])
     probed = _mean([_mean(result["probed_forward_ms"]) for result in measured])
-    segment_ms = [
-        _mean([_mean(result["segments"][i]["ms"]) for result in measured])
-        for i in range(len(layout))
-    ]
+    segment_ms = _critical_path_ms(measured)
 
     model_segments: Dict[str, float] = defaultdict(float)
     layers: Dict[int, Dict[str, float]] = defaultdict(lambda: defaultdict(float))
@@ -165,7 +238,7 @@ def _aggregate_case(
         # The requests' sampling params as the case sets them; none when it sets none.
         "sampling": dict(case.sampling),
         "num_tokens": case.num_tokens(tokens_per_decode_step),
-        "iterations": len(measured[0]["probed_forward_ms"]),
+        "iterations": iterations,
         **tokens,
         "forward_ms": forward,
         "probed_forward_ms": probed,
