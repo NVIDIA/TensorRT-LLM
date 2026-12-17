@@ -78,7 +78,11 @@ def _ffmpeg_with_libx264() -> Optional[str]:
         return None
     ffmpeg = media_encoding._get_ffmpeg_path()
     encoders = subprocess.run(
-        [ffmpeg, "-hide_banner", "-encoders"], capture_output=True, text=True, check=False
+        [ffmpeg, "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
     return ffmpeg if "libx264" in encoders.stdout else None
 
@@ -3621,6 +3625,7 @@ class TestVideoRequestX264:
             ],
             capture_output=True,
             check=True,
+            timeout=120,
         )
         # The stream's own size, as ffmpeg reports the input: "Video: h264 (...), ..., 48x32".
         stream = re.search(r"Input #0.*?Video: h264.*?, (\d+)x(\d+)", decode.stderr.decode(), re.S)
