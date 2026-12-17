@@ -756,10 +756,12 @@ class TestServingChatTemplateGather:
         import tensorrt_llm.serve.resource_governor as rg
 
         server_config = object()
+        input_processor = object()
         governor = rg.ResourceGovernor(
             resource_governor_queue=None,
             tokenizer=Mock(),
             model_config=Mock(),
+            input_processor=input_processor,
             multimodal_server_config=server_config,
         )
         parsed_with = []
@@ -772,7 +774,7 @@ class TestServingChatTemplateGather:
         def fake_parse(
             messages: list, model_config: object, multimodal_server_config: object, *, processor
         ) -> tuple:
-            parsed_with.append(multimodal_server_config)
+            parsed_with.append((multimodal_server_config, processor))
             return [], fake_mm_coroutine(), [{}], None
 
         monkeypatch.setattr(rg, "parse_chat_messages_coroutines", fake_parse)
@@ -804,8 +806,9 @@ class TestServingChatTemplateGather:
         # Uses the top-level resolver and forwards the real placeholder counts.
         assert captured["model_type"] == "resolved-model-type"
         assert captured["mm_placeholder_counts"] == [{}]
-        # The server's embeddings limit reaches the parser.
-        assert parsed_with == [server_config]
+        # The server's embeddings limit and the model's input processor (its
+        # video frame plan) reach the parser.
+        assert parsed_with == [(server_config, input_processor)]
 
     @staticmethod
     def _stub_responses_rendering(monkeypatch, conversation, mm_result, item_order=None):

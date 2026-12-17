@@ -374,9 +374,10 @@ the video's grid and timing.
 
 .. note::
    The embedding parts of one request share a byte limit,
-   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB). Every trtllm-serve server
-   reads it at startup, VisualGen and embedding servers included, so a bad
-   value stops the launch. Like ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES``, it counts
+   ``TRTLLM_MM_EMBEDS_MAX_BYTES`` (default 256 MiB). Every server built on
+   ``OpenAIServer`` reads it at startup, VisualGen and embedding servers
+   included, so a bad value stops the launch. The ``trtllm-serve
+   disaggregated`` frontend and the ``--grpc`` servers do not read it. Like ``TRTLLM_PROMPT_EMBEDS_MAX_BYTES``, it counts
    decoded bytes. The server checks the base64 length, less an allowance for
    line breaks, before it decodes anything. Then it counts each decoded
    payload again. The limit applies to ``image_embeds`` and ``video_embeds``

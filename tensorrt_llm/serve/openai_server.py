@@ -972,7 +972,7 @@ class OpenAIServer(_VideoRoutesMixin):
         self._prompt_embeds_max_bytes = (prompt_embeds_max_bytes()
                                          if enable_prompt_embeds else None)
         # TRTLLM_MM_EMBEDS_MAX_BYTES, if set, replaces the configured limit;
-        # every server reads it at startup, so a bad value fails here.
+        # every OpenAIServer reads it at startup, so a bad value fails here.
         self.multimodal_server_config.embeds_max_bytes = byte_limit_from_env(
             envs.TRTLLM_MM_EMBEDS_MAX_BYTES, MM_EMBEDS_MAX_BYTES_ENV,
             self.multimodal_server_config.embeds_max_bytes)
