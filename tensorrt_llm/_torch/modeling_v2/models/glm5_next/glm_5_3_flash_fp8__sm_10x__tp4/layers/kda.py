@@ -46,7 +46,7 @@ keeps the replay caches in a pool of their own.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import torch
 
@@ -171,7 +171,7 @@ def load_kda(ck: Checkpoint, dims: Dims, layer: int) -> KdaWeights:
 
 
 def _commit_conv_window(
-    cache: MambaLayerCache,
+    cache: Any,
     slots: torch.Tensor,
     replay_slots: torch.Tensor,
     conv_pool: torch.Tensor,
@@ -179,7 +179,7 @@ def _commit_conv_window(
     """Seed the verify kernel's replay conv caches from the live conv pool, which a prefill or a
     plain decode just advanced: row ``slots[n]`` of the pool goes to replay row
     ``replay_slots[n]`` (a layer cache without replay caches has none)."""
-    if getattr(cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE) is KDAVerifyMode.FUSED_REPLAY:
+    if cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
         cache.commit_conv_window(slots, conv_pool, replay_slots)
 
 
@@ -403,17 +403,14 @@ class KdaLayer:
         self,
         x: torch.Tensor,
         tokens_per_request: int,
-        cache: MambaLayerCache,
+        cache: Any,
         slots: torch.Tensor,
         replay_slots: torch.Tensor,
     ) -> torch.Tensor:
         """The gated core ``[B * T, D]`` of ``T = tokens_per_request`` rows per request (the
         golden row, then ``T - 1`` drafts; ``x [B * T, hidden]``, ``slots`` and their replay-cache
         slots ``replay_slots`` int32 ``[B]``)."""
-        if (
-            getattr(cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
-            is not KDAVerifyMode.FUSED_REPLAY
-        ):
+        if cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
             raise RuntimeError(
                 f"KDA layer {self.layer_idx}: a verify step needs the KDA replay caches, which the "
                 "cache manager allocates for speculative decoding the fused verify kernel supports"

@@ -148,10 +148,22 @@ def _advance_ring_start(
 
 
 @dataclass(frozen=True, kw_only=True)
+class _PlainGDNLayerCache(MambaLayerCache):
+    """Non-speculative two-tensor GDN layer view."""
+
+    @property
+    def gdn_verify_mode(self) -> GDNVerifyMode:
+        return GDNVerifyMode.INTERMEDIATE
+
+
+@dataclass(frozen=True, kw_only=True)
 class GDNLayerCache(MambaLayerCache):
     """Per-layer GDN intermediate or replay views consumed by its mixer."""
 
-    verify_mode: GDNVerifyMode = GDNVerifyMode.INTERMEDIATE
+    verify_mode: GDNVerifyMode = field(
+        default=GDNVerifyMode.INTERMEDIATE,
+        metadata={"slot_shared": True},
+    )
     intermediate_conv_window: torch.Tensor | None = None
     intermediate_ssm: torch.Tensor | None = None
     mamba_ssm_rand_seed: torch.Tensor | None = field(
@@ -1178,6 +1190,22 @@ def gdn_mtp_replay_layer_unsupported_reason(layer: torch.nn.Module) -> Optional[
     return None
 
 
+def _scan_gdn_mtp_layers(model: torch.nn.Module | None) -> tuple[bool, Optional[str]]:
+    """Return whether ``model`` has GDN layers and the first MTP replay rejection."""
+    if model is None:
+        return False, None
+    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+
+    has_gdn_layer = False
+    for module in model.modules():
+        if isinstance(module, Qwen3NextGatedDeltaNet):
+            has_gdn_layer = True
+            reason = gdn_mtp_replay_layer_unsupported_reason(module)
+            if reason is not None:
+                return True, reason
+    return has_gdn_layer, None
+
+
 def _gdn_mtp_replay_unsupported_reason(
     layout: MambaStateLayout,
     spec_config: object | None,
@@ -1209,13 +1237,9 @@ def _gdn_mtp_replay_unsupported_reason(
     if spec_config is not None and spec_config.tokens_per_gen_step > 8:
         return "supports at most 8 tokens per generation step"
     if model is not None:
-        from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
-
-        for module in model.modules():
-            if isinstance(module, Qwen3NextGatedDeltaNet):
-                reason = gdn_mtp_replay_layer_unsupported_reason(module)
-                if reason is not None:
-                    return reason
+        _, reason = _scan_gdn_mtp_layers(model)
+        if reason is not None:
+            return reason
     return None
 
 
@@ -1409,11 +1433,17 @@ def _estimated_gdn_replay_state(
     else:
         gdn_mtp_replay = kwargs.get("gdn_mtp_replay")
         model = kwargs.get("model")
+        has_gdn_layer, layer_reason = (
+            _scan_gdn_mtp_layers(model)
+            if (gdn_mtp_replay is None or gdn_mtp_replay) and model is not None
+            else (False, None)
+        )
         if gdn_mtp_replay is None:
-            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
+            gdn_mtp_replay = has_gdn_layer and layer_reason is None
         if (
             gdn_mtp_replay
-            and _gdn_mtp_replay_unsupported_reason(layout, spec_config, model=model) is None
+            and layer_reason is None
+            and _gdn_mtp_replay_unsupported_reason(layout, spec_config) is None
         ):
             state = GDNMtpReplayState(spec_config.tokens_per_gen_step)
         else:
@@ -1442,16 +1472,7 @@ def estimate_gdn_replay_bytes_per_slot(
 
 
 def _first_gdn_mtp_layer_unsupported_reason(model: torch.nn.Module | None) -> Optional[str]:
-    if model is None:
-        return None
-    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
-
-    for module in model.modules():
-        if isinstance(module, Qwen3NextGatedDeltaNet):
-            reason = gdn_mtp_replay_layer_unsupported_reason(module)
-            if reason is not None:
-                return reason
-    return None
+    return _scan_gdn_mtp_layers(model)[1]
 
 
 if TYPE_CHECKING:
@@ -1556,7 +1577,7 @@ class GDNReplayManagerMixin(_GDNReplayManagerMixinBase):
                 self.get_conv_states(layer_idx),
                 self.get_ssm_states(layer_idx),
             )
-        return GDNLayerCache(
+        return _PlainGDNLayerCache(
             conv=self.get_conv_states(layer_idx),
             temporal=self.get_ssm_states(layer_idx),
         )
@@ -1591,9 +1612,10 @@ class Qwen35HybridCacheManager(
         pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        has_gdn_layer, layer_unsupported_reason = _scan_gdn_mtp_layers(model)
         if gdn_mtp_replay is None:
-            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
-        self._gdn_mtp_layer_unsupported_reason = _first_gdn_mtp_layer_unsupported_reason(model)
+            gdn_mtp_replay = has_gdn_layer and layer_unsupported_reason is None
+        self._gdn_mtp_layer_unsupported_reason = layer_unsupported_reason
         if model_config is not None:
             # The manager tells its draft layers apart by the model's layer count.
             pool_args.setdefault("pretrained_config", model_config.pretrained_config)
@@ -1777,12 +1799,8 @@ def uses_gdn_mtp_replay(model: torch.nn.Module) -> bool:
     the fused kernels into an FP8 out_proj input (gdn_verify_tcgen05 /
     trtllm::gdn_verify), which keep the cached replay history.
     """
-    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
-
-    layers = [module for module in model.modules() if isinstance(module, Qwen3NextGatedDeltaNet)]
-    return bool(layers) and all(
-        gdn_mtp_replay_layer_unsupported_reason(layer) is None for layer in layers
-    )
+    has_gdn_layer, reason = _scan_gdn_mtp_layers(model)
+    return has_gdn_layer and reason is None
 
 
 def get_gdn_cache_params(config, *, spec_config=None, quant_config=None):

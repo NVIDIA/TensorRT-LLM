@@ -33,7 +33,7 @@ int64 offsets) with what the KDA layers read once per step instead of once per l
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import List
+from typing import Any, List
 
 import torch
 
@@ -150,9 +150,10 @@ class K3MambaMetadata(Mamba2Metadata):
         self.state_indices_long = self._state_indices_long[:batch_size]
 
         generation_state_indices = self.state_indices[attn_metadata.num_contexts : batch_size]
+        kv_cache_manager: Any = attn_metadata.kv_cache_manager
         if (
-            getattr(attn_metadata.kv_cache_manager, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
-            is not KDAVerifyMode.INTERMEDIATE
+            kv_cache_manager is not None
+            and kv_cache_manager.kda_verify_mode is not KDAVerifyMode.INTERMEDIATE
             and generation_state_indices.numel() > 0
             and generation_state_indices.data_ptr() % 16
         ):

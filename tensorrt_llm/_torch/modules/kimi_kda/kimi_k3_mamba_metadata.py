@@ -21,6 +21,7 @@ class KDAVerifyMode(str, Enum):
     INTERMEDIATE = "intermediate"
     FUSED_REPLAY = "fused_replay"
     MTP_REPLAY = "mtp_replay"
+    CHECKPOINT = "checkpoint"
 
 
 class KimiK3MambaMetadata(Mamba2Metadata):

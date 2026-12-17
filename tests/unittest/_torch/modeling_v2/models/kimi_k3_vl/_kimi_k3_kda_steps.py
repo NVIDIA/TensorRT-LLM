@@ -136,9 +136,7 @@ def build_manager(mode: str, max_batch_size: int = 8, num_layers: int = 1):
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
     cache = mgr.mamba_layer_cache(0)
-    has_replay = (
-        getattr(cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE) is KDAVerifyMode.FUSED_REPLAY
-    )
+    has_replay = cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
     expected = {
         "plain": (False, False),
         "records": (True, True),
@@ -375,10 +373,7 @@ def committed_window_follows(mgr, slots: list, what: str) -> None:
     from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
     cache = mgr.mamba_layer_cache(0)
-    if (
-        getattr(cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
-        is not KDAVerifyMode.FUSED_REPLAY
-    ):
+    if cache.kda_verify_mode is not KDAVerifyMode.FUSED_REPLAY:
         return
     rows = torch.tensor(slots, dtype=torch.long, device="cuda")
     replay_rows = torch.tensor(replay_slots_of(mgr, slots), dtype=torch.long, device="cuda")

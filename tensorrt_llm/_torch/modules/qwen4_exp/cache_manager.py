@@ -30,11 +30,10 @@ from tensorrt_llm._torch.modules.fla.cache_manager import (
     GDNIntermediateState,
     GDNReplayManagerMixin,
     GDNReplayState,
-    _first_gdn_mtp_layer_unsupported_reason,
+    _scan_gdn_mtp_layers,
     create_gdn_state,
     estimate_gdn_replay_bytes_per_slot,
     uses_gdn_fused_verify,
-    uses_gdn_mtp_replay,
     validate_gdn_layout,
 )
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
@@ -278,9 +277,10 @@ class Qwen4ExpHybridCacheManager(
         pool_args.pop("mamba_ssm_stochastic_rounding", False)
         if gdn_fused_verify is None:
             gdn_fused_verify = uses_gdn_fused_verify(model) if model is not None else False
+        has_gdn_layer, layer_unsupported_reason = _scan_gdn_mtp_layers(model)
         if gdn_mtp_replay is None:
-            gdn_mtp_replay = uses_gdn_mtp_replay(model) if model is not None else False
-        self._gdn_mtp_layer_unsupported_reason = _first_gdn_mtp_layer_unsupported_reason(model)
+            gdn_mtp_replay = has_gdn_layer and layer_unsupported_reason is None
+        self._gdn_mtp_layer_unsupported_reason = layer_unsupported_reason
         self._gdn_stacked_pools_cache = None
         if model_config is not None:
             if pretrained_config is None:

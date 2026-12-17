@@ -627,8 +627,5 @@ class K3DecodeKDA(nn.Module):
     def _commit_conv_window(layer_cache, slots: torch.Tensor, conv_pool: torch.Tensor) -> None:
         """Keep the replay caches' committed conv window (speculative decoding) equal to the live pool's after a
         prefill or plain decode advanced it; without it the next verify convolves a stale history, silently."""
-        if (
-            getattr(layer_cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
-            is KDAVerifyMode.FUSED_REPLAY
-        ):
+        if layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             layer_cache.commit_conv_window(slots, conv_pool)

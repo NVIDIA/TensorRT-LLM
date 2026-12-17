@@ -372,20 +372,22 @@ class KimiKDALinearAttention(nn.Module):
         self._qkvg_takes_prequantized: Optional[Callable[[int], bool]] = None
         _meta_safe_cast_dtype(self, torch.bfloat16)
 
-        # The optimized decode/verify kernels specialize the Kimi K3
-        # K == V == 128 shape. Other shapes must use the portable fallback.
-        kernel_shape_ok = is_kda_verify_shape_supported(self.head_k_dim, self.head_dim)
+        # The optimized decode kernel specializes K == V == 128; prefill and fused verify also
+        # require a 4-tap convolution. Other shapes use the portable fallback.
+        decode_shape_ok = is_kda_verify_shape_supported(self.head_k_dim, self.head_dim)
+        verify_shape_ok = is_kda_verify_shape_supported(
+            self.head_k_dim, self.head_dim, conv_kernel=self.conv_size
+        )
         self._dispatch = KDAKernelDispatch(
             use_optimized_prefill=(
                 os.getenv("TLLM_KDA_ENABLE_OPT_PREFILL", "1") == "1"
-                and kernel_shape_ok
-                and self.conv_size == 4
+                and verify_shape_ok
                 and self.gate_lower_bound is not None
                 and math.isfinite(self.gate_lower_bound)
                 and self.gate_lower_bound < 0
             ),
-            use_optimized_decode=kernel_shape_ok,
-            use_optimized_verify=kernel_shape_ok,
+            use_optimized_decode=decode_shape_ok,
+            use_optimized_verify=verify_shape_ok,
         )
         # SMs kept out of the prefill's persistent grids for a kernel resident
         # for the whole step; fixed before the model is built.

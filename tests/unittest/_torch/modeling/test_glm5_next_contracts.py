@@ -1253,6 +1253,8 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
     manager._state_layout = SimpleNamespace(
         spec_config=spec_config,
         mamba_pp_layers=(),
+        ssm_state_shape=(16, 128, 128),
+        conv_state_shape=(16 * 128 * 3, 3),
         conv_state_layout="q_k_v",
         conv_section_dims=(),
     )
@@ -1261,7 +1263,10 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
         return_value=verify_kernel is True,
     ):
         state = manager._initialize_spec_state()
-    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+        KDAIntermediateState,
+        KDAVerifyMode,
+    )
 
     assert manager.kda_verify_mode is (
         KDAVerifyMode.FUSED_REPLAY if verify_kernel is True else KDAVerifyMode.INTERMEDIATE
@@ -1269,6 +1274,22 @@ def test_kv_cache_dtype_reaches_manager_construction(fp8_kv_cache, verify_kernel
     if verify_kernel is True:
         assert isinstance(state, KDAReplayState)
         assert state.num_speculative_tokens == 3
+        manager._kda_replay = None
+        manager._state_layout = SimpleNamespace(
+            spec_config=spec_config,
+            mamba_pp_layers=(),
+            ssm_state_shape=(16, 64, 64),
+            conv_state_shape=(16 * 64 * 3, 3),
+            conv_state_layout="q_k_v",
+            conv_section_dims=(),
+        )
+        with patch(
+            "tensorrt_llm._torch.modules.kimi_kda._kda_kernels.is_kda_mtp_verify_available",
+            return_value=True,
+        ):
+            fallback_state = manager._initialize_spec_state()
+        assert isinstance(fallback_state, KDAIntermediateState)
+        assert manager.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")

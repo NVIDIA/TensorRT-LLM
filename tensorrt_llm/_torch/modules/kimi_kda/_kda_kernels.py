@@ -536,9 +536,11 @@ def kda_mtp_max_num_spec() -> int:
     return MAX_NUM_SPEC
 
 
-def is_kda_verify_shape_supported(head_k_dim: int, head_dim: int) -> bool:
-    """Whether the optimized KDA verify kernels support this ``(head_k_dim, head_dim)`` shape."""
-    return head_k_dim == 128 and head_dim == 128
+def is_kda_verify_shape_supported(
+    head_k_dim: int, head_dim: int, conv_kernel: Optional[int] = None
+) -> bool:
+    """Whether the optimized KDA verify kernels support this shape."""
+    return head_k_dim == 128 and head_dim == 128 and (conv_kernel is None or conv_kernel == 4)
 
 
 def kda_mtp_replay_num_spec(
@@ -546,18 +548,21 @@ def kda_mtp_replay_num_spec(
     *,
     head_k_dim: Optional[int] = None,
     head_dim: Optional[int] = None,
+    conv_kernel: Optional[int] = None,
 ) -> Optional[int]:
     """Draft count to size the KDA replay caches for, or ``None``.
 
     ``None`` keeps the legacy intermediate verification buffers, so the
     module runs the sequential FLA verify: either the fused kernel cannot
-    run here, the head geometry is unsupported, or ``num_spec`` exceeds what
-    it supports.
+    run here, the head or convolution geometry is unsupported, or ``num_spec``
+    exceeds what it supports.
     """
+    if conv_kernel is not None and conv_kernel != 4:
+        return None
     if (
         head_k_dim is not None
         and head_dim is not None
-        and not is_kda_verify_shape_supported(head_k_dim, head_dim)
+        and not is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel=conv_kernel)
     ):
         return None
     if not is_kda_mtp_verify_available():

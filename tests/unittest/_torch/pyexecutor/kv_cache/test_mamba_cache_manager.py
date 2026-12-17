@@ -667,7 +667,12 @@ def test_kimi_explicit_v2_manager_enables_owned_kda_replay_policy(
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
-    mgr._state_layout = SimpleNamespace(spec_config=spec_config, mamba_pp_layers=())
+    mgr._state_layout = SimpleNamespace(
+        spec_config=spec_config,
+        mamba_pp_layers=(),
+        ssm_state_shape=(16, 128, 128),
+        conv_state_shape=(16 * 128 * 3, 3),
+    )
     mgr._speculative_state = mgr._initialize_spec_state()
     policy = mgr._kda_replay
     assert isinstance(policy, KDAReplayState)
@@ -849,7 +854,12 @@ def test_kimi_kda_replay_respects_fused_verify_draft_limit(
     mgr.kv_connector_manager = None
     mgr.is_estimating_kv_cache = False
     mgr.spec_config = spec_config
-    mgr._state_layout = SimpleNamespace(spec_config=spec_config, mamba_pp_layers=())
+    mgr._state_layout = SimpleNamespace(
+        spec_config=spec_config,
+        mamba_pp_layers=(),
+        ssm_state_shape=(16, 128, 128),
+        conv_state_shape=(16 * 128 * 3, 3),
+    )
     state = mgr._initialize_spec_state()
     assert isinstance(state, KDAReplayState) is replay_enabled
     if isinstance(state, KDAReplayState):
@@ -10007,8 +10017,10 @@ def test_v2_kda_worker_role_cache(monkeypatch, role, is_disagg, manager_cls):
         ctx_only = is_disagg and role == "context"
         from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
+        expected_mode = KDAVerifyMode.INTERMEDIATE if ctx_only else KDAVerifyMode.FUSED_REPLAY
         assert mgr.kda_context_only == ctx_only
-        assert (mgr.kda_verify_mode is not KDAVerifyMode.INTERMEDIATE) != ctx_only
+        assert mgr.kda_verify_mode is expected_mode
+        assert cache.kda_verify_mode is expected_mode
         assert isinstance(cache, KDAReplayLayerCache) != ctx_only
         assert cache.conv.shape[1:] == (144, 3)
         assert cache.temporal.shape[1:] == (6, 8, 8)
@@ -10105,7 +10117,9 @@ def _kda_cache_budget(monkeypatch, available, model, mapping, **kwargs):
 
     monkeypatch.setattr(_kda_kernels, "is_kda_mtp_verify_available", lambda: available)
     monkeypatch.setattr(
-        _kda_kernels, "is_kda_verify_shape_supported", lambda head_k_dim, head_dim: True
+        _kda_kernels,
+        "is_kda_verify_shape_supported",
+        lambda head_k_dim, head_dim, conv_kernel=None: True,
     )
 
     def _mock_max_num_spec() -> int:
@@ -11407,7 +11421,12 @@ def test_v2_gdn_mtp_replay_is_selected_when_supported(
     try:
         state = mgr._speculative_state
         assert type(state) is expected
-        assert (mgr.gdn_verify_mode is GDNVerifyMode.MTP_REPLAY) == (expected is GDNMtpReplayState)
+        expected_mode = (
+            GDNVerifyMode.MTP_REPLAY
+            if expected is GDNMtpReplayState
+            else GDNVerifyMode.CACHED_REPLAY
+        )
+        assert mgr.gdn_verify_mode is expected_mode
         if expected is not GDNMtpReplayState:
             assert isinstance(state, GDNCachedReplayState)
             assert mgr.get_replay_state_update_metadata().cache_buf_idx is not None

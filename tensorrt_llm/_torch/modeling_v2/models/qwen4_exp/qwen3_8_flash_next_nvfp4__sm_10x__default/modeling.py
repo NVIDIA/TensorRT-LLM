@@ -1783,7 +1783,12 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         the tokens accepted since it). Returns the `_Bound` fields it adds."""
         _pool.require(
             cm,
-            ("is_speculative", "mamba_layer_cache", "get_replay_state_update_metadata"),
+            (
+                "is_speculative",
+                "mamba_layer_cache",
+                "get_replay_state_update_metadata",
+                "gdn_verify_mode",
+            ),
             "binds the verify step's per-step state buffers and replay metadata",
         )
         assert cm.is_speculative(), (
@@ -1814,7 +1819,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         _pool.check_replay_state(
             history, width, meta.prev_num_accepted_tokens, meta.cache_buf_idx, ssm0, replay_slots
         )
-        if getattr(cm, "gdn_verify_mode", None) is GDNVerifyMode.FLASHINFER_RING_REPLAY:
+        if cm.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             # FlashInfer's ring replay (the manager chose it at load: MTP with 3 or 7 drafts
             # over a bf16 state): a 32-row ring of history a slot and layer, folded in-kernel.
             ring = {}

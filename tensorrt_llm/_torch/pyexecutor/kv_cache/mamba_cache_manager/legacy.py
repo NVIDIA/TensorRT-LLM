@@ -130,6 +130,7 @@ def _resolve_legacy_replay_options(
     *,
     head_k_dim: int | None = None,
     head_dim: int | None = None,
+    conv_kernel: int | None = None,
 ) -> tuple[str, bool, int | None]:
     """Resolve legacy replay policy before allocating model state.
 
@@ -145,6 +146,7 @@ def _resolve_legacy_replay_options(
                 manager_cls=manager_cls,
                 head_k_dim=head_k_dim,
                 head_dim=head_dim,
+                conv_kernel=conv_kernel,
             )
             if state is not None:
                 kda_num_spec = state.num_speculative_tokens
@@ -946,19 +948,22 @@ class PythonMambaCacheManager(BaseResourceManager):
             return KDAVerifyMode.FUSED_REPLAY
         return KDAVerifyMode.INTERMEDIATE
 
+    def _has_replay_state_update_metadata(self) -> bool:
+        return (
+            self._use_replay_state_update
+            and isinstance(self.mamba_cache, self.SpeculativeState)
+            and self.mamba_cache.prev_num_accepted_tokens is not None
+            and self.mamba_cache.cache_buf_idx is not None
+            and self.replay_step_width is not None
+            and self.replay_history_size is not None
+        )
+
     @property
     def use_replay_state_update(self) -> bool:
-        return self.get_replay_state_update_metadata() is not None
+        return self._has_replay_state_update_metadata()
 
     def get_replay_state_update_metadata(self) -> Optional[ReplayStateUpdateMetadata]:
-        if (
-            not self._use_replay_state_update
-            or not isinstance(self.mamba_cache, self.SpeculativeState)
-            or self.mamba_cache.prev_num_accepted_tokens is None
-            or self.mamba_cache.cache_buf_idx is None
-            or self.replay_step_width is None
-            or self.replay_history_size is None
-        ):
+        if not self._has_replay_state_update_metadata():
             return None
         return ReplayStateUpdateMetadata(
             prev_num_accepted_tokens=(self.mamba_cache.prev_num_accepted_tokens),
@@ -1462,14 +1467,19 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
 
     inforward_snapshot_plan = None
     replay_layer_group_id = None
+    all_ssm_states: Optional[torch.Tensor] = None
+    all_conv_states: Optional[torch.Tensor] = None
+    _use_replay_state_update: bool = False
     _use_kda_replay_update: bool = False
+    prev_num_accepted_tokens: Optional[torch.Tensor] = None
+    cache_buf_idx: Optional[torch.Tensor] = None
+    replay_step_width: Optional[int] = None
+    replay_history_size: Optional[int] = None
 
     def all_layer_state_pools(self) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
-        ssm = getattr(self, "all_ssm_states", None)
-        conv = getattr(self, "all_conv_states", None)
-        if ssm is None or conv is None:
+        if self.all_ssm_states is None or self.all_conv_states is None:
             return None
-        return ssm, conv
+        return self.all_ssm_states, self.all_conv_states
 
     @property
     def mamba2_verify_mode(self) -> Mamba2VerifyMode:
@@ -1485,30 +1495,41 @@ class _LegacyMambaHybridCacheManager(MambaHybridCacheManager):
 
     @property
     def kda_verify_mode(self) -> KDAVerifyMode:
-        if getattr(self, "_use_kda_replay_update", False):
+        if self._use_kda_replay_update:
             return KDAVerifyMode.FUSED_REPLAY
         return KDAVerifyMode.INTERMEDIATE
 
+    def _has_replay_state_update_metadata(self) -> bool:
+        return (
+            self._use_replay_state_update
+            and self.prev_num_accepted_tokens is not None
+            and self.cache_buf_idx is not None
+            and self.replay_step_width is not None
+            and self.replay_history_size is not None
+        )
+
     @property
     def use_replay_state_update(self) -> bool:
-        return self.get_replay_state_update_metadata() is not None
+        return self._has_replay_state_update_metadata()
 
     def get_replay_state_update_metadata(self) -> Optional[ReplayStateUpdateMetadata]:
-        prev_num_accepted_tokens = getattr(self, "prev_num_accepted_tokens", None)
-        cache_buf_idx = getattr(self, "cache_buf_idx", None)
+        prev_num_accepted_tokens = self.prev_num_accepted_tokens
+        cache_buf_idx = self.cache_buf_idx
+        replay_step_width = self.replay_step_width
+        replay_history_size = self.replay_history_size
         if (
             not self._use_replay_state_update
             or prev_num_accepted_tokens is None
             or cache_buf_idx is None
-            or self.replay_step_width is None
-            or self.replay_history_size is None
+            or replay_step_width is None
+            or replay_history_size is None
         ):
             return None
         return ReplayStateUpdateMetadata(
             prev_num_accepted_tokens=prev_num_accepted_tokens,
             cache_buf_idx=cache_buf_idx,
-            replay_step_width=self.replay_step_width,
-            replay_history_size=self.replay_history_size,
+            replay_step_width=replay_step_width,
+            replay_history_size=replay_history_size,
         )
 
     def get_mamba_ssm_cache_dtype(self) -> torch.dtype:
@@ -1591,6 +1612,7 @@ class MixedMambaHybridCacheManager(KVCacheManager, MambaCacheManager, MambaHybri
             kda_replay_num_spec,
             head_k_dim=mamba_d_state,
             head_dim=mamba_head_dim,
+            conv_kernel=mamba_d_conv,
         )
         assert not kv_cache_config.enable_block_reuse, (
             "mamba hybrid cache requires block reuse to be disabled in KV cache config"
@@ -1799,6 +1821,7 @@ class CppMambaHybridCacheManager(KVCacheManager, _LegacyMambaHybridCacheManager)
             use_replay_state_update,
             head_k_dim=mamba_d_state,
             head_dim=mamba_head_dim,
+            conv_kernel=mamba_d_conv,
         )
         total_layers = len(mamba_layer_mask)
         if layer_mask is None:

@@ -238,12 +238,22 @@ def test_lifecycle(monkeypatch, state_dtype: torch.dtype, misalign: int) -> None
     state.prev_num_accepted_tokens[transferred] = 2
     state.seed_transferred_slots(transferred)
     assert state.prev_num_accepted_tokens[transferred].tolist() == [0, 0]
-    for i in range(len(LAYERS)):
-        layer = state.make_layer_cache(i, conv[i], ssm[i])
-        from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 
+    manager = _manager(state, pool)
+    manager.spec_config = context.spec_config
+    manager.get_conv_states = lambda layer_idx: conv[manager.mamba_layer_offsets[layer_idx]]
+    manager.get_ssm_states = lambda layer_idx: ssm[manager.mamba_layer_offsets[layer_idx]]
+    assert manager.kda_verify_mode is KDAVerifyMode.CHECKPOINT
+    assert (
+        cache.K3UllKdaLayerCache(conv=conv[0], temporal=ssm[0]).kda_verify_mode
+        is KDAVerifyMode.INTERMEDIATE
+    )
+    for i, layer_idx in enumerate(LAYERS):
+        layer = manager.mamba_layer_cache(layer_idx)
         assert isinstance(layer, cache.K3UllKdaLayerCache)
-        assert layer.has_kda_checkpoints and layer.kda_verify_mode is KDAVerifyMode.INTERMEDIATE
+        assert layer.has_kda_checkpoints and layer.kda_verify_mode is KDAVerifyMode.CHECKPOINT
+        assert layer.uniform_verify_steps == 1 + NUM_SPEC
         assert layer.prev_num_accepted_tokens is state.prev_num_accepted_tokens
         conv_flat, state_flat = layer.kda_ckpt_kernel_caches
         assert state_flat.dtype == state_dtype and conv_flat.dtype == torch.bfloat16

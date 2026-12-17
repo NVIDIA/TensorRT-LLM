@@ -1422,7 +1422,12 @@ class Qwen435bA3bFp8Core(DecoderModel):
         Per-row conv windows feed `update_mamba_states`; the recurrent state uses cached replay."""
         _pool.require(
             cm,
-            ("is_speculative", "mamba_layer_cache", "get_replay_state_update_metadata"),
+            (
+                "is_speculative",
+                "mamba_layer_cache",
+                "get_replay_state_update_metadata",
+                "gdn_verify_mode",
+            ),
             "binds the verify step's per-step state buffers and replay metadata",
         )
         assert cm.is_speculative(), (
@@ -1441,7 +1446,7 @@ class Qwen435bA3bFp8Core(DecoderModel):
                 "(TRTLLM_USE_GDN_REPLAY=0), which this ModelCore does not assemble; leave "
                 "TRTLLM_USE_GDN_REPLAY unset for the cached replay"
             )
-        assert getattr(cm, "gdn_verify_mode", None) is not GDNVerifyMode.FLASHINFER_RING_REPLAY, (
+        assert cm.gdn_verify_mode is not GDNVerifyMode.FLASHINFER_RING_REPLAY, (
             "the manager laid its replay history out for the FlashInfer ring kernel; this "
             "target runs the double-buffered Triton cached replay"
         )

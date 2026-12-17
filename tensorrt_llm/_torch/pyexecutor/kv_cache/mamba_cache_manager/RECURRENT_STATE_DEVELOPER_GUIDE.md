@@ -533,7 +533,7 @@ storage variant without probing attributes or guessing from optional tensors:
 |---|---|---|---|---|
 | Mamba2 | `Mamba2VerifyMode` (`modules/mamba/replay_metadata.py`, `modules/mamba/cache_manager.py`) | `mamba2_verify_mode` | `INTERMEDIATE`, `REPLAY` | `uses_mamba_ssm_stochastic_rounding(requested, ssm_cache_dtype)` |
 | GDN | `GDNVerifyMode` (`modules/fla/gdn_metadata.py`, `modules/fla/cache_manager.py`) | `gdn_verify_mode` | `INTERMEDIATE`, `CACHED_REPLAY`, `FLASHINFER_RING_REPLAY`, `MTP_REPLAY` | `gdn_mtp_replay_layer_unsupported_reason(layer)` |
-| KDA | `KDAVerifyMode` (`modules/kimi_kda/kimi_k3_mamba_metadata.py`, `modules/kimi_kda/cache_manager.py`) | `kda_verify_mode` | `INTERMEDIATE`, `FUSED_REPLAY`, `MTP_REPLAY` | `is_kda_verify_shape_supported(head_k_dim, head_dim)` |
+| KDA | `KDAVerifyMode` (`modules/kimi_kda/kimi_k3_mamba_metadata.py`, `modules/kimi_kda/cache_manager.py`) | `kda_verify_mode` | `INTERMEDIATE`, `FUSED_REPLAY`, `MTP_REPLAY`, `CHECKPOINT` | `is_kda_verify_shape_supported(head_k_dim, head_dim, conv_kernel)` |
 
 Rules:
 
@@ -549,10 +549,16 @@ Rules:
   `Glm5NextCacheManager`. All readers (V1/V2 mixers, metadata, and `modeling_v2` targets) dispatch
   on `mamba2_verify_mode`, `gdn_verify_mode`, or `kda_verify_mode` directly; only the orthogonal
   all-layer commit capability `use_gdn_cached_replay_all_layer_commit` remains a separate boolean.
-- **V1 compatibility protocol.** The V1 managers and `PythonMambaCacheManager.State` /
-  `SpeculativeState` (`legacy.py`) implement the same `mamba2_verify_mode`, `gdn_verify_mode`,
-  `kda_verify_mode`, `uniform_verify_steps`, `all_layer_state_pools()`, `inforward_snapshot_plan`,
-  `replay_layer_group_id`, and `intermediate_state_indices` contract.
+- **Non-speculative views and modes.** Without speculative decoding, each V2 family manager returns
+  a two-tensor `MambaLayerCache` view (`conv` and `temporal`) that exposes the family's
+  `INTERMEDIATE` mode. On the manager, `mamba2_verify_mode` and `gdn_verify_mode` return `None`
+  without speculative decoding, while `kda_verify_mode` returns `KDAVerifyMode.INTERMEDIATE`.
+- **V1 compatibility protocol.** V1 managers (`legacy.py`) implement `mamba2_verify_mode`,
+  `gdn_verify_mode`, `kda_verify_mode`, `all_layer_state_pools()`, `inforward_snapshot_plan`,
+  `replay_layer_group_id`, and `intermediate_state_indices`. `PythonMambaCacheManager.State` and
+  `SpeculativeState` implement the per-layer mode properties and `uniform_verify_steps`. Call
+  `uniform_verify_steps` on a per-layer cache from `at_layer_idx()`, because whole-pool
+  `SpeculativeState` tensors keep the layer axis at dimension 0.
 
 ## Disaggregation
 

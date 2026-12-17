@@ -613,10 +613,7 @@ class K3DecodeKDA(nn.Module):
         ``replay_slots`` are the requests' rows of the replay caches (``slots`` when None). The K3 kernels address the
         replay caches by the state slot, so with the per-draft records the manager keeps them in the state slot
         (``KDAReplayState.replay_shares_state_slot``)."""
-        replay = (
-            getattr(layer_cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
-            is KDAVerifyMode.FUSED_REPLAY
-        )
+        replay = layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
         if replay and layer_cache.kda_state_tok is not None:
             assert self.takes_k3_kernels and self.k3_buffers is not None, (
                 f"Kimi K3 KDA layer {self.layer_idx}: the cache manager keeps the per-token verify states, which "
@@ -875,8 +872,5 @@ class K3DecodeKDA(nn.Module):
         """Keep the replay caches' committed conv window (speculative decoding) equal to the live pool's after a
         prefill or plain decode advanced it; without it the next verify convolves a stale history, silently. Pool row
         ``slots[n]`` goes to replay row ``replay_slots[n]`` (``slots[n]`` when None)."""
-        if (
-            getattr(layer_cache, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
-            is KDAVerifyMode.FUSED_REPLAY
-        ):
+        if layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             layer_cache.commit_conv_window(slots, conv_pool, replay_slots)

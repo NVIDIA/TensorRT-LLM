@@ -69,10 +69,29 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True, kw_only=True)
+class _PlainKDALayerCache(MambaLayerCache):
+    """Non-speculative two-tensor KDA layer view."""
+
+    @property
+    def kda_verify_mode(self) -> KDAVerifyMode:
+        return KDAVerifyMode.INTERMEDIATE
+
+    @property
+    def uniform_verify_steps(self) -> int:
+        raise RuntimeError(
+            "ragged speculative verification requires the KDA replay caches or the "
+            "cache manager's intermediate verification buffers"
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
 class KDAReplayLayerCache(MambaLayerCache):
     """Per-layer KDA replay tensors consumed by fused multi-token verify."""
 
-    verify_mode: KDAVerifyMode = KDAVerifyMode.FUSED_REPLAY
+    verify_mode: KDAVerifyMode = field(
+        default=KDAVerifyMode.FUSED_REPLAY,
+        metadata={"slot_shared": True},
+    )
     prev_num_accepted_tokens: torch.Tensor | None = field(
         default=None,
         metadata={"slot_shared": True},
@@ -306,7 +325,10 @@ def allocate_kda_replay_fields(
 class KDAIntermediateLayerCache(MambaLayerCache):
     """Generic intermediate-state view used during speculative decoding."""
 
-    verify_mode: KDAVerifyMode = KDAVerifyMode.INTERMEDIATE
+    verify_mode: KDAVerifyMode = field(
+        default=KDAVerifyMode.INTERMEDIATE,
+        metadata={"slot_shared": True},
+    )
     intermediate_conv_window: torch.Tensor | None = None
     intermediate_ssm: torch.Tensor | None = None
 
@@ -641,16 +663,17 @@ class KDAReplayState:
         if geometry.ssm_state_encoding is not None:
             return None
         num_heads, head_v_dim, head_k_dim = geometry.effective_ssm_logical_shape
+        conv_window = geometry.conv_state_shape[1]
         if num_spec is None:
             num_spec = get_kda_replay_num_spec(
                 spec_config,
                 manager_supports_replay=True,
                 head_k_dim=head_k_dim,
                 head_dim=head_v_dim,
+                conv_kernel=conv_window + 1,
             )
         if num_spec is None:
             return None
-        conv_window = geometry.conv_state_shape[1]
         model_dtype = geometry.conv_state_dtype
         ssm_cache_dtype = geometry.ssm_state_dtype
         quant_config = model_config.quant_config
@@ -665,7 +688,7 @@ class KDAReplayState:
             kda_mtp_replay = bool(
                 spec_config is not None and model is not None and uses_kda_mtp_replay(model)
             )
-        state = cls(num_spec, draft_records=kwargs.get("kda_draft_records", False))
+        state = cls(num_spec, draft_records=_resolve_kda_draft_records(kwargs))
         if kda_mtp_replay:
             reason = kda_mtp_replay_unsupported_reason(
                 tokens_per_gen_step=num_spec + 1,
@@ -1064,7 +1087,10 @@ def _kda_mtp_replay_layout(
 class KDAMtpReplayLayerCache(MambaLayerCache):
     """Per-layer KDA MTP replay histories and candidate Conv inputs."""
 
-    verify_mode: KDAVerifyMode = KDAVerifyMode.MTP_REPLAY
+    verify_mode: KDAVerifyMode = field(
+        default=KDAVerifyMode.MTP_REPLAY,
+        metadata={"slot_shared": True},
+    )
     # Accepted history length per replay slot, shared by every layer.
     prev_num_accepted_tokens: torch.Tensor | None = field(
         default=None,
@@ -1470,6 +1496,7 @@ def select_kda_replay_state(
     manager_cls: type,
     head_k_dim: int | None = None,
     head_dim: int | None = None,
+    conv_kernel: int | None = None,
 ) -> KDAReplayState | None:
     """Apply KDA fused-verify and manager gates at the feature owner."""
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
@@ -1486,6 +1513,7 @@ def select_kda_replay_state(
         manager_supports_replay=manager_supports_replay,
         head_k_dim=head_k_dim,
         head_dim=head_dim,
+        conv_kernel=conv_kernel,
     )
     if num_spec is None:
         return None
@@ -1498,6 +1526,7 @@ def get_kda_replay_num_spec(
     manager_supports_replay: bool,
     head_k_dim: int | None = None,
     head_dim: int | None = None,
+    conv_kernel: int | None = None,
 ) -> int | None:
     """Return the fused-verify replay width when its complete gate passes."""
     if spec_config is None or not manager_supports_replay:
@@ -1508,6 +1537,7 @@ def get_kda_replay_num_spec(
         spec_config.tokens_per_gen_step - 1,
         head_k_dim=head_k_dim,
         head_dim=head_dim,
+        conv_kernel=conv_kernel,
     )
 
 
@@ -1577,16 +1607,22 @@ class KDAReplayHost(_KDAReplayHostBase):
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         num_spec = self._requested_num_spec
         if num_spec is None:
-            ssm_shape = getattr(self._state_layout, "ssm_state_shape", None)
-            if ssm_shape is not None and len(ssm_shape) == 3:
-                _, head_v_dim, head_k_dim = ssm_shape
+            layout = self._state_layout
+            if layout is not None and len(layout.ssm_state_shape) == 3:
+                _, head_v_dim, head_k_dim = layout.ssm_state_shape
             else:
                 head_v_dim = head_k_dim = None
+            conv_kernel = (
+                layout.conv_state_shape[1] + 1
+                if layout is not None and len(layout.conv_state_shape) >= 2
+                else None
+            )
             num_spec = get_kda_replay_num_spec(
                 self.spec_config,
                 manager_supports_replay=True,
                 head_k_dim=head_k_dim,
                 head_dim=head_v_dim,
+                conv_kernel=conv_kernel,
             )
         self.kda_context_only = self.kda_context_only and num_spec is not None
         if self.kda_context_only:
@@ -1608,9 +1644,7 @@ class KDAReplayHost(_KDAReplayHostBase):
         replay = self._kda_replay
         if replay is None:
             return KDAVerifyMode.INTERMEDIATE
-        if isinstance(replay, KDAMtpReplayState):
-            return KDAVerifyMode.MTP_REPLAY
-        return KDAVerifyMode.FUSED_REPLAY
+        return replay.verify_mode
 
     def mamba_layer_cache(self, layer_idx: int) -> MambaLayerCache:
         if self._speculative_state is not None and self.spec_config is not None:
@@ -1619,7 +1653,7 @@ class KDAReplayHost(_KDAReplayHostBase):
                 self.get_conv_states(layer_idx),
                 self.get_ssm_states(layer_idx),
             )
-        return KDAIntermediateLayerCache(
+        return _PlainKDALayerCache(
             conv=self.get_conv_states(layer_idx),
             temporal=self.get_ssm_states(layer_idx),
         )
@@ -1903,12 +1937,16 @@ class KDAReplayHost(_KDAReplayHostBase):
 
     @classmethod
     def _extra_state_bytes_per_rank(cls, model_config, mapping: Mapping, **kwargs) -> int:
-        seed_bytes = KDAReplayState.estimate_seed_bytes_per_slot(model_config, mapping, **kwargs)
-        if kwargs.get("kda_draft_records", False):
+        draft_records = _resolve_kda_draft_records(kwargs)
+        resolved_kwargs = {**kwargs, "kda_draft_records": draft_records}
+        seed_bytes = KDAReplayState.estimate_seed_bytes_per_slot(
+            model_config, mapping, **resolved_kwargs
+        )
+        if draft_records:
             # With the records, the replay state shares every recurrent-state slot
             # (KDAReplayState.replay_shares_state_slot).
             return seed_bytes + KDAReplayState.estimate_bytes_per_slot(
-                model_config, mapping, **kwargs
+                model_config, mapping, **resolved_kwargs
             )
         return seed_bytes
 
@@ -2393,6 +2431,20 @@ def validate_kimi_state_cache_dtype(
             "nearest; mamba_ssm_stochastic_rounding is not supported with a "
             f"{mamba_ssm_cache_dtype} state cache."
         )
+
+
+def _resolve_kda_draft_records(kwargs: dict[str, Any]) -> bool:
+    """Resolve ``kda_draft_records`` from explicit kwargs or the built model."""
+    draft_records = kwargs.get("kda_draft_records")
+    if draft_records is not None:
+        return bool(draft_records)
+    resolved, _ = resolve_kda_spec_options(
+        kwargs.get("spec_config"),
+        kwargs.get("model"),
+        kda_draft_records=None,
+        kda_mtp_replay=False,
+    )
+    return resolved
 
 
 def resolve_kda_spec_options(

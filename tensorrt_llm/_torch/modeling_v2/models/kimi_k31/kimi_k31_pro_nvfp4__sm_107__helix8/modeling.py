@@ -1517,7 +1517,7 @@ def _kda_commit_window(lc: Any, slots: torch.Tensor, conv: torch.Tensor) -> None
     ``KDAVerifyMode.FUSED_REPLAY``. A disaggregated context server keeps no replay state; its
     generation server seeds the replay caches from the transferred conv state.
     """
-    if getattr(lc, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE) is KDAVerifyMode.FUSED_REPLAY:
+    if lc.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
         lc.commit_conv_window(slots, conv)
 
 
