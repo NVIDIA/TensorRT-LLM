@@ -16,8 +16,9 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer, expect_landed
 from tensorrt_llm._utils import prefer_pinned
 
 from .mamba2_metadata import Mamba2Metadata
@@ -217,6 +218,70 @@ def build_replay_work_items(
     )
 
 
+# As above, neither the decode count nor the slice alignment is specialized.
+@triton.jit(
+    do_not_specialize=["num_decodes", "history_len_stride"],
+    do_not_specialize_on_alignment=["state_indices", "replay_indices"],
+)
+def _snapshot_gdn_mtp_replay_work_items_kernel(
+    state_indices,
+    replay_indices,
+    history_len,
+    history_len_stride,
+    work_items,
+    num_decodes,
+    work_item_width: tl.constexpr,
+    position_field: tl.constexpr,
+    cache_slot_field: tl.constexpr,
+    history_len_field: tl.constexpr,
+    cache_buf_idx_field: tl.constexpr,
+    replay_slot_field: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+):
+    """Snapshot each decode's slots and history length before the layer loop."""
+    offsets = tl.program_id(0) * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    active = offsets < num_decodes
+    slots = tl.load(state_indices + offsets, mask=active, other=0)
+    replay_slots = tl.load(replay_indices + offsets, mask=active, other=0)
+    lengths = tl.load(
+        history_len + replay_slots.to(tl.int64) * history_len_stride, mask=active, other=0
+    )
+    output_base = work_items + offsets * work_item_width
+    tl.store(output_base + position_field, offsets, mask=active)
+    tl.store(output_base + cache_slot_field, slots, mask=active)
+    tl.store(output_base + history_len_field, lengths, mask=active)
+    tl.store(output_base + cache_buf_idx_field, 0, mask=active)
+    tl.store(output_base + replay_slot_field, replay_slots, mask=active)
+
+
+def snapshot_gdn_mtp_replay_work_items(
+    state_indices: torch.Tensor,
+    replay_indices: torch.Tensor,
+    history_len: torch.Tensor,
+    work_items: torch.Tensor,
+) -> None:
+    """Inputs of the GDN MTP all-layer commit: (decode position, state slot,
+    history length, unused, replay slot) per decode request."""
+    num_decodes = state_indices.shape[0]
+    block_size = 256
+    _snapshot_gdn_mtp_replay_work_items_kernel[(triton.cdiv(num_decodes, block_size),)](
+        state_indices,
+        replay_indices,
+        history_len,
+        history_len.stride(0),
+        work_items,
+        num_decodes,
+        work_item_width=REPLAY_WORK_ITEM_WIDTH,
+        position_field=REPLAY_WORK_POSITION_IN_DECODE_BATCH,
+        cache_slot_field=REPLAY_WORK_CACHE_SLOT,
+        history_len_field=REPLAY_WORK_PNAT,
+        cache_buf_idx_field=REPLAY_WORK_CACHE_BUF_IDX,
+        replay_slot_field=REPLAY_WORK_REPLAY_SLOT,
+        BLOCK_SIZE=block_size,
+        num_warps=4,
+    )
+
+
 class ReplaySlotIndices:
     """A static device buffer of the batch's replay slots.
 
@@ -230,7 +295,9 @@ class ReplaySlotIndices:
     def __init__(self, max_batch_size: int) -> None:
         self.indices = torch.zeros(max_batch_size, dtype=torch.int32, device="cuda")
         self._host = torch.zeros(max_batch_size, dtype=torch.int32, pin_memory=prefer_pinned())
-        self._upload = DeviceCopyBuffer(self.indices, pin_memory=prefer_pinned())
+        self._upload = DeviceCopyBuffer(
+            self.indices, site=CopySite.RECURRENT_REPLAY_INDICES, pin_memory=prefer_pinned()
+        )
 
     def resolve(
         self, kv_cache_manager, batch_request_ids, state_indices: torch.Tensor
@@ -244,7 +311,7 @@ class ReplaySlotIndices:
             f"get_replay_state_indices() returned {len(indices)} entries for "
             f"a batch of {batch_size} requests."
         )
-        self._host[:batch_size].copy_(torch.as_tensor(indices, dtype=self._host.dtype))
+        self._host.numpy()[:batch_size] = indices
         self._upload.update(self._host[:batch_size])
         return self.indices
 
@@ -304,6 +371,9 @@ class ReplayMamba2Metadata(Mamba2Metadata):
         num_decodes = batch_size - num_contexts
         if replay_metadata is None or num_decodes == 0:
             return
+        if device_copy.CHECK_MODE:
+            expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+            expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
         build_replay_work_items(
             replay_metadata,
             self.state_indices[num_contexts:batch_size],

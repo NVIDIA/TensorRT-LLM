@@ -71,11 +71,12 @@ def test_build_attention_metadata_resolves_model_derived_values() -> None:
     )
 
 
-def test_build_attention_metadata_forwards_shared_and_cache_inputs() -> None:
+@pytest.mark.parametrize("shared_cache", [False, True])
+def test_build_attention_metadata_forwards_shared_and_cache_inputs(shared_cache) -> None:
     mapping = object()
     cache_indirection = object()
     kv_cache_manager = object()
-    draft_kv_cache_manager = object()
+    draft_kv_cache_manager = kv_cache_manager if shared_cache else object()
     model_config = SimpleNamespace(
         pretrained_config=SimpleNamespace(),
         sparse_attention_config=None,
@@ -103,7 +104,7 @@ def test_build_attention_metadata_forwards_shared_and_cache_inputs() -> None:
     assert metadata.mapping is mapping
     assert metadata.cache_indirection is cache_indirection
     assert metadata.kv_cache_manager is kv_cache_manager
-    assert metadata.draft_kv_cache_manager is draft_kv_cache_manager
+    assert metadata.draft_kv_cache_manager is (None if shared_cache else draft_kv_cache_manager)
     assert metadata.enable_context_mla_with_cached_kv
     assert metadata.max_num_heads_per_kv == 4
 
@@ -263,6 +264,7 @@ def test_build_attention_metadata_helix_mla_preparation_lifecycle(
         num_pools=1,
         max_blocks_per_seq=8,
         max_seq_len=128,
+        keeps_recurrent_state=False,
         host_kv_cache_block_offsets=torch.zeros((1, 3, 2, 8), dtype=torch.int32),
         copy_batch_block_offsets=Mock(),
     )
@@ -295,6 +297,7 @@ def test_build_attention_metadata_helix_mla_preparation_lifecycle(
         kv_cache_manager=manager,
         enable_context_mla_with_cached_kv=override,
     )
+    global_lengths_storage = metadata.helix_global_kv_lens.data_ptr()
     # Fresh mixed batch, decode-only, then changed fresh context on the same object.
     for lengths, num_contexts, cached in [
         ([17, 3, 1], 2, [0, 0, 9]),
@@ -309,6 +312,8 @@ def test_build_attention_metadata_helix_mla_preparation_lifecycle(
         metadata.update_helix_param([cached[-1]], [False])
         metadata.prepare()
 
+        assert metadata.helix_global_kv_lens.data_ptr() == global_lengths_storage
+        assert metadata.helix_global_kv_lens[:1].tolist() == [cached[-1] + 1]
         assert metadata.num_ctx_cached_tokens == 0
         assert metadata.max_ctx_cached_token_len == 0
         assert metadata.max_ctx_seq_len == max(lengths[:num_contexts], default=0)

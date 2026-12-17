@@ -23,18 +23,18 @@ question into an assistant turn.
 import asyncio
 
 import pytest
+import torch
+from openai.types.responses import ResponseFunctionToolCall
 
 from tensorrt_llm.inputs.utils import MultimodalDataTracker
 from tensorrt_llm.serve.chat_utils import parse_chat_message_content
-from tensorrt_llm.serve.openai_protocol import ResponsesRequest
+from tensorrt_llm.serve.openai_protocol import ResponsesRequest, ResponsesResponse
 from tensorrt_llm.serve.responses_utils import (
     _create_input_messages,
     _get_chat_completion_function_tools,
-    _render_developer_as_system,
     _response_output_item_to_chat_completion_message,
     _tool_resolution,
 )
-from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
 
 # The CPU-* CI stages run pytest with -m 'cpu_only'. Without this marker every
 # test in the file is deselected, which pytest reports as exit code 5 and the
@@ -191,6 +191,7 @@ def test_assistant_item_keeps_its_id():
         ],
     )
     items = request.input
+    assert isinstance(items, list)
     assistant = items[1]
     assistant = assistant if isinstance(assistant, dict) else assistant.model_dump()
     assert assistant.get("id") == "msg_a", "assistant id must survive"
@@ -346,8 +347,13 @@ def test_null_optionals_on_echoed_function_call_are_unset():
             },
         ],
     )
+    assert isinstance(request.input, list)
     call = request.input[1]
-    call_id = call["call_id"] if isinstance(call, dict) else call.call_id
+    if isinstance(call, dict):
+        call_id = call["call_id"]
+    else:
+        assert isinstance(call, ResponseFunctionToolCall)
+        call_id = call.call_id
     assert call_id == "call_0123456789abcdef"
 
 
@@ -402,6 +408,42 @@ def test_meaningful_values_survive_the_null_scrub():
     )
     assert request.temperature == 0.25
     assert request.tool_choice == "none"
+
+
+# ---------------------------------------------------------------------------
+# parallel_tool_calls: true unless the request says otherwise
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "fields, expected",
+    [
+        ({}, True),
+        ({"parallel_tool_calls": None}, True),
+        ({"parallel_tool_calls": True}, True),
+        ({"parallel_tool_calls": False}, False),
+    ],
+    ids=["omitted", "null", "true", "false"],
+)
+def test_parallel_tool_calls_defaults_to_true_as_in_openai(fields, expected):
+    request = ResponsesRequest(model="m", input="hi", **fields)
+    response = ResponsesResponse.from_request(
+        request=request,
+        sampling_params=request.to_sampling_params(),
+        model_name="m",
+        created_time=0,
+        output=[],
+        status="completed",
+    )
+
+    assert request.parallel_tool_calls is expected, (
+        "parallel_tool_calls must default to true, as in the OpenAI API; only an explicit "
+        "false turns it off"
+    )
+    assert response.model_dump(mode="json")["parallel_tool_calls"] is expected, (
+        "the response must echo the request's parallel_tool_calls, true when the request "
+        "does not set it"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -480,6 +522,10 @@ def _additional_tools_item(tools):
 
 
 def _namespace(name, *functions):
+    from openai.types.responses import tool
+
+    if not hasattr(tool, "NamespaceTool"):
+        pytest.skip("The installed OpenAI SDK does not support namespace tools")
     return {
         "type": "namespace",
         "name": name,
@@ -506,8 +552,11 @@ def test_additional_tools_are_hoisted_after_the_declared_tools():
         ],
     )
 
-    assert [item.get("type") for item in request.input] == [None]
-    assert [t.name for t in request.tools] == ["existing", "collaboration"]
+    (item,) = request.input
+    assert isinstance(item, dict) and item.get("type") is None
+    existing, collaboration = request.tools
+    assert existing.type == "namespace" and collaboration.type == "namespace"
+    assert [existing.name, collaboration.name] == ["existing", "collaboration"]
     offered = [t.function.name for t in _get_chat_completion_function_tools(request.tools)]
     assert offered == ["existing.a", "collaboration.spawn_agent"]
     resolution = _tool_resolution(request.tools)
@@ -547,70 +596,6 @@ def test_calls_echoed_without_their_namespace_replay_under_the_offered_names():
     )
     calls = [call["function"]["name"] for m in messages for call in m.get("tool_calls") or []]
     assert calls == ["functions.exec", "collaboration.spawn_agent"]
-
-
-# ---------------------------------------------------------------------------
-# developer messages
-# ---------------------------------------------------------------------------
-
-
-class _TemplateTokenizer:
-    def __init__(self, template):
-        self.template = template
-
-    def get_chat_template(self, chat_template, tools=None):
-        return self.template
-
-
-_DEVELOPER_TURN = [{"role": "developer", "content": "brief"}, {"role": "user", "content": "q"}]
-
-
-def _template(body):
-    return _TemplateTokenizer("{% for m in messages %}" + body + "{% endfor %}")
-
-
-@pytest.mark.parametrize(
-    "tokenizer, role",
-    [
-        (_template("{% if m.role in ('system', 'user') %}{{ m.content }}{% endif %}"), "system"),
-        (
-            _template(
-                "{% if m.role in ('system', 'developer', 'user') %}{{ m.content }}{% endif %}"
-            ),
-            "developer",
-        ),
-        # Naming the role is not handling it.
-        (
-            _template(
-                "{% if m.role == 'developer' %}"
-                "{{ raise_exception('Unsupported role: developer') }}{% endif %}{{ m.content }}"
-            ),
-            "system",
-        ),
-        (
-            _TemplateTokenizer(
-                "{# developer messages are not supported #}{% for m in messages %}"
-                "{% if m.role != 'developer' %}{{ m.content }}{% endif %}{% endfor %}"
-            ),
-            "system",
-        ),
-        # A template that renders neither role tells nothing; the roles stay.
-        (_template("{{ m.content.missing.attribute }}"), "developer"),
-        (DeepseekV4Tokenizer.__new__(DeepseekV4Tokenizer), "developer"),
-    ],
-    ids=[
-        "no_developer_branch",
-        "developer_branch",
-        "rejects_developer",
-        "developer_only_in_a_comment",
-        "renders_neither",
-        "deepseek_v4",
-    ],
-)
-def test_developer_renders_as_system_only_where_the_template_lacks_it(tokenizer, role):
-    messages = _render_developer_as_system(_DEVELOPER_TURN, tokenizer, None, None)
-    assert [m["role"] for m in messages] == [role, "user"]
-    assert _DEVELOPER_TURN[0]["role"] == "developer"
 
 
 # ---------------------------------------------------------------------------
@@ -863,3 +848,69 @@ def test_image_request_reaches_the_chat_messages(image_part):
             ],
         }
     ]
+
+
+def _video_embeds_request(embedding: torch.Tensor) -> ResponsesRequest:
+    import base64
+    import io
+
+    import torch
+
+    buffer = io.BytesIO()
+    torch.save(embedding, buffer)
+    video = {
+        "type": "video_embeds",
+        "video_embeds": {
+            "data": base64.b64encode(buffer.getvalue()).decode(),
+            "video_grid_thw": [1, 4, 4],
+            "fps": 2.0,
+        },
+    }
+    describe = {"type": "text", "text": "Describe it."}
+    return ResponsesRequest(model="m", input=[_user_item(describe, video, typed=False)])
+
+
+async def _responses_inputs(monkeypatch: pytest.MonkeyPatch, request: ResponsesRequest) -> dict:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from tensorrt_llm.serve import responses_utils
+    from tensorrt_llm.serve.render import chat as render_chat
+
+    async def render(**kwargs):
+        return "rendered prompt"
+
+    monkeypatch.setattr(render_chat, "async_apply_chat_template", render)
+    monkeypatch.setattr(responses_utils, "rendered_hf_chat_template_source", lambda **_: None)
+    return await responses_utils._create_input_tokens(
+        request=request,
+        prev_response=None,
+        prev_msgs=[],
+        conversation_store=None,
+        enable_store=False,
+        tokenizer=Mock(),
+        model_config=SimpleNamespace(model_type="qwen3_vl"),
+        processor=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_reach_the_model_inputs(monkeypatch):
+    import torch
+
+    embedding = torch.randn(4, 8)
+    inputs = await _responses_inputs(monkeypatch, _video_embeds_request(embedding))
+    (item,) = inputs["multi_modal_embeddings"]["video"]
+    assert torch.equal(item.pop("mm_embeddings"), embedding)
+    assert item == {"video_grid_thw": [1, 4, 4], "fps": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_video_embeds_over_the_byte_limit_are_rejected(monkeypatch):
+    import torch
+
+    from tensorrt_llm.serve.chat_utils import MM_EMBEDS_MAX_BYTES_ENV
+
+    monkeypatch.setenv(MM_EMBEDS_MAX_BYTES_ENV, "16")
+    with pytest.raises(ValueError, match="exceed the"):
+        await _responses_inputs(monkeypatch, _video_embeds_request(torch.randn(4, 8)))

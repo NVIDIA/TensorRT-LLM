@@ -3,7 +3,6 @@
 """CPU contracts for model-owned hybrid managers and shared recurrent state."""
 
 import math
-import sys
 from dataclasses import replace
 from types import FunctionType, SimpleNamespace
 from unittest.mock import Mock
@@ -11,7 +10,6 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
     Glm5NextCacheManager,
 )
@@ -31,9 +29,11 @@ from tensorrt_llm._torch.modules.fla.replay_region import replay_slot_count as g
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
     KDAIntermediateLayerCache,
     KDAIntermediateState,
+    KDAReplayHost,
     KDAReplayLayerCache,
     KDAReplayState,
     KimiK3HybridCacheManager,
+    create_kda_replay_state,
 )
 from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
 from tensorrt_llm._torch.modules.mamba.cache_manager import (
@@ -53,6 +53,8 @@ from tensorrt_llm._torch.modules.qwen4_exp.cache_manager import (
     Qwen4ExpHybridCacheManager,
     Qwen4ExpPLECacheParams,
 )
+from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
+from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaLayoutHooks
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
@@ -86,8 +88,8 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     ],
 )
 def test_model_managers_inherit_the_common_lifecycle(manager_cls):
-    # The GDN managers also mix in the in-forward snapshot API.
-    bases = tuple(base for base in manager_cls.__bases__ if base is not InforwardSnapshotHost)
+    mixins = (InforwardSnapshotHost, Fp4MlaLayoutHooks, KDAReplayHost)
+    bases = tuple(base for base in manager_cls.__bases__ if base not in mixins)
     assert bases == (MambaHybridCacheManagerV2,)
     for method in (
         "try_commit_blocks",
@@ -218,6 +220,8 @@ def _shutdown_manager(manager, monkeypatch):
     if isinstance(manager, Qwen4ExpHybridCacheManager):
         manager._ple_conv_states = {42: object()}
         manager._ple_ngram_contexts = {42: object()}
+        manager._ple_speculative_records = {42: object()}
+        manager._qsa_speculative_records = {42: object()}
 
     def check_before_pool_shutdown():
         assert manager.intermediate_state_indices is None
@@ -228,6 +232,8 @@ def _shutdown_manager(manager, monkeypatch):
         assert not manager.all_ssm_states and not manager.all_conv_states
         if isinstance(manager, Qwen4ExpHybridCacheManager):
             assert not manager._ple_conv_states and not manager._ple_ngram_contexts
+            assert not manager._ple_speculative_records
+            assert not manager._qsa_speculative_records
         if isinstance(manager, InforwardSnapshotHost):
             assert manager.inforward_snapshot_rows == 0
             assert manager.inforward_snapshot_plan == {}
@@ -322,11 +328,8 @@ def test_k3_initializes_only_the_selected_state(
         "KDAIntermediateState",
         intermediate_factory,
     )
-    monkeypatch.setitem(
-        manager_cls._initialize_spec_state.__globals__,
-        "KDAReplayState",
-        replay_factory,
-    )
+    # Both managers build the fused-verify state through create_kda_replay_state.
+    monkeypatch.setitem(create_kda_replay_state.__globals__, "KDAReplayState", replay_factory)
     monkeypatch.setitem(
         manager_cls._initialize_spec_state.__globals__,
         "get_kda_replay_num_spec",
@@ -337,10 +340,9 @@ def test_k3_initializes_only_the_selected_state(
     num_spec = requested_num_spec if requested_num_spec is not None else selected_num_spec
     if num_spec is not None:
         intermediate_factory.assert_not_called()
-        replay_kwargs = {"stochastic_rounding": False}
-        if manager_cls is KimiK3HybridCacheManager:
-            replay_kwargs["draft_records"] = False
-        replay_factory.assert_called_once_with(num_spec, **replay_kwargs)
+        replay_factory.assert_called_once_with(
+            num_spec, stochastic_rounding=False, draft_records=False
+        )
         assert manager._speculative_state is manager._kda_replay
         state = manager._kda_replay
     else:
@@ -380,6 +382,25 @@ def test_k3_initializes_only_the_selected_state(
     assert shutdown.call_count == 2
     if num_spec is not None:
         assert manager._speculative_state is manager._kda_replay
+
+
+def test_glm5_next_hands_the_models_draft_records_to_kda_replay(monkeypatch):
+    manager = object.__new__(Glm5NextCacheManager)
+    manager._requested_num_spec = 2
+    manager._requested_draft_records = True
+    manager._kda_replay = None
+    manager.spec_config = SimpleNamespace(decoding_type="MTP", tokens_per_gen_step=3)
+    _prepare_model_layout(manager)
+    replay_factory = Mock(wraps=KDAReplayState)
+    # The manager builds the fused-verify state through create_kda_replay_state.
+    monkeypatch.setitem(create_kda_replay_state.__globals__, "KDAReplayState", replay_factory)
+
+    state = manager._initialize_spec_state()
+
+    replay_factory.assert_called_once_with(2, stochastic_rounding=False, draft_records=True)
+    assert state is manager._kda_replay
+    assert state.draft_records
+    assert state.replay_shares_state_slot
 
 
 def test_base_manager_without_model_state(monkeypatch):
@@ -424,7 +445,9 @@ def test_mamba2_seed_lifecycle_without_speculative_decoding(monkeypatch):
     manager._setup_model_state()
     seeds = manager.get_mamba_ssm_rand_seed()
     before = seeds.clone()
-    manager._state_indices_buffer = DeviceCopyBuffer(torch.tensor([1], dtype=torch.int32))
+    manager._state_indices_buffer = DeviceCopyBuffer(
+        torch.tensor([1], dtype=torch.int32), site=CopySite.RECURRENT_STATE_INDICES
+    )
     manager._host_state_indices = manager.cuda_state_indices.clone()
     manager._reset_context_mamba_slots(num_contexts=1)
     assert manager.get_mamba_ssm_rand_seed() is seeds
@@ -455,11 +478,14 @@ def test_common_manager_consumes_model_state_contract(state, monkeypatch):
     assert payload.conv is manager.all_conv_states[0]
     assert payload.temporal is manager.all_ssm_states[0]
     if isinstance(state, KDAReplayState):
+        assert isinstance(payload, KDAReplayLayerCache)
         assert payload.kda_k_cache is not None
         assert payload.kda_g_cache is not None
     elif isinstance(state, (ReplayHistory, GDNReplayState)):
+        assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
         assert payload.old_x is not None
     else:
+        assert isinstance(payload, GDNLayerCache)
         assert payload.intermediate_ssm is not None
     assert not hasattr(manager, "get_replay_state_update_metadata")
     _shutdown_manager(manager, monkeypatch)
@@ -476,7 +502,9 @@ def test_base_manager_requires_model_for_speculative_decoding():
     manager._speculative_state = None
     manager.local_num_mamba_layers = 1
     manager._generation_state_indices = torch.empty(0, dtype=torch.int32)
-    manager._dummy_request_mask_buffer = DeviceCopyBuffer(torch.empty(0, dtype=torch.bool))
+    manager._dummy_request_mask_buffer = DeviceCopyBuffer(
+        torch.empty(0, dtype=torch.bool), site=CopySite.RECURRENT_DUMMY_MASK
+    )
     with pytest.raises(NotImplementedError, match="model manager"):
         manager.update_mamba_states(
             SimpleNamespace(num_seqs=0, num_contexts=0),
@@ -533,10 +561,14 @@ def test_model_owns_speculative_state_lifecycle(monkeypatch, manager_cls, mode):
     assert manager.intermediate_ssm_states == ([ssm] if mode == "intermediate" else None)
     assert manager.intermediate_conv_states == ([conv] if mode != "plain" else None)
     manager.local_num_mamba_layers = 1
-    manager._state_indices_buffer = DeviceCopyBuffer(torch.tensor([4, 2, 3], dtype=torch.int32))
+    manager._state_indices_buffer = DeviceCopyBuffer(
+        torch.tensor([4, 2, 3], dtype=torch.int32), site=CopySite.RECURRENT_STATE_INDICES
+    )
     manager._host_state_indices = manager.cuda_state_indices.clone()
     manager._generation_state_indices = torch.arange(2, dtype=torch.int32)
-    manager._dummy_request_mask_buffer = DeviceCopyBuffer(torch.tensor([False, False, True]))
+    manager._dummy_request_mask_buffer = DeviceCopyBuffer(
+        torch.tensor([False, False, True]), site=CopySite.RECURRENT_DUMMY_MASK
+    )
     manager._reset_context_mamba_slots(num_contexts=1)
     reset.assert_called_once()
     slots, host_slots = reset.call_args.args
@@ -641,7 +673,9 @@ def test_managers_without_replay_declare_no_replay_region(manager_cls, state):
     assert manager._region_providers() == ()
     assert manager._replay_region is None
     assert manager.replay_layer_group_id is None
-    manager._state_indices_buffer = DeviceCopyBuffer(torch.tensor([3, 1], dtype=torch.int32))
+    manager._state_indices_buffer = DeviceCopyBuffer(
+        torch.tensor([3, 1], dtype=torch.int32), site=CopySite.RECURRENT_STATE_INDICES
+    )
     assert manager.cuda_replay_state_indices is manager.cuda_state_indices
 
 
@@ -838,6 +872,19 @@ def test_attention_metadata_builds_the_resolved_mamba_metadata(
     assert metadata.mamba_metadata.prepared == [metadata]
 
 
+def test_attention_metadata_builds_no_mamba_metadata_without_recurrent_state() -> None:
+    """A cache manager that keeps no recurrent state gets no Mamba metadata, whatever class the model resolved."""
+    from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+
+    metadata = object.__new__(AttentionMetadata)
+    metadata.mamba_metadata = None
+    metadata.mamba_metadata_cls = Mock()
+    metadata.kv_cache_manager = object.__new__(KVCacheManagerV2)
+    metadata._prepare_mamba_metadata()
+    assert metadata.mamba_metadata is False
+    metadata.mamba_metadata_cls.assert_not_called()
+
+
 @pytest.mark.cpu_only
 def test_kda_region_declares_storage_without_a_hybrid_manager():
     from tensorrt_llm._torch.pyexecutor.kv_cache.regions import lay_out_regions
@@ -990,8 +1037,6 @@ def test_replay_region_declares_a_fixed_pool_of_every_living_cache(
 def test_gdn_ring_replay_declares_no_region_and_shares_the_state_slot(monkeypatch):
     """FlashInfer addresses its rings by the recurrent-state slot: GDN's provider declares no region and hands the
     rings to the recurrent layers' configs as buffers; its replay slots are the state slots."""
-    from tensorrt_llm._torch.modules.fla import replay_region
-
     state = GDNReplayState(3, use_flashinfer_ring=True)
     context = _layout(layers=(4, 7))
     provider = GDNReplayRegion(state, context, {4: 0, 7: 1}, 5, 0.8)
@@ -1011,7 +1056,6 @@ def test_gdn_ring_replay_declares_no_region_and_shares_the_state_slot(monkeypatc
     )
     assert DataRole("gdn_k_ring") in provider.roles
 
-    monkeypatch.setattr(replay_region, "prefer_pinned", lambda: False)
     monkeypatch.setattr(state, "bind_replay_pool", Mock())
     monkeypatch.setattr(state, "reset_replay_slots", Mock())
     with pytest.raises(RuntimeError, match="exactly one lifecycle"):
@@ -1090,22 +1134,9 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
     """Each family's provider keeps its batch's replay slots in one stable index buffer that CUDA graphs read: an
     unchanged batch uploads nothing, a replay page that moved uploads again without resetting the request's live
     history, a fresh generation slot is reset once, and a released request's next slot is reset again."""
-    replay_region = sys.modules[provider_cls.__module__]
 
     state = make_state()
     provider = provider_cls(state, _layout(), {0: 1, 1: 3}, 5, 0.8)
-    monkeypatch.setattr(replay_region, "prefer_pinned", lambda: False)
-    uploads = []
-
-    class IndexBuffer:
-        def __init__(self, tensor, **kwargs):
-            self.tensor = tensor
-
-        def update(self, values):
-            self.tensor.copy_(values)
-            uploads.append(values.clone())
-
-    monkeypatch.setattr(replay_region, "DeviceCopyBuffer", IndexBuffer)
     monkeypatch.setattr(state, "bind_replay_pool", Mock())
     monkeypatch.setattr(state, "reset_replay_slots", Mock())
     bound_layers = []
@@ -1122,6 +1153,8 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
     assert provider.group_id == 3
     assert set(bound_layers) == {0, 1}
     state.bind_replay_pool.assert_called_once()
+    uploads = Mock(wraps=provider._indices.update)
+    monkeypatch.setattr(provider._indices, "update", uploads)
     state_slots = torch.tensor([1, 0], dtype=torch.int32)
     requests = [SimpleNamespace(py_request_id=42)]
     slot = 2
@@ -1143,17 +1176,45 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
     indices_ptr = provider.cuda_indices(state_slots).data_ptr()
     assert provider.cuda_indices(state_slots).data_ptr() != state_slots.data_ptr()
     prepare()
-    assert len(uploads) == 1
+    assert uploads.call_count == 1
     slot = 4
     prepare()
-    assert len(uploads) == 2
+    assert uploads.call_count == 2
     assert provider.request_indices([42]) == [4]
     assert provider.cuda_indices(state_slots).tolist() == [4, 0]
     assert provider.cuda_indices(state_slots).data_ptr() == indices_ptr
     state.reset_replay_slots.assert_called_once()
-    # Without skip_unchanged, an unchanged batch uploads again.
+    # Without the region shortcut, the buffer checks unchanged values itself.
     provider.prepare(requests, caches, state_slots, state_slots, 0, False)
-    assert len(uploads) == 3
+    assert uploads.call_count == 3
+
+    # A dropped upload must be retried even if the same request still owns the slot.
+    provider._indices.invalidate()
+    provider.cuda_indices(state_slots).fill_(-1)
+    prepare()
+    assert provider.cuda_indices(state_slots).tolist() == [4, 0]
+    state.reset_replay_slots.assert_called_once()
+
+    # A failed reset must leave both the previous batch and a retry safe to prepare.
+    incoming = [SimpleNamespace(py_request_id=43)]
+    incoming_caches = {43: SimpleNamespace(get_ssm_block_base_index=lambda group: 5)}
+    state.reset_replay_slots.reset_mock()
+    for retry in (False, True):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                state, "reset_replay_slots", Mock(side_effect=RuntimeError("reset failed"))
+            )
+            with pytest.raises(RuntimeError, match="reset failed"):
+                provider.prepare(incoming, incoming_caches, state_slots, state_slots, 0, True)
+        if retry:
+            provider.prepare(incoming, incoming_caches, state_slots, state_slots, 0, True)
+            state.reset_replay_slots.assert_called_once()
+            assert state.reset_replay_slots.call_args.args[0].tolist() == [5]
+            assert provider.cuda_indices(state_slots).tolist() == [5, 0]
+            state.reset_replay_slots.reset_mock()
+        prepare()
+        assert provider.cuda_indices(state_slots).tolist() == [4, 0]
+        state.reset_replay_slots.assert_not_called()
     slot = -1
     with pytest.raises(RuntimeError, match="no resident replay slot"):
         prepare()
@@ -1187,7 +1248,7 @@ def test_replay_region_refreshes_moved_slots_without_resetting_live_history(
 
     provider.release(42)
     prepare()
-    assert state.reset_replay_slots.call_count == 2
+    state.reset_replay_slots.assert_called_once()
     assert state.reset_replay_slots.call_args.args[0].tolist() == [4]
     provider.shutdown()
     assert provider.cuda_indices(state_slots) is state_slots
@@ -1328,6 +1389,7 @@ def test_gdn_bind_accepts_affine_and_indirect_views(affine):
     state.bind(_layout(layers=(0, 1, 2)), manager.all_ssm_states, manager.all_conv_states)
     assert (state._state_strides is not None) == affine
     assert (state._state_descriptors is not None) != affine
+    assert isinstance(state.old_x, torch.Tensor)
     assert state.old_x.shape == (3, 5, 2, 16, 2, 4)
     owners = []
     for cls in (Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager):
@@ -1539,25 +1601,53 @@ def test_external_cache_reservation_rejects_unusable_quota(monkeypatch, resize_s
     cache.shutdown.assert_called_once()
 
 
-@pytest.mark.parametrize("byte_limit", [1500, 1800])
-def test_external_cache_reservation_handles_native_minimum_and_rounding(monkeypatch, byte_limit):
+@pytest.mark.parametrize(
+    "gpu_quota,byte_limit,granularity,min_quota,fail_expand_above,expected_quota,max_resizes",
+    [
+        (1024, 1500, 256, 768, None, None, None),
+        (1024, 1800, 256, 768, None, 768, None),
+        (4096, 7000, 256, 768, None, 3328, None),
+        # Failed upward probe that leaves a partially expanded pool must lower upper_quota and restore best_quota.
+        (4096, 7000, 256, 768, 2300, 2304, None),
+        # GiB-scale case exercises the 1/4096 early stop; exact bisection needs ~38 resizes.
+        (80 << 30, (140 << 30) - 100, 16 << 20, 32 << 30, None, (70 << 30) - (16 << 20), 20),
+    ],
+)
+def test_external_cache_reservation_handles_native_minimum_and_rounding(
+    monkeypatch,
+    gpu_quota,
+    byte_limit,
+    granularity,
+    min_quota,
+    fail_expand_above,
+    expected_quota,
+    max_resizes,
+):
     from tensorrt_llm._torch.pyexecutor.kv_cache import kv_cache_manager_v2 as module
 
     manager = object.__new__(KVCacheManagerV2)
-    manager._get_external_cache_bytes = lambda cache: cache.quota
+    manager._get_external_cache_bytes = lambda cache: cache.get_quota(module.GPU_LEVEL)
 
     class Pool:
-        quota = 1024
+        quota = gpu_quota
+        resize_calls = 0
+        shrunk = False
         shutdown_called = False
 
         def get_quota(self, level):
             return self.quota
 
         def resize(self, level, quota):
-            rounded = (quota + 255) // 256 * 256
-            if rounded < 768:
+            self.resize_calls += 1
+            rounded = (quota + granularity - 1) // granularity * granularity
+            if rounded < min_quota:
+                return False
+            if fail_expand_above is not None and self.shrunk and quota > fail_expand_above:
+                self.quota = gpu_quota - granularity
                 return False
             self.quota = rounded
+            if fail_expand_above is not None and quota <= fail_expand_above:
+                self.shrunk = True
             return True
 
         def shutdown(self):
@@ -1566,9 +1656,9 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(monkeypa
     pool = Pool()
     monkeypatch.setattr(module, "KVCacheManagerPy", lambda *args, **kwargs: pool)
     config = KVCacheManagerConfig(
-        tokens_per_block=32, layers=[], cache_tiers=[GpuCacheTierConfig(quota=1024)]
+        tokens_per_block=32, layers=[], cache_tiers=[GpuCacheTierConfig(quota=gpu_quota)]
     )
-    if byte_limit < 2 * 768:
+    if expected_quota is None:
         with pytest.raises(ValueError, match="external cache storage"):
             manager._allocate_cache_pools(
                 config, event_manager=None, cold_page_codec=None, max_gpu_total_bytes=byte_limit
@@ -1578,7 +1668,10 @@ def test_external_cache_reservation_handles_native_minimum_and_rounding(monkeypa
         manager._allocate_cache_pools(
             config, event_manager=None, cold_page_codec=None, max_gpu_total_bytes=byte_limit
         )
-        assert pool.quota == 768
+        assert pool.quota + manager._get_external_cache_bytes(pool) <= byte_limit
+        assert pool.quota == expected_quota
+        if max_resizes is not None:
+            assert pool.resize_calls <= max_resizes
         assert not pool.shutdown_called
 
 
@@ -1611,14 +1704,14 @@ def test_kda_affine_estimator_includes_replay_scratch(
 
     monkeypatch.setattr(common, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(kda_module, "_get_local_mamba_cache_layout", local_layout)
+    monkeypatch.setattr(glm_module, "_get_local_mamba_cache_layout", local_layout)
     monkeypatch.setattr(
         kda_module, "get_kda_replay_num_spec", lambda *args, **kwargs: 2 if replay else None
     )
-    monkeypatch.setattr(glm_module, "extract_mamba_kv_cache_params", lambda *args, **kwargs: params)
-    monkeypatch.setattr(glm_module, "get_pp_layers", lambda *args, **kwargs: ([0, 1], None))
     config = SimpleNamespace(
         pretrained_config=SimpleNamespace(index_head_dim=128),
         quant_config=SimpleNamespace(mamba_ssm_stochastic_rounding=stochastic_rounding),
+        extra_attrs={},
     )
     monkeypatch.setattr(glm_module, "unwrap_glm5_next_text_config", lambda config: config)
     kv_config = KvCacheConfig(
@@ -1695,6 +1788,7 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
         assert expected_type.__module__ == type(state).__module__
     pairs = [(payload.conv, conv[layer]), (payload.temporal, ssm[layer])]
     if kind == "kda":
+        assert isinstance(payload, KDAReplayLayerCache)
         assert payload.has_kda_replay_caches
         assert not hasattr(payload, "intermediate_ssm")
         assert not hasattr(payload, "intermediate_conv_window")
@@ -1709,11 +1803,15 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
             "kda_beta_cache",
         ):
             pairs.append((getattr(payload, name), getattr(state, name)[layer]))
+        assert isinstance(state, KDAReplayState)
         assert payload.prev_num_accepted_tokens is state.prev_num_accepted_tokens
     else:
+        assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache, KDAIntermediateLayerCache))
         pairs.append((payload.intermediate_conv_window, state.intermediate_conv[layer]))
         if kind in ("replay", "gdn"):
+            assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
             assert payload.intermediate_ssm is None
+            assert isinstance(state, (ReplayHistory, GDNReplayState))
             assert payload.cache_buf_idx is state.cache_buf_idx
             assert payload.prev_num_accepted_tokens is state.prev_num_accepted_tokens
             history = ("old_x", "old_B", "old_dt")
@@ -1726,12 +1824,15 @@ def test_layer_payload_preserves_storage_and_strides(kind, layer):
                 pairs.append((getattr(payload, name), getattr(state, name)[layer]))
         else:
             pairs.append((payload.intermediate_ssm, state.intermediate_ssm[layer]))
-        if kind == "intermediate":
-            assert payload.mamba_ssm_rand_seed is None
-        elif kind == "kda_intermediate":
+        if kind == "kda_intermediate":
             assert not hasattr(payload, "mamba_ssm_rand_seed")
         else:
-            assert payload.mamba_ssm_rand_seed is state.rand_seed
+            assert isinstance(payload, (GDNLayerCache, Mamba2LayerCache))
+            if kind == "intermediate":
+                assert payload.mamba_ssm_rand_seed is None
+            else:
+                assert isinstance(state, (Mamba2State, ReplayHistory, GDNReplayState))
+                assert payload.mamba_ssm_rand_seed is state.rand_seed
     for view, source in pairs:
         assert view.data_ptr() == source.data_ptr()
         assert view.shape == source.shape
@@ -1819,6 +1920,7 @@ def test_mamba_seed_reset_matches_between_intermediate_and_replay(replay_cls):
         assert torch.all(buffer[:, [0, 2, 4]] == 4)
     for state in (intermediate, replay):
         cache = state.make_layer_cache(0, views.all_conv_states[0], views.all_ssm_states[0])
+        assert isinstance(cache, (Mamba2LayerCache, GDNLayerCache))
         assert cache.mamba_ssm_rand_seed is state.rand_seed
         state.shutdown()
         assert state.rand_seed is None
@@ -2309,19 +2411,24 @@ def test_constructor_validates_before_pool_and_binds_after_slot_capacity(monkeyp
         ngram_context_len=2,
         conv_state_dtype=torch.bfloat16,
     )
+    from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
+
     manager = ObservedQwen4(
-        4,
-        4,
-        2,
-        2,
-        4,
-        1,
-        [True, False],
-        torch.float32,
-        torch.float32,
-        config,
-        module.CacheTypeCpp.SELF,
-        num_layers=1,
+        mamba_params=MambaKVCacheParams(
+            state_size=4,
+            conv_kernel=4,
+            num_heads=2,
+            n_groups=2,
+            head_dim=4,
+            mamba_layer_mask=[True, False],
+            target_full_attention_layer_mask=[False, True],
+            num_mamba_layers=1,
+            num_draft_layers=0,
+            dtype=torch.float32,
+            mamba_ssm_cache_dtype=torch.float32,
+        ),
+        kv_cache_config=config,
+        kv_cache_type=module.CacheTypeCpp.SELF,
         num_kv_heads=2,
         head_dim=4,
         tokens_per_block=32,
@@ -2608,12 +2715,15 @@ def test_fp4_mla_route_rejects_a_hybrid_family_other_than_kimi_k3():
 
     # A Nemotron-H hybrid pattern with MLA attention geometry.
     config = SimpleNamespace(
+        architectures=["NemotronHForCausalLM"],
         model_type="nemotron_h",
         hybrid_override_pattern="M*",
         kv_lora_rank=512,
         qk_rope_head_dim=64,
     )
-    with pytest.raises(ValueError, match="only on Kimi K3"):
+    with pytest.raises(
+        ValueError, match="NemotronHybridCacheManager does not compose the FP4 MLA cache layout"
+    ):
         get_kv_cache_manager_cls(
             _hybrid_fp4_mla_model_config(config),
             KvCacheConfig(use_kv_cache_manager_v2=True, enable_kv_pool_rebalance=False),
@@ -2625,6 +2735,7 @@ def test_fp4_mla_route_builds_the_kimi_k3_manager():
     from tensorrt_llm._torch.pyexecutor._util import get_kv_cache_manager_cls
 
     config = SimpleNamespace(
+        architectures=["KimiLinearForCausalLM"],
         model_type="kimi_linear",
         linear_attn_config={"full_attn_layers": [2]},
         kv_lora_rank=512,

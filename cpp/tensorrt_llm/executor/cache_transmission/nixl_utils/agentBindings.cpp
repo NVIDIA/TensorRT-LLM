@@ -194,6 +194,8 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         // holds for the whole metadata load. BindingsNixlTransferStatus.__del__ (nixl/_agent_cpp.py)
         // calls this before the status is destroyed, so that wait does not hold the GIL.
         .def("release", &kvc::TransferStatus::release, nb::call_guard<nb::gil_scoped_release>())
+        .def("wait_for_bounce_scatter_drain", &kvc::TransferStatus::waitForBounceScatterDrain, nb::arg("timeout_ms"),
+            nb::call_guard<nb::gil_scoped_release>())
         // Failure detail for the last terminal state (empty if unavailable). Named to match the
         // lookup in BindingsNixlTransferStatus.last_status_str (nixl/_agent_cpp.py), which is what
         // the Python transceiver's error log reads.
@@ -208,17 +210,20 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                 bool use_listen_thread, bool enable_telemetry,
                 std::unordered_map<std::string, std::string> backend_params, std::optional<int> rank,
                 std::optional<int> world_size, size_t agent_buffer_size_mb,
-                std::unordered_map<std::string, std::string> bounce_params)
+                std::unordered_map<std::string, std::string> bounce_params, uint64_t progress_thread_delay_us,
+                uint32_t num_workers, bool enable_numa_affinity, std::optional<int> numa_node)
             {
                 new (self) kvc::BaseAgentConfig{std::move(name), use_prog_thread, multi_thread, use_listen_thread,
                     enable_telemetry, std::move(backend_params), rank, world_size, agent_buffer_size_mb,
-                    std::move(bounce_params)};
+                    std::move(bounce_params), progress_thread_delay_us, num_workers, enable_numa_affinity, numa_node};
             },
             nb::arg("name"), nb::arg("use_prog_thread") = true, nb::arg("multi_thread") = false,
             nb::arg("use_listen_thread") = false, nb::arg("enable_telemetry") = false,
             nb::arg("backend_params") = std::unordered_map<std::string, std::string>{}, nb::arg("rank") = std::nullopt,
             nb::arg("world_size") = std::nullopt, nb::arg("agent_buffer_size_mb") = 0,
-            nb::arg("bounce_params") = std::unordered_map<std::string, std::string>{})
+            nb::arg("bounce_params") = std::unordered_map<std::string, std::string>{},
+            nb::arg("progress_thread_delay_us") = 0, nb::arg("num_workers") = 0,
+            nb::arg("enable_numa_affinity") = false, nb::arg("numa_node") = std::nullopt)
         .def_rw("name", &kvc::BaseAgentConfig::mName)
         .def_rw("use_prog_thread", &kvc::BaseAgentConfig::useProgThread)
         .def_rw("multi_thread", &kvc::BaseAgentConfig::multiThread)
@@ -228,7 +233,11 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         .def_rw("rank", &kvc::BaseAgentConfig::rank)
         .def_rw("world_size", &kvc::BaseAgentConfig::worldSize)
         .def_rw("agent_buffer_size_mb", &kvc::BaseAgentConfig::agentBufferSizeMb)
-        .def_rw("bounce_params", &kvc::BaseAgentConfig::bounceParams);
+        .def_rw("bounce_params", &kvc::BaseAgentConfig::bounceParams)
+        .def_rw("progress_thread_delay_us", &kvc::BaseAgentConfig::progressThreadDelayUs)
+        .def_rw("num_workers", &kvc::BaseAgentConfig::numWorkers)
+        .def_rw("enable_numa_affinity", &kvc::BaseAgentConfig::enableNumaAffinity)
+        .def_rw("numa_node", &kvc::BaseAgentConfig::numaNode);
 
     // BaseTransferAgent class (abstract base)
     // All transfer-engine operations release the GIL: they may block on NIXL /
@@ -276,6 +285,10 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
 
     // NixlTransferAgent class
     nb::class_<kvc::NixlTransferAgent, kvc::BaseTransferAgent>(m, "NixlTransferAgent")
+        .def_static("normalize_backend", &kvc::NixlTransferAgent::normalizeBackend, nb::arg("backend"))
+        .def_static(
+            "parse_cpu_list", [](std::string const& cpuList) { return kvc::NixlTransferAgent::parseCpuList(cpuList); },
+            nb::arg("cpu_list"))
         .def(nb::init<kvc::BaseAgentConfig const&>(), nb::arg("config"), nb::call_guard<nb::gil_scoped_release>())
         .def("shutdown", &kvc::NixlTransferAgent::shutdown, nb::call_guard<nb::gil_scoped_release>())
         .def("register_memory", &kvc::NixlTransferAgent::registerMemory, nb::arg("descs"),
@@ -309,6 +322,10 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
             nb::call_guard<nb::gil_scoped_release>())
         // Programmatic bounce v2 observability (deployment checks and tests; no log parsing).
         .def_prop_ro("bounce_enabled", &kvc::NixlTransferAgent::isBounceEnabled)
+        .def("set_scatter_order_stream", &kvc::NixlTransferAgent::setScatterOrderStream, nb::arg("stream"),
+            nb::call_guard<nb::gil_scoped_release>())
+        .def("peer_supports_bounce", &kvc::NixlTransferAgent::peerSupportsBounce, nb::arg("name"),
+            nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("bounce_submit_count", &kvc::NixlTransferAgent::getBounceSubmitCount)
         .def_prop_ro("bounce_reject_count", &kvc::NixlTransferAgent::getBounceRejectCount)
         .def_prop_ro("bounce_reject_counts",
@@ -325,7 +342,13 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
                         = nb::int_(counts[i]);
                 }
                 return out;
-            });
+            })
+        .def_prop_ro("progress_thread_delay_us", &kvc::NixlTransferAgent::getProgressThreadDelayUs)
+        .def_prop_ro("num_workers", &kvc::NixlTransferAgent::getNumWorkers)
+        .def_prop_ro("numa_node", &kvc::NixlTransferAgent::getNumaNode)
+        .def_prop_ro("last_submitted_desc_count", &kvc::NixlTransferAgent::getLastSubmittedDescCount,
+            "Test observability hook: descriptor count passed to postXferRequest by the most recent "
+            "submit_transfer_requests call (single per-agent slot, not meaningful under concurrent submits).");
 #endif
 
     // NOTE: MooncakeTransferAgent/MooncakeTransferStatus class bindings are intentionally

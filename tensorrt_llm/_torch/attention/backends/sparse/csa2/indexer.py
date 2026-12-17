@@ -53,6 +53,7 @@ from .kernel import (
     mask_logits_,
     mask_packed_logits_,
     paged_finalize_sorts,
+    prefetch_candidate_blocks_,
 )
 from .metadata import CSA2IndexerGroup, CSA2TrtllmMetadata, block_select_batch, csa2_side_stream
 from .params import CSA2ForwardState, CSA2Layout, CSA2Mode, CSA2Params
@@ -712,38 +713,68 @@ class CSA2Indexer(Indexer):
         is_prefill: bool,
         radix_aux_indices: Optional[torch.Tensor] = None,
         radix_aux_logits: Optional[torch.Tensor] = None,
+        sparse_blocks: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Select over sparse candidate logits whose columns map to ``logical_positions``.
 
         Each row's valid columns are its leading ``valid_counts`` ones and
         bound the TopK. Decode rows that one radix-select CTA holds run it and the mapping in one
         launch (``select_mapped_consumer_topk_``), ties at the k-th score lowest column first;
-        larger decode batches on SM100/SM103 rank groups of 8 columns first
-        (``sparse_logits_topk_``, the same selection).
+        larger decode batches on SM100/SM103 rank groups of 8 columns first.
+        The SM103 block mapper replaces only non-deterministic GVR prefill.
+        It favors lower columns at the cutoff. Keep the configured selector
+        for deterministic GVR and radix prefill to preserve their tie rules.
         """
-        if (
+        prefill_gvr = (
+            is_prefill
+            and output_indices.shape[1] == self.top_k.top_k
+            and output_indices.is_contiguous()
+            and self.top_k.prefill_implementation == TopKImplementation.CUTE_DSL_GVR
+            and not self.top_k.gvr_deterministic
+        )
+        decode_radix = (
             not is_prefill
             and self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX
             and output_indices.shape[1] == self.top_k.top_k
-            and logical_positions.is_contiguous()
             and output_indices.is_contiguous()
+        )
+        if (
+            sparse_blocks is not None
+            and self.sparse_block == 8
+            and (
+                prefill_gvr
+                or (decode_radix and self._consumer_block_topk(logits, output_indices.shape[1]))
+            )
         ):
-            if self._consumer_block_topk(logits, output_indices.shape[1]):
-                from ....kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
-                    sparse_logits_topk_,
-                )
+            from .decode_select import sm103_sparse_topk_blocks_, sm103_sparse_topk_blocks_supported
 
-                return sparse_logits_topk_(
-                    logits,
-                    valid_counts,
-                    logical_positions,
-                    output_indices,
-                    pdl=get_env_enable_pdl(),
+            if sm103_sparse_topk_blocks_supported(
+                logits, sparse_blocks, output_indices.shape[1], output_indices
+            ):
+                return sm103_sparse_topk_blocks_(
+                    logits, valid_counts, sparse_blocks, output_indices, pdl=get_env_enable_pdl()
                 )
-            if fused_consumer_topk_supported(logits, output_indices.shape[1]):
-                return select_mapped_consumer_topk_(
-                    logits, valid_counts, logical_positions, output_indices
-                )
+        if is_prefill:
+            # GVR widens rows to their stride. Drop DeepGEMM padding even for one row.
+            logits = logits.to(torch.float32, memory_format=torch.contiguous_format)
+        elif decode_radix:
+            if logical_positions.is_contiguous():
+                if self._consumer_block_topk(logits, output_indices.shape[1]):
+                    from ....kernels.blackwell.paged_mqa_logits.sparse_logits_topk_dsl import (
+                        sparse_logits_topk_,
+                    )
+
+                    return sparse_logits_topk_(
+                        logits,
+                        valid_counts,
+                        logical_positions,
+                        output_indices,
+                        pdl=get_env_enable_pdl(),
+                    )
+                if fused_consumer_topk_supported(logits, output_indices.shape[1]):
+                    return select_mapped_consumer_topk_(
+                        logits, valid_counts, logical_positions, output_indices
+                    )
         self.select_prepared_scores(
             logits,
             output_indices,
@@ -805,15 +836,15 @@ class CSA2Indexer(Indexer):
                 return fused_decode_select_(logits, valid, visible, output_indices, INDEX_PAGE_ROWS)
             tp_chain = self._tp_selection_chain(metadata)
             gvr_chain = (
-                tp_chain
+                (tp_chain or self._sm107_gvr_fold(metadata, logits, output_indices))
                 and gvr_prior_indices is None
                 and not self.top_k._gvr_emission_armed
                 and self._self_sampling_decode(logits.shape[0])
             )
             from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
-            # The mask releases the Top-K behind it early only where that Top-K waits for it.
-            pdl = gvr_chain and get_env_enable_pdl()
+            # Keep the SM107 mask and Top-K serialized for short live prefixes.
+            pdl = gvr_chain and tp_chain and get_env_enable_pdl()
             if not masked:
                 mask_logits_(logits, valid, row_lengths=visible, pdl=pdl)
             if after_mask is not None:
@@ -889,6 +920,22 @@ class CSA2Indexer(Indexer):
 
         mapping = getattr(metadata, "mapping", None)
         return mapping is not None and not mapping.enable_attention_dp and is_blackwell_datacenter()
+
+    @staticmethod
+    def _sm107_gvr_fold(
+        metadata: CSA2TrtllmMetadata, logits: torch.Tensor, output_indices: torch.Tensor
+    ) -> bool:
+        """Whether the SM107 attention-TP shape uses capped GVR with a folded finalize."""
+        mapping = getattr(metadata, "mapping", None)
+        return bool(
+            get_sm_version() == 107
+            and mapping is not None
+            and mapping.tp_size == 8
+            and not mapping.enable_attention_dp
+            and 0 < logits.shape[0] <= 16
+            and paged_finalize_sorts(logits.shape[1])
+            and output_indices.shape[1] == 512
+        )
 
     def _self_sampling_decode(self, count: int) -> bool:
         selector = self.top_k
@@ -984,9 +1031,12 @@ class CSA2Indexer(Indexer):
         page_mask: bool = False,
         emission_kwargs: dict[str, torch.Tensor | int] | None = None,
         block_max: torch.Tensor | None = None,
+        masked_out: list[bool] | None = None,
     ) -> torch.Tensor:
         # ``page_mask``: DeepGEMM writes -inf for the unallocated pages below each row's length (the
-        # flagged block table), as the mask launch would.
+        # flagged block table), as the mask launch would. When the fused SM103 FullLogits kernel
+        # handles the call and writes in-kernel page masks, it appends ``True`` to ``masked_out``
+        # while keeping the return type ``torch.Tensor`` for callers and spies.
         # Existing native paged specializations support 32/64 heads. Zero
         # weighted padding extends smaller CSA2 index geometries exactly.
         use_dsl = self.options.use_cute_dsl_paged_mqa_logits and IS_CUTLASS_DSL_AVAILABLE
@@ -1028,11 +1078,23 @@ class CSA2Indexer(Indexer):
                     metadata.csa2_indexer_visible_lengths if block_max is not None else None
                 ),
             )
+        if (
+            not emission_kwargs
+            and block_max is None
+            and self.n_heads == 32
+            and (page_mask or masked_out is not None)
+        ):
+            full_out = self._full_logits(metadata, q_data.squeeze(1), weights, q_scale)
+            if full_out is not None:
+                if masked_out is not None:
+                    masked_out.append(True)
+                return full_out
         table = (
             metadata.csa2_indexer_masked_block_table
             if page_mask
             else metadata.csa2_indexer_block_table
         )
+        assert table is not None
         return self._call_paged_mqa_logits(
             q_data.view(requests, next_n, *q_data.shape[2:]),
             metadata.csa2_indexer_k_cache,
@@ -1044,6 +1106,87 @@ class CSA2Indexer(Indexer):
             q_scale.view(requests, next_n, -1),
             page_mask=page_mask,
         )
+
+    def _full_logits(
+        self,
+        metadata: CSA2TrtllmMetadata,
+        q_data: torch.Tensor,
+        weights: torch.Tensor,
+        q_scale: torch.Tensor,
+    ) -> Optional[torch.Tensor]:
+        """SM103 fused decode paged MQA logits + page mask in one CuTe DSL launch."""
+        from .full_logits import (
+            full_logits_,
+            full_logits_applies,
+            full_logits_capture_ready,
+            full_logits_covers,
+            full_logits_inputs_valid,
+        )
+
+        rows = q_data.shape[0]
+        next_n = metadata.csa2_indexer_next_n
+        whole_batch = not getattr(metadata, "csa2_indexer_split_heads", 0) and not (
+            self.options.use_cute_dsl_paged_mqa_logits and IS_CUTLASS_DSL_AVAILABLE
+        )
+        width = metadata.csa2_indexer_max_seq_len
+        if width < 512 or not full_logits_covers(
+            rows, next_n, self.n_heads, whole_batch, device=q_data.device
+        ):
+            return None
+        pages = metadata.csa2_indexer_k_cache
+        q_c = q_data.contiguous()
+        sf_q = q_scale.reshape(rows, self.n_heads).contiguous()
+        w_c = weights.contiguous()
+        if self.head_dim != 128 or not full_logits_applies(q_c, sf_q, w_c, pages):
+            return None
+        num_reqs = rows // next_n
+        bt = (
+            metadata.csa2_indexer_block_table[0]
+            if num_reqs == 1
+            else metadata.csa2_indexer_block_table.view(num_reqs, next_n, -1)[:, 0]
+        )
+        ctx = metadata.csa2_indexer_context_lengths.reshape(-1)
+        if not ctx.is_contiguous():
+            ctx = ctx.contiguous()
+        visible = metadata.csa2_indexer_visible_lengths[:rows]
+        valid = metadata.csa2_indexer_valid_pages[:rows]
+        if not full_logits_inputs_valid(
+            bt, ctx, width, rows, num_reqs, q_c.device, visible=visible, valid=valid
+        ):
+            return None
+        if torch.cuda.is_current_stream_capturing() and not full_logits_capture_ready(
+            q_c, sf_q, w_c, pages, bt, ctx, visible=visible, valid=valid, num_reqs=num_reqs
+        ):
+            fallback_key = (rows, num_reqs, width, q_c.device.index)
+            logged = self.__dict__.setdefault("_full_logits_capture_fallback_logged", set())
+            if fallback_key not in logged:
+                logged.add(fallback_key)
+                from tensorrt_llm.logger import logger
+
+                logger.warning(
+                    "CSA2 full logits skipped during CUDA graph capture for unwarmed shape "
+                    "(rows=%d, num_reqs=%d, width=%d); falling back to DeepGEMM.",
+                    rows,
+                    num_reqs,
+                    width,
+                )
+            return None
+        logits = torch.empty(
+            (rows, -(-width // 256) * 256), dtype=torch.float32, device=q_c.device
+        )[:, :width]
+        full_logits_(
+            q_c,
+            sf_q,
+            w_c,
+            pages,
+            bt,
+            ctx,
+            logits,
+            visible=visible,
+            valid=valid,
+            num_reqs=num_reqs,
+        )
+        return logits
 
     def _candidate_prefill_tile_size(self, candidate_width: int) -> int:
         """Query tile for sparse candidate scoring over a request's shared prefix.
@@ -1082,8 +1225,7 @@ class CSA2Indexer(Indexer):
         (pages, block table, candidate counts, row -> request map, and the per-forward
         schedule shared by every consumer layer, or None to build one).
         Returns ``[rows, blocks * sparse_block]`` logits in candidate order: the
-        kernel's BF16 for a CuTe DSL decode TopK, which selects over them directly,
-        and FP32 otherwise.
+        kernel's BF16 for prefill and CuTe DSL radix decode, and FP32 otherwise.
         """
         count = q_data.shape[0]
         num_blocks = sparse_indices.shape[1]
@@ -1100,7 +1242,7 @@ class CSA2Indexer(Indexer):
                 self.sparse_block,
                 False,
             )
-            logits = fp8_fp4_sparse_mqa_logits(
+            return fp8_fp4_sparse_mqa_logits(
                 (q_data.view(torch.int8).contiguous(), q_scale.reshape(count, self.n_heads)),
                 (
                     k_data.view(torch.int8).contiguous(),
@@ -1134,8 +1276,6 @@ class CSA2Indexer(Indexer):
             )
             if self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX:
                 return logits
-        # A one-row .float() would keep DeepGEMM's padded row stride without the
-        # padding; the self-sampling prefill TopK widens rows to their stride.
         return logits.to(torch.float32, memory_format=torch.contiguous_format)
 
     def sparse_attn_indexer(
@@ -1400,6 +1540,7 @@ class CSA2Indexer(Indexer):
                     is_prefill=False,
                     radix_aux_indices=metadata.csa2_indexer_radix_aux_indices,
                     radix_aux_logits=metadata.csa2_indexer_radix_aux_logits,
+                    sparse_blocks=sparse_blocks[decode_start:],
                 )
             else:
                 self._paged_decode(
@@ -1448,6 +1589,38 @@ class CSA2Indexer(Indexer):
         stream while it projects, and its indexer then finds them current."""
         if self._native_decode(metadata, count)[1]:
             metadata.prepare_indexer(self.layer_idx, batch_queries=self._batch_paged_queries())
+
+    def prefetches_candidates(self, metadata: CSA2TrtllmMetadata, count: int) -> bool:
+        """Whether ``prefetch_candidate_pages`` applies to ``count`` decode rows: a candidate
+        consumer's attention-TP decode on SM100/SM103 within the fused select's row range."""
+        from .reindex_select import fused_select_max_rows
+
+        layer = self.layout.layer(self.layer_idx)
+        decode_start, native = self._native_decode(metadata, count)
+        return (
+            layer.consumes_candidates
+            and self.sparse_block > 0
+            and native
+            and decode_start == 0
+            and count <= fused_select_max_rows()
+            and self._tp_selection_chain(metadata)
+            and metadata.csa2_candidate_blocks.get(layer.candidate_source) is not None
+            and metadata.csa2_candidate_counts.get(layer.candidate_source) is not None
+        )
+
+    def prefetch_candidate_pages(self, metadata: CSA2TrtllmMetadata) -> None:
+        """Start reading the index rows of the candidate blocks this consumer's decode rows score
+        into L2, once their source published them (``prefetches_candidates``)."""
+        source = self.layout.layer(self.layer_idx).candidate_source
+        metadata.wait_candidates(source)
+        metadata.prepare_indexer(self.layer_idx, batch_queries=self._batch_paged_queries())
+        prefetch_candidate_blocks_(
+            metadata.csa2_indexer_k_cache,
+            metadata.csa2_indexer_block_table,
+            metadata.csa2_candidate_blocks[source],
+            metadata.csa2_candidate_counts[source].reshape(-1),
+            self.sparse_block,
+        )
 
     def _sparse_schedule_unused(self, metadata: CSA2TrtllmMetadata) -> bool:
         """Whether every consumer recorded at this decode shape took the fused Reindex select."""
@@ -1527,6 +1700,7 @@ class CSA2Indexer(Indexer):
                     output[first:last],
                     sparse_counts[first:last],
                     True,
+                    sparse_blocks=sparse_blocks[first:last],
                 )
             if sizes is not None:
                 output[begin:end] = allgather(
@@ -1650,10 +1824,13 @@ class CSA2Indexer(Indexer):
                     output[first:last],
                     sparse_counts[first:last],
                     True,
+                    sparse_blocks=sparse_blocks[first:last],
                 )
         return True
 
-    def _block_select_applies(self, metadata, decode_count, prior, publish, publication) -> bool:
+    def _block_select_applies(
+        self, metadata, decode_count, prior, publish, publication, device: torch.device
+    ) -> bool:
         """Whether the split-row scorer writes block maxima for ``block_select_``."""
         return (
             getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
@@ -1662,6 +1839,7 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_max_seq_len,
                 self.index_topk,
                 self.layout.candidate_topk_blocks if publish is not None else 0,
+                device,
             )
             and prior is None
             and not self.top_k._gvr_emission_armed
@@ -1695,8 +1873,11 @@ class CSA2Indexer(Indexer):
             .reshape(decode_count, 1, self.n_heads)
         )
         block_max = None
-        if self._block_select_applies(metadata, decode_count, prior, publish, publication):
+        if self._block_select_applies(
+            metadata, decode_count, prior, publish, publication, q_data.device
+        ):
             aligned = -(-metadata.csa2_indexer_max_seq_len // 256) * 256
+            # Buffers isolates arenas by the worker's active CUDA device.
             block_max = get_memory_buffers().get_buffer(
                 [decode_count, aligned // 32],
                 torch.float32,
@@ -1712,6 +1893,7 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_prior_capacity[self.layer_idx],
             )
         page_mask = not emission_kwargs and self._deepgemm_page_mask(metadata)
+        logits_masked: list[bool] = []
         logits = self._paged_mqa_logits(
             metadata,
             q_data[decode_start:].unsqueeze(1),
@@ -1720,7 +1902,10 @@ class CSA2Indexer(Indexer):
             page_mask=page_mask,
             emission_kwargs=emission_kwargs,
             block_max=block_max,
+            masked_out=logits_masked,
         )
+        if logits_masked:
+            page_mask = True
         if logits.shape[1] == 0:
             output[decode_start:].fill_(-1)
             return

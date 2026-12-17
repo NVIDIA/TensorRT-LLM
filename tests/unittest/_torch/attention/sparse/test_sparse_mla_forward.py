@@ -28,14 +28,14 @@ import tensorrt_llm
 import tensorrt_llm.bindings
 from tensorrt_llm._torch.attention.backends.interface import (
     AttentionBackend, PositionalEmbeddingParams, RopeParams)
-from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import \
-    DeepseekV4CacheManager
+from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4 import (
+    DeepseekV4CacheManager, DeepseekV4TrtllmAttention)
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.module import \
     forward_context_sparse_attn as forward_context_deepseek_v4_mla
 from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.module import \
     forward_generation_sparse_attn as forward_generation_deepseek_v4_mla
 from tensorrt_llm._torch.attention.backends.sparse.dsa import (
-    HAS_FAST_HADAMARD, DSACacheManager)
+    HAS_FAST_HADAMARD, DSACacheManager, DSATrtllmAttention)
 from tensorrt_llm._torch.attention.backends.sparse.dsa.module import \
     _forward_dsa_attn
 from tensorrt_llm._torch.attention.backends.utils import get_attention_backend
@@ -1263,6 +1263,7 @@ def init_layers(mla_layers: List[MLA], sparse_attn_algo: str,
                                                                      ).contiguous(
                                                                      )
                 # Initialize indexer weights
+                assert isinstance(mla_layer.mqa, DSATrtllmAttention)
                 mla_layer.mqa.indexer.wq_b.weight.normal_(mean=0.0,
                                                           std=nn_init_std)
                 mla_layer.mqa.indexer.wk.weight.normal_(mean=0.0,
@@ -1365,6 +1366,7 @@ def populate_gen_dsa_kv_cache(mla: MLA, AttentionCls: AttentionBackend,
                               dtype=dtype,
                               device=device)
         batched_latent_original = batched_latent.clone()
+        assert isinstance(mla.mqa, DSATrtllmAttention)
         mla.mqa.mla_rope_append_paged_kv_assign_q(dummy_q, batched_latent,
                                                   cached_metadata)
 
@@ -1986,6 +1988,7 @@ def test_forward_sparse_mla_unified(batch_name, kv_cache_dtype: str,
     # guarantee matching frequencies (the reference precompute_freqs_cis may
     # differ from the production's yarn-scaled frequencies).
     if sparse_attn_algo == "deepseek_v4" and freqs_cis is None:
+        assert isinstance(mla.mqa, DeepseekV4TrtllmAttention)
         prod_cos_sin = mla.mqa.compressor.rotary_emb.rotary_cos_sin
         # prod_cos_sin: [max_positions, 2, rope_dim//2]
         prod_cos = prod_cos_sin[:, 0, :]  # [max_positions, rope_dim//2]
@@ -2031,6 +2034,7 @@ def test_forward_sparse_mla_unified(batch_name, kv_cache_dtype: str,
                                                rotate=False).to(device)
 
         # Initialize reference compressor with same weights as MLA's compressor
+        assert isinstance(mla.mqa, DeepseekV4TrtllmAttention)
         _copy_ref_compressor_weights(ref_compressor, mla.mqa.compressor)
         _copy_ref_compressor_weights(ref_indexer_compressor,
                                      mla.mqa.indexer.compressor)
@@ -2303,6 +2307,7 @@ def test_forward_sparse_mla_unified(batch_name, kv_cache_dtype: str,
             assert topk_indices_local is not None
             assert reference_topk_indices_local is not None
 
+            assert isinstance(sparse_config, DeepSeekV4SparseAttentionConfig)
             reference_output = calculate_reference_output_deepseek_v4_mixed(
                 hidden_states=hidden_states_ref,
                 q_ctx=q_ctx_ref,

@@ -15,19 +15,33 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
-from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
+from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata, MambaWarmupShape
 from tensorrt_llm._torch.modules.mamba.replay_metadata import (
     REPLAY_WORK_ITEM_WIDTH,
     ReplaySlotIndices,
     build_replay_work_items,
+    snapshot_gdn_mtp_replay_work_items,
 )
-from tensorrt_llm._utils import prefer_pinned
+from tensorrt_llm._torch.pyexecutor import device_copy
+from tensorrt_llm._torch.pyexecutor.device_copy import (
+    CopySite,
+    CopySiteEnum,
+    Direction,
+    expect_landed,
+    snapshot_host,
+)
 
 from .flashinfer_chunk import invalidate_int32_cu_seqlens_cache
 from .inforward_snapshot import InforwardSnapshotEntry
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.modules.mamba.gdn_mixer import GdnIterationContext
+
+
+class GdnCopySite(CopySiteEnum):
+    """GDN metadata uploads."""
+
+    INFORWARD_SPLIT = ("recurrent.gdn_inforward_split", Direction.H2D)
 
 
 class InforwardSnapshotSplit(NamedTuple):
@@ -81,6 +95,42 @@ class GDNMambaMetadata(Mamba2Metadata):
     _warmup_inforward_split: bool = False
 
     @classmethod
+    def extra_warmup_shapes(
+        cls, num_tokens: int, max_total_draft_tokens: int
+    ) -> list[MambaWarmupShape]:
+        """Cover the GDN prefill kernels' Triton specializations with and without decode."""
+        if num_tokens < 32:
+            return []
+
+        # Triton specializes context and generation counts on ==1, %16==0 and other.
+        tokens_per_gen = 1 + max_total_draft_tokens
+        gen_odd = 2 if (2 * tokens_per_gen) % 16 else 3
+        # All ranks must have room for at least one prefill token after 16 generation requests.
+        mixed_tokens = max(num_tokens, 16 * tokens_per_gen + 1)
+        shapes = [
+            MambaWarmupShape(num_tokens - 4, 0),
+            MambaWarmupShape(mixed_tokens, 16, check_budget=True),
+            MambaWarmupShape(num_tokens - 4, 2),
+            MambaWarmupShape(1, 0),
+        ]
+        # Cross terms can exceed a rank's budget once draft tokens are included.
+        for context_tokens, gen_requests in (
+            (num_tokens - 16, 1),
+            (num_tokens - 5, 1),
+            (num_tokens - 16, gen_odd),
+            (num_tokens - 21, 16),
+            (1, 1),
+            (1, gen_odd),
+            (1, 16),
+        ):
+            shapes.append(
+                MambaWarmupShape(
+                    context_tokens + gen_requests * tokens_per_gen, gen_requests, check_budget=True
+                )
+            )
+        return shapes
+
+    @classmethod
     @contextlib.contextmanager
     def inforward_split_for_warmup(cls):
         # Set on this class whichever subclass the warmup resolved: prepare()
@@ -121,6 +171,7 @@ class GDNMambaMetadata(Mamba2Metadata):
         # cache manager's staging capacity).
         self.inforward_split: InforwardSnapshotSplit | None = None
         self._inforward_split_buf: torch.Tensor | None = None
+        self._inforward_split_host: torch.Tensor | None = None
         self._inforward_split_offsets: list[int] = []
 
         # Each request's replay slot (see ReplaySlotIndices) and the replay
@@ -158,6 +209,8 @@ class GDNMambaMetadata(Mamba2Metadata):
         )
         num_decodes = batch_size - num_contexts
         if num_contexts > 0 and num_decodes > 0:
+            if device_copy.CHECK_MODE:
+                expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
             self.state_indices_decode[:num_decodes].copy_(
                 self.state_indices[num_contexts:batch_size], non_blocking=True
             )
@@ -212,13 +265,24 @@ class GDNMambaMetadata(Mamba2Metadata):
         # FlashInfer ring replay folds in-kernel and never reads work items.
         if getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False):
             return
-        use_gdn_all_layer_commit = getattr(
-            kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False
-        )
-        # The fused small-batch GDN kernel commits its checkpoint in-layer
-        # and indexes cache metadata directly. Work items are only consumed
-        # by the partitioned replay + all-layer commit path.
-        if use_gdn_all_layer_commit and not kv_cache_manager.gdn_replay_partitioned(num_decodes):
+        use_mtp = getattr(kv_cache_manager, "use_gdn_mtp_replay", False)
+        # Fused small-batch replay reads the slots directly in the forward.
+        if (
+            not use_mtp
+            and getattr(kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False)
+            and not kv_cache_manager.gdn_replay_partitioned(num_decodes)
+        ):
+            return
+        if device_copy.CHECK_MODE:
+            expect_landed(CopySite.RECURRENT_METADATA_INDICES, self.state_indices)
+            expect_landed(CopySite.RECURRENT_REPLAY_INDICES, self.replay_state_indices)
+        if use_mtp:
+            snapshot_gdn_mtp_replay_work_items(
+                self.state_indices[num_contexts:batch_size],
+                self.replay_state_indices[num_contexts:batch_size],
+                replay_metadata.prev_num_accepted_tokens,
+                self.replay_work_items,
+            )
             return
         build_replay_work_items(
             replay_metadata,
@@ -312,17 +376,19 @@ class GDNMambaMetadata(Mamba2Metadata):
                 width * rows_cap,
             )
             self._inforward_split_offsets = [0, *itertools.accumulate(capacity)]
-            self._inforward_split_buf = torch.zeros(
-                self._inforward_split_offsets[-1], dtype=torch.long, device="cuda"
-            )
+            size = self._inforward_split_offsets[-1]
+            self._inforward_split_host = torch.zeros(size, dtype=torch.long, device="cpu")
+            self._inforward_split_buf = torch.zeros(size, dtype=torch.long, device="cuda")
         offsets = self._inforward_split_offsets
-        flat = [0] * offsets[-1]
+        flat = self._inforward_split_host.numpy()
+        flat.fill(0)
         for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets):
             flat[start : start + len(vals[name])] = vals[name]
-        # One upload through a fresh pinned tensor: no later host write can
-        # race the copy.
-        self._inforward_split_buf.copy_(
-            torch.tensor(flat, dtype=torch.long, pin_memory=prefer_pinned()), non_blocking=True
+        device_copy.copy(
+            GdnCopySite.INFORWARD_SPLIT,
+            self._inforward_split_buf,
+            self._inforward_split_host,
+            snapshot=snapshot_host,
         )
         views = {
             name: self._inforward_split_buf[start : start + len(vals[name])]
@@ -375,6 +441,7 @@ def gdn_metadata_for_batch(attn_metadata: AttentionMetadata) -> GDNMambaMetadata
 
 __all__ = [
     "GDNMambaMetadata",
+    "GdnCopySite",
     "InforwardSnapshotSplit",
     "gdn_metadata_for_batch",
 ]

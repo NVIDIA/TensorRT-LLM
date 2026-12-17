@@ -55,6 +55,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo, QuantMode
 from ..attention.attention import (maybe_allgather_for_helix_cp,
                                    maybe_slice_for_helix_cp)
 from ..attention.backends import AttentionMetadata
+from ..attention.backends.fmha.registry import FmhaCls
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.mla import MLA
 from ..distributed import (AllReduce, AllReduceFusionOp, AllReduceParams,
@@ -545,6 +546,7 @@ class DeepseekV3WeightLoader:
                     if not is_lite and nvfp4_fused_a:
                         nvfp4_fused_a = weights[
                             f"{'.'.join(names[:-1])}.q_a_proj.weight"].dtype == fp4_utils.float4_e2m1x2
+                    q_a_proj = q_a_proj_scale = q_a_proj_scale_2 = None
                     if nvfp4_fused_a:
                         ########### input_scale
                         kv_a_proj_with_mqa_input_scale = weights[
@@ -728,6 +730,11 @@ class DeepseekV3WeightLoader:
 
 
 class DeepseekV3MTPHead(nn.Module):
+    # forward(x, lm_head, attn_metadata, True) is just this rank's vocab shard
+    # of lm_head(x) outside attention DP, so a fused LM-head kernel may take x
+    # instead (bf16_draft_head.is_plain_mtp_shared_head). A subclass whose
+    # forward normalizes or transforms x sets it to False.
+    plain_lm_head_projection = True
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         super().__init__()
@@ -910,6 +917,7 @@ class DeepseekV32Attention(MLA):
                                        torch.cuda.Stream]] = None,
         mapping_with_cp: Optional[Mapping] = None,
         reduce_output: bool = True,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         config = model_config.pretrained_config
         predicted_tokens_per_seq = model_config.spec_config.tokens_per_gen_step if model_config.spec_config is not None else 1
@@ -936,7 +944,8 @@ class DeepseekV32Attention(MLA):
                          aux_stream_dict=aux_stream_dict,
                          mapping_with_cp=mapping_with_cp,
                          reduce_output=reduce_output,
-                         enable_locality_domain_bf16_linear=True)
+                         enable_locality_domain_bf16_linear=True,
+                         fmha_libs=fmha_libs)
 
         self.kv_a_proj_with_mqa = DeepseekV3Linear(
             config.hidden_size,
@@ -2068,6 +2077,8 @@ class DeepseekV3Model(DecoderModel):
 @register_auto_model("DeepseekV3ForCausalLM")
 class DeepseekV3ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV3Model,
                                                         PretrainedConfig]):
+
+    supports_prompt_embeds = True
 
     @classmethod
     def get_preferred_kv_cache_manager_version(cls,

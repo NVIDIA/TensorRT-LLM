@@ -396,35 +396,12 @@ class MuseSparkInputProcessor(BaseMultimodalInputProcessor, BaseMultimodalDummyI
         return caps
 
     def get_preferred_media_io_kwargs(self) -> Dict[str, Dict[str, Any]]:
-        """Ask the loaders for PIL and for the model's own video sampling.
-
-        Format: the framework's default is `pt` (`ToTensor()` output, a
-        float32 CHW tensor in 0..1), while this model's preprocessing works on
-        PIL: `to_rgb` composites RGBA by image mode and `resize_lanczos`
-        calls `Image.resize`. Asking for PIL also skips a round-trip through
-        0..1 floats on every request. `_to_pil` still normalizes whatever
-        arrives, because a per-request `media_io_kwargs` override outranks
-        this.
-
-        Video sampling: `VideoMediaIO` defaults to `num_frames=10,
-        fps=30`, 10 frames per video regardless of length, while this model
-        samples at `sampling_fps` capped at `num_frames_per_video` (2 fps
-        and 96 frames for the released checkpoint, `processor_config.json`
-        values included via `with_processor_config`). The loader samples
-        `min(num_frames, floor(duration * fps))` frames uniformly, which is
-        that policy. A server-level `--media_io_kwargs` and per-request
-        kwargs still override these defaults (`VideoMediaIO.merge_kwargs`
-        also drops the unmentioned `fps`/`num_frames` partner when an
-        override sets only one).
-        """
+        """Sample videos at the checkpoint's frame rate, up to its frame cap."""
         cfg = MuseSparkOpenPreprocessConfig.from_config(self._vision_config)
-        video: Dict[str, Any] = {
-            "format": "pil",
-            "num_frames": cfg.num_frames_per_video,
-        }
+        video: Dict[str, Any] = {"num_frames": cfg.num_frames_per_video}
         if cfg.sampling_fps:
             video["fps"] = cfg.sampling_fps
-        return {"image": {"format": "pil"}, "video": video}
+        return {"video": video}
 
     def get_dummy_mm_data(self, *, max_num_encoder_tokens: int, mm_counts, dtype):
         """Worst-case encoder tensors, built directly rather than via PIL.
@@ -1158,7 +1135,16 @@ class MuseSparkForConditionalGeneration(MultimodalModelMixin, PreTrainedModel):
     (`supports_mm_encoder_item_scheduling`) stay at their `False`
     defaults. The per-request, per-chunk caching in
     `get_multimodal_embeddings` applies as for any mixin model.
+
+    Breakable prefill CUDA graphs replay text and media steps through one
+    captured decoder body: the mixin's default
+    `prepare_breakable_cuda_graph_inputs` stages `inputs_embeds`, which is
+    the only per-step body input the decoder reads (no M-RoPE). The towers
+    run outside the graph with their own attention metadata, so their
+    attention layers stay out of the decoder's layer registry.
     """
+
+    supports_multimodal_breakable_cuda_graph = True
 
     # The vision tower derives its backend from the decoder's, and the audio
     # tower is plain PyTorch; neither applies encoder overrides.
@@ -1321,16 +1307,25 @@ class MuseSparkForConditionalGeneration(MultimodalModelMixin, PreTrainedModel):
         mm_inputs: Any,
         spec_metadata: Any = None,
         lora_params: Optional[Dict[str, Any]] = None,
+        resource_manager: Any = None,
         **forward_kwargs: Any,
     ) -> Dict[str, Any]:
-        """Forward `spec_metadata` and `lora_params` to the decoder.
+        """Forward what speculative decoding and LoRA need to the decoder.
 
-        The mixin's default forwards neither, and the decoder's `forward`
-        defaults both to `None`, so without this neither speculative
-        decoding nor LoRA would reach the decoder.
+        The mixin's default forwards none of these, and the decoder's
+        `forward` defaults them to `None`, so without this neither
+        speculative decoding nor LoRA would reach the decoder. A one-engine
+        drafter also needs `resource_manager`, to find the KV cache manager
+        its layers share with the target, and the prompt's token IDs as
+        `orig_input_ids`: a step with media passes the decoder
+        `inputs_embeds` instead of `input_ids`.
         """
-        del raw_input_ids, position_ids, mm_inputs, forward_kwargs
-        return {"spec_metadata": spec_metadata, "lora_params": lora_params}
+        return {
+            "spec_metadata": spec_metadata,
+            "lora_params": lora_params,
+            "resource_manager": resource_manager,
+            "orig_input_ids": raw_input_ids,
+        }
 
     def load_weights(self, weights, weight_mapper=None) -> Dict[str, int]:
         """Load the tower and the decoder from one checkpoint.

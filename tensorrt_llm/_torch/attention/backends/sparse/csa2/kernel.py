@@ -52,7 +52,7 @@ Sections:
   references in ``metadata.py`` (floor division/modulo, ``-1`` padding,
   ``INT_MAX`` sort sentinels).
 * Packed-cache kernels: byte-exact quantized publication, gather/dequantization
-  and native staging for the ``main`` / ``index`` / ``swa`` row formats of
+  and native staging for the ``main`` / ``index`` / ``swa`` / ``swa_fp8`` row formats of
   ``quantization.py``.
 * Index-Q projection and packed sparse attention (native CuTe GEMM/attention).
 
@@ -66,7 +66,7 @@ no package modules at import time.
 import dataclasses
 import functools
 import math
-from typing import Any
+from typing import Any, Literal
 
 import torch
 
@@ -148,11 +148,12 @@ def _glue_kernels():
 
     @cute.jit
     def tensor1d(ptr: cute.Pointer, count: Int64):
-        return cute.make_tensor(ptr, cute.make_layout(count))
+        # Keep offsets beyond 2 GiB in 64 bits on CuTe DSL builds with 32-bit default strides.
+        return cute.make_tensor(ptr, cute.make_layout(count, stride=Int64(1)))
 
     @cute.jit
     def tensor2d(ptr: cute.Pointer, rows: Int64, cols: Int64, row_stride: Int64):
-        return cute.make_tensor(ptr, cute.make_layout((rows, cols), stride=(row_stride, 1)))
+        return cute.make_tensor(ptr, cute.make_layout((rows, cols), stride=(row_stride, Int64(1))))
 
     @cute.jit
     def _int32_ptr(address: Int64):
@@ -319,15 +320,23 @@ def _glue_kernels():
         sequence) map to its scratch slots, as ``PageIndexConverter`` does. With
         ``with_low`` the first ``low_tables`` tables go to ``low_out`` (its own
         width and strides) instead of ``out``. With ``with_dst_rows`` sequence ``s``
-        writes output row ``dst_rows[s]`` instead of row ``s``.
+        writes output row ``dst_rows[s]`` instead of row ``s``. With ``with_row_columns``
+        sequence ``s`` converts only its first ``row_columns[s]`` columns.
         """
 
         threads = 128
 
-        def __init__(self, with_scratch: bool, with_low: bool, with_dst_rows: bool = False):
+        def __init__(
+            self,
+            with_scratch: bool,
+            with_low: bool,
+            with_dst_rows: bool = False,
+            with_row_columns: bool = False,
+        ):
             self.with_scratch = with_scratch
             self.with_low = with_low
             self.with_dst_rows = with_dst_rows
+            self.with_row_columns = with_row_columns
 
         @cute.jit
         def __call__(
@@ -353,6 +362,7 @@ def _glue_kernels():
             low_table_stride: Int64,
             low_row_stride: Int64,
             dst_rows: cute.Pointer,  # int32 [seqs]: output row of each sequence
+            row_columns: cute.Pointer,  # int32 [seqs]: columns each sequence converts
             stream: cuda.CUstream,
         ):
             self.kernel(
@@ -377,6 +387,7 @@ def _glue_kernels():
                 low_table_stride,
                 low_row_stride,
                 dst_rows,
+                row_columns,
             ).launch(grid=[seqs, tables, 1], block=[self.threads, 1, 1], stream=stream)
 
         @cute.kernel
@@ -403,6 +414,7 @@ def _glue_kernels():
             low_table_stride: Int64,
             low_row_stride: Int64,
             dst_rows: cute.Pointer,
+            row_columns: cute.Pointer,
         ):
             tid, _, _ = cute.arch.thread_idx()
             seq, table, _ = cute.arch.block_idx()
@@ -431,6 +443,9 @@ def _glue_kernels():
             else:
                 dst = tensor1d(out, dst_base + Int64(width))
             src = tensor1d(base, src_base + Int64(columns))
+            begin = Int32(0)
+            end = Int32(0)
+            scratch_pages = Int32(0)
             if cutlass.const_expr(self.with_scratch):
                 scratch_row = Int64(param_t[table, 3]) * Int64(seqs) + Int64(seq)
                 scratch_pages = Int32(param_t[table, 4])
@@ -438,13 +453,18 @@ def _glue_kernels():
                 begin = Int32(ranges[scratch_row * 2])
                 end = Int32(ranges[scratch_row * 2 + 1])
                 slots = tensor1d(scratch_slots, (scratch_row + 1) * Int64(slot_stride))
+            if cutlass.const_expr(self.with_row_columns):
+                # Past its bound a sequence's row is BAD_PAGE_INDEX on both sides already.
+                bound = Int32(tensor1d(row_columns, Int64(seqs))[seq])
+                if bound < columns:
+                    columns = bound
             for column in cutlass.range(tid, columns, self.threads):
                 page = Int32(src[src_base + Int64(column)])
                 value = bad
                 if page != bad:
                     value = page * scale + offset
                 if cutlass.const_expr(self.with_scratch):
-                    if (page == bad) & (column >= begin) & (column < end):
+                    if (scratch_pages > 0) & (page == bad) & (column >= begin) & (column < end):
                         total = (column - begin) * scratch_pages
                         slot = Int32(
                             slots[scratch_row * Int64(slot_stride) + Int64(total // scale)]
@@ -452,13 +472,22 @@ def _glue_kernels():
                         value = slot * scale + (total % scale + offset) % scale
                 dst[dst_base + Int64(column)] = value
 
+    PageTableConvertKernel.kernel.set_name_prefix(
+        PageTableConvertKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
+
     class TableCopyKernel:
         """Copy many int32 ``[rows, columns]`` tables in one launch: one CTA per (row,
         table) of an int64 ``[tables, 6]`` descriptor table of (source, destination,
         rows, columns, source row stride, destination row stride), at most
-        ``max_columns`` columns of each."""
+        ``max_columns`` columns of each, and with ``with_row_columns`` at most
+        ``row_columns[i]`` columns of row ``row_indices[i]`` (default ``i``)."""
 
         threads = 128
+
+        def __init__(self, with_row_columns: bool = False, with_row_indices: bool = False) -> None:
+            self.with_row_columns = with_row_columns
+            self.with_row_indices = with_row_indices
 
         @cute.jit
         def __call__(
@@ -467,27 +496,48 @@ def _glue_kernels():
             tables: Int32,
             max_rows: Int32,
             max_columns: Int32,
+            row_columns: cute.Pointer,  # int32 [max_rows]
+            row_indices: cute.Pointer,  # int32 [max_rows]
             stream: cuda.CUstream,
         ):
-            self.kernel(descriptors, tables, max_columns).launch(
-                grid=[max_rows, tables, 1], block=[self.threads, 1, 1], stream=stream
-            )
+            self.kernel(
+                descriptors, tables, max_rows, max_columns, row_columns, row_indices
+            ).launch(grid=[max_rows, tables, 1], block=[self.threads, 1, 1], stream=stream)
 
         @cute.kernel
-        def kernel(self, descriptors: cute.Pointer, tables: Int32, max_columns: Int32):
+        def kernel(
+            self,
+            descriptors: cute.Pointer,
+            tables: Int32,
+            max_rows: Int32,
+            max_columns: Int32,
+            row_columns: cute.Pointer,
+            row_indices: cute.Pointer,
+        ):
             tid, _, _ = cute.arch.thread_idx()
-            row, table, _ = cute.arch.block_idx()
+            index, table, _ = cute.arch.block_idx()
+            row = index
+            if cutlass.const_expr(self.with_row_indices):
+                row = Int32(tensor1d(row_indices, Int64(max_rows))[index])
             desc = tensor2d(descriptors, Int64(tables), Int64(6), Int64(6))
-            if Int64(row) < Int64(desc[table, 2]):
+            if 0 <= row and Int64(row) < Int64(desc[table, 2]):
                 columns = Int32(desc[table, 3])
                 if max_columns < columns:
                     columns = max_columns
+                if cutlass.const_expr(self.with_row_columns):
+                    bound = Int32(tensor1d(row_columns, Int64(max_rows))[index])
+                    if bound < columns:
+                        columns = bound
                 src = tensor1d(_int32_ptr(desc[table, 0]), Int64(2**62))
                 dst = tensor1d(_int32_ptr(desc[table, 1]), Int64(2**62))
                 src_base = Int64(row) * Int64(desc[table, 4])
                 dst_base = Int64(row) * Int64(desc[table, 5])
                 for column in cutlass.range(tid, columns, self.threads):
                     dst[dst_base + Int64(column)] = src[src_base + Int64(column)]
+
+    TableCopyKernel.kernel.set_name_prefix(
+        TableCopyKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     # ------------------------------------------------------ K2: owner slots
 
@@ -794,6 +844,91 @@ def _glue_kernels():
                 if clamped < 1:
                     clamped = Int32(1)
                 tensor1d(context, n)[q] = clamped
+
+    @dsl_user_op
+    def prefetch_l2_bulk(addr, nbytes, *, loc=None, ip=None):
+        llvm.inline_asm(
+            None,
+            [Int64(addr).ir_value(loc=loc, ip=ip), Int32(nbytes).ir_value(loc=loc, ip=ip)],
+            "cp.async.bulk.prefetch.L2.global [$0], $1;",
+            "l,r",
+            has_side_effects=True,
+            is_align_stack=False,
+            asm_dialect=llvm.AsmDialect.AD_ATT,
+            loc=loc,
+            ip=ip,
+        )
+
+    class CandidateBlockPrefetchKernel:
+        """L2 prefetch of each decode row's published candidate blocks (``block_rows`` index rows:
+        data, then scales) in its block table's native pages, over ``CTAS`` CTAs per row."""
+
+        THREADS = 128
+        CTAS = 16
+
+        def __init__(self, block_rows: int):
+            self.block_rows = block_rows
+
+        @cute.jit
+        def __call__(
+            self,
+            pages: cute.Pointer,  # uint8 index pages, ``page_stride`` bytes apart
+            table: cute.Pointer,  # int32 [rows, table_width] strided
+            blocks: cute.Pointer,  # int32 [rows, block_capacity] strided
+            counts: cute.Pointer,  # int32 [rows] candidate columns
+            rows: Int32,
+            table_width: Int32,
+            table_stride: Int64,
+            block_capacity: Int32,
+            blocks_stride: Int64,
+            page_stride: Int64,
+            stream: cuda.CUstream,
+        ):
+            self.kernel(
+                pages,
+                table,
+                blocks,
+                counts,
+                rows,
+                table_width,
+                table_stride,
+                block_capacity,
+                blocks_stride,
+                page_stride,
+            ).launch(grid=[rows, self.CTAS, 1], block=[self.THREADS, 1, 1], stream=stream)
+
+        @cute.kernel
+        def kernel(
+            self,
+            pages: cute.Pointer,
+            table: cute.Pointer,
+            blocks: cute.Pointer,
+            counts: cute.Pointer,
+            rows: Int32,
+            table_width: Int32,
+            table_stride: Int64,
+            block_capacity: Int32,
+            blocks_stride: Int64,
+            page_stride: Int64,
+        ):
+            tid, _, _ = cute.arch.thread_idx()
+            row, cta, _ = cute.arch.block_idx()
+            block_rows = self.block_rows
+            per_page = INDEX_PAGE_ROWS // block_rows
+            used = (Int32(tensor1d(counts, Int64(rows))[row]) + (block_rows - 1)) // block_rows
+            if used > block_capacity:
+                used = block_capacity
+            ids = tensor2d(blocks, Int64(rows), Int64(block_capacity), blocks_stride)
+            table_t = tensor2d(table, Int64(rows), Int64(table_width), table_stride)
+            base = pages.toint()
+            for j in cutlass.range(cta + self.CTAS * tid, used, self.CTAS * self.THREADS):
+                block = Int32(ids[row, j])
+                page = base + Int64(table_t[row, block // per_page]) * page_stride
+                offset = block % per_page
+                prefetch_l2_bulk(page + Int64(offset * block_rows * 64), block_rows * 64)
+                prefetch_l2_bulk(
+                    page + Int64(INDEX_PAGE_ROWS * 64 + offset * block_rows * 4), block_rows * 4
+                )
 
     # ------------------------------------- K4: map Top-K candidate offsets
 
@@ -1212,6 +1347,10 @@ def _glue_kernels():
                 if key == Int32(_INT32_MAX):
                     key = Int32(-1)
                 indices_t[q, k] = key
+
+    FinalizeSelectionKernel.kernel.set_name_prefix(
+        FinalizeSelectionKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     class FinalizeShuffleSelectionKernel:
         """``FinalizeSelectionKernel``'s paged sort (same output) with the bitonic network in
@@ -2194,6 +2333,7 @@ def _glue_kernels():
     ns.TableCopyKernel = TableCopyKernel
     ns.OwnerSlotsKernel = OwnerSlotsKernel
     ns.IndexerDescriptorsKernel = IndexerDescriptorsKernel
+    ns.CandidateBlockPrefetchKernel = CandidateBlockPrefetchKernel
     ns.MaskLogitsKernel = MaskLogitsKernel
     ns.MaskPackedLogitsKernel = MaskPackedLogitsKernel
     ns.CandidateGatherKernel = CandidateGatherKernel
@@ -2271,6 +2411,12 @@ def _compile(factory, traced_args):
     return ns.cute.compile(factory(), *traced, options="--enable-tvm-ffi")
 
 
+def _launch_compiled(key: tuple, *args) -> bool:
+    """Whether a TVM-FFI kernel specialization for ``(key, args)`` is already compiled."""
+    signature = tuple(arg[1] if type(arg) is tuple else None for arg in args)
+    return (key, signature) in _COMPILED
+
+
 def _launch(key: tuple, factory, *args) -> None:
     """Compile once per ``key`` and pointer signature (never inside a capture), then launch.
 
@@ -2279,22 +2425,35 @@ def _launch(key: tuple, factory, *args) -> None:
     between int32 and int64 tensors gets one specialization per type instead
     of reusing a function compiled for the other.
     """
-    signature = tuple(arg[1] if type(arg) is tuple else None for arg in args)
-    key = (key, signature)
+    # One pass splits pointer arguments into their address and signature; launches
+    # are host-bound, and two generator passes cost more than one loop.
+    signature = [None] * len(args)
+    launch_args = list(args)
+    for position, arg in enumerate(args):
+        kind = type(arg)
+        if kind is tuple:
+            launch_args[position], signature[position] = arg
+        elif kind is _Stream:
+            launch_args[position] = int(arg)
+    key = (key, tuple(signature))
     compiled = _COMPILED.get(key)
     if compiled is None:
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm up CSA2 CuTe kernels before CUDA Graph capture")
         compiled = _COMPILED[key] = _compile(factory, args)
-    launch_args = tuple(
-        arg[0] if type(arg) is tuple else int(arg) if type(arg) is _Stream else arg for arg in args
-    )
     compiled(*launch_args)
 
 
 def _check(condition: bool, message: str) -> None:
     if not condition:
         raise ValueError(message)
+
+
+def _check_cuda_devices(first: torch.Tensor, *others: torch.Tensor) -> None:
+    _check(
+        first.is_cuda and all(tensor.device == first.device for tensor in others),
+        "CSA2 cache tensors must share a CUDA device",
+    )
 
 
 def _pdl() -> bool:
@@ -2321,6 +2480,7 @@ def convert_page_tables(
     scratch_slots: torch.Tensor | None = None,
     low_out: torch.Tensor | None = None,
     dst_rows: torch.Tensor | None = None,
+    row_columns: torch.Tensor | None = None,
 ) -> None:
     """``out[t, s, c] = base[pool_t, rows[s], c] * scale_t + offset_t``, keeping ``bad``.
 
@@ -2335,7 +2495,8 @@ def convert_page_tables(
     (int32 ``[L, seqs, low width]``, unit column stride, ``low width <= width``) tables
     ``0..L-1`` are written there instead of ``out``, in the same launch. With
     ``dst_rows`` (int32 ``[n]``, no scratch) only the ``n`` sequences of ``rows`` are
-    converted, into rows ``dst_rows`` of ``out`` and ``low_out``.
+    converted, into rows ``dst_rows`` of ``out`` and ``low_out``. With ``row_columns``
+    (int32 ``[seqs]``) sequence ``s`` converts only its first ``row_columns[s]`` columns.
     """
     tables, out_rows, width = out.shape
     seqs = out_rows if dst_rows is None else rows.shape[0]
@@ -2382,10 +2543,27 @@ def convert_page_tables(
         )
     else:
         low_out = out
+    with_row_columns = row_columns is not None
+    if with_row_columns:
+        _check(
+            row_columns.dtype == torch.int32
+            and row_columns.shape == (seqs,)
+            and row_columns.is_contiguous(),
+            "CSA2 row columns",
+        )
+    else:
+        row_columns = rows
     ns = _glue_kernels()
     _launch(
-        ("page_table_convert", with_scratch, with_low, with_dst_rows, out.device.index),
-        lambda: ns.PageTableConvertKernel(with_scratch, with_low, with_dst_rows),
+        (
+            "page_table_convert",
+            with_scratch,
+            with_low,
+            with_dst_rows,
+            with_row_columns,
+            out.device.index,
+        ),
+        lambda: ns.PageTableConvertKernel(with_scratch, with_low, with_dst_rows, with_row_columns),
         _ptr(base),
         _ptr(rows),
         _ptr(params),
@@ -2407,6 +2585,7 @@ def convert_page_tables(
         int(low_out.stride(0)),
         int(low_out.stride(1)),
         _ptr(dst_rows),
+        _ptr(row_columns),
         _stream(out.device),
     )
 
@@ -2430,10 +2609,17 @@ def table_copy_descriptor(destination: torch.Tensor, source: torch.Tensor) -> tu
     )
 
 
-def copy_tables_(descriptors: torch.Tensor, max_rows: int, max_columns: int) -> None:
+def copy_tables_(
+    descriptors: torch.Tensor,
+    max_rows: int,
+    max_columns: int,
+    row_columns: torch.Tensor | None = None,
+    row_indices: torch.Tensor | None = None,
+) -> None:
     """Copy the leading ``max_columns`` columns (at most) of every table of the device int64
-    ``[tables, 6]`` ``table_copy_descriptor`` rows, none of them taller than ``max_rows``, in
-    one launch."""
+    ``[tables, 6]`` descriptors in one launch. For each of ``max_rows`` entries, copy the
+    corresponding ``row_indices`` row (default sequential), capped by ``row_columns``.
+    Both optional vectors are contiguous int32 ``[max_rows]``."""
     tables = int(descriptors.shape[0])
     if tables == 0 or max_rows == 0 or max_columns == 0:
         return
@@ -2443,14 +2629,33 @@ def copy_tables_(descriptors: torch.Tensor, max_rows: int, max_columns: int) -> 
         and descriptors.shape[1:] == (6,),
         "CSA2 table copy descriptors",
     )
+    with_row_columns = row_columns is not None
+    if with_row_columns:
+        _check(
+            row_columns.dtype == torch.int32
+            and row_columns.shape == (max_rows,)
+            and row_columns.is_contiguous(),
+            "CSA2 table copy row columns",
+        )
+    with_row_indices = row_indices is not None
+    if with_row_indices:
+        _check(
+            row_indices.dtype == torch.int32
+            and row_indices.shape == (max_rows,)
+            and row_indices.device == descriptors.device
+            and row_indices.is_contiguous(),
+            "CSA2 table copy row indices",
+        )
     ns = _glue_kernels()
     _launch(
-        ("table_copy", descriptors.device.index),
-        ns.TableCopyKernel,
+        ("table_copy", with_row_columns, with_row_indices, descriptors.device.index),
+        lambda: ns.TableCopyKernel(with_row_columns, with_row_indices),
         _ptr(descriptors, align=8),
         tables,
         int(max_rows),
         int(max_columns),
+        _ptr(row_columns if with_row_columns else descriptors, dtype=torch.int32),
+        _ptr(row_indices if with_row_indices else descriptors, dtype=torch.int32),
         _stream(descriptors.device),
     )
 
@@ -2688,6 +2893,53 @@ def fill_indexer_descriptors(
         int(blocks.stride(0)),
         int(valid.stride(0)),
         -(-page_capacity // per_cta),
+        _stream(blocks.device),
+    )
+
+
+def prefetch_candidate_blocks_(
+    pages: torch.Tensor,
+    table: torch.Tensor,
+    blocks: torch.Tensor,
+    counts: torch.Tensor,
+    block_rows: int,
+) -> None:
+    """Start reading into L2 the native index rows (data and scales) of each decode row's
+    published candidate ``blocks`` below its ``counts`` columns (``CandidateBlockPrefetchKernel``)."""
+    rows = int(blocks.shape[0])
+    if rows == 0:
+        return
+    _check(
+        pages.dim() == 4
+        and pages.shape[1] == INDEX_PAGE_ROWS
+        and pages.stride(1) == pages.shape[3]
+        and pages.stride(3) == 1
+        and pages.element_size() == 1
+        and pages.stride(0) % 16 == 0,
+        "native index pages",
+    )
+    # Whole 16-byte bulk copies: a block's rows of 64 data bytes, then of 4 scale bytes.
+    _check(block_rows in (4, 8, 16, 32, 64), "block rows")
+    _check(table.dtype == torch.int32 and table.stride(1) == 1 and table.shape[0] >= rows, "table")
+    _check(blocks.dtype == torch.int32 and blocks.stride(1) == 1, "blocks")
+    _check(
+        counts.dtype == torch.int32 and counts.is_contiguous() and counts.numel() >= rows,
+        "counts",
+    )
+    ns = _glue_kernels()
+    _launch(
+        ("candidate_block_prefetch", blocks.device.index, int(block_rows)),
+        lambda: ns.CandidateBlockPrefetchKernel(int(block_rows)),
+        _ptr(pages, torch.uint8, align=16),
+        _ptr(table),
+        _ptr(blocks),
+        _ptr(counts),
+        rows,
+        int(table.shape[1]),
+        int(table.stride(0)),
+        int(blocks.shape[1]),
+        int(blocks.stride(0)),
+        int(pages.stride(0)),
         _stream(blocks.device),
     )
 
@@ -2969,6 +3221,70 @@ def map_selection_(
     return indices
 
 
+# Tag written to metadata._csa2_shared_format when SM103 worklist staging owns the bank.
+_SM103_SHARED_FORMAT = "sm103_worklist"
+# Above this GB300 crossover, CuTe beats the narrow gather. Aligned buffers can still use 256-bit transfers.
+_SM103_PREFIX_GATHER_MAX_KEYS = 65536
+# GB300 crossover where selected-only MAIN decode saves more than the extra worklist launch.
+_SM103_SHARED_STAGE_MIN_MAIN_ROWS = 32768
+# Worklist capacity bounds: keeps per-owner allocation <= 16 MB while covering active MAIN rows.
+_SM103_WORKLIST_MIN_CAP = 65536
+_SM103_WORKLIST_MAX_CAP = 2_000_000
+_SM103_WORKLIST_ROWS_PER_QUERY = 1024
+
+
+def sm103_aux_supported(device_index: int | None) -> bool:
+    """Whether the SM103 CUDA CSA2 auxiliary kernels are built and supported on this device."""
+    from .sm103_support import sm103_aux_supported as _supported
+
+    return _supported(device_index)
+
+
+def _shared_worklist_cap(main_rows: int, count: int) -> int:
+    scaled = min(_SM103_WORKLIST_MAX_CAP, int(count) * _SM103_WORKLIST_ROWS_PER_QUERY)
+    return min(int(main_rows), max(_SM103_WORKLIST_MIN_CAP, scaled))
+
+
+def _wl_ready(metadata: object, device: torch.device, need: int) -> bool:
+    wr = getattr(metadata, "_csa2_wl_rows", None)
+    ws = getattr(metadata, "_csa2_wl_slots", None)
+    wm = getattr(metadata, "_csa2_wl_meta", None)
+    ok = wr is not None and ws is not None and wm is not None
+    return (
+        ok
+        and wr.device == ws.device == wm.device == device
+        and wr.numel() >= need
+        and ws.numel() >= wr.numel()
+    )
+
+
+def can_use_sm103_shared_stage(
+    bank: torch.Tensor,
+    swa_pool: torch.Tensor,
+    main_pool: torch.Tensor | None,
+    plan: object,
+    metadata: object,
+    count: int,
+    swa_cache_format: str = "swa",
+) -> bool:
+    """Whether SM103 worklist kernels can serve this shared-bank FP8 staging call."""
+    ok = (
+        swa_cache_format == "swa"
+        and bank.dtype == torch.float8_e4m3fn
+        and main_pool is not None
+        and bank.stride(0) == 512
+        and swa_pool.ndim == 2
+        and swa_pool.shape[1] == 528
+    )
+    ok = ok and plan.main_rows >= _SM103_SHARED_STAGE_MIN_MAIN_ROWS and bank.data_ptr() % 32 == 0
+    ok = ok and swa_pool.data_ptr() % 16 == 0 and int(swa_pool.stride(0)) % 16 == 0
+    ok = ok and main_pool.data_ptr() % 16 == 0 and int(main_pool.stride(0)) % 16 == 0
+    ok = ok and sm103_aux_supported(bank.device.index)
+    if ok and torch.cuda.is_current_stream_capturing():
+        return _wl_ready(metadata, bank.device, _shared_worklist_cap(plan.main_rows, count))
+    return ok
+
+
 def gather_prefix_keys_(
     pages: torch.Tensor,
     table: torch.Tensor,
@@ -3016,6 +3332,17 @@ def gather_prefix_keys_(
     _check(
         pages.data_ptr() % 16 == 0 and keys.data_ptr() % 16 == 0, "16-byte aligned pages and keys"
     )
+    # The launcher owns the wide kernel's minimum size. Only larger gathers require alignment here.
+    wide_aligned = (
+        pages.data_ptr() % 32 == 0 and keys.data_ptr() % 32 == 0 and valid.data_ptr() % 4 == 0
+    )
+    ok_sm103 = int(descriptors.shape[0]) > 0 and (
+        total_keys <= _SM103_PREFIX_GATHER_MAX_KEYS or wide_aligned
+    )
+    if ok_sm103 and page_size > 0 and sm103_aux_supported(pages.device.index):
+        args = (pages, table, visible, descriptors, keys, scales, valid, rows_out)
+        torch.ops.trtllm.csa2_prefix_gather_sm103(*args, int(page_size), int(max_positions))
+        return
     ns = _glue_kernels()
     _launch(
         ("prefix_gather", pages.device.index),
@@ -3165,7 +3492,7 @@ def expand_candidates_(
 # Packed-cache kernels: publication, gathering and staging
 # =============================================================================
 
-_FORMATS = ("main", "index", "swa")
+_FORMATS = ("main", "index", "swa", "swa_fp8")
 
 
 def _format_geometry(cache_format: str, head_dim: int) -> tuple[int, int, int]:
@@ -3175,6 +3502,8 @@ def _format_geometry(cache_format: str, head_dim: int) -> tuple[int, int, int]:
     group = 16 if cache_format == "main" else 32
     if head_dim % group:
         raise ValueError("CSA2 head dimension must be a multiple of the quantization group")
+    if cache_format == "swa_fp8":
+        return group, head_dim, 0
     data_bytes = head_dim if cache_format == "swa" else head_dim // 2
     return group, data_bytes, head_dim // group
 
@@ -3182,6 +3511,8 @@ def _format_geometry(cache_format: str, head_dim: int) -> tuple[int, int, int]:
 @functools.lru_cache(maxsize=1)
 def _cache_kernels():
     base = _glue_kernels()
+    from . import _fp8_codec as codec
+
     cuda, cutlass, cute, llvm, T = base.cuda, base.cutlass, base.cute, base.llvm, base.T
     dsl_user_op, SmemAllocator = base.dsl_user_op, base.SmemAllocator
     Int32, Int64, Float32 = cutlass.Int32, cutlass.Int64, cutlass.Float32
@@ -3347,11 +3678,7 @@ def _cache_kernels():
     @cute.jit
     def e4m3_f16x2(byte: Int32):
         """An E4M3 byte widened exactly to F16 in both halves of a word."""
-        return _u32_asm(
-            [Int32(byte | (byte << 8))],
-            "{\n.reg .b16 s;\ncvt.u16.u32 s, $1;\ncvt.rn.f16x2.e4m3x2 $0, s;\n}",
-            "=r,r",
-        )
+        return codec.e4m3_f16x2(Int32(byte | (byte << 8)))
 
     @cute.jit
     def scaled_e4m3x4(source: Uint32, scale: Uint32):
@@ -3369,18 +3696,9 @@ def _cache_kernels():
     @cute.jit
     def scaled_e2m1x4(source: Uint32, group_scale: Uint32, scale: Uint32):
         """The four E2M1 nibbles in the low 16 bits times an F16 ``group_scale`` pair,
-        then times an F16 ``scale`` pair, rounded to saturated E4M3 bytes."""
-        return _u32_asm(
-            [Uint32(source), Uint32(group_scale), Uint32(scale)],
-            "{\n.reg .b8 a, b;\n.reg .b16 x, y;\n.reg .b32 h, l, t;\n"
-            "cvt.u8.u32 a, $1;\nshr.b32 t, $1, 8;\ncvt.u8.u32 b, t;\n"
-            "cvt.rn.f16x2.e2m1x2 l, a;\ncvt.rn.f16x2.e2m1x2 h, b;\n"
-            "mul.rn.f16x2 l, l, $2;\nmul.rn.f16x2 h, h, $2;\n"
-            "mul.rn.f16x2 l, l, $3;\nmul.rn.f16x2 h, h, $3;\n"
-            "cvt.rn.satfinite.e4m3x2.f16x2 x, l;\ncvt.rn.satfinite.e4m3x2.f16x2 y, h;\n"
-            "mov.b32 $0, {x, y};\n}",
-            "=r,r,r,r",
-        )
+        then times an F16 ``scale`` pair, rounded to saturated E4M3 bytes, as PrimTS
+        decodes MAIN records (``_fp8_codec.scaled_e2m1x4``)."""
+        return codec.scaled_e2m1x4(Uint32(source), Uint32(group_scale), Uint32(scale))
 
     @dsl_user_op
     def rsqrt_approx(a, *, loc=None, ip=None):
@@ -3486,14 +3804,23 @@ def _cache_kernels():
         cache_format: cutlass.Constexpr,
         valid,
         result,
+        scale_exponent: cutlass.Constexpr = 0,
     ):
-        """Decode channels ``first_channel .. +4`` of one packed row into ``result`` (FP32)."""
+        """Decode channels ``first_channel .. +4`` of one packed row into ``result`` (FP32).
+
+        swa_fp8 rows hold E4M3(x / 2**scale_exponent).
+        """
         bytes_t = tensor1d(pool, Int64(2**62))
         for j in cutlass.range_constexpr(4):
             channel = first_channel + j
             value = Float32(0.0)
             if valid:
-                if cutlass.const_expr(cache_format == "swa"):
+                if cutlass.const_expr(cache_format == "swa_fp8"):
+                    payload = Int32(bytes_t[row_base + Int64(channel)]) & 255
+                    value = e4m3_to_f32(payload)
+                    if cutlass.const_expr(scale_exponent != 0):
+                        value = mul_rn(value, Float32(2.0**scale_exponent))
+                elif cutlass.const_expr(cache_format == "swa"):
                     payload = Int32(bytes_t[row_base + Int64(channel)]) & 255
                     scale_byte = (
                         Int32(bytes_t[row_base + Int64(head_dim) + Int64(channel // 32)]) & 255
@@ -3517,15 +3844,33 @@ def _cache_kernels():
             result[j] = value
 
     @dsl_user_op
-    def load_row_x16(payload: Int64, scale: Int64, kind: Int32, *, loc=None, ip=None):
-        """Predicated loads of sixteen channels of a packed row and their scale byte.
+    def load_row_x16(
+        payload: Int64,
+        scale: Int64,
+        kind: Int32,
+        swa_cache_format: str,
+        swa_aligned: bool,
+        *,
+        loc=None,
+        ip=None,
+    ):
+        """Predicated loads of sixteen channels; invalid kinds load nothing.
 
-        ``kind`` 1 loads sixteen SWA payload bytes, 2 eight main payload bytes, and
-        either also loads the scale byte at ``scale``; any other kind loads nothing
-        and returns zeros. Returns four payload words and the scale byte. The loads
-        are predicated rather than branched over, so callers can issue several rows'
-        loads before the first result is needed.
+        Kind 1 loads sixteen SWA bytes, kind 2 eight main bytes. Ordinary SWA
+        has no scale load and ignores the returned scale. Unaligned SWA rows
+        use byte loads, while aligned rows retain vector loads.
         """
+        swa_load = "@s ld.global.v4.u32 {$0, $1, $2, $3}, [$5];\n"
+        if not swa_aligned:
+            swa_load = ""
+            for word in range(4):
+                swa_load += f"@s ld.global.u8 ${word}, [$5+{word * 4}];\n"
+                for byte in range(1, 4):
+                    swa_load += (
+                        f"@s ld.global.u8 v, [$5+{word * 4 + byte}];\n"
+                        f"@s shl.b32 v, v, {byte * 8};\n@s or.b32 ${word}, ${word}, v;\n"
+                    )
+        swa_scale = "" if swa_cache_format == "swa_fp8" else "@s ld.global.u8 $4, [$6];\n"
         out = llvm.inline_asm(
             llvm.StructType.get_literal([T.i32()] * 5),
             [
@@ -3533,10 +3878,14 @@ def _cache_kernels():
                 Int64(scale).ir_value(loc=loc, ip=ip),
                 Int32(kind).ir_value(loc=loc, ip=ip),
             ],
-            "{\n.reg .pred s, m, any;\nsetp.eq.s32 s, $7, 1;\nsetp.eq.s32 m, $7, 2;\n"
-            "or.pred any, s, m;\nmov.b32 $0, 0;\nmov.b32 $1, 0;\nmov.b32 $2, 0;\n"
-            "mov.b32 $3, 0;\nmov.b32 $4, 0;\n@s ld.global.v4.u32 {$0, $1, $2, $3}, [$5];\n"
-            "@m ld.global.v2.u32 {$0, $1}, [$5];\n@any ld.global.u8 $4, [$6];\n}",
+            "{\n.reg .pred s, m;\n.reg .b32 v;\n"
+            "setp.eq.s32 s, $7, 1;\nsetp.eq.s32 m, $7, 2;\n"
+            "mov.b32 $0, 0;\nmov.b32 $1, 0;\nmov.b32 $2, 0;\n"
+            "mov.b32 $3, 0;\nmov.b32 $4, 0;\n"
+            + swa_load
+            + "@m ld.global.v2.u32 {$0, $1}, [$5];\n@m ld.global.u8 $4, [$6];\n"
+            + swa_scale
+            + "}",
             "=r,=r,=r,=r,=r,l,l,r",
             has_side_effects=False,
             is_align_stack=False,
@@ -3545,18 +3894,32 @@ def _cache_kernels():
         return [Uint32(llvm.extractvalue(T.i32(), out, [i], loc=loc, ip=ip)) for i in range(5)]
 
     @cute.jit
-    def decode_channels_x16(words, scale_byte: Int32, cache_format: cutlass.Constexpr, result):
+    def decode_channels_x16(
+        words,
+        scale_byte: Int32,
+        cache_format: cutlass.Constexpr,
+        result,
+        scale_exponent: cutlass.Constexpr = 0,
+    ):
         """Decode sixteen channels loaded by ``load_row_x16`` into ``result``.
 
         Hardware pair conversions; SWA values are rounded to BF16, and main values
-        (E2M1 times an E4M3 scale) are exact in BF16.
+        (E2M1 times an E4M3 scale) are exact in BF16. swa_fp8 rows hold
+        E4M3(x / 2**scale_exponent); that power-of-two product is exact in BF16.
         """
-        if cutlass.const_expr(cache_format == "swa"):
-            factor = ue8m0_to_f32(scale_byte)
+        if cutlass.const_expr(cache_format in ("swa", "swa_fp8")):
+            if cutlass.const_expr(cache_format == "swa"):
+                factor = ue8m0_to_f32(scale_byte)
             for pair in cutlass.range_constexpr(8):
                 a, b = e4m3x2_to_f32(Int32(words[pair // 2] >> (16 * (pair % 2))) & 65535)
-                result[2 * pair] = Float32(cutlass.BFloat16(mul_rn(a, factor)))
-                result[2 * pair + 1] = Float32(cutlass.BFloat16(mul_rn(b, factor)))
+                if cutlass.const_expr(cache_format == "swa"):
+                    a = Float32(cutlass.BFloat16(mul_rn(a, factor)))
+                    b = Float32(cutlass.BFloat16(mul_rn(b, factor)))
+                elif cutlass.const_expr(scale_exponent != 0):
+                    a = mul_rn(a, Float32(2.0**scale_exponent))
+                    b = mul_rn(b, Float32(2.0**scale_exponent))
+                result[2 * pair] = a
+                result[2 * pair + 1] = b
         else:
             factor, _ = e4m3x2_to_f32(scale_byte)
             for pair in cutlass.range_constexpr(8):
@@ -3624,12 +3987,21 @@ def _cache_kernels():
                     store_u32x4(target, Int64(chunk) * 16, words[k])
 
     @cute.jit
-    def load_rows_x16(kind: Int32, row_base: Int64, rows: cutlass.Constexpr, kinds, scales, words):
+    def load_rows_x16(
+        kind: Int32,
+        row_base: Int64,
+        rows: cutlass.Constexpr,
+        kinds,
+        scales,
+        words,
+        swa_cache_format: cutlass.Constexpr,
+        swa_aligned: cutlass.Constexpr,
+    ):
         """Load the lane's sixteen channels of each of the warp's first ``rows`` rows.
 
         Lane ``r`` holds row ``r``'s ``load_row_x16`` kind and packed row address. A
-        lane reads sixteen SWA bytes or eight main bytes, and the one group-scale byte
-        they share. Every row's loads are issued before any of them is converted.
+        lane reads sixteen SWA bytes or eight main bytes, plus their group-scale
+        byte except for ordinary SWA. Every row's loads precede its conversion.
         """
         tid, _, _ = cute.arch.thread_idx()
         first = tid % 32 * 16
@@ -3639,13 +4011,17 @@ def _cache_kernels():
                 cute.arch.shuffle_sync(Int32(row_base & Int64(0xFFFFFFFF)), Int32(row))
             ) & Int64(0xFFFFFFFF)
             base = base | (Int64(cute.arch.shuffle_sync(Int32(row_base >> 32), Int32(row))) << 32)
-            payload = base + Int64(first // 2)
-            scale_byte = base + Int64(256 + first // 16)
+            payload = Int64(0)
+            scale_address = Int64(0)
             if row_kind == 1:
                 payload = base + Int64(first)
-                scale_byte = base + Int64(512 + first // 32)
+                if cutlass.const_expr(swa_cache_format == "swa"):
+                    scale_address = base + Int64(512 + first // 32)
+            elif row_kind == 2:
+                payload = base + Int64(first // 2)
+                scale_address = base + Int64(256 + first // 16)
             kinds[row] = row_kind
-            loaded = load_row_x16(payload, scale_byte, row_kind)
+            loaded = load_row_x16(payload, scale_address, row_kind, swa_cache_format, swa_aligned)
             for word in cutlass.range_constexpr(4):
                 words[row][word] = loaded[word]
             scales[row] = Int32(loaded[4])
@@ -3686,9 +4062,12 @@ def _cache_kernels():
         element: Int64,
         result,
         packed,
+        swa_cache_format: cutlass.Constexpr,
+        swa_scale_exponent: cutlass.Constexpr = 0,
     ):
         """Convert one row's sixteen loaded channels to the bank format and store them at
-        ``element`` of ``target``; ``quant_state`` comes from ``staging_quant``."""
+        ``element`` of ``target``; ``quant_state`` comes from ``staging_quant``. swa_fp8 rows
+        hold E4M3(x / 2**swa_scale_exponent)."""
         quant, quant_exponent, quant_pow2, quant_pair = quant_state
         generic = cutlass.Boolean(True)
         if cutlass.const_expr(fp8):
@@ -3701,23 +4080,38 @@ def _cache_kernels():
                             words[word // 2] >> (16 * (word % 2)), group_scale, quant_pair
                         )
             elif kind == 1:
-                exponent = scale_byte - 127 + quant_exponent
-                if (
-                    quant_pow2
-                    & (scale_byte >= 10)
-                    & (scale_byte <= 245)
-                    & (exponent >= -24)
-                    & (exponent <= 15)
-                ):
-                    generic = cutlass.Boolean(False)
-                    scale = f16x2_splat(ue8m0_to_f32(scale_byte) * quant)
-                    for word in cutlass.range_constexpr(4):
-                        packed[word] = scaled_e4m3x4(words[word], scale)
+                if cutlass.const_expr(swa_cache_format == "swa_fp8"):
+                    if cutlass.const_expr(swa_scale_exponent == 0):
+                        if quant_pow2:
+                            generic = cutlass.Boolean(False)
+                            for word in cutlass.range_constexpr(4):
+                                packed[word] = scaled_e4m3x4(words[word], quant_pair)
+                    else:
+                        # As a scaled SWA row whose every group byte is 127 + e.
+                        exponent = Int32(swa_scale_exponent) + quant_exponent
+                        if quant_pow2 & (exponent >= -24) & (exponent <= 15):
+                            generic = cutlass.Boolean(False)
+                            scale = f16x2_splat(Float32(2.0**swa_scale_exponent) * quant)
+                            for word in cutlass.range_constexpr(4):
+                                packed[word] = scaled_e4m3x4(words[word], scale)
+                else:
+                    exponent = scale_byte - 127 + quant_exponent
+                    if (
+                        quant_pow2
+                        & (scale_byte >= 10)
+                        & (scale_byte <= 245)
+                        & (exponent >= -24)
+                        & (exponent <= 15)
+                    ):
+                        generic = cutlass.Boolean(False)
+                        scale = f16x2_splat(ue8m0_to_f32(scale_byte) * quant)
+                        for word in cutlass.range_constexpr(4):
+                            packed[word] = scaled_e4m3x4(words[word], scale)
         if generic:
             for j in cutlass.range_constexpr(16):
                 result[j] = Float32(0.0)
             if kind == 1:
-                decode_channels_x16(words, scale_byte, "swa", result)
+                decode_channels_x16(words, scale_byte, swa_cache_format, result, swa_scale_exponent)
             elif kind == 2:
                 decode_channels_x16(words, scale_byte, "main", result)
             if cutlass.const_expr(fp8):
@@ -3797,10 +4191,10 @@ def _cache_kernels():
     def staged_exponent(bitmap: cute.Pointer, cached: cute.Pointer | None = None) -> Int32:
         """Smallest power-of-two exponent mapping the bitmaps' decode ceiling onto 448, or 0.
 
-        Both encoders clamp their payload -- ``main`` codes at the E2M1 maximum of
-        6, ``swa`` values at +-448 -- so ``6 * e4m3(byte)`` and ``448 * 2**(byte -
-        127)`` are exact ceilings on what a row can decode to, whichever way the
-        encoder rounded its group scale. Bitmaps without a byte keep the unit scale.
+        MAIN's E2M1 maximum is 6 and SWA's E4M3 maximum is 448, so
+        ``6 * e4m3(byte)`` and ``448 * 2**(byte - 127)`` bound their decoded
+        magnitudes. Ordinary SWA records byte 127 for its unit ceiling without
+        reading a footer. Bitmaps without a byte keep the unit scale.
         ``cached`` is a staging group's recorded main bitmap, which
         stands in for main rows that were not reduced.
         """
@@ -3944,11 +4338,12 @@ def _cache_kernels():
         quantization groups reduce with butterfly shuffles.
         """
 
-        def __init__(self, jobs, pdl: bool = False):
+        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False):
             if not 1 <= len(jobs) <= _MAX_QUANTIZE_JOBS:
                 raise ValueError("A CSA2 quantize launch takes one to four jobs")
             self.jobs = tuple(jobs)
             self.pdl = pdl
+            self.release_after_wait = release_after_wait
             self.threads = max(job.threads for job in self.jobs)
             # A norm row wider than a warp reduces through ``partial`` and a CTA barrier, so it
             # cannot share its CTA with other rows.
@@ -4146,7 +4541,7 @@ def _cache_kernels():
         ):
             cta, _, _ = cute.arch.block_idx()
             tid, _, _ = cute.arch.thread_idx()
-            pdl_prologue(self.pdl, False)
+            pdl_prologue(self.pdl, self.release_after_wait)
             smem = SmemAllocator()
             partial = smem.allocate_tensor(
                 Float32, cute.make_layout(max(self.threads // 32, 1)), 16
@@ -4379,90 +4774,107 @@ def _cache_kernels():
                             b = x[2 * k + 1]
                             x[2 * k] = Float32(cutlass.BFloat16(fma_rn(c, a, -mul_rn(sn, b))))
                             x[2 * k + 1] = Float32(cutlass.BFloat16(fma_rn(sn, a, mul_rn(c, b))))
-                local_max = Float32(0.0)
-                for j in cutlass.range_constexpr(4):
-                    v = x[j]
-                    local_max = max_nan(local_max, cute.arch.fmax(v, -v))
-                offset = 1
-                while offset < job.group_lanes:
-                    local_max = max_nan(
-                        local_max, cute.arch.shuffle_sync_bfly(local_max, offset=offset)
-                    )
-                    offset = offset * 2
-                group_nan = local_max != local_max
-                # Destination addressing.
-                data_base = Int64(0)
-                scale_base = Int64(0)
-                if cutlass.const_expr(job.mode == "row"):
-                    data_base = slot * pool_stride
-                    scale_base = data_base + Int64(job.data_bytes)
-                elif cutlass.const_expr(job.mode == "footer"):
-                    page = slot // page_rows
-                    position = slot % page_rows
-                    base = page * page_rows * Int64(job.data_bytes + job.scale_bytes)
-                    data_base = base + position * Int64(job.data_bytes)
-                    scale_base = (
-                        base + page_rows * Int64(job.data_bytes) + position * Int64(job.scale_bytes)
-                    )
-                else:
-                    data_base = slot * Int64(job.data_bytes)
-                    scale_base = slot * Int64(job.scale_bytes)
-                pool_t = tensor1d(pool, Int64(2**62))
-                scale_t = tensor1d(scale_pool, Int64(2**62))
-                scale_byte = Int32(0)
-                scale = Float32(1.0)
-                # Power-of-two scales divide exactly as a multiply by their reciprocal.
-                inv_scale = Float32(1.0)
-                if cutlass.const_expr(job.cache_format == "main"):
-                    pre = local_max
-                    if pre < Float32(6.0 * 2.0**-9):
-                        pre = Float32(6.0 * 2.0**-9)
-                    scale_byte = f32_to_e4m3_byte(div_rn(pre, Float32(6.0)))
-                    scale = e4m3_to_f32(scale_byte)
-                    if group_nan:
-                        scale_byte = Int32(127)
-                else:
-                    floor = Float32(6.0 * 2.0**-126)
-                    divisor = Float32(6.0)
-                    if cutlass.const_expr(job.cache_format == "swa"):
-                        floor = Float32(1.0e-4)
-                        divisor = Float32(448.0)
-                    clamped = local_max
-                    if clamped < floor:
-                        clamped = floor
-                    exponent = ceil_log2_bits(div_rn(clamped, divisor))
-                    scale_byte = (exponent + 127) & 255
-                    if exponent > 128:
-                        scale_byte = Int32(255)
-                    scale = ue8m0_to_f32(exponent + 127)
-                    inv_scale = ue8m0_to_f32((127 - exponent) & 255)
-                    if exponent >= 128:
-                        inv_scale = Float32(0.0)
-                    if group_nan:
-                        scale_byte = Int32(0)
-                if active:
-                    scaled = cute.make_rmem_tensor((4,), Float32)
-                    for j in cutlass.range_constexpr(4):
-                        if cutlass.const_expr(job.cache_format == "main"):
-                            scaled[j] = div_rn(x[j], scale)
-                        else:
-                            scaled[j] = mul_rn(x[j], inv_scale)
-                    if cutlass.const_expr(job.cache_format == "swa"):
-                        word = f32x2_to_e4m3x2(scaled[0], scaled[1]) | (
-                            f32x2_to_e4m3x2(scaled[2], scaled[3]) << Uint32(16)
+                if cutlass.const_expr(job.cache_format == "swa_fp8"):
+                    if active:
+                        if cutlass.const_expr(job.scale_exponent != 0):
+                            # The power-of-two storage scale is exact before E4M3 rounding.
+                            for j in cutlass.range_constexpr(4):
+                                x[j] = mul_rn(x[j], Float32(2.0**-job.scale_exponent))
+                        word = f32x2_to_e4m3x2(x[0], x[1]) | (
+                            f32x2_to_e4m3x2(x[2], x[3]) << Uint32(16)
                         )
-                        if group_nan:
-                            word = Uint32(0x7F7F7F7F)
+                        pool_t = tensor1d(pool, Int64(2**62))
                         for j in cutlass.range_constexpr(4):
-                            pool_t[data_base + Int64(first + j)] = Uint8(word >> Uint32(8 * j))
+                            pool_t[slot * pool_stride + Int64(first + j)] = Uint8(
+                                word >> Uint32(8 * j)
+                            )
+                else:
+                    local_max = Float32(0.0)
+                    for j in cutlass.range_constexpr(4):
+                        v = x[j]
+                        local_max = max_nan(local_max, cute.arch.fmax(v, -v))
+                    offset = 1
+                    while offset < job.group_lanes:
+                        local_max = max_nan(
+                            local_max, cute.arch.shuffle_sync_bfly(local_max, offset=offset)
+                        )
+                        offset = offset * 2
+                    group_nan = local_max != local_max
+                    # Destination addressing.
+                    data_base = Int64(0)
+                    scale_base = Int64(0)
+                    if cutlass.const_expr(job.mode == "row"):
+                        data_base = slot * pool_stride
+                        scale_base = data_base + Int64(job.data_bytes)
+                    elif cutlass.const_expr(job.mode == "footer"):
+                        page = slot // page_rows
+                        position = slot % page_rows
+                        base = page * page_rows * Int64(job.data_bytes + job.scale_bytes)
+                        data_base = base + position * Int64(job.data_bytes)
+                        scale_base = (
+                            base
+                            + page_rows * Int64(job.data_bytes)
+                            + position * Int64(job.scale_bytes)
+                        )
                     else:
-                        nibbles = f32x4_to_e2m1x4(scaled[0], scaled[1], scaled[2], scaled[3])
+                        data_base = slot * Int64(job.data_bytes)
+                        scale_base = slot * Int64(job.scale_bytes)
+                    pool_t = tensor1d(pool, Int64(2**62))
+                    scale_t = tensor1d(scale_pool, Int64(2**62))
+                    scale_byte = Int32(0)
+                    scale = Float32(1.0)
+                    # Power-of-two scales divide exactly as a multiply by their reciprocal.
+                    inv_scale = Float32(1.0)
+                    if cutlass.const_expr(job.cache_format == "main"):
+                        pre = local_max
+                        if pre < Float32(6.0 * 2.0**-9):
+                            pre = Float32(6.0 * 2.0**-9)
+                        scale_byte = f32_to_e4m3_byte(div_rn(pre, Float32(6.0)))
+                        scale = e4m3_to_f32(scale_byte)
                         if group_nan:
-                            nibbles = Uint32(0x7777)
-                        pool_t[data_base + Int64(first // 2)] = Uint8(nibbles)
-                        pool_t[data_base + Int64(first // 2) + 1] = Uint8(nibbles >> Uint32(8))
-                    if tid % job.group_lanes == 0:
-                        scale_t[scale_base + Int64(first // job.group)] = Uint8(scale_byte)
+                            scale_byte = Int32(127)
+                    else:
+                        floor = Float32(6.0 * 2.0**-126)
+                        divisor = Float32(6.0)
+                        if cutlass.const_expr(job.cache_format == "swa"):
+                            floor = Float32(1.0e-4)
+                            divisor = Float32(448.0)
+                        clamped = local_max
+                        if clamped < floor:
+                            clamped = floor
+                        exponent = ceil_log2_bits(div_rn(clamped, divisor))
+                        scale_byte = (exponent + 127) & 255
+                        if exponent > 128:
+                            scale_byte = Int32(255)
+                        scale = ue8m0_to_f32(exponent + 127)
+                        inv_scale = ue8m0_to_f32((127 - exponent) & 255)
+                        if exponent >= 128:
+                            inv_scale = Float32(0.0)
+                        if group_nan:
+                            scale_byte = Int32(0)
+                    if active:
+                        scaled = cute.make_rmem_tensor((4,), Float32)
+                        for j in cutlass.range_constexpr(4):
+                            if cutlass.const_expr(job.cache_format == "main"):
+                                scaled[j] = div_rn(x[j], scale)
+                            else:
+                                scaled[j] = mul_rn(x[j], inv_scale)
+                        if cutlass.const_expr(job.cache_format == "swa"):
+                            word = f32x2_to_e4m3x2(scaled[0], scaled[1]) | (
+                                f32x2_to_e4m3x2(scaled[2], scaled[3]) << Uint32(16)
+                            )
+                            if group_nan:
+                                word = Uint32(0x7F7F7F7F)
+                            for j in cutlass.range_constexpr(4):
+                                pool_t[data_base + Int64(first + j)] = Uint8(word >> Uint32(8 * j))
+                        else:
+                            nibbles = f32x4_to_e2m1x4(scaled[0], scaled[1], scaled[2], scaled[3])
+                            if group_nan:
+                                nibbles = Uint32(0x7777)
+                            pool_t[data_base + Int64(first // 2)] = Uint8(nibbles)
+                            pool_t[data_base + Int64(first // 2) + 1] = Uint8(nibbles >> Uint32(8))
+                        if tid % job.group_lanes == 0:
+                            scale_t[scale_base + Int64(first // job.group)] = Uint8(scale_byte)
 
     @dsl_user_op
     def ld_global_bf16x8(address, *, loc=None, ip=None):
@@ -4528,8 +4940,8 @@ def _cache_kernels():
 
         THREADS = 256
 
-        def __init__(self, jobs, pdl: bool = False):
-            super().__init__(jobs, pdl)
+        def __init__(self, jobs, pdl: bool = False, release_after_wait: bool = False):
+            super().__init__(jobs, pdl, release_after_wait)
             if any(job.head_dim not in (128, 512) for job in self.jobs):
                 raise ValueError("QuantizeScatterVecKernel takes 128- or 512-channel rows")
             self.threads = self.THREADS
@@ -4722,7 +5134,19 @@ def _cache_kernels():
                     else:
                         scaled[j] = mul_rn(x[j], inv_scale)
                 destination = pool.toint() + data_base
-                if cutlass.const_expr(job.cache_format == "swa"):
+                if cutlass.const_expr(job.cache_format == "swa_fp8"):
+                    # E4M3(x / 2**e) rows carry no scale footer; a power-of-two scale is exact.
+                    if cutlass.const_expr(job.scale_exponent != 0):
+                        for j in cutlass.range_constexpr(16):
+                            x[j] = mul_rn(x[j], Float32(2.0**-job.scale_exponent))
+                    words = []
+                    for quad in cutlass.range_constexpr(4):
+                        words.append(
+                            f32x2_to_e4m3x2(x[4 * quad], x[4 * quad + 1])
+                            | (f32x2_to_e4m3x2(x[4 * quad + 2], x[4 * quad + 3]) << Uint32(16))
+                        )
+                    st_global_b32x4(destination + Int64(first), *words)
+                elif cutlass.const_expr(job.cache_format == "swa"):
                     words = []
                     for quad in cutlass.range_constexpr(4):
                         word = f32x2_to_e4m3x2(scaled[4 * quad], scaled[4 * quad + 1]) | (
@@ -4750,19 +5174,21 @@ def _cache_kernels():
                         halves[0] | (halves[1] << Uint32(16)),
                         halves[2] | (halves[3] << Uint32(16)),
                     )
-                scale_t = tensor1d(scale_pool, Int64(2**62))
-                if (lane * 16) % job.group == 0:
-                    scale_t[scale_base + Int64(first // job.group)] = Uint8(scale_byte)
+                if cutlass.const_expr(job.cache_format != "swa_fp8"):
+                    scale_t = tensor1d(scale_pool, Int64(2**62))
+                    if (lane * 16) % job.group == 0:
+                        scale_t[scale_base + Int64(first // job.group)] = Uint8(scale_byte)
 
     # ----------------------------------------------------- K8: gather rows
 
     class GatherDequantKernel:
         """Gather packed rows by slot and decode them into BF16 (``gather_dequant_rows``)."""
 
-        def __init__(self, cache_format: str, head_dim: int):
+        def __init__(self, cache_format: str, head_dim: int, scale_exponent: int = 0):
             _format_geometry(cache_format, head_dim)
             self.cache_format = cache_format
             self.head_dim = head_dim
+            self.scale_exponent = scale_exponent
             self.threads = max(32, -(-(head_dim // 4) // 32) * 32)
 
         @cute.jit
@@ -4816,7 +5242,14 @@ def _cache_kernels():
             if first < self.head_dim:
                 result = cute.make_rmem_tensor((4,), Float32)
                 decode_channels(
-                    pool, slot * pool_stride, first, self.head_dim, self.cache_format, valid, result
+                    pool,
+                    slot * pool_stride,
+                    first,
+                    self.head_dim,
+                    self.cache_format,
+                    valid,
+                    result,
+                    self.scale_exponent,
                 )
                 store_bf16x4(output, index * Int64(self.head_dim) + Int64(first), result)
 
@@ -5335,9 +5768,15 @@ def _cache_kernels():
             grouped: bool,
             early_trigger: bool = False,
             q_fixup: bool = False,
+            swa_cache_format: str = "swa",
+            swa_aligned: bool = True,
         ):
             self.early_trigger = early_trigger
             self.q_fixup = q_fixup
+            _format_geometry(swa_cache_format, 512)
+            self.swa_cache_format = swa_cache_format
+            self.swa_scale_exponent = _swa_scale_exponent(swa_cache_format)
+            self.swa_aligned = swa_aligned
             self.fp8 = fp8
             self.rows_per_cta = rows_per_cta
             self.dedup = dedup
@@ -5579,7 +6018,16 @@ def _cache_kernels():
             kinds = cute.make_rmem_tensor((per_warp,), Int32)
             scales = cute.make_rmem_tensor((per_warp,), Int32)
             words = [cute.make_rmem_tensor((4,), Uint32) for _ in range(per_warp)]
-            load_rows_x16(kind, row_base, per_warp, kinds, scales, words)
+            load_rows_x16(
+                kind,
+                row_base,
+                per_warp,
+                kinds,
+                scales,
+                words,
+                self.swa_cache_format,
+                self.swa_aligned,
+            )
             quant_state = staging_quant(quant_scale, self.fp8)
             result = cute.make_rmem_tensor((16,), Float32)
             packed = cute.make_rmem_tensor((4,), Uint32)
@@ -5604,6 +6052,8 @@ def _cache_kernels():
                         element,
                         result,
                         packed,
+                        self.swa_cache_format,
+                        self.swa_scale_exponent,
                     )
 
         @cute.jit
@@ -6259,9 +6709,12 @@ def _cache_kernels():
         ROWS_PER_WARP = 4
         ROWS = THREADS // 32 * ROWS_PER_WARP
 
-        def __init__(self, fp8: bool):
-            _format_geometry("swa", 512)
+        def __init__(self, fp8: bool, swa_cache_format: str = "swa", swa_aligned: bool = True):
+            _format_geometry(swa_cache_format, 512)
             _format_geometry("main", 512)
+            self.swa_cache_format = swa_cache_format
+            self.swa_scale_exponent = _swa_scale_exponent(swa_cache_format)
+            self.swa_aligned = swa_aligned
             self.fp8 = fp8
 
         @cute.jit
@@ -6376,7 +6829,7 @@ def _cache_kernels():
             slot = Int64(-1)
             if request < request_count:
                 logical = row - Int64(offsets_t[request])
-                if cutlass.const_expr(cache_format == "swa"):
+                if cutlass.const_expr(cache_format in ("swa", "swa_fp8")):
                     logical = logical + Int64(tensor1d(starts, Int64(request_count))[request])
                 # Bank rows and their logical positions fit 32-bit division.
                 if (logical >= 0) & (logical < Int64(2**31 - 1)):
@@ -6496,7 +6949,7 @@ def _cache_kernels():
                             swa_page_stride,
                             swa_page_size,
                             request_count,
-                            "swa",
+                            self.swa_cache_format,
                         )
                         if slot >= 0:
                             kind = Int32(1)
@@ -6505,7 +6958,16 @@ def _cache_kernels():
             kinds = cute.make_rmem_tensor((self.ROWS_PER_WARP,), Int32)
             scales = cute.make_rmem_tensor((self.ROWS_PER_WARP,), Int32)
             words = [cute.make_rmem_tensor((4,), Uint32) for _ in range(self.ROWS_PER_WARP)]
-            load_rows_x16(kind, row_base, self.ROWS_PER_WARP, kinds, scales, words)
+            load_rows_x16(
+                kind,
+                row_base,
+                self.ROWS_PER_WARP,
+                kinds,
+                scales,
+                words,
+                self.swa_cache_format,
+                self.swa_aligned,
+            )
             quant_state = staging_quant(quant_scale, self.fp8)
             result = cute.make_rmem_tensor((16,), Float32)
             packed = cute.make_rmem_tensor((4,), Uint32)
@@ -6522,6 +6984,8 @@ def _cache_kernels():
                         element,
                         result,
                         packed,
+                        self.swa_cache_format,
+                        self.swa_scale_exponent,
                     )
 
     class SharedRowScaleKernel(SharedDecodeKernel):
@@ -6620,9 +7084,10 @@ def _cache_kernels():
                 tensor1d(selected, Int64(2**62))[row] = word
 
     class SharedScaleKernel(SharedDecodeKernel):
-        """Reduce the group-scale bytes of every marked SWA bank row, and the main rows'
-        byte that the group's compaction folded into ``selected[0]``, into the staging bitmap.
+        """Reduce marked SWA rows' ceilings and the main fold into the staging bitmap.
 
+        Ordinary SWA contributes byte 127 without a footer read; legacy SWA
+        reads its group scales. The main fold is held in ``selected[0]``.
         The marked rows are the ones ``SharedDecodeKernel`` decodes, resolved
         through the same ``_slot``, so the scale bounds exactly what staging
         writes while each row is read once. One thread per SWA bank row; marks
@@ -6631,7 +7096,10 @@ def _cache_kernels():
 
         THREADS = 256
 
-        def __init__(self):
+        def __init__(self, swa_cache_format: str = "swa"):
+            _format_geometry(swa_cache_format, _STAGE_HEAD_DIM)
+            self.swa_cache_format = swa_cache_format
+            self.swa_scale_exponent = _swa_scale_exponent(swa_cache_format)
             self.limits = (_SCALE_BYTE_LIMITS["swa"], _SCALE_BYTE_LIMITS["main"])
             self.indices = (_SCALE_SOURCE_SLOTS["swa"], _SCALE_SOURCE_SLOTS["main"])
 
@@ -6747,12 +7215,15 @@ def _cache_kernels():
                         swa_page_stride,
                         swa_page_size,
                         request_count,
-                        "swa",
+                        self.swa_cache_format,
                     )
                     if slot >= 0:
-                        largest[0] = largest_scale_byte(
-                            swa_pool, slot * swa_stride + 512, 4, self.limits[0]
-                        )
+                        if cutlass.const_expr(self.swa_cache_format == "swa_fp8"):
+                            largest[0] = Int32(127 + self.swa_scale_exponent)
+                        else:
+                            largest[0] = largest_scale_byte(
+                                swa_pool, slot * swa_stride + 512, 4, self.limits[0]
+                            )
             for source in cutlass.range_constexpr(2):
                 value = warp_max(largest[source])
                 if tid % 32 == 0:
@@ -6778,11 +7249,11 @@ def _cache_kernels():
         Blocks ``[0, q_blocks)`` raise Q's amax word, and each following block
         reduces 128 selected ``swa`` and then ``main`` columns of one query into
         that format's bitmap; ``StageScaleFinalizeKernel`` turns them into the
-        scale. Both persistent encodings store non-negative group scales in the
-        tail of each packed row, so the largest scale byte of the selected rows
-        bounds every magnitude staging can decode; reading only that tail costs 32
-        or 16 bytes per row. The reduction records which byte values occur rather
-        than their maximum, so blocks combine with ``atomic_or``. A BF16 with its
+        scale. Legacy SWA and MAIN store non-negative group scales in each row's
+        tail, which bounds its decoded magnitude and costs 16 or 32 bytes to read.
+        Ordinary SWA instead records byte 127 only for selected valid rows,
+        without reading payload or a footer. The bitmaps combine with ``atomic_or``.
+        A BF16 with its
         sign bit cleared orders as an integer, NaN above infinity above every
         finite magnitude, so the integer maximum of Q's sign-cleared halves,
         shifted into FP32 position, is exactly ``torch.linalg.vector_norm(q, inf)``.
@@ -6802,6 +7273,7 @@ def _cache_kernels():
             cached_main: bool = False,
             mapped: bool = False,
             pdl: bool = False,
+            swa_cache_format: str = "swa",
         ):
             self.has_swa = has_swa
             self.has_main = has_main
@@ -6810,14 +7282,15 @@ def _cache_kernels():
             self.cached_main = cached_main
             self.mapped = mapped
             self.pdl = pdl
+            self.swa_scale_exponent = _swa_scale_exponent(swa_cache_format)
             # Per format: scale tail offset, its 4-byte words and the exclusive byte limit.
             self.geometry = {}
-            for cache_format in ("swa", "main"):
+            for source, cache_format in (("swa", swa_cache_format), ("main", "main")):
                 _, data_bytes, scale_bytes = _format_geometry(cache_format, _STAGE_HEAD_DIM)
-                self.geometry[cache_format] = (
+                self.geometry[source] = (
                     data_bytes,
                     scale_bytes // 4,
-                    _SCALE_BYTE_LIMITS[cache_format],
+                    _SCALE_BYTE_LIMITS[source],
                 )
 
         @cute.jit
@@ -6930,9 +7403,13 @@ def _cache_kernels():
                         visible=Int64(tensor1d(visible, Int64(2**62))[query]),
                     )
                 if (slot >= 0) & (slot < capacity):
-                    largest = largest_scale_byte(
-                        pool, slot * pool_stride + scale_base, words, limit
-                    )
+                    if cutlass.const_expr(words == 0):
+                        # Ordinary SWA has no scale bytes; its ceiling is its storage scale.
+                        largest = Int32(127 + self.swa_scale_exponent)
+                    else:
+                        largest = largest_scale_byte(
+                            pool, slot * pool_stride + scale_base, words, limit
+                        )
             return largest
 
         @cute.kernel
@@ -7049,6 +7526,10 @@ def _cache_kernels():
                     # a redundant atomic, while most row blocks find their bit set.
                     if (bitmap_t[word] & bit) == 0:
                         cute.arch.atomic_or(bitmap_t.iterator + word, bit)
+
+    StageScalesKernel.kernel.set_name_prefix(
+        StageScalesKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+    )
 
     class StageScaleFinalizeKernel:
         """Turn the observed group-scale bitmaps into one power-of-two staging scale.
@@ -7168,7 +7649,7 @@ def _cache_kernels():
                 bitmap_t[tid] = Int32(0)
 
     class StageQueryKernel:
-        """Quantize generation Q with the staging scale (``static_quantize_e4m3_per_tensor``).
+        """Quantize BF16 Q with a live descale (``static_quantize_e4m3_per_tensor``).
 
         Each value is widened to FP32, multiplied by ``1 / scale`` and rounded with
         ``cvt.rn.satfinite``, byte for byte as the native op. A thread converts
@@ -7185,7 +7666,7 @@ def _cache_kernels():
             q: cute.Pointer,  # BF16 [chunks * 16], 16-byte aligned
             output: cute.Pointer,  # E4M3 [chunks * 16], 16-byte aligned
             scale: cute.Pointer,  # float32 [1]
-            chunks: Int32,
+            chunks: Int64,
             blocks: Int32,
             stream: cuda.CUstream,
         ):
@@ -7199,18 +7680,17 @@ def _cache_kernels():
             q: cute.Pointer,
             output: cute.Pointer,
             scale: cute.Pointer,
-            chunks: Int32,
+            chunks: Int64,
             blocks: Int32,
         ):
             tid, _, _ = cute.arch.thread_idx()
             block, _, _ = cute.arch.block_idx()
             factor = div_rn(Float32(1.0), Float32(tensor1d(scale, Int64(1))[0]))
-            step = blocks * Int32(self.THREADS)
+            step = Int64(blocks) * Int64(self.THREADS)
             words = [cute.make_rmem_tensor((8,), Uint32) for _ in range(self.UNROLL)]
             packed = cute.make_rmem_tensor((4,), Uint32)
-            for first in cutlass.range(
-                block * Int32(self.THREADS) + Int32(tid), chunks, step * self.UNROLL
-            ):
+            first = Int64(block) * Int64(self.THREADS) + Int64(tid)
+            while first < chunks:
                 for u in cutlass.range_constexpr(self.UNROLL):
                     chunk = first + u * step
                     if chunk < chunks:
@@ -7233,6 +7713,7 @@ def _cache_kernels():
                                 value = value | (f32x2_to_e4m3x2(low, high) << (16 * half))
                             packed[word] = value
                         store_u32x4(output, Int64(chunk) * 16, packed)
+                first = first + step * self.UNROLL
 
     class Namespace:
         pass
@@ -7275,11 +7756,17 @@ class QuantizeJobSpec:
     identity: bool = False  # row ``r`` writes destination ``r``; no slot array
     norm: bool = False
     rope_dim: int = 0
+    # swa_fp8 rows store E4M3(x / 2**scale_exponent) (``_swa_scale_exponent``).
+    scale_exponent: int = 0
 
     def __post_init__(self):
         group, data_bytes, scale_bytes = _format_geometry(self.cache_format, self.head_dim)
-        if self.mode not in ("row", "footer", "split"):
+        if self.mode not in ("row", "footer", "split") or (
+            self.cache_format == "swa_fp8" and self.mode != "row"
+        ):
             raise ValueError("Unsupported CSA2 scatter mode")
+        if self.scale_exponent and self.cache_format != "swa_fp8":
+            raise ValueError("Only swa_fp8 rows take a storage scale")
         if self.rope_dim < 0 or self.rope_dim > self.head_dim or self.rope_dim % 4:
             raise ValueError("CSA2 RoPE width must be a multiple of four channels")
         object.__setattr__(self, "group", group)
@@ -7287,6 +7774,27 @@ class QuantizeJobSpec:
         object.__setattr__(self, "data_bytes", data_bytes)
         object.__setattr__(self, "scale_bytes", scale_bytes)
         object.__setattr__(self, "threads", max(32, -(-(self.head_dim // 4) // 32) * 32))
+
+
+@functools.cache
+def _job_spec(
+    cache_format: str,
+    head_dim: int,
+    mode: str,
+    identity: bool = False,
+    norm: bool = False,
+    rope_dim: int = 0,
+    scale_exponent: int = 0,
+) -> QuantizeJobSpec:
+    """Interned job specs: they are immutable, and building one validates its geometry."""
+    return QuantizeJobSpec(cache_format, head_dim, mode, identity, norm, rope_dim, scale_exponent)
+
+
+def _swa_scale_exponent(cache_format: str) -> int:
+    """Storage-scale exponent ``e`` of ``cache_format`` rows: swa_fp8 rows hold E4M3(x / 2**e)."""
+    from .params import swa_scale_exponent
+
+    return swa_scale_exponent(cache_format)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -7330,6 +7838,8 @@ def _fusion_args(values: torch.Tensor, norm, rope):
     rows, head_dim = values.shape
     weight, eps = (None, 0.0) if norm is None else norm
     positions, cos_sin, rope_dim = (None, None, 0) if rope is None else rope
+    transforms = (tensor for tensor in (weight, positions, cos_sin) if tensor is not None)
+    _check_cuda_devices(values, *transforms)
     if weight is not None:
         _check(weight.dtype == torch.bfloat16 and weight.numel() == head_dim, "norm weight")
         weight = weight.contiguous()
@@ -7361,6 +7871,7 @@ def row_job(
     ``norm=(weight, eps)`` normalizes and ``rope=(positions, cos_sin, rope_dim)``
     rotates the rows inside the launch. ``None`` when there are no rows.
     """
+    _check_cuda_devices(pool, slots, values)
     rows, head_dim = values.shape
     _, data_bytes, scale_bytes = _format_geometry(cache_format, head_dim)
     if rows == 0:
@@ -7373,7 +7884,14 @@ def row_job(
         values, norm, rope
     )
     return QuantizeJob(
-        QuantizeJobSpec(cache_format, head_dim, "row", norm=has_norm, rope_dim=rope_dim),
+        _job_spec(
+            cache_format,
+            head_dim,
+            "row",
+            norm=has_norm,
+            rope_dim=rope_dim,
+            scale_exponent=_swa_scale_exponent(cache_format),
+        ),
         (
             _ptr(pool, align=1),
             _ptr(pool, align=1),
@@ -7405,6 +7923,7 @@ def footer_job(
     rope=None,
 ) -> QuantizeJob | None:
     """Job publishing BF16 128D index rows into native page-footer pages (optionally norm + RoPE)."""
+    _check_cuda_devices(pages, slots, values)
     rows, head_dim = values.shape
     _, data_bytes, scale_bytes = _format_geometry("index", head_dim)
     if rows == 0:
@@ -7418,7 +7937,7 @@ def footer_job(
         values, norm, rope
     )
     return QuantizeJob(
-        QuantizeJobSpec("index", head_dim, "footer", norm=has_norm, rope_dim=rope_dim),
+        _job_spec("index", head_dim, "footer", norm=has_norm, rope_dim=rope_dim),
         (
             _ptr(flat, align=1),
             _ptr(flat, align=1),
@@ -7443,6 +7962,7 @@ def footer_job(
 
 def split_job(values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor) -> QuantizeJob | None:
     """Job quantizing ``values[rows, 128]`` into separate ``data[rows, 64]`` and ``scales[rows, 4]`` bytes."""
+    _check_cuda_devices(values, data, scales)
     rows, head_dim = values.shape
     _, data_bytes, scale_bytes = _format_geometry("index", head_dim)
     if rows == 0:
@@ -7462,7 +7982,7 @@ def split_job(values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor) ->
     # slot array, so the slot / norm / rope pointers are unread placeholders.
     values_ptr = _ptr(values, align=2)
     return QuantizeJob(
-        QuantizeJobSpec("index", head_dim, "split", identity=True),
+        _job_spec("index", head_dim, "split", identity=True),
         (
             _ptr(data, align=1),
             _ptr(scales, align=1),
@@ -7485,13 +8005,17 @@ def split_job(values: torch.Tensor, data: torch.Tensor, scales: torch.Tensor) ->
     )
 
 
-def quantize_scatter_jobs(jobs) -> None:
-    """Run up to four quantize jobs (``None`` entries skipped) as one launch."""
+def quantize_scatter_jobs(jobs, *, release_after_wait: bool = False) -> None:
+    """Run up to four quantize jobs (``None`` entries skipped) as one launch; with
+    ``release_after_wait`` (under PDL) the next kernel may launch right after its wait."""
     jobs = [job for job in jobs if job is not None]
     if not jobs:
         return
     device = jobs[0].device
-    _check(all(job.device == device for job in jobs), "quantize jobs must share a device")
+    _check(
+        device.type == "cuda" and all(job.device == device for job in jobs),
+        "quantize jobs must share a CUDA device",
+    )
     ns = _cache_kernels()
     args = []
     for slot in range(_MAX_QUANTIZE_JOBS):
@@ -7509,14 +8033,15 @@ def quantize_scatter_jobs(jobs) -> None:
             job.eps,
         ]
     pdl = _pdl()
+    release = pdl and release_after_wait
     vec = (
         all(job.vec_ok for job in jobs)
         and sum(job.rows * job.spec.head_dim for job in jobs) >= _QUANTIZE_VEC_MIN_ELEMENTS
     )
     kernel = ns.QuantizeScatterVecKernel if vec else ns.QuantizeScatterKernel
     _launch(
-        ("quantize", vec, tuple(job.spec for job in jobs), pdl, device.index),
-        lambda: kernel([job.spec for job in jobs], pdl),
+        ("quantize", vec, tuple(job.spec for job in jobs), pdl, release, device.index),
+        lambda: kernel([job.spec for job in jobs], pdl, release),
         *args,
         _stream(device),
     )
@@ -7555,9 +8080,10 @@ def gather_dequant_rows(
     else:
         columns, row_stride, col_stride = slots.shape[1], slots.stride(0), slots.stride(1)
     ns = _cache_kernels()
+    exponent = _swa_scale_exponent(cache_format)
     _launch(
-        ("gather", cache_format, head_dim, pool.device.index),
-        lambda: ns.GatherDequantKernel(cache_format, head_dim),
+        ("gather", cache_format, head_dim, exponent, pool.device.index),
+        lambda: ns.GatherDequantKernel(cache_format, head_dim, exponent),
         _ptr(pool, align=1),
         _ptr(slots, align=8),
         _ptr(output, align=8),
@@ -7574,6 +8100,7 @@ def gather_dequant_rows(
 
 def scatter_packed_rows(pool: torch.Tensor, slots: torch.Tensor, rows: torch.Tensor) -> None:
     """Copy packed byte rows into ``pool[slot, :]``; padding slots never write."""
+    _check_cuda_devices(pool, slots, rows)
     if rows.shape[0] == 0:
         return
     _check(
@@ -7610,6 +8137,7 @@ def scatter_packed_index_rows(
     scale_bytes: int,
 ) -> None:
     """Scatter packed ``[n, data + scale]`` index rows into flat page-footer pages."""
+    _check_cuda_devices(flat, slots, rows)
     if rows.shape[0] == 0:
         return
     _check(rows.stride(1) == 1 and rows.shape[1] == data_bytes + scale_bytes, "packed index rows")
@@ -7692,13 +8220,22 @@ def _mapping_args(main_mapping, main_slots, main_logical, count: int, device):
     ``(page_table, page_size, max_positions, requests, visible)``; otherwise
     ``main_slots`` already hold physical rows.
     """
+    from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
+
     identity = _constant_zeros(device, (1, 1), torch.int32)
     if main_mapping is None:
         _check(main_slots is not None, "CSA2 staging requires physical main slots or a mapping")
         slots = main_slots if main_slots.dtype == torch.int64 else main_slots.long()
         logical = main_logical if main_logical is not None else slots
         table_args = (_ptr(identity), 1, 1, 1, 1, 2**62)
-        zeros = _constant_zeros(device, (count,), torch.int64)
+        # Pooled rather than a constant per shape: the row count changes from step to step.
+        zeros = get_memory_buffers().get_buffer(
+            [count],
+            torch.int64,
+            buffer_name="csa2_unmapped_rows",
+            reserve_buffer=torch.cuda.is_current_stream_capturing(),
+        )
+        zeros.zero_()
         return (
             True,
             logical,
@@ -7763,11 +8300,11 @@ def derive_stage_kv_scales(
     """Fill ``dequant``/``quant`` with a range-aware power-of-two staging KV scale.
 
     ``sources`` holds the ``(pool, slots, cache_format)`` triples whose rows the
-    staging pass will decode. Staging expands the persistent per-group scales back
-    to real magnitudes, so a unit per-tensor scale saturates every channel above
-    448; the bound here is read from those same group-scale bytes, which makes it
-    track the forward's actual range instead of a calibrated constant. ``bitmap``
-    is a 17-word int32 scratch holding one presence bitmap per format and Q's
+    staging pass will decode. Legacy SWA and MAIN bounds come from their
+    persistent group-scale bytes. Selected valid ordinary SWA rows instead
+    contribute a unit ceiling, without reading payload or a footer. The combined
+    bound tracks the live selections instead of a calibrated constant. ``bitmap``
+    is a 17-word int32 scratch holding one presence bitmap per source and Q's
     amax bits, zeroed unless a caller filled the bitmaps beforehand; the finalize
     kernel clears it again once read. Both outputs are written in place on the
     device, so CUDA Graph replay observes the live value. When ``main_mapping``
@@ -7796,6 +8333,7 @@ def derive_stage_kv_scales(
     stream waits for ``q_ready`` (the event of Q's producer) only before that finalize,
     so the row reduction does not wait for Q.
     """
+
     _check(minimum <= maximum, "CSA2 staging scale bounds must not be inverted")
     _check(
         q_word is None
@@ -7849,17 +8387,23 @@ def derive_stage_kv_scales(
     )
     mapping_args = unmapped_args
     mapped = False
+    swa_cache_format = "swa"
     for pool, slots, cache_format in sources:
+        _check(cache_format in ("swa", "swa_fp8", "main"), "CSA2 staging scale source format")
+        if cache_format != "main":
+            swa_cache_format = cache_format
         if reuse_main and cache_format == "main":
             continue
         _, data_bytes, scale_bytes = _format_geometry(cache_format, _STAGE_HEAD_DIM)
         _check(
             pool.ndim == 2
+            and pool.dtype == torch.uint8
             and pool.shape[1] == data_bytes + scale_bytes
             and pool.stride(1) == 1
-            and pool.data_ptr() % 4 == 0
-            and pool.stride(0) % 4 == 0,
-            "CSA2 staging scale sources must be 4-byte aligned packed rows with unit column stride",
+            and (
+                cache_format == "swa_fp8" or (pool.data_ptr() % 4 == 0 and pool.stride(0) % 4 == 0)
+            ),
+            "CSA2 staging scale sources need packed rows with aligned scale bytes",
         )
         rows = int(slots.shape[0])
         width = int(slots.shape[1]) if slots.ndim > 1 else 0
@@ -7870,7 +8414,7 @@ def derive_stage_kv_scales(
             mapped = True
             mapping_args = (_ptr(requests, align=8), _ptr(visible, align=8), *table_args)
         column_blocks = -(-width // threads)
-        args[cache_format] = (
+        args["main" if cache_format == "main" else "swa"] = (
             _ptr(pool, align=1),
             _ptr(slots, align=8 if slots.dtype == torch.int64 else 4),
             rows * column_blocks,
@@ -7900,9 +8444,26 @@ def derive_stage_kv_scales(
     if (q_blocks if row_q else 0) + swa_geometry[0] + main_geometry[0]:
         q_cached = cached and not (has_swa or has_main)
         _launch(
-            ("stage_scales", has_swa, has_main, mapped, row_q, q_cached, pdl, device.index),
+            (
+                "stage_scales",
+                has_swa,
+                has_main,
+                mapped,
+                row_q,
+                q_cached,
+                pdl,
+                swa_cache_format,
+                _swa_scale_exponent(swa_cache_format),
+                device.index,
+            ),
             lambda: ns.StageScalesKernel(
-                has_swa, has_main, row_q, q_cached, mapped=mapped, pdl=pdl
+                has_swa,
+                has_main,
+                row_q,
+                q_cached,
+                mapped=mapped,
+                pdl=pdl,
+                swa_cache_format=swa_cache_format,
             ),
             _ptr(words, align=16),
             swa_pool,
@@ -7922,8 +8483,21 @@ def derive_stage_kv_scales(
     if gate:
         pool, slots, *geometry = (*placeholder, 0, 1, 0, 0, 0, 0, 0)
         _launch(
-            ("stage_scales", False, False, False, True, cached, pdl, device.index),
-            lambda: ns.StageScalesKernel(False, False, True, cached, pdl=pdl),
+            (
+                "stage_scales",
+                False,
+                False,
+                False,
+                True,
+                cached,
+                pdl,
+                swa_cache_format,
+                _swa_scale_exponent(swa_cache_format),
+                device.index,
+            ),
+            lambda: ns.StageScalesKernel(
+                False, False, True, cached, pdl=pdl, swa_cache_format=swa_cache_format
+            ),
             _ptr(words, align=16),
             pool,
             slots,
@@ -7993,6 +8567,7 @@ def stage_selected_rows(
     metadata,
     scratch,
     *,
+    swa_cache_format: Literal["swa", "swa_fp8"] = "swa",
     compact=True,
     main_logical=None,
     main_mapping=None,
@@ -8003,7 +8578,7 @@ def stage_selected_rows(
     dedup=False,
     bank_extra=0,
     q_fixup=None,
-):
+) -> None:
     """Compact selections (once per staging group) and decode them into the staging pools.
 
     Main selections are either physical ``main_slots`` or ``main_logical``
@@ -8020,6 +8595,15 @@ def stage_selected_rows(
     ``q_fixup = (unit-scale E4M3 Q, scale)``: the staging launch also runs
     ``rescale_fp8_query`` of that Q.
     """
+    _check(swa_cache_format in ("swa", "swa_fp8"), "CSA2 SWA cache format")
+    _, data_bytes, scale_bytes = _format_geometry(swa_cache_format, _STAGE_HEAD_DIM)
+    _check(
+        swa_pool.ndim == 2
+        and swa_pool.dtype == torch.uint8
+        and swa_pool.shape[1] == data_bytes + scale_bytes
+        and swa_pool.stride(1) == 1,
+        "CSA2 SWA pool must match its persistent format",
+    )
     count = metadata.num_tokens
     capacity = metadata.num_sparse_topk
     fp8 = metadata.swa_pool.dtype == torch.float8_e4m3fn
@@ -8051,7 +8635,142 @@ def stage_selected_rows(
     bmm2 = metadata.mla_bmm2_scale if fp8 else placeholder
     logical_int64 = logical.dtype == torch.int64
     table_ptr, table_rows, table_cols, table_stride, page_size, max_positions = table_args
+
+    from .sm103_support import sm103_indexer_supported
+
+    token = (id(scratch), scratch.get("serial"))
+    reuse = has_main and not compact and metadata.__dict__.get("_csa2_staged_group") == token
+    page_size_int = int(page_size)
+    page_size_pow2 = 0 < page_size_int < (1 << 30) and (page_size_int & (page_size_int - 1)) == 0
+    count_i = int(count)
+    cap_i = int(capacity)
+    # Only check properties not already guaranteed by upstream callers so eager decode
+    # stays low-overhead (C++ op TORCH_CHECKs remain as backstop):
+    # - metadata.stage_selected guarantees pool/slot device, rank, width, and FP32 scalar scales;
+    # - _page_mapping_args guarantees int32 2D table on device and contiguous int64 requests/visible;
+    # - _mapping_args guarantees main_slots rows and logical shape;
+    # - metadata._allocate & _stage_scratch guarantee staging/scratch buffer dtypes, devices, and extents.
+    sm103_stage_ok = (
+        fp8
+        and has_main
+        and dedup
+        and not premapped
+        and swa_cache_format == "swa"
+        and swa_pool.shape[1] >= 528
+        and swa_pool.is_cuda
+        and sm103_indexer_supported(device)
+        and count_i > 0
+        and 0 <= swa_width <= 128
+        and cap_i >= 128
+        and 0 < main_width <= 512
+        and swa_pool.element_size() == 1
+        and main_pool.element_size() == 1
+        and int(swa_pool.shape[0]) < (1 << 30)
+        and int(main_pool.shape[0]) < (1 << 30)
+        and page_size_pow2
+        and swa_slots.stride(1) == 1
+        and logical.dtype == torch.int32
+        and logical.stride(1) == 1
+        and main_mapping is not None
+        and main_mapping[0].stride(1) == 1
+        and metadata.swa_pool.data_ptr() % 32 == 0
+        and metadata.extra_pool.data_ptr() % 32 == 0
+        and swa_pool.data_ptr() % 16 == 0
+        and swa_pool.stride(0) % 16 == 0
+        and main_pool.data_ptr() % 16 == 0
+        and main_pool.stride(0) % 16 == 0
+    )
+    if sm103_stage_ok:
+        need_compact = (
+            compact or (not reuse) or scratch.get("_csa2_stage_format") != ("sm103", token)
+        )
+        staged = metadata._csa2_staged_scales
+        slot = metadata.__dict__.get("_csa2_staged_slot", 0)
+        use_pdl = _pdl()
+        fixup_q = fixup_scale = None
+        if q_fixup is not None:
+            fixup_q, fixup_scale = q_fixup
+            _check(
+                fixup_q.dtype == torch.float8_e4m3fn
+                and fixup_q.is_contiguous()
+                and fixup_q.numel() % 16 == 0
+                and fixup_q.data_ptr() % 16 == 0
+                and fixup_q.device == device
+                and fixup_scale.dtype == torch.float32
+                and fixup_scale.is_contiguous()
+                and fixup_scale.numel() >= 1
+                and fixup_scale.device == device,
+                "CSA2 staged Q rescale needs a contiguous 16-byte aligned E4M3 Q and an FP32 scale",
+            )
+        if need_compact:
+            # Mark scratch as SM103-encoded and invalidate prior staging identity before
+            # mutating compact buffers so neither a failed dequant nor a subsequent
+            # fallback layer with compact=False can misread SM103-encoded scratch.
+            metadata._csa2_staged_group = None
+            scratch["_csa2_stage_format"] = ("sm103", token)
+            torch.ops.trtllm.csa2_stage_compact_dedup_sm103(
+                swa_slots,
+                logical,
+                requests,
+                visible,
+                main_mapping[0],
+                tags,
+                row_slots,
+                scratch["own_blocks"],
+                metadata.prepared_lens,
+                metadata.prepared_indices,
+                count_i,
+                int(swa_width),
+                int(main_width),
+                cap_i,
+                int(swa_pool.shape[0]),
+                int(main_pool.shape[0]),
+                page_size_int,
+                int(max_positions),
+                int(bank_extra),
+                bool(use_pdl),
+            )
+        torch.ops.trtllm.csa2_stage_dequant_sm103(
+            swa_pool,
+            main_pool,
+            swa_slots,
+            row_slots,
+            tags,
+            scratch["own_blocks"],
+            metadata.swa_pool,
+            metadata.extra_pool,
+            metadata.prepared_counter,
+            quant,
+            staged,
+            q_dequant,
+            dequant,
+            bmm1,
+            bmm2,
+            int(count),
+            int(swa_width),
+            int(capacity),
+            int(slot),
+            float(softmax_scale),
+            not need_compact,
+            early_trigger=False,  # CUDA triggers the dependent when all CTAs exit.
+            pdl_wait=use_pdl,
+            q_fixup_target=fixup_q,
+            q_fixup_scale=fixup_scale,
+        )
+        metadata._csa2_staged_slot = 1 - slot
+        metadata._csa2_staged_group = token
+        return
+
+    stage_format = scratch.get("_csa2_stage_format")
+    if isinstance(stage_format, tuple) and stage_format[0] == "sm103":
+        # An earlier layer wrote SM103-encoded tags/row_slots and skipped counts/refs;
+        # force fallback compaction so StageDequantKernel never reads SM103 scratch.
+        compact = True
     if compact:
+        # Clear any prior SM103 format marker and staged-group reuse identity before
+        # mutating compact buffers so a failed compact/dedup cannot leave stale state.
+        scratch.pop("_csa2_stage_format", None)
+        metadata._csa2_staged_group = None
         _launch(
             ("stage_compact", fp8, has_main, premapped, device.index),
             lambda: ns.StageCompactKernel(fp8, has_main, premapped),
@@ -8102,13 +8821,13 @@ def stage_selected_rows(
                 int(slot_cs),
                 _stream(device),
             )
+        scratch["_csa2_stage_format"] = ("fallback", token)
     extra_rows = int(metadata.extra_pool.shape[1])
+    swa_aligned = swa_pool.data_ptr() % 16 == 0 and swa_pool.stride(0) % 16 == 0
     _check(
-        swa_pool.data_ptr() % 16 == 0
-        and swa_pool.stride(0) % 16 == 0
-        and main_pool.data_ptr() % 8 == 0
-        and main_pool.stride(0) % 8 == 0,
-        "CSA2 staging needs 16-byte aligned SWA rows and 8-byte aligned main rows",
+        (swa_aligned or swa_cache_format == "swa_fp8")
+        and (not has_main or (main_pool.data_ptr() % 8 == 0 and main_pool.stride(0) % 8 == 0)),
+        "CSA2 staging needs aligned scaled SWA rows and 8-byte aligned main rows",
     )
     # A warp stages rows_per_cta / 4 rows. Batch eight rows per warp only when the grid
     # still covers every SM several times over; small decode batches keep one row per warp
@@ -8119,7 +8838,7 @@ def stage_selected_rows(
     # The layers of a staging group stage the same main rows. While this tile's pools
     # still hold the rows an earlier layer of the group staged in this forward, only
     # the first 128 rows, which hold every SWA row, are staged again.
-    token = (id(scratch), scratch.get("serial"))
+    token = (id(scratch), scratch.get("serial"), swa_cache_format)
     reuse = has_main and not compact and metadata.__dict__.get("_csa2_staged_group") == token
     metadata._csa2_staged_group = token
     staged, slot = placeholder, 0
@@ -8152,8 +8871,31 @@ def stage_selected_rows(
             fixup_q.numel() // 16,
         )
     _launch(
-        ("stage_dequant", fp8, rows_per_cta, dedup, reuse, grouped, early, fixup, device.index),
-        lambda: ns.StageDequantKernel(fp8, rows_per_cta, dedup, reuse, grouped, early, fixup),
+        (
+            "stage_dequant",
+            swa_cache_format,
+            _swa_scale_exponent(swa_cache_format),
+            swa_aligned,
+            fp8,
+            rows_per_cta,
+            dedup,
+            reuse,
+            grouped,
+            early,
+            fixup,
+            device.index,
+        ),
+        lambda: ns.StageDequantKernel(
+            fp8,
+            rows_per_cta,
+            dedup,
+            reuse,
+            grouped,
+            early_trigger=early,
+            q_fixup=fixup,
+            swa_cache_format=swa_cache_format,
+            swa_aligned=swa_aligned,
+        ),
         _ptr(swa_pool, align=1),
         _ptr(main_pool, align=1),
         _ptr(swa_slots, align=8),
@@ -8203,6 +8945,7 @@ def stage_shared_rows(
     metadata,
     plan,
     *,
+    swa_cache_format: Literal["swa", "swa_fp8"] = "swa",
     main_mapping=None,
     kv_scale_orig_quant=None,
     kv_scale_quant_orig=None,
@@ -8211,7 +8954,9 @@ def stage_shared_rows(
     scale=None,
     compact=True,
     parity=0,
-):
+    reuse_main=False,
+    use_sm103_worklist=False,
+) -> None:
     """Decode selected logical rows once into a shared native KV bank.
 
     ``plan`` supplies per-request logical domains/page tables and per-query
@@ -8228,7 +8973,24 @@ def stage_shared_rows(
     are still to be derived: the marked SWA rows and the selected main rows the
     compaction folded, then Q's amax when they need more than ``minimum``, are reduced before
     decode into ``metadata``'s staging-scale buffers.
+
+    When ``use_sm103_worklist`` is True and the SM103 FP8 worklist kernels are eligible,
+    compaction populates ``metadata._csa2_wl_{rows,slots,meta}``, sets
+    ``metadata._csa2_shared_format`` to ``_SM103_SHARED_FORMAT`` (or ``"fallback"`` on the
+    CuTe path), and—when ``reuse_main`` is True—keeps previously marked MAIN bank rows from
+    an earlier index-source group of the same KV owner instead of clearing them. Premapped
+    ``main_slots`` must match ``plan.main_pages`` (same contract as ``SharedDecodeKernel``),
+    since worklist overflow rescans active MAIN rows through ``plan.main_pages``.
     """
+    _check(swa_cache_format in ("swa", "swa_fp8"), "CSA2 SWA cache format")
+    _, data_bytes, scale_bytes = _format_geometry(swa_cache_format, _STAGE_HEAD_DIM)
+    _check(
+        swa_pool.ndim == 2
+        and swa_pool.dtype == torch.uint8
+        and swa_pool.shape[1] == data_bytes + scale_bytes
+        and swa_pool.stride(1) == 1,
+        "CSA2 SWA pool must match its persistent format",
+    )
     count = metadata.num_tokens
     capacity = metadata.num_sparse_topk
     bank = metadata.shared_pool
@@ -8258,16 +9020,14 @@ def stage_shared_rows(
     has_main = main_slots is not None or main_logical is not None
     if not has_main:
         main_pool = swa_pool
-    ns = _cache_kernels()
     placeholder = metadata.prepared_counter
     q_dequant = q_scale_quant_orig if fp8 else placeholder
     quant = kv_scale_orig_quant if fp8 else placeholder
+    swa_aligned = swa_pool.data_ptr() % 16 == 0 and swa_pool.stride(0) % 16 == 0
     _check(
-        swa_pool.data_ptr() % 16 == 0
-        and swa_pool.stride(0) % 16 == 0
-        and main_pool.data_ptr() % 8 == 0
-        and main_pool.stride(0) % 8 == 0,
-        "CSA2 shared staging needs 16-byte aligned SWA rows and 8-byte aligned main rows",
+        (swa_aligned or swa_cache_format == "swa_fp8")
+        and (not has_main or (main_pool.data_ptr() % 8 == 0 and main_pool.stride(0) % 8 == 0)),
+        "CSA2 shared staging needs aligned scaled SWA rows and 8-byte aligned main rows",
     )
     for pages in (plan.swa_pages, plan.main_pages):
         if pages is not None:
@@ -8287,6 +9047,107 @@ def stage_shared_rows(
             int(pages.stride(0)) if pages.shape[0] > 1 else int(pages.shape[1]),
         )
 
+    prev_format = getattr(metadata, "_csa2_shared_format", None)
+    use_sm103 = use_sm103_worklist and has_main and (compact or prev_format == _SM103_SHARED_FORMAT)
+    use_sm103 = use_sm103 and can_use_sm103_shared_stage(
+        bank, swa_pool, main_pool, plan, metadata, count, swa_cache_format
+    )
+    decode_sm103, p, m, main_base = None, plan, metadata, int(1 + plan.swa_rows)
+    if use_sm103 and not _wl_ready(m, device, need_wl := _shared_worklist_cap(p.main_rows, count)):
+        if not compact:
+            use_sm103 = False
+        else:
+            m._csa2_wl_rows = torch.empty(need_wl, dtype=torch.int32, device=device)
+            m._csa2_wl_slots = torch.empty(need_wl, dtype=torch.int32, device=device)
+            m._csa2_wl_meta = torch.zeros(4, dtype=torch.int32, device=device)
+            reuse_main = False
+    if use_sm103:
+        reuse_main = reuse_main and (not compact or prev_format == _SM103_SHARED_FORMAT)
+        m._csa2_shared_format = None
+        if compact:
+            swa_slots = swa_slots if swa_slots.dtype == torch.int64 else swa_slots.long()
+            if main_mapping is None:
+                _check(main_slots is not None, "Shared MAIN staging requires slots or a page table")
+                premapped, ps, mp = True, 1, 2**62
+                slots = main_slots if main_slots.dtype == torch.int64 else main_slots.long()
+                logical = main_logical if main_logical is not None else slots
+                tbl, vis_arg = swa_pages, p.query_requests
+            else:
+                premapped = False
+                tbl, ps, mp, _, vis = main_mapping
+                if tbl.dtype != torch.int32 or (tbl.shape[1] > 1 and tbl.stride(1) != 1):
+                    tbl = tbl.to(torch.int32).contiguous()
+                vis_arg, logical, slots = _as_int64(vis).contiguous(), main_logical, swa_slots
+            cmp_ro = [
+                main_pool,
+                swa_slots,
+                logical,
+                slots,
+                p.query_positions,
+                tbl,
+                p.query_requests,
+                p.swa_first,
+                p.swa_floors,
+                p.swa_offsets,
+                p.main_offsets,
+                vis_arg,
+            ]
+            cmp_dims = [
+                int(bank.shape[0]),
+                main_base,
+                int(swa_pool.shape[0]),
+                int(ps),
+                int(mp),
+                int(p.num_requests),
+                int(capacity),
+                int(p.window),
+            ]
+            cmp_outs = (p.swa_starts, selected, m.prepared_indices, m.prepared_lens)
+            cmp_wl = (m._csa2_wl_rows, m._csa2_wl_slots, m._csa2_wl_meta)
+            torch.ops.trtllm.csa2_shared_compact_worklist_sm103(
+                cmp_ro, *cmp_outs, *cmp_wl, cmp_dims, bool(reuse_main), premapped
+            )
+
+        def decode_sm103() -> None:
+            dec_ro = [
+                swa_pool,
+                main_pool,
+                swa_pages,
+                main_pages,
+                p.swa_starts,
+                p.swa_offsets,
+                p.main_offsets,
+                selected,
+                m._csa2_wl_rows,
+                m._csa2_wl_slots,
+                quant,
+                q_dequant,
+                kv_scale_quant_orig,
+            ]
+            dec_dims = [
+                main_base,
+                int(p.swa_page_size),
+                int(p.main_page_size),
+                int(p.num_requests),
+                int((not compact) or reuse_main),
+                int(parity),
+            ]
+            dec_outs = (m._csa2_wl_meta, bank, m.mla_bmm1_scale, m.mla_bmm2_scale)
+            dec_tail = (
+                m.prepared_counter,
+                m._csa2_shared_main_scales,
+                dec_dims,
+                float(softmax_scale),
+            )
+            torch.ops.trtllm.csa2_shared_decode_worklist_sm103(dec_ro, *dec_outs, *dec_tail)
+            m._csa2_shared_format = _SM103_SHARED_FORMAT
+
+        if scale is None:
+            decode_sm103()
+            return
+    else:
+        metadata._csa2_shared_format = "fallback"
+    ns = _cache_kernels()
     row_args = (
         _ptr(swa_pool, align=1),
         _ptr(main_pool, align=1),
@@ -8310,7 +9171,7 @@ def stage_shared_rows(
         int(plan.main_page_size),
         int(plan.num_requests),
     )
-    if compact:
+    if compact and not use_sm103:
         if not has_main:
             main_slots = swa_slots[:, :0]
             main_logical = None
@@ -8395,8 +9256,8 @@ def stage_shared_rows(
         q, q_shared, minimum, maximum = scale
         bitmap = metadata._csa2_stage_scale_bitmap
         _launch(
-            ("shared_scale", device.index),
-            ns.SharedScaleKernel,
+            ("shared_scale", swa_cache_format, _swa_scale_exponent(swa_cache_format), device.index),
+            lambda: ns.SharedScaleKernel(swa_cache_format),
             *row_args,
             _ptr(bitmap),
             *geometry_args,
@@ -8412,9 +9273,19 @@ def stage_shared_rows(
             minimum=minimum,
             maximum=maximum,
         )
+    if decode_sm103 is not None:
+        decode_sm103()
+        return
     _launch(
-        ("shared_decode", fp8, device.index),
-        lambda: ns.SharedDecodeKernel(fp8),
+        (
+            "shared_decode",
+            swa_cache_format,
+            _swa_scale_exponent(swa_cache_format),
+            swa_aligned,
+            fp8,
+            device.index,
+        ),
+        lambda: ns.SharedDecodeKernel(fp8, swa_cache_format, swa_aligned),
         *row_args,
         _ptr(bank, align=8),
         _ptr(quant),
@@ -8690,9 +9561,12 @@ def supports_packed_attention(
     sink,
     scale,
     *,
+    swa_cache_format: Literal["swa", "swa_fp8"] = "swa",
     position_ids=None,
     rotary_cos_sin=None,
-):
+) -> bool:
+    if swa_cache_format not in ("swa", "swa_fp8"):
+        return False
     if not isinstance(q, torch.Tensor) or not q.is_cuda or q.ndim != 3:
         return False
     no_main = main_pool is None and main_indices is None
@@ -8731,7 +9605,7 @@ def supports_packed_attention(
             p.dtype == torch.uint8 and p.ndim == 2 and p.shape[0] > 0 and p.stride(1) == 1
             for p in pools
         )
-        and swa_pool.shape[1] == 528
+        and swa_pool.shape[1] == (512 if swa_cache_format == "swa_fp8" else 528)
         and (no_main or main_pool.shape[1] == 288)
         and all(
             i.dtype in (torch.int32, torch.int64)
@@ -8770,6 +9644,10 @@ def _packed_attention_kernel_type():
     from cutlass.cute.nvgpu import warp
 
     class PackedAttention:
+        def __init__(self, swa_cache_format: str = "swa") -> None:
+            self.swa_cache_format = swa_cache_format
+            self.swa_scale_exponent = _swa_scale_exponent(swa_cache_format)
+
         @cute.jit
         def __call__(
             self,
@@ -8863,10 +9741,12 @@ def _packed_attention_kernel_type():
                     if column < si.shape[1]:
                         slot = cutlass.Int64(si[row, column])
                         if (slot >= 0) & (slot < swa.shape[0]):
-                            exponent = cutlass.Int32(swa[slot, 512 + d // 32]) - 127
-                            value = cutlass.Float32(swa_fp8[slot, d]) * cute.exp2(
-                                cutlass.Float32(exponent)
-                            )
+                            value = cutlass.Float32(swa_fp8[slot, d])
+                            if cutlass.const_expr(self.swa_cache_format == "swa"):
+                                exponent = cutlass.Int32(swa[slot, 512 + d // 32]) - 127
+                                value = value * cute.exp2(cutlass.Float32(exponent))
+                            elif cutlass.const_expr(self.swa_scale_exponent != 0):
+                                value = value * cutlass.Float32(2.0**self.swa_scale_exponent)
                     elif column < si.shape[1] + mi.shape[1]:
                         slot = cutlass.Int64(mi[row, column - si.shape[1]])
                         if (slot >= 0) & (slot < main.shape[0]):
@@ -8999,11 +9879,12 @@ def packed_sparse_attention(
     sink,
     scale,
     *,
+    swa_cache_format: Literal["swa", "swa_fp8"] = "swa",
     output=None,
     workspace=None,
     position_ids=None,
     rotary_cos_sin=None,
-):
+) -> torch.Tensor:
     """Run direct packed attention; invalid indices have zero probability.
 
     Optional CUDA positions[Q] and FP32 cosine/sine[max_position,2,32]
@@ -9018,6 +9899,7 @@ def packed_sparse_attention(
         main_indices,
         sink,
         scale,
+        swa_cache_format=swa_cache_format,
         position_ids=position_ids,
         rotary_cos_sin=rotary_cos_sin,
     ):
@@ -9074,6 +9956,8 @@ def packed_sparse_attention(
     )
     key = (
         q.device.index,
+        swa_cache_format,
+        _swa_scale_exponent(swa_cache_format),
         tuple(None if t is None else (tuple(t.shape), tuple(t.stride()), t.dtype) for t in tensors),
     )
     views = tuple(None if t is None else from_dlpack(t.detach(), assumed_align=1) for t in tensors)
@@ -9082,7 +9966,10 @@ def packed_sparse_attention(
         if torch.cuda.is_current_stream_capturing():
             raise RuntimeError("Warm CSA2 packed attention before CUDA Graph capture")
         _PACKED_ATTENTION_COMPILED[key] = cute.compile(
-            _packed_attention_kernel_type()(), *views, cutlass.Float32(scale), stream
+            _packed_attention_kernel_type()(swa_cache_format),
+            *views,
+            cutlass.Float32(scale),
+            stream,
         )
     _PACKED_ATTENTION_COMPILED[key](*views, cutlass.Float32(scale), stream)
     return output

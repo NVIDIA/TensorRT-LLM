@@ -6,9 +6,7 @@
 
 <div align="left">
 
-This folder contains examples for a prototype **Ray orchestrator** that supports on-demand LLM instance spin-up and flexible GPU placement across single- and multi-node inference. It’s a first step toward making TensorRT-LLM a better fit for Reinforcement learning from human feedback (RLHF) workflows. For RLHF, [Ray](https://docs.ray.io/en/latest/index.html) — unlike MPI’s fixed world size and placement — can dynamically spawn and reconnect distributed inference actors, each with its own parallelism strategy.
-
-This feature is a prototype and under active development. MPI remains the default.
+This folder contains examples for the **Ray orchestrator** that supports on-demand LLM instance spin-up and flexible GPU placement across single- and multi-node inference. It’s a first step toward making TensorRT-LLM a better fit for Reinforcement learning from human feedback (RLHF) workflows. For RLHF, [Ray](https://docs.ray.io/en/latest/index.html) — unlike MPI’s fixed world size and placement — can dynamically spawn and reconnect distributed inference actors, each with its own parallelism strategy. The Ray orchestrator is opt-in, and MPI remains the default.
 
 
 ## Quick Start
@@ -40,12 +38,9 @@ This example is the same as in `/examples/llm-api`, with the only change being `
 - Integration with RLHF frameworks, such as [Verl](https://github.com/volcengine/verl) and [NVIDIA Nemo-RL](https://github.com/NVIDIA-NeMo/RL).
 
 ## Architecture
-This feature introduces new classes such as [RayExecutor](/tensorrt_llm/executor/ray/executor.py) and [RayGPUWorker](/tensorrt_llm/executor/ray/gpu_worker.py) for Ray actor lifecycle management and distributed inference. In Ray mode, collective ops run on [torch.distributed](https://docs.pytorch.org/tutorials/beginner/dist_overview.html) without MPI. We welcome contributions to improve and extend this support.
+This feature introduces new classes such as [RayExecutor](/tensorrt_llm/llmapi/engine_client/ray_executor.py) and [RayGPUWorker](/tensorrt_llm/executor/ray/gpu_worker.py) for Ray actor lifecycle management and distributed inference. In Ray mode, collective ops run on [torch.distributed](https://docs.pytorch.org/tutorials/beginner/dist_overview.html) without MPI. We welcome contributions to improve and extend this support.
 
 ![Ray orchestrator architecture](/docs/source/media/ray_orchestrator_architecture.jpg)
 
-
-## Disclaimer
-The code a prototype and subject to change. Currently, there are no guarantees regarding functionality, performance, or stability.
 
 </div>

@@ -19,3 +19,22 @@ nvidia/MiniMax-M3-NVFP4:
     spec_dec_algo: Eagle3
     accuracy: 96.664
     threshold: 94.0
+MiniMaxAI/MiniMax-M3.1-Flash:
+  # modeling_v2 TP2 target on 2 Rubin GPUs (MSA, NVFP4 KV cache, FP8 indexer), template-default (adaptive) thinking;
+  # full 1319-sample split.
+  - quant_algo: MXFP8
+    kv_cache_quant_algo: NVFP4
+    accuracy: 97.043
+  # The same with the checkpoint's standalone DSpark drafter (max_draft_len 7).
+  - quant_algo: MXFP8
+    kv_cache_quant_algo: NVFP4
+    spec_dec_algo: DSpark
+    accuracy: 97.043
+
+thinkingmachines/Inkling-2-Small:
+  # The model's SGLang implementation (lmsysorg/sglang:dev-inkling-2-small, TP4/EP4) on one GB300
+  # tray, chat template with its default reasoning effort, full 1319-sample split, 2026-11-18.
+  # The Modeling V2 target (attention TP4 + MoE EP4, eager) measured 97.73 on the same tray.
+  # The floor is the one the harness computes for this row (sigma 50, alpha 0.05, 1319 samples).
+  - accuracy: 97.5
+    threshold: 94.3

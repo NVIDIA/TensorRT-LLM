@@ -908,6 +908,30 @@ def install_modeling_v2_libs(mv2_build_dir: Path, lib_dir: Path,
             stale.unlink()
 
 
+def install_visual_gen_libs(vg_build_dir: Path, lib_dir: Path,
+                            install_file) -> None:
+    """Install every VisualGen library selected by this configure and its scope manifest."""
+    manifest = vg_build_dir / "visual_gen_native.json"
+    scopes = json.loads(manifest.read_text())
+    libraries = sorted({entry["library"] for entry in scopes.values()})
+    for name in libraries:
+        if not re.fullmatch(r"libth_visual_gen_[A-Za-z0-9_]+\.(?:so|dll)",
+                            name):
+            raise ValueError(
+                f"Invalid VisualGen library name {name!r} in {manifest}")
+        if not (vg_build_dir / name).is_file():
+            raise FileNotFoundError(
+                f"Missing VisualGen library {vg_build_dir / name} listed in {manifest}"
+            )
+    for name in libraries:
+        install_file(vg_build_dir / name, lib_dir / name)
+    install_file(manifest, lib_dir / manifest.name)
+    for suffix in ("so", "dll"):
+        for stale in lib_dir.glob(f"libth_visual_gen_*.{suffix}"):
+            if stale.name not in libraries:
+                stale.unlink()
+
+
 def stage_nccl_extensions_package(wheel: Path, staging_dir: Path) -> None:
     """Stage NCCL-EP namespace packages from the intermediate wheel."""
     package_root = staging_dir / "3rdparty" / "nccl_extensions"
@@ -1130,7 +1154,7 @@ def main(*,
 
     targets = [
         "tensorrt_llm", "th_common", "bindings", "deep_ep", "deep_gemm",
-        "pg_utils", "flash_mla", "modeling_v2_libs"
+        "pg_utils", "flash_mla", "modeling_v2_libs", "visual_gen_libs"
     ]
     build_nccl_extensions_enabled = has_sm90_or_newer(cuda_architectures)
     if build_nccl_extensions_enabled:
@@ -1509,6 +1533,9 @@ def main(*,
         install_file(build_dir / "tensorrt_llm/runtime/utils/libpg_utils.so",
                      lib_dir / "libpg_utils.so")
 
+    install_visual_gen_libs(build_dir / "tensorrt_llm/visual_gen", lib_dir,
+                            install_file)
+
     # deep_ep/deep_gemm are synced in place below (sync_tree removes stale
     # entries); deep_ep is deleted explicitly when this build does not
     # produce it.
@@ -1534,6 +1561,19 @@ def main(*,
     binding_lib_dir = get_binding_lib("nanobind", "bindings")
     binding_lib_file_name = binding_lib_dir.name
     install_file(binding_lib_dir, pkg_dir)
+
+    engine_v1_generated_src = (build_dir / "tensorrt_llm" / "nanobind" /
+                               "engine_wire" / "generated_py")
+    if not (engine_v1_generated_src / "common_pb2.py").is_file():
+        raise FileNotFoundError(
+            f"Generated trtllm.engine.v1 Python bindings missing at "
+            f"{engine_v1_generated_src}; CMake target engine_wire_proto "
+            "did not populate them.")
+    # Copy regular files (even in --linking_install_binary mode) so editable
+    # installs keep `_generated` decoupled from subsequent build_dir churn.
+    sync_tree(engine_v1_generated_src,
+              pkg_dir / "contracts" / "engine" / "v1" / "_generated",
+              hard_link=False)
 
     with (build_dir / "tensorrt_llm" / "deep_ep" /
           "cuda_architectures.txt").open() as f:
@@ -1604,6 +1644,48 @@ def main(*,
             msa_dst / relative_dir,
         )
     install_file(cutlass_src / "LICENSE.txt", msa_dst / "cutlass")
+    for notice in ("LICENSE", "NOTICE"):
+        install_file(build_dir / "_deps" / "msa-src" / notice, msa_dst / notice)
+
+    # Stage the MiniMax-M3.1 MSA packages of the FetchContent-patched msa_vllm
+    # tree: the Q8KV8 index scorer (the files it needs from python/fmha_sm100/cute)
+    # and the BF16X sparse prefill (python/fmha_sm100/prefill_q8kv4).
+    msa_vllm_src = build_dir / "_deps" / "msa_vllm-src" / "python" / "fmha_sm100"
+    msa_vllm_packages = (
+        ("fmha_sm100_q8kv8", msa_vllm_src / "cute", (
+            "__init__.py",
+            "q8_indexer_interface.py",
+            "src/__init__.py",
+            "src/common/__init__.py",
+            "src/common/aot_cache.py",
+            "src/common/utils.py",
+            "src/sm100/__init__.py",
+            "src/sm100/q8kv4_indexer_decode.py",
+            "src/sm100/q8kv8_indexer_decode.py",
+            "src/sm100/q8kv8_indexer_prefill.py",
+            "src/sm100/q8kv8_indexer_prefill_plan.py",
+        )),
+        ("fmha_sm100_prefill_bf16x", msa_vllm_src / "prefill_q8kv4", None),
+    )
+    for package_name, package_src, package_files in msa_vllm_packages:
+        if not (package_src / "__init__.py").is_file():
+            raise FileNotFoundError(
+                f"MSA package missing at {package_src}; CMake FetchContent for "
+                "msa_vllm did not populate the expected sources.")
+        package_dst = wheel_project_dir / "3rdparty" / package_name
+        if package_dst.is_symlink():
+            package_dst.unlink()
+        elif package_dst.exists():
+            rmtree(package_dst)
+        if package_files is None:
+            install_tree(package_src, package_dst)
+        else:
+            for relative in package_files:
+                (package_dst / relative).parent.mkdir(parents=True,
+                                                      exist_ok=True)
+                install_file(package_src / relative, package_dst / relative)
+        for notice in ("LICENSE", "NOTICE"):
+            install_file(msa_vllm_src.parents[1] / notice, package_dst / notice)
 
     if not skip_stubs:
         with working_directory(pkg_dir):

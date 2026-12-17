@@ -326,6 +326,95 @@ struct VecType<__nv_fp8_e4m3>
     using GPTJEltType = __nv_fp8x2_e4m3;
 };
 
+// The environment variable behind `mlaRopeHadamardEnabled`.
+constexpr char const* kMlaRopeHadamardEnv = "TRTLLM_MLA_ROPE_HADAMARD";
+
+bool mlaRopeHadamardEnabled()
+{
+    static bool const enabled = []
+    {
+        bool const value = getBoolEnv(kMlaRopeHadamardEnv);
+        if (value)
+        {
+            TLLM_LOG_INFO("MLA RoPE mixing is on (%s=1)", kMlaRopeHadamardEnv);
+        }
+        return value;
+    }();
+    return enabled;
+}
+
+// The mixing covers 16-bit inputs (BF16, FP16), for which a lane holds eight RoPE coordinates.
+template <typename T>
+constexpr bool kMlaRopeMixSupported = sizeof(T) == 2;
+
+// Whether the MLA RoPE kernels for inputs of type `T` mix the RoPE part. The setting is rejected for
+// the inputs the mixing does not cover.
+template <typename T>
+bool mlaRopeMixEnabledFor()
+{
+    bool const enabled = mlaRopeHadamardEnabled();
+    TLLM_CHECK_WITH_INFO(
+        !enabled || kMlaRopeMixSupported<T>, "%s=1 needs BF16 or FP16 MLA inputs", kMlaRopeHadamardEnv);
+    return enabled;
+}
+
+// Orthogonal mixing of the rotated RoPE coordinates of one head. The eight lanes of a head hold
+// consecutive 16-byte vectors of its 64 coordinates, vector v in the lane whose low three bits of
+// threadIdx.x are v; coordinates {j, j + 8, ..., j + 56} are combined with an 8 x 8 Hadamard matrix
+// scaled by 1 / sqrt(8). Q and K take the same matrix, so in exact arithmetic their dot product is
+// unchanged (the mixed values are rounded back to T), while the energy of the low-frequency pairs is
+// spread over the head before the values are rounded to E4M3. A mixed value can reach sqrt(8) times
+// the largest |value| of its group, which the stored format has to hold: 448 for E4M3, the KV cache
+// amax for the NVFP4 residual layout. Every lane of the warp has to call it.
+template <typename T>
+inline __device__ void mixMlaRopeAcrossLanes(typename VecType<T>::Type& vec)
+{
+    static_assert(kMlaRopeMixSupported<T>, "The RoPE mixing covers BF16 and FP16 inputs.");
+    constexpr int kEltsPerVec = static_cast<int>(sizeof(typename VecType<T>::Type) / sizeof(T));
+    static_assert(kEltsPerVec == 8, "A lane holds eight RoPE coordinates.");
+    // The lanes of a head, combined in three butterfly stages.
+    constexpr uint32_t kLanesPerHead = 8;
+    constexpr float kScale = 0.35355339059327373F;
+
+    auto* elts = reinterpret_cast<T*>(&vec);
+    float vals[kEltsPerVec];
+#pragma unroll
+    for (int j = 0; j < kEltsPerVec; ++j)
+    {
+        vals[j] = static_cast<float>(elts[j]);
+    }
+#pragma unroll
+    for (uint32_t mask = 1; mask < kLanesPerHead; mask <<= 1)
+    {
+        bool const upper = (threadIdx.x & mask) != 0;
+#pragma unroll
+        for (int j = 0; j < kEltsPerVec; ++j)
+        {
+            float const other = __shfl_xor_sync(0xFFFFFFFFU, vals[j], mask);
+            vals[j] = upper ? other - vals[j] : vals[j] + other;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < kEltsPerVec; ++j)
+    {
+        elts[j] = static_cast<T>(vals[j] * kScale);
+    }
+}
+
+// `mixMlaRopeAcrossLanes` when `mix` is set and `T` is a type the mixing covers. `mix` has to be the
+// same for every lane of the warp.
+template <typename T>
+inline __device__ void mixMlaRopeIf(bool mix, typename VecType<T>::Type& vec)
+{
+    if constexpr (kMlaRopeMixSupported<T>)
+    {
+        if (mix)
+        {
+            mixMlaRopeAcrossLanes<T>(vec);
+        }
+    }
+}
+
 template <typename T>
 struct loadPagedKVKernelTraits
 {
@@ -461,9 +550,9 @@ __global__ void applyMLARopeAndAssignQKVKernelOptContext(T* q_ptr, T* q_pe, T* k
     KVCacheBuffer kv_cache, int q_pe_ld, int q_pe_stride, float2 const* cos_sin_cache, size_t head_num, int head_size,
     int c_k, int* cu_q_seqlens, int32_t const* kv_cache_lengths, uint32_t max_input_seq_len, KvCacheDataType cache_type,
     float const* quant_scale_kv, int32_t const* helix_position_offsets, bool absorption_mode, bool q_rope_applied,
-    __nv_fp8_e4m3* quant_q_buf = nullptr, float const* quant_scale_qkv = nullptr, float* bmm1_scale_out = nullptr,
-    float* bmm2_scale_out = nullptr, float const* dequant_scale_q = nullptr, float const* dequant_scale_kv = nullptr,
-    float const* quant_scale_o = nullptr, float host_bmm1_scale = 1.0f)
+    bool rope_mix, __nv_fp8_e4m3* quant_q_buf = nullptr, float const* quant_scale_qkv = nullptr,
+    float* bmm1_scale_out = nullptr, float* bmm2_scale_out = nullptr, float const* dequant_scale_q = nullptr,
+    float const* dequant_scale_kv = nullptr, float const* quant_scale_o = nullptr, float host_bmm1_scale = 1.0f)
 {
     // bmm scales — single thread emits them when we skip quantizeCopyInputToFp8Kernel.
     if constexpr (kOutputFp8Q)
@@ -579,6 +668,9 @@ __global__ void applyMLARopeAndAssignQKVKernelOptContext(T* q_ptr, T* q_pe, T* k
             }
             // do sync
             __syncwarp();
+            mixMlaRopeIf<T>(rope_mix, q);
+            // In absorption mode only the first head's block stores K, and no block writes k_ptr.
+            mixMlaRopeIf<T>(rope_mix && (!absorption_mode || head_idx == 0), k);
             if (valid_token)
             {
                 if (head_idx == 0)
@@ -681,7 +773,7 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
     float const* quant_scale_o, float const* quant_scale_q, float const* quant_scale_kv, float const* dequant_scale_q,
     float const* dequant_scale_kv, float host_bmm1_scale, int32_t const* helix_position_offsets,
     bool const* helix_is_inactive_rank, int32_t const* helix_local_slots = nullptr, bool precomputed_cu_seqlens = false,
-    bool precomputed_fmha_scheduler = false, bool q_rope_applied = false)
+    bool precomputed_fmha_scheduler = false, bool q_rope_applied = false, bool rope_mix = false)
 {
     // Constants.
     using VecT = typename VecType<T>::Type;
@@ -758,7 +850,7 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
             auto batch_idx = global_token_idx / seq_len;
             auto local_token_idx = global_token_idx % seq_len;
             bool const valid_token = global_token_idx < total_s_len;
-            VecT data;
+            VecT data{};
 
             if (valid_token)
             {
@@ -795,6 +887,7 @@ __global__ void applyMLARopeAndAssignQKVKernelGeneration(T* qkv_output, T* q_pe,
             }
 
             __syncwarp();
+            mixMlaRopeIf<T>(rope_mix, data);
 
             if (valid_token)
             {
@@ -1300,7 +1393,7 @@ template <typename T, typename TCache, int BLOCK_SIZE, int K_DIM, int ROPE_DIM>
 __global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, KVBlockArray kv_scale_cache, T* q_ptr,
     T* latent_cache_ptr, int64_t const* cu_ctx_cached_kv_lens, int64_t const* cu_seq_lens,
     int const max_input_uncached_seq_len, float2 const* cos_sin_cache, size_t head_num, int nope_size,
-    KvCacheDataType cache_type, float const* kv_scale_orig_quant_ptr, int32_t const* kvCacheLocalSlots)
+    KvCacheDataType cache_type, float const* kv_scale_orig_quant_ptr, int32_t const* kvCacheLocalSlots, bool rope_mix)
 {
     static_assert(std::is_same_v<T, TCache> || std::is_same_v<TCache, __nv_fp8_e4m3>,
         "TCache must be either the same type as T or __nv_fp8_e4m3");
@@ -1345,7 +1438,7 @@ __global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, KV
             int token_idx_in_kv_cache = local_token_idx + cached_kv_len;
             bool valid_token = local_token_idx < uncached_kv_len;
             int const global_token_idx = local_token_idx + global_token_offset;
-            VecT data;
+            VecT data{};
 
             if (valid_token)
             {
@@ -1378,6 +1471,7 @@ __global__ void applyMLARopeAppendPagedKVAssignQKernel(KVBlockArray kv_cache, KV
             }
             // do sync
             __syncwarp();
+            mixMlaRopeIf<T>(rope_mix, data);
             if (valid_token)
             {
                 if (head_idx == head_num)
@@ -1797,6 +1891,10 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
         && params.quant_scale_qkv != nullptr;
 
     auto* quant_q_fp8 = useFusedFp8Q ? static_cast<__nv_fp8_e4m3*>(params.quant_q_buf) : nullptr;
+    // The mixed RoPE basis is written by the kernels that rotate both Q and K.
+    bool const ropeMix = mlaRopeMixEnabledFor<T>();
+    TLLM_CHECK_WITH_INFO(!ropeMix || (params.meta.rope_append && !params.q_rope_applied),
+        "%s=1 needs a 512 + 64 MLA latent whose context RoPE kernel rotates both Q and K", kMlaRopeHadamardEnv);
     if (params.meta.rope_append)
     {
         if (useFusedFp8Q)
@@ -1806,16 +1904,17 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
                 params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
                 params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
                 params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied,
-                quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.dequant_scale_q,
-                params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
+                ropeMix, quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
+                params.dequant_scale_q, params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
         }
         else
         {
-            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 512, 64, KVCacheBuffer, false><<<grid, 256, 0, stream>>>(
-                params.q_buf, params.q_pe, params.k_buf, params.latent_cache, kv_cache_buffer, params.q_pe_ld,
-                params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
-                params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
-                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied);
+            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 512, 64, KVCacheBuffer, false>
+                <<<grid, 256, 0, stream>>>(params.q_buf, params.q_pe, params.k_buf, params.latent_cache,
+                    kv_cache_buffer, params.q_pe_ld, params.q_pe_stride, params.cos_sin_cache, params.head_num,
+                    head_size, params.meta.kv_lora_rank, params.cu_q_seqlens, params.cache_seq_lens,
+                    params.max_input_seq_len, params.cache_type, params.quant_scale_kv, params.helix_position_offsets,
+                    params.absorption_mode, params.q_rope_applied, ropeMix);
         }
     }
     else
@@ -1867,16 +1966,17 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
                 params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
                 params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
                 params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied,
-                quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.dequant_scale_q,
-                params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
+                ropeMix, quant_q_fp8, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
+                params.dequant_scale_q, params.dequant_scale_kv, params.quant_scale_o, params.host_bmm1_scale);
         }
         else
         {
-            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 448, 64, KVCacheBuffer, false><<<grid, 256, 0, stream>>>(
-                params.q_buf, params.q_pe, params.k_buf, params.latent_cache, kv_cache_buffer, params.q_pe_ld,
-                params.q_pe_stride, params.cos_sin_cache, params.head_num, head_size, params.meta.kv_lora_rank,
-                params.cu_q_seqlens, params.cache_seq_lens, params.max_input_seq_len, params.cache_type,
-                params.quant_scale_kv, params.helix_position_offsets, params.absorption_mode, params.q_rope_applied);
+            applyMLARopeAndAssignQKVKernelOptContext<T, 256, 448, 64, KVCacheBuffer, false>
+                <<<grid, 256, 0, stream>>>(params.q_buf, params.q_pe, params.k_buf, params.latent_cache,
+                    kv_cache_buffer, params.q_pe_ld, params.q_pe_stride, params.cos_sin_cache, params.head_num,
+                    head_size, params.meta.kv_lora_rank, params.cu_q_seqlens, params.cache_seq_lens,
+                    params.max_input_seq_len, params.cache_type, params.quant_scale_kv, params.helix_position_offsets,
+                    params.absorption_mode, params.q_rope_applied, ropeMix);
         }
     }
 }
@@ -1884,17 +1984,18 @@ void invokeMLARopeContext(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer, c
 template <typename T>
 void invokeMLAContextFp8Quantize(MlaParams<T>& params, int total_kv_len, cudaStream_t stream)
 {
+    TLLM_CHECK_WITH_INFO(total_kv_len >= 0, "MLA Context: total_kv_len must be nonnegative");
     TLLM_CHECK_WITH_INFO(params.cache_type == KvCacheDataType::FP8 || params.cache_type == KvCacheDataType::NVFP4,
         "MLA Context: cache_type must be FP8 or NVFP4");
     TLLM_CHECK_WITH_INFO(params.q_buf != nullptr, "MLA Context: q_buf must be non-null");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.k_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.k_buf != nullptr,
         "MLA Context: k_buf must be non-null in non-absorption mode");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.v_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.v_buf != nullptr,
         "MLA Context: v_buf must be non-null in non-absorption mode");
     TLLM_CHECK_WITH_INFO(params.quant_q_buf != nullptr, "MLA Context: quant_q_buf must be non-null");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.quant_k_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.quant_k_buf != nullptr,
         "MLA Context: quant_k_buf must be non-null in non-absorption mode");
-    TLLM_CHECK_WITH_INFO(params.absorption_mode || params.quant_v_buf != nullptr,
+    TLLM_CHECK_WITH_INFO(params.absorption_mode || total_kv_len == 0 || params.quant_v_buf != nullptr,
         "MLA Context: quant_v_buf must be non-null in non-absorption mode");
     TLLM_CHECK_WITH_INFO(params.absorption_mode || params.v_token_stride_elements >= 0,
         "MLA Context: V token stride must be nonnegative");
@@ -1977,25 +2078,48 @@ void invokeMLAContextFp8Quantize(MlaParams<T>& params, int total_kv_len, cudaStr
         }
         else
         {
-            // The Q or K tensor has layout of [num_tokens, head_num, 192] in the non-absorption mode.
-            // The V tensor has layout of [num_tokens, head_num, 128] in the non-absorption mode.
-            // Convert Q, K, V to FP8 in non-absorption mode.
-
-            constexpr int threads_per_block = 384;
-            constexpr int num_tokens_per_block = threads_per_block * 16 / 192 * sizeof(T);
-            dim3 grid(int(tensorrt_llm::common::divUp(total_kv_len, num_tokens_per_block)), 1, params.head_num);
-
-            TLLM_LOG_DEBUG(
-                "Launching quantizeCopyInputToFp8Kernel with grid_size: (%d, %d, %d), threads_per_block: %d, "
-                "total_kv_len: %d, acc_q_len: %d, absorption_mode: %d",
-                grid.x, grid.y, grid.z, threads_per_block, total_kv_len, params.acc_q_len, params.absorption_mode);
-
-            quantizeCopyInputToFp8Kernel<T, threads_per_block, 128, 64, 128, false>
-                <<<grid, threads_per_block, 0, stream>>>(params.q_buf, static_cast<__nv_fp8_e4m3*>(params.quant_q_buf),
-                    params.k_buf, static_cast<__nv_fp8_e4m3*>(params.quant_k_buf), params.v_buf,
-                    static_cast<__nv_fp8_e4m3*>(params.quant_v_buf), params.acc_q_len, total_kv_len, srcVTokenStride,
-                    params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale, params.quant_scale_o,
-                    params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
+            // Expanded Q/K and V can have different widths. Keep the D192/V128
+            // launch geometry while admitting the equal-width context kernels.
+            auto launch = [&](auto nopeDimTag, auto valueDimTag, auto blockSizeTag)
+            {
+                constexpr int kNopeDim = decltype(nopeDimTag)::value;
+                constexpr int kValueDim = decltype(valueDimTag)::value;
+                constexpr int kRopeDim = 64;
+                constexpr int kQkDim = kNopeDim + kRopeDim;
+                constexpr int kThreadsPerBlock = decltype(blockSizeTag)::value;
+                constexpr int kTokensPerBlock = kThreadsPerBlock * 16 / kQkDim * sizeof(T);
+                // Empty cached partitions still need the Q quantization and scales.
+                int const tokens = std::max(params.acc_q_len, total_kv_len);
+                dim3 grid(int(tensorrt_llm::common::divUp(tokens, kTokensPerBlock)), 1, params.head_num);
+                quantizeCopyInputToFp8Kernel<T, kThreadsPerBlock, kNopeDim, kRopeDim, kValueDim, false>
+                    <<<grid, kThreadsPerBlock, 0, stream>>>(params.q_buf,
+                        static_cast<__nv_fp8_e4m3*>(params.quant_q_buf), params.k_buf,
+                        static_cast<__nv_fp8_e4m3*>(params.quant_k_buf), params.v_buf,
+                        static_cast<__nv_fp8_e4m3*>(params.quant_v_buf), params.acc_q_len, total_kv_len,
+                        srcVTokenStride, params.quant_scale_qkv, params.bmm1_scale, params.bmm2_scale,
+                        params.quant_scale_o, params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale);
+            };
+            TLLM_CHECK_WITH_INFO(
+                params.meta.qk_rope_head_dim == 64, "Expanded MLA FP8 quantization requires RoPE dimension 64");
+            if (params.meta.qk_nope_head_dim == 64 && params.meta.v_head_dim == 128)
+            {
+                launch(std::integral_constant<int, 64>{}, std::integral_constant<int, 128>{},
+                    std::integral_constant<int, 256>{});
+            }
+            else if (params.meta.qk_nope_head_dim == 128 && params.meta.v_head_dim == 128)
+            {
+                launch(std::integral_constant<int, 128>{}, std::integral_constant<int, 128>{},
+                    std::integral_constant<int, 384>{});
+            }
+            else if (params.meta.qk_nope_head_dim == 192 && params.meta.v_head_dim == 256)
+            {
+                launch(std::integral_constant<int, 192>{}, std::integral_constant<int, 256>{},
+                    std::integral_constant<int, 256>{});
+            }
+            else
+            {
+                TLLM_THROW("Expanded MLA FP8 quantization supports QK/V=(128,128), (192,128) or (256,256)");
+            }
         }
     }
     else
@@ -2034,6 +2158,11 @@ void invokeMLARopeGeneration(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer
         "invokeMLARopeGeneration reached with the fused kv-norm path active; the caller "
         "must launch mlaKvNormRopeQuantGenerationKernel and request kv_only instead.");
 
+    // The mixed RoPE basis is written by the kernels that rotate both Q and K.
+    bool const ropeMix = mlaRopeMixEnabledFor<T>();
+    TLLM_CHECK_WITH_INFO(!ropeMix || (params.meta.rope_append && !params.q_rope_applied),
+        "%s=1 needs a 512 + 64 MLA latent whose generation RoPE kernel rotates both Q and K", kMlaRopeHadamardEnv);
+
     auto* kernel_instance = &applyMLARopeAndAssignQKVKernelGeneration<T, 256, 512, 64, KVCacheBuffer>;
     if (!params.meta.rope_append)
     {
@@ -2061,7 +2190,7 @@ void invokeMLARopeGeneration(MlaParams<T>& params, KVCacheBuffer kv_cache_buffer
         params.bmm1_scale, params.bmm2_scale, params.quant_scale_o, quant_scale_q_eff, params.quant_scale_kv,
         params.dequant_scale_q, params.dequant_scale_kv, params.host_bmm1_scale, params.helix_position_offsets,
         params.helix_is_inactive_rank, params.helix_local_slots, params.precomputed_cu_seqlens,
-        params.precomputed_fmha_scheduler, params.q_rope_applied);
+        params.precomputed_fmha_scheduler, params.q_rope_applied, ropeMix);
 }
 
 template <typename T, typename KVCacheBuffer>
@@ -2069,6 +2198,8 @@ void invokeMLAKvNormRopeQuantGeneration(MlaParams<T>& params, KVCacheBuffer kv_c
 {
     TLLM_CHECK_WITH_INFO(params.cache_type != KvCacheDataType::NVFP4,
         "Fused generation kv-norm does not yet support writing an NVFP4 MLA cache.");
+    TLLM_CHECK_WITH_INFO(
+        !mlaRopeHadamardEnabled(), "%s=1 is not supported by the fused kv-norm MLA kernels", kMlaRopeHadamardEnv);
     // DSv4 layout only: the kernel describes the latent row with its K_DIM/ROPE_DIM
     // template constants, so kv_lora_rank must actually match.
     TLLM_CHECK_WITH_INFO(!params.meta.rope_append && params.meta.kv_lora_rank == 448,
@@ -2187,17 +2318,19 @@ void invokeMLARopeAppendPagedKVAssignQ(KVBlockArray& kv_cache, KVBlockArray& kv_
     dim3 grid(int(tensorrt_llm::common::divUp(max_input_uncached_seq_len, 32)), num_requests, head_num + 1 + 8);
     TLLM_CHECK_WITH_INFO(lora_size == 512 || lora_size == 448, "lora_size should be equal to %d or %d", 512, 448);
     TLLM_CHECK_WITH_INFO(rope_size == 64, "rope_size should be equal to %d", 64);
+    bool const ropeMix = mlaRopeMixEnabledFor<T>();
+    TLLM_CHECK_WITH_INFO(!ropeMix || lora_size == 512, "%s=1 needs a 512 + 64 MLA latent", kMlaRopeHadamardEnv);
     if (lora_size == 512)
     {
         applyMLARopeAppendPagedKVAssignQKernel<T, TCache, 256, 512, 64><<<grid, 256, 0, stream>>>(kv_cache,
             kv_scale_cache, q_ptr, latent_cache_ptr, cu_ctx_cached_kv_lens, cu_seq_lens, max_input_uncached_seq_len,
-            cos_sin_cache, head_num, nope_size, cache_type, kv_scale_orig_quant_ptr, kvCacheLocalSlots);
+            cos_sin_cache, head_num, nope_size, cache_type, kv_scale_orig_quant_ptr, kvCacheLocalSlots, ropeMix);
     }
     else
     {
         applyMLARopeAppendPagedKVAssignQKernel<T, TCache, 256, 448, 64><<<grid, 256, 0, stream>>>(kv_cache,
             kv_scale_cache, q_ptr, latent_cache_ptr, cu_ctx_cached_kv_lens, cu_seq_lens, max_input_uncached_seq_len,
-            cos_sin_cache, head_num, nope_size, cache_type, kv_scale_orig_quant_ptr, kvCacheLocalSlots);
+            cos_sin_cache, head_num, nope_size, cache_type, kv_scale_orig_quant_ptr, kvCacheLocalSlots, ropeMix);
     }
 }
 
@@ -2332,6 +2465,8 @@ void invokeMLARoPEInplace(T* data, int32_t const* position_ids, float const* cos
     int num_heads, int nope_dim, int rope_dim, bool inverse, bool is_neox, cudaStream_t stream)
 {
     TLLM_CHECK_WITH_INFO(rope_dim % 4 == 0, "rope_dim must be divisible by 4");
+    TLLM_CHECK_WITH_INFO(
+        !mlaRopeHadamardEnabled(), "%s=1 is not supported by the in-place MLA RoPE kernel", kMlaRopeHadamardEnv);
     constexpr int BYTES_PER_LOAD = 16;
     int const elt_size = static_cast<int>(sizeof(T));
 

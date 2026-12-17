@@ -54,11 +54,19 @@ target to have accuracy tests, and every accuracy directory to name a target.
 - A Python file under `catalog/<category>/` selects
   `unittest/_torch/modeling_v2/<category>` plus the tests of every target
   that imports it, or every modeling_v2 entry if that directory is missing.
-- A Python file of family or catalog code also selects every unit test file
-  under `unittest/_torch/modeling_v2/` that imports it, wherever it sits.
+- A Python file under `weight_layout/` selects
+  `unittest/_torch/modeling_v2/weight_layout/<domain>` (for a domain
+  subdirectory) or `unittest/_torch/modeling_v2/weight_layout` (for a file
+  directly under `weight_layout/`) plus the tests of every target that
+  imports it, or every modeling_v2 entry if that directory is missing.
+- A Python file of family, catalog or weight_layout code also selects every
+  unit test file under `unittest/_torch/modeling_v2/` that imports it,
+  wherever it sits.
 - Anything else -- `catalog/_op.py`, the resolver, `models/__init__.py`,
   the shared native build -- can reach every target and selects every
   modeling_v2 entry.
+- A route change, a shared change or a selection that reaches a multimodal
+  composite also keeps the CPU entry covering its conformance suite.
 
 "Imports" is read from the tree on disk, which in CI is the PR head: every
 Python file of the subtree and of the unit test directory is parsed once,
@@ -142,6 +150,7 @@ _CPP_BUILD_FILES = frozenset({"cpp/cmake/modules/modeling_v2.cmake"})
 _IGNORE = re.compile(r"--ignore=(\S+)")
 
 _UNIT_ROOT = "unittest/_torch/modeling_v2"
+_MULTIMODAL_CONFORMANCE = "unittest/_torch/multimodal/conformance"
 _ACCURACY_ROOT = "accuracy/modeling_v2"
 _PKG_MODULE = PACKAGE
 _M3_UNIT_ROOT = f"{_UNIT_ROOT}/models/minimax_m3"
@@ -184,6 +193,17 @@ _EXTRA_SOURCE_UNIT_TESTS.update(
         )
     }
 )
+# The MiniMax-M3 family-root CPU checks guard every family op, including ops whose
+# mirror unit directory would otherwise select only itself.
+_M3_FAMILY_ROOT_CHECKS = {
+    f"{_M3_UNIT_ROOT}/{relative}"
+    for relative in (
+        "test_collective_launcher_cleanup.py",
+        "test_modeling_v2_eagle3_worker_api.py",
+        "test_shared_kernel_contracts.py",
+        "ops/spec/test_modeling_v2_spec_tail_contracts.py",
+    )
+}
 
 # Substrings that mark a test entry as modeling_v2. All are unambiguous:
 #   - "unittest/_torch/modeling_v2/" → the op and target unit tests
@@ -214,9 +234,10 @@ def _is_mv2_claim(path: str) -> bool:
 
 
 def _entry_is_mv2(entry: str) -> bool:
-    return entry.split()[0].rstrip("/") == _UNIT_ROOT or any(
-        p in entry for p in _MV2_ENTRY_PATTERNS
-    )
+    target = entry.split()[0].rstrip("/")
+    if target.startswith(("unittest/_torch/visual_gen/modeling_v2/", "visual_gen/modeling_v2/")):
+        return False
+    return target == _UNIT_ROOT or any(p in entry for p in _MV2_ENTRY_PATTERNS)
 
 
 def _mv2_entries(block) -> list[str]:
@@ -237,11 +258,11 @@ def _is_shared(rel: PurePosixPath) -> bool:
     return len(rel.parts) == 1 or (rel.parts[0] in ("models", "catalog") and len(rel.parts) == 2)
 
 
-def _module_name(rel: PurePosixPath) -> str:
+def _module_name(rel: PurePosixPath, package: str = _PKG_MODULE) -> str:
     parts = rel.with_suffix("").parts
     if parts[-1] == "__init__":
         parts = parts[:-1]
-    return ".".join((_PKG_MODULE, *parts))
+    return ".".join((package, *parts))
 
 
 def _parse(path: Path) -> Optional[ast.AST]:
@@ -278,11 +299,20 @@ class _ImportGraph:
     """
 
     def __init__(
-        self, src_root: Path, test_root: Path, parse: Callable[[Path], Optional[ast.AST]]
+        self,
+        src_root: Path,
+        test_root: Path,
+        parse: Callable[[Path], Optional[ast.AST]],
+        *,
+        package: str = PACKAGE,
+        catalog_roots: Optional[dict[str, Path]] = None,
+        provider_packages: tuple[str, ...] = (),
     ) -> None:
+        self.package = package
+        self.packages = {PACKAGE, package, *(catalog_roots or {}), *provider_packages}
         # Module name -> file path relative to the subtree.
         self.files = {
-            _module_name(rel): rel
+            _module_name(rel, package): rel
             for rel in (
                 PurePosixPath(p.relative_to(src_root).as_posix())
                 for p in sorted(src_root.rglob("*.py"))
@@ -301,17 +331,21 @@ class _ImportGraph:
         self._importers: dict[str, set[str]] = defaultdict(set)
         # Package -> modules that import a computed name, which may be any module under it.
         self._computed: dict[str, set[str]] = defaultdict(set)
-        for module, rel in self.files.items():
-            tree = parse(src_root / rel)
+        paths = {module: src_root / rel for module, rel in self.files.items()}
+        for name, root in (catalog_roots or {}).items():
+            for path in sorted(root.rglob("*.py")):
+                paths[_module_name(PurePosixPath(path.relative_to(root)), name)] = path
+        for module, path in paths.items():
+            tree = parse(path)
             if tree is None:
                 self.complete = False
                 continue
-            package = module if rel.name == "__init__.py" else module.rpartition(".")[0]
+            package = module if path.name == "__init__.py" else module.rpartition(".")[0]
             names, computed = imported_names(tree, package)
             if computed:
                 self._computed[package].add(module)
             # A module depends on its own packages too: importing it runs their __init__.
-            for dep in package_names(names | {module}) - {module}:
+            for dep in self._package_names(names | {module}) - {module}:
                 self._importers[dep].add(module)
         # A bare name finds every helper of that name: tests put different
         # directories on sys.path, and a wider match only over-selects.
@@ -327,12 +361,15 @@ class _ImportGraph:
             # helper names count, a helper by any part of a dotted name, and a
             # computed name reaches no helper.
             names, _ = imported_names(tree, "")
-            deps = package_names(names)
+            deps = self._package_names(names)
             for name in names | _rank_job_launchers(tree):
                 for part in name.split("."):
                     deps |= helpers.get(part, set())
             for dep in deps - {key}:
                 self._importers[dep].add(key)
+
+    def _package_names(self, names: set[str]) -> set[str]:
+        return set().union(*(package_names(names, package) for package in self.packages))
 
     def _direct_importers(self, name: str) -> set[str]:
         found = set(self._importers.get(name, ()))
@@ -351,8 +388,16 @@ class _ImportGraph:
         todo = [module]
         while todo:
             for importer in self._direct_importers(todo.pop()):
-                if importer in seen or (
-                    importer in self.files and _is_shared(self.files[importer])
+                # A family package re-exports its registry entry. Following it from a
+                # target would make every sibling appear to use that target's operators.
+                if (
+                    importer in seen
+                    or importer == self.package
+                    or (
+                        self.package == PACKAGE
+                        and importer in self.files
+                        and _is_shared(self.files[importer])
+                    )
                 ):
                     continue
                 seen.add(importer)
@@ -411,6 +456,7 @@ class ModelingV2Rule(Rule):
         # routing.py trees, which both the targets and the import graph read.
         self._routing_trees: dict[Path, Optional[ast.AST]] = {}
         self._routed: dict[str, Optional[set[str]]] = {}
+        self._multimodal_targets: dict[str, set[str]] = {}
 
     def _parse(self, path: Path) -> Optional[ast.AST]:
         if path.name != "routing.py" or path.parent.parent != self._src_root / "models":
@@ -429,19 +475,38 @@ class ModelingV2Rule(Rule):
         if family not in self._routed:
             tree = self._parse(self._src_root / "models" / family / "routing.py")
             self._routed[family] = None if tree is None else routed_targets(tree)
+            # Read the imported class name even when the route binds it to a local alias.
+            self._multimodal_targets[family] = (
+                {
+                    node.module.split(".")[0]
+                    for node in ast.walk(tree)
+                    if isinstance(node, ast.ImportFrom)
+                    and node.level == 1
+                    and node.module
+                    and any(
+                        alias.name.endswith("ForConditionalGenerationV2") for alias in node.names
+                    )
+                }
+                if tree is not None
+                else set()
+            )
         return self._routed[family]
 
     def _is_target(self, family: str, name: str) -> bool:
         targets = self._targets(family)
         return targets is not None and name in targets
 
-    @staticmethod
-    def _target_tests(family: str, target: str) -> set[str]:
-        return {f"{_UNIT_ROOT}/models/{family}/{target}", f"{_ACCURACY_ROOT}/{family}/{target}"}
+    def _target_tests(self, family: str, target: str) -> set[str]:
+        tests = {f"{_UNIT_ROOT}/models/{family}/{target}", f"{_ACCURACY_ROOT}/{family}/{target}"}
+        if target in self._multimodal_targets[family]:
+            tests.add(_MULTIMODAL_CONFORMANCE)
+        return tests
 
-    @staticmethod
-    def _family_tests(family: str) -> set[str]:
-        return {f"{_UNIT_ROOT}/models/{family}", f"{_ACCURACY_ROOT}/{family}"}
+    def _family_tests(self, family: str) -> set[str]:
+        tests = {f"{_UNIT_ROOT}/models/{family}", f"{_ACCURACY_ROOT}/{family}"}
+        if self._targets(family) is None or self._multimodal_targets[family]:
+            tests.add(_MULTIMODAL_CONFORMANCE)
+        return tests
 
     def _importers(self, rel: PurePosixPath) -> Optional[tuple[set[str], set[str]]]:
         """Test prefixes of every target that imports `rel`, and every unit test file that does.
@@ -493,8 +558,15 @@ class ModelingV2Rule(Rule):
         parts = rel.parts
         if _is_shared(rel):
             return None
-        if parts[0] == "catalog":
-            unit = f"{_UNIT_ROOT}/{parts[1]}"
+        if parts[0] in ("catalog", "weight_layout"):
+            if parts[0] == "catalog":
+                unit = f"{_UNIT_ROOT}/{parts[1]}"
+            else:
+                unit = (
+                    f"{_UNIT_ROOT}/weight_layout/{parts[1]}"
+                    if len(parts) > 2
+                    else f"{_UNIT_ROOT}/weight_layout"
+                )
             if rel.suffix != ".py" or not (self._repo_root / "tests" / unit).is_dir():
                 return None
             importers = self._importers(rel)
@@ -521,6 +593,7 @@ class ModelingV2Rule(Rule):
             | targets
             | tests
             | _EXTRA_SOURCE_UNIT_TESTS.get(path, set())
+            | (_M3_FAMILY_ROOT_CHECKS if path.startswith(f"{_M3_OPS_SOURCE_ROOT}/") else set())
         )
 
     def apply(self, pr: PRInputs) -> Optional[RuleResult]:
@@ -536,11 +609,20 @@ class ModelingV2Rule(Rule):
                 break
             prefixes |= selected
 
+        multimodal = (
+            prefixes is None
+            or _MULTIMODAL_CONFORMANCE in prefixes
+            or any(path.endswith("/routing.py") for path in claimed)
+        )
         block_filters: dict[tuple[str, int], dict[str, set[str]]] = {}
+        found_v2_entries = False
         for block in self.yaml_index.blocks:
             entries = _mv2_entries(block)
             if prefixes is not None:
                 entries = _kept_entries(entries, prefixes)
+            found_v2_entries |= bool(entries)
+            if multimodal and block.yaml_stem == "l0_cpu":
+                entries.extend(_kept_entries(block.tests, {_MULTIMODAL_CONFORMANCE}))
             if not entries:
                 continue
             prefix_dict = block_filters.setdefault((block.yaml_stem, block.block_index), {})
@@ -549,7 +631,7 @@ class ModelingV2Rule(Rule):
                 if target:
                     prefix_dict.setdefault(target, set()).add(entry)
 
-        if not block_filters:
+        if not found_v2_entries:
             # Defensive: modeling_v2 source changed but no modeling_v2 block
             # exists in any yaml. Do not fabricate stages -- fall back to
             # baseline so the change still gets coverage. Reachable if the
