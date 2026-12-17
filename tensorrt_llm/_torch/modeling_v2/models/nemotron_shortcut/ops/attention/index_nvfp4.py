@@ -7,16 +7,13 @@ Each page of ``TPB`` tokens stores a structure-of-arrays layout inside its conti
   - bytes ``[0, TPB * D // 2)``: packed E2M1 nibbles ``[TPB, D // 2]`` uint8 (even in low nibble)
   - bytes ``[TPB * D // 2, TPB * (D // 2 + D // 16))``: E4M3 scales ``[TPB, D // 16]`` uint8
 
-On SM100/SM103 with aligned BF16 queries (default ``TLLM_SHORTCUT_NVFP4_IDX_TCGEN05=1``),
-``IndexScoresNvfp4`` dispatches to the hardware ``tcgen05.mma.kind::mxf4nvf4`` CuTe DSL kernel
-(quantizing BF16 queries online to NVFP4). When ``TLLM_SHORTCUT_NVFP4_IDX_TCGEN05=0`` or inputs
-fall outside hardware alignment/dtype requirements, it uses the Triton fallback kernel that keeps
-queries in FP16 and dequantizes cached keys to exact FP16 even/odd halves.
+On SM100/SM103 with aligned BF16 queries, ``IndexScoresNvfp4`` dispatches to the hardware
+``tcgen05.mma.kind::mxf4nvf4`` CuTe DSL kernel (quantizing BF16 queries online to NVFP4). When
+inputs fall outside hardware alignment or dtype requirements, it uses the Triton fallback kernel
+that keeps queries in FP16 and dequantizes cached keys to exact FP16 even/odd halves.
 """
 
 from __future__ import annotations
-
-import os
 
 import torch
 import triton
@@ -28,9 +25,6 @@ from ...kernels.attention.index_nvfp4 import (
     _index_scores_nvfp4_kernel,
 )
 
-#: Opt-out switch for SM100/SM103 tcgen05 NVFP4 index scoring.
-#: Default: on ("1"). Set to "0" to force the Triton fallback for numeric A/B checks.
-_NVFP4_IDX_TCGEN05 = os.environ.get("TLLM_SHORTCUT_NVFP4_IDX_TCGEN05", "1") == "1"
 _TCGEN05_SCORES_FN = None
 
 _E2M1_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
@@ -360,8 +354,7 @@ class IndexScoresNvfp4(OpWrapper):
         d = q.shape[1]
         tpb = cache.shape[1]
         can_tcgen05 = (
-            _NVFP4_IDX_TCGEN05
-            and q.is_cuda
+            q.is_cuda
             and torch.cuda.get_device_capability(q.device) in ((10, 0), (10, 3))
             and q.dtype == torch.bfloat16
             and q.stride(0) % 8 == 0

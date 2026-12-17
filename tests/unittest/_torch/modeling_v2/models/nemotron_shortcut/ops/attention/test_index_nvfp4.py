@@ -7,9 +7,6 @@ from __future__ import annotations
 import pytest
 import torch
 
-from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention import (
-    index_nvfp4 as _mod,
-)
 from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.ops.attention.index_nvfp4 import (
     index_key_store_nvfp4,
     index_scores_nvfp4,
@@ -192,9 +189,7 @@ def test_index_scores_nvfp4_certified_cells(cell, certifying):  # noqa: F811
 
 @_NEEDS_BLACKWELL
 @pytest.mark.parametrize("block_m", [8, 24])
-def test_index_scores_nvfp4_triton_fallback_handles_small_and_non_pow2_block_m(
-    block_m: int, monkeypatch
-):
+def test_index_scores_nvfp4_triton_fallback_handles_small_and_non_pow2_block_m(block_m: int):
     dev = torch.device("cuda")
     tpb, d = 32, 128
     cache, offsets, _, row_req, _, row_len, gen = _build_layout(
@@ -209,7 +204,6 @@ def test_index_scores_nvfp4_triton_fallback_handles_small_and_non_pow2_block_m(
     t_rows = torch.tensor([block_m], dtype=torch.int32, device=dev)
     logits = torch.full((block_m, 128), -1.0, dtype=torch.float32, device=dev)
 
-    monkeypatch.setattr(_mod, "_NVFP4_IDX_TCGEN05", False)
     index_scores_nvfp4(
         q, cache, offsets, 1, row_req, row_len, t_row0, t_rows, logits, splits=2, block_m=block_m
     )
