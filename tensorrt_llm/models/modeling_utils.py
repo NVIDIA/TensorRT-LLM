@@ -167,6 +167,13 @@ class QuantConfig(StrictBaseModel):
         "Number of Philox rounds for stochastic rounding PRNG. Higher values give better randomness."
     )
 
+    def _copy_for_kv_cache(self) -> "QuantConfig":
+        """Preserve resolved runtime dtypes and field defaults but recompute both KV modes."""
+        config = self.model_copy()
+        config.__dict__.pop("quant_mode", None)
+        config.__dict__.pop("layer_quant_mode", None)
+        return config
+
     @cached_property
     def quant_mode(self) -> QuantModeWrapper:
         quant_mode_list = [

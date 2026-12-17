@@ -62,7 +62,10 @@ def _attention(index, quant):
 
 
 def test_layerwise_kv_data_and_scales():
-    shared = QuantConfig(quant_algo="NVFP4")
+    # The worker resolves the recurrent state dtype before constructing the model.
+    shared = QuantConfig(quant_algo="NVFP4").model_copy(
+        update={"mamba_ssm_cache_dtype": torch.bfloat16}
+    )
     assert not shared.layer_quant_mode.has_fp4_kv_cache()
     layers = {f"model.layers.{i}.self_attn": _attention(i, shared) for i in (2, 0, 1)}
     recipe = {"model.layers.0.self_attn": "FP8", "model.layers.1.self_attn.attn": "NVFP4"}
@@ -70,6 +73,7 @@ def test_layerwise_kv_data_and_scales():
     for layer in layers.values():
         assert layer.qkv_proj.quant_config == layer.quant_config
         assert layer.quant_config.quant_algo == shared.quant_algo
+        assert layer.quant_config.mamba_ssm_cache_dtype == torch.bfloat16
         assert nvfp4_scaling_vector_size(layer.qkv_proj.quant_config) == 16
         layer.attn = SimpleNamespace(quant_mode=layer.quant_config.layer_quant_mode)
     assert shared.kv_cache_quant_algo is None
