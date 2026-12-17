@@ -2587,14 +2587,7 @@ def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
         max_beam_width=num_beams,
         device="cpu",
     )
-    # Without log-probs, the two full-length float32 log-prob buffers stay None.
-    cba = store.ensure_cba(need_log_probs=False)
-    assert cba.original_log_probs is None and cba.cba_log_probs is None
-    # Upgrading to need_log_probs allocates them lazily without replacing cba_tokens.
-    cba_tokens_ref = cba.cba_tokens
-    cba = store.ensure_cba(need_log_probs=True)
-    assert cba.cba_tokens is cba_tokens_ref
-    assert cba.original_log_probs is not None and cba.cba_log_probs is not None
+    cba = store.ensure_cba()
 
     store.cache_indirection.zero_()
     store.original_tokens.zero_()
@@ -2708,48 +2701,6 @@ def test_cba_group_host_gathers_generated_window_independent_of_prompt_spread(
     assert h_mixed is not None
     torch.testing.assert_close(
         h_mixed.tokens, torch.tensor([[31, 32], [41, 42]], dtype=torch.int32))
-
-
-@pytest.mark.cpu_only
-def test_beam_search_cba_runs_without_log_prob_buffers() -> None:
-    """beam_search_sampling_batch_cba works when lazy log-prob buffers are None."""
-    K, vocab, end_id = 2, 5, 4
-    prompt, gen = 2, 2
-    m = _make_cba_metadata(max_batch=2,
-                           K=K,
-                           attn_len=8,
-                           snap_len=6,
-                           seq_len=prompt + gen,
-                           prompt_len=prompt,
-                           end_id=end_id,
-                           batch=1)
-    assert m.cba is not None
-    m.cba.original_log_probs = None
-    m.cba.cba_log_probs = None
-    for b in range(K):
-        m.cache_indirection[0, b, :] = b
-        m.cba.original_tokens[0, b, prompt:prompt + gen] = torch.tensor(
-            [10 * (b + 1), 10 * (b + 1) + 1], dtype=torch.int32)
-    m.cum_log_probs[0] = torch.tensor([-1.0, -1.5])
-    logits = torch.full((K, vocab), -50.0)
-    logits[0, end_id] = 10.0
-    logits[0, 1] = 8.0
-    logits[1, 2] = 9.0
-
-    tokens, _ = beam_search_sampling_batch_cba(
-        logits=logits,
-        beam_width_in=K,
-        beam_width_out=K,
-        beam_search_args=m,
-        temperature=1.0,
-        early_stopping=0,
-        length_penalty=1.0,
-        return_probs=False,
-    )
-    assert tokens[0].tolist() == [2, 1]
-    assert m.cba.cba_lengths[0, 0].item() == gen + 1
-    assert m.cba.cba_tokens[0, 0, :gen + 1].tolist() == [10, 11, end_id]
-    assert m.cba.original_log_probs is None and m.cba.cba_log_probs is None
 
 
 def _beam_params(

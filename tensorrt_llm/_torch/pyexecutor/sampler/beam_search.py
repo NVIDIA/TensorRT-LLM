@@ -152,14 +152,12 @@ class _CBAFields:
     """[max_num_sequences] int32, per-slot CBA capacity (the request's
     maximum beam width). Differs from the step's beam_width_out for
     variable-beam-width requests."""
-    original_log_probs: Optional[torch.Tensor] = None
+    original_log_probs: torch.Tensor
     """[max_num_sequences, max_beam_width, max_seq_len] float32, uncorrected
-    per-slot sampled log-prob per step (log-prob analog of original_tokens).
-    Allocated lazily on the first beam-search request that asks for log-probs."""
-    cba_log_probs: Optional[torch.Tensor] = None
+    per-slot sampled log-prob per step (log-prob analog of original_tokens)."""
+    cba_log_probs: torch.Tensor
     """[max_num_sequences, max_beam_width, max_seq_len] float32, per-token
-    log-probs of the CBA path snapshots. Allocated alongside
-    ``original_log_probs``."""
+    log-probs of the CBA path snapshots."""
 
 
 @dataclass(kw_only=True)
@@ -269,17 +267,15 @@ class BeamSearchStore:
             batch_dones=torch.zeros((max_num_sequences,), device=device, dtype=torch.bool),
         )
 
-    def ensure_cba(self, *, need_log_probs: bool = False) -> _CBAFields:
+    def ensure_cba(self) -> _CBAFields:
         """Allocate the CBA tensors on first use and return them.
 
         Called when the first beam-search request is admitted, whatever its
-        early_stopping mode; idempotent afterwards. The per-token log-prob
-        history buffers (``original_log_probs`` and ``cba_log_probs``) stay
-        unallocated until a beam-search request asks for log-probs.
+        early_stopping mode; idempotent afterwards.
         """
-        shape = tuple(self.original_tokens.shape)
-        device = self.original_tokens.device
         if self.cba is None:
+            shape = tuple(self.original_tokens.shape)
+            device = self.original_tokens.device
             per_beam = shape[:-1]
             num_sequences = shape[0]
             self.cba = _CBAFields(
@@ -290,22 +286,9 @@ class BeamSearchStore:
                 ),
                 cba_lengths=int_tensor(per_beam, device=device),
                 cba_caps=int_tensor((num_sequences,), device=device),
-                original_log_probs=(
-                    torch.zeros(shape, device=device, dtype=torch.float32)
-                    if need_log_probs
-                    else None
-                ),
-                cba_log_probs=(
-                    torch.zeros(shape, device=device, dtype=torch.float32)
-                    if need_log_probs
-                    else None
-                ),
+                original_log_probs=torch.zeros(shape, device=device, dtype=torch.float32),
+                cba_log_probs=torch.zeros(shape, device=device, dtype=torch.float32),
             )
-        elif need_log_probs and self.cba.original_log_probs is None:
-            orig_lp = torch.zeros(shape, device=device, dtype=torch.float32)
-            cba_lp = torch.zeros(shape, device=device, dtype=torch.float32)
-            self.cba.original_log_probs = orig_lp
-            self.cba.cba_log_probs = cba_lp
         return self.cba
 
 
@@ -570,9 +553,8 @@ class CBAStepResult(NamedTuple):
     """[bs, pool_width] int32, merged CBA pool lengths."""
     merged_tokens: torch.Tensor
     """[bs, pool_width, snap_len] int32, merged CBA pool path snapshots."""
-    merged_lps: Optional[torch.Tensor]
-    """[bs, pool_width, snap_len] float32, merged CBA pool per-token log-probs
-    (None when log-prob history buffers are not allocated)."""
+    merged_lps: torch.Tensor
+    """[bs, pool_width, snap_len] float32, merged CBA pool per-token log-probs."""
     done: torch.Tensor
     """[bs] bool, per-slot beam-search termination verdict."""
 
@@ -589,7 +571,7 @@ def _cba_step_math(
     exponent: torch.Tensor,  # [bs, 1] float32, 0 == no length penalty
     cache_indirection: torch.Tensor,
     original_tokens: torch.Tensor,
-    original_log_probs: Optional[torch.Tensor],
+    original_log_probs: torch.Tensor,
     cum_log_probs: torch.Tensor,
     pending_harvest: torch.Tensor,
     end_ids: torch.Tensor,
@@ -599,7 +581,7 @@ def _cba_step_math(
     cba_cum_log_probs: torch.Tensor,
     cba_lengths: torch.Tensor,
     cba_tokens: torch.Tensor,
-    cba_log_probs: Optional[torch.Tensor],
+    cba_log_probs: torch.Tensor,
     # static (graph-specializing) parameters
     beam_width_in: int,
     num_beams: int,
@@ -731,18 +713,14 @@ def _cba_step_math(
     merged_len = all_len.gather(1, top_i)
     top_i_wide = top_i.unsqueeze(-1).expand(-1, -1, snap_len)
     merged_tokens = all_tokens.gather(1, top_i_wide)
-    merged_lps: Optional[torch.Tensor] = None
-    if original_log_probs is not None and cba_log_probs is not None:
-        lp_at = torch.gather(original_log_probs[slots, :beam_width_in], 2, step_idx_e)
-        new_lp_paths = torch.gather(lp_at, 1, src_beam).masked_fill(~t_valid, 0.0)
-        # the terminating token's own log-prob = candidate cum - parent cum
-        parent_cum = cum_log_probs[slots, :beam_width_in].gather(1, cand_pred.long())
-        new_lp_paths = new_lp_paths.scatter(2, end_pos, (cand_cum - parent_cum).unsqueeze(-1))
-        harvest_lp_paths = torch.gather(lp_at, 1, ind_at).masked_fill(~t_valid, 0.0)
-        all_lps = torch.cat(
-            [cba_log_probs[slots, :, :snap_len], new_lp_paths, harvest_lp_paths], dim=1
-        )
-        merged_lps = all_lps.gather(1, top_i_wide)
+    lp_at = torch.gather(original_log_probs[slots, :beam_width_in], 2, step_idx_e)
+    new_lp_paths = torch.gather(lp_at, 1, src_beam).masked_fill(~t_valid, 0.0)
+    # the terminating token's own log-prob = candidate cum - parent cum
+    parent_cum = cum_log_probs[slots, :beam_width_in].gather(1, cand_pred.long())
+    new_lp_paths = new_lp_paths.scatter(2, end_pos, (cand_cum - parent_cum).unsqueeze(-1))
+    harvest_lp_paths = torch.gather(lp_at, 1, ind_at).masked_fill(~t_valid, 0.0)
+    all_lps = torch.cat([cba_log_probs[slots, :, :snap_len], new_lp_paths, harvest_lp_paths], dim=1)
+    merged_lps = all_lps.gather(1, top_i_wide)
 
     # --- Done verdict: CBA full, and the best candidate's
     # attainable normalized score cannot beat the worst kept entry.
@@ -991,8 +969,7 @@ def beam_search_sampling_batch_cba(
     cba.cba_cum_log_probs[slots] = merged_cum
     cba.cba_lengths[slots] = merged_len
     cba.cba_tokens[slots, :, :snap_len] = merged_tokens
-    if merged_lps is not None and cba.cba_log_probs is not None:
-        cba.cba_log_probs[slots, :, :snap_len] = merged_lps
+    cba.cba_log_probs[slots, :, :snap_len] = merged_lps
     cba.batch_dones[slots] = done
     # The latch is one-shot: the beams it named have just been pooled and their
     # slots refilled with unrelated continuations, so leaving it set would
@@ -1023,9 +1000,8 @@ def beam_search_sampling_batch_cba(
 
     # --- Beam-slot state updates (same contract as beam_search_sampling_batch_cba).
     args.predecessor_beams[slots, :num_beams] = slot_pred
-    # Advanced indexing returns a detached [bs, beam_width_in, attn_len] copy of
-    # the active slots, so gather does not alias args.cache_indirection and
-    # needs no persistent full-store scratch buffer.
+    # Indexing with slots copies the rows, so the gather reads a snapshot that
+    # the write-back to args.cache_indirection below cannot overwrite.
     prev_cache_indirection = args.cache_indirection[slots, :beam_width_in]
     cache_indirection = torch.gather(
         prev_cache_indirection,
@@ -1038,17 +1014,9 @@ def beam_search_sampling_batch_cba(
     args.cache_indirection[slots, :num_beams] = cache_indirection
 
     args.new_log_probs[slots, :num_beams] = step_log_probs
-    # Record this step's per-slot log-prob at the emission position so path
-    # snapshots can recover per-token log-probs (analog of original_tokens).
-    # Advanced indexing copies, so scatter into the copy and write it back.
-    if cba.original_log_probs is not None:
-        beam_log_probs = cba.original_log_probs[slots, :num_beams]
-        beam_log_probs.scatter_(
-            2,
-            args.seq_lens.view(-1, 1, 1).expand(-1, num_beams, 1).long(),
-            step_log_probs.unsqueeze(-1),
-        )
-        cba.original_log_probs[slots, :num_beams] = beam_log_probs
+    # Record this step's per-slot log-prob at the emission position with a point
+    # write (analog of _update_original_tokens) instead of a full-width round trip.
+    cba.original_log_probs[slots, :num_beams, args.seq_lens.long()] = step_log_probs
     args.cum_log_probs[slots, :num_beams] = slot_cum
     return _pad_next_tokens(slot_tok, args.finished_beams.size(1)), softmax
 
@@ -1256,10 +1224,8 @@ def prepare_beam_search(
         cba.cba_cum_log_probs.index_fill_(0, seq_slots_long, 0)
         cba.cba_normed_scores.index_fill_(0, seq_slots_long, float("-inf"))
         cba.cba_lengths.index_fill_(0, seq_slots_long, 0)
-        if cba.original_log_probs is not None:
-            cba.original_log_probs.index_fill_(0, seq_slots_long, 0)
-        if cba.cba_log_probs is not None:
-            cba.cba_log_probs.index_fill_(0, seq_slots_long, 0)
+        cba.original_log_probs.index_fill_(0, seq_slots_long, 0)
+        cba.cba_log_probs.index_fill_(0, seq_slots_long, 0)
         cba.cba_caps.index_copy_(0, seq_slots_long, beam_caps_cuda)
 
 
@@ -1823,9 +1789,6 @@ class BeamSearchHandler:
             )
         ).all(dim=1)
         return_log_probs = any(request.py_return_log_probs for request in cba_requests)
-        if return_log_probs:
-            assert cba.original_log_probs is not None
-            assert cba.cba_log_probs is not None
         max_active_width = max(_get_beam_width_out(request) for request in cba_requests)
         # Gather each request's active-beam generated window in one fused kernel
         # so D2H traffic scales with max_generated instead of prompt-length spread.
@@ -1852,7 +1815,7 @@ class BeamSearchHandler:
             ),
             cba_log_probs=(
                 d2h_copier(cba.cba_log_probs[slots_device, :, :snap_width])
-                if return_log_probs and cba.cba_log_probs is not None
+                if return_log_probs
                 else None
             ),
         )
