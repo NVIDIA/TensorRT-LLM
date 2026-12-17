@@ -258,9 +258,88 @@ def test_options_reach_route_through_the_checkpoint_config():
     assert options_of(config.pretrained_config) == Sm120Tp4Options(**options)
 
 
-def test_no_options_means_every_optimization_off():
+def test_no_options_key_means_the_defaults():
+    """No key: the loader reads defaults (all on but the BA kernel), and route sees no explicit request."""
     assert options_of(_fp8_config()) is None
-    assert not Sm120Tp4Options().any_enabled
+    defaults = Sm120Tp4Options()
+    assert defaults.any_enabled and not defaults.ba_kernel
+    assert defaults.replay_value_tile == 32 and defaults.host_allreduce
+    assert defaults.keep_fp8_qkvz and defaults.reduced_draft_head
+
+
+_SPECS = {
+    "none": None,
+    "mtp3": MTPDecodingConfig(max_draft_len=3),
+    "dflash7": DFlashDecodingConfig(max_draft_len=7, speculative_model="dummy_drafter"),
+}
+
+
+@pytest.mark.parametrize("mode", ["auto", "require"])
+@pytest.mark.parametrize("spec", list(_SPECS))
+def test_default_options_claim_every_deployment_the_target_claimed_before(spec, mode):
+    """Default-on options must not change what routes: no key, an empty mapping, or only the BA kernel."""
+    expected = _TARGET + ("DFlash" if spec == "dflash7" else "")
+    for attrs in ({}, {OPTIONS_KEY: {}}, {OPTIONS_KEY: dict(ba_kernel=True)}):
+        config = _config(spec_config=_SPECS[spec], **attrs)
+        assert _qualified(modeling_v2_resolve(config, _args(mode))) == expected
+
+
+@pytest.mark.parametrize("spec", list(_SPECS))
+def test_default_options_never_decline_on_a_gpu_below_the_sm_gate(spec, monkeypatch):
+    """24 SMs cannot host the 32 spinning blocks: the loader turns the host all-reduce off, route still claims."""
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: SimpleNamespace(name="sm120", multi_processor_count=24),
+    )
+    assert modeling_v2_resolve(_config(spec_config=_SPECS[spec]), _args("auto")) is not None
+    explicit_other = {OPTIONS_KEY: dict(keep_fp8_qkvz=True)}
+    config = _config(spec_config=_SPECS[spec], **explicit_other)
+    assert modeling_v2_resolve(config, _args("auto")) is not None
+
+
+def test_an_explicit_host_allreduce_below_the_sm_gate_is_an_error(monkeypatch):
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda *a, **k: SimpleNamespace(name="sm120", multi_processor_count=24),
+    )
+    config = _config(**{OPTIONS_KEY: dict(host_allreduce=True)})
+    with pytest.raises(ValueError, match="host_allreduce_num_blocks=32 exceeds the 24 SMs"):
+        modeling_v2_resolve(config, _args("auto"))
+
+
+@pytest.mark.parametrize("spec", list(_SPECS))
+def test_every_option_can_be_switched_off_explicitly(spec):
+    off = dict(
+        replay_value_tile=None,
+        ba_kernel=False,
+        keep_fp8_qkvz=False,
+        host_allreduce=False,
+        reduced_draft_head=False,
+    )
+    config = _config(spec_config=_SPECS[spec], **{OPTIONS_KEY: off})
+    assert modeling_v2_resolve(config, _args("auto")) is not None
+    assert not options_of(config.pretrained_config).any_enabled
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        dict(replay_value_tile=32),
+        dict(reduced_draft_head=True),
+        dict(draft_vocab_size=1024),
+    ],
+)
+def test_explicit_speculative_only_options_without_speculation_are_an_error(option):
+    config = _config(**{OPTIONS_KEY: option})
+    with pytest.raises(ValueError, match="needs speculative decoding"):
+        modeling_v2_resolve(config, _args("auto"))
+
+
+def test_explicit_off_speculative_only_options_without_speculation_route():
+    off = dict(replay_value_tile=None, reduced_draft_head=False)
+    assert modeling_v2_resolve(_config(**{OPTIONS_KEY: off}), _args("auto")) is not None
 
 
 @pytest.mark.parametrize(

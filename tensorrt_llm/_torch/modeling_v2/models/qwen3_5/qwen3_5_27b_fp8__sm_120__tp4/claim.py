@@ -148,16 +148,22 @@ def check_engine(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
 
 
 def check_options(options: Sm120Tp4Options | None, spec_config, vocab_size: int) -> None:
-    """Refuse an option the deployment cannot honor. Raises `ValueError` (never `NoTarget`): an option the user
-    asked for is not dropped by falling back."""
+    """Refuse an option the user set that the deployment cannot honor. Raises `ValueError` (never `NoTarget`):
+    an option the user asked for is not dropped by falling back.
+
+    An option left at its default is never checked here: a default must not make the target decline a
+    deployment it claimed before. The loader turns a default that cannot run off (see `resolve_options`).
+    """
     if options is None:
         return
     if spec_config is None:
-        for name, on in (
-            ("replay_value_tile", options.replay_value_tile is not None),
-            ("draft_vocab_file", options.draft_vocab_file is not None),
+        for name in (
+            "replay_value_tile",
+            "reduced_draft_head",
+            "draft_vocab_size",
+            "draft_vocab_file",
         ):
-            if on:
+            if options.explicit_on(name):
                 raise ValueError(
                     f"{name} needs speculative decoding (MTP or DFlash): it applies to the "
                     "speculative-decoding step, and none runs"
@@ -171,7 +177,14 @@ def check_options(options: Sm120Tp4Options | None, spec_config, vocab_size: int)
                 f"draft_vocab_file holds {len(ids)} ids; it needs at least {TP_SIZE} (one per "
                 "tensor-parallel rank)"
             )
-    if options.host_allreduce:
+    if options.draft_vocab_size < TP_SIZE and options.explicit_on("draft_vocab_size"):
+        raise ValueError(
+            f"draft_vocab_size={options.draft_vocab_size}; it needs at least {TP_SIZE} (one per "
+            "tensor-parallel rank)"
+        )
+    if options.host_allreduce and (
+        options.is_explicit("host_allreduce") or options.is_explicit("host_allreduce_num_blocks")
+    ):
         sm_count = _sm_count()
         if options.host_allreduce_num_blocks > sm_count:
             raise ValueError(

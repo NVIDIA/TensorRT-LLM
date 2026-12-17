@@ -1,11 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Post-load construction of the objects the opt-in options need.
+"""Post-load construction of the objects the options need.
 
 `build_runtime` runs once, collectively on every TP rank, after the weights are loaded and
 before any CUDA graph is captured. Nothing here runs in a forward: the ops it returns are
-built, and the forward only launches them. An option that is on but cannot be honored
-raises; it is never silently dropped.
+built, and the forward only launches them. An option the user set that cannot be honored
+raises. A default option that cannot run (the host all-reduce failed to start, the head or the
+speculative decoding is not there) is turned off with one warning, and the target runs the
+unoptimized path; every rank agrees on that, so no rank keeps what its peers lack.
 """
 
 from __future__ import annotations
@@ -17,10 +19,10 @@ import torch
 
 from tensorrt_llm.logger import logger
 
-from .head.reduced_draft_head import ReducedVocabDraftHead, load_draft_vocab
+from .head.reduced_draft_head import ReducedVocabDraftHead, check_head_weight, load_draft_vocab
 from .ops.comm.host_mailbox_allreduce import HostMailbox
 from .ops.gemm.sm120_inproj_ba import BaWorkspace
-from .options import Sm120Tp4Options
+from .options import Sm120Tp4Options, draft_vocab_ids
 
 # in_proj_ba rows per TP4 rank: 12 value heads x (b, a).
 BA_OUT_FEATURES = 24
@@ -59,13 +61,21 @@ def describe_active(
         else f"on(max_tokens={options.host_allreduce_max_tokens},"
         f"blocks={options.host_allreduce_num_blocks})",
         "ba_kernel": "on" if runtime.ba_workspace is not None else "off",
-        "replay_value_tile": options.replay_value_tile or "default",
+        "replay_value_tile": (options.replay_value_tile or "default") if speculative else "n/a",
         "reduced_head": "off"
         if head is None
-        else f"on(ids/rank={head.m},file={options.draft_vocab_file})",
+        else f"on(ids/rank={head.m},"
+        f"{'file=' + options.draft_vocab_file if options.draft_vocab_file else 'lowest_ids'})",
         "keep_fp8_qkvz": "on" if options.keep_fp8_qkvz else "off",
     }
-    path = "optimized" if options.any_enabled else "default"
+    active = (
+        mailbox is not None
+        or runtime.ba_workspace is not None
+        or head is not None
+        or options.keep_fp8_qkvz
+        or (speculative and options.replay_value_tile is not None)
+    )
+    path = "optimized" if active else "default"
     fields = " ".join(f"{k}={v}" for k, v in state.items())
     return (
         f"qwen3_5 fp8 sm120 tp4 options ({path} path): {fields} "
@@ -114,31 +124,81 @@ def build_runtime(
     all-gather (concatenation on dim 0) the reduced draft head uses at load and in forward;
     ``allreduce_fallback`` is the TP sum the host all-reduce runs above its row limit.
     """
+
+    def fall_back(message: str) -> None:
+        """One warning line (rank 0) for a default option that cannot run; the target runs without it."""
+        if mapping.tp_rank == 0:
+            logger.warning(
+                f"qwen3_5 fp8 sm120 tp4 default option {message}; using the unoptimized path"
+            )
+
     # Everything that can be refused is checked before the mailbox registers host memory.
     draft_ids = None
-    if options.draft_vocab_file is not None:
-        if not speculative:
+    head_requested = (
+        options.explicit_on("reduced_draft_head")
+        or options.draft_vocab_file is not None
+        or options.explicit_on("draft_vocab_size")
+    )
+    if options.reduced_draft_head and not speculative:
+        if head_requested:
             raise ValueError(
-                "draft_vocab_file needs MTP or DFlash speculative decoding (no drafter runs)"
+                "the reduced draft head needs MTP or DFlash speculative decoding (no drafter runs)"
             )
+        # A default option: with no drafter there is no head to restrict, and nothing to report.
+    elif options.reduced_draft_head:
+        strict = head_requested
+        problem = None
         if lm_head_weight is None:
-            raise ValueError("draft_vocab_file needs the lm_head weight shard")
-        draft_ids = _shared_draft_vocab(options.draft_vocab_file, vocab_size, mapping, broadcast)
+            problem = "the lm_head weight shard is missing"
+        else:
+            try:
+                check_head_weight(lm_head_weight, mapping.tp_size, vocab_size)
+            except ValueError as exc:
+                problem = str(exc)
+        if problem is not None:
+            if strict:
+                raise ValueError(
+                    f"the reduced draft head needs the lm_head weight shard: {problem}"
+                )
+            fall_back(f"reduced_draft_head is off: {problem}")
+        elif options.draft_vocab_file is not None:
+            draft_ids = _shared_draft_vocab(
+                options.draft_vocab_file, vocab_size, mapping, broadcast
+            )
+        else:
+            draft_ids = draft_vocab_ids(options, vocab_size)
+            if len(draft_ids) < mapping.tp_size:
+                if strict:
+                    raise ValueError(
+                        f"draft_vocab_size={len(draft_ids)} cannot cover {mapping.tp_size} ranks"
+                    )
+                fall_back(
+                    f"reduced_draft_head is off: {len(draft_ids)} draft ids cannot cover "
+                    f"{mapping.tp_size} tensor-parallel ranks"
+                )
+                draft_ids = None
     runtime = Sm120Tp4Runtime()
     try:
         if options.ba_kernel:
             runtime.ba_workspace = BaWorkspace(BA_OUT_FEATURES, device)
         if options.host_allreduce:
-            runtime.host_allreduce = HostMailbox.create(
-                mapping,
-                hidden_size,
-                options.host_allreduce_max_tokens,
-                options.host_allreduce_num_blocks,
-                broadcast,
-                barrier,
-                allreduce_fallback,
-                enable_attention_dp=enable_attention_dp,
-            )
+            try:
+                runtime.host_allreduce = HostMailbox.create(
+                    mapping,
+                    hidden_size,
+                    options.host_allreduce_max_tokens,
+                    options.host_allreduce_num_blocks,
+                    broadcast,
+                    barrier,
+                    allreduce_fallback,
+                    enable_attention_dp=enable_attention_dp,
+                )
+            except Exception as exc:
+                # `create` fails on every rank together (the group agrees on a startup failure), so the
+                # ranks stay consistent when a default option falls back.
+                if options.is_explicit("host_allreduce"):
+                    raise
+                fall_back(f"host_allreduce is off: {type(exc).__name__}: {exc}")
         if draft_ids is not None:
             runtime.draft_head = ReducedVocabDraftHead(
                 lm_head_weight,

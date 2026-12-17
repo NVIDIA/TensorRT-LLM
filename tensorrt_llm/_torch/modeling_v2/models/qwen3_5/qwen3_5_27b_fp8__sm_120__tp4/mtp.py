@@ -64,7 +64,9 @@ Integration (target side)::
     )
     for layer in draft_model.mtp_layers:
         layer.attach(services)
-    install_reduced_draft_head(spec_worker, self.runtime.draft_head)  # draft_vocab_file only
+    install_reduced_draft_head(
+        spec_worker, self.runtime.draft_head
+    )  # None when the reduced head is off
 
 The shell must be a ``SpecDecOneEngineForCausalLM`` (it builds the drafter and the worker); the
 drafter's ``lm_head`` is the shell's and is never called: the head reads ``weights["lm_head.weight"]``

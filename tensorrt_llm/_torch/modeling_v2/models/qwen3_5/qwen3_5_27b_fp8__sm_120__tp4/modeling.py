@@ -13,7 +13,7 @@ Each layer ends in a row-parallel projection (attention `o_proj`, Gated-DeltaNet
 `down`) whose partial sums are all-reduced across the TP group, then fused with the residual add
 and the next RMSNorm (`gemma_add_rmsnorm`, applied as `1 + w` in fp32).
 
-The weights are loaded per rank by `weights.py`; options (`options.py`) are all off by default.
+The weights are loaded per rank by `weights.py`; options (`options.py`) are on by default, except `ba_kernel`.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForC
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm._utils import mpi_barrier, mpi_broadcast
+from tensorrt_llm.logger import logger
 
 from . import weights as _weights
 from .cache_manager import Qwen3527BSm120Tp4CacheManager
@@ -66,7 +67,7 @@ from .ops.ssm.causal_conv1d_update import causal_conv1d_update
 from .ops.ssm.causal_conv1d_verify import causal_conv1d_verify
 from .ops.ssm.gdn_decode import gdn_decode
 from .ops.ssm.gdn_prefill import gdn_prefill
-from .options import Sm120Tp4Options, options_of
+from .options import Sm120Tp4Options, options_of, resolve_options
 from .runtime_options import Sm120Tp4Runtime, build_runtime
 
 _TEXT_ONLY = (
@@ -177,11 +178,13 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self.hidden = cfg.hidden_size
         self.vocab = cfg.vocab_size
         self.eps = cfg.rms_norm_eps
-        self.options: Sm120Tp4Options = options_of(cfg) or Sm120Tp4Options()
-        # The fused projection has no separate b/a or FP8 q/k/v/z weight, which these two options need.
-        self._fuse_projections = self.options.fuse_projections
         self.spec_config = getattr(model_config, "spec_config", None)
         self.dims = _weights.Qwen35Dims.from_config(cfg, mapping.tp_size)
+        # A default option that cannot run here is turned off with one warning; an explicit one was
+        # already refused by the claim.
+        self.options: Sm120Tp4Options = self._resolve_options(options_of(cfg))
+        # The fused projection has no separate b/a or FP8 q/k/v/z weight, which these two options need.
+        self._fuse_projections = self.options.fuse_projections
         d = self.dims
         self.num_layers = d.num_layers
         self.is_attn = list(d.is_attn)
@@ -236,6 +239,20 @@ class Qwen3527BTp4ModelingV2(DecoderModel):
         self.embed_tokens = MtpEmbedTokens(lambda: self.w.get("embed_tokens.weight"))
         self._layer_caches: dict | None = None
         self._arange: torch.Tensor | None = None
+
+    def _resolve_options(self, options: Sm120Tp4Options | None) -> Sm120Tp4Options:
+        sm_count = (
+            torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+            if torch.cuda.is_available()
+            else None
+        )
+        resolved, messages = resolve_options(options, dims=self.dims, sm_count=sm_count)
+        if self.mapping.tp_rank == 0:
+            for message in messages:
+                logger.warning(
+                    f"qwen3_5 fp8 sm120 tp4 default option {message}; using the unoptimized path"
+                )
+        return resolved
 
     @property
     def mtp_layer_cls(self):

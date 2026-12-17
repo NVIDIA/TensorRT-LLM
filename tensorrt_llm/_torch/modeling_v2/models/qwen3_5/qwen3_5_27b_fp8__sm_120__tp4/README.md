@@ -15,27 +15,64 @@ of 16 or more generation requests needs the partitioned replay, which the target
 implement), MTP on a checkpoint with `mtp_num_hidden_layers=0`, a DFlash drafter trained with
 blocks smaller than `max_draft_len + 1`, a model dtype other than bf16, and an enabled prefill
 CUDA-graph backend. Under `auto` the built-in model serves instead; under `require` the reason
-is raised. Options the target cannot honour (unknown keys, bad values, an option with no
-claiming target, a `draft_vocab_file` with fewer ids than TP ranks) raise `ValueError` rather
-than being ignored.
+is raised. Options you set that the target cannot honour (unknown keys, bad values, an option with
+no claiming target, a `draft_vocab_file` with fewer ids than TP ranks) raise `ValueError` rather
+than being ignored. Default options never cause a decline.
 
-## Opt-in options
+## Options
 
-Everything below is off by default; the default path equals the built-in numerics. Options are
-passed as `LLM(model_kwargs={"sm120_tp4_options": {...}})` or in the YAML under `model_kwargs`.
+The target serves one model on one hardware target, so its optimizations are on by default. Only
+`ba_kernel` is off (it changes the numerics slightly, and so the draft acceptance). With no options key, the target
+runs the optimized path. Set an option in `LLM(model_kwargs={"sm120_tp4_options": {...}})` or in the
+YAML under `model_kwargs`. Every option can be switched off there.
 
-| Option | Default | Constraint | Lossy |
-|---|---|---|---|
-| `replay_value_tile` | none | only `32` | no (bitwise identical to the default) |
-| `ba_kernel` | false | split-K kernel for the tiny `in_proj_ba` GEMM (<= 64 rows); selects unfused projections | slightly (not bit-identical) |
-| `keep_fp8_qkvz` | false | keeps the q/k/v/z projection FP8 with fp32 block scales; selects unfused projections | yes |
-| `host_allreduce` (+ `host_allreduce_max_tokens` 16, `host_allreduce_num_blocks` 32) | false | host-memory all-reduce for <= max_tokens rows, sums in rank order; a peer that misses the poll budget traps the step; a startup failure on any rank fails every rank | no (fixed summation order) |
-| `draft_vocab_file` | none | JSON list of token ids (>= TP size) restricting the drafter's lm_head (MTP head or DFlash); rank 0 reads it and shares the list; up to 64 rows per step use the reduced head, greedy steps above that keep the stock sharded argmax | affects draft acceptance only, not target outputs |
+| Option | Default | Turn off | Fallback when a default cannot run | Lossy |
+|---|---|---|---|---|
+| `replay_value_tile` | `32` | `replay_value_tile: null` | none needed: it only applies to the speculative replay | no (bitwise identical to the untiled kernel) |
+| `ba_kernel` | `false` | n/a | n/a | slightly (not bit-identical) |
+| `keep_fp8_qkvz` | `true` | `keep_fp8_qkvz: false` | the unfused bf16 q/k/v/z projection, when the checkpoint layout does not allow the FP8 one | yes |
+| `host_allreduce` (+ `host_allreduce_max_tokens` 16, `host_allreduce_num_blocks` 32) | `true` | `host_allreduce: false` | the NCCL all-reduce, when the GPU has fewer SMs than `host_allreduce_num_blocks`, the JIT build fails, `/dev/shm` is unusable, or the setup is not TP4 | no (fixed summation order) |
+| `reduced_draft_head` (+ `draft_vocab_size` 32768, `draft_vocab_file` none) | `true` | `reduced_draft_head: false` | the full vocabulary head; no effect without MTP or DFlash | affects draft acceptance only, not target outputs |
+
+Notes:
+
+- `host_allreduce` is a host-memory all-reduce for up to `host_allreduce_max_tokens` rows. It sums in
+  rank order. A peer that misses the poll budget traps the step. A startup failure on any rank
+  fails the start on every rank, so the ranks always agree.
+- `reduced_draft_head` restricts the drafter's `lm_head` (the MTP head or the DFlash drafter) to a
+  subset of the vocabulary. Up to 64 rows per step use it. Greedy steps above that keep the stock
+  sharded argmax. The target verifies every draft against its full vocabulary, so the output tokens
+  do not change.
+- `ba_kernel` is a split-K kernel for the tiny `in_proj_ba` GEMM (up to 64 rows). `ba_kernel: true`
+  turns it on. `ba_kernel` and `keep_fp8_qkvz` select the unfused projections.
+
+### Default draft vocabulary
+
+The default subset is the lowest 32768 token ids (`draft_vocab_size`). Byte-level BPE gives the
+earliest merges, the most frequent pieces of the tokenizer's training text, the lowest ids. The
+rule comes from the tokenizer alone. To use your own list, set
+`draft_vocab_file` to a JSON list of token ids (at least 4, unique, below the model vocabulary).
+A list that fits your own traffic can raise the acceptance. Rank 0 reads the file and shares the list.
+
+### Default or explicit
+
+The loader treats an option you set and an option left at its default differently.
+
+- An option you set explicitly that the deployment cannot honor raises `ValueError` (for example
+  `host_allreduce: true` on a GPU with too few SMs, or `replay_value_tile: 32` without speculative
+  decoding). The same holds for unknown keys, bad values and `draft_vocab_file` with the head off.
+- A default option that cannot run falls back to the unoptimized path and logs one warning line on
+  rank 0, for example `qwen3_5 fp8 sm120 tp4 default option host_allreduce is off: ...`. A default
+  never makes `route()` decline a deployment, and never fails a load.
+- Without speculative decoding, `replay_value_tile` and `reduced_draft_head` do not apply and log
+  nothing.
 
 At load the target logs one INFO line, `qwen3_5 fp8 sm120 tp4 options (optimized|default
-path): ...`, listing which options are active.
+path): ...`, that lists which options are active.
 
 ## Example
+
+The default needs no options key. To switch options, for example:
 
 ```yaml
 modeling_v2: require
@@ -51,9 +88,7 @@ speculative_config:
 #   attention_backend: VANILLA
 model_kwargs:
   sm120_tp4_options:
-    replay_value_tile: 32
-    ba_kernel: true
-    keep_fp8_qkvz: true
-    host_allreduce: true
-    draft_vocab_file: /path/to/draft_vocab_32k.json
+    host_allreduce: false        # example: use NCCL for the all-reduce
+    ba_kernel: true              # example: opt in to the BA kernel
+    draft_vocab_file: /path/to/draft_vocab.json   # example: your own draft vocabulary
 ```

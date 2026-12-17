@@ -69,7 +69,10 @@ def _globals(reader, dims, rank):
     """``embed_tokens``, ``norm`` and ``lm_head`` of ``rank``: the first three tensors the loader yields."""
     return dict(
         itertools.islice(
-            W.iter_rank_weights(reader, _small(dims), rank, Sm120Tp4Options(), DEV, True, False), 3
+            W.iter_rank_weights(
+                reader, _small(dims), rank, Sm120Tp4Options(keep_fp8_qkvz=False), DEV, True, False
+            ),
+            3,
         )
     )
 
@@ -117,7 +120,7 @@ def test_global_tensors(reader, dims):
 
 @pytest.mark.parametrize("layer", [0, 3])
 def test_mlp_tiles_checkpoint(reader, dims, layer):
-    ranks = _layer_ranks(reader, dims, layer, Sm120Tp4Options())
+    ranks = _layer_ranks(reader, dims, layer, Sm120Tp4Options(keep_fp8_qkvz=False))
     p, n = f"{_LM}.layers.{layer}.mlp", dims.inter_r
     # Each rank holds [gate_r ; up_r]; collect the gate and up halves across ranks.
     gate = torch.cat([r[f"layers.{layer}.mlp.gate_up.weight"][:n].cpu() for r in ranks])
@@ -199,10 +202,10 @@ def _block_dequant(weight, scale, block=128):
     return out
 
 
-def test_default_qkvz_is_bf16_dequant(reader, dims):
+def test_qkvz_without_keep_fp8_is_bf16_dequant(reader, dims):
     """Rank 1's default (bf16) in_proj_qkvz is [q; k; v; z], each the dequantized checkpoint slice."""
     d = dims
-    rank1 = _layer_ranks(reader, dims, 0, Sm120Tp4Options())[1]
+    rank1 = _layer_ranks(reader, dims, 0, Sm120Tp4Options(keep_fp8_qkvz=False))[1]
     w = rank1["layers.0.linear_attn.in_proj_qkvz.weight"]
     assert w.dtype == torch.bfloat16 and w.shape == (2 * d.lk + 2 * d.lv, d.hidden)
     assert "layers.0.linear_attn.in_proj_qkvz.weight_scale" not in rank1
@@ -229,7 +232,7 @@ def test_default_qkvz_is_bf16_dequant(reader, dims):
 
 def test_attention_layer_tiles_checkpoint(reader, dims):
     d = dims
-    ranks = _layer_ranks(reader, dims, 3, Sm120Tp4Options())
+    ranks = _layer_ranks(reader, dims, 3, Sm120Tp4Options(keep_fp8_qkvz=False))
     a, base = f"{_LM}.layers.3.self_attn", "layers.3.self_attn"
     name = f"{base}.qkv_proj.weight"
     for key, o, n in (
@@ -255,12 +258,16 @@ def test_attention_layer_tiles_checkpoint(reader, dims):
 
 
 def test_mtp_tiles_checkpoint(reader, dims):
-    ranks = _layer_ranks(reader, dims, 0, Sm120Tp4Options(), mtp=True)
+    ranks = _layer_ranks(reader, dims, 0, Sm120Tp4Options(keep_fp8_qkvz=False), mtp=True)
     # The replicated MTP tensors follow the layers in the loader's order: no layers, one rank.
     only_mtp = dataclasses.replace(dims, num_layers=0, is_attn=())
     tail = dict(
         itertools.islice(
-            W.iter_rank_weights(reader, only_mtp, 1, Sm120Tp4Options(), DEV, True, False), 3, None
+            W.iter_rank_weights(
+                reader, only_mtp, 1, Sm120Tp4Options(keep_fp8_qkvz=False), DEV, True, False
+            ),
+            3,
+            None,
         )
     )
     _same(tail["mtp.fc.weight"].cpu(), _full(reader, "mtp.fc.weight"))
@@ -311,7 +318,7 @@ def test_resmoothed_weights_stay_close(reader, dims):
                 f"layers.{layer}",
                 dims.is_attn[layer],
                 3,
-                Sm120Tp4Options(),
+                Sm120Tp4Options(keep_fp8_qkvz=False),
                 "cuda",
                 finalize,
             )
@@ -384,3 +391,10 @@ def test_unread_language_model_key_is_refused_and_vision_keys_are_not():
     ckpt[f"{_LM}.layers.0.mlp.unknown_proj.weight"] = torch.zeros(2, 2, dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="unknown_proj"):
         W.load_rank_weights(W.DictReader(ckpt), dims, 0, device="cpu")
+
+
+def test_default_options_keep_qkvz_in_fp8(reader, dims):
+    """The default options keep the q/k/v/z projection FP8 with block scales; keep_fp8_qkvz=False gives bf16."""
+    default = _layer_ranks(reader, dims, 0, Sm120Tp4Options())[1]
+    assert default["layers.0.linear_attn.in_proj_qkvz.weight"].dtype == torch.float8_e4m3fn
+    assert "layers.0.linear_attn.in_proj_qkvz.weight_scale" in default
