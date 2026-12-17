@@ -17,7 +17,7 @@
 
 import itertools
 import json
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -1297,6 +1297,7 @@ def test_infer_supports_a_last_frame_without_a_first_frame(
             num_frames=124,
             frame_rate=24.0,
             num_inference_steps=4,
+            _accepts_encoded_mp4=False,
         ),
     )
 
@@ -1328,11 +1329,13 @@ def test_infer_unwraps_the_executor_single_prompt_list() -> None:
             num_frames=124,
             frame_rate=24.0,
             num_inference_steps=2,
+            _accepts_encoded_mp4=False,
         ),
     )
 
     assert pipeline.infer(request) == "output"
     assert captured["prompt"] == "one public API prompt"
+    assert captured["stream_encode"] is False
 
 
 def test_prepare_request_derives_default_canvas_from_last_only_keyframe(
@@ -2126,12 +2129,14 @@ def test_h3_forward_decodes_only_on_vae_ranks(
         world_size=4, rank=rank, ulysses_size=4, parallel_vae_size=size
     )
     monkeypatch.setattr(MiniMaxH3Pipeline, "rank", property(lambda self: rank))
+    # This rank-local fixture models a VAE group with no CPU collective backend.
+    monkeypatch.setattr(torch.distributed, "get_backend_config", lambda group: "cuda:nccl")
     calls = []
     video_decode, audio_decode = pipeline._decode_video, pipeline._decode_audio
 
-    def decode_video(*args):
+    def decode_video(*args, **kwargs):
         calls.append("video")
-        return video_decode(*args)
+        return video_decode(*args, **kwargs)
 
     def decode_audio(*args):
         calls.append("audio")
@@ -2151,6 +2156,125 @@ def test_h3_forward_decodes_only_on_vae_ranks(
     assert calls == (["video", "audio"] if rank < size else [])
     assert (output.video is not None) == (rank < size)
     assert (output.audio is not None) == (rank < size)
+
+
+def test_parallel_encoder_start_failure_reaches_prepare_exchange(monkeypatch, tmp_path):
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    pipeline._parallel_vae_enabled = True
+    pipeline.pipeline_config.visual_gen_mapping = VisualGenMapping(
+        world_size=2, rank=0, ulysses_size=2, parallel_vae_size=2
+    )
+    pipeline.stream_encode_root = str(tmp_path)
+    encoder_type = family_pipeline.StreamingMp4Encoder
+    monkeypatch.setattr(encoder_type, "is_available", staticmethod(lambda: True))
+    monkeypatch.setattr(torch.distributed, "get_backend_config", lambda group: "cpu:gloo")
+    failure = MemoryError("writer startup failed")
+    outcomes = []
+
+    def fail_writer(*args, **kwargs):
+        raise failure
+
+    def exchange(error, *, group):
+        outcomes.append(error)
+        raise error
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.visual_gen.stream_encode._FfmpegCliEncoder", fail_writer
+    )
+    monkeypatch.setattr(family_pipeline, "synchronize_media_prepare_status", exchange)
+    with pytest.raises(MemoryError, match="writer startup failed"):
+        pipeline.forward(
+            prompt="a synthetic prompt",
+            seed=42,
+            height=32,
+            width=32,
+            num_frames=124,
+            frame_rate=24.0,
+            num_inference_steps=2,
+            stream_encode=True,
+        )
+    assert outcomes == [failure]
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("measured_post_denoise", "expected_post_denoise"),
+    [(None, 0.0), (0.75, 0.5)],
+    ids=["cpu-timer", "measured-post-denoise"],
+)
+def test_h3_forward_hands_audio_and_frames_to_the_stream_encoder(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    measured_post_denoise: float | None,
+    expected_post_denoise: float,
+) -> None:
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    if measured_post_denoise is not None:
+
+        def fill(self, output):
+            output.post_denoise = measured_post_denoise
+            return output
+
+        monkeypatch.setattr(family_pipeline.CudaPhaseTimer, "fill", fill)
+
+    finish_clock = iter([10.0, 10.125])
+    monkeypatch.setattr(
+        family_pipeline,
+        "time",
+        SimpleNamespace(time=family_pipeline.time.time, perf_counter=finish_clock.__next__),
+    )
+    pipeline = _SyntheticMiniMaxH3Pipeline()
+    audio = torch.zeros(1, 2, 32000)
+    frames = torch.zeros(124, 32, 32, 3, dtype=torch.uint8)
+    encoded = tmp_path / "clip.mp4"
+    events: list[str] = []
+
+    def set_audio(value):
+        assert value is audio
+        events.append("audio")
+
+    def push(value):
+        assert value is frames
+        events.append("frames")
+
+    def finish():
+        events.append("finish")
+        encoded.write_bytes(b"worker output")
+        return str(encoded)
+
+    def decode_video(*args, frame_sink):
+        assert frame_sink is not None
+        frame_sink(frames)
+        return None
+
+    encoder = SimpleNamespace(
+        set_audio=set_audio, push=push, finish=finish, backpressure_seconds=0.25
+    )
+
+    def stream_encoder(num_frames, enabled):
+        assert num_frames == len(frames) and enabled
+        return nullcontext(encoder)
+
+    monkeypatch.setattr(pipeline, "_stream_encoder", stream_encoder)
+    monkeypatch.setattr(pipeline, "_decode_audio", lambda *args: audio)
+    monkeypatch.setattr(pipeline, "_decode_video", decode_video)
+
+    output = pipeline.forward(
+        prompt="a synthetic prompt",
+        seed=42,
+        height=32,
+        width=32,
+        num_frames=124,
+        frame_rate=24.0,
+        num_inference_steps=2,
+        stream_encode=True,
+    )
+
+    assert events == ["audio", "frames", "finish"]
+    assert output.encoded_video_path == str(encoded) and encoded.is_file()
+    assert output.video is None and output.audio is None
+    assert output.encode_wait == 0.375
+    assert output.post_denoise == expected_post_denoise
 
 
 def test_pipeline_accepts_fa4_ulysses(monkeypatch: pytest.MonkeyPatch) -> None:

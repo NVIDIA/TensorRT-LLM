@@ -16,6 +16,7 @@
 # limitations under the License.
 
 import types
+from collections.abc import Callable
 
 import torch
 from diffusers.models.attention_dispatch import dispatch_attention_fn
@@ -580,7 +581,13 @@ def decode_video(
     num_latent_frames: int,
     latent_height: int,
     latent_width: int,
-) -> torch.Tensor:
+    frame_sink: Callable[[torch.Tensor], None] | None = None,
+) -> torch.Tensor | None:
+    """Decode video rows to ``(B, T, H, W, 3)`` uint8 frames.
+
+    With ``frame_sink``, the frames are not returned: the sink receives them per temporal chunk,
+    as ``(T_chunk, H, W, 3)`` uint8 of batch item 0, in order, with the same bytes.
+    """
     latents = unpatchify_video_tokens(
         rows[num_condition_rows:],
         num_latent_frames,
@@ -598,19 +605,50 @@ def decode_video(
         device=device,
     ).view(1, -1, 1, 1, 1)
     latents = latents * latents_std + latents_mean
-    with (
-        offloader.context_if_requested("vae"),
-        torch.autocast(
-            device_type=device.type,
-            dtype=torch.float16,
-            enabled=device.type == "cuda",
-        ),
-    ):
-        video = vae.decode(latents, return_dict=False)[0]
     pixel_mean = torch.tensor(MINIMAX_H3_PIXEL_MEAN, device=device).view(1, -1, 1, 1, 1)
     pixel_std = torch.tensor(MINIMAX_H3_PIXEL_STD, device=device).view(1, -1, 1, 1, 1)
-    video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
-    return (video.permute(0, 2, 3, 4, 1) * 255).round().to(torch.uint8)
+
+    def to_uint8(video: torch.Tensor) -> torch.Tensor:
+        video = (video.float() * pixel_std + pixel_mean).clamp(0, 1)
+        return (video.permute(0, 2, 3, 4, 1) * 255).round().to(torch.uint8)
+
+    sink_error: Exception | None = None
+    if frame_sink is not None:
+        if latents.shape[0] != 1:
+            raise ValueError("Streamed MiniMax-H3 video decode takes one video per request.")
+        if not isinstance(vae, TiledAutoencoderKLMiniMaxH3):
+            raise TypeError("Streamed MiniMax-H3 video decode needs TiledAutoencoderKLMiniMaxH3.")
+
+        def convert_and_sink(chunk: torch.Tensor) -> None:
+            nonlocal sink_error
+            if sink_error is not None:
+                return
+            try:
+                with torch.autocast(device_type=device.type, enabled=False):
+                    frame_sink(to_uint8(chunk)[0])
+            except Exception as error:
+                # Keep participating in VAE tile collectives after a rank-local sink failure.
+                sink_error = error
+
+        vae.decoded_chunk_sink = convert_and_sink
+    try:
+        with (
+            offloader.context_if_requested("vae"),
+            torch.autocast(
+                device_type=device.type,
+                dtype=torch.float16,
+                enabled=device.type == "cuda",
+            ),
+        ):
+            video = vae.decode(latents, return_dict=False)[0]
+    finally:
+        if frame_sink is not None:
+            vae.decoded_chunk_sink = None
+    if sink_error is not None:
+        raise sink_error
+    if frame_sink is not None:
+        return None
+    return to_uint8(video)
 
 
 def decode_audio(

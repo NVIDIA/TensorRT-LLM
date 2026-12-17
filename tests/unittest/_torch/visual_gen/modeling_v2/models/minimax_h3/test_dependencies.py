@@ -34,6 +34,8 @@ _VISUAL_GEN_SERVICES = {
     "pipeline_registry.register_pipeline",
     "sleep.PipelineSleepManager",
     "sleep.SleepRestoreMode",
+    "stream_encode.StreamingMp4Encoder",
+    "utils.synchronize_media_prepare_status",
 }
 _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.autotuner.AutoTuner",
@@ -47,6 +49,7 @@ _SHARED_SERVICES = {f"{_VG}.{name}" for name in _VISUAL_GEN_SERVICES} | {
     f"{_TORCH}.utils.get_last_power_of_2_num_tokens_buckets",
     f"{_TORCH}.utils.last_positive_power_of_2",
     f"{_V2}._native.load_native_op",
+    "tensorrt_llm._utils.env_switch",
     "tensorrt_llm._utils.get_sm_version",
     "tensorrt_llm._utils.is_sm_100f",
     "tensorrt_llm._utils.mpi_disabled",

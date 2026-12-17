@@ -175,6 +175,25 @@ def test_resolve_video_format_mp4_string_without_ffmpeg_raises():
             resolve_video_format("mp4")
 
 
+def test_a_stalled_ffmpeg_probe_counts_as_no_ffmpeg(tmp_path, monkeypatch):
+    stalled = tmp_path / "ffmpeg"
+    stalled.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+    stalled.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    monkeypatch.setattr(encoding, "_FFMPEG_PATH", None)
+    monkeypatch.setattr(encoding, "_FFMPEG_PROBE_TIMEOUT_SECONDS", 0.5)
+
+    started = time.monotonic()
+    assert encoding._check_ffmpeg_available() is False
+    assert time.monotonic() - started < 30
+    # A miss is not cached, so a later probe can still find a working ffmpeg.
+    assert encoding._FFMPEG_PATH == ""
+    stalled.write_text("#!/bin/sh\necho 'ffmpeg version test'\n")
+    monkeypatch.setattr(encoding, "_FFMPEG_PROBE_TIMEOUT_SECONDS", 30)
+    assert encoding._check_ffmpeg_available() is True
+    assert encoding._FFMPEG_PATH == str(stalled)
+
+
 def test_resolve_video_format_unknown_string_raises():
     with pytest.raises(ValueError, match="Unsupported"):
         resolve_video_format("mkv")
@@ -290,6 +309,14 @@ def test_save_videos_path_list_no_extension_appends(tmp_path):
 # ---------------------------------------------------------------------------
 
 _PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
+
+
+@pytest.mark.parametrize(
+    ("height", "threads"), [(1, 1), (32, 1), (64, 2), (720, 22), (768, 24), (1088, 34)]
+)
+def test_x264_threads_is_libx264s_cap_for_the_frame_height(height, threads):
+    # Half the macroblock rows, at least one.
+    assert encoding._x264_threads(height) == threads
 
 
 def test_x264_preset_default_is_medium(monkeypatch):
@@ -502,6 +529,40 @@ def test_pipe_mode_rejects_unknown_value(monkeypatch: pytest.MonkeyPatch, value:
     monkeypatch.setenv(encoding._PIPE_MODE_ENV, value)
     with pytest.raises(ValueError, match="not a pipe mode; expected one of .*serial.*chunked"):
         encoding._pipe_mode()
+
+
+@pytest.mark.parametrize(
+    ("exported", "expected"),
+    [(None, False), ("chunked", False), ("serial", True), (" SERIAL ", True), ("turbo", True)],
+    ids=["unset", "chunked", "serial", "padded-serial", "invalid"],
+)
+def test_server_encodes_every_mp4_reads_the_exported_mode(
+    monkeypatch: pytest.MonkeyPatch, exported: Optional[str], expected: bool
+) -> None:
+    """An invalid value keeps the MP4 on the server, whose encoder reports it when it saves."""
+    if exported is not None:
+        monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported)
+    assert encoding.server_encodes_every_mp4() is expected
+
+
+@pytest.mark.parametrize(
+    "exported", [None, "serial", "chunked"], ids=["unset", "serial", "chunked"]
+)
+def test_the_client_serial_feed_leaves_the_mp4_with_the_worker(
+    monkeypatch: pytest.MonkeyPatch, exported: Optional[str]
+) -> None:
+    """The client's ``serial`` governs the frontend's feed only.
+
+    An exported value stays the operator's, also for the MP4 hand-off.
+    """
+    token = encoding._video_pipe_default.set("serial")
+    try:
+        if exported is not None:
+            monkeypatch.setenv(encoding._PIPE_MODE_ENV, exported)
+        assert encoding._pipe_mode() == (exported or "serial")
+        assert encoding.server_encodes_every_mp4() is (exported == "serial")
+    finally:
+        encoding._video_pipe_default.reset(token)
 
 
 @pytest.mark.parametrize(

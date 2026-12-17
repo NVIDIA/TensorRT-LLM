@@ -20,7 +20,10 @@ without adding host syncs in the hot path; the implicit sync from
 occurs when the response is consumed.
 """
 
+import logging
+import shutil
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
@@ -72,7 +75,17 @@ class PipelineOutput:
             ``post_denoise``.
         post_denoise: Wall-clock GPU-stream time (seconds) after the
             denoising loop (VAE decode, format conversion, audio decode),
-            measured by CUDA events. ``0.0`` if not measured.
+            measured by CUDA events. For worker-encoded MP4s, this excludes
+            measured encoder staging waits and is clamped at zero.
+            ``0.0`` if not measured.
+        encoded_video_path: MP4 the pipeline encoded on its decoding rank, in
+            place of ``video``. Set only by a pipeline that streams frames into
+            the encoder while it decodes; the consumer takes ownership of the file.
+        encode_wait: Host seconds the pipeline waited for that encoder alone: while
+            the decode was held back by the encoder's staging, and after the decode
+            finished. The executor excludes both waits from ``generation``.
+            Only the staging waits fall within, and are subtracted from,
+            ``post_denoise``.
     """
 
     image: Optional[torch.Tensor] = None
@@ -84,6 +97,14 @@ class PipelineOutput:
     pre_denoise: float = 0.0
     denoise: float = 0.0
     post_denoise: float = 0.0
+    encoded_video_path: Optional[str] = None
+    encode_wait: float = 0.0
+
+    def discard_encoded_video(self) -> None:
+        """Release the staged MP4 if its result cannot be handed to the caller."""
+        if self.encoded_video_path is not None:
+            shutil.rmtree(Path(self.encoded_video_path).parent, ignore_errors=True)
+            self.encoded_video_path = None
 
     def to_handle(self, local: bool = False) -> None:
         """Replace media tensors with handle dicts in place (avoids pickling the full blob over IPC).
@@ -104,7 +125,41 @@ class PipelineOutput:
         for f in fields(self):
             v = getattr(self, f.name)
             if isinstance(v, dict) and "method_key" in v:
-                setattr(self, f.name, SharedTensorContainer.from_dict(v).get_local_view().clone())
+                # Clearing the field records consumption, including when subsequent
+                # view construction or cloning fails.
+                def acquired():
+                    setattr(self, f.name, None)
+
+                try:
+                    tensor = SharedTensorContainer.consume_view(v, acquired)
+                except BaseException:
+                    if getattr(self, f.name) is v:
+                        acquired()
+                        try:
+                            SharedTensorContainer.release_dict(v)
+                        except Exception:
+                            logging.getLogger(__name__).warning(
+                                "Could not release unconsumed %s handle", f.name, exc_info=True
+                            )
+                    raise
+                setattr(self, f.name, tensor.clone())
+
+    def release_handles(self) -> None:
+        """Consume the handle dicts that will not be rebuilt, so the producer can free them.
+
+        Every handle is attempted; the first failure is raised after the rest were released.
+        """
+        failure: Optional[Exception] = None
+        for f in fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, dict) and "method_key" in v:
+                setattr(self, f.name, None)
+                try:
+                    SharedTensorContainer.release_dict(v)
+                except Exception as e:
+                    failure = failure or e
+        if failure is not None:
+            raise failure
 
 
 class CudaPhaseTimer:
@@ -203,7 +258,7 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
         denoise=out.denoise,
         post_denoise=out.post_denoise,
     )
-    return VisualGenOutput(
+    result = VisualGenOutput(
         request_id=resp.request_id,
         image=out.image,
         video=out.video,
@@ -213,6 +268,8 @@ def to_visual_gen_output(resp: "DiffusionResponse") -> "VisualGenOutput":
         audio_sample_rate=out.audio_sample_rate,
         metrics=metrics,
     )
+    result._encoded_video_path = out.encoded_video_path
+    return result
 
 
 def split_visual_gen_output(resp: "DiffusionResponse", batch_size: int) -> List["VisualGenOutput"]:

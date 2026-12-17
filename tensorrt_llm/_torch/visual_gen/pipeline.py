@@ -360,6 +360,9 @@ class BasePipeline(nn.Module):
     # warmup did not reach, such as a later sparse-attention phase) run without graphs and
     # log a warning once per new input.
     supports_blockwise_cuda_graphs: bool = False
+    # Where this pipeline's MP4 encoders create their directories; set by the worker entry
+    # point to its coordinator's directory. None: the system temporary directory.
+    stream_encode_root: Optional[str] = None
 
     @classmethod
     def resolve_variant(cls, config: "DiffusionPipelineConfig") -> Type["BasePipeline"]:

@@ -460,6 +460,7 @@ def test_abandoning_one_request_keeps_its_batch_peers():
         client._abandoned_request_ids = set()
         client._iter_stats = Mock()
         client.pending_requests = queue.Queue()
+        client._worker_failure = None
         await client.abandon_request_id(1)
         await client._store_response(
             DiffusionResponse(1, output=PipelineOutput(image=torch.ones(1)))

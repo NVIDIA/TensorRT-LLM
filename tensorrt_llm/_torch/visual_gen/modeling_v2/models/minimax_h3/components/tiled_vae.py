@@ -19,6 +19,8 @@ Temporal chunking, spatial overlap geometry, and blending remain owned by
 Diffusers. Only independent spatial decoder calls are batched or distributed.
 """
 
+from collections.abc import Callable
+
 import torch
 import torch.distributed as dist
 from diffusers import AutoencoderKLMiniMaxH3
@@ -52,6 +54,8 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
     """
 
     tile_parallel_group: dist.ProcessGroup | None = None
+    # Receives final floating-point [B, C, T, H, W] chunks from ``_decode`` in order.
+    decoded_chunk_sink: Callable[[torch.Tensor], None] | None = None
     # Decoder activations grow linearly with the tiles per call; this bounds them
     # independently of the free memory.
     max_tiles_per_decoder_call: int = 16
@@ -154,6 +158,74 @@ class TiledAutoencoderKLMiniMaxH3(AutoencoderKLMiniMaxH3):
             for x, w in zip(x_starts, x_lengths)
         ]
         return tiles, len(x_starts), y_overlaps, x_overlaps
+
+    def _decode(self, z: torch.Tensor) -> torch.Tensor:
+        """Diffusers' temporal decode, or with ``decoded_chunk_sink`` set, the same frames streamed.
+
+        With a sink, every chunk is handed over as soon as it is final (blended with the previous
+        clip's overlap) and cut to the frames the whole-clip decode keeps, in order; the return
+        value is then empty. The chunk loop mirrors ``AutoencoderKLMiniMaxH3._decode``.
+        """
+        sink = self.decoded_chunk_sink
+        if sink is None:
+            return super()._decode(z)
+        tokens_chunk_size = self.tokens_chunk_size
+        token_drop = self.config.token_drop
+        temporal_ratio = self.temporal_compression_ratio
+        chunk_num_frames = tokens_chunk_size * temporal_ratio
+
+        num_tokens = z.shape[2] + token_drop
+        pad_tokens = (-num_tokens) % tokens_chunk_size
+        num_chunks = (num_tokens + pad_tokens) // tokens_chunk_size - int(token_drop > 0)
+        pad_frames = 0
+        if pad_tokens > 0:
+            intra_tail = self.config.clip_length % temporal_ratio
+            num_tokens_before_pad = z.shape[2]
+            pad_frames = sum(
+                intra_tail
+                if intra_tail and (num_tokens_before_pad + k) % tokens_chunk_size == 0
+                else temporal_ratio
+                for k in range(pad_tokens)
+            )
+            z = torch.cat([z, z[:, :, -1:].repeat(1, 1, pad_tokens, 1, 1)], dim=2)
+
+        # Chunks are final once appended, but the trailing pad frames are only known to be the
+        # last ones at the end, so each chunk is released once later frames cover the pad.
+        held: list[torch.Tensor] = []
+        held_frames = 0
+
+        def release(chunk: torch.Tensor) -> None:
+            nonlocal held_frames
+            held.append(chunk)
+            held_frames += chunk.shape[2]
+            while held and held_frames - held[0].shape[2] >= pad_frames:
+                held_frames -= held[0].shape[2]
+                sink(held.pop(0))
+
+        overlap = None
+        for i in range(num_chunks):
+            start = i * tokens_chunk_size
+            clip = self._decode_clip(
+                z[:, :, start : start + tokens_chunk_size + self.token_overlap]
+            )
+            for j in range(int(token_drop > 0) + 1):
+                frame_start = j * chunk_num_frames
+                chunk = clip[:, :, frame_start : frame_start + chunk_num_frames]
+                chunk = chunk[:, :, self.frame_pre_padding :]
+                if j == 0:
+                    if overlap is not None:
+                        chunk = self._blend(overlap, chunk, self.frame_overlap, dim=-3)
+                    release(chunk)
+                else:
+                    overlap = chunk
+        if overlap is not None:
+            release(overlap)
+        tail = torch.cat(held, dim=2) if held else None
+        if tail is not None:
+            kept = tail.shape[2] - pad_frames
+            if kept > 0:
+                sink(tail[:, :, :kept])
+        return z.new_empty(0)
 
     def _decode_clip(self, z: torch.Tensor) -> torch.Tensor:
         if not self.use_tiling:

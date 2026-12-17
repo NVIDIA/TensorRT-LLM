@@ -11,11 +11,12 @@ on every successful output and is ``None`` on error outputs.
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Union
+from typing import ClassVar, List, Optional, Union
 
 import torch
 
 from tensorrt_llm.llmapi.utils import set_api_status
+from tensorrt_llm.media.encoding import _video_pipe_default
 
 
 def _infer_format_from_path(
@@ -100,6 +101,10 @@ class VisualGenOutput:
     audio_sample_rate: Optional[int] = None
     error: Optional[str] = None
     metrics: Optional[VisualGenMetrics] = None
+    # Internal hand-off to the serving route: an MP4 the pipeline already encoded, set on the
+    # instance for a consumer that takes one. Not a dataclass field: not public output.
+    _encoded_video_path: ClassVar[Optional[str]] = None
+    _serial_video_feed: ClassVar[bool] = False
 
     def save(
         self,
@@ -191,25 +196,29 @@ class VisualGenOutput:
                 )
             asr = audio_sample_rate if audio_sample_rate is not None else self.audio_sample_rate
             asr_value = asr if asr is not None else 24000
-            if is_batch:
-                saved_list = save_videos(
+            token = _video_pipe_default.set("serial" if self._serial_video_feed else "chunked")
+            try:
+                if is_batch:
+                    saved_list = save_videos(
+                        self.video,
+                        [str(p) for p in path],
+                        audios=self.audio,
+                        frame_rate=fr,
+                        format=format,
+                        audio_sample_rate=asr_value,
+                    )
+                    return [Path(p) for p in saved_list]
+                saved = save_video(
                     self.video,
-                    [str(p) for p in path],
-                    audios=self.audio,
+                    path,
+                    audio=self.audio,
                     frame_rate=fr,
                     format=format,
                     audio_sample_rate=asr_value,
                 )
-                return [Path(p) for p in saved_list]
-            saved = save_video(
-                self.video,
-                path,
-                audio=self.audio,
-                frame_rate=fr,
-                format=format,
-                audio_sample_rate=asr_value,
-            )
-            return Path(saved)
+                return Path(saved)
+            finally:
+                _video_pipe_default.reset(token)
 
         if self.audio is not None:
             raise NotImplementedError("Saving audio-only outputs is not supported in this release.")

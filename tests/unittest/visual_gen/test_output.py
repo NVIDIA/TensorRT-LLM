@@ -8,6 +8,7 @@ import subprocess
 from contextlib import ExitStack
 from dataclasses import fields, is_dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -210,6 +211,23 @@ def test_from_response_success_video_with_rates():
     assert out.metrics.generation == 20.0
 
 
+def test_encoded_video_result_keeps_the_path_and_can_be_discarded(tmp_path):
+    staging = tmp_path / "encoded"
+    staging.mkdir()
+    mp4 = staging / "video.mp4"
+    mp4.write_bytes(b"mp4")
+    pipeline_out = PipelineOutput(encoded_video_path=str(mp4))
+    resp = DiffusionResponse(request_id=3, output=pipeline_out, generation=1.0)
+
+    out = to_visual_gen_output(resp)
+
+    assert out._encoded_video_path == str(mp4)
+    assert out.video is None and out.audio is None
+    pipeline_out.discard_encoded_video()
+    assert pipeline_out.encoded_video_path is None
+    assert not staging.exists()
+
+
 # ---------------------------------------------------------------------------
 # split_visual_gen_output batch fan-out
 # ---------------------------------------------------------------------------
@@ -292,6 +310,43 @@ def test_save_video_routes_with_rate(tmp_path):
         mock_save.assert_called_once()
         _, kwargs = mock_save.call_args
         assert kwargs["frame_rate"] == 16.0
+
+
+@pytest.mark.parametrize("batch_size", [None, 2], ids=["single", "batch"])
+def test_video_feed_default_belongs_to_the_client(tmp_path, monkeypatch, batch_size):
+    from tensorrt_llm.visual_gen.visual_gen import VisualGenResult
+
+    response = DiffusionResponse(
+        request_id=9,
+        output=PipelineOutput(
+            video=torch.zeros(batch_size or 1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24
+        ),
+    )
+    shared_client = SimpleNamespace(_serial_video_feed=True)
+    separate_client = SimpleNamespace(_serial_video_feed=False)
+    shared = VisualGenResult(9, shared_client, batch_size)._build_resolved(response)
+    separate = VisualGenResult(9, separate_client, batch_size)._build_resolved(response)
+    if batch_size is not None:
+        assert all(output._serial_video_feed for output in shared)
+        assert not any(output._serial_video_feed for output in separate)
+        shared, separate = shared[0], separate[0]
+
+    def save(_video, path, **_kwargs):
+        feeds.append(encoding._pipe_mode())
+        return str(path)
+
+    feeds = []
+    with patch("tensorrt_llm.media.encoding.save_video", side_effect=save):
+        assert not encoding.server_encodes_every_mp4()
+        shared.save(tmp_path / "shared.mp4")
+        separate.save(tmp_path / "separate.mp4")
+        monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
+        assert encoding.server_encodes_every_mp4()
+        separate.save(tmp_path / "exported.mp4")
+        monkeypatch.setenv(encoding._PIPE_MODE_ENV, "chunked")
+        shared.save(tmp_path / "chunked.mp4")
+
+    assert feeds == ["serial", "chunked", "serial", "chunked"]
 
 
 def test_save_video_kwarg_overrides_rate(tmp_path):
@@ -796,6 +851,7 @@ def _make_minimal_client_state():
     client._abandoned_request_ids = set()
     client._iter_stats = _IterationStatsTracker()
     client.pending_requests = queue.Queue()
+    client._worker_failure = None
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -843,6 +899,120 @@ def test_store_drops_response_for_abandoned_id():
         assert 7 not in client._abandoned_request_ids
     finally:
         loop.close()
+
+
+def _staged_mp4(tmp_path: Path) -> tuple[PipelineOutput, Path]:
+    directory = tmp_path / "encode"
+    directory.mkdir()
+    (directory / "video.mp4").write_bytes(b"mp4")
+    return PipelineOutput(encoded_video_path=str(directory / "video.mp4")), directory
+
+
+@pytest.mark.parametrize("abandon_first", [True, False])
+def test_an_abandoned_response_removes_its_mp4(tmp_path, abandon_first):
+    client, loop = _make_minimal_client_state()
+    output, directory = _staged_mp4(tmp_path)
+    resp = DiffusionResponse(request_id=7, output=output)
+    steps = [client.abandon_request_id(7), client._store_response(resp)]
+    try:
+        for step in steps if abandon_first else steps[::-1]:
+            loop.run_until_complete(step)
+        assert 7 not in client.completed_responses
+        assert not directory.exists()
+    finally:
+        loop.close()
+
+
+class _OneResponse:
+    def __init__(self, response):
+        self.responses = [response]
+
+    def poll(self, timeout=None):
+        return bool(self.responses)
+
+    def get(self):
+        return self.responses.pop()
+
+
+def test_a_response_that_cannot_be_rebuilt_completes_its_request_with_an_error(tmp_path):
+    client, loop = _make_minimal_client_state()
+    output, directory = _staged_mp4(tmp_path)
+    client.responses_ipc = _OneResponse(DiffusionResponse(request_id=7, output=output))
+    client._event_loop = loop
+    stored = []
+
+    async def store(response):
+        stored.append(response)
+
+    client._store_response = store
+    try:
+        run_here = lambda coro, _loop: loop.run_until_complete(coro)  # noqa: E731
+        with patch.object(PipelineOutput, "to_tensor", side_effect=RuntimeError("IPC gone")):
+            with patch("asyncio.run_coroutine_threadsafe", run_here):
+                client._process_responses()
+        (response,) = stored
+        assert response.request_id == 7 and response.output is None
+        assert "IPC gone" in response.error_msg
+        assert not directory.exists()
+    finally:
+        loop.close()
+
+
+def test_a_partly_rebuilt_response_releases_its_remaining_handles():
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+    baseline = len(_LocalTensorStore._store)
+    output = PipelineOutput(video=torch.ones(2), audio=torch.ones(3))
+    output.to_handle(local=True)
+    assert len(_LocalTensorStore._store) == baseline + 2
+    client, loop = _make_minimal_client_state()
+    client.responses_ipc = _OneResponse(DiffusionResponse(request_id=7, output=output))
+    client._event_loop = loop
+    stored = []
+
+    async def store(response):
+        stored.append(response)
+
+    def failing_clone(self, *args, **kwargs):
+        raise RuntimeError("copy failed")
+
+    client._store_response = store
+    try:
+        run_here = lambda coro, _loop: loop.run_until_complete(coro)  # noqa: E731
+        # The video handle is consumed and its copy fails; the audio handle is never opened.
+        with patch.object(torch.Tensor, "clone", failing_clone):
+            with patch("asyncio.run_coroutine_threadsafe", run_here):
+                client._process_responses()
+        (response,) = stored
+        assert response.request_id == 7 and "copy failed" in response.error_msg
+        assert len(_LocalTensorStore._store) == baseline
+    finally:
+        loop.close()
+
+
+def test_release_handles_releases_later_handles_after_a_failed_release():
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+    from tensorrt_llm._torch.shared_tensor.shared_tensor import _LocalTensorStore
+
+    baseline = len(_LocalTensorStore._store)
+    output = PipelineOutput(video=torch.ones(2), audio=torch.ones(3))
+    output.to_handle(local=True)
+    video_handle = output.video
+    release = SharedTensorContainer.release_dict
+
+    def first_release_fails(tensor_info):
+        if tensor_info is video_handle:
+            raise RuntimeError("counter release failed")
+        release(tensor_info)
+
+    with patch.object(SharedTensorContainer, "release_dict", side_effect=first_release_fails):
+        with pytest.raises(RuntimeError, match="counter release failed"):
+            output.release_handles()
+    assert output.video is None and output.audio is None
+    # The audio handle was released; only the video handle, whose release failed, remains.
+    assert len(_LocalTensorStore._store) == baseline + 1
+    release(video_handle)
+    assert len(_LocalTensorStore._store) == baseline
 
 
 def test_store_unrelated_response_unaffected_by_abandon():
@@ -895,8 +1065,8 @@ def test_encoding_not_top_level_reexport():
 # ---------------------------------------------------------------------------
 
 
-def test_pipeline_output_has_nine_fields():
-    """PipelineOutput has the nine expected fields."""
+def test_pipeline_output_has_eleven_fields():
+    """PipelineOutput has the eleven expected fields."""
     field_names = {f.name for f in fields(PipelineOutput)}
     assert field_names == {
         "image",
@@ -908,6 +1078,8 @@ def test_pipeline_output_has_nine_fields():
         "pre_denoise",
         "denoise",
         "post_denoise",
+        "encoded_video_path",
+        "encode_wait",
     }
 
 
@@ -922,6 +1094,7 @@ def test_pipeline_output_default_construction():
     assert p.pre_denoise == 0.0
     assert p.denoise == 0.0
     assert p.post_denoise == 0.0
+    assert p.encode_wait == 0.0
 
 
 def test_media_output_unimportable():

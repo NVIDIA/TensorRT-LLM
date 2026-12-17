@@ -371,6 +371,7 @@ l0_b200:
   # ------------- Visual Gen tests ---------------
   - unittest/_torch/visual_gen/kernels/test_nvfp4_conv3d.py
   - unittest/_torch/visual_gen/test_media_decode.py
+  - unittest/_torch/visual_gen/test_stream_encode_cuda.py
   - unittest/_torch/visual_gen/test_warmup.py
   - unittest/_torch/visual_gen/test_cuda_graph_cache.py
   - unittest/_torch/visual_gen/test_cache_dit.py -k "test_qwen_image_cache_dit_skips_blocks_after_forward"

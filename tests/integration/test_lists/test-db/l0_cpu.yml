@@ -470,5 +470,9 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/catalog/attention/test_trtllm_context_attention.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_bf16_gemm_quack.py
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_gate_up_swiglu_quack.py
-  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3 --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3 --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_stream_encode.py
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/test_stream_encode.py
+  - examples/visual_gen/test_stream_encode_mp4.py::test_streamed_mp4_matches_whole_clip_encode[single_chunk]
+  - examples/visual_gen/test_stream_encode_mp4.py::test_streamed_mp4_matches_whole_clip_encode[split_chunks]
+  - examples/visual_gen/test_stream_encode_mp4.py::test_mp4_bytes_do_not_depend_on_the_cpus_ffmpeg_may_use
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py

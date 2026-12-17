@@ -15,6 +15,7 @@ import tempfile
 import threading
 import wave
 from abc import ABC, abstractmethod
+from contextvars import ContextVar
 from io import BytesIO
 from pathlib import Path
 from typing import IO, Any, List, Optional, Tuple, Union
@@ -27,6 +28,8 @@ from tensorrt_llm.logger import logger
 # Video encoder availability flags (cached after first check).
 _FFMPEG_PATH: Optional[str] = None
 _VIDEO_ENCODER: Optional["_VideoEncoder"] = None
+# ``ffmpeg -version`` returns at once; a probe that runs longer counts as no ffmpeg.
+_FFMPEG_PROBE_TIMEOUT_SECONDS = 10.0
 
 
 def _check_ffmpeg_available() -> bool:
@@ -36,7 +39,8 @@ def _check_ffmpeg_available() -> bool:
     next call: ffmpeg may be installed after import (e.g. a test fixture or
     deployment step running ``apt-get install ffmpeg``), and permanently
     caching the miss silently downgrades every later video encode in the
-    process to the fallback encoder.
+    process to the fallback encoder. The probe has a deadline, since a caller
+    may hold other ranks in a collective while it waits.
     """
     global _FFMPEG_PATH
     if not _FFMPEG_PATH:
@@ -47,8 +51,15 @@ def _check_ffmpeg_available() -> bool:
                     [ffmpeg_path, "-version"],
                     capture_output=True,
                     text=True,
+                    timeout=_FFMPEG_PROBE_TIMEOUT_SECONDS,
                 )
                 _FFMPEG_PATH = ffmpeg_path if result.returncode == 0 else ""
+            except subprocess.TimeoutExpired:
+                logger.warning(
+                    f"{ffmpeg_path} -version did not return within "
+                    f"{_FFMPEG_PROBE_TIMEOUT_SECONDS:g} s; treating ffmpeg as unavailable."
+                )
+                _FFMPEG_PATH = ""
             except (FileNotFoundError, OSError):
                 _FFMPEG_PATH = ""
         else:
@@ -70,6 +81,18 @@ _X264_PRESETS = (
 )
 
 
+def _x264_threads(height: int) -> int:
+    """libx264 thread count from the frame height alone.
+
+    libx264's bitstream depends on its thread count; by default it runs 1.5 threads per CPU the
+    process may use, capped at this value. Passing the cap makes the bytes independent of those
+    CPUs, for a given ffmpeg build and settings, and equal to a default encode in a process that
+    may use at least about this value / 1.5 CPUs; a process with fewer runs more threads than the
+    default, with other bytes and more peak memory.
+    """
+    return max(1, (height + 15) // 16 // 2)
+
+
 def _x264_preset() -> str:
     """libx264 preset; ``TRTLLM_VIDEO_ENCODING_X264_PRESET`` overrides the medium default."""
     preset = os.environ.get("TRTLLM_VIDEO_ENCODING_X264_PRESET", "medium").strip().lower()
@@ -84,16 +107,32 @@ def _x264_preset() -> str:
 _PIPE_MODE_ENV = "TRTLLM_VIDEO_ENCODING_PIPE"
 _PIPE_MODES = ("serial", "chunked")
 
-# Chunked mode: bytes of frames per group, and the kernel buffer asked for on the pipe to
-# ffmpeg (Linux gives 64 KiB by default and allows 1 MiB). A group is one download, and a
-# download waits its turn when other work keeps the GPU busy, so small groups cost time on a
-# GPU that is shared.
+# One download per chunked group. Small groups cost time when the GPU is shared.
 _PIPE_GROUP_BYTES = 16 * 1024 * 1024
 _PIPE_CAPACITY_BYTES = 1024 * 1024
 
 
-def _pipe_mode() -> str:
-    """How the frames reach ffmpeg; ``TRTLLM_VIDEO_ENCODING_PIPE`` overrides the chunked default.
+# VisualGenOutput.save can set a default for the current save without changing the operator's
+# environment or the feed used by other clients.
+_video_pipe_default: ContextVar[str] = ContextVar("video_pipe_default", default="chunked")
+
+
+def server_encodes_every_mp4() -> bool:
+    """Whether the operator's ``TRTLLM_VIDEO_ENCODING_PIPE`` keeps every MP4 on this server.
+
+    True for an exported ``serial``: the server encodes each MP4 itself, on the serial feed,
+    as it does for models that return frames. True also for a value that is not a pipe mode,
+    which the server's encoder then reports when it saves.
+    """
+    try:
+        mode = _pipe_mode(default="chunked")
+    except ValueError:
+        return True
+    return mode == "serial"
+
+
+def _pipe_mode(*, default: Optional[str] = None) -> str:
+    """How the frames reach ffmpeg. ``TRTLLM_VIDEO_ENCODING_PIPE`` overrides the default.
 
     ``serial`` lays the whole clip out in host memory, then starts ffmpeg and hands the clip
     over. ``chunked`` starts ffmpeg first and feeds it one group of frames at a time. A clip
@@ -102,9 +141,13 @@ def _pipe_mode() -> str:
     the CPU is laid out while ffmpeg starts. Both modes give ffmpeg the same command, the same
     bytes on stdin and the same audio file, so the encoded file is the same.
 
+    MiniMax-H3 can encode an eligible served MP4 on its decoding rank during the VAE decode
+    instead. A ``serial`` that the operator exports keeps every MP4 on this frontend path (see
+    :func:`server_encodes_every_mp4`).
+
     Chunked mode feeds a dense, non-empty uint8 ``[T, H, W, 3]`` clip; any other clip takes
-    the serial path. The VisualGen client selects ``serial`` in a process that also hosts a
-    rank's worker thread (a server under torchrun or srun) unless the variable is exported.
+    the serial path. Saving a VisualGen output defaults to ``serial`` when its client also hosts
+    a rank's worker thread (a server under torchrun or srun).
     Exporting ``chunked`` there makes every group download wait behind that worker's GPU work
     and, with CUDA graphs enabled, can fail a request whose shape is captured during an encode.
 
@@ -118,7 +161,8 @@ def _pipe_mode() -> str:
     unless ffmpeg had not opened the path yet. It does the same when a write to ffmpeg fails
     for a reason other than ffmpeg having stopped reading.
     """
-    mode = os.environ.get(_PIPE_MODE_ENV, "chunked").strip().lower()
+    fallback = _video_pipe_default.get() if default is None else default
+    mode = os.environ.get(_PIPE_MODE_ENV, fallback).strip().lower()
     if mode not in _PIPE_MODES:
         raise ValueError(
             f"{_PIPE_MODE_ENV}={mode!r} is not a pipe mode; expected one of {_PIPE_MODES}"
@@ -141,6 +185,14 @@ def _drain_pipe(pipe: IO[bytes], data: List[bytes]) -> None:
     """Read ``pipe`` to its end, append what it held to ``data`` and close it."""
     with pipe:
         data.append(pipe.read())
+
+
+def _try_resize_ffmpeg_stdin(stdin: IO[bytes]) -> None:
+    """Reduce writer and reader hand-overs when the host allows a larger pipe."""
+    set_pipe_size = getattr(fcntl, "F_SETPIPE_SZ", None)
+    if set_pipe_size is not None:
+        with contextlib.suppress(OSError):
+            fcntl.fcntl(stdin.fileno(), set_pipe_size, _PIPE_CAPACITY_BYTES)
 
 
 def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor) -> bytes:
@@ -177,11 +229,7 @@ def _pipe_frames_chunked(process: "subprocess.Popen[bytes]", video: torch.Tensor
     frames_per_group = max(1, _PIPE_GROUP_BYTES // math.prod(video.shape[1:]))
     frames_per_group = min(frames_per_group, num_frames)
 
-    # A larger pipe costs fewer writer/reader hand-overs per frame. Linux only; best effort.
-    set_pipe_size = getattr(fcntl, "F_SETPIPE_SZ", None)
-    if set_pipe_size is not None:
-        with contextlib.suppress(OSError):
-            fcntl.fcntl(stdin.fileno(), set_pipe_size, _PIPE_CAPACITY_BYTES)
+    _try_resize_ffmpeg_stdin(stdin)
 
     on_host = video.device.type == "cpu"
     buffers: List[Optional[torch.Tensor]] = [None, None]
@@ -391,47 +439,12 @@ class _FfmpegCliEncoder(_VideoEncoder):
             raise ValueError(f"Expected 3-channel RGB video, got {channels} channels")
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            audio_input_args: list = []
-            audio_output_args: list = []
+            audio_path = None
             if audio is not None:
-                audio_tensor = self._validate_audio_tensor(audio)
-                # Pad only the encoding copy so -shortest preserves every video frame.
-                required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
-                missing_samples = required_samples - audio_tensor.shape[0]
-                if missing_samples > 0:
-                    audio_tensor = torch.nn.functional.pad(audio_tensor, (0, 0, 0, missing_samples))
-                audio_np = audio_tensor.cpu().numpy()
-                tmp_audio_path = os.path.join(tmp_dir, "audio.wav")
-                self._write_wav(tmp_audio_path, audio_np, sample_rate=audio_sample_rate)
-                audio_input_args = ["-i", tmp_audio_path]
-                audio_output_args = ["-c:a", "aac", "-shortest"]
-
-            ffmpeg_path = _get_ffmpeg_path()
-            cmd = [
-                ffmpeg_path,
-                "-y",
-                "-f",
-                "rawvideo",
-                "-pix_fmt",
-                "rgb24",
-                "-s",
-                f"{width}x{height}",
-                "-r",
-                str(frame_rate),
-                "-i",
-                "-",
-                *audio_input_args,
-                "-c:v",
-                "libx264",
-                "-pix_fmt",
-                "yuv420p",
-                "-preset",
-                _x264_preset(),
-                "-crf",
-                "23",
-                *audio_output_args,
-                output_path,
-            ]
+                audio_path = self.write_padded_wav(
+                    audio, num_frames, frame_rate, audio_sample_rate, tmp_dir
+                )
+            cmd = self.command(width, height, frame_rate, audio_path, output_path)
 
             # Chunked mode can fail after ffmpeg has started; it then needs to tell what ffmpeg
             # wrote from a file that was at the output path before.
@@ -464,6 +477,64 @@ class _FfmpegCliEncoder(_VideoEncoder):
 
         logger.info(f"Saved video{' with audio' if audio is not None else ''} to {output_path}")
         return output_path
+
+    def write_padded_wav(
+        self,
+        audio: torch.Tensor,
+        num_frames: int,
+        frame_rate: float,
+        audio_sample_rate: int,
+        directory: str,
+    ) -> str:
+        """Write the WAV that ``command`` muxes, padded to cover ``num_frames`` video frames."""
+        audio_tensor = self._validate_audio_tensor(audio)
+        # Pad only the encoding copy so -shortest preserves every video frame.
+        required_samples = math.ceil(num_frames * audio_sample_rate / frame_rate)
+        missing_samples = required_samples - audio_tensor.shape[0]
+        if missing_samples > 0:
+            audio_tensor = torch.nn.functional.pad(audio_tensor, (0, 0, 0, missing_samples))
+        audio_path = os.path.join(directory, "audio.wav")
+        self._write_wav(audio_path, audio_tensor.cpu().numpy(), sample_rate=audio_sample_rate)
+        return audio_path
+
+    @staticmethod
+    def command(
+        width: int,
+        height: int,
+        frame_rate: float,
+        audio_path: Optional[str],
+        output_path: str,
+    ) -> List[str]:
+        """The ffmpeg command line that reads ``rgb24`` frames on stdin and writes the MP4."""
+        audio_input_args = [] if audio_path is None else ["-i", audio_path]
+        audio_output_args = [] if audio_path is None else ["-c:a", "aac", "-shortest"]
+        return [
+            _get_ffmpeg_path(),
+            "-y",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "-s",
+            f"{width}x{height}",
+            "-r",
+            str(frame_rate),
+            "-i",
+            "-",
+            *audio_input_args,
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-preset",
+            _x264_preset(),
+            "-crf",
+            "23",
+            "-threads:v",
+            str(_x264_threads(height)),
+            *audio_output_args,
+            output_path,
+        ]
 
     def _write_wav(self, path: str, audio: Any, sample_rate: int) -> None:
         import numpy as np
@@ -975,6 +1046,21 @@ def save_images(
     return paths
 
 
+def batch_item_audio(
+    audios: Optional[torch.Tensor], index: int, batch_size: int
+) -> Optional[torch.Tensor]:
+    """The audio :func:`save_videos` muxes into batch item ``index``.
+
+    A batched tensor with a matching leading dimension gives one slice per item; an
+    unbatched tensor goes to the first item only.
+    """
+    if audios is None:
+        return None
+    if hasattr(audios, "dim") and audios.dim() >= 2 and audios.shape[0] == batch_size:
+        return audios[index]
+    return audios if index == 0 else None
+
+
 def save_videos(
     videos: torch.Tensor,
     output_paths: Union[str, List[str]],
@@ -1010,16 +1096,10 @@ def save_videos(
 
     paths: List[str] = []
     for i in range(batch_size):
-        audio_i = None
-        if audios is not None:
-            if hasattr(audios, "dim") and audios.dim() >= 2 and audios.shape[0] == batch_size:
-                audio_i = audios[i]
-            elif i == 0:
-                audio_i = audios
         actual_path = save_video(
             videos[i],
             resolved[i],
-            audio_i,
+            batch_item_audio(audios, i, batch_size),
             frame_rate,
             format,
             audio_sample_rate,

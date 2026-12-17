@@ -6,6 +6,7 @@ import itertools
 import logging
 import os
 import threading
+from functools import partial
 from typing import Any, Callable, Dict, Optional, Tuple
 
 import torch
@@ -301,7 +302,10 @@ class SharedTensorContainer:
             raise ValueError(f"Failed to deserialize tensor information: {e}")
 
     @staticmethod
-    def dict_to_cpu_handle(tensor_info: Dict[str, Any]) -> Tuple:
+    def dict_to_cpu_handle(
+            tensor_info: Dict[str, Any],
+            *,
+            on_storage_acquired: Optional[Callable[[], None]] = None) -> Tuple:
         """Reconstruct CPU tensor handle from serialized dictionary
 
         This method reconstructs a CPU tensor handle from a previously serialized dictionary
@@ -325,6 +329,8 @@ class SharedTensorContainer:
                                 str_to_torch_dtype(
                                     tensor_info['storage_dtype']))
             storage = reductions.rebuild_storage_filename(*storage_metadata)
+            if on_storage_acquired is not None:
+                on_storage_acquired()
             if not isinstance(storage, torch.storage.TypedStorage):
                 storage = reductions.rebuild_typed_storage(
                     storage, str_to_torch_dtype(tensor_info['storage_dtype']))
@@ -432,6 +438,41 @@ class SharedTensorContainer:
         return rebuild_method(*self.tensor_handle)
 
     @classmethod
+    def consume_view(cls, info: Dict[str, Any],
+                     acquired: Callable[[], None]) -> torch.Tensor:
+        """Notify the caller when opening this view consumes its exported reference."""
+        if info['method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_CPU:
+            args = cls.dict_to_cpu_handle(info, on_storage_acquired=acquired)
+            return reductions.rebuild_tensor(*args)
+
+        container = cls.from_dict(info)
+        if container.method_key == _SharedTensorRebuildMethodRegistry.REBUILD_CUDA:
+            args = list(container.tensor_handle)
+            storage_cls = args[4]
+
+            def consume(operation, *args, **kwargs):
+                result = operation(*args, **kwargs)
+                acquired()
+                return result
+
+            if info["storage_size_bytes"] == 0:
+                acquired()  # Empty storage has no producer counter.
+            else:
+                # Torch owns cache lookup and tensor reconstruction. Track the two
+                # native calls that consume the export on a cache miss or hit.
+                class TrackedStorage(storage_cls):
+                    _new_shared_cuda = staticmethod(
+                        partial(consume, storage_cls._new_shared_cuda))
+                    _release_ipc_counter = staticmethod(
+                        partial(consume, storage_cls._release_ipc_counter))
+
+                args[4] = TrackedStorage
+            return reductions.rebuild_cuda_tensor(*args)
+        tensor = container.get_local_view()
+        acquired()
+        return tensor
+
+    @classmethod
     def release_dict(cls, tensor_info: Dict[str, Any]) -> None:
         """Consume an exported handle that will not be delivered to a consumer."""
         if tensor_info[
@@ -440,6 +481,9 @@ class SharedTensorContainer:
                 base64.b64decode(tensor_info['ref_counter_handle']),
                 tensor_info['ref_counter_offset'],
                 device=tensor_info['storage_device'])
+        elif tensor_info[
+                'method_key'] == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
+            cls(tensor_info['method_key'], tensor_info).get_local_view()
         else:
             cls.from_dict(tensor_info).get_local_view()
 

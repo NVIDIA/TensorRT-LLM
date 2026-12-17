@@ -131,9 +131,13 @@ When served via `trtllm-serve`, the following OpenAI-compatible endpoints are av
 | `/v1/videos/{id}` | DELETE | Delete generated video |
 | `/v1/videos` | GET | List all videos |
 
-The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queued` → `generating` (model inference) → `postprocessing` (encode the media and/or write the output file) → `completed`. The `generating` → `postprocessing` transition marks the end of inference; the video is downloadable via `/content` once `completed`.
+The asynchronous `/v1/videos` job advances through `GET /v1/videos/{id}`: `queued` → `generating` (produce the worker result) → `postprocessing` (encode the media and/or write the output file) → `completed`. The `generating` → `postprocessing` transition marks when the server receives the worker result; the video is downloadable via `/content` once `completed`.
 
 `response_format="path"` returns the generated file's server-side path (under `TRTLLM_MEDIA_STORAGE_PATH`) for co-located clients, enabled by default. Set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject such requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is the other direction, the server reading a file: it is read only when the server is started with `TRTLLM_MEDIA_ALLOWED_INPUT_DIR=<directory>` and the file is a regular file inside that directory, the same policy `/v1/chat/completions` applies to local media URLs. See the [serve examples](https://github.com/NVIDIA/TensorRT-LLM/tree/main/examples/visual_gen/serve) for the full `response_format` reference.
+
+MiniMax-H3 streams eligible MP4 requests: when ffmpeg is available on rank 0, rank 0 encodes the MP4 while the VAE decodes, and the server moves the finished file into place. Otherwise the server encodes the returned frames after inference. For worker-encoded MP4s, the job stays `generating` until the worker finishes encoding, and `postprocessing` only moves the finished file into place.
+
+Exporting `TRTLLM_VIDEO_ENCODING_PIPE=serial` keeps every MP4 encode on the server, including with an in-process worker. When the variable is unset, saving an output from a client with an in-process worker defaults to the serial feed and eligible requests still use worker encoding. An invalid value keeps MP4 encoding on the server, whose encoder reports the value when it saves.
 
 ### Reference Inputs
 
