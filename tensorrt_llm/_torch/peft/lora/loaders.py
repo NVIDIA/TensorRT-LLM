@@ -26,7 +26,7 @@ import tarfile
 from collections import defaultdict
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Set, Tuple, Union
 
 import torch
 import yaml
@@ -138,7 +138,7 @@ HF_LORA_PATTERN = re.compile(
 
 def iterate_hf_lora(
     iter_fn,
-    lora_weights: Dict[str, torch.Tensor],
+    lora_weights: Mapping[str, Any],
     hf_modules: Set[str],
     component: Optional[str] = None,
     *,
@@ -150,7 +150,8 @@ def iterate_hf_lora(
     Args:
         iter_fn: Function to call for each weight with signature
         (layer_idx, hf_module, expert_idx, inout_or_mag, weights)
-        lora_weights: Dictionary mapping weight keys to tensors from HF checkpoint
+        lora_weights: Mapping from HF checkpoint weight keys to tensors or other per-key values.
+            The returned structure contains the same values without changes.
         hf_modules: Set of supported HF module names
         component: Optional component name to filter by (e.g., 'decoder')
         owner: Decoder module and accepted checkpoint prefixes

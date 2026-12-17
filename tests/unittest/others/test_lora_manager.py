@@ -330,7 +330,7 @@ def test_alpha_pattern_overrides_lora_alpha(tmp_path: Path, use_rslora: bool) ->
     _update_adapter_config(
         tmp_path,
         use_rslora=use_rslora,
-        alpha_pattern={r"model\.layers\.1\.self_attn\.q_proj": 4, "q_proj": 16},
+        alpha_pattern={r"^model\.layers\.1\.self_attn\.q_proj": 4, "q_proj": 16},
     )
 
     scales = _load_output_scales(tmp_path, MockModelConfig())

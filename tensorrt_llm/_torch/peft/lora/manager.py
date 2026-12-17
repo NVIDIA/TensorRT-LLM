@@ -845,8 +845,7 @@ class LoraManager(object):
                             device=t_out.device,
                         ).view(-1, 1, 1)
                     else:
-                        # Placeholder QKV modules are not in the checkpoint.
-                        alpha = module_alphas.get("out", float(hf_config["lora_alpha"]))
+                        alpha = module_alphas["out"]
                     scale = alpha / (np.sqrt(effective_rank) if rs_lora else effective_rank)
 
                     if use_fp8_kernel:
