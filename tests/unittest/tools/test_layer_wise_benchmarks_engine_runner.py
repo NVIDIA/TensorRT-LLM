@@ -312,8 +312,28 @@ def test_truncate_layers_ctx_preserves_minimax_m3_generated_quant_config(tmp_pat
     assert qdict["model.layers.1.mlp.gate_proj"].quant_algo == QuantAlgo.MXFP8
     assert "model.layers.1.mlp.down_proj" not in qdict
     assert qdict["model.layers.2.block_sparse_moe.experts"].quant_algo == QuantAlgo.NVFP4
-    layer_ids = {int(key.split(".")[2]) for key in qdict if key.startswith("model.layers.")}
-    assert layer_ids == {0, 1, 2}
+    expected_layer_keys = {
+        f"model.layers.{layer}.{suffix}"
+        for layer in (0, 2)
+        for suffix in (
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "self_attn.o_proj",
+            "block_sparse_moe.shared_experts.gate_proj",
+            "block_sparse_moe.shared_experts.up_proj",
+            "block_sparse_moe.shared_experts.down_proj",
+            "block_sparse_moe.experts",
+        )
+    } | {
+        "model.layers.1.self_attn.q_proj",
+        "model.layers.1.self_attn.k_proj",
+        "model.layers.1.self_attn.v_proj",
+        "model.layers.1.self_attn.o_proj",
+        "model.layers.1.mlp.gate_proj",
+        "model.layers.1.mlp.up_proj",
+    }
+    assert {key for key in qdict if key.startswith("model.layers.")} == expected_layer_keys
 
 
 @pytest.mark.cpu_only
