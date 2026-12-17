@@ -28,27 +28,31 @@ The KV cache is the engine's `KVCacheManagerV2` (BF16, 2 KV heads of 128 per ran
 window on the 40 sliding layers) extended with each request's short-convolution windows
 (`Inkling2KVCacheManager`, `cache.py`). A context may arrive in chunks: a chunk's requests have
 cached tokens, so the step reads their convolution windows and the KV pages the previous chunk
-left, as a decode step does. The forward runs eagerly: no CUDA graphs, no KV cache reuse, no
-speculative decoding; routing admits only that.
+left, as a decode step does. A decode step plans on the device, from the engine's KV lengths and
+the manager's step buffers, so the engine may capture it in a CUDA graph. The engine runs a final
+one-token context (a one-token prompt or last chunk) as a decode row, which a graph may replay too.
+Any other step with context requests runs eagerly. Every step may run under the overlap scheduler.
+The target serves no KV cache block reuse (`KvCacheBlockReuse.unsupported`), and routing refuses
+speculative decoding.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch
 from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.modeling_v2._features import KvCacheBlockReuse
 from tensorrt_llm._torch.modeling_v2.catalog._op import true_fp32_matmul
 from tensorrt_llm._torch.modeling_v2.catalog.comm.allreduce import allreduce, allreduce_group_args
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm.functional import AllReduceFusionOp
-from tensorrt_llm.logger import logger
 
 from ..config import ExpertFormat, InklingDims, read_hf_quant_config, text_config_of
 from ..kernels.paged_attention import block_tokens, tile_plan
@@ -63,10 +67,20 @@ from ..ops.residual.inkling2_residual_mix import (
     normalize_block,
     rmsnorm_to_bf16,
 )
+from ..routing import MAX_SEQ_LEN
 from . import weights as _weights
 from .cache import Inkling2KVCacheManager
 
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
+    from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
+
 _NO_FUSION = int(AllReduceFusionOp.NONE)
+
+
+def capturing() -> bool:
+    """Whether the current stream is being captured into a CUDA graph."""
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
 
 
 @dataclass
@@ -108,7 +122,6 @@ class Inkling2SmallCore(DecoderModel):
         self._layers: Optional[list] = None
         self._allreduce: Optional[dict] = None
         self._fc2_scale: Optional[torch.Tensor] = None
-        self._shared_tables: Optional[bool] = None
 
     def post_load_weights(self) -> None:
         """Per-layer weight views and the TP communicator, once the weights are real."""
@@ -119,12 +132,50 @@ class Inkling2SmallCore(DecoderModel):
     # ------------------------------------------------------------------------------- step plan
 
     def _plan(self, md: AttentionMetadata, position_ids: torch.Tensor, num_tokens: int) -> _Step:
+        """The step's views of the attention metadata.
+
+        A decode step (one token per request) derives everything on the device, from the engine's
+        KV lengths and the manager's step buffers. A captured CUDA graph can therefore replay it.
+        `stage_step` writes the step's slots and page tables before the forward. On an eager step,
+        this method calls it. Before a replay, the pre-replay hook calls it
+        (`register_cuda_graph_pre_replay_hooks`). A step with context requests runs eagerly and
+        plans its tiles on the host.
+        """
         manager: Inkling2KVCacheManager = md.kv_cache_manager
         num_seqs = md.num_seqs
+        tau = log_scaling(
+            position_ids.reshape(-1), self.dims.log_scaling_alpha, self.dims.log_scaling_n_floor
+        )
+        page_tables = {
+            layer: manager.step_tables[int(self.dims.is_global(layer)), :num_seqs]
+            for layer in range(self.dims.num_layers)
+        }
+        cached = md.kv_cache_params.num_cached_tokens_per_seq
+        if md.num_contexts == 0:
+            assert num_tokens == num_seqs, (num_tokens, num_seqs)
+            if not capturing():
+                manager.stage_step(
+                    list(md.request_ids[:num_seqs]), list(cached[:num_seqs]), [1] * num_seqs
+                )
+            iota = manager.step_iota
+            kv_len = md.kv_lens_cuda[:num_seqs]
+            return _Step(
+                num_tokens=num_tokens,
+                query_start=iota[: num_seqs + 1],
+                kv_len=kv_len,
+                token_request=iota[:num_seqs],
+                has_state=(kv_len > 1).to(torch.int32),
+                conv_slots=manager.step_slots[:num_seqs],
+                tile_request=iota[:num_seqs],
+                tile_start=iota[:num_seqs],
+                block_t=block_tokens(1),
+                page_tables=page_tables,
+                tau=tau,
+            )
         lengths = [int(n) for n in md.seq_lens[:num_seqs].tolist()]
-        cached = [int(c) for c in md.kv_cache_params.num_cached_tokens_per_seq[:num_seqs]]
-        request_ids = list(md.request_ids[:num_seqs])
+        cached = [int(c) for c in cached[:num_seqs]]
         assert sum(lengths) == num_tokens, (lengths, num_tokens)
+        manager.stage_step(list(md.request_ids[:num_seqs]), cached, lengths)
         bounds = [0]
         for n in lengths:
             bounds.append(bounds[-1] + n)
@@ -135,99 +186,19 @@ class Inkling2SmallCore(DecoderModel):
 
         block_t = block_tokens(max(lengths))
         tile_request, tile_start = tile_plan(lengths, block_t, device)
-        kv_lens = [c + n for c, n in zip(cached, lengths)]
-        blocks = [-(-length // manager.tokens_per_block) for length in kv_lens]
-        page_tables = self._page_tables(manager, request_ids, blocks, cached, device)
         return _Step(
             num_tokens=num_tokens,
             query_start=i32(bounds),
-            kv_len=i32(kv_lens),
+            kv_len=i32([c + n for c, n in zip(cached, lengths)]),
             token_request=i32([r for r, n in enumerate(lengths) for _ in range(n)]),
             has_state=i32([int(c > 0) for c in cached]),
-            conv_slots=manager.conv_slots(request_ids),
+            conv_slots=manager.step_slots[:num_seqs],
             tile_request=tile_request,
             tile_start=tile_start,
             block_t=block_t,
             page_tables=page_tables,
-            tau=log_scaling(
-                position_ids.reshape(-1), self.dims.log_scaling_alpha, self.dims.log_scaling_n_floor
-            ),
+            tau=tau,
         )
-
-    def _page_tables(self, manager, request_ids, blocks, cached, device) -> dict:
-        """Each layer's page table `[R, W]` int32 (-1 past a request's pages).
-
-        A layer's indices address its own `get_buffers` view. The manager gives the layers of one
-        window the same indices; the first step checks that once, after which one table per window
-        is built and shared. Every table is checked to have a live page for each block a request
-        reads this step (see `_check_live_pages`).
-        """
-
-        def build(layer):
-            rows = manager.get_batch_cache_indices(
-                request_ids, layer_idx=layer, num_blocks_per_seq=blocks
-            )
-            # As wide as the longest read, so a row the manager returns short shows as -1.
-            table = torch.full((len(rows), max(blocks)), -1, dtype=torch.int32)
-            for i, r in enumerate(rows):
-                table[i, : len(r)] = torch.tensor(r, dtype=torch.int32)
-            return table
-
-        layers = range(self.dims.num_layers)
-        window = {layer: self.dims.is_global(layer) for layer in layers}
-        if self._shared_tables is None:
-            tables = {layer: build(layer) for layer in layers}
-            first = {}
-            for layer in layers:
-                first.setdefault(window[layer], layer)
-            self._shared_tables = all(
-                torch.equal(tables[layer], tables[first[window[layer]]]) for layer in layers
-            )
-            if not self._shared_tables:
-                logger.warning(
-                    "Inkling2: layers of one window have different page tables; building one per layer"
-                )
-        elif self._shared_tables:
-            per_window = {}
-            for layer in layers:
-                if window[layer] not in per_window:
-                    per_window[window[layer]] = build(layer)
-            tables = {layer: per_window[window[layer]] for layer in layers}
-        else:
-            tables = {layer: build(layer) for layer in layers}
-        # One check and one upload per distinct table: the layers of a window share theirs.
-        tokens_per_block = manager.tokens_per_block
-        read_end = torch.tensor(blocks)
-        sliding_start = torch.tensor(
-            [max(0, c - self.dims.sliding_window + 1) // tokens_per_block for c in cached]
-        )
-        uploaded = {}
-        for layer, t in tables.items():
-            if id(t) not in uploaded:
-                start = torch.zeros_like(read_end) if window[layer] else sliding_start
-                self._check_live_pages(t, start, read_end, layer, request_ids)
-                uploaded[id(t)] = t.to(device, non_blocking=True)
-        return {layer: uploaded[id(t)] for layer, t in tables.items()}
-
-    @staticmethod
-    def _check_live_pages(table, start, end, layer, request_ids) -> None:
-        """Fail if a block a request reads this step has no page (-1) in `table`.
-
-        Request `r` reads blocks `[start[r], end[r])`: from the window of its first new token on a
-        sliding layer (from block 0 on a global one) to its last token. `KVCacheManagerV2` keeps
-        a sliding layer's pages from `history + 1 - window` on, which covers that range, so a hole
-        there is a broken retention contract, reported here instead of read by the kernels.
-        """
-        blocks = torch.arange(table.shape[1])
-        read = (blocks[None, :] >= start[:, None]) & (blocks[None, :] < end[:, None])
-        holes = (table < 0) & read
-        if bool(holes.any()):
-            row, block = (int(i) for i in holes.nonzero()[0])
-            raise RuntimeError(
-                f"Inkling2: layer {layer}: request {request_ids[row]} reads KV cache block "
-                f"{block}, which has no page; the KV cache manager did not keep the window "
-                "the attention kernels read"
-            )
 
     # ------------------------------------------------------------------------------- forward
 
@@ -393,6 +364,7 @@ class Inkling2SmallCore(DecoderModel):
         return inkling2_residual_mix(blocks, partial, w.final_query, (w.final_norm,), self.eps)[0]
 
 
+@KvCacheBlockReuse.unsupported()
 class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
     DecoderModelForCausalLM[Inkling2SmallCore, PretrainedConfig]
 ):
@@ -420,6 +392,45 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
 
     #: The engine builds the KV cache manager with the short-convolution windows.
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=Inkling2KVCacheManager)
+
+    @classmethod
+    def get_model_defaults(cls, llm_args: TorchLlmArgs) -> dict:
+        # For a deployment that leaves them unset:
+        # - no block reuse, which the target does not serve: a reused prefix would come without its
+        #   convolution windows;
+        # - a `max_seq_len` of `MAX_SEQ_LEN`, the longest context routing admits. An explicit
+        #   `None` keeps this default out; `infer_max_seq_len` then caps the inferred length.
+        return {"kv_cache_config": {"enable_block_reuse": False}, "max_seq_len": MAX_SEQ_LEN}
+
+    def infer_max_seq_len(self) -> int:
+        """The config's context, capped at the one-tray limit routing admits."""
+        return min(super().infer_max_seq_len(), MAX_SEQ_LEN)
+
+    @classmethod
+    def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
+        """The convolution windows live in a `KVCacheManagerV2` subclass."""
+        return True
+
+    def register_cuda_graph_pre_replay_hooks(self, runner: CUDAGraphRunner) -> None:
+        """Stage every replayed decode step's slots and page tables (`stage_step`): a replay runs
+        no Python, and the captured forward reads them from the KV cache manager's step buffers.
+        Padded rows repeat the engine's padding request, which holds a slot and pages too."""
+
+        def stage(
+            key: KeyType,
+            num_tokens: int,
+            static_tensors: Dict[str, Any],
+            current_inputs: Dict[str, Any],
+        ) -> None:
+            md = current_inputs["attn_metadata"]
+            rows = md.num_seqs
+            md.kv_cache_manager.stage_step(
+                list(md.request_ids[:rows]),
+                list(md.kv_cache_params.num_cached_tokens_per_seq[:rows]),
+                [1] * rows,
+            )
+
+        runner.register_pre_replay_hook(stage)
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.load(self, weights, self.model.shares)

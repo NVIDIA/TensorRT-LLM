@@ -3,7 +3,9 @@
 """Where an Inkling2ForConditionalGeneration config lands. Read this file and you know.
 
 There is no built-in implementation of this architecture, so a deployment this route declines
-fails in `auto` and `require` alike, with the reason `NoTarget` states.
+fails in `auto` and `require` alike, with the reason `NoTarget` states. KV cache block reuse is not
+a fact here: the target declares it unsupported (`@KvCacheBlockReuse.unsupported()`), so
+`modeling_v2_resolve` refuses it with a `ValueError`.
 """
 
 from __future__ import annotations
@@ -144,10 +146,10 @@ def route(
         "a BF16 KV cache (kv_cache_config.dtype auto on a checkpoint without KV quantization)": (
             engine_kv_cache_quant_algo(model_config, llm_args) is None
         ),
-        "KV cache manager V2 (use_kv_cache_manager_v2 true, not auto)": (
-            kv_cache_config.use_kv_cache_manager_v2 is True
+        # `auto` resolves to V2: the target requires it (`requires_kv_cache_manager_v2`).
+        "KV cache manager V2 (use_kv_cache_manager_v2 true or auto)": (
+            kv_cache_config.use_kv_cache_manager_v2 is not False
         ),
-        "no KV cache block reuse (the convolution windows are not cached)": not kv_cache_config.enable_block_reuse,
         "no SWA scratch reuse (the page tables do not map scratch slots)": not kv_cache_config.enable_swa_scratch_reuse,
         windows_fact: released_windows,
         # Otherwise the manager keeps the whole context on every layer instead of the windows.
@@ -160,12 +162,15 @@ def route(
         ),
         # A connector would load KV pages for a prefix whose convolution windows were never run.
         "no KV cache connector (kv_connector_config unset)": llm_args.kv_connector_config is None,
-        "no CUDA graphs (the forward runs eagerly)": llm_args.cuda_graph_config is None,
+        # Decode steps read the TRTLLM backend's device KV lengths and may be captured; a step
+        # with context requests plans its tiles on the host, so it must run eagerly.
+        "the TRTLLM attention backend (attn_backend TRTLLM)": (
+            str(llm_args.attn_backend).upper() == "TRTLLM"
+        ),
         "no prefill CUDA graphs (prefill_cuda_graph_backend disabled)": (
             llm_args.prefill_cuda_graph_backend == "disabled"
         ),
         "no torch.compile (torch_compile_config unset)": llm_args.torch_compile_config is None,
-        "the overlap scheduler off": bool(llm_args.disable_overlap_scheduler),
         "no speculative decoding": model_config.spec_config is None,
         # The target's attention kernels are dense: they would ignore an algorithm that keeps the dense
         # KV cache (skip_softmax), and any other brings a KV cache manager the target does not build.
@@ -177,9 +182,10 @@ def route(
         "no routed experts in the output (enable_return_routed_experts off)": (
             not llm_args.enable_return_routed_experts
         ),
-        f"an explicit max_seq_len of at most {MAX_SEQ_LEN}": 0
-        < (llm_args.max_seq_len or 0)
-        <= MAX_SEQ_LEN,
+        # Unset, the target's model defaults set it to MAX_SEQ_LEN. An explicit None keeps it None,
+        # and the target's `infer_max_seq_len` caps the length the engine infers at MAX_SEQ_LEN.
+        f"a max_seq_len of at most {MAX_SEQ_LEN}, if set": llm_args.max_seq_len is None
+        or 0 < llm_args.max_seq_len <= MAX_SEQ_LEN,
     }
     unmet = [fact for fact, holds in facts.items() if not holds]
     if not unmet:
@@ -190,7 +196,7 @@ def route(
         return ModelingV2Inkling2SmallNvfp4Sm103Tep4
     raise NoTarget(
         "the inkling2 target is Inkling-2-Small on sm_103 (validated on GB300) with attention TP4 "
-        f"and MoE EP4, text only and eager; this deployment lacks: {'; '.join(unmet)} (compute "
+        f"and MoE EP4, text only; this deployment lacks: {'; '.join(unmet)} (compute "
         f"capability {compute_capability}, shape {shape}, world {mapping.world_size} tp "
         f"{mapping.tp_size} moe_ep {mapping.moe_ep_size} moe_tp {mapping.moe_tp_size})"
     )
