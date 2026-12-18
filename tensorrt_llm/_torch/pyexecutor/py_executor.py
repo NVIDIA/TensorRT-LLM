@@ -6654,6 +6654,10 @@ class PyExecutor:
         finally:
             set_thread_local_mpi_comm(None)
 
+    def _registered_memory_region(self) -> MemoryRegionLifecycle | None:
+        manager = getattr(self, "kv_cache_manager", None)
+        return getattr(manager, "memory_lifecycle", None)
+
     def _memory_participants(
             self, phase: MemoryPhase,
             tags: Sequence[str] | None) -> list[MemoryParticipant]:
@@ -6668,7 +6672,9 @@ class PyExecutor:
         if managed and self._standby_lifecycle is not None:
             return self._standby_lifecycle.select(phase, tags)
 
-        registry = MemoryRegionLifecycle()
+        registry = self._registered_memory_region() if managed else None
+        if registry is None:
+            registry = MemoryRegionLifecycle()
         owner = weakref.proxy(self)
 
         def auxiliary() -> Iterator[MemoryParticipant]:
@@ -12660,11 +12666,10 @@ class PyExecutor:
         # Context retirement is normally counted by the transfer manager.
         # Check residual ownership only once the ordinary counts reach zero.
         if not remaining:
-            transceiver = getattr(self, "kv_cache_transceiver", None)
-            participant = getattr(transceiver, "sleep_participant", None)
-            remaining = int(self._has_pending_context_retirement()
-                            or (participant is not None
-                                and participant.has_pending_sleep_work()))
+            region = self._registered_memory_region()
+            remaining = int(
+                self._has_pending_context_retirement()
+                or (region is not None and region.has_pending_sleep_work()))
         if self.dist.world_size > 1:
             remaining = max(self.dist.allgather(remaining))
         if self.dist.rank == 0:

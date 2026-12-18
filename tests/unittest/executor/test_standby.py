@@ -337,7 +337,12 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
     transfers = {}
     engine.async_transfer_manager = SimpleNamespace(requests_in_transfer=lambda: transfers)
     participant = SimpleNamespace(has_pending_sleep_work=Mock(return_value=False))
-    engine.kv_cache_transceiver = SimpleNamespace(sleep_participant=participant)
+    from tensorrt_llm._torch.pyexecutor.kv_cache.memory_lifecycle import MemoryRegionLifecycle
+
+    region = MemoryRegionLifecycle()
+    region.register("transfer", participant)
+    engine.kv_cache_manager = SimpleNamespace(memory_lifecycle=region)
+    engine.kv_cache_transceiver = SimpleNamespace()
     engine.kv_connector_manager = None
     engine._disagg_coordinator = SimpleNamespace(
         has_local_retiring_gen_receives=False,

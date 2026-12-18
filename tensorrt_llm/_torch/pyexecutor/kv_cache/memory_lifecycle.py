@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 
 if TYPE_CHECKING:
     from torch import nn
@@ -50,10 +50,17 @@ class MemoryParticipant:
         )
 
 
+class MemoryRegionParticipant(Protocol):
+    """A user of remappable memory that must drain before release."""
+
+    def has_pending_sleep_work(self) -> bool: ...
+
+
 class MemoryRegionLifecycle:
     """Register local and collective resources without mixing their lock domains."""
 
     def __init__(self) -> None:
+        self._consumers: dict[str, MemoryRegionParticipant] = {}
         self._providers: dict[MemoryPhase, dict[str, Callable[[], Iterator[MemoryParticipant]]]] = {
             "auxiliary": {},
             "collective": {},
@@ -94,3 +101,11 @@ class MemoryRegionLifecycle:
                 if tags is None or participant.tag in tags:
                     resources.setdefault(participant.key, participant)
         return list(resources.values())
+
+    def register(self, name: str, participant: MemoryRegionParticipant) -> None:
+        if name in self._consumers:
+            raise ValueError(f"Duplicate memory consumer {name}")
+        self._consumers[name] = participant
+
+    def has_pending_sleep_work(self) -> bool:
+        return any(owner.has_pending_sleep_work() for owner in self._consumers.values())
