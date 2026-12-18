@@ -2960,12 +2960,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         draft_reuse = draft_manager.prepare_context_cache(req, self._reuse_claim_limit(req))
         if draft_reuse is None:
             self._short_manager = draft_manager
-            self._free_unadmitted_caches(req)
+            self._free_kv_caches(req)
             return False
         common_reuse = self.kv_cache_manager.prepare_context_cache(req, draft_reuse)
         if common_reuse is None:
             self._short_manager = self.kv_cache_manager
-            self._free_unadmitted_caches(req)
+            self._free_kv_caches(req)
             return False
 
         # A served prefix is held in both pools even when their reuse policies
@@ -2977,11 +2977,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             draft_manager.free_unadmitted(req)
             draft_reuse = draft_manager.prepare_context_cache(req, common_reuse)
             if draft_reuse != common_reuse:
-                self._free_unadmitted_caches(req)
+                self._free_kv_caches(req)
                 common_reuse = self.kv_cache_manager.prepare_context_cache(req, 0)
                 draft_reuse = draft_manager.prepare_context_cache(req, 0)
                 if common_reuse is None or draft_reuse is None:
-                    self._free_unadmitted_caches(req)
+                    self._free_kv_caches(req)
                     return False
                 # An empty key stream cannot match; anything else means the
                 # two page tables describe different prefixes.
@@ -3929,7 +3929,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             f"local_retiring_gen_receives={self._retiring_gen_receives_probe()}"
         )
 
-    def _free_unadmitted_caches(self, req: LlmRequest) -> None:
+    def _free_kv_caches(self, req: LlmRequest) -> None:
         """Free the target and draft caches of a paired admission that did not go through."""
         self.kv_cache_manager.free_unadmitted(req)
         if self.draft_kv_cache_manager is not None:

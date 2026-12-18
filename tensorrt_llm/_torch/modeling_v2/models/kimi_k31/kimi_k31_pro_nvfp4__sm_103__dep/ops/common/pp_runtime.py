@@ -2982,7 +2982,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                             )
 
                             old_pos = int(req.context_current_position)
-                            self._free_unadmitted_caches(req)
+                            self._free_kv_caches(req)
                             rewind_context_after_cache_drop(
                                 req, self.kv_cache_manager.tokens_per_block
                             )
@@ -2996,7 +2996,7 @@ def install_pp_disagg_pipeline_overlap_hooks() -> None:
                                 if _attempt == 16 or not _try_reclaim_for_follower(rid):
                                     break
                             if re_ok and int(req.context_current_position) > int(s0_pos):
-                                self._free_unadmitted_caches(req)
+                                self._free_kv_caches(req)
                                 rewind_context_after_cache_drop(
                                     req, self.kv_cache_manager.tokens_per_block
                                 )
