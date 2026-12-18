@@ -23,7 +23,6 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <vector>
 
@@ -93,35 +92,33 @@ using KernelPlan = std::vector<CopyUnit>;
 //! CTAs for `units` plan units: one per `unitsPerCta` units, at most `maxCtas`, at least 1.
 [[nodiscard]] std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t unitsPerCta, std::uint32_t maxCtas) noexcept;
 
-//! The SM copy kernels. Both copy a plan with one warp per unit. The TMA-load ring keeps the loads in flight in shared
-//! memory, so it keeps its rate while compute kernels make loads slow, but its bulk loads need compute capability 9.0.
-//! Older GPUs use the register kernel.
+//! The SM copy kernels. Both copy a plan with one warp per unit. The TMA-load ring kernel keeps its loads in flight in
+//! shared memory. Thus it keeps its rate while compute kernels make loads slow. Its bulk loads need compute capability
+//! 9.0, so older GPUs use the register kernel.
 enum class CopyKernelKind
 {
     kTmaRing,
     kRegister,
 };
 
-//! The kernel for a device of compute capability `major`.
-[[nodiscard]] CopyKernelKind copyKernelKindFor(int major) noexcept;
-
 //! A copy kernel as a driver function, with its launch shape.
 struct CopyKernel
 {
     CopyKernelKind kind{CopyKernelKind::kRegister};
     CUfunction function{nullptr};
-    //! Threads per CTA. Each warp copies one plan unit at a time.
+    //! Threads per CTA. Each warp copies its own plan units.
     std::uint32_t threads{0};
-    //! Dynamic shared memory of each launch: the ring of the TMA-load kernel, or more if needed to cap the CTAs on an
-    //! SM at kCopyKernelMaxCtasPerSm. A freed SM takes as many waiting CTAs as fit. Thus the cap spreads the CTAs over
-    //! more SMs while compute kernels hold most of them.
+    //! Dynamic shared memory of each launch: at least enough to cap the CTAs on an SM at kCopyKernelMaxCtasPerSm. The
+    //! TMA-load ring kernel keeps its rings in it. A freed SM takes as many waiting CTAs as fit. Thus the cap spreads
+    //! the CTAs over more SMs while compute kernels hold most of them.
     std::uint32_t sharedBytes{0};
 };
 
-//! Get the copy kernel for `device`: `kind`, or else the kernel for the compute capability of the device. Returns an
-//! empty string, or what failed. Get it once, with the context current: the lookup can load the module, which a CUDA
-//! graph capture on another thread refuses.
-[[nodiscard]] std::string getCopyKernel(CUdevice device, std::optional<CopyKernelKind> kind, CopyKernel* kernel);
+//! Get the copy kernel for `device`: the TMA-load ring kernel on compute capability 9.0 and newer, else the register
+//! kernel. If the TMA-load ring kernel cannot be set up, or the loaded code has no ring code, the register kernel is
+//! used, with a warning. Returns an empty string, or what failed. Get it once, with the context current: the lookup can
+//! load the module, which a CUDA graph capture on another thread refuses.
+[[nodiscard]] std::string getCopyKernel(CUdevice device, CopyKernel* kernel);
 
 //! A memory pool on `device` for the plan buffers of the copy kernel (see enqueueCopyKernel). It is not the default
 //! pool of the device, because its attributes would apply to every user of that pool. On failure, `*pool` can hold a

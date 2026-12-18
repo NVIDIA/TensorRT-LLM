@@ -15,6 +15,7 @@
  * limitations under the License.
  */
 
+#include "tensorrt_llm/common/logger.h"
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/copyKernel.h"
 
 #include <cuda_runtime_api.h>
@@ -29,284 +30,27 @@ namespace
 {
 
 constexpr std::uint32_t kWarpSize = 32;
-constexpr std::uint32_t kRingThreads = 256;
-constexpr std::uint32_t kRegisterThreads = 512;
-//! The bulk loads of the TMA-load ring, its mbarriers and its proxy fence need compute capability 9.0.
-constexpr int kRingMinComputeMajor = 9;
-constexpr std::uint32_t kWarps = kRingThreads / kWarpSize;
 constexpr std::uint32_t kVectorBytes = sizeof(uint4);
 constexpr unsigned kAllLanes = 0xffffffffU;
-//! Each warp copies through a ring of kSlots shared-memory slots. While the warp stores one slot to the destination,
-//! bulk loads fill the other two, so each CTA keeps 64 KiB of loads in flight.
-constexpr std::uint32_t kSlots = 3;
-constexpr std::uint32_t kSlotBytes = 4U << 10;
-//! 16-byte vectors that each lane stores from a full slot.
-constexpr std::uint32_t kVectorsPerLane = kSlotBytes / kVectorBytes / kWarpSize;
-constexpr std::uint32_t kAllSlots = kWarps * kSlots;
-//! The slots of all warps, then for each slot its mbarrier, the destination of its piece and the size of its piece.
-constexpr std::uint32_t kSharedBytes = kAllSlots * (kSlotBytes + 2 * sizeof(std::uint64_t) + sizeof(std::uint32_t));
 
-static_assert(kSlotBytes % (kVectorBytes * kWarpSize) == 0, "a full slot gives every lane the same vectors");
-
-//! The device code of the TMA-load ring exists only for sm_90 and newer (kRingMinComputeMajor).
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-
-__device__ __forceinline__ std::uint32_t sharedAddress(void const* pointer)
-{
-    return static_cast<std::uint32_t>(__cvta_generic_to_shared(pointer));
-}
-
-//! A barrier that completes when one thread arrives and its bulk load has written the bytes that the thread expects.
-__device__ __forceinline__ void initBarrier(std::uint64_t* barrier)
-{
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(sharedAddress(barrier)), "r"(1U) : "memory");
-}
-
-//! Makes the initialized barriers visible to the bulk loads, which use the async proxy.
-__device__ __forceinline__ void fenceBarrierInit()
-{
-    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
-}
-
-//! Orders the earlier reads of shared memory by this warp before the next bulk load into it.
-__device__ __forceinline__ void fenceProxyAsync()
-{
-    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
-}
-
-//! Loads `bytes` from global `src` into shared `slot`. The barrier completes its phase when the bytes arrive.
-__device__ __forceinline__ void bulkLoad(void* slot, std::uint64_t src, std::uint32_t bytes, std::uint64_t* barrier)
-{
-    std::uint32_t const bar = sharedAddress(barrier);
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
-    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
-                     sharedAddress(slot)),
-                 "l"(src), "r"(bytes), "r"(bar)
-                 : "memory");
-}
-
-__device__ __forceinline__ void waitBarrier(std::uint64_t* barrier, std::uint32_t parity)
-{
-    std::uint32_t const bar = sharedAddress(barrier);
-    std::uint32_t done = 0;
-    while (done == 0)
-    {
-        asm volatile(
-            "{\n\t.reg .pred p;\n\t"
-            "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n\t"
-            "selp.b32 %0, 1, 0, p;\n\t}"
-            : "=r"(done)
-            : "r"(bar), "r"(parity)
-            : "memory");
-    }
-}
-
+//! Both kernels copy a unit whose source, destination and size are multiples of 16 bytes in 16-byte vectors.
 __device__ __forceinline__ bool isAligned(CopyUnit const& unit)
 {
     return ((unit.src | unit.dst | unit.size) % kVectorBytes) == 0;
 }
 
-//! A part of a plan unit that fits in one slot.
-struct Piece
-{
-    std::uint64_t src;
-    std::uint64_t dst;
-    std::uint32_t bytes;
-};
+// The register kernel.
 
-//! Walks the 16-byte aligned units of one warp (first, first + stride, ...) in pieces of at most kSlotBytes. The walk
-//! reads the descriptor of the next unit when it starts a unit, so the read is done before the walk needs it.
-class PieceWalk
-{
-public:
-    __device__ PieceWalk(CopyUnit const* plan, std::uint32_t units, std::uint32_t first, std::uint32_t stride)
-        : mPlan{plan}
-        , mUnits{units}
-        , mStride{stride}
-        , mNextIndex{first}
-    {
-        readNext();
-    }
-
-    //! The next piece, or false when the warp has no more.
-    __device__ bool next(Piece& piece)
-    {
-        while (mOffset == mUnit.size)
-        {
-            if (mNextIndex >= mUnits)
-            {
-                return false;
-            }
-            bool const aligned = isAligned(mNext);
-            mSawUnaligned = mSawUnaligned || !aligned;
-            mUnit = aligned ? mNext : CopyUnit{};
-            mOffset = 0;
-            mNextIndex += mStride;
-            readNext();
-        }
-        piece.src = mUnit.src + mOffset;
-        piece.dst = mUnit.dst + mOffset;
-        // Units are at most kCopyKernelMaxUnitBytes.
-        piece.bytes = static_cast<std::uint32_t>(min(std::uint64_t{kSlotBytes}, mUnit.size - mOffset));
-        mOffset += piece.bytes;
-        return true;
-    }
-
-    //! True when the walk skipped a unit that is not 16-byte aligned.
-    __device__ bool sawUnaligned() const
-    {
-        return mSawUnaligned;
-    }
-
-private:
-    __device__ void readNext()
-    {
-        if (mNextIndex < mUnits)
-        {
-            mNext = mPlan[mNextIndex];
-        }
-    }
-
-    CopyUnit const* const mPlan;
-    std::uint32_t const mUnits;
-    std::uint32_t const mStride;
-    //! The unit that the walk is in. A unit that is not aligned counts as empty.
-    CopyUnit mUnit{};
-    std::uint64_t mOffset{0};
-    //! The next unit.
-    std::uint32_t mNextIndex;
-    CopyUnit mNext{};
-    bool mSawUnaligned{false};
-};
-
-//! The ring of one warp in shared memory: the data of each slot, its mbarrier, and the destination and size of the
-//! piece in it.
-struct Ring
-{
-    std::uint8_t* data;
-    std::uint64_t* full;
-    std::uint64_t* dsts;
-    std::uint32_t* sizes;
-};
-
-//! Lane 0 loads the next piece of `walk`, if there is one, into `slot`, and counts it in `loaded`.
-__device__ __forceinline__ void loadNext(PieceWalk& walk, Ring const& ring, std::uint32_t slot, std::uint32_t& loaded)
-{
-    Piece piece;
-    if (walk.next(piece))
-    {
-        ring.dsts[slot] = piece.dst;
-        ring.sizes[slot] = piece.bytes;
-        bulkLoad(ring.data + slot * kSlotBytes, piece.src, piece.bytes, ring.full + slot);
-        ++loaded;
-    }
-}
-
-#endif
-
-//! The TMA-load ring kernel. The warps walk the plan units grid-stride. In each warp, lane 0 loads the pieces of the
-//! warp's aligned units into the warp's slots with bulk loads, kSlots pieces ahead, and writes the destination and size
-//! of each piece beside its slot. All lanes wait until a slot is full, then store it to the destination, which can be
-//! peer memory, with 16-byte stores. Then lane 0 loads the next piece into that slot. After the ring, the warp copies
-//! its units that are not 16-byte aligned byte by byte.
-__global__ void __launch_bounds__(kRingThreads, kCopyKernelMaxCtasPerSm)
-    ringCopyKernel(CopyUnit const* __restrict__ plan, std::uint32_t units)
-{
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
-    // Bulk loads need 16-byte aligned shared memory.
-    extern __shared__ __align__(16) std::uint8_t shared[];
-    std::uint32_t const lane = threadIdx.x % kWarpSize;
-    std::uint32_t const warp = threadIdx.x / kWarpSize;
-    std::uint32_t const first = blockIdx.x * kWarps + warp;
-    std::uint32_t const stride = gridDim.x * kWarps;
-    Ring const ring{shared + warp * kSlots * kSlotBytes,
-        reinterpret_cast<std::uint64_t*>(shared + kAllSlots * kSlotBytes) + warp * kSlots,
-        reinterpret_cast<std::uint64_t*>(shared + kAllSlots * (kSlotBytes + sizeof(std::uint64_t))) + warp * kSlots,
-        reinterpret_cast<std::uint32_t*>(shared + kAllSlots * (kSlotBytes + 2 * sizeof(std::uint64_t)))
-            + warp * kSlots};
-
-    // Only lane 0 walks the units. The other lanes get each piece from its slot.
-    PieceWalk walk{plan, units, first, stride};
-    std::uint32_t loaded = 0;
-    if (lane == 0)
-    {
-        for (std::uint32_t slot = 0; slot < kSlots; ++slot)
-        {
-            initBarrier(ring.full + slot);
-        }
-        fenceBarrierInit();
-        for (std::uint32_t slot = 0; slot < kSlots; ++slot)
-        {
-            loadNext(walk, ring, slot, loaded);
-        }
-    }
-    // The other lanes wait on the barriers that lane 0 initialized.
-    __syncwarp();
-    for (std::uint32_t k = 0; k < __shfl_sync(kAllLanes, loaded, 0); ++k)
-    {
-        std::uint32_t const slot = k % kSlots;
-        waitBarrier(ring.full + slot, (k / kSlots) % 2);
-        auto const* data = reinterpret_cast<uint4 const*>(ring.data + slot * kSlotBytes);
-        auto* dst = reinterpret_cast<uint4*>(ring.dsts[slot]);
-        std::uint32_t const bytes = ring.sizes[slot];
-        if (bytes == kSlotBytes)
-        {
-            uint4 v[kVectorsPerLane];
-#pragma unroll
-            for (std::uint32_t q = 0; q < kVectorsPerLane; ++q)
-            {
-                v[q] = data[q * kWarpSize + lane];
-            }
-#pragma unroll
-            for (std::uint32_t q = 0; q < kVectorsPerLane; ++q)
-            {
-                dst[q * kWarpSize + lane] = v[q];
-            }
-        }
-        else
-        {
-            for (std::uint32_t i = lane; i < bytes / kVectorBytes; i += kWarpSize)
-            {
-                dst[i] = data[i];
-            }
-        }
-        // Every lane has read the slot and its piece.
-        __syncwarp();
-        if (lane == 0)
-        {
-            fenceProxyAsync();
-            loadNext(walk, ring, slot, loaded);
-        }
-    }
-
-    if (__shfl_sync(kAllLanes, walk.sawUnaligned() ? 1 : 0, 0) == 0)
-    {
-        return;
-    }
-    for (std::uint32_t index = first; index < units; index += stride)
-    {
-        CopyUnit const unit = plan[index];
-        if (!isAligned(unit))
-        {
-            auto const* src = reinterpret_cast<char const*>(unit.src);
-            auto* dst = reinterpret_cast<char*>(unit.dst);
-            for (std::uint32_t i = lane; i < unit.size; i += kWarpSize)
-            {
-                dst[i] = src[i];
-            }
-        }
-    }
-#endif
-}
-
+constexpr std::uint32_t kRegisterThreads = 512;
 //! 16-byte loads each lane keeps in flight before it stores them.
 constexpr std::uint32_t kUnroll = 4;
 
-//! One warp copies `unit`. Each lane keeps kUnroll 16-byte loads in flight, then stores them to the destination, which
-//! can be peer memory. The source is read once, so the loads are cache-streaming and do not displace other data in L2.
+//! One warp copies `unit`. For an aligned unit, each lane keeps kUnroll 16-byte loads in flight, then stores them to
+//! the destination, which can be peer memory. The source is read once, so the loads are cache-streaming and do not
+//! displace other data in L2. A unit that is not aligned is copied byte by byte.
 __device__ __forceinline__ void copyUnit(CopyUnit const& unit, std::uint32_t lane)
 {
-    if (((unit.src | unit.dst | unit.size) & (kVectorBytes - 1)) == 0)
+    if (isAligned(unit))
     {
         auto const* s4 = reinterpret_cast<uint4 const*>(unit.src);
         auto* d4 = reinterpret_cast<uint4*>(unit.dst);
@@ -357,6 +101,267 @@ __global__ void __launch_bounds__(kRegisterThreads)
     }
 }
 
+// The TMA-load ring kernel.
+
+//! Its bulk loads, mbarriers and proxy fence need compute capability 9.0.
+constexpr int kRingMinComputeMajor = 9;
+constexpr std::uint32_t kRingWarps = 8;
+constexpr std::uint32_t kRingThreads = kRingWarps * kWarpSize;
+//! Each warp copies through a ring of kSlots shared-memory slots. While the warp stores one slot to the destination,
+//! bulk loads fill the other kSlots - 1 slots.
+constexpr std::uint32_t kSlots = 3;
+constexpr std::uint32_t kSlotBytes = 4U << 10;
+//! 16-byte vectors that each lane stores from a full slot.
+constexpr std::uint32_t kVectorsPerLane = kSlotBytes / kVectorBytes / kWarpSize;
+
+static_assert(kSlotBytes % (kVectorBytes * kWarpSize) == 0, "a full slot gives every lane the same vectors");
+
+//! The ring of one warp in shared memory.
+struct Ring
+{
+    //! Bulk loads need 16-byte aligned shared memory.
+    alignas(16) std::uint8_t data[kSlots][kSlotBytes];
+    //! The mbarrier of each slot. It completes a phase when the bulk load into the slot is done.
+    std::uint64_t full[kSlots];
+    //! The destination and the size of the part in each slot. Lane 0 writes them.
+    std::uint64_t dst[kSlots];
+    std::uint32_t bytes[kSlots];
+};
+
+//! The rings of all warps, about 96 KiB. Two CTAs fit on an SM of 228 KiB. One CTA fits the 99 KiB limit of a block
+//! on compute capability 12.x.
+constexpr auto kRingSharedBytes = static_cast<std::uint32_t>(kRingWarps * sizeof(Ring));
+
+//! The device code of the TMA-load ring kernel exists only for sm_90 and newer (kRingMinComputeMajor).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+
+__device__ __forceinline__ std::uint32_t sharedAddress(void const* pointer)
+{
+    return static_cast<std::uint32_t>(__cvta_generic_to_shared(pointer));
+}
+
+//! A barrier that completes when one thread arrives and its bulk load has written the bytes that the thread expects.
+__device__ __forceinline__ void initBarrier(std::uint64_t* barrier)
+{
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(sharedAddress(barrier)), "r"(1U) : "memory");
+}
+
+//! Makes the initialized barriers visible to the bulk loads, which use the async proxy.
+__device__ __forceinline__ void fenceBarrierInit()
+{
+    asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
+}
+
+//! Orders the earlier reads of shared memory by this warp before the next bulk load into it.
+__device__ __forceinline__ void fenceProxyAsync()
+{
+    asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
+}
+
+//! Loads `bytes` from global `src` into shared `slot`. The barrier completes its phase when the bytes arrive.
+__device__ __forceinline__ void bulkLoad(void* slot, std::uint64_t src, std::uint32_t bytes, std::uint64_t* barrier)
+{
+    std::uint32_t const bar = sharedAddress(barrier);
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(bar), "r"(bytes) : "memory");
+    asm volatile("cp.async.bulk.shared::cluster.global.mbarrier::complete_tx::bytes [%0], [%1], %2, [%3];" ::"r"(
+                     sharedAddress(slot)),
+                 "l"(src), "r"(bytes), "r"(bar)
+                 : "memory");
+}
+
+//! Waits until `barrier` completes its phase of parity `parity`.
+__device__ __forceinline__ void waitBarrier(std::uint64_t* barrier, std::uint32_t parity)
+{
+    std::uint32_t const bar = sharedAddress(barrier);
+    std::uint32_t done = 0;
+    while (done == 0)
+    {
+        asm volatile(
+            "{\n\t.reg .pred p;\n\t"
+            "mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n\t"
+            "selp.b32 %0, 1, 0, p;\n\t}"
+            : "=r"(done)
+            : "r"(bar), "r"(parity)
+            : "memory");
+    }
+}
+
+//! A part of a plan unit that fits in one slot.
+struct Part
+{
+    std::uint64_t src;
+    std::uint64_t dst;
+    std::uint32_t bytes;
+};
+
+//! Walks the aligned units of one warp (first, first + stride, ...) in parts of at most kSlotBytes. The walk reads the
+//! descriptor of the next unit when it starts a unit, so the read is done before the walk needs it.
+class PartWalk
+{
+public:
+    __device__ PartWalk(CopyUnit const* plan, std::uint32_t units, std::uint32_t first, std::uint32_t stride)
+        : mPlan{plan}
+        , mUnits{units}
+        , mStride{stride}
+        , mNextIndex{first}
+    {
+        readNext();
+    }
+
+    //! The next part, or false when the warp has no more.
+    __device__ bool next(Part& part)
+    {
+        while (mOffset == mUnit.size)
+        {
+            if (mNextIndex >= mUnits)
+            {
+                return false;
+            }
+            bool const aligned = isAligned(mNext);
+            mSawUnaligned = mSawUnaligned || !aligned;
+            mUnit = aligned ? mNext : CopyUnit{};
+            mOffset = 0;
+            mNextIndex += mStride;
+            readNext();
+        }
+        part.src = mUnit.src + mOffset;
+        part.dst = mUnit.dst + mOffset;
+        part.bytes = static_cast<std::uint32_t>(min(std::uint64_t{kSlotBytes}, mUnit.size - mOffset));
+        mOffset += part.bytes;
+        return true;
+    }
+
+    //! True when the walk skipped a unit that is not aligned.
+    __device__ bool sawUnaligned() const
+    {
+        return mSawUnaligned;
+    }
+
+private:
+    __device__ void readNext()
+    {
+        if (mNextIndex < mUnits)
+        {
+            mNext = mPlan[mNextIndex];
+        }
+    }
+
+    CopyUnit const* const mPlan;
+    std::uint32_t const mUnits;
+    std::uint32_t const mStride;
+    //! The unit that the walk is in. A unit that is not aligned counts as empty.
+    CopyUnit mUnit{};
+    std::uint64_t mOffset{0};
+    //! The next unit.
+    std::uint32_t mNextIndex;
+    CopyUnit mNext{};
+    bool mSawUnaligned{false};
+};
+
+//! Lane 0 loads the next part of `walk`, if there is one, into `slot`, and counts it in `loaded`.
+__device__ __forceinline__ void loadNext(PartWalk& walk, Ring& ring, std::uint32_t slot, std::uint32_t& loaded)
+{
+    Part part;
+    if (walk.next(part))
+    {
+        // These writes come before the arrive in bulkLoad. The arrive releases them, and the wait of the other lanes
+        // acquires them. The bulk load itself does not order them.
+        ring.dst[slot] = part.dst;
+        ring.bytes[slot] = part.bytes;
+        bulkLoad(ring.data[slot], part.src, part.bytes, &ring.full[slot]);
+        ++loaded;
+    }
+}
+
+#endif
+
+//! The TMA-load ring kernel. The warps walk the plan units grid-stride. In each warp, lane 0 splits the aligned units
+//! into parts and loads them into the slots of the warp with bulk loads. It keeps kSlots parts ahead and writes the
+//! destination and size of each part beside its slot. All lanes wait until a slot is full, then store it to the
+//! destination, which can be peer memory, with 16-byte stores. Then lane 0 loads the next part into that slot. Bulk
+//! loads need 16-byte aligned addresses and sizes, so after the ring the warp copies its other units byte by byte.
+__global__ void __launch_bounds__(kRingThreads) ringCopyKernel(CopyUnit const* __restrict__ plan, std::uint32_t units)
+{
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    extern __shared__ __align__(16) std::uint8_t shared[];
+    std::uint32_t const lane = threadIdx.x % kWarpSize;
+    std::uint32_t const warp = threadIdx.x / kWarpSize;
+    std::uint32_t const first = blockIdx.x * kRingWarps + warp;
+    std::uint32_t const stride = gridDim.x * kRingWarps;
+    Ring& ring = reinterpret_cast<Ring*>(shared)[warp];
+
+    // Only lane 0 walks the units. The other lanes get each part from its slot.
+    PartWalk walk{plan, units, first, stride};
+    std::uint32_t loaded = 0;
+    if (lane == 0)
+    {
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot)
+        {
+            initBarrier(&ring.full[slot]);
+        }
+        fenceBarrierInit();
+        for (std::uint32_t slot = 0; slot < kSlots; ++slot)
+        {
+            loadNext(walk, ring, slot, loaded);
+        }
+    }
+    // The other lanes wait on the barriers that lane 0 initialized.
+    __syncwarp();
+    // Part k goes through slot k % kSlots. Each use of a slot is one phase of its mbarrier, so the parity alternates.
+    // The loop bound grows: after the warp stores a part, lane 0 loads one more part if the walk has one.
+    for (std::uint32_t k = 0; k < __shfl_sync(kAllLanes, loaded, 0); ++k)
+    {
+        std::uint32_t const slot = k % kSlots;
+        std::uint32_t const phase = (k / kSlots) % 2;
+        waitBarrier(&ring.full[slot], phase);
+        auto const* data = reinterpret_cast<uint4 const*>(ring.data[slot]);
+        auto* dst = reinterpret_cast<uint4*>(ring.dst[slot]);
+        std::uint32_t const bytes = ring.bytes[slot];
+        if (bytes == kSlotBytes)
+        {
+            uint4 v[kVectorsPerLane];
+#pragma unroll
+            for (std::uint32_t q = 0; q < kVectorsPerLane; ++q)
+            {
+                v[q] = data[q * kWarpSize + lane];
+            }
+#pragma unroll
+            for (std::uint32_t q = 0; q < kVectorsPerLane; ++q)
+            {
+                dst[q * kWarpSize + lane] = v[q];
+            }
+        }
+        else
+        {
+            for (std::uint32_t i = lane; i < bytes / kVectorBytes; i += kWarpSize)
+            {
+                dst[i] = data[i];
+            }
+        }
+        // Every lane has read the slot and its part.
+        __syncwarp();
+        if (lane == 0)
+        {
+            fenceProxyAsync();
+            loadNext(walk, ring, slot, loaded);
+        }
+    }
+
+    if (__shfl_sync(kAllLanes, walk.sawUnaligned() ? 1 : 0, 0) == 0)
+    {
+        return;
+    }
+    for (std::uint32_t index = first; index < units; index += stride)
+    {
+        CopyUnit const unit = plan[index];
+        if (!isAligned(unit))
+        {
+            copyUnit(unit, lane);
+        }
+    }
+#endif
+}
+
 //! Lets the calling thread make calls that another thread's CUDA graph capture in global mode refuses. Such a refusal
 //! also invalidates that capture. The plan allocation and the upload from pageable memory are such calls, but they use
 //! only the streams of the transport, which no capture uses.
@@ -379,6 +384,55 @@ public:
 private:
     CUstreamCaptureMode mMode{CU_STREAM_CAPTURE_MODE_RELAXED};
 };
+
+std::string driverErrorName(CUresult result)
+{
+    char const* name = "an unknown error";
+    (void) cuGetErrorName(result, &name);
+    return name;
+}
+
+//! Sets `kernel` to the kernel `kind` with its launch shape. Returns an empty string, or what failed.
+std::string setUpKernel(CopyKernelKind kind, int sharedPerSm, CopyKernel* kernel)
+{
+    bool const ring = kind == CopyKernelKind::kTmaRing;
+    cudaFunction_t runtimeFunction = nullptr;
+    void const* const symbol
+        = ring ? reinterpret_cast<void const*>(&ringCopyKernel) : reinterpret_cast<void const*>(&registerCopyKernel);
+    cudaError_t error = cudaGetFuncBySymbol(&runtimeFunction, symbol);
+    char const* const name = ring ? "TMA-load ring kernel" : "register kernel";
+    if (error != cudaSuccess)
+    {
+        return std::string("getting the ") + name + " failed: " + cudaGetErrorName(error);
+    }
+    if (ring)
+    {
+        // The ring kernel has a body only in code compiled for compute_90 or newer. A device can also load code
+        // compiled for an older virtual architecture, for example compute_80 PTX built into an sm_100 cubin.
+        // ptxVersion is the virtual architecture of the loaded code, which __CUDA_ARCH__ follows; binaryVersion is not.
+        cudaFuncAttributes attributes{};
+        error = cudaFuncGetAttributes(&attributes, symbol);
+        if (error != cudaSuccess)
+        {
+            return std::string("reading the attributes of the ") + name + " failed: " + cudaGetErrorName(error);
+        }
+        if (attributes.ptxVersion / 10 < kRingMinComputeMajor)
+        {
+            return std::string("the loaded ") + name + " is compiled for compute_"
+                + std::to_string(attributes.ptxVersion) + ", which has no ring code";
+        }
+    }
+    kernel->kind = kind;
+    kernel->function = reinterpret_cast<CUfunction>(runtimeFunction);
+    kernel->threads = ring ? kRingThreads : kRegisterThreads;
+    auto const capBytes = static_cast<std::uint32_t>(sharedPerSm / (kCopyKernelMaxCtasPerSm + 1) + 1);
+    kernel->sharedBytes = ring ? std::max(kRingSharedBytes, capBytes) : capBytes;
+    CUresult const result = cuFuncSetAttribute(
+        kernel->function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(kernel->sharedBytes));
+    return result == CUDA_SUCCESS
+        ? std::string{}
+        : std::string("setting the shared memory of the ") + name + " failed: " + driverErrorName(result);
+}
 
 } // namespace
 
@@ -446,12 +500,7 @@ std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t unitsPerCta, std::ui
     return std::max<std::uint32_t>(1, std::min(needed, maxCtas));
 }
 
-CopyKernelKind copyKernelKindFor(int major) noexcept
-{
-    return major >= kRingMinComputeMajor ? CopyKernelKind::kTmaRing : CopyKernelKind::kRegister;
-}
-
-std::string getCopyKernel(CUdevice device, std::optional<CopyKernelKind> kind, CopyKernel* kernel)
+std::string getCopyKernel(CUdevice device, CopyKernel* kernel)
 {
     int major = 0;
     int perSm = 0;
@@ -459,38 +508,20 @@ std::string getCopyKernel(CUdevice device, std::optional<CopyKernelKind> kind, C
     result = result == CUDA_SUCCESS
         ? cuDeviceGetAttribute(&perSm, CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_MULTIPROCESSOR, device)
         : result;
-    char const* name = "an unknown error";
     if (result != CUDA_SUCCESS)
     {
-        (void) cuGetErrorName(result, &name);
-        return std::string("reading the compute capability failed: ") + name;
+        return "reading the device attributes failed: " + driverErrorName(result);
     }
-    kernel->kind = kind.value_or(copyKernelKindFor(major));
-    bool const ring = kernel->kind == CopyKernelKind::kTmaRing;
-    if (ring && major < kRingMinComputeMajor)
+    if (major >= kRingMinComputeMajor)
     {
-        return "the TMA-load copy kernel needs compute capability 9.0 or newer";
+        std::string const ringError = setUpKernel(CopyKernelKind::kTmaRing, perSm, kernel);
+        if (ringError.empty())
+        {
+            return {};
+        }
+        TLLM_LOG_WARNING("DirectPeerCopy: %s; the SM copy uses the register kernel", ringError.c_str());
     }
-    cudaFunction_t runtimeFunction = nullptr;
-    void const* const symbol
-        = ring ? reinterpret_cast<void const*>(&ringCopyKernel) : reinterpret_cast<void const*>(&registerCopyKernel);
-    cudaError_t const error = cudaGetFuncBySymbol(&runtimeFunction, symbol);
-    if (error != cudaSuccess)
-    {
-        return std::string("getting the SM copy kernel failed: ") + cudaGetErrorName(error);
-    }
-    kernel->function = reinterpret_cast<CUfunction>(runtimeFunction);
-    kernel->threads = ring ? kRingThreads : kRegisterThreads;
-    auto const capBytes = static_cast<std::uint32_t>(perSm / (kCopyKernelMaxCtasPerSm + 1) + 1);
-    kernel->sharedBytes = ring ? std::max(kSharedBytes, capBytes) : capBytes;
-    result = cuFuncSetAttribute(
-        kernel->function, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, static_cast<int>(kernel->sharedBytes));
-    if (result == CUDA_SUCCESS)
-    {
-        return {};
-    }
-    (void) cuGetErrorName(result, &name);
-    return std::string("setting the shared memory of the SM copy kernel failed: ") + name;
+    return setUpKernel(CopyKernelKind::kRegister, perSm, kernel);
 }
 
 CUresult createPlanPool(CUdevice device, CUmemoryPool* pool)

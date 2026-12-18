@@ -2438,7 +2438,7 @@
         },
         "sm_kernel_max_ctas": {
           "default": 8,
-          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA runs on one SM, and at most two CTAs share an SM. On GB300, 8 CTAs write about 410 GB/s alone. Beside a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 to 3%. Set a larger value for more bandwidth at a larger cost to compute. copy_method 'copy_engine' ignores it.",
+          "description": "The maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA runs on one SM, and at most two CTAs share an SM. The SM kernel uses TMA loads on compute capability 9.0 and newer and a register copy loop on older GPUs. On GB300, 8 CTAs write about 410 GB/s alone. Beside a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 to 3%. Set a larger value for more bandwidth at a larger cost to compute. copy_method 'copy_engine' ignores it.",
           "exclusiveMinimum": 0,
           "title": "Sm Kernel Max Ctas",
           "type": "integer"

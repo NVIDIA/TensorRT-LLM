@@ -361,15 +361,14 @@ protected:
         }
     }
 
-    //! Copy `pieces` with an agent using `method` and, if set, the SM kernel `kernelKind`; the receiver checks every
-    //! byte of its pool.
+    //! Copy `pieces` with an agent using `method`; the receiver checks every byte of its pool.
     void copyAndCheck(Receiver& receiver, DirectPeerCopyMethod method, std::vector<Piece> const& pieces,
-        std::uint64_t seed, bool expectKernel, std::optional<CopyKernelKind> kernelKind = std::nullopt)
+        std::uint64_t seed, bool expectKernel)
     {
         DirectPeerCopyConfig config;
         config.enable = true;
         config.copyMethod = method;
-        auto ctx = DirectPeerCopy::create(config, "gpu-test-ctx", 0, kernelKind);
+        auto ctx = DirectPeerCopy::create(config, "gpu-test-ctx", 0);
         ASSERT_NE(ctx, nullptr);
         ctx->onRegisterMemory(
             RegisterDescs(MemoryType::kVRAM, {MemoryDesc(reinterpret_cast<std::uintptr_t>(mSource), kSourceBytes, 0)}));
@@ -435,8 +434,8 @@ protected:
         {
             blocks.push_back(Piece{i << 20, ((i * 37) % 120) << 20, 1 << 20});
         }
-        // One request mixes both paths of a kernel. Even pieces are 16-byte aligned, from 16 bytes to more than one
-        // unit, and most of them end in a part-full slot of the TMA-load ring. Odd pieces are not aligned and take
+        // One request mixes both paths of a kernel. Even pieces are 16-byte aligned and have 16 bytes to more than one
+        // unit. Most of them end in a part-full slot of the TMA-load ring kernel. Odd pieces are not aligned and take
         // the byte path.
         std::vector<Piece> mixed;
         for (std::uint64_t i = 0; i < 300; ++i)
@@ -444,24 +443,19 @@ protected:
             mixed.push_back(i % 2 == 0 ? Piece{i * 40000, i * 40000, 16 * (1 + (i * 37) % 2100)}
                                        : Piece{i * 40000 + 1, i * 40000 + 7, 1000 + i});
         }
+        // An aligned segment with a size that is not a multiple of 16: a full aligned unit, then an unaligned tail.
+        mixed.push_back(Piece{300 * 40000, 300 * 40000, 33601});
+        // Two units, so one CTA. One warp has only an unaligned unit and one warp has an aligned unit. The other warps
+        // have nothing to copy.
+        std::vector<Piece> const twoUnits{Piece{1, 7, 1000}, Piece{64 << 10, 64 << 10, 4096 + 48}};
         std::uint64_t seed = 1;
+        copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, slices, seed++, /*expectKernel=*/true);
         copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, blocks, seed++, /*expectKernel=*/false);
+        // Forced methods, each on the other's pattern.
         copyAndCheck(receiver, DirectPeerCopyMethod::kCOPY_ENGINE, slices, seed++, /*expectKernel=*/false);
-        // Every SM kernel that the device can run: the register kernel runs on every device.
-        int major = 0;
-        ASSERT_EQ(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, 0), CUDA_SUCCESS);
-        std::vector<CopyKernelKind> kinds{CopyKernelKind::kRegister};
-        if (copyKernelKindFor(major) == CopyKernelKind::kTmaRing)
-        {
-            kinds.push_back(CopyKernelKind::kTmaRing);
-        }
-        for (CopyKernelKind const kind : kinds)
-        {
-            SCOPED_TRACE(kind == CopyKernelKind::kTmaRing ? "TMA-load ring kernel" : "register kernel");
-            copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, slices, seed++, /*expectKernel=*/true, kind);
-            copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, blocks, seed++, /*expectKernel=*/true, kind);
-            copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, mixed, seed++, /*expectKernel=*/true, kind);
-        }
+        copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, blocks, seed++, /*expectKernel=*/true);
+        copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, mixed, seed++, /*expectKernel=*/true);
+        copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, twoUnits, seed++, /*expectKernel=*/true);
     }
 
     static constexpr std::size_t kSourceBytes = 64ULL << 20;
