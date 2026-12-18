@@ -67,6 +67,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      guided_decoding_rank_split:
+        annotation: bool
+        default: False
+        status: prototype
       num_postprocess_workers:
         annotation: int
         default: 0
@@ -354,6 +358,10 @@ methods:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.KvCacheConnectorConfig]
         default: null
         status: prototype
+      store_host_donor:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.StoreHostDonorConfig]
+        default: null
+        status: prototype
       enable_lm_head_tp_in_adp:
         annotation: bool
         default: False
@@ -522,7 +530,7 @@ methods:
   preprocess:
     parameters:
       inputs:
-        annotation: Union[str, List[int], tensorrt_llm.inputs.data.TextPrompt, tensorrt_llm.inputs.data.TokensPrompt]
+        annotation: Union[str, List[int], tensorrt_llm.inputs.data.TextPrompt, tensorrt_llm.inputs.data.TokensPrompt, tensorrt_llm.inputs.data.EmbedsPrompt]
         default: inspect._empty
       sampling_params:
         annotation: Optional[tensorrt_llm.sampling_params.SamplingParams]
@@ -548,7 +556,7 @@ methods:
       timeout:
         annotation: Optional[float]
         default: 2
-    return_annotation: tensorrt_llm.executor.result.IterationResult
+    return_annotation: tensorrt_llm.llmapi.engine_client.result.IterationResult
     status: beta
   get_stats:
     parameters:
@@ -562,7 +570,7 @@ methods:
       timeout:
         annotation: Optional[float]
         default: 2
-    return_annotation: tensorrt_llm.executor.result.IterationResult
+    return_annotation: tensorrt_llm.llmapi.engine_client.result.IterationResult
     status: beta
   get_data_transceiver_state:
     parameters: {}
@@ -607,6 +615,18 @@ methods:
         default: 0
       activities:
         annotation: Optional[List[str]]
+        default: null
+      with_stack:
+        annotation: bool
+        default: false
+      record_shapes:
+        annotation: bool
+        default: true
+      profile_memory:
+        annotation: bool
+        default: false
+      profile_prefix:
+        annotation: Optional[str]
         default: null
     return_annotation: None
     status: prototype

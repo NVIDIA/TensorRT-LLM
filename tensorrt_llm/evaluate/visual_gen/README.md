@@ -9,6 +9,7 @@
   - [Qwen Image Bench](#qwen-image-bench)
 - [Video generation evaluation](#video-generation-evaluation)
   - [LPIPS](#lpips)
+  - [PSNR and SSIM](#psnr-and-ssim)
 
 `image_generation_eval` and `video_generation_eval` use two separate configurations:
 
@@ -165,3 +166,47 @@ lower is better. Reference and generated videos must have equal frame rates,
 frame counts, and dimensions. Empty videos and non-finite scores are rejected;
 frames are not resized, trimmed, or temporally aligned. The reported aggregate is
 the mean of the per-video scores; the command does not apply a quality threshold.
+
+### PSNR and SSIM
+
+Select `--evaluator psnr` or `--evaluator ssim` to compare decoded RGB video
+frames on CPU, without learned weights. Both use the same prompt-order MP4
+pairing, generation path, and JSON/JSONL reports as LPIPS. Audio is not scored.
+
+```yaml
+# pixel-metric.yaml
+reference_dir: baselines
+generated_dir: candidates  # Optional: omit to generate candidates with --model/--config.
+```
+
+```bash
+trtllm-eval --model /path/to/video-model video_generation_eval \
+  --evaluator psnr \
+  --evaluator-options pixel-metric.yaml \
+  --prompts prompts.json \
+  --output-dir results/psnr
+```
+
+Use `--evaluator ssim` and a separate output directory for SSIM.
+Relative media directories resolve against the evaluator YAML directory.
+Files must be named `0000.mp4`, `0001.mp4`, etc., in prompt order.
+These evaluators accept only `reference_dir` and optional `generated_dir`;
+LPIPS-specific `net` and `device` options are rejected.
+
+Higher scores indicate closer agreement. Each video score is the arithmetic
+mean of frame scores; the report aggregate is the arithmetic mean of video
+scores (each prompt has equal weight). Frames are processed one pair at a time.
+FPS, frame counts, and dimensions must match; empty or unreadable videos fail.
+
+- **PSNR**: float64 RGB mean squared error with pixel range 255, reported in dB.
+  Normalized MSE is floored at `1e-12`, giving identical frames a finite
+  **120 dB** score and keeping reports valid JSON. The video score averages
+  frame PSNR values, rather than computing PSNR from whole-video MSE.
+- **SSIM**: float64 per-channel SSIM with an 11×11 Gaussian window, sigma 1.5,
+  population covariance, K1=0.01, K2=0.03, and pixel range 255. Scores average
+  valid windows (five border pixels excluded) and all three RGB channels.
+  Frames must be at least 11×11. Identical frames score 1; negative scores are
+  possible for anticorrelated structure.
+
+These metrics measure decoded pixel agreement, including codec effects; they
+do not measure latent drift or establish perceptual quality on their own.

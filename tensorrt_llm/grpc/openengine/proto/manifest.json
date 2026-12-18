@@ -14,7 +14,7 @@
     "grpc_gencode": "1.67.1"
   },
   "runtime_floors": {
-    "protobuf": "6.30.2",
+    "protobuf": "6.33.6",
     "grpcio": "1.73.1"
   },
   "source": {

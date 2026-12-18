@@ -25,6 +25,7 @@ sampler advances ``py_decoding_iter``.
 import math
 import types
 from collections import deque
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Optional
 
@@ -308,10 +309,10 @@ def test_v1_helix_capacity_config_rejected() -> None:
     under helix; V1 interprets max_tokens as rank-local. The V1 + helix
     combination must be rejected loudly, not silently mis-sized."""
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-    from tensorrt_llm.mapping import CpType
+    from tensorrt_llm.mapping import CpType, Mapping
 
     c = SimpleNamespace(
-        _mapping=SimpleNamespace(cp_config={"cp_type": CpType.HELIX}),
+        _mapping=Mapping(world_size=2, cp_size=2, cp_config={"cp_type": CpType.HELIX}),
         _is_kv_cache_manager_v2=False,
     )
     with pytest.raises(NotImplementedError, match="V2 KV cache manager"):
@@ -469,38 +470,80 @@ def test_helix_dummy_min_tokens_applies_to_generation_only() -> None:
         manager.shutdown()
 
 
-def test_estimation_prepare_promotes_skip_est_for_v2() -> None:
-    """Disaggregated helix disables estimation; with a V2 manager it must also
-    promote _skip_est so build_managers() calls configure_kv_cache_capacity().
-    Other CP types must NOT be promoted: configure_kv_cache_capacity has no
-    sizing path for them."""
-    from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
-    from tensorrt_llm.mapping import CpType
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cp_type, backend, use_v2, estimates, skip_est",
+    [
+        ("HELIX", "TRTLLM", True, False, True),
+        ("HELIX", "TRTLLM", False, False, False),
+        ("RING", "TRTLLM", True, False, False),
+        ("ULYSSES", "TRTLLM", True, True, False),
+        ("ULYSSES", "VANILLA", True, False, True),
+    ],
+)
+def test_estimation_prepare_promotes_skip_est_for_v2(
+    monkeypatch: pytest.MonkeyPatch,
+    cp_type: str,
+    backend: str,
+    use_v2: bool,
+    estimates: bool,
+    skip_est: bool,
+) -> None:
+    """Disaggregated Helix and VANILLA Ulysses need a V2 quota without profiling."""
+    from tensorrt_llm._torch.distributed import Distributed
+    from tensorrt_llm._torch.pyexecutor._util import CacheCost, KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+    from tensorrt_llm.mapping import Mapping
 
-    def creator(is_v2, cp_type=CpType.HELIX):
-        return SimpleNamespace(
-            release_encoder_profile_output=lambda: None,
-            _skip_est=False,
-            _is_disagg=True,
-            _is_agg_helix=False,
-            _mapping=SimpleNamespace(cp_config={"cp_type": cp_type}),
-            _is_kv_cache_manager_v2=is_v2,
-            _model_engine=SimpleNamespace(
-                model=SimpleNamespace(
-                    model_config=SimpleNamespace(attn_backend="TRTLLM", is_encoder_decoder=False)
-                )
-            ),
-        )
-
-    c = creator(is_v2=True)
-    assert KvCacheCreator.try_prepare_estimation(c) is False
-    assert c._skip_est is True
-    c = creator(is_v2=False)
-    assert KvCacheCreator.try_prepare_estimation(c) is False
-    assert c._skip_est is False
-    c = creator(is_v2=True, cp_type=CpType.ULYSSES)
-    assert KvCacheCreator.try_prepare_estimation(c) is False
-    assert c._skip_est is False
+    free_bytes = 1 << 30
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (free_bytes, free_bytes))
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda: None)
+    monkeypatch.setattr(torch.cuda, "memory_stats", lambda: {"allocated_bytes.all.current": 0})
+    dist = SimpleNamespace(allreduce=lambda value, op: value)
+    monkeypatch.setattr(Distributed, "get", lambda mapping: dist)
+    monkeypatch.setattr(KvCacheCreator, "_get_kv_size_per_token", lambda self: CacheCost(slope=64))
+    manager_cls = KVCacheManagerV2 if use_v2 else KVCacheManager
+    monkeypatch.setattr(KvCacheCreator, "_get_model_kv_cache_manager_cls", lambda self: manager_cls)
+    config = KvCacheConfig(free_gpu_memory_fraction=0.5)
+    model_config = SimpleNamespace(
+        attn_backend=backend, pretrained_config=SimpleNamespace(vocab_size=128)
+    )
+    creator = KvCacheCreator(
+        model_engine=SimpleNamespace(
+            model=SimpleNamespace(model_config=model_config),
+            mm_encoder_cache=None,
+            batch_size=1,
+            max_cuda_graph_batch_size=1,
+            max_seq_len=127,
+        ),
+        mapping=Mapping(world_size=2, rank=0, cp_size=2, cp_config={"cp_type": cp_type}),
+        net_max_seq_len=127,
+        kv_connector_manager=None,
+        max_num_tokens=63,
+        max_beam_width=1,
+        tokens_per_block=32,
+        max_seq_len=127,
+        max_batch_size=1,
+        kv_cache_config=config,
+        llm_args=SimpleNamespace(
+            cache_transceiver_config=None,
+            disable_overlap_scheduler=True,
+            enable_chunked_prefill=False,
+            cuda_graph_config=None,
+        ),
+        speculative_config=None,
+        sparse_attention_config=None,
+        profiling_stage_data=None,
+        is_disagg=True,
+    )
+    assert creator.try_prepare_estimation() is estimates
+    assert creator._skip_est is skip_est
+    if skip_est:
+        creator.configure_kv_cache_capacity()
+    assert config.max_gpu_total_bytes == (free_bytes // 2 if estimates or skip_est else 0)
+    # The Ulysses warmup needs four 32-token pages to cover the 127-token sequence plus one generation token.
+    assert config.max_tokens == (128 if estimates else None)
 
 
 def _failing_gen_scheduler(
@@ -512,6 +555,7 @@ def _failing_gen_scheduler(
         has_cp_helix=True,
         enable_recompute_pause=enable_recompute_pause,
         _single_beam=False,
+        _guarantees_completion=False,
         kv_cache_manager=SimpleNamespace(
             try_allocate_generation=lambda req: False,
             is_request_active=lambda request_id: True,
@@ -650,17 +694,29 @@ def test_scheduler_allocation_failure_suspends_under_agg_helix_with_host_tier() 
     assert ladder_calls == ["evict", "recompute_pause", "self_suspend"]
 
 
-def _host_tier_preempt_scheduler(preempted: list) -> SimpleNamespace:
-    """Agg helix scheduler with a host tier, where every request holds pages."""
+def _host_tier_preempt_scheduler(
+    preempted: list, active: bool = True, gpu_evictable: bool = True
+) -> SimpleNamespace:
+    """Agg helix scheduler with a host tier, where every request is *active* or
+    every request is suspended."""
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
     sched = SimpleNamespace(
         has_cp_helix=True,
         enable_recompute_pause=True,
+        _ctx_preempt_least_progress=False,
         kv_cache_manager=SimpleNamespace(
             has_cache_tier_below_gpu=True,
-            is_request_active=lambda request_id: True,
+            is_request_active=lambda request_id: active,
+            has_evictable_gpu_pages=lambda: gpu_evictable,
         ),
     )
+    sched._short_manager = sched.kv_cache_manager
+    sched._short_pool_may_free_gpu = types.MethodType(
+        KVCacheV2Scheduler._short_pool_may_free_gpu, sched
+    )
     sched._is_recompute_pause_candidate = lambda req, inflight_request_ids: True
+    sched._prefill_progress = KVCacheV2Scheduler._prefill_progress
     sched._preempt_or_defer = lambda victim, recompute_paused: preempted.append(victim) or True
     return sched
 
@@ -683,6 +739,8 @@ def _preempt_req(request_id: int, in_generation: bool) -> SimpleNamespace:
     return SimpleNamespace(
         py_request_id=request_id,
         request_id=request_id,
+        context_current_position=0,
+        prepopulated_prompt_len=0,
         is_generation_in_progress_state=in_generation,
         state=LlmRequestState.GENERATION_IN_PROGRESS
         if in_generation
@@ -718,6 +776,24 @@ def test_context_preempt_falls_back_under_agg_helix_with_host_tier() -> None:
     ]
     assert _try_preempt_for_pages(sched, requests_list)
     assert [r.py_request_id for r in preempted] == [3]
+
+
+@pytest.mark.parametrize("gpu_evictable", [True, False], ids=["stuck_on_gpu", "all_on_host"])
+def test_context_preempt_skips_suspended_victims_once_gpu_has_nothing_evictable(
+    gpu_evictable: bool,
+) -> None:
+    """A suspended victim is torn down only while some GPU page is still
+    evictable: once every suspended page sits in the host tier, a teardown
+    frees nothing on GPU and only costs a re-prefill."""
+    preempted = []
+    sched = _host_tier_preempt_scheduler(preempted, active=False, gpu_evictable=gpu_evictable)
+    requests_list = [
+        _preempt_req(1, in_generation=False),
+        _preempt_req(2, in_generation=False),
+        _preempt_req(3, in_generation=False),
+    ]
+    assert _try_preempt_for_pages(sched, requests_list) == gpu_evictable
+    assert [r.py_request_id for r in preempted] == ([3] if gpu_evictable else [])
 
 
 def _context_resize_mgr(is_disagg: bool, resizes: list) -> SimpleNamespace:
@@ -794,19 +870,32 @@ def _rank_batch(
     )
 
 
-def _check_schedules(rank_batches: list) -> None:
+def _check_schedules(rank_batches: list, draft_depths: Optional[list] = None) -> None:
     """Run the executor's helix schedule check on every simulated CP rank, with
-    an allgather that hands each rank the summaries of all of them."""
+    an allgather that hands each rank the summaries of all of them.
+
+    draft_depths, one per rank, pairs a draft pool whose cache for the context
+    request has committed that many tokens.
+    """
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
+    def executor(cp_allgather: Callable[[object], list], rank: int) -> SimpleNamespace:
+        stub = SimpleNamespace(
+            dist=SimpleNamespace(cp_allgather=cp_allgather),
+            enable_joint_kv_cache_reuse=draft_depths is not None,
+        )
+        if draft_depths is not None:
+            stub.draft_kv_cache_manager = SimpleNamespace(
+                kv_cache_map={1: SimpleNamespace(num_committed_tokens=draft_depths[rank])}
+            )
+        return stub
+
     summaries = []
-    collect = SimpleNamespace(
-        dist=SimpleNamespace(cp_allgather=lambda s: summaries.append(s) or [s])
-    )
-    for batch in rank_batches:
+    for rank, batch in enumerate(rank_batches):
+        collect = executor(lambda s: summaries.append(s) or [s], rank)
         PyExecutor._check_helix_schedule_consistency(collect, batch)
-    gather = SimpleNamespace(dist=SimpleNamespace(cp_allgather=lambda s: list(summaries)))
-    for batch in rank_batches:
+    for rank, batch in enumerate(rank_batches):
+        gather = executor(lambda s: list(summaries), rank)
         PyExecutor._check_helix_schedule_consistency(gather, batch)
 
 
@@ -828,6 +917,17 @@ def test_helix_schedule_check_raises_on_divergence(rank1_batch: SimpleNamespace)
     reuse different prefix depths would desynchronize the next CP collective."""
     with pytest.raises(RuntimeError, match="disagree on the schedule"):
         _check_schedules([_rank_batch(), rank1_batch])
+
+
+def test_helix_schedule_check_passes_matching_draft_depth() -> None:
+    _check_schedules([_rank_batch(), _rank_batch()], draft_depths=[128, 128])
+
+
+def test_helix_schedule_check_raises_on_draft_depth_divergence() -> None:
+    """The draft pool is not CP-sharded: ranks that agree on the target cursor
+    but reuse different draft prefixes would draft from different K/V."""
+    with pytest.raises(RuntimeError, match="disagree on the schedule"):
+        _check_schedules([_rank_batch(), _rank_batch()], draft_depths=[128, 64])
 
 
 def test_helix_schedule_check_raises_on_sliced_prompt() -> None:
@@ -857,14 +957,3 @@ def test_reset_for_recompute_restarts_helix_decode_state() -> None:
     assert req.py_helix_decode_group_index == 0
     assert not req.py_helix_is_inactive_rank
     assert req.total_input_len_cp == req.prompt_len
-
-
-def test_dummy_frozen_fields_sum_invariant() -> None:
-    """The frozen dummy fiction (last rank active, shared synthetic global
-    length) keeps the same books as real requests: per-rank lengths sum to
-    the synthetic global length."""
-    for cp_size in (2, 4, 8):
-        for token_num in (2, 5, 33):
-            seqlens = [token_num - 1 if r == cp_size - 1 else token_num for r in range(cp_size)]
-            total = token_num * cp_size - 1
-            assert sum(seqlens) == total

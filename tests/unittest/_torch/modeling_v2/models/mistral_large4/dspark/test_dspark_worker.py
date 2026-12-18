@@ -79,8 +79,16 @@ def test_the_recurrent_markov_head_refines_over_the_draft_hidden_states(
     monkeypatch.setattr(worker, "sample_draft_tokens", sample)
     draft = SimpleNamespace(has_markov_head=True, apply_markov_chain_logits=head)
     metadata = SimpleNamespace(advanced_sampling_mode=None, wants_advanced_draft_sampling=True)
+    # Called as DFlashWorker's draft loop calls it, ``logits_refined`` included.
     tokens, vocab = worker._sample_block_draft_tokens(
-        draft, logits, draft_hidden_flat, {"first_prev_tokens": anchors}, metadata, 0, 2
+        draft,
+        logits,
+        draft_hidden_flat,
+        {"first_prev_tokens": anchors},
+        metadata,
+        0,
+        2,
+        logits_refined=False,
     )
     assert tokens.shape == (2, 3) and vocab == 8
     torch.testing.assert_close(seen["refined"], logits + 1)

@@ -16,17 +16,30 @@
 
 import collections
 import os
+import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import test_rerun
 
-from .commands import build_isolated_command, build_rerun_command
+from . import SetupError
+from .commands import append_target_files, build_isolated_command, build_rerun_command
 from .console import format_duration, print_banner, print_phase_summary
+from .render import COLLECT_TIMEOUT_SECONDS
 from .results import count_xml_results, print_xml_failure_summary
+
+# Matches pytest output lines that prove collection finished and the session
+# moved on to running tests (or reported an empty/errored collection summary).
+_COLLECTION_DONE_RE = re.compile(
+    r"(?:^|collecting \.\.\. )collected \d+ items?\b"
+    r"|::.*\b(PASSED|FAILED|SKIPPED|ERROR|XFAIL|XPASS)\b"
+    r"|no tests ran in |ERRORS\s*=+"
+)
 
 # Isolation tests that finish in under this many seconds almost certainly
 # failed before the test body ran (server not ready, import error, etc.).
@@ -61,11 +74,97 @@ def _count_lines(path):
     return len([line for line in Path(path).read_text().splitlines() if line.strip()])
 
 
-def run_pytest(pytest_cmd, working_dir, tail_lines=0, log_path=None):
+def _process_group_has_live_members(pgid: int) -> bool:
+    """Return True if any non-zombie process still belongs to ``pgid``."""
+    try:
+        os.killpg(pgid, 0)
+    except OSError:
+        return False
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text()
+                fields = stat.rsplit(")", 1)[1].split()
+                state = fields[0]
+                pgrp = int(fields[2])
+            except (OSError, IndexError, ValueError):
+                continue
+            if pgrp == pgid and state != "Z":
+                return True
+        return False
+    return True
+
+
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Request stack dumps via SIGTERM, then SIGKILL the process group and descendants."""
+    children = []
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        try:
+            children = psutil.Process(proc.pid).children(recursive=True)
+        except psutil.Error:
+            pass
+    try:
+        # Phase-2 pytest does not install a SIGUSR1 handler, whereas CI's
+        # periodic_junit plugin registers C-level faulthandler on SIGTERM.
+        os.killpg(proc.pid, signal.SIGTERM)
+    except (ProcessLookupError, OSError):
+        pass
+    grace_deadline = time.monotonic() + 2.0
+    if psutil is not None and children:
+        # Under shell=True, /bin/sh can exit immediately on SIGTERM while the
+        # child pytest process is still dumping stacks; wait on descendants too.
+        psutil.wait_procs(children, timeout=max(0.0, grace_deadline - time.monotonic()))
+    try:
+        proc.wait(timeout=max(0.0, grace_deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        pass
+    if psutil is not None:
+        for child in children:
+            try:
+                child.kill()
+            except psutil.Error:
+                pass
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError:
+        proc.kill()
+    try:
+        proc.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    if psutil is not None and children:
+        psutil.wait_procs(children, timeout=5)
+    # Wait briefly for any reparented non-zombie descendants in the process
+    # group to exit after SIGKILL (e.g. a worker still holding stdout after its
+    # leader exited), without waiting on unreaped zombies under non-reaping PID 1.
+    pg_deadline = time.monotonic() + 2.0
+    while time.monotonic() < pg_deadline and _process_group_has_live_members(proc.pid):
+        time.sleep(0.01)
+
+
+def run_pytest(
+    pytest_cmd,
+    working_dir,
+    tail_lines=0,
+    log_path=None,
+    collection_timeout=COLLECT_TIMEOUT_SECONDS,
+):
     """Execute a pytest command and return the exit code and duration.
 
     The output is streamed through to stdout, and its last ``_OUTPUT_TAIL_BYTES``
-    are kept in memory.
+    are kept in memory. If ``collection_timeout`` is set and expires before
+    pytest finishes collecting, the process group is terminated and
+    ``SetupError`` is raised so callers can treat it as a retryable setup/infra
+    failure.
 
     Args:
         pytest_cmd: The full pytest command string.
@@ -75,6 +174,8 @@ def run_pytest(pytest_cmd, working_dir, tail_lines=0, log_path=None):
             disappear between the session header and the summary line are
             captured and can be re-printed in the [FAST FAILURE] banner.
         log_path: When set and pytest fails, the kept output is written there.
+        collection_timeout: Max seconds allowed before pytest finishes collection.
+            Pass None to disable.
 
     Returns:
         Tuple of (exit_code, duration_seconds, captured_tail: list[str]).
@@ -90,32 +191,128 @@ def run_pytest(pytest_cmd, working_dir, tail_lines=0, log_path=None):
     # it detects a pipe (non-tty), which would otherwise delay or lose
     # collection-error output before the process exits.
     env = {**os.environ, "PYTHONUNBUFFERED": "1"}
-    proc = subprocess.Popen(
-        pytest_cmd,
-        shell=True,
-        cwd=working_dir,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        errors="replace",
-        bufsize=1,
-        env=env,
-    )
-    for line in proc.stdout:
-        sys.stdout.write(line)
-        sys.stdout.flush()
-        buf.append(line)
-        buf_bytes += len(line)
-        while buf_bytes > _OUTPUT_TAIL_BYTES and len(buf) > 1:
-            buf_bytes -= len(buf.popleft())
-    proc.wait()
+    collection_lock = threading.Lock()
+    collection_timed_out = threading.Event()
+    collection_done = False
+    deferred_sigterm: list[int] = []
+    proc = None
+    timer = None
+    timer_started = False
+
+    def _on_collection_timeout() -> None:
+        with collection_lock:
+            if collection_done or proc is None:
+                return
+            collection_timed_out.set()
+        print(
+            f"\n[COLLECTION-TIMEOUT] pytest did not finish collection within "
+            f"{int(collection_timeout)}s; terminating process group {proc.pid}.",
+            flush=True,
+        )
+        _kill_process_tree(proc)
+
+    def _record_sigterm(signum: int, _frame: object) -> None:
+        deferred_sigterm.append(signum)
+
+    def _raise_sigterm(signum: int, _frame: object) -> None:
+        raise SystemExit(128 + signum)
+
+    prev_sigterm = None
+    if threading.current_thread() is threading.main_thread():
+        if signal.getsignal(signal.SIGTERM) is not signal.SIG_IGN:
+            # Record SIGTERM without raising during startup so Popen and
+            # watchdog initialization cannot be interrupted mid-transition.
+            prev_sigterm = signal.signal(signal.SIGTERM, _record_sigterm)
+
+    completed = False
+    try:
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
+        proc = subprocess.Popen(
+            pytest_cmd,
+            shell=True,
+            cwd=working_dir,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            errors="replace",
+            bufsize=1,
+            env=env,
+            start_new_session=True,
+        )
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
+        if collection_timeout is not None and collection_timeout > 0:
+            timer = threading.Timer(collection_timeout, _on_collection_timeout)
+            timer.daemon = True
+            if deferred_sigterm:
+                raise SystemExit(128 + deferred_sigterm[0])
+            timer.start()
+            timer_started = True
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
+        if prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, _raise_sigterm)
+        # Re-check after switching handlers in case SIGTERM arrived just before.
+        if deferred_sigterm:
+            raise SystemExit(128 + deferred_sigterm[0])
+        for line in proc.stdout:
+            if not collection_done and _COLLECTION_DONE_RE.search(line):
+                with collection_lock:
+                    collection_done = True
+                if timer is not None:
+                    timer.cancel()
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            buf.append(line)
+            buf_bytes += len(line)
+            while buf_bytes > _OUTPUT_TAIL_BYTES and len(buf) > 1:
+                buf_bytes -= len(buf.popleft())
+        proc.wait()
+        completed = True
+    finally:
+        try:
+            if prev_sigterm is not None:
+                # Record SIGTERM during teardown without aborting cleanup;
+                # propagate it afterward instead of masking cancellation as SetupError.
+                signal.signal(signal.SIGTERM, _record_sigterm)
+            with collection_lock:
+                collection_done = True
+            try:
+                if timer is not None:
+                    timer.cancel()
+                    can_join = (
+                        timer.ident is not None
+                        if isinstance(timer, threading.Thread)
+                        else timer_started
+                    )
+                    if can_join:
+                        # Always join started timers so they never outlive run_pytest()
+                        # and timed-out timers finish _kill_process_tree() before raising.
+                        timer.join(timeout=20)
+            finally:
+                if proc is not None and not completed and not collection_timed_out.is_set():
+                    _kill_process_tree(proc)
+                if proc is not None and proc.stdout is not None:
+                    proc.stdout.close()
+        finally:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+
+    if deferred_sigterm:
+        raise SystemExit(128 + deferred_sigterm[0])
+
     rc = proc.returncode
     elapsed = time.monotonic() - t0
     print(f"Pytest finished with exit code {rc} ({format_duration(elapsed)})")
 
-    if log_path and rc != 0:
+    if log_path and (rc != 0 or collection_timed_out.is_set()):
         os.makedirs(os.path.dirname(log_path), exist_ok=True)
         Path(log_path).write_text("".join(buf))
+    if collection_timed_out.is_set():
+        raise SetupError(
+            f"pytest collection timed out after {int(collection_timeout)}s before any test started"
+        )
     tail = [line.rstrip("\n") for line in list(buf)[-tail_lines:]] if tail_lines > 0 else []
     return rc, elapsed, tail
 
@@ -191,12 +388,14 @@ def check_and_rerun(
             "stage's rerun policy (the rerun list log above says why)."
         )
 
+    rerun_attempted = False
     for times in [1, 2]:
         rerun_list = os.path.join(rerun_dir, f"rerun_{times}.txt")
         if not os.path.exists(rerun_list):
             print(f"No failed {rerun_tag} tests need to be rerun {times} time(s)")
             continue
 
+        rerun_attempted = True
         print(f"Rerun test list ({times}):")
         print(Path(rerun_list).read_text())
 
@@ -217,6 +416,10 @@ def check_and_rerun(
                 print(f"The {rerun_tag} tests crashed during rerun attempt (no XML produced).")
                 break
             print(f"The {rerun_tag} tests still failed after rerun attempt.")
+
+    # This function handles a failed session; no candidates do not mean it recovered.
+    if not rerun_attempted:
+        outcome.not_rerun = True
 
     return outcome
 
@@ -310,8 +513,10 @@ def run_isolated_tests(
         xml_path = os.path.join(output_dir, f"results_isolated_{i}.xml")
         csv_path = os.path.join(output_dir, f"report_isolated_{i}.csv")
 
-        isolated_cmd = build_isolated_command(
-            pytest_cmd, single_test_file, xml_path, csv_path, stage_name
+        isolated_cmd = append_target_files(
+            build_isolated_command(pytest_cmd, single_test_file, xml_path, csv_path, stage_name),
+            single_test_file,
+            working_dir,
         )
         first_run_log = os.path.join(output_dir, "rerun", f"isolated_{i}", "first_run_output.log")
         rc, elapsed, pytest_tail = run_pytest(

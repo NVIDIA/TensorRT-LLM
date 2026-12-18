@@ -152,10 +152,14 @@ class _TextBlock(nn.Module):
                 strict=True,
             )
         )
-        x = reduce(self.o_proj(text_causal_attention(q, k, v, offsets).flatten(1)))
+        x = self.o_proj(text_causal_attention(q, k, v, offsets).flatten(1))
+        if reduce is not None:
+            x = reduce(x)
         x, residual = _norm(x, residual, self.post_attn_norm, self.eps)
         x = self.down_proj(swiglu(self.gate_up_proj(x)))
-        return reduce(x), residual
+        if reduce is not None:
+            x = reduce(x)
+        return x, residual
 
     def load_weights(self, weights, prefix):
         def get(key):
@@ -252,18 +256,24 @@ class MiniMaxH3TensorParallelTextEncoder(nn.Module):
 
     @torch.inference_mode()
     def encode(self, input_ids: torch.Tensor) -> torch.Tensor:
-        input_ids = input_ids.reshape(-1).to(device=self.device, dtype=torch.long)
-        if self.device.type == "cuda":
-            torch.cuda.set_device(self.device)
-        valid = (input_ids >= self.vocab_start) & (input_ids < self.vocab_stop)
-        ids = (input_ids - self.vocab_start).masked_fill(~valid, 0)
-        x = self.reduce(F.embedding(ids, self.embedding).masked_fill_(~valid.unsqueeze(-1), 0))
+        device = self.embedding.device
+        input_ids = input_ids.reshape(-1).to(device=device, dtype=torch.long)
+        if device.type == "cuda":
+            torch.cuda.set_device(device)
+        if self.mapping.tp_size == 1:
+            x = F.embedding(input_ids, self.embedding)
+            reduce = None
+        else:
+            valid = (input_ids >= self.vocab_start) & (input_ids < self.vocab_stop)
+            ids = (input_ids - self.vocab_start).masked_fill(~valid, 0)
+            x = self.reduce(F.embedding(ids, self.embedding).masked_fill_(~valid.unsqueeze(-1), 0))
+            reduce = self.reduce
         seq_len = len(input_ids)
-        offsets = torch.tensor([0, seq_len], device=self.device, dtype=torch.int32)
-        positions = torch.arange(seq_len, device=self.device, dtype=torch.int32)
+        offsets = torch.tensor([0, seq_len], device=device, dtype=torch.int32)
+        positions = torch.arange(seq_len, device=device, dtype=torch.int32)
         residual = None
         for block in self.layers:
-            x, residual = block(x, residual, positions, offsets, self.reduce)
+            x, residual = block(x, residual, positions, offsets, reduce)
         if residual is not None:
             x = x + residual
         return x.unsqueeze(0)

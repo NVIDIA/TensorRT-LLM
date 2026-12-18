@@ -324,6 +324,9 @@ trtllm-serve nvidia/Cosmos3-Edge --enable_visual_gen
 
 # 1 GPU DROID policy: the checkpoint supplies its Policy deployment recipe
 trtllm-serve nvidia/Cosmos3-Edge-Policy-DROID --enable_visual_gen
+
+# 1 GPU Nano Sim Bimanual: action-conditioned video generated chunk by chunk
+trtllm-serve nvidia/Cosmos3-Nano-Sim-Bimanual --visual_gen_args ../configs/cosmos3-nano-sim-1gpu.yaml
 ```
 
 A local checkpoint directory works in place of any Hub ID.
@@ -454,6 +457,44 @@ curl -X POST "http://localhost:8000/v1/videos/sync" \
 
 With this checkpoint, omitting `format` returns a `safetensors` payload.
 
+**Cosmos3 Nano Sim Bimanual — forward dynamics, chunk by chunk**
+
+Start the server with the Sim config from
+[Starting the server](#starting-the-server). The request carries
+the first frame and the action trajectory. `actions.json` here is the object
+`{"action": [T, D], "domain_names": [T]}`: one row of action values and one
+embodiment name per row. The pipeline resolves the names against the
+checkpoint's embodiment table; `domain_name` may also be a single name.
+`action_chunk_size` is the number of action rows and `fps` the rate they were
+recorded at.
+
+```bash
+jq -n --rawfile image <(base64 -w0 first_frame.png) --slurpfile sim actions.json '{
+    prompt: "Smooth out a messy brown shorts with both arms and spread it flat.",
+    image_reference: {content: $image, format: "base64"},
+    fps: 30,
+    extra_params: {
+      action_mode: "forward_dynamics",
+      action: $sim[0].action,
+      domain_name: $sim[0].domain_names,
+      action_chunk_size: ($sim[0].action | length)
+    }
+  }' > sim_request.json
+
+curl -X POST "http://localhost:8000/v1/videos/sync" \
+  -H "Content-Type: application/json" \
+  -d @sim_request.json \
+  -o sim_rollout.safetensors
+```
+
+The tensor payload contains `video` and `action`. Setting `action_mode` makes
+`format=auto` resolve to `safetensors`, so `format` may be omitted. A tensor
+file is the only form the result takes: `"format": "mp4"` or `"avi"` is
+rejected with HTTP 400. `video` is stored as uint8 `[T, H, W, 3]`, so the file
+grows with the rollout: about 1.08 GB for 901 frames at 832x480 (900 action
+rows). See [Tensor-format consumer contract](#tensor-format-consumer-contract)
+for reading it.
+
 **T2AV — video with synchronized audio**
 
 Cosmos3-Nano and Cosmos3-Super support video generation with synchronized
@@ -576,6 +617,7 @@ You can customize these by:
 - `extra_params`: model-specific overflow (see below)
 - `response_format`: `"file"` (default; `FileResponse` byte download) or `"path"` (server-side output path JSON, for co-located clients)
 - `format`: Generation content encoding. Video encoders: `"mp4"`, `"avi"`, `"auto"`. Tensor formats: `"safetensors"`, `"pt"` (carries every generated tensor, including video, audio, or action, plus scalar metadata in one payload).
+- `x264_preset`, `x264_crf`: libx264 preset and constant rate factor (0 to 51) of this request's MP4. The server rejects them with HTTP 400 when the output is not an MP4.
 
 > **`response_format="path"`** (image and video) returns absolute server-side file paths under the server's media-storage directory (`TRTLLM_MEDIA_STORAGE_PATH`), for clients co-located with the server (shared filesystem). Enabled by default; set `TRTLLM_MEDIA_DISABLE_PATH_RESPONSE=1` to reject `path` requests with HTTP 400; a VisualGen server refuses to start if the variable holds any value other than `0`, `1` or empty. The former name `TRTLLM_DISALLOW_LOCAL_MEDIA_PATH` is no longer read: a VisualGen server started with it set to a value other than `0` or empty refuses to start and names the new variable. A reference sent with `format="path"` is governed separately, by `TRTLLM_MEDIA_ALLOWED_INPUT_DIR`.
 
@@ -589,7 +631,7 @@ Generated media is written under `TRTLLM_MEDIA_STORAGE_PATH`, whatever `response
 | unset, or set to an empty string | `$CWD/trtllm_generated/<yymmdd-hhmmss>/`, a new directory per server |
 | unset, and the working directory cannot be written | a temporary directory |
 
-The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it.
+The stamped directory keeps one run's output separable from the next, and lets two servers on one node write side by side. The server logs the directory it settled on as it starts, which is the way to find the fallback one. Nothing removes any of it: media accumulates until you delete it. A server killed while it saves can also leave a hidden `.visual_gen_save_*` directory there, which is safe to delete once no server writes to that directory. A server killed while it publishes a batch can also leave part of the batch under its final names, or an empty file at a final name where the file system has no hard links.
 
 #### Tensor-format consumer contract
 

@@ -17,7 +17,6 @@ from tensorrt_llm._torch.models.checkpoints.base_weight_mapper import \
     BaseWeightMapper
 from tensorrt_llm._torch.models.checkpoints.hf.llava_next_weight_mapper import \
     LlavaNextHfWeightMapper
-from tensorrt_llm._torch.models.modeling_multimodal_utils import _is_mm_disagg
 from tensorrt_llm.inputs.multimodal import (
     MULTIMODAL_ENCODER_ITEM_METADATA_KEY, MultimodalItemMetadata,
     MultimodalParams, split_multimodal_embedding_items)
@@ -241,6 +240,10 @@ class LlavaNextInputProcessor(BaseMultimodalInputProcessor,
             mm_lengths_per_frame = [mm_feature_length]
         elif isinstance(mm_features, list):
             # 1 prompt + N media
+            if not mm_features or any(f.dim() not in (2, 3)
+                                      for f in mm_features):
+                raise ValueError(
+                    "Multimodal features must be 2-D or 3-D tensors")
             num_frames = len(mm_features) if mm_features[0].dim() == 2 else sum(
                 [f.shape[0] for f in mm_features])
             mm_lengths_per_split = [
@@ -683,7 +686,7 @@ class LlavaNextModel(PreTrainedModel):
         super().__init__(config)
         if hasattr(self, "llm"):
             return
-        if not _is_mm_disagg():
+        if not model_config.disable_mm_encoder:
             self.mm_encoder = LlavaNextVisionModel(model_config)
         else:
             self.mm_encoder = None

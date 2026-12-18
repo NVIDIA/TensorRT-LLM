@@ -387,6 +387,11 @@ class DecoderRunner(ScheduledModelRunner):
         self._dummy_requests = self._make_dummy_requests()
         self._init_decoder_state()
         self._inputs = self._make_input_preparer(mm_item_scheduler)
+        # An aggregated server's adaptive EPLB counts no step with context tokens on any rank, so
+        # the token count exchange also carries every rank's context requests.
+        self._inputs.gathers_step_contexts = bool(
+            getattr(moe_load_balancer, "generation_steps_only", False)
+        )
         self._inputs.decode_prologue = self.runtime_hooks.decode_prologue
         self._graphs = self._make_cuda_graphs()
         self._inputs.attach_cuda_graph_runners(
@@ -482,6 +487,8 @@ class DecoderRunner(ScheduledModelRunner):
             torch_compile_bypass=self._bypass_torch_compile,
             context_promotion_supported=self._context_graph_promotion_supported,
             warmup_inputs=self._buffers.input_ids_cuda,
+            moe_load_balancer=self._moe_load_balancer,
+            on_discard_graphs=self._h2d_cache.clear if self._h2d_cache is not None else None,
         )
 
     @property
@@ -558,10 +565,18 @@ class DecoderRunner(ScheduledModelRunner):
     def warmup(self, resource_manager: ResourceManager) -> None:
         self._eager_workspace_reclaimer = None
         self._eager_workspace_reclaimer = self._warmup.run(resource_manager)
+        if self._h2d_cache is not None:
+            # Drop warmup shadows (including any from a discarded single-pass retry)
+            # so they do not pin cleared private metadata buffers.
+            self._h2d_cache.clear()
 
     def release_graphs(self, *, release_nccl_window_owners: bool = True) -> None:
         if self._host_uploader is not None:
             self._host_uploader.synchronize()
+        if self._h2d_cache is not None:
+            # Its shadows keep destinations' storages alive; clear before the
+            # graphs' private metadata buffers are released below.
+            self._h2d_cache.clear()
         self._graphs.release(release_nccl_window_owners=release_nccl_window_owners)
 
     def wait_for_input_copy(self) -> None:
@@ -695,7 +710,7 @@ class DecoderRunner(ScheduledModelRunner):
 
         prepare_inputs = input_buffers = None
         if isinstance(self._model, MultimodalModelMixin) and not keeps_text_prefill_body(
-            self._model, self._model.model_config.disable_mm_encoder
+            self._model
         ):
             # Fused embeddings are new tensors every step, so replay must refresh them.
             decoder_model = self._model.language_model
@@ -997,6 +1012,18 @@ class DecoderRunner(ScheduledModelRunner):
                     is_dummy=is_dummy,
                     gather_context_logits=gather_context_logits,
                 )
+            observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
+            if observe_step_contexts is not None:
+                # Every rank's context requests from this forward's count exchange (promoted final
+                # contexts included), this rank's promoted ones and every rank's tokens as the MoE
+                # launch takes them, before the balancer's iteration begins and before any MoE
+                # layer runs.
+                observe_step_contexts(
+                    self._inputs.step_contexts,
+                    promoted=len(execution_promoted_context_ids),
+                    tokens=getattr(attn_metadata, "all_rank_num_tokens", None),
+                    execution_tokens=prepared.kwargs["input_ids"].size(dim=0),
+                )
             if self._step_pack is not None and self._step_pack.issue_after_prepare:
                 # The model's pack is issued here, before the input-copy event below (no-op when it is not open).
                 step_inputs.flush()
@@ -1013,8 +1040,10 @@ class DecoderRunner(ScheduledModelRunner):
                 speculative_model = get_speculative_model(self._model)
                 spec_worker = getattr(speculative_model, "spec_worker", None)
                 if spec_worker is not None:
+                    draft_model = getattr(speculative_model, "draft_model", None)
+                    spec_worker.prepare_capture(draft_model, spec_metadata)
                     spec_worker.prepare_managed_draft_cache(
-                        getattr(speculative_model, "draft_model", None),
+                        draft_model,
                         spec_metadata,
                         attn_metadata,
                         resource_manager,
@@ -1201,6 +1230,28 @@ class DecoderRunner(ScheduledModelRunner):
         with reclaim_scope, moe_scope:
             return self._model_caller(moe_graph_padding=self._inputs.moe_graph_padding, **kwargs)
 
+    @nvtx_range("_apply_prompt_embeds_overlay")
+    def _apply_prompt_embeds_overlay(
+        self, inputs: dict[str, Any], dst_rows: torch.Tensor, src_rows: torch.Tensor
+    ) -> dict[str, Any]:
+        """Overwrite ``input_ids`` rows ``dst_rows`` ([K] int64) with ``src_rows`` ([K, H]).
+
+        Runs after ``preprocess_inputs`` so overlap-scheduler tokens are already in
+        ``input_ids``.
+        """
+        if getattr(self._model, "fuses_prompt_embeds", False):
+            # Multimodal wrappers write the rows after fusing image rows.
+            return {**inputs, "prompt_embeds_overlay": (dst_rows, src_rows)}
+        input_ids = inputs["input_ids"]
+        embeds = self._model.embed_prompt_tokens(input_ids)
+        embeds.index_copy_(0, dst_rows, src_rows.to(embeds.dtype))
+        return {
+            **inputs,
+            **self._model.prompt_embeds_model_inputs(input_ids, dst_rows),
+            "input_ids": None,
+            "inputs_embeds": embeds,
+        }
+
     @nvtx_range("_forward_step")
     def _forward_step(
         self,
@@ -1220,6 +1271,10 @@ class DecoderRunner(ScheduledModelRunner):
                 getattr(self._model, "model", None), "mark_prologue_start", None
             ),
         )
+        prompt_embeds_overlay = inputs.pop("prompt_embeds_overlay", None)
+        # Later pipeline stages receive hidden states, not embeddings.
+        if prompt_embeds_overlay is not None and self._mapping.is_first_pp_rank():
+            inputs = self._apply_prompt_embeds_overlay(inputs, *prompt_embeds_overlay)
         spec_metadata = inputs.get("spec_metadata")
         gather_ids = spec_metadata.gather_ids if spec_metadata is not None else None
 
@@ -1379,27 +1434,33 @@ class DecoderRunner(ScheduledModelRunner):
             # logits instead whenever a request needed them.
             return
 
-        vocab_shard = outputs.get("logits_vocab_shard", False)
-        if vocab_shard and self._mapping.enable_attention_dp:
-            raise RuntimeError(
-                "vocabulary-sharded spec-worker logits need every TP rank "
-                "to schedule the same requests, which attention DP does "
-                "not"
-            )
         if not any(
             getattr(request, "py_logits_post_processors", None)
             for request in scheduled_requests.all_requests()
         ):
             return
 
+        vocab_shard = outputs.get("logits_vocab_shard", False)
+        gather_mapping = self._mapping
+        if vocab_shard and gather_mapping.enable_attention_dp:
+            if gather_mapping.has_cp_helix():
+                gather_mapping = gather_mapping.repurpose_helix_cp_to_tp()
+            if not gather_mapping.tp_group_shares_requests:
+                raise RuntimeError(
+                    "vocabulary-sharded spec-worker logits require a TP group that shares "
+                    "requests under attention DP"
+                )
+
         if vocab_shard:
             # The spec worker kept the logits vocabulary-sharded (this TP
             # rank's columns). A post-processor sees the whole vocabulary, so
-            # gather them first, only when a request has one. Every TP rank
-            # schedules the same requests, so all of them take the gather.
+            # gather them only for requests with processors. The ranks in
+            # gather_mapping's TP group schedule the same requests.
             from tensorrt_llm._torch.distributed import allgather
 
-            logits_tensor = allgather(logits_tensor, self._mapping, dim=-1).float()
+            gathered = allgather(logits_tensor, gather_mapping, dim=-1)
+            assert isinstance(gathered, torch.Tensor)
+            logits_tensor = gathered.float()
             # Drop the vocabulary's TP padding, as the LM head's own gather
             # does.
             vocab_size = getattr(getattr(self._model, "lm_head", None), "num_embeddings", None)
@@ -1428,14 +1489,12 @@ class DecoderRunner(ScheduledModelRunner):
                         request, context_logits_handled=context_logits_handled
                     )
                 else:
-                    # Generation rows are laid out at the static admission
-                    # width, so that is the stride between requests, while
-                    # only the leading beam_width rows hold live beams under
-                    # a variable beam width array. Advancing the offset by the
-                    # narrower width would make every request after the first
-                    # rewrite another request's logits rows in place.
+                    # Verification packs the sampled row followed by its draft rows.
+                    # Beam search reserves the full admission width even when fewer
+                    # beams are live. Only the leading live rows are processed.
                     beam_width = request.get_beam_width_by_iter(for_next_iteration=False)
-                    row_stride = request.py_beam_width
+                    draft_tokens = getattr(request, "py_draft_tokens", None)
+                    row_stride = 1 + len(draft_tokens) if draft_tokens else request.py_beam_width
 
                 logits_processors = getattr(request, "py_logits_post_processors", None)
                 if logits_processors:
@@ -1476,6 +1535,14 @@ class DecoderRunner(ScheduledModelRunner):
                         else logits_row_offset,
                     )
                 logits_row_offset += row_stride
+
+        if vocab_shard:
+            # Graph replay reuses the output buffers. Preserve the shard and its
+            # padding, copying back only this rank's processed vocabulary columns.
+            shard = outputs["logits"]
+            start = gather_mapping.tp_rank * shard.shape[-1]
+            local = logits_tensor[..., start : start + shard.shape[-1]]
+            shard[..., : local.shape[-1]].copy_(local)
 
     def _cuda_graph_metadata_prepare_scope(
         self,

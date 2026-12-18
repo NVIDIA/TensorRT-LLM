@@ -17,7 +17,12 @@
 ###############################  BUILD CONFIGURATION  ##############################################
 ####################################################################################################
 [build-system]
-requires = ["setuptools >= 64", "pip >= 24"]
+# grpcio-tools >=1.75.1 ships cp312/cp314 wheels; <=1.81.2 keeps Protobuf 6.x gencode <=6.33.6.
+requires = [
+    "setuptools >= 64",
+    "pip >= 24",
+    "grpcio-tools >= 1.75.1, <= 1.81.2",
+]
 build-backend = "setuptools.build_meta"
 
 ####################################################################################################
@@ -64,6 +69,7 @@ exclude = [
     "tensorrt_llm/_torch/moe/kernels/rubin/manual_mma_128dp.py",
     "tensorrt_llm/_torch/moe/kernels/rubin/rubin_contiguous_grouped_blockscaled_gemm_fused_fc12.py",
     "tensorrt_llm/grpc/openengine/_generated/**",
+    "tensorrt_llm/contracts/engine/v1/_generated/**",
 ]
 
 
@@ -404,20 +410,16 @@ exclude = [
     "tensorrt_llm/evaluate/mmlu.py",
     "tensorrt_llm/executor/__init__.py",
     "tensorrt_llm/executor/base_worker.py",
-    "tensorrt_llm/executor/executor.py",
     "tensorrt_llm/executor/ipc.py",
-    "tensorrt_llm/executor/postproc_worker.py",
-    "tensorrt_llm/executor/ray/executor.py",
+    "tensorrt_llm/executor/mpi_session.py",
     "tensorrt_llm/executor/ray/gpu_worker.py",
     "tensorrt_llm/executor/ray/stub.py",
     "tensorrt_llm/executor/ray/utils.py",
     "tensorrt_llm/executor/request.py",
-    "tensorrt_llm/executor/result.py",
     "tensorrt_llm/executor/rpc/__init__.py",
     "tensorrt_llm/executor/rpc/rpc_client.py",
     "tensorrt_llm/executor/rpc/rpc_common.py",
     "tensorrt_llm/executor/rpc/rpc_server.py",
-    "tensorrt_llm/executor/rpc_proxy.py",
     "tensorrt_llm/executor/rpc_worker.py",
     "tensorrt_llm/executor/utils.py",
     "tensorrt_llm/executor/worker.py",
@@ -430,7 +432,12 @@ exclude = [
     "tensorrt_llm/inputs/utils.py",
     "tensorrt_llm/llmapi/__init__.py",
     "tensorrt_llm/llmapi/disagg_utils.py",
+    "tensorrt_llm/llmapi/engine_client/executor.py",
+    "tensorrt_llm/llmapi/engine_client/postproc_worker.py",
     "tensorrt_llm/llmapi/engine_client/proxy.py",
+    "tensorrt_llm/llmapi/engine_client/ray_executor.py",
+    "tensorrt_llm/llmapi/engine_client/result.py",
+    "tensorrt_llm/llmapi/engine_client/rpc_proxy.py",
     "tensorrt_llm/llmapi/kv_cache_type.py",
     "tensorrt_llm/llmapi/llm.py",
     "tensorrt_llm/llmapi/llm_args.py",
@@ -438,7 +445,6 @@ exclude = [
     "tensorrt_llm/llmapi/mgmn_leader_node.py",
     "tensorrt_llm/llmapi/mgmn_worker_node.py",
     "tensorrt_llm/llmapi/mm_encoder.py",
-    "tensorrt_llm/llmapi/mpi_session.py",
     "tensorrt_llm/llmapi/reasoning_parser.py",
     "tensorrt_llm/llmapi/serialization.py",
     "tensorrt_llm/llmapi/tokenizer.py",
@@ -490,6 +496,7 @@ exclude = [
     "tensorrt_llm/scaffolding/worker.py",
     "tensorrt_llm/scheduling_params.py",
     "tensorrt_llm/serve/__init__.py",
+    "tensorrt_llm/serve/_base/msgspec_route.py",
     "tensorrt_llm/serve/chat_utils.py",
     "tensorrt_llm/serve/cluster_storage.py",
     "tensorrt_llm/serve/disagg_auto_scaling.py",
@@ -498,7 +505,20 @@ exclude = [
     "tensorrt_llm/serve/middleware/arrival_time.py",
     "tensorrt_llm/serve/middleware/user_middleware.py",
     "tensorrt_llm/serve/openai_disagg_server.py",
-    "tensorrt_llm/serve/openai_protocol.py",
+    "tensorrt_llm/serve/openai_protocol/chat.py",
+    "tensorrt_llm/serve/openai_protocol/common.py",
+    "tensorrt_llm/serve/openai_protocol/completions.py",
+    "tensorrt_llm/serve/openai_protocol/control.py",
+    "tensorrt_llm/serve/openai_protocol/disagg.py",
+    "tensorrt_llm/serve/openai_protocol/embeddings.py",
+    "tensorrt_llm/serve/openai_protocol/kv_cache.py",
+    "tensorrt_llm/serve/openai_protocol/models.py",
+    "tensorrt_llm/serve/openai_protocol/rerank.py",
+    "tensorrt_llm/serve/openai_protocol/responses.py",
+    "tensorrt_llm/serve/openai_protocol/sampling.py",
+    "tensorrt_llm/serve/openai_protocol/tokenize.py",
+    "tensorrt_llm/serve/openai_protocol/tools.py",
+    "tensorrt_llm/serve/openai_protocol/visual_gen.py",
     "tensorrt_llm/serve/openai_server.py",
     "tensorrt_llm/serve/postprocess_handlers.py",
     "tensorrt_llm/serve/responses_utils.py",
@@ -624,19 +644,11 @@ exclude = [
     "tests/unittest/_torch/misc/test_autotuner.py",
     "tests/unittest/_torch/misc/test_share_tensor.py",
     "tests/unittest/_torch/misc/test_virtual_memory.py",
-    "tests/unittest/_torch/modeling/test_modeling_bert.py",
-    "tests/unittest/_torch/modeling/test_modeling_clip.py",
-    "tests/unittest/_torch/modeling/test_modeling_gemma3.py",
-    "tests/unittest/_torch/modeling/test_modeling_gpt_oss.py",
     "tests/unittest/_torch/modeling/test_modeling_llama.py",
-    "tests/unittest/_torch/modeling/test_modeling_llama_min_latency.py",
-    "tests/unittest/_torch/modeling/test_modeling_mixtral.py",
-    "tests/unittest/_torch/modeling/test_modeling_mllama.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron_h.py",
     "tests/unittest/_torch/modeling/test_modeling_nemotron_nas.py",
     "tests/unittest/_torch/modeling/test_modeling_out_of_tree.py",
-    "tests/unittest/_torch/modeling/test_modeling_phi3.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen2_5vl.py",
     "tests/unittest/_torch/modeling/test_modeling_qwen_moe.py",
@@ -644,11 +656,10 @@ exclude = [
     "tests/unittest/_torch/modeling/test_modeling_vila.py",
     "tests/unittest/_torch/modules/test_group_rmn_norm.py",
     "tests/unittest/_torch/modules/test_triton_linear.py",
+    "tests/unittest/_torch/moe/features/test_moe_load_balancer.py",
     "tests/unittest/_torch/moe/kernels/serial/test_moe.py",
     "tests/unittest/_torch/moe/kernels/serial/test_moe_alltoall.py",
     "tests/unittest/_torch/moe/test_fused_moe.py",
-    "tests/unittest/_torch/moe/test_moe_host_sharer.py",
-    "tests/unittest/_torch/moe/test_moe_load_balancer.py",
     "tests/unittest/_torch/moe/test_moe_routing.py",
     "tests/unittest/_torch/multi_gpu/test_allreduce.py",
     "tests/unittest/_torch/multi_gpu/test_alltoall.py",
@@ -847,7 +858,7 @@ convention = "google"
 
 [tool.ruff.lint.isort]
 known-first-party = ["tensorrt_llm"]
-known-third-party = ["triton_kernels"]
+known-third-party = ["nccl", "triton_kernels"]
 split-on-trailing-comma = false
 
 
@@ -861,13 +872,16 @@ preset = "off"
 project-includes = ["tensorrt_llm"]
 # Shared by Pyrefly project checks and the changed-file/report filters.
 project-excludes = [
+    "tensorrt_llm/_torch/custom_ops/cute_dsl_custom_ops.py",
+    "tensorrt_llm/_torch/custom_ops/cute_dsl_*_mtp_*.py",
     "tensorrt_llm/_torch/kernels/**",
     "tensorrt_llm/_torch/visual_gen/kernels/**",
     "tensorrt_llm/_torch/visual_gen/cute_dsl_kernels/**",
     "tensorrt_llm/_torch/moe/kernels/**",
     "tensorrt_llm/_torch/attention/kernels/**",
-    "tensorrt_llm/_torch/attention/backends/prims_ts/kernels/**",
+    "tensorrt_llm/_torch/attention/backends/prims_ts/**",
     "tensorrt_llm/_torch/modeling_v2/**",
+    "tests/integration/defs/thirdparty/**",
     "tests/unittest/_torch/modeling_v2/**",
 ]
 # Keep test helper paths out of product import resolution.
@@ -878,15 +892,10 @@ check-unannotated-defs = true
 infer-return-types = "never"
 # Tolerate unavailable optional modules while retaining types when installed.
 ignore-missing-imports = [
-    "torch.*",
+    "nccl.bindings.nccl",
     "tensorrt_llm.bindings",
     "tensorrt_llm.bindings.*",
     "tensorrt_llm.llmapi.tracer",
-    "triton.language",
-    "triton.language.*",
-    "opentelemetry",
-    "opentelemetry.*",
-    "line_profiler",
     "fmha_sm100",
     "cutlass",
     "cutlass.*",
@@ -921,8 +930,6 @@ ignore-missing-imports = [
     "torchaudio.*",
     "av",
     "av.*",
-    "cv2",
-    "cv2.*",
     "smg_grpc_proto",
     "smg_grpc_proto.*",
     "transformers_modules",
@@ -935,6 +942,22 @@ ignore-missing-imports = [
     "modelexpress.load_strategy",
     "modelexpress.engines",
     "bindings.internal.batch_manager.kv_cache_manager_v2",
+    "decord",
+    "grpc_reflection.v1alpha",
+    "latex2sympy2",
+    "nemo_skills",
+    "nemo_skills.code_execution",
+    "nemo_skills.evaluation.evaluator",
+    "nemo_skills.evaluation.evaluator.arena",
+    "nemo_skills.evaluation.evaluator.ifbench",
+    "nemo_skills.evaluation.evaluator.scicode",
+    "nemo_skills.inference.eval.scicode_utils",
+    "nemo_skills.prompt.utils",
+    "netifaces",
+    "timm.layers",
+    "timm.models.regnet",
+    "transformers.models.exaone4_5.configuration_exaone4_5",
+    "viztracer",
 ]
 
 [tool.pyrefly.errors]
@@ -949,14 +972,11 @@ missing-argument = "error"
 unexpected-keyword = "error"
 unexpected-positional-argument = "error"
 
-[[tool.pyrefly.sub-config]]
-matches = "tests/**"
-[tool.pyrefly.sub-config.errors]
-missing-attribute = "ignore"
-
 # Test settings are read by scripts/run_pyrefly.sh, not by Pyrefly directly.
 [tool.pyrefly-tests]
 project-includes = ["tests"]
+# Match the minimum Python version declared in setup.py.
+python-version = "3.12"
 # Paths are relative to the repository root and apply only to the test pass.
 # The wrapper appends literal __extra_import_path__ directories found under tests/.
 # Ancestor directories use fallback resolution instead of becoming global roots.
@@ -987,7 +1007,15 @@ enable-fallback-search-path = true
 [tool.pyrefly-exclusions]
 symbols = [
     "etcd3.*",
-    "PreTrainedConfig",
+    # CuTe exports these symbols at runtime.
+    "cutlass._mlir.dialects.llvm.StructType",
+    "cutlass.cute.math.rsqrt",
+    # Transformers generates config constructors and exports these tokenizer aliases lazily.
+    "transformers.configuration_utils.PreTrainedConfig.__init__",
+    "transformers.GemmaTokenizerFast",
+    "transformers.Qwen2TokenizerFast",
+    "transformers.T5TokenizerFast",
+    "transformers.models.gpt2.tokenization_gpt2.bytes_to_unicode",
     "CSA2TrtllmMetadata",
     "MoEImplBase",
     "BaseResourceManager",
@@ -999,5 +1027,6 @@ symbols = [
     "AttentionMetadata",
     "FlashInferAttentionMetadata",
     "_SparseMqaGqaMetadata",
+    "_KVCache",
     "torch._C._CudaStreamBase.priority_range",
 ]

@@ -14,14 +14,16 @@
 # limitations under the License.
 import copy
 import enum
+import hashlib
+import json
 import math
 import os
 from abc import ABC, abstractmethod
 from collections import OrderedDict, defaultdict, deque
 from contextlib import nullcontext
 from dataclasses import dataclass
-from typing import (TYPE_CHECKING, Callable, Dict, Iterable, List, Literal,
-                    NamedTuple, Optional, Sequence, Set, Tuple, Union, overload)
+from typing import (TYPE_CHECKING, Callable, Dict, List, Literal, NamedTuple,
+                    Optional, Sequence, Set, Tuple, Union, overload)
 
 import torch
 
@@ -49,7 +51,8 @@ from tensorrt_llm.sampling_params import SamplingParams
 from ..._utils import binding_to_torch_dtype, mpi_rank, nvtx_range
 from ...logger import logger
 from ...mapping import Mapping
-from .config_utils import uses_vswa_kv_cache_layout
+from .config_utils import (kv_cache_head_widths, kv_cache_tp_size,
+                           uses_vswa_kv_cache_layout)
 from .connectors.kv_cache_connector import KvCacheConnectorManager
 from .llm_request import LlmRequest, LlmRequestState, get_draft_token_length
 from .scheduler import ScheduledRequests
@@ -70,6 +73,7 @@ if TYPE_CHECKING:
 
     from tensorrt_llm._torch.attention.backends.interface import \
         AttentionMetadata
+    from tensorrt_llm._torch.model_config import ModelConfig
     from tensorrt_llm.llmapi.llm_args import (DecodingBaseConfig,
                                               KvCacheCompressionConfig)
 
@@ -177,6 +181,15 @@ def is_context_only_kv_cache(
     return kv_cache_manager is not None and kv_cache_manager.is_context_only_cache is True
 
 
+def cache_keeps_recurrent_state(kv_cache_manager: object) -> bool:
+    """Whether a cache manager, or a cache manager class, keeps recurrent (conv/SSM) state.
+
+    The manager answers for the model and not for its rank: a hybrid manager
+    whose rank holds no recurrent layer still answers ``True``.
+    """
+    return getattr(kv_cache_manager, "keeps_recurrent_state", False) is True
+
+
 def compute_page_count(token_count: int, tokens_per_page: int) -> int:
     return (token_count + tokens_per_page) // tokens_per_page
 
@@ -249,6 +262,11 @@ class BaseResourceManager(ABC):
     # A cache that omits generation-only state overrides this; see
     # is_context_only_kv_cache.
     is_context_only_cache: bool = False
+    # True on the cache manager of a model with recurrent (conv/SSM) layers, on
+    # every rank, including a pipeline rank that holds none of them; ask
+    # ``has_state_layers()`` for this rank's layout (see
+    # ``cache_keeps_recurrent_state``).
+    keeps_recurrent_state: bool = False
 
     @abstractmethod
     def get_max_resource_count(self) -> int:
@@ -282,6 +300,11 @@ class BaseResourceManager(ABC):
         """
         return False
 
+    @property
+    def recurrent_sequence_capacity(self) -> int | None:
+        """Resident request limit of the recurrent pool, if any."""
+        return None
+
     def add_dummy_requests(self, request_ids: List[int]):
         pass
 
@@ -297,6 +320,11 @@ class BaseResourceManager(ABC):
 
     def update_resources(self, scheduled_batch: ScheduledRequests):
         pass
+
+    @property
+    def commits_every_generation_step(self) -> bool:
+        """Whether to commit base state after sampling even on steps without drafts."""
+        return False
 
     def on_speculative_acceptance(self, acceptance: SpeculativeAcceptance,
                                   phase: SpeculativeAcceptancePhase) -> None:
@@ -360,6 +388,16 @@ def get_pp_layers(
         # Don't support empty KV cache for now, provide at least 1 layer
         pp_layers.append(0)
     return pp_layers, total_num_layers
+
+
+def get_cache_layer_ids(model_config: "ModelConfig", mapping: Mapping,
+                        num_layers: Optional[int]) -> list[int]:
+    """Return the layer IDs for this stage. An explicit count describes a local pool."""
+    if num_layers is not None:
+        return list(range(max(num_layers, 1)))
+    local_layer_ids, _ = get_pp_layers(model_config.get_num_attention_layers(),
+                                       mapping)
+    return local_layer_ids
 
 
 def request_context(is_draft: bool, scheduled_requests: ScheduledRequests):
@@ -465,12 +503,6 @@ class KVCacheManager(BaseResourceManager):
     # prepare_resources reads it on such test-built instances. Zero disables
     # the spec recompute tail.
     _spec_recompute_tail: int = 0
-    # Whether this manager also holds recurrent (conv/SSM) state. Hybrid
-    # Mamba/GDN managers override this: a reused request's recurrent slot
-    # already summarizes the matched prefix, so a partial rewind would apply
-    # the tokens between the rewind target and the matched length to that
-    # state a second time. Only a full re-prefill (rewind target 0) is safe.
-    _has_recurrent_state: bool = False
 
     @property
     def spec_recompute_tail(self) -> int:
@@ -571,9 +603,7 @@ class KVCacheManager(BaseResourceManager):
         # cross-cache manager can still prepare its own copy.
         self._preprepared_dummy_request_ids: set[int] = set()
 
-        tp_size = mapping.tp_size
-        if mapping.enable_attention_dp:
-            tp_size = 1
+        tp_size = kv_cache_tp_size(mapping)
 
         if isinstance(num_kv_heads, int):
             self.num_kv_heads_per_layer = [
@@ -643,10 +673,10 @@ class KVCacheManager(BaseResourceManager):
         # silently serving a degraded drafter.
         tail = getattr(spec_config, "context_recompute_tail", 0)
         tail = -1 if tail is None else int(tail)
-        if tail > 0 and self._has_recurrent_state:
+        if tail > 0 and self.keeps_recurrent_state:
             # A partial rewind double-applies the rewound span to the
-            # recurrent state (see _has_recurrent_state); only a full
-            # re-prefill rebuilds that state from scratch.
+            # recurrent state, which already summarizes the matched prefix;
+            # only a full re-prefill rebuilds that state from scratch.
             logger.warning(
                 "context_recompute_tail > 0 is unsupported on recurrent-state "
                 "cache managers: a partial rewind would apply reused tokens "
@@ -1822,7 +1852,7 @@ class KVCacheManager(BaseResourceManager):
 
     @staticmethod
     def _resolve_num_attention_layers(
-        model_config: ModelConfigPython,
+        model_config: "ModelConfig",
         mapping: Mapping,
         num_layers: Optional[int] = None,
     ) -> int:
@@ -1834,45 +1864,31 @@ class KVCacheManager(BaseResourceManager):
         the model config and distributed evenly across PP ranks via
         `mapping.pp_layers`.
         """
-        if num_layers is not None:
-            return max(num_layers, 1)
-        return max(
-            len(mapping.pp_layers(model_config.get_num_attention_layers())), 1)
+        return len(get_cache_layer_ids(model_config, mapping, num_layers))
 
     # TODO: refactor get_cache_size_per_token and get_cache_bytes_per_token to use the same logic
     @staticmethod
-    def get_cache_size_per_token(model_config: ModelConfigPython,
+    def get_cache_size_per_token(model_config: "ModelConfig",
                                  mapping: Mapping,
                                  num_layers: Optional[int] = None,
                                  **kwargs):
 
-        # get num key value heads
+        local_layer_ids = get_cache_layer_ids(model_config, mapping, num_layers)
         config = model_config.pretrained_config
-        # assert not is_hybrid_linear(config)
-        num_key_value_heads = getattr(config, 'num_key_value_heads',
-                                      config.num_attention_heads)
-        if isinstance(num_key_value_heads, Iterable):
-            num_key_value_heads = sum(num_key_value_heads) / len(
-                num_key_value_heads)
-
-        # get head dim
         mla = hasattr(config,
                       "kv_lora_rank") and config.kv_lora_rank is not None
         if mla:
             head_dim = config.kv_lora_rank + config.qk_rope_head_dim
-            kv_factor = 1
+            mem_per_token = len(local_layer_ids) * head_dim
         else:
-            tp_size = 1 if mapping.enable_attention_dp else mapping.tp_size
+            num_key_value_heads = getattr(config, 'num_key_value_heads',
+                                          config.num_attention_heads)
             head_dim = getattr(config, "head_dim", None)
             if not isinstance(head_dim, int):
                 head_dim = config.hidden_size // config.num_attention_heads
-            head_dim = head_dim * num_key_value_heads // tp_size
-            kv_factor = 2
-
-        num_attention_layers = KVCacheManager._resolve_num_attention_layers(
-            model_config, mapping, num_layers)
-        # K and V
-        mem_per_token = kv_factor * num_attention_layers * head_dim
+            widths = kv_cache_head_widths(mapping, head_dim,
+                                          num_key_value_heads, local_layer_ids)
+            mem_per_token = 2 * sum(widths)  # K and V
         # The data type bytes.
         quant_config = model_config.quant_config
         if quant_config is not None and quant_config.quant_mode.has_fp8_kv_cache(
@@ -3067,6 +3083,11 @@ class KVCacheCompressionManager(BaseResourceManager):
 
     uses_iteration_lifecycle = True
     provides_cold_page_codec = False
+    #: Version of the page format this method's cold-page codec writes. A
+    #: method that provides a codec sets it, and raises it whenever the same
+    #: settings start producing different bytes, so a store shared across
+    #: releases never decodes one format as another.
+    cold_page_format_version: Optional[int] = None
 
     def __init__(
         self,
@@ -3146,6 +3167,43 @@ class KVCacheCompressionManager(BaseResourceManager):
     ) -> None:
         """Decode one complete KVCM migration batch from cold storage."""
         raise NotImplementedError
+
+    def cold_page_fingerprint_settings(self) -> dict:
+        """Settings that decide the bytes this method's cold-page codec writes, for fingerprinting.
+
+        The default is every field of the method's config. A method whose
+        encoding also depends on what it derives at runtime (calibration
+        loaded from a file, flags adjusted for the model, an encoded layout
+        fixed in code) extends it, keeping the result the same on every rank.
+        """
+        return self.config.model_dump(mode="json")
+
+    def cold_page_encoding_fingerprint(self) -> str:
+        """Fingerprint of the encoded representation this method's cold-page codec writes.
+
+        A store that outlives one server, or is shared by several (the
+        `mooncake-store` connector's pool), includes this fingerprint in its
+        lookup key so servers whose codecs would decode a page differently never
+        read each other's pages. It is the algorithm plus a digest of
+        :attr:`cold_page_format_version` and
+        :meth:`cold_page_fingerprint_settings`.
+        """
+        version = self.cold_page_format_version
+        if version is None:
+            raise NotImplementedError(
+                f"{type(self).__name__} sets no cold_page_format_version, so the "
+                "pages its codec writes cannot be named for a store outside the "
+                "cache: a later release changing the format would reuse the name."
+            )
+        payload = json.dumps(
+            {
+                "format_version": version,
+                "settings": self.cold_page_fingerprint_settings()
+            },
+            sort_keys=True)
+        digest = hashlib.blake2b(payload.encode("utf-8"),
+                                 digest_size=8).hexdigest()
+        return f"{self.config.algorithm}-{digest}"
 
     # ================================================================== #
     # KV-cache lifecycle hooks (5, in temporal order).                   #

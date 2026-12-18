@@ -22,7 +22,7 @@ def test_fmha():
 
         # TODO Find a way to get this programmatically
         # Filter out the architectures that are tested explicitly to not double up
-        tested_archs = [80, 86, 89, 90]
+        tested_archs = [80, 89, 90]
 
         # Select the family we belong to (e.g. 103 -> 100)
         test_arch = max(filter(lambda x: x <= test_arch, all_archs))

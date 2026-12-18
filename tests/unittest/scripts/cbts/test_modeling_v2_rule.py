@@ -139,6 +139,37 @@ def test_claims_and_families():
         assert not _is_mv2_claim(path), path
 
 
+def test_multimodal_conformance(rule: ModelingV2Rule, tmp_path: Path) -> None:
+    entry = "unittest/_torch/multimodal"
+    rule.yaml_index.blocks.append(
+        Block(yaml_stem="l0_cpu", block_index=1, condition={}, tests=[entry])
+    )
+    rule.yaml_index.blocks[0].tests.append(entry)
+    family = tmp_path / _PY / "models/deepseek_v3"
+    (family / "routing.py").write_text(
+        '@routes("Arch")\ndef route(config):\n'
+        "    from .target.modeling import TargetForConditionalGenerationV2 as Model\n"
+        "    return Model\n"
+    )
+    (family / "vision.py").write_text(
+        f"from {_PY.replace('/', '.')}.multimodal import MultimodalModelForCausalLM\n"
+    )
+    (family / "target/modeling.py").write_text("from ..vision import MultimodalModelForCausalLM\n")
+
+    for source, expected in (
+        ("models/deepseek_v3/target/modeling.py", True),
+        ("models/deepseek_v3/vision.py", True),
+        ("models/gpt_oss/routing.py", True),
+        ("multimodal.py", True),
+        (f"models/gpt_oss/{_GPT_OSS_TARGET}/modeling.py", False),
+    ):
+        result = _apply(rule, f"{_PY}/{source}")
+        selected = {stem for (stem, _), filters in result.block_filters.items() if entry in filters}
+        assert selected == ({"l0_cpu"} if expected else set()), source
+        if source == "models/deepseek_v3/target/modeling.py":
+            assert rule._graph is None
+
+
 def test_entry_runs_family():
     for entry, runs in (
         ("unittest/_torch/modeling_v2 --ignore=unittest/_torch/modeling_v2/comm", True),
@@ -366,9 +397,15 @@ def test_m3_family_sources_keep_companion_configurations(
 
 def _m3_family_check_stages() -> dict[str, set[str]]:
     root = "unittest/_torch/modeling_v2/models/minimax_m3"
-    cpu_stages = {f"CPU-Generic-{arch}-{split}" for arch in ("arm", "x86") for split in (1, 2)}
+    # l0_cpu runs the launcher test on both CPU architectures and the others on x86_64 only.
+    on_both = {"test_collective_launcher_cleanup.py"}
+
+    def cpu_stages(relative: str) -> set[str]:
+        archs = ("arm", "x86") if relative in on_both else ("x86",)
+        return {f"CPU-Generic-{arch}-{split}" for arch in archs for split in (1, 2)}
+
     return {
-        f"{root}/{relative}": cpu_stages
+        f"{root}/{relative}": cpu_stages(relative)
         | (
             {"GR100-PyTorch-Post-Merge-1"}
             if relative == "test_shared_kernel_contracts.py"
@@ -456,7 +493,7 @@ def test_k3_family_paths_select_kernel_collective_and_host_tests(rule, relative)
     prefix = "unittest/_torch/modeling_v2/models/kimi_k3_vl"
     kernel_tests = {
         f"{prefix}/ops/comm/test_k3_mnnvl_comm.py",
-        f"{prefix}/kernels/k3_sandwich/test_k3_sandwich.py",
+        f"{prefix}/kernels/k3_fused_moe/test_k3_moe_front.py",
     }
     matrix = f"{prefix}/ops/comm/test_modeling_v2_mnnvl_allgather_split_op_matrix.py"
     norm = f"{prefix}/ops/norm/test_modeling_v2_attn_res_rmsnorm_fwd.py"
@@ -512,16 +549,23 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
     expected = files("") - (gr100 - other_gpu)
     # The 4-GPU MNNVL tests, by path under the family's unit directory: they run on GB300. Every other GPU test runs on
     # B300, except the two sets below.
-    collective_tests = {
-        "kernels/k3_fused_moe/test_k3_fused_moe_push.py",
+    post_merge_collectives = {
         "kernels/k3_fused_moe/test_k3_latent_reduce.py",
-        "kernels/k3_fused_moe/test_k3_moe_front.py",
         "kernels/k3_sandwich/test_k3_sandwich.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_markov/test_k3_markov.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept_sharded.py",
+        "ops/comm/test_core_allreduce.py",
+        "ops/comm/test_k3_lamport_ar_ull.py",
+        "ops/gemm/test_k3_fp8w_gemm_push_cells.py",
+        *files("kernels/k3r_comm"),
+    }
+    collective_tests = {
+        *post_merge_collectives,
+        "kernels/k3_fused_moe/test_k3_fused_moe_push.py",
+        "kernels/k3_fused_moe/test_k3_moe_front.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/kernels/k3_moe_engines/test_k3_moe_push.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/test_modeling_v2_kimi_k3_decode_comm_tp16_moetp16ep1_op_matrix.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp16ep1/test_modeling_v2_kimi_k3_decode_moe_tp16_moetp16ep1_op_matrix.py",
-        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_markov/test_k3_markov.py",
-        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept_sharded.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_markov_op_matrix.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_sandwich_plain_op_matrix.py",
         "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/test_modeling_v2_k3_spec_accept_op_matrix.py",
@@ -537,10 +581,20 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "ops/moe/test_modeling_v2_k3_moe_front_op_matrix.py",
         "test_modeling_v2_mnnvl_mcast_workspace_op_matrix.py",
         "kimi_k3_nvfp4__sm_107__dep16/test_k3_megamoe.py",
-        "ops/comm/test_core_allreduce.py",
-        "ops/gemm/test_k3_fp8w_gemm_push_cells.py",
-        *files("kernels/k3r_comm"),
     }
+    post_merge_tests = {
+        *post_merge_collectives,
+        "kernels/k3_fused_moe/test_k3_moe_wide.py",
+        "kernels/k3_kda_attn/test_k3_kda_attn.py",
+        "kernels/k3_kda_attn/test_k3_kda_decode_attn.py",
+        "kernels/k3_kda_verify/test_k3_kda_verify.py",
+        "kernels/k3_mla/test_k3_mla_attn.py",
+        "kernels/k3_mla/test_k3_mla_q.py",
+        "kernels/k3_situ_and_mul/test_k3_situ_and_mul.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_ctx_kv/test_k3_ctx_kv.py",
+        "kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept.py",
+    }
+    assert post_merge_tests <= expected, post_merge_tests - expected
     assert collective_tests <= expected, collective_tests - expected
     # The tests that run on the MXFP4 targets' SM (sm_100; B300 is sm_103): one B200. Their kernels are certified on
     # sm_100 only, except the parity test of the family's attention-residual CUDA against the built-in ops.
@@ -559,7 +613,7 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
         "ops/comm/test_modeling_v2_k3_allreduce_fallback_op_matrix.py",
     }
     assert sm100_tests | non_mnnvl_tests <= expected, (sm100_tests | non_mnnvl_tests) - expected
-    stages = parse_stages_from_groovy(repo / "jenkins/L0_Test.groovy")
+    stages = parse_stages_from_groovy(repo / "jenkins/L0_Test.groovy", include_post_merge=True)
     seen = set()
     for block in index.blocks:
         for entry in block.tests:
@@ -582,28 +636,29 @@ def test_k3_ci_runs_once_on_b300_or_gb300_by_topology():
                 assert name not in seen, (block.yaml_stem, name)
                 seen.add(name)
                 if block.yaml_stem == "l0_cpu":
+                    assert name not in post_merge_tests
                     assert name not in collective_tests | sm100_tests | non_mnnvl_tests, (
                         block.yaml_stem,
                         name,
                     )
                     continue
-                multi = name in collective_tests
-                post_merge = multi and block.yaml_stem == "l0_gb300_multi_gpus"
+                post_merge = name in post_merge_tests
                 if name in sm100_tests:
                     yaml_stem, count = "l0_b200", 1
                 elif name in non_mnnvl_tests:
                     yaml_stem, count = "l0_dgx_b200", 4
-                elif multi:
+                elif name in post_merge_collectives:
+                    yaml_stem, count = "l0_gb300_multi_gpus", 4
+                elif name in collective_tests:
                     yaml_stem, count = "l0_gb300", 4
                 else:
                     yaml_stem, count = "l0_b300", 1
-                assert post_merge or block.yaml_stem == yaml_stem, name
+                assert block.yaml_stem == yaml_stem, name
                 assert block.condition["ranges"]["system_gpu_count"] == {"gte": count, "lte": count}
                 assert block.condition["terms"]["stage"] == (
                     "post_merge" if post_merge else "pre_merge"
                 )
-                # The parsed stages are the pre-merge L0 stages.
-                assert post_merge or any(
+                assert any(
                     stage.yaml_stem == block.yaml_stem and block_matches_stage(block, stage)
                     for stage in stages.values()
                 ), (block.yaml_stem, name)
@@ -621,3 +676,119 @@ def test_stage_coverage_requires_an_affected_stage(
     assert _test_stages(result, index, stages, path)
     result.affected_stages.clear()
     assert not _test_stages(result, index, stages, path)
+
+
+def test_weight_layout_selects_mirror_tests_and_importers(
+    rule: ModelingV2Rule, tmp_path: Path
+) -> None:
+    wl_root_test = "unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py"
+    wl_moe_parity = "unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py"
+    wl_gemm_test = "unittest/_torch/modeling_v2/weight_layout/gemm/test_gemm_weight_layout.py"
+    external_importer = "unittest/_torch/modeling_v2/moe/test_catalog_uses_layout.py"
+
+    rule.yaml_index.blocks[0].tests.remove(_UNIT)
+    rule.yaml_index.blocks[2].tests.extend([wl_moe_parity, wl_gemm_test])
+    rule.yaml_index.blocks[3].tests.extend([wl_root_test, external_importer])
+
+    wl_src = tmp_path / _PY / "weight_layout"
+    (wl_src / "moe").mkdir(parents=True)
+    (wl_src / "gemm").mkdir(parents=True)
+    (wl_src / "__init__.py").touch()
+    (wl_src / "transform.py").write_text("class WeightTransform:\n    pass\n")
+    (wl_src / "moe/__init__.py").touch()
+    (wl_src / "moe/cutlass.py").write_text("from ..transform import WeightTransform\n")
+    (wl_src / "gemm/__init__.py").touch()
+    (wl_src / "gemm/linear.py").write_text("from ..transform import WeightTransform\n")
+
+    catalog_moe = tmp_path / _PY / "catalog/moe"
+    catalog_moe.mkdir(parents=True)
+    (catalog_moe / "op.py").write_text(
+        "from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutlass import WeightTransform\n"
+    )
+    (tmp_path / _PY / "models/gpt_oss" / _GPT_OSS_TARGET / "modeling.py").write_text(
+        "from ....catalog.moe.op import WeightTransform\n\nclass Model:\n    pass\n"
+    )
+
+    for rel_test in (wl_root_test, wl_moe_parity, wl_gemm_test):
+        path = tmp_path / "tests" / rel_test
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("def test_ok():\n    pass\n")
+    ext_path = tmp_path / "tests" / external_importer
+    ext_path.parent.mkdir(parents=True, exist_ok=True)
+    ext_path.write_text(
+        "from tensorrt_llm._torch.modeling_v2.weight_layout.moe import cutlass\n\n"
+        "def test_importer():\n    assert cutlass is not None\n"
+    )
+
+    moe_result = _apply(rule, f"{_PY}/weight_layout/moe/cutlass.py")
+    assert moe_result is not None
+    assert moe_result.scope == "modelingv2only" and moe_result.sanity_relevant is False
+    assert _selected(moe_result) == {wl_moe_parity, external_importer, _GPT_OSS_ACCURACY, _TREE}
+    assert moe_result.affected_stages == {
+        "B200-PyTorch-1",
+        "CPU-Generic-x86-1",
+        "DGX_B300-PyTorch-1",
+    }
+
+    root_result = _apply(rule, f"{_PY}/weight_layout/transform.py")
+    assert root_result is not None
+    assert _selected(root_result) == {
+        wl_root_test,
+        wl_moe_parity,
+        wl_gemm_test,
+        external_importer,
+        _GPT_OSS_ACCURACY,
+        _TREE,
+    }
+    assert "GB300-4_GPUs-PyTorch-1" not in root_result.affected_stages
+
+    for fallback_path in (
+        f"{_PY}/weight_layout/attention/mla.py",
+        f"{_PY}/weight_layout/moe/fixture.bin",
+    ):
+        fallback_result = _apply(rule, fallback_path)
+        assert fallback_result is not None
+        assert {_DEEPSEEK_ACCURACY, _COMM, _NATIVE_UNIT} <= _selected(fallback_result)
+
+
+@pytest.mark.parametrize(
+    ("relative", "expected_unit_prefix"),
+    [
+        ("weight_layout/transform.py", "unittest/_torch/modeling_v2/weight_layout"),
+        ("weight_layout/moe/cutlass.py", "unittest/_torch/modeling_v2/weight_layout/moe"),
+    ],
+)
+def test_repository_weight_layout_is_scoped_by_importers(
+    repository_rule: tuple[ModelingV2Rule, YAMLIndex, dict[str, Stage]],
+    relative: str,
+    expected_unit_prefix: str,
+) -> None:
+    from pathlib import PurePosixPath
+
+    rule, index, stages = repository_rule
+    prefixes = rule._prefixes_for(f"{_PY}/{relative}")
+    assert prefixes is not None
+    importers = rule._importers(PurePosixPath(relative))
+    assert importers is not None
+    importing_targets, _ = importers
+
+    result = _apply(rule, f"{_PY}/{relative}")
+    assert result is not None and result.scope == "modelingv2only"
+    assert _test_stages(
+        result,
+        index,
+        stages,
+        "unittest/_torch/modeling_v2/weight_layout/moe/test_moe_weight_pack_parity.py",
+    )
+    if expected_unit_prefix.endswith("/weight_layout"):
+        assert _test_stages(
+            result,
+            index,
+            stages,
+            "unittest/_torch/modeling_v2/weight_layout/test_weight_transform.py",
+        )
+    selected_accuracy = {
+        entry for entry in _selected(result) if entry.startswith("accuracy/modeling_v2/")
+    }
+    if not importing_targets:
+        assert not selected_accuracy

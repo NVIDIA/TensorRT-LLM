@@ -374,7 +374,7 @@ def test_index_k_views_are_fullgraph_safe(
 ) -> None:
     """Compiled cache reads/writes preserve per-layer and per-manager aliases."""
     dtype = torch.float8_e4m3fn if indexer_kv_dtype == "fp8" else torch.bfloat16
-    pools = []
+    pools: dict[KVCacheManagerV2, torch.Tensor] = {}
 
     def fake_base_init(self: KVCacheManagerV2, *args: object, **kwargs: object) -> None:
         self.is_disagg = False
@@ -382,8 +382,7 @@ def test_index_k_views_are_fullgraph_safe(
         # Dense layer 0 and draft layer 60 have no INDEX_KEY; sparse layer 5
         # is non-local. Two local sparse layers share an interleaved pool.
         self.layer_offsets = {0: 0, 3: 1, 4: 2, 60: 3}
-        self._test_index_pool = torch.zeros((3, 2, 4, 1, 8), dtype=dtype)
-        pools.append(self._test_index_pool)
+        pools[self] = torch.zeros((3, 2, 4, 1, 8), dtype=dtype)
 
     @torch.compiler.disable
     def resolve_index_view(
@@ -391,7 +390,7 @@ def test_index_k_views_are_fullgraph_safe(
     ) -> torch.Tensor:
         # Model the eager-only nanobind/TensorWrapper boundary. Entering this
         # resolver from forward must fail with fullgraph=True.
-        view = self._test_index_pool[:, layer_idx - 3]
+        view = pools[self][:, layer_idx - 3]
         return view.permute(0, 2, 1, 3) if kwargs["kv_layout"] == "HND" else view
 
     monkeypatch.setattr(KVCacheManagerV2, "__init__", fake_base_init)
@@ -418,17 +417,18 @@ def test_index_k_views_are_fullgraph_safe(
             assert manager.get_index_k_buffer(layer) is None
         cache = manager.get_index_k_buffer(3)
         assert cache.shape == expected_shape
-        assert cache.data_ptr() == manager._test_index_pool.data_ptr()
+        assert cache.data_ptr() == pools[manager].data_ptr()
         assert cache.stride(0) == 2 * 4 * 8
         if implementation == "msa":
             assert meta.msa_idx_k_cache(3) is cache
 
     def forward(meta: MiniMaxM3MsaSparseAttentionMetadata, value: torch.Tensor) -> torch.Tensor:
-        get_cache = (
-            meta.msa_idx_k_cache
-            if implementation == "msa"
-            else meta.kv_cache_manager.get_index_k_buffer
-        )
+        if implementation == "msa":
+            get_cache = meta.msa_idx_k_cache
+        else:
+            manager = meta.kv_cache_manager
+            assert isinstance(manager, MiniMaxM3KVCacheManagerV2)
+            get_cache = manager.get_index_k_buffer
         first = get_cache(3)
         second = get_cache(4)
         first.copy_(value.to(first.dtype))
@@ -436,17 +436,18 @@ def test_index_k_views_are_fullgraph_safe(
 
     compiled = torch.compile(forward, backend="eager", fullgraph=True)
     value = torch.full(expected_shape, 2.0)
+    first_pool, second_pool = (pools[manager] for manager in managers)
     try:
-        pools[0].fill_(1)
+        first_pool.fill_(1)
         torch.testing.assert_close(compiled(metadata[0], value), torch.full_like(value, 3))
         # A later replay must see writes to the underlying pool without a
         # cloned or stale tensor. The other layer must remain independent.
-        pools[0][:, 1].fill_(7)
+        first_pool[:, 1].fill_(7)
         torch.testing.assert_close(compiled(metadata[0], value + 2), torch.full_like(value, 11))
-        torch.testing.assert_close(pools[0][:, 0].float(), torch.full((3, 4, 1, 8), 4.0))
-        pools[1].fill_(9)
+        torch.testing.assert_close(first_pool[:, 0].float(), torch.full((3, 4, 1, 8), 4.0))
+        second_pool.fill_(9)
         torch.testing.assert_close(compiled(metadata[1], value + 4), torch.full_like(value, 15))
-        torch.testing.assert_close(pools[0][:, 0].float(), torch.full((3, 4, 1, 8), 4.0))
+        torch.testing.assert_close(first_pool[:, 0].float(), torch.full((3, 4, 1, 8), 4.0))
     finally:
         torch._dynamo.reset()
 
@@ -1737,6 +1738,7 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
     to CombinedFmha, which is the only way its generation rows reach the
     decode kernels.
     """
+    from tensorrt_llm._torch.attention.backends.fmha.combined import CombinedFmha
     from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
     from tensorrt_llm._torch.attention.backends.interface import (
         AttentionForwardArgs,
@@ -1770,6 +1772,7 @@ def test_the_pair_takes_one_phase_each_and_a_mixed_step_together(
 
     assert type(selected).__name__ == expected
     if expected == "CombinedFmha":
+        assert isinstance(selected, CombinedFmha)
         decode, prefill = libraries
         assert selected._get_context_impl() is prefill
         assert selected._get_generation_impl() is decode
