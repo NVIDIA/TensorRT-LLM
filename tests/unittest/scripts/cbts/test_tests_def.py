@@ -800,25 +800,6 @@ def _make_cohort_rule(
     return CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path)
 
 
-def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
-    vg = "unittest/_torch/visual_gen"
-    components = f"{vg}/modeling_v2/models/minimax_h3/components"
-    h3 = f"{components}/test_distributed_transformer_and_vae.py"
-    consumers = {
-        f"{vg}/multi_gpu/test_ring_attention.py",
-        f'{h3} -k "test_h3_ulysses_and_parallel_vae"',
-        f"{h3}::test_h3_partial_vae_groups",
-    }
-    entries = consumers | {f"{components}/test_unrelated.py"}
-    wino = f"{vg}/test_wino_vae_kernels.py"
-    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries, "l0_b200": {wino}})
-
-    result = rule.apply(PRInputs(changed_files=[f"tests/{vg}/multi_gpu/_worker_pool.py"], diffs={}))
-
-    assert result is not None
-    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers, ("l0_b200", 0): {wino}}
-
-
 @pytest.mark.parametrize("register_shared_module", [True, False])
 def test_shared_test_module_selects_b200_tp1_importer(
     tmp_path: Path, register_shared_module: bool
@@ -873,6 +854,25 @@ def test_shared_test_module_selects_b200_tp1_importer(
     assert tp1 in rendered
     assert unrelated not in rendered
     assert (shared in rendered) is register_shared_module
+
+
+def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
+    vg = "unittest/_torch/visual_gen"
+    components = f"{vg}/modeling_v2/models/minimax_h3/components"
+    h3 = f"{components}/test_distributed_transformer_and_vae.py"
+    consumers = {
+        f"{vg}/multi_gpu/test_ring_attention.py",
+        f'{h3} -k "test_h3_ulysses_and_parallel_vae"',
+        f"{h3}::test_h3_partial_vae_groups",
+    }
+    entries = consumers | {f"{components}/test_unrelated.py"}
+    wino = f"{vg}/test_wino_vae_kernels.py"
+    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries, "l0_b200": {wino}})
+
+    result = rule.apply(PRInputs(changed_files=[f"tests/{vg}/multi_gpu/_worker_pool.py"], diffs={}))
+
+    assert result is not None
+    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers, ("l0_b200", 0): {wino}}
 
 
 def _m3_target(tp_size: int, sm: int = 107) -> str:
