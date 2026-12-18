@@ -750,6 +750,13 @@ def _check_sm107_ull(model_config: ModelConfig, llm_args: TorchLlmArgs, mapping:
         )
 
 
+def _rubin_helpers_available() -> bool:
+    """Defer the CuTe DSL import until a target needs Rubin routed experts."""
+    from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+    return IS_CUTLASS_DSL_RUBIN_AVAILABLE
+
+
 def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
     """Return the sm107 target directory, or raise ``NoTarget`` saying why none fits."""
     pretrained_config = model_config.pretrained_config
@@ -822,6 +829,8 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
         "kimi_k3_nvfp4__sm_107__helix8_moeep8",
         "kimi_k3_nvfp4__sm_107__helix8_moetp2ep4",
     ):
+        if not _rubin_helpers_available():
+            raise NoTarget(f"{target}: {backend} on SM107 requires the Rubin CuTe DSL helpers")
         try:
             _engine_settings.cutedsl_nvfp4_inter_part(
                 getattr(text, "routed_expert_hidden_size", None),

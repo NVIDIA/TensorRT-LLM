@@ -79,6 +79,12 @@ _TARGET_CLASSES = {
 _MLA_LAYERS = (*range(3, 91, 4), 91, 92)
 
 
+@pytest.fixture(autouse=True)
+def _rubin_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Simulate the deployment in routing without enabling Rubin kernel imports on the CPU host."""
+    monkeypatch.setattr(routing, "_rubin_helpers_available", lambda: True)
+
+
 def _text_config():
     return SimpleNamespace(
         model_type="kimi_k3",
@@ -233,6 +239,15 @@ def test_helix8_cutedsl_expert_widths(
     else:
         recipe = _HELIX8_TP2EP4_RECIPE if tp == 2 else _HELIX8_EP8_RECIPE
         assert _route_name(config, _FC12) == _RECIPE_TARGETS[recipe][1]
+
+
+@pytest.mark.parametrize("role", ["ctx", "gen"])
+def test_cutedsl_declines_missing_rubin_helpers(role: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The same recipe uses grouped GEMM on TP1 and fused FC12 on Helix8."""
+    worker = _worker(_HELIX8_TP2EP4_RECIPE, role)
+    monkeypatch.setattr(routing, "_rubin_helpers_available", lambda: False)
+    with pytest.raises(NoTarget, match="Rubin CuTe DSL helpers"):
+        _route_name(_model_config(_mapping(worker)), _llm_args(worker))
 
 
 def test_tp1_declines_partial_rubin_activation_scale_rows() -> None:
