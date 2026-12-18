@@ -482,9 +482,7 @@ def test_pp2_non_first_rank_v2_composite_multimodal(monkeypatch: pytest.MonkeyPa
         text.media_config = {"vision_config": {}, "image_token_id": 1}
         return text
 
-    pp1_mapping = Mapping(
-        world_size=2, rank=1, tp_size=1, pp_size=2, moe_tp_size=1, moe_ep_size=1
-    )
+    pp1_mapping = Mapping(world_size=2, rank=1, tp_size=1, pp_size=2, moe_tp_size=1, moe_ep_size=1)
     pp1_enabled = ShortcutBf16Sm90ForConditionalGenerationV2(
         ModelConfig(
             pretrained_config=_make_text(),

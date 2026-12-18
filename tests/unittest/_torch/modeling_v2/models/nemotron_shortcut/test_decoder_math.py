@@ -1506,7 +1506,7 @@ def test_pp2_residual_handoff_rank1_load_and_eplb_mtp_guard(
 
     # Non-last PP stage must not register "mtp_" placement slots even when MTP is enabled.
     spec = MTPDecodingConfig(max_draft_len=1)
-    update_spec_config_from_model_config(spec, cfg)
+    update_spec_config_from_model_config(spec, cfg, dec_mod.ShortcutForCausalLM)
     lb = MoeLoadBalancerConfig(num_slots=4, layer_updates_per_iter=0)
     kinds = ("shortcut_moe_attn", "shortcut_moe_gdp", "shortcut_moe_attn", "shortcut_moe_gdp")
     mc_r0 = ModelConfig(
