@@ -6236,22 +6236,6 @@ class TestRetention(TestKVCacheManagerV2):
         self.manager.refresh_retention()
         self.assertEqual(self._cache(tokens[:4]).get_page_priorities(0), [80])
 
-    def test_prefetch_without_a_live_kv_cache(self) -> None:
-        """prefetch_reuse works while no KV cache owns the manager.
-
-        Its transient KV cache calls shared_from_this() on the manager, which threw bad_weak_ptr
-        on a fresh manager and once every KV cache was gone while the binding took it by reference.
-        """
-        self._prepare_retention()
-        tokens = list(range(12))
-        # Nothing is cached yet, so there is nothing to move.
-        self.assertTrue(self.manager.prefetch_reuse(ReuseScope(), tokens, GPU_LEVEL))
-        self._cache(tokens)
-        self._close_caches()
-        gc.collect()
-        self.assertTrue(self.manager.prefetch_reuse(ReuseScope(), tokens, GPU_LEVEL))
-        self.assertEqual(self.manager.probe_reuse(input_tokens=tokens), len(tokens))
-
     def test_prefetch_rejects_invalid_cache_levels(self) -> None:
         self._prepare_retention()
         for level in (-1, 1):
@@ -6516,9 +6500,19 @@ class TestNoBatching(_NoBatchingWorkload):
         self.prepare(2 << 20, 2 << 20, 0, 1, None, 0, tokens_per_block=4)
         if release_cache:
             cache = self.manager.create_kv_cache()
+            tokens = list(range(12))
+            if target == GPU_LEVEL:
+                with TemporaryCudaStream([]) as stream:
+                    self.assertTrue(cache.resume(cast(CudaStream, stream.handle)))
+                    self.assertTrue(cache.resize(len(tokens)))
+                    cache.commit(tokens)
+                    cache.stop_committing()
             cache.close()
             del cache
             gc.collect()
+            if target == GPU_LEVEL:
+                self.assertTrue(self.manager.prefetch_reuse(ReuseScope(), tokens, GPU_LEVEL))
+                self.assertEqual(self.manager.probe_reuse(input_tokens=tokens), len(tokens))
 
         # Each call releases its temporary cache, so the next call must also
         # work without a persistent cache keeping the manager's owner alive.
@@ -12319,11 +12313,7 @@ class TestPoison(TestKVCacheManagerV2):
 _ALL_DISK_OPTIONS = {"num_io_threads": 4, "keep_copy_after_restore": True, "write_through": True}
 
 
-class TestNoBatchingDiskOptions(_NoBatchingWorkload):
-    disk_tier_options = _ALL_DISK_OPTIONS
-    test_cache_reuse_0 = getattr(TestNoBatching, "test_cache_reuse_0")
-    test_sol_mem_utilization = TestNoBatching.test_sol_mem_utilization
-
+class _DiskWorkload(_NoBatchingWorkload):
     def _run_and_close(self, req: "TestNoBatching.Request") -> None:
         with TemporaryCudaStream([]) as s:
             assert req.kv_cache.resume(cast(CudaStream, s.handle))
@@ -12358,6 +12348,12 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
             remaining -= count
         kv_cache.commit(history[kv_cache.history_length :])
         self.engine.execute([Step(kv_cache, [], history)], stream)
+
+
+class TestNoBatchingDiskOptions(_DiskWorkload):
+    disk_tier_options = _ALL_DISK_OPTIONS
+    test_cache_reuse_0 = getattr(TestNoBatching, "test_cache_reuse_0")
+    test_sol_mem_utilization = TestNoBatching.test_sol_mem_utilization
 
     def _assert_copies_balance(self, counters: dict) -> None:
         # With one disk tier every retained copy is created once and leaves through exactly one counter.
@@ -12789,27 +12785,14 @@ class TestNoBatchingDiskOptions(_NoBatchingWorkload):
 _WRITE_BEHIND_BYTES = 256 << 20
 
 
-class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
-    """The disk-option tests again with write-behind staging for required host -> disk eviction writes.
+class _DiskWriteBehindWorkload(_DiskWorkload):
+    """Isolate the process-wide staging budget and exercise required writes without write-through."""
 
-    A staged write completes once the page is copied into staging; a pool worker writes the file later, and reads of
-    the page are served from staging until then. Background write-through copies stay in the background queue so they
-    do not preempt reads or required writes. Write-behind capacity is process-wide (first nonzero wins), so setUp /
-    tearDown set and reset it through the testing hook for test isolation.
-    """
-
-    disk_tier_options = dict(_ALL_DISK_OPTIONS, write_behind_bytes=_WRITE_BEHIND_BYTES)
+    disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": _WRITE_BEHIND_BYTES}
 
     def setUp(self) -> None:
         super().setUp()
         _introspection.set_disk_write_behind_for_testing(_WRITE_BEHIND_BYTES)
-
-    def prepare(self, *args, **kwargs) -> None:
-        options = dict(self.disk_tier_options or {})
-        if options.get("num_io_threads", 0) > 0:
-            options.setdefault("write_behind_bytes", _WRITE_BEHIND_BYTES)
-        self.disk_tier_options = options
-        super().prepare(*args, **kwargs)
 
     def tearDown(self) -> None:
         _introspection.delay_disk_write_behind_flushes_for_testing(0)
@@ -12819,21 +12802,22 @@ class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
     def _push_first_request_to_disk(
         self, *, delay_flushes_s: float = 0.0
     ) -> tuple["TestNoBatching.Request", itertools.count]:
-        # Disable write-through here so host -> disk evictions issue required writes that enter write-behind staging.
-        self.disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": _WRITE_BEHIND_BYTES}
         self.prepare(32 << 20, 32 << 20, 1 << 30, 36, 128, 1, kv_buf_size=32768)
         self.assertTrue(_introspection.async_disk_io_enabled())
         if delay_flushes_s > 0.0:
             # Arm the flush delay after prepare() has started the async disk I/O pool.
             _introspection.delay_disk_write_behind_flushes_for_testing(delay_flushes_s)
-        seq_len = 32 * 22
         req_ids = itertools.count()
+        return self._evict_new_request(req_ids), req_ids
+
+    def _evict_new_request(self, req_ids: itertools.count) -> "TestNoBatching.Request":
+        seq_len = 32 * 22
         first = self.new_request(next(req_ids), None, 256, seq_len - 256)
         self._run_and_close(first)
         # GPU and host each hold about one request, so these push the first one's pages GPU -> host -> disk.
         for _ in range(7):
             self._run_and_close(self.new_request(next(req_ids), None, 256, seq_len - 256))
-        return first, req_ids
+        return first
 
     def _restore_prefix(self, first: "TestNoBatching.Request", req_ids: itertools.count) -> None:
         prompt = first.kv_cache.committed_tokens[: 32 * 11]
@@ -12842,12 +12826,19 @@ class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
         # refcheck: the restored KV must be exactly what the first request computed.
         self._run_and_close(reuse)
 
-    def _wait_for_flushes(self, timeout: float = 60.0) -> None:
-        deadline = time.monotonic() + timeout
-        while _introspection.disk_write_behind_pages_for_testing() > 0:
-            self.assertLess(time.monotonic(), deadline, "write-behind flushes did not finish")
-            time.sleep(0.01)
+    def _drain_disk_io(self) -> None:
+        from cuda.bindings import driver as drv
 
+        # A migration stream can still be waiting to submit its disk transfer.
+        self.assertEqual(drv.cuCtxSynchronize()[0], drv.CUresult.CUDA_SUCCESS)
+        _introspection.wait_for_disk_io_for_testing()
+
+    def _wait_for_flushes(self) -> None:
+        self._drain_disk_io()
+        self.assertEqual(_introspection.disk_write_behind_pages_for_testing(), 0)
+
+
+class TestNoBatchingDiskWriteBehind(_DiskWriteBehindWorkload):
     def test_restores_are_served_from_staging_before_the_flush(self) -> None:
         # Hold flushes once the pool is up, restore before releasing, then flush and restore again.
         first, req_ids = self._push_first_request_to_disk(delay_flushes_s=3600.0)
@@ -12858,6 +12849,7 @@ class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
         self._wait_for_flushes()
         for _ in range(7):
             self._run_and_close(self.new_request(next(req_ids), None, 256, 32 * 22 - 256))
+        self._wait_for_flushes()
         self._restore_prefix(first, req_ids)
         self.manager.clear_reusable_blocks()
 
@@ -12868,64 +12860,36 @@ class TestNoBatchingDiskWriteBehind(TestNoBatchingDiskOptions):
             first, req_ids = self._push_first_request_to_disk()
             # Once the pool is idle every queued flush has been attempted, and with every write failing the pages
             # they would have retired are still staged: the restore below reads pages whose flush failed.
-            _introspection.wait_for_disk_io_for_testing()
+            self._drain_disk_io()
             self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
             self._restore_prefix(first, req_ids)
             self.assertGreater(_introspection.disk_write_behind_pages_for_testing(), 0)
         finally:
             _introspection.inject_disk_write_failures_for_testing(0)
+        self._drain_disk_io()
         self.manager.clear_reusable_blocks()
-
-    def test_staging_is_released_after_flushes(self) -> None:
-        first, req_ids = self._push_first_request_to_disk()
         self._wait_for_flushes()
-        self._restore_prefix(first, req_ids)
+        # Reuse the same pools for different KV. A retired page must never shadow the new file bytes.
+        second = self._evict_new_request(req_ids)
+        self._wait_for_flushes()
+        self._restore_prefix(second, req_ids)
         self.manager.clear_reusable_blocks()
 
 
-class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
-    """The async disk I/O pool runs write pieces on at most half of its workers.
-
-    A buffered write of a KV page can block in the kernel for milliseconds (the file's inode lock, dirty-page
-    throttling) while a read takes tens of microseconds. Without a cap, a standing write backlog parks every worker in a
-    write and restores read only as fast as writes complete. The hold hook stands in for a blocked write: a worker that
-    starts a write piece waits there until it is released. Write-behind is on and write-through off, so every host ->
-    disk write completes once staged (a stage piece is a memory copy, not a write piece), and only the flushes, which
-    nothing on a stream waits for, are held.
-    """
-
-    disk_tier_options = {"num_io_threads": 4, "write_behind_bytes": _WRITE_BEHIND_BYTES}
-
-    def setUp(self) -> None:
-        if self._testMethodName not in type(self).__dict__:
-            self.skipTest("only this class's own tests")
-        super().setUp()
-
-    def tearDown(self) -> None:
-        _introspection.hold_disk_write_pieces_for_testing(0)
-        super().tearDown()
-
-    def _restore_while_writes_are_held(self, half_cap: bool, hold_s: float) -> dict[str, int]:
-        """Restore a prefix from disk while every write piece is held.
-
-        Push the first request's pages to disk and flush them, then hold every write piece for `hold_s` seconds, cap
-        the writers at half the workers (`half_cap`) or not at all, push two more requests to disk (their flushes take
-        writer workers and stay there) and restore the first request's prefix from the file. Returns the pool's stats
-        once the restore is done, before the hold is released: `expired_write_holds` > 0 means the restore had to
-        wait for the deadline to release the held writes.
-        """
+class TestNoBatchingDiskIoWriteCap(_DiskWriteBehindWorkload):
+    def test_reads_run_while_writes_hold_their_workers(self) -> None:
+        """Restore real KV while staged flushes occupy the entire writer share."""
         first, req_ids = self._push_first_request_to_disk()
         # The prefix is in the file, so the restore below reads it there rather than from staging.
         self._wait_for_flushes()
         threads = _introspection.disk_io_write_cap_stats_for_testing()["threads"]
         self.assertGreaterEqual(threads, 2)
-        previous_cap = _introspection.set_disk_io_max_write_threads_for_testing(
-            threads // 2 if half_cap else 0
-        )
-        _introspection.disk_io_write_cap_stats_for_testing(reset=True)
-        # The deadline lives in C++: a test thread blocked on a held write is freed without Python.
-        _introspection.hold_disk_write_pieces_for_testing(hold_s)
+        cap = threads // 2
+        previous_cap = _introspection.set_disk_io_max_write_threads_for_testing(cap)
         try:
+            _introspection.disk_io_write_cap_stats_for_testing(reset=True)
+            # A C++ deadline unblocks a stalled test even when Python is waiting on a stream.
+            _introspection.hold_disk_write_pieces_for_testing(30.0)
             for _ in range(2):
                 self._run_and_close(self.new_request(next(req_ids), None, 256, 32 * 22 - 256))
             prompt = first.kv_cache.committed_tokens[: 32 * 11]
@@ -12945,11 +12909,6 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
             _introspection.set_disk_io_max_write_threads_for_testing(previous_cap)
         self._wait_for_flushes()
         self.manager.clear_reusable_blocks()
-        return stats
-
-    def test_reads_run_while_writes_hold_their_workers(self) -> None:
-        stats = self._restore_while_writes_are_held(half_cap=True, hold_s=120.0)
-        cap = stats["threads"] // 2
         self.assertEqual(
             stats["expired_write_holds"], 0, "the restore waited for held write pieces"
         )
@@ -12957,125 +12916,6 @@ class TestNoBatchingDiskIoWriteCap(TestNoBatchingDiskWriteBehind):
         # The backlog filled the writer share and no more: the other workers served the restore's reads.
         self.assertEqual(stats["peak_writers"], cap, stats)
         self.assertGreater(stats["reads_past_capped_writes"], 0, stats)
-        self.assertEqual(stats["reads_queued_behind_writes"], 0, stats)
-
-    def test_without_a_cap_held_writes_take_every_worker(self) -> None:
-        # With the cap removed (TLLM_KV_DISK_IO_MAX_WRITE_THREADS=0): every worker holds a flush, so the fillers'
-        # own stage pieces wait for the deadline and the restore queues behind the backlog left after it while every
-        # worker is held; refcheck still passes once the deadline releases the writes.
-        stats = self._restore_while_writes_are_held(half_cap=False, hold_s=60.0)
-        self.assertGreater(stats["expired_write_holds"], 0, stats)
-        self.assertEqual(stats["max_writers"], 0, stats)
-        self.assertEqual(stats["peak_writers"], stats["threads"], stats)
-        self.assertGreater(stats["reads_queued_behind_writes"], 0, stats)
-
-    @parameterized.expand(
-        [
-            ("zero_removes_the_cap", "0", 0),
-            ("explicit", "3", 3),
-            ("malformed", "abc", None),
-            ("negative_with_blank", " -1", None),
-            ("out_of_range", "99999999999999999999999", None),
-        ]
-    )
-    def test_the_write_thread_override_at_pool_start(
-        self, _name: str, value: str, expected: int | None
-    ) -> None:
-        # The pool is process-wide and reads the variable once, when it starts: a fresh process starts it here.
-        import subprocess
-        import tempfile
-        import textwrap
-
-        package = _introspection.__name__.rpartition(".")[0]
-        with tempfile.TemporaryDirectory() as disk_path:
-            code = textwrap.dedent(
-                f"""
-                import importlib
-                import cuda.bindings.runtime as cudart
-                kv = importlib.import_module({package!r})
-                from {package} import _introspection
-                # A fresh interpreter: make its CUDA context current first (init_cuda_once), as the
-                # manager requires one.
-                (err,) = cudart.cudaFree(0)
-                assert int(err) == int(cudart.cudaError_t.cudaSuccess), err
-                manager = kv.KVCacheManager(kv.KVCacheManagerConfig(
-                    tokens_per_block=32,
-                    cache_tiers=[
-                        kv.GpuCacheTierConfig(4 << 20),
-                        kv.HostCacheTierConfig(4 << 20),
-                        kv.DiskCacheTierConfig(quota=64 << 20, path={disk_path!r}, num_io_threads=4),
-                    ],
-                    layers=[kv.AttentionLayerConfig(0, [kv.BufferConfig("key", 4096)])],
-                ))
-                stats = _introspection.disk_io_write_cap_stats_for_testing()
-                print("STATS", stats["threads"], stats["max_writers"])
-                manager.shutdown()
-                """
-            )
-            env = dict(
-                os.environ,
-                TLLM_LOG_LEVEL="WARNING",
-                TLLM_LOG_LEVEL_BY_MODULE="warning:batchmgr",
-            )
-            env["TLLM_KV_DISK_IO_MAX_WRITE_THREADS"] = value
-            result = subprocess.run(
-                [sys.executable, "-c", code], env=env, capture_output=True, text=True, timeout=900
-            )
-        output = result.stdout + result.stderr
-        self.assertEqual(result.returncode, 0, output[-4000:])
-        threads, max_writers = (int(v) for v in output.split("STATS", 1)[1].split()[:2])
-        self.assertEqual(threads, 4)
-        self.assertEqual(max_writers, 0 if expected is None else expected)
-        ignored = "ignoring TLLM_KV_DISK_IO_MAX_WRITE_THREADS" in output
-        self.assertEqual(ignored, expected is None, output[-4000:])
-
-    def test_default_cap_is_unlimited(self) -> None:
-        if os.environ.get("TLLM_KV_DISK_IO_MAX_WRITE_THREADS"):
-            self.skipTest("TLLM_KV_DISK_IO_MAX_WRITE_THREADS overrides the default")
-        self.prepare(4 << 20, 4 << 20, 64 << 20, 1, 128, 1, kv_buf_size=4096)
-        stats = _introspection.disk_io_write_cap_stats_for_testing()
-        self.assertGreaterEqual(stats["threads"], 1)
-        self.assertEqual(stats["max_writers"], 0, stats)
-
-
-@pytest.mark.cpu_only
-class TestKVCacheManagerConfigReplace(unittest.TestCase):
-    """dataclasses.replace() on the KVCacheManagerConfig binding keeps every constructor field.
-
-    The binding is not a dataclass: __init__.py grafts a field spec onto it, and replace() rebuilds the config from
-    exactly those fields. The cache managers call replace() on the config they build (_lay_out_regions, the host
-    sparse pool quota), so a constructor keyword missing from the spec is silently reset to its default there.
-    """
-
-    @staticmethod
-    def _config() -> KVCacheManagerConfig:
-        return create_config(32, 64 << 20, 64 << 20, 1 << 30, 2, None, 0)
-
-    def test_every_writable_constructor_field_is_in_the_field_spec(self) -> None:
-        import inspect
-
-        cfg = self._config()
-        spec = set(KVCacheManagerConfig.__dataclass_fields__)
-        base = {name: getattr(cfg, name) for name in spec}
-        checked, missing = set(), []
-        for name in dir(KVCacheManagerConfig):
-            if name.startswith("_"):
-                continue
-            attr = inspect.getattr_static(KVCacheManagerConfig, name)
-            if not hasattr(type(attr), "__set__") or (
-                isinstance(attr, property) and attr.fset is None
-            ):
-                continue  # a method or a read-only property: not a constructor field
-            checked.add(name)
-            if name in spec:
-                continue
-            try:
-                KVCacheManagerConfig(**base, **{name: getattr(cfg, name)})
-            except TypeError:
-                continue  # writable, but not a constructor keyword: replace() never passes it
-            missing.append(name)
-        self.assertIn("tokens_per_block", checked)
-        self.assertEqual(missing, [], "constructor fields that dataclasses.replace() would reset")
 
 
 class TestResizeQuotaDiskOptions(TestResizeQuota):

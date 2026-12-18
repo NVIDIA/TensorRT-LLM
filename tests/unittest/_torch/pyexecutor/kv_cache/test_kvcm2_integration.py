@@ -9894,7 +9894,7 @@ def per_request_reuse_manager() -> KVCacheManagerV2:
         mapping=Mapping(world_size=1, rank=0, tp_size=1, pp_size=1),
         dtype=DataType.HALF,
         vocab_size=4096,
-        enable_stats=False,
+        enable_stats=True,
     )
     try:
         yield manager
@@ -9902,55 +9902,53 @@ def per_request_reuse_manager() -> KVCacheManagerV2:
         manager.shutdown()
 
 
-def _prefetched_context_run(manager: KVCacheManagerV2, request: LlmRequest, *, prefetch: bool):
-    """Run `request` with its reusable prefix prefetched onto GPU on the host helper (driven on
-    this thread) or restored inline by prepare_context; return its reused tokens and the page
-    indices of those blocks."""
-    helper = manager.enable_host_helper(
-        torch.cuda.current_device(),
-        prefetch_blocks=8 if prefetch else 0,
-        start_thread=False,
-    )
-    try:
-        if prefetch:
-            assert manager.offer_context_prefetch([request]) == 1
-            helper.begin_forward(may_capture=False)
-            while helper.run_one():
-                pass
-            helper.end_forward()
-        batch = _prepare_context_resources(manager, request)
-        assert manager.prepare_context(request)
-        reused = request.context_current_position
-        assert manager.resize_context(request, num_tokens=request.context_remaining_length)
-        request.context_current_position = request.prompt_len
-        _update_context_resources(manager, batch)
-        index = manager.index_mapper.get_index(request.py_request_id)
-        pages = manager.host_kv_cache_block_offsets[0, index * manager.max_beam_width, 0]
-        torch.cuda.synchronize()
-        return reused, pages[: reused // TOKENS_PER_BLOCK].tolist()
-    finally:
-        manager.free_resources(request)
-        manager.stop_host_helper()
-
-
-def test_a_prefetched_cache_reuses_and_maps_like_an_inline_one(per_request_reuse_manager) -> None:
-    """The host helper's GPU-tier prefetch on the real manager: a prefetched request matches the
-    prefix and fills the page-index row identically to an inline prepare_context."""
+def test_helper_restores_cold_prefix_before_context_admission(per_request_reuse_manager) -> None:
     manager = per_request_reuse_manager
     prompt = list(range(1, 14))
     first = _make_context_request(1, prompt, "c1")
     _run_context(manager, first)
     manager.free_resources(first)
 
-    inline = _prefetched_context_run(
-        manager, _make_context_request(2, prompt, "c2"), prefetch=False
+    # Private pages evict the entire prefix without introducing another reusable key.
+    core = manager.impl
+    filler = core.create_kv_cache()
+    try:
+        assert filler.resume(CudaStream(torch.cuda.current_stream().cuda_stream))
+        assert filler.resize(core.get_storage_statistics(GPU_LEVEL)[0].total * TOKENS_PER_BLOCK)
+    finally:
+        filler.close()
+    assert core.probe_reuse(ReuseScope(), prompt[:-1]) == len(prompt) - 1
+    before = core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks
+    request = _make_context_request(2, prompt, "c2")
+    helper = manager.enable_host_helper(
+        torch.cuda.current_device(), prefetch_blocks=8, start_thread=False
     )
-    prefetched = _prefetched_context_run(
-        manager, _make_context_request(3, prompt, "c3"), prefetch=True
-    )
-
-    assert inline[0] > 0
-    assert prefetched == inline
+    try:
+        assert manager.offer_context_prefetch([request]) == 1
+        helper.begin_forward(may_capture=False)
+        try:
+            assert helper.run_one()
+        finally:
+            helper.end_forward()
+        # Inline admission could otherwise hide a skipped or failed prefetch.
+        restored = core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks
+        assert restored > before
+        batch = _prepare_context_resources(manager, request)
+        assert manager.prepare_context(request)
+        assert request.context_current_position == len(prompt) - 1
+        assert manager.resize_context(request, num_tokens=request.context_remaining_length)
+        request.context_current_position = request.prompt_len
+        _update_context_resources(manager, batch)
+        assert core.get_storage_statistics(GPU_LEVEL)[0].restored_blocks == restored
+        index = manager.index_mapper.get_index(request.py_request_id)
+        pages = manager.host_kv_cache_block_offsets[0, index * manager.max_beam_width, 0]
+        torch.cuda.synchronize()
+        reused_pages = pages[: (len(prompt) - 1) // TOKENS_PER_BLOCK].tolist()
+        assert BAD_PAGE_INDEX not in reused_pages
+        assert len(set(reused_pages)) == len(reused_pages)
+    finally:
+        manager.free_resources(request)
+        manager.stop_host_helper()
 
 
 # Ranks 1 through 5 have the same history and active state for these lengths.

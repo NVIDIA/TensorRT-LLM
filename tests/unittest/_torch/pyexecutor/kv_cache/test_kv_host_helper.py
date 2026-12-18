@@ -25,7 +25,6 @@ import pytest
 from tensorrt_llm._torch.pyexecutor.kv_cache import host_helper as host_helper_mod
 from tensorrt_llm._torch.pyexecutor.kv_cache.host_helper import PREFETCH, RELEASE, KvHostHelper
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
-from tensorrt_llm.runtime.kv_cache_manager_v2 import GPU_LEVEL
 
 pytestmark = pytest.mark.cpu_only
 
@@ -232,11 +231,10 @@ def _manager(request_ids=(), is_draft=False, cls=KVCacheManagerV2):
     manager = object.__new__(cls)
     caches = {rid: Mock(beam_width=1, locality_domain_id=0) for rid in request_ids}
     manager.kv_cache_map = dict(caches)
-    manager.impl = Mock()
+    manager.impl = Mock(num_locality_domains=1)
     manager.index_mapper = Mock()
     manager.index_mapper.num_free_slots.return_value = 8
     manager.num_pools = 1
-    manager.sparse_metadata_batch = None
     manager.is_draft = is_draft
     manager.kv_connector_manager = None
     manager.conversation_manager = None
@@ -361,28 +359,31 @@ def test_a_flush_closes_what_the_helper_has_not_started() -> None:
     assert not manager._deferred_closes
 
 
-def test_context_only_requests_are_deferred_only_when_asked() -> None:
+@pytest.mark.parametrize(
+    "options, immediate",
+    [
+        ({}, {"context_only": True}),
+        ({"context_only": True, "generation_only": False}, {"generation_only": True}),
+        ({"context_only": True}, {"context_only": True, "termination_requested": False}),
+    ],
+    ids=["context-disabled", "generation-disabled", "admission-rollback"],
+)
+def test_only_enabled_terminal_releases_are_deferred(options, immediate) -> None:
     manager, caches = _manager([7, 8])
-    manager.enable_deferred_close(True)
-    manager.free_resources(_finished(7, context_only=True))
+    manager.enable_deferred_close(True, **options)
+    manager.free_resources(_finished(7, **immediate))
     caches[7].close.assert_called_once_with()
+    assert not manager._deferred_closes
 
-    manager.enable_deferred_close(True, context_only=True)
-    manager.free_resources(_finished(8, context_only=True))
+    # A terminal release of an enabled kind still goes through the queue.
+    context_enabled = options.get("context_only", False)
+    manager.free_resources(
+        _finished(8, context_only=context_enabled, generation_only=not context_enabled)
+    )
     caches[8].close.assert_not_called()
     assert [rid for rid, _ in manager._deferred_closes] == [8]
-
-
-def test_context_only_deferral_alone_leaves_generation_requests_immediate() -> None:
-    manager, caches = _manager([7, 8])
-    manager.enable_deferred_close(True, context_only=True, generation_only=False)
-
-    manager.free_resources(_finished(7, generation_only=True))
-    manager.free_resources(_finished(8, context_only=True))
-
-    caches[7].close.assert_called_once_with()
-    caches[8].close.assert_not_called()
-    assert [rid for rid, _ in manager._deferred_closes] == [8]
+    manager.flush_deferred_closes()
+    caches[8].close.assert_called_once_with()
 
 
 def test_a_deferred_release_forgets_the_request_at_once() -> None:
@@ -442,23 +443,11 @@ def _context_request(request_id, num_tokens=16):
 def test_committed_prompt_depth() -> None:
     manager, _ = _manager()  # tokens_per_block 4
     assert manager.committed_prompt_depth(10) == 8
+    manager.reuse_match_backoff = 1
+    assert manager.committed_prompt_depth(10) == 0
+    manager.reuse_match_backoff = 0
     manager.enable_block_reuse = False
     assert manager.committed_prompt_depth(10) == 0
-
-
-def test_the_hybrid_mamba_manager_commits_at_its_from_end_snapshot() -> None:
-    """Recurrent hybrid managers disable inferred no-walk depth and rely on the live probe."""
-    mamba = pytest.importorskip(
-        "tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2"
-    )
-    from types import SimpleNamespace
-
-    manager = object.__new__(mamba.MambaHybridCacheManagerV2)
-    state = SimpleNamespace(additional_snapshot_offsets_from_end=[2, 5])
-    manager.kv_cache_config = SimpleNamespace(enable_block_reuse=True, mamba_state_config=state)
-    assert manager.committed_prompt_depth(3000) == 0
-    state.additional_snapshot_offsets_from_end = []
-    assert manager.committed_prompt_depth(3000) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -468,16 +457,29 @@ def test_the_hybrid_mamba_manager_commits_at_its_from_end_snapshot() -> None:
 
 def _prefetch_manager(limit):
     manager, _ = _manager()
+    # req.tokens represents the evidence after excluding the final prompt token.
+    manager._reuse_token_source = lambda req: range(len(req.tokens) + 1)
     manager._context_reuse_tokens = lambda req, reuse_limit=None: req.tokens
     manager.context_reuse_claim_limit = lambda req: None
     manager.reuse_match_backoff = 0
-    manager.reuse_match_alignment = 1
     manager.impl.num_locality_domains = 1
     manager.kv_cache_manager_py_config = None
     manager._derive_reuse_salt = lambda salt: None
     manager._can_evict = True  # a host or disk tier below the GPU
     helper = manager.enable_host_helper(None, prefetch_blocks=limit, start_thread=False)
     return manager, helper
+
+
+def test_prefetch_charges_partial_pages_after_connector_alignment() -> None:
+    manager, _ = _prefetch_manager(limit=2)
+    manager.tokens_per_block = manager._ledger_tokens_per_block = 64
+    manager.kv_cache_manager_py_config = SimpleNamespace(enable_partial_reuse=True)
+    req = _context_request(5, num_tokens=65)
+    assert manager.context_prefetch_blocks_for(req) == 2
+    manager.kv_connector_manager = SimpleNamespace(requires_block_aligned_reuse=True)
+    assert manager.context_prefetch_blocks_for(req) == 1
+    manager.context_reuse_claim_limit = lambda req: 0
+    assert manager.context_prefetch_blocks_for(req) == 0
 
 
 def test_a_prefetch_brings_the_prefix_to_the_gpu_tier_in_a_forward() -> None:
@@ -489,8 +491,8 @@ def test_a_prefetch_brings_the_prefix_to_the_gpu_tier_in_a_forward() -> None:
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
 
-    (scope, tokens, level), _ = manager.impl.prefetch_reuse.call_args
-    assert tokens == list(range(16)) and level == GPU_LEVEL
+    (scope, tokens, domain), _ = manager.impl._prefetch_reuse_to_gpu.call_args
+    assert tokens == list(range(16)) and domain is None
     assert manager._prefetch_blocks == 4
 
 
@@ -502,26 +504,6 @@ def test_prefetched_blocks_stay_within_the_bound_until_claimed() -> None:
     manager._end_prefetch(5)  # its cache was created
     assert manager._prefetch_blocks == 0
     assert manager.offer_context_prefetch([second]) == 1
-
-
-def test_a_prefetch_of_a_request_that_started_is_skipped() -> None:
-    manager, helper = _prefetch_manager(limit=8)
-    manager.offer_context_prefetch([_context_request(5)])
-
-    manager.free_resources(_finished(5, context_only=True))
-    helper.begin_forward(may_capture=False)
-    helper.run_one()
-
-    manager.impl.prefetch_reuse.assert_not_called()
-    assert manager._prefetch_blocks == 0
-
-
-def test_nothing_is_prefetched_without_a_tier_below_the_gpu() -> None:
-    manager, _ = _prefetch_manager(limit=8)
-    manager._can_evict = False
-
-    assert manager.offer_context_prefetch([_context_request(5)]) == 0
-    assert manager._prefetch_blocks == 0
 
 
 def test_the_scheduler_reads_the_prefetch_room_and_state() -> None:
@@ -538,6 +520,8 @@ def test_the_scheduler_reads_the_prefetch_room_and_state() -> None:
     assert manager.has_context_prefetch(5) and not manager.has_context_prefetch(6)
     manager._can_evict = False
     assert manager.context_prefetch_block_limit == 0 and manager.context_prefetch_block_room() == 0
+    assert manager.offer_context_prefetch([_context_request(6)]) == 0
+    assert not manager.has_context_prefetch(6)
 
 
 def test_stopping_the_helper_clears_a_live_prefetch_reservation() -> None:
@@ -550,7 +534,7 @@ def test_stopping_the_helper_clears_a_live_prefetch_reservation() -> None:
 
     assert manager._prefetches == {} and manager._prefetch_blocks == 0
     assert prefetch.cancelled
-    manager.impl.prefetch_reuse.assert_not_called()
+    manager.impl._prefetch_reuse_to_gpu.assert_not_called()
 
 
 def test_creating_the_cache_cancels_a_queued_prefetch() -> None:
@@ -566,41 +550,40 @@ def test_creating_the_cache_cancels_a_queued_prefetch() -> None:
     assert helper.num_pending(PREFETCH) == 0
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is False
-    manager.impl.prefetch_reuse.assert_not_called()
+    manager.impl._prefetch_reuse_to_gpu.assert_not_called()
 
 
-@pytest.mark.parametrize("outcome", ["nothing", "raises", "no_match"])
-def test_a_failed_prefetch_gives_its_blocks_back(outcome) -> None:
-    """A prefetch that raised, brought nothing up, or whose lookup matched no token (which the
-    native prefetch reports as a success) gives its blocks back at the next offer. Its record
-    stays, so its request is not offered again, but not its item, which held its tokens."""
+def test_no_work_refunds_once_and_full_budget_does_not_build_keys() -> None:
     manager, helper = _prefetch_manager(limit=4)
-    if outcome == "raises":
-        manager.impl.prefetch_reuse.side_effect = RuntimeError("no pages")
-    elif outcome == "no_match":
-        manager.impl.probe_reuse.return_value = 0
-        manager.impl.prefetch_reuse.return_value = True
-    else:
-        manager.impl.prefetch_reuse.return_value = False
+    manager.impl._prefetch_reuse_to_gpu.return_value = False
+    manager._context_reuse_tokens = Mock(wraps=manager._context_reuse_tokens)
     first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
-    assert manager.offer_context_prefetch([first, second]) == 1  # 4 blocks: the whole bound
+    oversized = _context_request(7, num_tokens=32)
+    assert manager.context_prefetch_blocks_for(first) == 4
+    assert manager.offer_context_prefetch([oversized, first, second]) == 1
+    assert manager.offer_context_prefetch([second]) == 0
+    assert manager._context_reuse_tokens.call_count == 1
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
-    if outcome == "no_match":
-        manager.impl.prefetch_reuse.assert_not_called()
+    manager.impl.probe_reuse.assert_not_called()
     assert manager._prefetches[5].item is None
 
     # The second request takes the budget while the first one still waits.
     assert manager.offer_context_prefetch([first, second]) == 1
+    assert manager._context_reuse_tokens.call_count == 2
     assert sorted(manager._prefetches) == [5, 6]
     assert manager._prefetch_blocks == 4
     manager._end_prefetch(5)  # the failed one leaves: nothing more is given back
     assert manager._prefetch_blocks == 4
 
 
-def test_a_successful_prefetch_keeps_its_blocks() -> None:
+@pytest.mark.parametrize("raises", [False, True])
+def test_a_possible_migration_keeps_its_blocks(raises: bool) -> None:
     manager, helper = _prefetch_manager(limit=4)
-    manager.impl.prefetch_reuse.return_value = True
+    if raises:
+        manager.impl._prefetch_reuse_to_gpu.side_effect = RuntimeError("partial migration")
+    else:
+        manager.impl._prefetch_reuse_to_gpu.return_value = True
     first, second = _context_request(5, num_tokens=16), _context_request(6, num_tokens=16)
     manager.offer_context_prefetch([first])
     helper.begin_forward(may_capture=False)
@@ -612,21 +595,40 @@ def test_a_successful_prefetch_keeps_its_blocks() -> None:
     assert manager.offer_context_prefetch([first]) == 0  # nor is it offered again
 
 
+def test_late_refund_cannot_cancel_a_new_reservation_with_the_same_id() -> None:
+    manager, helper = _prefetch_manager(limit=4)
+    req = _context_request(5, num_tokens=16)
+
+    def reissue_before_refund(*_args, **_kwargs):
+        # The first transfer is still in flight when its ID is recycled.
+        manager._end_prefetch(5)
+        manager.offer_context_prefetch([_context_request(5, num_tokens=16)])
+        return False
+
+    manager.impl._prefetch_reuse_to_gpu.side_effect = reissue_before_refund
+    assert manager.offer_context_prefetch([req]) == 1
+    helper.begin_forward(may_capture=False)
+    assert helper.run_one()
+    assert helper.num_pending(PREFETCH) == 1
+    assert manager.has_context_prefetch(5)
+    assert manager.context_prefetch_block_room() == 0
+
+
 def test_cancelled_prefetches_leave_the_helper_queue() -> None:
     manager, helper = _prefetch_manager(limit=8)
     # Offered and freed again and again with no forward window in between.
-    for rid in range(100):
-        req = _context_request(rid)
-        manager.offer_context_prefetch([req])
+    for rid in range(3):
+        assert manager.offer_context_prefetch([_context_request(rid)]) == 1
         manager.free_resources(_finished(rid, context_only=True))
         assert helper.num_pending(PREFETCH) == 0
+        assert manager.context_prefetch_block_room() == 8
 
-    live = _context_request(100)
-    manager.offer_context_prefetch([live])
+    manager.impl._prefetch_reuse_to_gpu.assert_not_called()
+    assert manager.offer_context_prefetch([_context_request(3)]) == 1
     helper.begin_forward(may_capture=False)
     while helper.run_one():
         pass
-    manager.impl.prefetch_reuse.assert_called_once()
+    manager.impl._prefetch_reuse_to_gpu.assert_called_once()
 
 
 def test_a_reuse_reset_withdraws_queued_prefetches_first() -> None:
@@ -646,10 +648,10 @@ def test_a_reuse_reset_withdraws_queued_prefetches_first() -> None:
 
 def test_stopping_the_helper_finishes_after_a_failing_release() -> None:
     manager, caches = _manager([7, 8])
+    manager._reuse_token_source = lambda req: range(len(req.tokens) + 1)
     manager._context_reuse_tokens = lambda req, reuse_limit=None: req.tokens
     manager.context_reuse_claim_limit = lambda req: None
     manager.reuse_match_backoff = 0
-    manager.reuse_match_alignment = 1
     manager.impl.num_locality_domains = 1
     manager.kv_cache_manager_py_config = None
     manager._derive_reuse_salt = lambda salt: None
@@ -692,7 +694,8 @@ def test_stopping_the_helper_surfaces_pending_error_without_releases() -> None:
     assert manager._host_helper is None and helper._stopped
 
 
-def test_committed_prompt_depth_returns_zero_for_recurrent_caches() -> None:
+@pytest.mark.parametrize("offsets", [[], [2, 5]])
+def test_committed_prompt_depth_returns_zero_for_recurrent_caches(offsets) -> None:
     from types import SimpleNamespace
 
     from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_manager_v2 import (
@@ -702,13 +705,12 @@ def test_committed_prompt_depth_returns_zero_for_recurrent_caches() -> None:
     mgr = object.__new__(MambaHybridCacheManagerV2)
     mgr.kv_cache_config = SimpleNamespace(
         enable_block_reuse=True,
-        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=[2, 64]),
+        mamba_state_config=SimpleNamespace(additional_snapshot_offsets_from_end=offsets),
     )
-    mgr._has_cp_helix = True
+    mgr._has_cp_helix = False
     mgr._ledger_tokens_per_block = 128
     mgr._attention_cache_layout_policy = None
     assert mgr.committed_prompt_depth(258) == 0
-    assert mgr.committed_prompt_depth(129) == 0
 
 
 def test_validate_and_release_memory_drain_deferred_closes_and_prefetches() -> None:
@@ -763,17 +765,13 @@ def test_drain_host_helper_work_waits_for_running_prefetch_without_release_threa
     release = threading.Event()
     finished = threading.Event()
 
-    def slow_probe(_scope, _tokens):
+    def slow_prefetch(_scope, _tokens, _domain):
         started.set()
         assert release.wait(timeout=5.0)
-        return 16
-
-    def prefetch_done(_scope, _tokens, _level):
         finished.set()
         return True
 
-    manager.impl.probe_reuse.side_effect = slow_probe
-    manager.impl.prefetch_reuse.side_effect = prefetch_done
+    manager.impl._prefetch_reuse_to_gpu.side_effect = slow_prefetch
     worker = threading.Thread(target=helper.run_one)
     try:
         manager.offer_context_prefetch([_context_request(5, num_tokens=16)])
@@ -811,23 +809,6 @@ def test_drain_host_helper_work_waits_for_running_prefetch_without_release_threa
         manager.stop_host_helper()
 
 
-def test_nonterminal_context_release_closes_synchronously() -> None:
-    """Admission rollback and preemption (py_request_termination_requested=False) close
-    synchronously even when defer_context_only_release is enabled."""
-    manager, caches = _manager([7, 8])
-    manager.enable_deferred_close(True, context_only=True, generation_only=False)
-
-    manager.free_resources(_finished(7, context_only=True, termination_requested=False))
-    caches[7].close.assert_called_once_with()
-    assert not manager._deferred_closes
-
-    manager.free_resources(_finished(8, context_only=True, termination_requested=True))
-    caches[8].close.assert_not_called()
-    assert len(manager._deferred_closes) == 1
-    manager.flush_deferred_closes()
-    caches[8].close.assert_called_once_with()
-
-
 def test_prefetch_snapshots_borrowed_token_array_and_passes_locality_domain() -> None:
     """Queued prefetches own a copy of borrowed text token arrays and forward locality_domain_id."""
     import numpy as np
@@ -843,15 +824,16 @@ def test_prefetch_snapshots_borrowed_token_array_and_passes_locality_domain() ->
     source[:] = 999
     helper.begin_forward(may_capture=False)
     assert helper.run_one() is True
-    (scope, seen_tokens, level, domain_id), _ = manager.impl.prefetch_reuse.call_args
+    (scope, seen_tokens, domain_id), _ = manager.impl._prefetch_reuse_to_gpu.call_args
     assert isinstance(seen_tokens, np.ndarray)
     assert not np.shares_memory(seen_tokens, source)
     assert seen_tokens.tolist() == list(range(16))
-    assert level == GPU_LEVEL and domain_id == 1
+    assert domain_id == 1
 
 
-def test_shutdown_caches_finishes_teardown_after_deferred_close_error() -> None:
-    """A failing deferred close during shutdown does not skip closing live caches or impl.shutdown."""
+@pytest.mark.parametrize("deferred", [False, True])
+def test_shutdown_retries_failed_close_without_losing_the_handle(deferred: bool) -> None:
+    """A failed close keeps its handle and prevents native teardown until a retry succeeds."""
     manager, caches = _manager([7, 8])
     manager._sharing = None
     manager.conversation_manager = None
@@ -859,10 +841,18 @@ def test_shutdown_caches_finishes_teardown_after_deferred_close_error() -> None:
     manager._disagg_completion_limits = {}
     manager._reserves_completion = False
     manager.enable_deferred_close(True)
-    caches[7].close.side_effect = RuntimeError("deferred close failed")
-    manager.free_resources(_finished(7, generation_only=True))
+    caches[7].close.side_effect = [RuntimeError("close failed"), None]
+    if deferred:
+        manager.free_resources(_finished(7, generation_only=True))
+
+    with pytest.raises(RuntimeError, match="close failed"):
+        manager._shutdown_caches()
+    manager.impl.shutdown.assert_not_called()
+    assert (7 in manager.kv_cache_map) is not deferred
+    assert 8 in manager.kv_cache_map
 
     manager._shutdown_caches()
+    assert caches[7].close.call_count == 2
 
     caches[8].close.assert_called_once_with()
     manager.impl.shutdown.assert_called_once_with()

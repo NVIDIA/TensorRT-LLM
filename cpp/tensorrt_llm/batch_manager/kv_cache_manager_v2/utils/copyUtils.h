@@ -49,12 +49,14 @@ void configureDiskWriteBehind(size_t bytes) noexcept;
 //! Testing only: set the disk write-behind staging capacity to \p bytes (0: off) whatever was configured.
 void setDiskWriteBehindForTesting(size_t bytes) noexcept;
 
-//! Call before closing (\p minPos 0) or shrinking a disk pool file, after waitForDiskIo() when closing: drops the
-//! file's pages left in write-behind staging at offsets >= \p minPos (a failed flush keeps its page there).
+//! Drop staged pages at offsets >= \p minPos after the slots are drained, before reuse, shrink or close.
 void discardDiskWriteBehind(int fd, ssize_t minPos) noexcept;
 
 //! Testing only: pages in write-behind staging (pending a flush, or kept after a failed one).
 [[nodiscard]] size_t diskWriteBehindPagesForTesting() noexcept;
+
+//! Free idle staging buffers after a manager closes its disk pools. Keep other managers' live pages.
+void trimDiskWriteBehindBuffers() noexcept;
 
 //! Testing only: a write-behind flush starts only once it has been queued for \p seconds (0: no delay), so reads are
 //! served from staging meanwhile.
@@ -67,6 +69,9 @@ void delayDiskWriteBehindFlushesForTesting(double seconds) noexcept;
 //! Testing only: make the next \p count disk write pieces fail without writing.
 void injectDiskWriteFailuresForTesting(uint64_t count) noexcept;
 
+//! Testing only: force reserved staging allocations to fall back to direct writes.
+void failDiskStagingAllocationForTesting(bool enabled) noexcept;
+
 //! Testing only: the async I/O pool starts a background write piece only once it has been queued for \p seconds (0:
 //! no delay). Promoted pieces are required writes and are not delayed.
 void delayBackgroundDiskWritesForTesting(double seconds) noexcept;
@@ -78,12 +83,11 @@ void delayBackgroundDiskWritesForTesting(double seconds) noexcept;
 //! write-through copies). All zero without the pool.
 struct DiskIoWriteCapStats
 {
-    size_t threads = 0;                   //!< workers of the pool
-    size_t maxWriters = 0;                //!< workers that may run write pieces at once (0: no cap)
-    size_t peakWriters = 0;               //!< most workers seen running write pieces at once
-    uint64_t readsPastCappedWrites = 0;   //!< read pieces started while a write waited at the cap
-    uint64_t expiredWriteHolds = 0;       //!< write pieces holdDiskWritePiecesForTesting released at its deadline
-    uint64_t readsQueuedBehindWrites = 0; //!< read transfers queued while every worker ran a write piece
+    size_t threads = 0;                 //!< workers of the pool
+    size_t maxWriters = 0;              //!< workers that may run write pieces at once (0: no cap)
+    size_t peakWriters = 0;             //!< most workers seen running write pieces at once
+    uint64_t readsPastCappedWrites = 0; //!< read pieces started while a write waited at the cap
+    uint64_t expiredWriteHolds = 0;     //!< write pieces holdDiskWritePiecesForTesting released at its deadline
 };
 
 //! Testing only: the pool's write cap and its counters; \p reset zeroes the event counters and restarts peakWriters at
@@ -105,7 +109,7 @@ void holdDiskWritePiecesForTesting(double seconds) noexcept;
 struct BackgroundDiskWrites;
 
 //! While an instance is alive, host-to-disk copies issued by this thread are background writes. The I/O pool serves
-//! them after reads and required writes. Write-through copies use this: they only save a later write.
+//! them after reads and required writes. These write-through copies bypass write-behind staging.
 class BackgroundDiskWriteScope
 {
 public:

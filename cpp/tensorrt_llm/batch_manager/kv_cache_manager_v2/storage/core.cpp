@@ -1126,6 +1126,20 @@ DiskPoolGroup::DiskPoolGroup(
     }
 }
 
+void DiskPoolGroup::discardUnusedStaging()
+{
+    if (slotAllocator().shrinkInProgress() || slotAllocator().numOccupiedSlots() != 0)
+    {
+        return;
+    }
+    // Recycled slots can still have stream-ordered readers or a callback about to publish a page.
+    slotAllocator().synchronize();
+    for (auto const& pool : mPools)
+    {
+        discardDiskWriteBehind(static_cast<DiskSlotPool const&>(*pool).fd(), 0);
+    }
+}
+
 // ---------------------------------------------------------------------------
 // RemotePoolGroup
 // ---------------------------------------------------------------------------

@@ -824,6 +824,33 @@ def _router_schema(router_type: dict) -> dict:
     }
 
 
+def _inherited_host_helper_rules(schema: dict) -> None:
+    """Disaggregated workers inherit root settings. Conflicting local overrides are invalid."""
+    schema["$defs"]["HostHelperEnabled"] = _is_set_to(
+        "kv_cache_config",
+        {"type": "object", "anyOf": [_is_set_to(k, v) for k, v in _HOST_HELPER_FIELDS_ON.items()]},
+    )
+    helper = {"$ref": "#/$defs/HostHelperEnabled"}
+    incompatible = {
+        "anyOf": [
+            _is_set_to("pipeline_parallel_size", {"type": "integer", "minimum": 2}),
+            _is_set_to("disable_overlap_scheduler", {"const": True}),
+        ]
+    }
+    for root, worker in ((helper, incompatible), (incompatible, helper)):
+        schema.setdefault("allOf", []).append(
+            {
+                "if": root,
+                "then": {
+                    "properties": {
+                        role: {"not": {"type": "object", **worker}}
+                        for role in ("context_servers", "generation_servers")
+                    }
+                },
+            }
+        )
+
+
 def generate_disagg_schema() -> dict:
     """Describe orchestrator options and the inherited per-role worker options."""
     from tensorrt_llm.disaggregated_params import DISAGG_NODE_ID_BITS
@@ -891,6 +918,7 @@ def generate_disagg_schema() -> dict:
             "then": {"properties": {"schedule_style": {"not": {"const": "generation_first"}}}},
         }
     )
+    _inherited_host_helper_rules(schema)
     _cross_field_rules(schema["$defs"])
     return schema
 

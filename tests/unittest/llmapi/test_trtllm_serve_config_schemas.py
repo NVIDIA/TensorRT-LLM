@@ -3489,6 +3489,8 @@ def test_dwdp_launch_rules_leave_unset_fields_to_runtime(
             )
         ),
         ({"context_prefetch_blocks": 0}, {"disable_overlap_scheduler": True}, True),
+        ({"context_prefetch_blocks": 0}, {"pipeline_parallel_size": 2}, True),
+        ({"context_prefetch_blocks": 8}, {"pipeline_parallel_size": 1}, True),
         ({"deferred_release_thread": True}, {}, False),
         ({"context_prefetch_blocks": 8, "enable_block_reuse": False}, {}, False),
         ({"defer_context_only_release": True, "use_kv_cache_manager_v2": False}, {}, False),
@@ -3525,6 +3527,10 @@ def test_host_helper_rules_match_runtime(
             # The worker sections carry the same rules as the root.
             for section in ("context_servers", "generation_servers"):
                 assert validator.is_valid({section: config}) == valid, section
+                if loop:
+                    helper = {"kv_cache_config": kv_cache_config}
+                    assert validator.is_valid({**loop, section: helper}) == valid, section
+                    assert validator.is_valid({**helper, section: loop}) == valid, section
 
 
 @pytest.mark.parametrize(

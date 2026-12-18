@@ -111,8 +111,7 @@ def disk_io_write_cap_stats_for_testing(reset: bool = False) -> dict[str, int]:
 
     ``threads``, ``max_writers`` (workers that may run write pieces at once, 0: no cap), ``peak_writers`` (most
     workers seen in write pieces at once), ``reads_past_capped_writes`` (reads started while a write waited at the
-    cap), ``expired_write_holds`` (write pieces ``hold_disk_write_pieces_for_testing`` released at its deadline) and
-    ``reads_queued_behind_writes`` (read transfers queued while every worker ran a write piece).
+    cap), and ``expired_write_holds`` (write pieces the deadline released).
     All 0 without the pool. ``reset`` zeroes the event counters and restarts ``peak_writers`` at the currently
     running write pieces.
     """

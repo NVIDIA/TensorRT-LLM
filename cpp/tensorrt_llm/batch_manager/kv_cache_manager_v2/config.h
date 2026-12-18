@@ -104,7 +104,7 @@ struct DiskCacheTierConfig
     bool keepCopyAfterRestore = false;
 
     //! Also copy pages evicted GPU -> host to disk in the background, into free disk slots only and behind restores
-    //! and required writes. Requires numIoThreads > 0 and a host tier right above this disk tier.
+    //! and required writes. These copies bypass staging. Requires numIoThreads > 0 and a host tier above this tier.
     bool writeThrough = false;
 
     //! Share of this tier's slots, 0 to 1, that retained copies (from keepCopyAfterRestore or writeThrough) may hold
@@ -115,8 +115,8 @@ struct DiskCacheTierConfig
     float protectedCopyFraction = 1.0F;
 
     //! Host memory, in bytes, for write-behind of required host -> disk eviction writes (0: off). A page write that
-    //! fits completes once the page is copied there, so the host slot it came from is free at memory speed; an I/O
-    //! worker writes the file afterwards, and reads of the page are served from that memory until then. Requires
+    //! fits completes once the page is copied there. Workers stage required writes ahead of reads and then flush
+    //! them at required-write priority. Reads use the staged bytes until the flush succeeds. Requires
     //! numIoThreads > 0. Process-wide, like the I/O pool: the first nonzero value sets it for the life of the process.
     size_t writeBehindBytes = 0;
 

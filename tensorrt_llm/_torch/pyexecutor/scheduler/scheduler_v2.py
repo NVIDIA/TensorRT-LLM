@@ -78,6 +78,7 @@ class ScheduleAction(enum.Enum):
     SCHEDULED = "scheduled"  # success — payload contains tokens etc.
     SKIP = "skip"  # skip this request, continue the loop
     STOP = "stop"  # stop the scheduling loop
+    TOKEN_LIMIT = "token_limit"  # only receive-only admissions can still run
     DEFER = "defer"  # retry this request after the rest of this iteration's context order
 
 
@@ -593,7 +594,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                     f"{self.max_num_requests} requests a forward"
                 )
 
-        # One KV event a step (scheduler_config.gen_init_pause_after_release): a pass right
+        # With scheduler_config.gen_init_pause_after_release, a pass right
         # after this rank released a finished generation request admits no
         # generation-init request (note_generation_release).
         self._gen_init_pause_after_release = gen_init_pause_after_release
@@ -642,8 +643,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # First-chunk requests ordered as short on the estimate alone this iteration.
         self._ctx_unverified_short: set[int] = set()
         # Probe (context_demotion_probe): a request without a router estimate is
-        # measured by the scheduler's own reuse probe once while waiting (and again
-        # after a prefix wait), caching the result on the request. A started prefill
+        # measured once while waiting. Only exact demotion refreshes the probe
+        # after a prefix wait. A started prefill
         # is always judged by its exact remainder.
         self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
             context_demotion_probe
@@ -1402,14 +1403,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             # no free slots remain, so the request is skipped and retried next
             # iteration. PEFT budget is still checked and committed.
             if req_state_value == self._disagg_gen_init_state_value:
-                if pause_gen_init or (
+                if pause_gen_init:
+                    req_it += 1
+                    continue
+                if (
                     self.max_gen_init_admissions_per_pass is not None
                     and len(disagg_candidates) >= self.max_gen_init_admissions_per_pass
                 ):
-                    # Admitted in a later pass, in order. Avoid double-counting the same
-                    # waiting request when an internal remote-tail retry re-runs the pause.
-                    if not (pause_gen_init and defer_remote_tail_context):
-                        self._num_gen_init_cap_holds += 1
+                    self._num_gen_init_cap_holds += 1
                     req_it += 1
                     continue
                 peft_pages = budget.peft_pages_needed(req)
@@ -1498,8 +1499,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                     inflight_request_ids,
                     scheduled_beam_width,
                 )
-                if action is ScheduleAction.STOP:
-                    if self._gen_handoff_seat and not evicted:
+                if action in (ScheduleAction.STOP, ScheduleAction.TOKEN_LIMIT):
+                    if (
+                        action is ScheduleAction.TOKEN_LIMIT
+                        and self._gen_handoff_seat
+                        and not evicted
+                    ):
                         # Forward token budget could not fit the next decode request, but a
                         # later receive-only INIT can still occupy the reserved handoff seat.
                         forward_stopped = True
@@ -1532,7 +1537,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted_ids: set[int] = set()
         if self._ctx_demote_uncached_tokens:
             pending_ctx, demoted_ids = self._defer_long_context(pending_ctx)
-            if self._prefetch_hold:
+            if self._prefetch_hold and self._prefix_wait_planner is None:
                 pending_ctx = self._hold_first_seen(
                     pending_ctx,
                     demoted_ids,
@@ -1553,7 +1558,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             # retries next pass, as after a preemption. Releasing already-closed pages does not
             # evict any running request, so it still runs under GUARANTEED_NO_EVICT.
             flush = getattr(self.kv_cache_manager, "flush_deferred_closes", None)
-            if flush is not None and flush():
+            if self._short_manager is self.kv_cache_manager and flush is not None and flush():
                 self._reclaimed_pages = True
                 return True
             if self._guarantees_completion:
@@ -1631,9 +1636,11 @@ class KVCacheV2Scheduler(RequestScheduler):
             pending_ctx, starved_ctx = (
                 sorted(
                     reqs,
-                    key=lambda r: not (
-                        r.state_value == self._context_init_state_value
-                        and self._pregrown_context_tokens(r) > 0
+                    key=lambda r: (
+                        not (
+                            r.state_value == self._context_init_state_value
+                            and self._pregrown_context_tokens(r) > 0
+                        )
                     ),
                 )
                 for reqs in (pending_ctx, starved_ctx)
@@ -1649,7 +1656,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             )
             if prefix_waits:
                 self.kv_cache_manager.count_prefix_waits(len(prefix_waits))
-        if (self._ctx_demote_exact or self._ctx_demote_probe) and prefix_waits:
+        if self._ctx_demote_exact and prefix_waits:
             # The probe of a waiting request predates the prefix it waits for;
             # it is probed again once it stops waiting.
             for req in pending_ctx + starved_ctx:
@@ -2024,43 +2031,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         if started:
             arrival = {req.py_request_id: i for i, req in enumerate(pending_ctx)}
             first = arrival[deferred[started[0]].py_request_id]
-            # Recheck apparently short cached-probe / no-walk requests live before
-            # letting them bypass the started-prefill guard: their prefix may have
-            # aged out since the earlier probe or conversation record. Keep any
-            # that still look short in _ctx_unverified_short so the post-prepare
-            # check catches a prefix evicted mid-pass before prepare_context.
-            if self._ctx_demote_probe:
-                rechecked_long: list[LlmRequest] = []
-                for req in keep:
-                    rid = req.py_request_id
-                    if (
-                        rid in self._ctx_demote_probed_ids
-                        and rid not in self._ctx_demote_released
-                        and arrival[rid] > first
-                        and not self._started_context(req)
-                    ):
-                        live_uncached = self._uncached_tokens(req)
-                        req.py_uncached_prefill_tokens = live_uncached
-                        req.py_uncached_prefill_probed = True
-                        if live_uncached > self._ctx_demote_uncached_tokens:
-                            self._ctx_unverified_short.discard(rid)
-                            aged_out = (
-                                self._ctx_demote_max_iters > 0
-                                and self._ctx_demote_skips.get(rid, 0) >= self._ctx_demote_max_iters
-                            )
-                            if aged_out:
-                                self._ctx_demote_released.add(rid)
-                            else:
-                                rechecked_long.append(req)
-                        else:
-                            self._ctx_unverified_short.add(rid)
-                if rechecked_long:
-                    long_ids = {req.py_request_id for req in rechecked_long}
-                    keep = [req for req in keep if req.py_request_id not in long_ids]
-                    deferred.extend(rechecked_long)
-                    deferred.sort(key=lambda r: arrival[r.py_request_id])
-                    demoted.update(long_ids)
-                    started = [i for i, req in enumerate(deferred) if self._started_context(req)]
+            # Verify cached short estimates after prepare_context claims the actual prefix.
+            # Waiting requests need no extra radix walk on each pass.
             last = started[-1]
             held = [
                 req
@@ -2107,9 +2079,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         else:
             self._prefetch_hold = True
             logger.info(
-                "KVCacheV2Scheduler: context prefetch hold on: a first context chunk goes behind "
-                "the demoted prefills of the pass that first sees it, once, for the host "
-                "helper's GPU-tier prefetches"
+                "KVCacheV2Scheduler: selecting context prefetch candidates when GPU prefetch "
+                "is available. First chunks can yield once unless prefix waiting is enabled."
             )
             return
         logger.warning(f"scheduler_config.context_prefetch_hold is ignored: it needs {why}")
@@ -2202,6 +2173,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             counters["off_aging"] += 1
             return pending_ctx
+        # A prefill that becomes short this pass can reclaim arrival order
+        # next pass and delay the held request a second time.
+        if self.max_num_tokens is not None and any(
+            self.max_num_tokens
+            < self._prefetch_estimate(req)
+            <= self.max_num_tokens + self._ctx_demote_uncached_tokens
+            for req in pending_ctx[end:]
+        ):
+            return pending_ctx
         used_blocks = 0
         fit_start = end
         while fit_start > start:
@@ -2221,15 +2201,16 @@ class KVCacheV2Scheduler(RequestScheduler):
         return pending_ctx[:fit_start] + pending_ctx[end:] + hold
 
     def _prefetch_estimate(self, req: LlmRequest) -> int:
-        """Uncached tokens of a waiting first chunk, from what this pass already probed (the
-        pass's reuse probe, the demotion probe, or the router's estimate); 0 when nothing did."""
-        rid = req.py_request_id
+        """Charge the full remainder unless admission can discount a known prefix."""
         remaining = req.context_remaining_length
+        if not self.enable_prefix_aware_scheduling or not req.is_first_context_chunk:
+            return remaining
+        rid = req.py_request_id
         reusable = self._reuse_probes.get(rid)
         if reusable is not None:
             return remaining - min(max(reusable - req.context_current_position, 0), remaining)
         estimate = req.py_uncached_prefill_tokens
-        return estimate if estimate is not None else 0
+        return estimate if estimate is not None else remaining
 
     def _pick_prefetch_candidates(
         self,
@@ -2256,27 +2237,36 @@ class KVCacheV2Scheduler(RequestScheduler):
         room = manager.context_prefetch_block_room()
         picked: RequestList = []
         left = self.max_num_tokens
+        seats = self.max_num_requests
         scheduled = {req.py_request_id for req in scheduled_ctx}
         waits = prefix_waits or {}
         waited_for = {owner for owner in waits.values() if owner is not None}
         for reqs in (pending_ctx, starved_ctx):
             for req in reqs:
-                if room <= 0 or (left is not None and left <= 0):
+                if seats <= 0 or room <= 0 or (left is not None and left <= 0):
                     break
                 if req.state_value != self._context_init_state_value or req.is_dummy_request:
                     continue
                 rid = req.py_request_id
+                if rid in waits or rid in waited_for:
+                    self._prefetch_hold_counters["picked"] += len(picked)
+                    self.context_prefetch_candidates = picked
+                    return
+                if rid in demoted_ids:
+                    continue
                 if rid in scheduled or not req.is_first_context_chunk:
-                    if left is not None and rid not in demoted_ids:
-                        left -= req.context_remaining_length - (
-                            req.context_chunk_size if rid in scheduled else 0
-                        )
+                    remaining = req.context_remaining_length - (
+                        req.context_chunk_size if rid in scheduled else 0
+                    )
+                    if remaining > 0:
+                        seats -= 1
+                        if left is not None:
+                            left -= remaining
                     continue
+                seats -= 1
                 if self._holds_context_cache(req):
-                    if left is not None and rid not in demoted_ids:
+                    if left is not None:
                         left -= req.context_remaining_length
-                    continue
-                if rid in demoted_ids or rid in waits or rid in waited_for:
                     continue
                 if not manager.has_context_prefetch(rid):
                     req_blocks = self._prefetch_blocks_for(req)
@@ -2302,6 +2292,12 @@ class KVCacheV2Scheduler(RequestScheduler):
                 "long-prefill demotion probing and the FCFS context order"
             )
             return
+        if self.kv_cache_manager.committed_prompt_depth(64 * self.tokens_per_block) == 0:
+            logger.warning(
+                "scheduler_config.context_demote_no_walk is ignored: the cache manager "
+                "cannot guarantee a reusable prompt depth. Using live probes."
+            )
+            return
         self._ctx_prompt_records = ConversationPromptRecords()
         logger.info(
             "KVCacheV2Scheduler: the demotion probe takes a waiting request's reuse from its "
@@ -2320,7 +2316,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         """Clear saved conversation prompt records and probe caches after a prefix-cache reset."""
         if self._ctx_prompt_records is not None:
             self._ctx_prompt_records.clear()
-        self._ctx_demote_probed_ids.clear()
         self._reuse_probes.clear()
 
     def record_completed_prefills(self, context_requests: RequestList) -> None:
@@ -3222,7 +3217,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return ScheduleAction.SKIP, 0, False
 
         if req.py_request_id in self._ctx_unverified_short:
-            # Ordered as short on the router's estimate alone; the reuse claimed
+            # Ordered as short on an estimate or cached probe. The reuse claimed
             # just now makes the remainder exact. Once per request per iteration.
             # A first chunk that is not scheduled releases its admission, so the
             # retry matches its prefix again. A starved request (token_cap set)
@@ -3901,7 +3896,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             req_tokens = beam_width + get_draft_token_length(req)
 
             if not budget.can_fit_tokens(req_tokens):
-                return ScheduleAction.STOP, 0, scheduled_beam_width, req_it_end
+                return ScheduleAction.TOKEN_LIMIT, 0, scheduled_beam_width, req_it_end
 
             if scheduled_beam_width == 0:
                 scheduled_beam_width = beam_width
@@ -3917,7 +3912,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             return lost, 0, scheduled_beam_width, req_it_end
 
         success = False
-        if self.kv_cache_manager.flush_deferred_closes():
+        if (
+            self._short_manager is self.kv_cache_manager
+            and self.kv_cache_manager.flush_deferred_closes()
+        ):
             # Finished requests whose close is deferred
             # (kv_cache_config.defer_generation_only_release) still hold pages.
             # Closing them now is never earlier than the immediate close they
@@ -4854,7 +4852,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         ent = self._oop_gate_fail.get(rid)
         if ent is None:
             return None
-        sig_rec, chunk_rec, replay_rec, kind_rec, it_rec = ent
+        sig_rec, chunk_rec, replay_rec, kind_rec, it_rec, short_manager = ent
         reason = None
         if not req.is_first_context_chunk or self._holds_context_cache(req):
             reason = "state"
@@ -4885,6 +4883,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             reason = "guard"
         if reason is not None:
             return None
+        self._short_manager = short_manager
         if kind_rec == "alloc" and preempt_for_pages(req):
             # An attempt reaches the out-of-pages branch and preempts the same victim; it ends
             # the pass and the next pass attempts for real.
@@ -4910,4 +4909,5 @@ class KVCacheV2Scheduler(RequestScheduler):
             self._oop_gate_fail_replay if kind == "alloc" else 0,
             kind,
             self._oop_gate_iter,
+            self._short_manager,
         )

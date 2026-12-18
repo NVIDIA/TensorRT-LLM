@@ -137,6 +137,7 @@ void forgetFailedDiskWrites(std::vector<Task<DiskAddress, MemAddress>> const& ta
 }
 
 std::atomic<uint64_t> gInjectedWriteFailures{0};
+std::atomic<bool> gFailStagingAllocation{false};
 
 bool takeInjectedWriteFailure() noexcept
 {
@@ -163,7 +164,7 @@ namespace
 
 using DiskPageKey = std::pair<int, ssize_t>; // (fd, page offset)
 
-struct StagedDiskPage;
+class StagedDiskPage;
 
 class DiskWriteBehind
 {
@@ -228,6 +229,10 @@ public:
     //! A buffer of \p bytes from the free list, or a new one. Its bytes are already reserved.
     std::unique_ptr<std::byte[]> takeBuffer(size_t bytes)
     {
+        if (gFailStagingAllocation.load(std::memory_order_relaxed))
+        {
+            throw std::bad_alloc{};
+        }
         {
             std::lock_guard<std::mutex> lock(mBufferMutex);
             auto it = mFreeBuffers.find(bytes);
@@ -257,19 +262,29 @@ public:
 
     void returnBuffer(std::unique_ptr<std::byte[]> buffer, size_t bytes) noexcept
     {
-        try
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        // The reservation still includes this buffer. Publish or free it before another worker can reuse the charge.
+        if (mFreeBytes + reservedBytes() <= capacity())
         {
-            std::lock_guard<std::mutex> lock(mBufferMutex);
-            if (mFreeBytes + reservedBytes() + bytes <= capacity())
+            try
             {
                 mFreeBuffers[bytes].push_back(std::move(buffer));
                 mFreeBytes += bytes;
             }
+            catch (std::exception const&)
+            {
+                // The free list could not grow. Release the buffer below.
+            }
         }
-        catch (...)
-        {
-            // Out of memory for the free list: the buffer is released below.
-        }
+        buffer.reset();
+        unreserve(bytes);
+    }
+
+    void trimIdleBuffers() noexcept
+    {
+        std::lock_guard<std::mutex> lock(mBufferMutex);
+        mFreeBuffers.clear();
+        mFreeBytes = 0;
     }
 
     //! The pending page at \p key, or null.
@@ -356,8 +371,8 @@ public:
     }
 
     //! Drops the pending pages of \p fd at offsets from \p minPos, after any flush of them that is writing: their
-    //! file is about to be closed or shrunk. Allocates nothing, so every such page is gone when it returns: a file
-    //! descriptor reused later cannot read a stale page from staging.
+    //! file is unused or about to be closed or shrunk. This allocates nothing, so a reused file descriptor
+    //! cannot read a stale page from staging.
     void drop(int fd, ssize_t minPos) noexcept
     {
         std::unique_lock<std::mutex> lock(mMutex);
@@ -436,11 +451,12 @@ DiskWriteBehind& diskWriteBehind()
     return *instance;
 }
 
-struct StagedDiskPage
+class StagedDiskPage
 {
+public:
     StagedDiskPage(std::unique_ptr<std::byte[]> data, size_t bytes)
-        : data(std::move(data))
-        , bytes(bytes)
+        : mData(std::move(data))
+        , mBytes(bytes)
     {
     }
 
@@ -449,13 +465,22 @@ struct StagedDiskPage
 
     ~StagedDiskPage()
     {
-        auto& wb = diskWriteBehind();
-        wb.unreserve(bytes);
-        wb.returnBuffer(std::move(data), bytes);
+        diskWriteBehind().returnBuffer(std::move(mData), mBytes);
     }
 
-    std::unique_ptr<std::byte[]> data;
-    size_t bytes;
+    [[nodiscard]] std::byte* data() const noexcept
+    {
+        return mData.get();
+    }
+
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return mBytes;
+    }
+
+private:
+    std::unique_ptr<std::byte[]> mData;
+    size_t const mBytes;
 };
 
 //! Reads [pos + offset, + length) of a disk page: from staging while a write of the page is pending, else the file.
@@ -464,9 +489,9 @@ bool readDiskPage(int fd, ssize_t pos, ssize_t offset, void* dst, ssize_t length
     try
     {
         if (auto const staged = diskWriteBehind().find({fd, pos});
-            staged && static_cast<size_t>(offset + length) <= staged->bytes)
+            staged && static_cast<size_t>(offset + length) <= staged->size())
         {
-            std::memcpy(dst, staged->data.get() + offset, static_cast<size_t>(length));
+            std::memcpy(dst, staged->data() + offset, static_cast<size_t>(length));
             return true;
         }
     }
@@ -549,7 +574,7 @@ CUDA_CB void hostFnHostToHostCopy(void* userData) noexcept
 }
 
 // Asynchronous disk I/O. CUDA may run host functions one at a time (in practice on one driver thread), so with the
-// synchronous path every disk transfer can wait for every other one. Here the host function only hands the transfer to
+// synchronous path every disk transfer can wait for every other one. Normally the host function hands the transfer to
 // a worker pool, and the stream waits on a completion flag (cuStreamWaitValue64), so stream ordering is unchanged. Each
 // transfer is split into kDiskIoChunkBytes pieces.
 namespace
@@ -759,10 +784,6 @@ public:
             TLLM_LOG_WARNING(
                 "[kvCacheManagerV2Utils] started %zu of %zu disk I/O threads: %s", started, numThreads, e.what());
         }
-        {
-            std::lock_guard<std::mutex> lock(mMutex);
-            mWorkers += started;
-        }
         return started;
     }
 
@@ -789,13 +810,11 @@ public:
         stats.peakWriters = mPeakWriters;
         stats.readsPastCappedWrites = mReadsPastCappedWrites;
         stats.expiredWriteHolds = mExpiredWriteHolds;
-        stats.readsQueuedBehindWrites = mReadsQueuedBehindWrites;
         if (reset)
         {
             mPeakWriters = mWritersRunning;
             mReadsPastCappedWrites = 0;
             mExpiredWriteHolds = 0;
-            mReadsQueuedBehindWrites = 0;
         }
         return stats;
     }
@@ -835,116 +854,58 @@ public:
         mIdleCv.wait(lock, [this] { return mInFlight == 0; });
     }
 
-    // Called from a stream callback: must not call CUDA APIs, throw, or block on I/O.
+    // The stream callback cannot throw or call CUDA. On queue allocation failure it runs the unqueued I/O itself.
     void submit(std::shared_ptr<DiskTransfer> const& transfer) noexcept
     {
-        if (transfer->staged)
-        {
-            // One stage piece per page; each queues the page's flush once it has run.
-            size_t const numPages = transfer->numTasks();
-            transfer->remaining.store(numPages);
-            if (numPages == 0)
-            {
-                transfer->finish();
-                return;
-            }
-            size_t pushed = 0;
-            {
-                std::lock_guard<std::mutex> lock(mMutex);
-                auto const queued = std::chrono::steady_clock::now();
-                try
-                {
-                    for (size_t task = 0; task < numPages; ++task)
-                    {
-                        mStage.push_back(Piece{transfer, task, 0, transfer->numBytes, queued});
-                        ++pushed;
-                    }
-                }
-                catch (std::exception const&)
-                {
-                    transfer->ok.store(false);
-                }
-                mInFlight += pushed;
-            }
-            if (pushed < numPages)
-            {
-                for (size_t task = pushed; task < numPages; ++task)
-                {
-                    recordFailedDiskWrite(transfer->writes[task].dst.fd, transfer->writes[task].dst.pos);
-                }
-                size_t const dropped = numPages - pushed;
-                if (transfer->remaining.fetch_sub(dropped) == dropped)
-                {
-                    transfer->finish();
-                    transfer->remaining.notify_all();
-                }
-            }
-            if (pushed > 0)
-            {
-                mCv.notify_all();
-            }
-            return;
-        }
-        auto const chunk = kDiskIoChunkBytes;
-        size_t numPieces = 0;
-        for (size_t task = 0; task < transfer->numTasks(); ++task)
-        {
-            numPieces += static_cast<size_t>((transfer->numBytes + chunk - 1) / chunk);
-        }
-        transfer->remaining.store(numPieces);
-        if (numPieces == 0)
+        auto const chunk = transfer->staged ? transfer->numBytes : kDiskIoChunkBytes;
+        auto const tasks = transfer->numTasks();
+        auto const pieces
+            = transfer->numBytes > 0 ? tasks * static_cast<size_t>(1 + (transfer->numBytes - 1) / chunk) : 0;
+        transfer->remaining.store(pieces);
+        if (pieces == 0)
         {
             transfer->finish();
             return;
         }
-        size_t pushed = 0;
+
+        size_t task = 0;
+        ssize_t offset = 0;
+        auto const queued = std::chrono::steady_clock::now();
+        auto const nextPiece = [&]() {
+            return Piece{transfer, task, offset, std::min(chunk, transfer->numBytes - offset), queued};
+        };
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            auto& queue = transfer->isRead
-                ? mReads
-                : (transfer->backgroundBytes != 0 && !transfer->promoted ? mBackground : mWrites);
-            if (transfer->isRead && mWorkers != 0 && mWritersRunning >= mWorkers)
-            {
-                ++mReadsQueuedBehindWrites; // testing only: every worker is in a write piece
-            }
-            auto const queued = std::chrono::steady_clock::now();
+            auto& queue = transfer->staged                              ? mStage
+                : transfer->isRead                                      ? mReads
+                : transfer->backgroundBytes != 0 && !transfer->promoted ? mBackground
+                                                                        : mWrites;
+            // waitIdle() must also cover pieces that run on this thread.
+            mInFlight += pieces;
             try
             {
-                for (size_t task = 0; task < transfer->numTasks(); ++task)
+                for (; task < tasks; ++task, offset = 0)
                 {
-                    for (ssize_t offset = 0; offset < transfer->numBytes; offset += chunk)
+                    for (; offset < transfer->numBytes; offset += chunk)
                     {
-                        queue.push_back(
-                            Piece{transfer, task, offset, std::min(chunk, transfer->numBytes - offset), queued});
-                        ++pushed;
+                        queue.push_back(nextPiece());
                     }
                 }
             }
             catch (std::exception const&)
             {
-                transfer->ok.store(false);
-            }
-            mInFlight += pushed;
-        }
-        if (pushed < numPieces)
-        {
-            if (!transfer->isRead)
-            {
-                for (size_t task = 0; task < transfer->numTasks(); ++task)
-                {
-                    recordFailedDiskWrite(transfer->writes[task].dst.fd, transfer->writes[task].dst.pos);
-                }
-            }
-            size_t const dropped = numPieces - pushed;
-            if (transfer->remaining.fetch_sub(dropped) == dropped)
-            {
-                transfer->finish();
-                transfer->remaining.notify_all();
+                // task and offset still name the first piece the queue could not accept.
             }
         }
-        if (pushed > 0)
+        mCv.notify_all();
+        for (; task < tasks; ++task, offset = 0)
         {
-            mCv.notify_all();
+            for (; offset < transfer->numBytes; offset += chunk)
+            {
+                auto piece = nextPiece();
+                piece.direct = transfer->staged;
+                runOne(std::move(piece));
+            }
         }
     }
 
@@ -1255,7 +1216,7 @@ private:
         {
             auto page = std::make_shared<StagedDiskPage>(wb.takeBuffer(bytes), bytes);
             transfer.unstagedReservedBytes.fetch_sub(bytes); // now owned by the page
-            std::memcpy(page->data.get(), reinterpret_cast<void const*>(t.src), bytes);
+            std::memcpy(page->data(), reinterpret_cast<void const*>(t.src), bytes);
             wb.publish(key, page);
             {
                 std::lock_guard<std::mutex> lock(mMutex);
@@ -1325,7 +1286,7 @@ private:
         if (start == DiskWriteBehind::FlushStart::kStart)
         {
             bool const written = !takeInjectedWriteFailure()
-                && writeAll(piece.key.first, piece.key.second, piece.page->data.get(), piece.length);
+                && writeAll(piece.key.first, piece.key.second, piece.page->data(), piece.length);
             wb.endFlush(piece.key, piece.page.get(), written);
             if (!written)
             {
@@ -1372,9 +1333,7 @@ private:
     size_t mWritersRunning = 0;                              // workers running a write piece
     size_t mPeakWriters = 0;                                 // testing only: most of mWritersRunning seen
     uint64_t mReadsPastCappedWrites = 0;                     // testing only: reads started while a write was capped
-    uint64_t mReadsQueuedBehindWrites = 0; // testing only: reads queued while every worker ran a write piece
-    size_t mWorkers = 0;                   // workers started
-    uint64_t mExpiredWriteHolds = 0;       // testing only: held write pieces released by the deadline
+    uint64_t mExpiredWriteHolds = 0;                         // testing only: held write pieces released by the deadline
     std::chrono::steady_clock::time_point mHoldWritesUntil{}; // testing only: holdDiskWritePiecesForTesting
     std::chrono::steady_clock::duration mBackgroundDelay{0};  // testing only: delayBackgroundDiskWritesForTesting
     std::chrono::steady_clock::duration mFlushDelay{0};       // testing only: delayDiskWriteBehindFlushesForTesting
@@ -1576,6 +1535,11 @@ bool consumeFailedDiskWrite(int fd, ssize_t pos) noexcept
     return found;
 }
 
+void failDiskStagingAllocationForTesting(bool enabled) noexcept
+{
+    gFailStagingAllocation.store(enabled, std::memory_order_relaxed);
+}
+
 void injectDiskWriteFailuresForTesting(uint64_t count) noexcept
 {
     gInjectedWriteFailures.store(count, std::memory_order_relaxed);
@@ -1655,6 +1619,11 @@ void setDiskWriteBehindForTesting(size_t bytes) noexcept
 {
     gConfiguredDiskWriteBehindBytes.store(bytes, std::memory_order_relaxed);
     diskWriteBehind().configure(bytes);
+}
+
+void trimDiskWriteBehindBuffers() noexcept
+{
+    diskWriteBehind().trimIdleBuffers();
 }
 
 void discardDiskWriteBehind(int fd, ssize_t minPos) noexcept

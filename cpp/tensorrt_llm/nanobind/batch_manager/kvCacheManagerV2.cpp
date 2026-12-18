@@ -2557,14 +2557,12 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             stats["peak_writers"] = s.peakWriters;
             stats["reads_past_capped_writes"] = s.readsPastCappedWrites;
             stats["expired_write_holds"] = s.expiredWriteHolds;
-            stats["reads_queued_behind_writes"] = s.readsQueuedBehindWrites;
             return stats;
         },
         nb::arg("reset") = false,
         "The async disk I/O pool's worker count (threads), write cap (max_writers, 0: none), peak concurrent "
         "writers (peak_writers), reads started while a write waited at the cap (reads_past_capped_writes), held "
-        "write pieces released by their deadline (expired_write_holds), and read transfers queued while every "
-        "worker ran a write piece (reads_queued_behind_writes); `reset` zeroes the event counters and restarts "
+        "write pieces released by their deadline (expired_write_holds). Reset zeroes the counters and restarts "
         "peak_writers at the currently running write pieces.");
     mIntrospection.def(
         "set_disk_io_max_write_threads_for_testing",
@@ -3813,6 +3811,29 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             },
             nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("target"),
             nb::arg("locality_domain_id").none() = std::nullopt)
+        .def(
+            "_prefetch_reuse_to_gpu",
+            [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,
+                std::optional<int> localityDomainId)
+            {
+                auto reuseScope = castReuseScope(std::move(reuseScopeObj));
+                std::optional<kv::LocalityDomainId> domainId;
+                if (localityDomainId)
+                {
+                    domainId = kv::LocalityDomainId{*localityDomainId};
+                }
+                return withTokens(inputTokens,
+                    [&](kv::TokenSpan view, bool knownNoDigest)
+                    {
+                        nb::gil_scoped_release release;
+                        // A failed migration can already have submitted copies. Refund only a proven no-op.
+                        bool attempted = false;
+                        self->prefetchReuse(
+                            std::move(reuseScope), view, kv::kHotLevel, knownNoDigest, domainId, &attempted);
+                        return attempted;
+                    });
+            },
+            nb::arg("reuse_scope"), nb::arg("input_tokens"), nb::arg("locality_domain_id").none() = std::nullopt)
         .def("release_gpu_memory", &kv::KvCacheManager::releaseGpuMemory, nb::arg("discard") = false,
             nb::call_guard<nb::gil_scoped_release>())
         .def("validate_memory_release", &kv::KvCacheManager::validateMemoryRelease, nb::arg("discard") = false,

@@ -276,9 +276,6 @@ class _ContextPrefetch:
     request_id: int
     num_blocks: int
     cancelled: bool = False
-    # Set by the helper when the prefetch raised, brought nothing up or matched nothing; the
-    # executor then gives its blocks back to the bound (offer_context_prefetch).
-    failed: bool = False
     # The helper item until it has run (it holds the token list).
     item: object = None
 
@@ -2731,11 +2728,13 @@ class KVCacheManagerV2(BaseResourceManager):
     # __init__ gives each instance its own queue.
     _defer_close_enabled: bool = False
     _deferred_closes: "deque[tuple[int, _KVCache]] | tuple[()]" = ()
+    # Detached caches whose close raised. A retry must not release a recycled request ID again.
+    _failed_deferred_closes: list[_KVCache] | None = None
     # Which finished requests defer their close: generation-only (defer_generation_only_release)
     # and context-only (defer_context_only_release, a disaggregated context server).
     _defer_generation_close: bool = False
     _defer_context_close: bool = False
-    # Background thread for deferred closes, context claims ahead and context prefetches
+    # Background thread for deferred closes and context prefetches
     # (enable_host_helper); None runs everything on the calling thread.
     _host_helper: KvHostHelper | None = None
     _helper_releases: bool = False
@@ -2748,6 +2747,8 @@ class KVCacheManagerV2(BaseResourceManager):
     # Context prefetch: prefetched blocks not yet claimed stay within _prefetch_block_limit.
     _prefetch_block_limit: int = 0
     _prefetches: "dict[int, _ContextPrefetch]" = {}
+    # The helper appends proven no-ops. Only the executor consumes them and updates the charge.
+    _prefetch_refunds: deque[_ContextPrefetch]
     _prefetch_blocks: int = 0
     # Local layer id -> storage of the draft-owned layers a subclass appends
     # after the layers it describes itself (KimiK3HybridCacheManager).
@@ -8236,19 +8237,21 @@ class KVCacheManagerV2(BaseResourceManager):
         stay comparable with KV cache events, the cache-aware router and disagg peers.
         """
         all_tokens = self._reuse_token_source(req)
+        reuse_end = self._context_reuse_end(len(all_tokens), reuse_limit)
+        return self._augment_tokens_for_block_reuse(all_tokens, req, end=reuse_end)
+
+    def _context_reuse_end(self, length: int, reuse_limit: int | None) -> int:
+        """Length of the lookup evidence, including any draft lookahead."""
         # The target must recompute the last prompt token, but a one-model draft
         # also reads D prompt tokens ahead. Include those tokens as match evidence;
         # the core drops D before claiming in both reuse protocols.
-        reuse_end = min(
-            len(all_tokens),
-            max(len(all_tokens) - 1, 0) + self.reuse_match_backoff,
-        )
+        reuse_end = min(length, max(length - 1, 0) + self.reuse_match_backoff)
         if reuse_limit is not None:
             # ``reuse_limit`` caps the claimed depth, not the evidence. Retain
             # the D following tokens that prove the draft KV at that depth.
             evidence_limit = 0 if reuse_limit <= 0 else reuse_limit + self.reuse_match_backoff
             reuse_end = min(reuse_end, evidence_limit)
-        return self._augment_tokens_for_block_reuse(all_tokens, req, end=reuse_end)
+        return reuse_end
 
     @property
     def records_branch_snapshots(self) -> bool:
@@ -12121,6 +12124,11 @@ class KVCacheManagerV2(BaseResourceManager):
             if self._sharing is not None:
                 self._sharing._on_free(request_id, kv_cache)
             kv_cache.close()
+        except Exception:  # noqa: BLE001 - preserve the handle and propagate the original error
+            if self._failed_deferred_closes is None:
+                self._failed_deferred_closes = []
+            self._failed_deferred_closes.append(kv_cache)
+            raise
         finally:
             self.impl.clear_stats_excluded(request_id)
 
@@ -12186,8 +12194,11 @@ class KVCacheManagerV2(BaseResourceManager):
         reasons = []
         if self.is_draft:
             reasons.append("a draft pool")
-        if prefetch_blocks and not self.enable_block_reuse:
-            reasons.append("block reuse is off")
+        if prefetch_blocks and (not self.enable_block_reuse or not self.can_evict):
+            cause = "block reuse is off" if not self.enable_block_reuse else "no tier below GPU"
+            reasons.append(
+                f"context_prefetch_blocks and context_prefetch_hold are ignored: {cause}"
+            )
             prefetch_blocks = 0
         if releases and self._sharing is not None:
             reasons.append("deferred closes notify a cache lender on the executor thread")
@@ -12201,6 +12212,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._helper_releases = releases
         self._prefetch_block_limit = prefetch_blocks
         self._prefetches = {}
+        self._prefetch_refunds = deque()
         self._prefetch_blocks = 0
         logger.info(f"KV cache host helper: releases={releases}, prefetch_blocks={prefetch_blocks}")
         return self._host_helper
@@ -12241,6 +12253,7 @@ class KVCacheManagerV2(BaseResourceManager):
             prefetch.cancelled = True
             prefetch.item = None
         self._prefetches = {}
+        self._prefetch_refunds = deque()
         self._prefetch_blocks = 0
         self._prefetch_block_limit = 0
         if errors:
@@ -12259,7 +12272,7 @@ class KVCacheManagerV2(BaseResourceManager):
             or getattr(self, "_draft_prompt_lookahead", 0) > 0
             or getattr(self, "_record_branch_snapshots", False)
             or getattr(self, "chunks_at_snapshot_points", False)
-            or getattr(self, "has_sparse_layers", False)
+            or self._sparse_kv_offload is not None
         ):
             return 0
         windows = getattr(self, "max_attention_window_vec", None)
@@ -12282,7 +12295,9 @@ class KVCacheManagerV2(BaseResourceManager):
         """Remaining block budget for `offer_context_prefetch`; 0 when off or without a lower tier."""
         if not self._prefetch_block_limit or not self.can_evict:
             return 0
-        for prefetch in [p for p in self._prefetches.values() if p.failed]:
+        while self._prefetch_refunds:
+            prefetch = self._prefetch_refunds.popleft()
+            # A concurrent cancellation already zeroed this reservation in _end_prefetch.
             self._prefetch_blocks -= prefetch.num_blocks
             prefetch.num_blocks = 0
         return max(self._prefetch_block_limit - self._prefetch_blocks, 0)
@@ -12303,23 +12318,19 @@ class KVCacheManagerV2(BaseResourceManager):
             return False, None
         return True, int(domain_id)
 
-    def _context_prefetch_plan(
-        self, req: LlmRequest
-    ) -> tuple[Sequence[TokenIdExt] | None, int, int | None]:
-        """Compute ``(lookup_tokens, num_blocks, locality_domain_id)`` for one request using the
-        same claim limit, backoff, alignment, partial-page rule, and locality domain as admission."""
+    def _context_prefetch_plan(self, req: LlmRequest) -> tuple[int | None, int, int | None]:
+        """Plan the claim limit, block charge and locality without building token keys."""
         eligible, locality_domain_id = self._context_prefetch_locality_domain(req)
         if not eligible:
             return None, 0, None
         claim_limit = self.context_reuse_claim_limit(req)
         if claim_limit == 0:
             return None, 0, None
-        tokens = self._context_reuse_tokens(req, reuse_limit=claim_limit)
-        backoff = int(getattr(self, "reuse_match_backoff", 0) or 0)
-        claimable = max(len(tokens) - backoff, 0)
+        evidence = self._context_reuse_end(len(self._reuse_token_source(req)), claim_limit)
+        claimable = max(evidence - self.reuse_match_backoff, 0)
         if claim_limit is not None:
             claimable = min(claimable, claim_limit)
-        alignment = int(getattr(self, "reuse_match_alignment", 1) or 1)
+        alignment = self._connector_reuse_match_alignment()
         if alignment > 1:
             claimable = claimable // alignment * alignment
         tpb = self.tokens_per_block
@@ -12337,7 +12348,7 @@ class KVCacheManagerV2(BaseResourceManager):
         num_blocks = ceil_div(claimable, tpb) if partial_ok else claimable // tpb
         if num_blocks <= 0:
             return None, 0, None
-        return tokens, num_blocks, locality_domain_id
+        return claim_limit, num_blocks, locality_domain_id
 
     def context_prefetch_blocks_for(self, req: LlmRequest) -> int:
         """GPU-tier blocks a prefetch of ``req`` would charge against the prefetch budget."""
@@ -12355,17 +12366,12 @@ class KVCacheManagerV2(BaseResourceManager):
             return list(tokens)
         return list(tokens)
 
-    def offer_context_prefetch(self, requests: Sequence[LlmRequest]) -> int:
+    def offer_context_prefetch(self, requests: Iterable[LlmRequest]) -> int:
         """Queue a GPU-tier prefetch of each new first context chunk's reusable prefix on the host
         helper, while the prefetched blocks not yet claimed stay within the bound. Returns the
         number queued."""
-        if not self._prefetch_block_limit or not self.can_evict:
-            return 0  # nothing below the GPU tier to bring up
-        # A prefetch that raised or brought nothing up gives its blocks back to the bound now,
-        # not when its request is admitted or freed. Its request is not offered again.
-        for prefetch in [p for p in self._prefetches.values() if p.failed]:
-            self._prefetch_blocks -= prefetch.num_blocks
-            prefetch.num_blocks = 0
+        if not self.context_prefetch_block_room():
+            return 0
         queued = 0
         for req in requests:
             request_id = req.py_request_id
@@ -12377,14 +12383,11 @@ class KVCacheManagerV2(BaseResourceManager):
                 or req.is_disagg_generation_init_state
             ):
                 continue
-            tokens, num_blocks, locality_domain_id = self._context_prefetch_plan(req)
-            if (
-                tokens is None
-                or num_blocks == 0
-                or self._prefetch_blocks + num_blocks > self._prefetch_block_limit
-            ):
+            claim_limit, num_blocks, locality_domain_id = self._context_prefetch_plan(req)
+            if num_blocks == 0 or self._prefetch_blocks + num_blocks > self._prefetch_block_limit:
                 continue
             try:
+                tokens = self._context_reuse_tokens(req, reuse_limit=claim_limit)
                 owned_tokens = self._snapshot_prefetch_tokens(tokens)
             except MemoryError:
                 continue
@@ -12399,6 +12402,8 @@ class KVCacheManagerV2(BaseResourceManager):
             )
             self._host_helper.submit(PREFETCH, prefetch.item)
             queued += 1
+            if self._prefetch_blocks >= self._prefetch_block_limit:
+                break
         return queued
 
     def _run_prefetch(
@@ -12408,25 +12413,14 @@ class KVCacheManagerV2(BaseResourceManager):
         tokens,
         locality_domain_id: int | None = None,
     ) -> None:
-        """The host helper's prefetch item. A failure is only flagged on the prefetch: the
-        executor thread owns the prefetch bound."""
+        """Run one lookup. The executor thread settles unused reservations."""
         if prefetch.cancelled:
             prefetch.item = None
             return
         try:
-            # The native prefetch also succeeds when nothing matches, so a lookup that matches
-            # no token is found here: like a failure, it gives its blocks back to the bound.
-            if self.impl.probe_reuse(scope, tokens) == 0:
-                prefetch.failed = True
-            else:
-                if locality_domain_id is not None:
-                    ok = self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL, locality_domain_id)
-                else:
-                    ok = self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL)
-                if ok is False:
-                    prefetch.failed = True
-        except Exception as error:  # noqa: BLE001 - the request restores its prefix inline
-            prefetch.failed = True
+            if not self.impl._prefetch_reuse_to_gpu(scope, tokens, locality_domain_id):
+                self._prefetch_refunds.append(prefetch)
+        except Exception as error:  # noqa: BLE001 - a partial migration may still be in flight
             logger.warning(f"context prefetch of request {prefetch.request_id} failed: {error!r}")
         finally:
             # The record stays (its request is not offered again), but not the item: it holds the
@@ -12946,32 +12940,17 @@ class KVCacheManagerV2(BaseResourceManager):
 
     def _shutdown_caches(self) -> None:
         # impl.shutdown() raises while any cache is open, deferred and claimed ones included.
-        # Report historical helper / deferred-close errors without skipping live caches or native
-        # teardown, and keep any failed deferred cache handle for explicit retry if teardown fails.
-        deferred_error: BaseException | None = None
-        try:
-            self.stop_host_helper()
-        except Exception as error:  # noqa: BLE001
-            deferred_error = error
-            logger.warning(f"KV cache host helper reported an error during shutdown: {error!r}")
-        try:
-            self.enable_deferred_close(False)
-        except Exception as error:  # noqa: BLE001
-            if deferred_error is None:
-                deferred_error = error
-            logger.warning(f"Deferred KV cache close failed during shutdown: {error!r}")
+        self.stop_host_helper()
+        self.enable_deferred_close(False)
         # Before the caches close: a lender waiting on a lease has to be told to stop while
         # the caches it lent against are still alive.
         if self._sharing is not None:
             self._sharing._on_shutdown()
-        close_error: BaseException | None = None
-        for kv_cache in list(self.kv_cache_map.values()):
-            try:
-                kv_cache.close()
-            except Exception as error:  # noqa: BLE001
-                if close_error is None:
-                    close_error = error
-                logger.warning(f"KV cache close failed during shutdown: {error!r}")
+        while self._failed_deferred_closes:
+            self._failed_deferred_closes[-1].close()
+            self._failed_deferred_closes.pop()
+        for kv_cache in self.kv_cache_map.values():
+            kv_cache.close()
         self.kv_cache_map.clear()
         if self._reserves_disagg_completion:
             self._disagg_completion_limits.clear()

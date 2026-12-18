@@ -16,12 +16,18 @@
 prefetched ahead, and the release note of gen_init_pause_after_release. No GPU required."""
 
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+    MultimodalEagerEncoderScheduler,
+    MultimodalScheduler,
+)
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+from tensorrt_llm.logger import logger
 
 pytestmark = pytest.mark.cpu_only
 
@@ -164,32 +170,28 @@ def _helper_executor(mapping=None, **config):
     return ex
 
 
-def test_the_loop_starts_the_helper_with_the_configured_work() -> None:
-    ex = _helper_executor()
-
-    assert ex._start_kv_host_helper() is ex.kv_cache_manager.enable_host_helper.return_value
-
-    ex.kv_cache_manager.enable_host_helper.assert_called_once_with(
-        0, releases=True, prefetch_blocks=24000
-    )
-    assert ex._kv_host_helper is ex.kv_cache_manager.enable_host_helper.return_value
-
-
 @pytest.mark.parametrize(
-    ("config", "releases"),
+    ("config", "compiled", "releases", "blocks"),
     [
-        ({"defer": False}, False),
-        ({"thread": False}, False),
+        ({}, False, True, 24000),
+        ({"defer": False}, False, False, 24000),
+        ({"thread": False}, False, False, 24000),
+        ({}, True, True, 0),
     ],
 )
-def test_the_helper_drops_what_the_executor_cannot_support(config, releases) -> None:
+def test_helper_starts_with_supported_work(config, compiled, releases, blocks) -> None:
     ex = _helper_executor(**config)
-
-    ex._start_kv_host_helper()
-
+    ex._uses_torch_compile = compiled
+    with patch.object(logger, "warning") as warning:
+        helper = ex._start_kv_host_helper()
+    assert helper is ex._kv_host_helper is ex.kv_cache_manager.enable_host_helper.return_value
     ex.kv_cache_manager.enable_host_helper.assert_called_once_with(
-        0, releases=releases, prefetch_blocks=24000
+        0, releases=releases, prefetch_blocks=blocks
     )
+    if compiled:
+        warning.assert_called_once()
+        assert "torch.compile" in warning.call_args.args[0]
+        assert "context_prefetch_hold" in warning.call_args.args[0]
 
 
 @pytest.mark.parametrize(
@@ -210,23 +212,49 @@ def test_the_helper_stays_off_on_ranks_that_schedule_in_lock_step(mapping, start
     assert ex._kv_host_helper is helper
 
 
-def test_a_finished_generation_only_request_is_noted_for_the_scheduler() -> None:
-    """A generation-only request that completed normally (GENERATION_COMPLETE before it is
-    terminated) is noted; a context request and a dummy are not."""
+def test_only_known_scheduler_wrappers_are_unwrapped() -> None:
     ex = object.__new__(PyExecutor)
-    ex._can_release_request = Mock(return_value=True)
-    ex._free_request_resources = Mock()
-    ex._release_multimodal_resources = Mock()
-    ex.gather_all_responses = False
-    ex.dist = SimpleNamespace(rank=1)
-    note = ex._note_generation_release = Mock()
+    inner = object.__new__(KVCacheV2Scheduler)
 
-    ex._do_terminate_request(_request(2))  # a context request
-    ex._do_terminate_request(
-        _request(3, state=LlmRequestState.GENERATION_COMPLETE, generation_only=True, dummy=True)
+    class UnknownScheduler:
+        @property
+        def scheduler(self):
+            raise AssertionError("Unexpected traversal of an unknown wrapper")
+
+    for scheduler in (None, UnknownScheduler(), inner):
+        ex.scheduler = scheduler
+        expected = inner if scheduler is inner else None
+        assert ex._inner_v2_scheduler() is expected
+        for wrapper in (MultimodalScheduler, MultimodalEagerEncoderScheduler):
+            ex.scheduler = object.__new__(wrapper)
+            ex.scheduler.scheduler = scheduler
+            assert ex._inner_v2_scheduler() is expected
+
+
+@pytest.mark.parametrize(("owned", "terminal"), [(True, True), (False, True), (True, False)])
+def test_only_detaching_a_generation_cache_pauses_the_next_pass(
+    owned: bool, terminal: bool
+) -> None:
+    ex = _executor()
+    ex.scheduler = object.__new__(MultimodalScheduler)
+    inner = ex.scheduler.scheduler = object.__new__(KVCacheV2Scheduler)
+    inner._gen_init_pause_after_release = True
+    ex.kv_cache_manager.kv_cache_map = {1: Mock()} if owned else {}
+    ex.enable_attention_dp = False
+    ex.sampler = Mock()
+    ex.resource_manager = Mock()
+    ex.resource_manager.free_resources.side_effect = lambda req: (
+        ex.kv_cache_manager.kv_cache_map.pop(req.py_request_id, None)
     )
-    note.assert_not_called()
-    ex._do_terminate_request(
-        _request(1, state=LlmRequestState.GENERATION_COMPLETE, generation_only=True)
-    )
-    note.assert_called_once_with()
+    ex._prefetched_request_ids = set()
+    ex._disagg_coordinator = Mock()
+    ex.model_engine = ex.draft_model_engine = None
+    req = _request(1, state=LlmRequestState.GENERATION_COMPLETE, generation_only=True)
+    req.py_request_resources_released = False
+    req.py_request_termination_requested = terminal
+    req.is_context_only_request = False
+    ex._free_request_resources(req)
+    assert inner._gen_release_pending is (owned and terminal)
+    inner._gen_release_pending = False
+    ex._free_request_resources(req)
+    assert not inner._gen_release_pending

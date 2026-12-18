@@ -650,7 +650,7 @@ serve_graceful_shutdown_timeout_s: 30
 
 ### Generation server options
 
-Three prototype options of a generation server's configuration:
+Generation servers support these prototype options.
 
 * `scheduler_config.max_gen_init_admissions_per_pass` bounds how many
   disaggregated generation requests a rank admits, allocating their KV cache, per
@@ -658,14 +658,13 @@ Three prototype options of a generation server's configuration:
   in later passes, in order. A bound trades the start latency of a burst of
   requests for shorter passes, which every attention-DP rank waits for. Unset,
   the default, admits all that fit; KV cache manager V1 ignores it with a warning.
-* `scheduler_config.gen_handoff_seat: true` runs at most `max_batch_size - 1`
-  requests a forward, so the last seat only takes the next request's KV
-  transfer, which then runs beside the decoding requests instead of holding one
-  of their places; decoding requests are scheduled ahead of received ones. It
-  needs the KV cache manager V2 scheduler and `max_batch_size` of at least 2,
-  and is ignored with a warning under attention DP or
-  `TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1`. Set it on generation servers only:
-  a context server would lose a forward place.
+* With `scheduler_config.gen_handoff_seat: true`, the V2 scheduler reserves one slot for the next KV transfer.
+  It schedules decoding before newly received requests. With `max_batch_size=4`, it forwards at most three requests even with an extra receive-only slot.
+  Set this only on generation servers with `max_batch_size >= 2` and no pipeline parallelism.
+  Attention DP and `TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN=1` disable the option.
+* With `scheduler_config.gen_init_pause_after_release: true`, V2 skips new generation admissions for one pass after terminal cleanup detaches a primary KV cache.
+  Ranks must schedule independently. Pipeline parallelism, context parallelism and tensor parallelism without attention DP disable this option.
+  Consecutive releases can delay the same transfer repeatedly. The admission limit does not cap releases.
 * `gen_prompt_tail_tokens: N` (at least 256) sends a context-first
   generation-only request to the generation workers with only its last `N`
   prompt ids and the number of ids left out, since its KV cache comes from the

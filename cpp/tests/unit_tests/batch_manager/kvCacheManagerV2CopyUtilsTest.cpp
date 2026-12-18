@@ -24,10 +24,12 @@
 #include <cuda_runtime_api.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -57,6 +59,29 @@ void fillPattern(std::vector<std::byte>& buffer, size_t numPages, uint32_t seed)
             buffer[page * kPageBytes + offset] = patternByte(page, offset, seed);
         }
     }
+}
+
+// The process-wide pool reads its cap only once. Re-exec without a CUDA fixture or cache allocation.
+TEST(DiskIoPoolStartupDeathTest, WriterLimitFromEnvironment)
+{
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    auto const check = [](char const* value, size_t expected)
+    {
+        constexpr auto kVariable = "TLLM_KV_DISK_IO_MAX_WRITE_THREADS";
+        if ((value ? setenv(kVariable, value, 1) : unsetenv(kVariable)) != 0)
+        {
+            std::_Exit(1);
+        }
+        configureAsyncDiskIo(4);
+        auto const stats = diskIoWriteCapStatsForTesting(false);
+        std::_Exit(stats.threads == 4 && stats.maxWriters == expected ? 0 : 1);
+    };
+    EXPECT_EXIT(check(nullptr, 0), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check("0", 0), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check("3", 3), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check("3x", 0), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check(" -1", 0), ::testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check("99999999999999999999999", 0), ::testing::ExitedWithCode(0), "");
 }
 
 class TempFile
@@ -170,6 +195,92 @@ TEST_F(KvCacheManagerV2CopyUtilsTest, DirectWriteRetiresAnOlderStagedCopy)
     waitForDiskIo();
     ASSERT_EQ(::pread(file.fd(), back.data(), kPageBytes, 0), kPageBytes);
     EXPECT_EQ(std::memcmp(back.data(), b.data(), back.size()), 0) << "the older page's flush landed over the newer one";
+}
+
+TEST_F(KvCacheManagerV2CopyUtilsTest, WriterCapCoversRequiredBackgroundAndFallbackWrites)
+{
+    configureAsyncDiskIo(4);
+    waitForDiskIo();
+    ASSERT_GE(diskIoWriteCapStatsForTesting(false).threads, 3);
+    TempFile file(3 * kPageBytes);
+    std::vector<std::byte> src(2 * kPageBytes);
+    std::vector<std::byte> back(kPageBytes);
+    CUstream reader{};
+    ASSERT_EQ(cuStreamCreate(&reader, CU_STREAM_NON_BLOCKING), CUDA_SUCCESS);
+    auto const previous = setDiskIoMaxWriteThreadsForTesting(1);
+    auto const cleanup = FuncGuard(
+        [&]()
+        {
+            holdDiskWritePiecesForTesting(0);
+            EXPECT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+            EXPECT_EQ(cuStreamDestroy(reader), CUDA_SUCCESS);
+            waitForDiskIo();
+            failDiskStagingAllocationForTesting(false);
+            setDiskWriteBehindForTesting(0);
+            setDiskIoMaxWriteThreadsForTesting(previous);
+        });
+    enum class Mode
+    {
+        kRequired,
+        kBackground,
+        kFallback,
+        kUncapped
+    };
+    for (auto mode : {Mode::kRequired, Mode::kBackground, Mode::kFallback, Mode::kUncapped})
+    {
+        SCOPED_TRACE(static_cast<int>(mode));
+        // The same two writes must be able to run together once the cap is removed.
+        bool const uncapped = mode == Mode::kUncapped;
+        size_t const expectedWriters = uncapped ? 2 : 1;
+        if (uncapped)
+        {
+            setDiskIoMaxWriteThreadsForTesting(0);
+        }
+        fillPattern(src, 2, static_cast<uint32_t>(mode) + 1);
+        setDiskWriteBehindForTesting(mode == Mode::kFallback ? src.size() : 0);
+        failDiskStagingAllocationForTesting(mode == Mode::kFallback);
+        static_cast<void>(diskIoWriteCapStatsForTesting(true));
+        holdDiskWritePiecesForTesting(30);
+        auto const write = [&]()
+        {
+            std::vector<Task<DiskAddress, MemAddress>> writes{
+                {DiskAddress{file.fd(), 0}, reinterpret_cast<MemAddress>(src.data())},
+                {DiskAddress{file.fd(), kPageBytes}, reinterpret_cast<MemAddress>(src.data() + kPageBytes)}};
+            return copyHostToDisk(std::move(writes), kPageBytes, mStream);
+        };
+        if (mode == Mode::kBackground)
+        {
+            BackgroundDiskWriteScope scope;
+            ASSERT_EQ(write(), CUDA_SUCCESS);
+        }
+        else
+        {
+            ASSERT_EQ(write(), CUDA_SUCCESS);
+        }
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (diskIoWriteCapStatsForTesting(false).peakWriters < expectedWriters
+            && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        ASSERT_EQ(diskIoWriteCapStatsForTesting(false).peakWriters, expectedWriters);
+        EXPECT_EQ(cuStreamQuery(mStream), CUDA_ERROR_NOT_READY);
+        std::vector<Task<MemAddress, DiskAddress>> reads{
+            {reinterpret_cast<MemAddress>(back.data()), DiskAddress{file.fd(), 2 * kPageBytes}}};
+        ASSERT_EQ(copyDiskToHost(std::move(reads), kPageBytes, reader), CUDA_SUCCESS);
+        ASSERT_EQ(cuStreamSynchronize(reader), CUDA_SUCCESS);
+        EXPECT_EQ(cuStreamQuery(mStream), CUDA_ERROR_NOT_READY);
+        EXPECT_EQ(diskIoWriteCapStatsForTesting(false).expiredWriteHolds, 0);
+        holdDiskWritePiecesForTesting(0);
+        ASSERT_EQ(cuStreamSynchronize(mStream), CUDA_SUCCESS);
+        waitForDiskIo();
+        EXPECT_EQ(diskIoWriteCapStatsForTesting(false).peakWriters, expectedWriters);
+        for (ssize_t pos : {ssize_t{0}, kPageBytes})
+        {
+            ASSERT_EQ(::pread(file.fd(), back.data(), kPageBytes, pos), kPageBytes);
+            EXPECT_EQ(std::memcmp(back.data(), src.data() + pos, kPageBytes), 0);
+        }
+    }
 }
 
 // A transient flush failure retries after a short backoff and releases staging once a retry succeeds.

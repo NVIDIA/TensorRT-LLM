@@ -57,9 +57,10 @@ class _Record:
     """One prompt of a conversation: its first ``depth`` tokens in ``tokens`` (with room to
     extend in place), the request that wrote it and when."""
 
-    __slots__ = ("request_id", "tokens", "depth", "time")
+    __slots__ = ("request_id", "tokens", "depth", "time", "version")
 
     def __init__(self) -> None:
+        self.version = object()
         self.request_id = -1
         self.tokens: Optional[np.ndarray] = None
         self.depth = 0
@@ -88,8 +89,8 @@ class ConversationPromptRecords:
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
         self._clock = clock
         self._records: "OrderedDict[Hashable, list[_Record]]" = OrderedDict()
-        # request id -> (the record it was proved against, that record's writer then)
-        self._proofs: dict[int, tuple[_Record, int]] = {}
+        # Keep only a version token. A pending reader must not retain an evicted prompt.
+        self._proofs: dict[int, object] = {}
         self.stats: Counter = Counter()
 
     def __len__(self) -> int:
@@ -132,13 +133,13 @@ class ConversationPromptRecords:
             ):
                 if len(self._proofs) >= self.MAX_PROOFS:
                     self._proofs.clear()
-                self._proofs[req.py_request_id] = (record, record.request_id)
+                self._proofs[req.py_request_id] = record.version
                 return record.depth
         stats[why] += 1
         return None
 
     def record(self, req: LlmRequest, tokens: Sequence[int], depth: int) -> None:
-        """Remember the first ``depth`` tokens of a request whose first chunk was scheduled."""
+        """Remember the first ``depth`` tokens of a request whose prefill finished."""
         rid = req.py_request_id
         proof = self._proofs.pop(rid, None)
         key = _conversation_key(req)
@@ -150,14 +151,7 @@ class ConversationPromptRecords:
         elif any(record.request_id == rid for record in slots):
             # Scheduled before (preempted and rewound): its record stands.
             return
-        record = None
-        if (
-            proof is not None
-            and proof[0].request_id == proof[1]
-            and any(r is proof[0] for r in slots)
-        ):
-            # Unchanged since this request was proved against it: its own session goes on.
-            record = proof[0]
+        record = next((r for r in slots if r.version is proof), None)
         extend = record is not None and record.depth <= depth
         if record is None and len(slots) >= self.SLOTS:
             record = min(slots, key=lambda r: r.time)
@@ -174,6 +168,7 @@ class ConversationPromptRecords:
         # A proved continuation adds its tail only; anything else is copied whole.
         record.tokens[start:depth] = prompt[start:depth]
         now = self._clock()
+        record.version = object()
         record.request_id, record.depth, record.time = rid, depth, now
         self._records.move_to_end(key)
         self.stats["records_written"] += 1

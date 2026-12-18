@@ -1090,9 +1090,6 @@ class PyExecutor:
     # The KV cache manager's host helper (kv_cache_config.deferred_release_thread,
     # context_prefetch_blocks), started by the overlap loop.
     _kv_host_helper = None
-    # KVCacheV2Scheduler.note_generation_release when
-    # scheduler_config.gen_init_pause_after_release is on.
-    _note_generation_release = None
     # Whether the model forward runs under torch.compile; read once at construction.
     _uses_torch_compile = False
     # TLLM_BENCHMARK_REQ_QUEUES_SIZE schedule state; see _configure_benchmark_req_queues_size.
@@ -1628,10 +1625,6 @@ class PyExecutor:
         self._defer_generation_only_release = self._is_kv_manager_v2 and (
             execution_config.defer_generation_only_release
             or execution_config.defer_context_only_release)
-        v2_scheduler = self._inner_v2_scheduler()
-        self._note_generation_release = (
-            v2_scheduler.note_generation_release if v2_scheduler is not None
-            and v2_scheduler._gen_init_pause_after_release else None)
         # The KV cache manager takes Mamba snapshots inside the forward and
         # finishes them on the execution stream right after it (_forward_step).
         self._finish_inforward_snapshots = (
@@ -14726,21 +14719,17 @@ class PyExecutor:
 
     def _inner_v2_scheduler(self) -> Optional[KVCacheV2Scheduler]:
         """Unwrap any multimodal scheduler wrapper to reach KVCacheV2Scheduler, or None."""
-        sched = getattr(self, "scheduler", None)
-        while sched is not None and not isinstance(sched, KVCacheV2Scheduler):
-            inner = getattr(sched, "scheduler", None)
-            if inner is None or inner is sched:
-                return None
-            sched = inner
+        sched = self.scheduler
+        if isinstance(sched, MultimodalScheduler):
+            sched = sched.scheduler
         return sched if isinstance(sched, KVCacheV2Scheduler) else None
 
     def _build_v2_reuse_clear_callback(self, route_capture):
         """Return an ``on_cleared`` callback for V2 prefix-cache resets, or None when unneeded."""
         v2_scheduler = self._inner_v2_scheduler()
-        clear_records = (v2_scheduler.clear_demote_prompt_records
-                         if v2_scheduler is not None and
-                         (v2_scheduler._ctx_prompt_records is not None
-                          or v2_scheduler._ctx_demote_probe) else None)
+        clear_records = (
+            v2_scheduler.clear_demote_prompt_records if v2_scheduler is not None
+            and v2_scheduler._ctx_prompt_records is not None else None)
         if clear_records is None:
             return (route_capture.clear_shared
                     if route_capture is not None else None)
@@ -14754,7 +14743,8 @@ class PyExecutor:
         return _on_cleared
 
     def _context_prefetch_candidates(
-            self, scheduled_requests: ScheduledRequests) -> List[LlmRequest]:
+            self,
+            scheduled_requests: ScheduledRequests) -> Iterator[LlmRequest]:
         """Waiting first context chunks outside this batch: the ones the scheduler picked
         (scheduler_config.context_prefetch_hold), else all of them in arrival order."""
         scheduled = {
@@ -14764,11 +14754,11 @@ class PyExecutor:
         context_init = LlmRequestState.CONTEXT_INIT
         picked = getattr(self.scheduler, "context_prefetch_candidates", None)
         requests = picked if isinstance(picked, list) else self.active_requests
-        return [
-            req for req in requests
-            if req.state == context_init and req.is_first_context_chunk
-            and not req.is_dummy_request and req.py_request_id not in scheduled
-        ]
+        for req in requests:
+            if (req.state == context_init and req.is_first_context_chunk
+                    and not req.is_dummy_request
+                    and req.py_request_id not in scheduled):
+                yield req
 
     def _start_kv_host_helper(self):
         """Start the KV cache manager's host helper for the overlap loop, or None."""
@@ -14782,8 +14772,12 @@ class PyExecutor:
                     and self._defer_generation_only_release)
         # torch.compile forwards never open a prefetch window (may_capture=True),
         # so keep effective prefetch capacity at 0 while preserving deferred releases.
-        prefetch_blocks = (0 if self._uses_torch_compile else
-                           config.context_prefetch_blocks)
+        prefetch_blocks = config.context_prefetch_blocks
+        if prefetch_blocks and self._uses_torch_compile:
+            logger.warning(
+                "torch.compile disables context_prefetch_blocks and context_prefetch_hold"
+            )
+            prefetch_blocks = 0
         if not (releases or prefetch_blocks):
             self._kv_host_helper = None
             return None
@@ -14796,7 +14790,7 @@ class PyExecutor:
             # differs between ranks, so their schedules could diverge.
             logger.warning(
                 "kv_cache_config.deferred_release_thread and "
-                "context_prefetch_blocks are ignored on ranks that schedule "
+                "context_prefetch_blocks and context_prefetch_hold are ignored on ranks that schedule "
                 "in lock step (tensor parallelism without attention DP, "
                 "context parallelism)")
             self._kv_host_helper = None
@@ -15684,8 +15678,19 @@ class PyExecutor:
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
+        scheduler = (self._inner_v2_scheduler()
+                     if request.py_request_termination_requested
+                     and request.is_generation_only_request
+                     and not request.is_dummy_request else None)
+        track_release = (scheduler is not None
+                         and scheduler._gen_init_pause_after_release
+                         and request.py_request_id
+                         in self.kv_cache_manager.kv_cache_map)
         self.sampler.release_request(request)
         self.resource_manager.free_resources(request)
+        if (track_release and scheduler is not None and request.py_request_id
+                not in self.kv_cache_manager.kv_cache_map):
+            scheduler.note_generation_release()
         if disagg_diagnostics.DISAGG_TRANSFER_DIAGNOSTICS_ENABLED:
             with disagg_diagnostics.suppress_diagnostic_errors():
                 if request.is_context_only_request:
@@ -15734,10 +15739,6 @@ class PyExecutor:
             self._free_request_resources(request, for_recompute=True)
         else:
             self._free_request_resources(request)
-            note_release = self._note_generation_release
-            if (note_release is not None and request.is_generation_only_request
-                    and not request.is_dummy_request):
-                note_release()
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)

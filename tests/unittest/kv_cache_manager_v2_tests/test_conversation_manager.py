@@ -250,7 +250,9 @@ def test_drop_extended_turns_text_fast_path_then_media_and_tail_replace(media_ki
         conv2.save_drop_plan(t_req, t_cache)
 
         edited_tokens: list[object] = [1, 2, 3, 4, 5, replacement, b"img-after"]
-        ed_req = _req(12, [1, 2, 3, 4, 5, 99, 999], with_media=True)
+        # Keep the raw IDs identical when an embedding replaces the last text token.
+        raw_tail = 99 if isinstance(replacement, int) else text_tokens[-1]
+        ed_req = _req(12, [*text_tokens[:-1], raw_tail, 999], with_media=True)
         ed_cache = _fake_cache(edited_tokens)
         conv2.prepare_request(ed_req)
         conv2.save_drop_plan(ed_req, ed_cache)

@@ -4163,7 +4163,7 @@
         },
         "context_prefetch_blocks": {
           "default": 0,
-          "description": "Bring the reusable prefix of waiting first context chunks to the GPU tier on a background thread, inside the forward call of a context-only batch, while at most this many prefetched blocks wait for their request's KV cache. Prefetched pages stay droppable at the tail of the GPU eviction queue, so running requests can always reclaim them without blocking. 0 disables it. Requires KV cache manager v2 with block reuse, and the overlap scheduler without pipeline parallelism.",
+          "description": "Bring the reusable prefix of waiting first context chunks to the GPU tier on a background thread, inside the forward call of a context-only batch, while at most this many prefetched blocks wait for their request's KV cache. Prefetched pages stay droppable at the tail of the GPU eviction queue, so running requests can always reclaim them without blocking. 0 disables it. Requires KV cache manager v2 with block reuse, a lower tier and the overlap scheduler without pipeline parallelism. torch.compile and ranks scheduling in lock step disable prefetch and context_prefetch_hold.",
           "maximum": 2147483647,
           "minimum": 0,
           "status": "prototype",
@@ -4239,7 +4239,7 @@
         },
         "disk_io_threads": {
           "default": 0,
-          "description": "Worker threads for asynchronous disk KV cache I/O. The pool is process-wide: the first KV cache manager that sets a nonzero value starts it for the life of the process, and later values, including 0, do not change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV cache manager v2 with a disk cache.",
+          "description": "Worker threads for asynchronous disk KV cache I/O. The pool is process-wide: the first KV cache manager that sets a nonzero value starts it for the life of the process, and later values, including 0, do not change it. Without a pool, each disk transfer is a blocking read/write loop in a CUDA host callback, and CUDA may run host callbacks one at a time, so disk transfers can serialize. Only used by KV cache manager v2 with a disk cache. Workers prioritize required staging copies before reads, then required writes and background copies. Aging promotes overdue writes.",
           "maximum": 256,
           "minimum": 0,
           "status": "prototype",
@@ -4271,7 +4271,7 @@
         },
         "disk_write_behind_mib": {
           "default": 0,
-          "description": "Host memory, in MiB, for write-behind of required host-to-disk KV cache eviction writes (0: off, at most 1048576 MiB). A block's write completes once its bytes are copied there, so the host memory it came from can be reused without waiting for the disk; a disk I/O thread writes the file afterwards, and reads of the block are served from that memory until then. Writes that do not fit, and background write-through copies, bypass staging and write directly. Requires `disk_io_threads` > 0 and an explicit `host_cache_size` (0 disables the host tier). Process-wide, like the disk I/O pool: the first nonzero value sets it for the life of the process. Only used by KV cache manager v2 with a disk cache.",
+          "description": "Host memory, in MiB, for write-behind of required host-to-disk KV cache eviction writes (0: off, at most 1048576 MiB). A block's write completes once its bytes are copied there, so the host memory it came from can be reused without waiting for the disk; a disk I/O thread writes the file afterwards, and reads of the block are served from that memory until then. Writes that do not fit, and background write-through copies, bypass staging and write directly. Workers stage required writes ahead of reads, then flush at required-write priority. Requires `disk_io_threads` > 0 and an explicit `host_cache_size` (0 disables the host tier). Process-wide, like the disk I/O pool: the first nonzero value sets it for the life of the process. Only used by KV cache manager v2 with a disk cache.",
           "maximum": 1048576,
           "minimum": 0,
           "status": "prototype",
@@ -8731,14 +8731,14 @@
         },
         "context_demote_no_walk": {
           "default": false,
-          "description": "With long-prefill demotion probing on (disaggregated context servers without attention DP, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill, KV cache manager V2): a waiting request whose conversation's earlier prompt (kept by the scheduler for requests it scheduled, up to the depth their prefill left reusable) proves it short is classified without the probe's radix walk over its whole prompt. A record that leaves the request long, or no record, falls back to the probe; when the recorded blocks are no longer cached the request is not demoted. Needs the FCFS context order and ranks that schedule independently (not TP without attention DP, CP, or PP). Changes the context order only.",
+          "description": "Skip the demotion probe when a previous conversation prompt proves the remaining prefill short. V2 checks the remainder at preparation. Requires FCFS, chunked prefill, TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0 and independently scheduled disaggregated context ranks without attention DP. Only dense full attention with zero reuse backoff is eligible. Sliding windows, recurrent snapshots, sparse offload, shared draft blocks and draft lookahead use live probes.",
           "status": "prototype",
           "title": "Context Demote No Walk",
           "type": "boolean"
         },
         "context_prefetch_hold": {
           "default": false,
-          "description": "With kv_cache_config.context_prefetch_blocks > 0, long-prefill demotion (TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0, chunked prefill) and the FCFS context order (KV cache manager V2): a first context chunk goes behind the demoted long prefills of the scheduling pass that first sees it, once, so that when the token budget is taken it waits one pass and the host helper prefetches its reusable prefix to GPU (as droppable pages) under the next forward instead of restoring it inline on the executor thread. The scheduler also picks what the helper prefetches: the waiting first chunks the next pass is expected to admit, not every waiting one in arrival order. Set it on context servers. Changes the context order by at most one pass; outputs are unchanged.",
+          "description": "On context servers, let a new first chunk yield once to demoted prefills while the helper prefetches its prefix. Requires effective context_prefetch_blocks > 0, V2, FCFS, chunked prefill and TLLM_V2_CTX_DEMOTE_UNCACHED_TOKENS > 0. With prefix waiting, the scheduler selects candidates without reordering arrivals for prefetch. torch.compile disables prefetch and the hold.",
           "status": "prototype",
           "title": "Context Prefetch Hold",
           "type": "boolean"
@@ -8791,7 +8791,7 @@
         },
         "gen_init_pause_after_release": {
           "default": false,
-          "description": "On a disaggregated generation server with the KV cache manager V2 scheduler and independently scheduled ranks (no PP, CP, or TP without attention DP): a scheduling pass right after this rank released a finished generation request admits no generation-init request (each admission allocates the request's KV cache). With max_gen_init_admissions_per_pass=1, a step then makes at most one KV allocation or release of a whole request, which every attention-DP rank waits for. Consecutive releases can delay one handoff repeatedly; the option does not cap releases per step. Outputs are unchanged.",
+          "description": "On a disaggregated generation server, skip new generation admissions for one pass after terminal cleanup detaches a primary KV cache. Requires V2 and independently scheduled ranks (no PP, CP, or TP without attention DP). Consecutive releases can delay a handoff repeatedly. The admission limit does not cap releases.",
           "status": "prototype",
           "title": "Gen Init Pause After Release",
           "type": "boolean"

@@ -864,21 +864,6 @@ class MultimodalScheduler(RequestScheduler):
     def context_prefetch_candidates(self) -> Optional[RequestList]:
         return getattr(self.scheduler, "context_prefetch_candidates", None)
 
-    def note_generation_release(self) -> None:
-        note = getattr(self.scheduler, "note_generation_release", None)
-        if note is not None:
-            note()
-
-    def record_completed_prefills(self, context_requests: RequestList) -> None:
-        record = getattr(self.scheduler, "record_completed_prefills", None)
-        if record is not None:
-            record(context_requests)
-
-    def clear_demote_prompt_records(self) -> None:
-        clear = getattr(self.scheduler, "clear_demote_prompt_records", None)
-        if clear is not None:
-            clear()
-
     def _new_encoder_step(self) -> _MultimodalEncoderStep:
         return _MultimodalEncoderStep(
             self.max_batch_size, self.max_num_tokens, self.bytes_per_encoder_embedding

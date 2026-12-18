@@ -904,12 +904,18 @@ void StorageManager::destroy()
     mRemoteClients.clear();
     releaseAllRetainedCopies(/*level=*/std::nullopt);
     _releaseHostDropResources();
+    bool closedDisk = false;
     for (auto& lvl : mLevels)
     {
         TLLM_CHECK_DEBUG(lvl.storage);
+        closedDisk = closedDisk || lvl.cacheTier == CacheTier::DISK;
         lvl.storage->destroy();
     }
     mLevels.clear();
+    if (closedDisk)
+    {
+        trimDiskWriteBehindBuffers();
+    }
     mGpuPhysMemAllocator.reset();
 
     mIndexStagingManager.reset();
