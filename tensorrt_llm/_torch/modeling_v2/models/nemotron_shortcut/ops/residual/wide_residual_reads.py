@@ -11,6 +11,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.dense.act_quant import NONE
+from ...kernels.dense.rms_norm import rms_norm_expr
 from ...kernels.dense.wide_residual import launch_wide_residual_reads, supports_wide_residual_reads
 
 
@@ -25,13 +26,12 @@ def _wide_residual_ref(
     if pending is not None:
         update, write, retain = pending
         if isinstance(update, (tuple, list)):
-            update = update[0] + update[1]
+            update = update[0] if len(update) == 1 else update[0] + update[1]
         cur = torch.addcmul(cur * retain[:, None], update.float()[:, None], write[:, None])
     outs = []
     for factors, weight in reads:
         mixed = torch.matmul(factors, cur).to(weight.dtype)
-        inv = torch.rsqrt(mixed.float().square().mean(dim=-1, keepdim=True) + eps)
-        outs.append((mixed.float() * inv).to(weight.dtype) * weight)
+        outs.append(rms_norm_expr(mixed, weight, eps))
     out_streams = cur if (pending is None or keep) else None
     return out_streams, outs
 
@@ -54,6 +54,18 @@ class WideResidualReads(OpWrapper):
                 broadcast=True,
                 write_parts=0,
                 num_reads=1,
+                keep=True,
+            ),
+        ),
+        Cell(
+            why="short broadcast batch with pending write allocates fresh streams",
+            spec=dict(
+                tokens=4,
+                streams=3,
+                hidden=512,
+                broadcast=True,
+                write_parts=1,
+                num_reads=2,
                 keep=True,
             ),
         ),
@@ -129,7 +141,7 @@ class WideResidualReads(OpWrapper):
         eps: float,
         keep: bool = True,
     ) -> None:
-        assert supports_wide_residual_reads(streams, pending, reads), (
+        assert supports_wide_residual_reads(streams, pending, reads, keep=keep), (
             f"unsupported wide_residual_reads inputs: streams={tuple(streams.shape)} "
             f"{streams.dtype}, num_reads={len(reads)}"
         )

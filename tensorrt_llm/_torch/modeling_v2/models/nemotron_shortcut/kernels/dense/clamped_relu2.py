@@ -203,6 +203,30 @@ def _compile(cols: int, has_scale: bool, clamp: float, quant: int = NONE):
     )
 
 
+def clamped_relu2_expr(x: torch.Tensor, clamp: float) -> torch.Tensor:
+    """Compute ATen soft-clamped squared ReLU with the family BF16 rounding point."""
+    return (clamp * torch.tanh(x.float() / clamp)).to(torch.bfloat16).relu().square()
+
+
+def _flatten_rows_stride(shape: tuple[int, ...], stride: tuple[int, ...]) -> Optional[int]:
+    """Return row stride for a zero-copy 2-D view ``(-1, shape[-1])``, or None if a copy is needed."""
+    cols = shape[-1]
+    if math.prod(shape[:-1]) == 0:
+        return cols
+    if len(shape) == 2:
+        return stride[0]
+    non_one = [(size, st) for size, st in zip(shape[:-1], stride[:-1]) if size > 1]
+    if not non_one:
+        return cols
+    row_stride = non_one[-1][1]
+    expected = non_one[-1][0] * row_stride
+    for size, st in reversed(non_one[:-1]):
+        if st != expected:
+            return None
+        expected *= size
+    return row_stride
+
+
 _EXACT_CLAMPS = {}
 
 
@@ -213,7 +237,7 @@ def is_exact_clamp(clamp: float, device: torch.device) -> bool:
             return False
         codes = torch.arange(1 << 16, dtype=torch.int32, device=device).to(torch.int16)
         values = codes.view(torch.bfloat16).view(256, 256)
-        want = (clamp * torch.tanh(values.float() / clamp)).to(torch.bfloat16).relu().square()
+        want = clamped_relu2_expr(values, clamp)
         got = torch.empty_like(values)
         _compile(values.shape[1], False, clamp)(values, got, None, None, None, None)
         same = (got.view(torch.int16) == want.view(torch.int16)) | (got.isnan() & want.isnan())
@@ -228,19 +252,20 @@ def supports_clamped_relu2(
     quant: int = NONE,
     q_scale: Optional[torch.Tensor] = None,
 ) -> bool:
-    """Return True when ``ClampedRelu2Kernel`` supports these arguments."""
+    """Return True when ``ClampedRelu2Kernel`` supports these arguments without copying ``x``."""
     if not (
         x.is_cuda
         and x.dtype == torch.bfloat16
         and x.ndim >= 2
+        and x.shape[-1] > 0
         and x.shape[-1] % _VEC == 0
         and x.stride(-1) == 1
         and math.isfinite(clamp)
         and clamp > 0
     ):
         return False
-    rows = x.reshape(-1, x.shape[-1])
-    if rows.stride(-1) != 1 or rows.stride(0) % _VEC or rows.data_ptr() % 16:
+    row_stride = _flatten_rows_stride(tuple(x.shape), tuple(x.stride()))
+    if row_stride is None or row_stride < 0 or row_stride % _VEC != 0 or x.data_ptr() % 16 != 0:
         return False
     if row_scale is not None:
         if not (
@@ -276,21 +301,23 @@ def launch_clamped_relu2(
         return None
     if not is_exact_clamp(float(clamp), x.device):
         return None
-    rows = x.reshape(-1, x.shape[-1])
     cols = x.shape[-1]
-    scale = row_scale.reshape(-1).contiguous() if row_scale is not None else None
+    num_rows = math.prod(x.shape[:-1])
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
     q_data, q_sf = None, None
     if quant == FP8:
-        q_data = act_quant.alloc_fp8(rows.shape[0], cols, x.device)
+        q_data = act_quant.alloc_fp8(num_rows, cols, x.device)
     elif quant == NVFP4:
-        q_data, q_sf = act_quant.alloc_nvfp4(rows.shape[0], cols, x.device)
-    if rows.shape[0]:
+        q_data, q_sf = act_quant.alloc_nvfp4(num_rows, cols, x.device)
+    if num_rows:
+        row_stride = _flatten_rows_stride(tuple(x.shape), tuple(x.stride()))
+        rows = torch.as_strided(x, (num_rows, cols), (row_stride, 1), x.storage_offset())
+        scale = row_scale.reshape(-1).contiguous() if row_scale is not None else None
         q_args = (None, None, None)
         if quant == FP8:
             q_args = (q_scale.reshape(1), q_data.view(torch.int32), None)
         elif quant == NVFP4:
             q_args = (q_scale.reshape(1), q_data.view(torch.int32), q_sf.view(torch.int8))
         kernel = _compile(cols, scale is not None, float(clamp), quant)
-        kernel(rows, out.view(-1, cols), scale, *q_args)
+        kernel(rows, out.view(num_rows, cols), scale, *q_args)
     return out, q_data, q_sf

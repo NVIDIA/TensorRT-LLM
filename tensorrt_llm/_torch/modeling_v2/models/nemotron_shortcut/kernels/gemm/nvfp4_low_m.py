@@ -16,18 +16,18 @@ send their partial sums of those rows into its shared memory (``st.async`` count
 barrier), and it adds the cluster's partials in rank order; ``alpha`` multiplies the sum and one
 rounding to BF16 follows.
 
-Warps: 0 streams the CTA's weight tiles and scales by TMA before ``griddepcontrol.wait`` (tiles past
-the shared-memory ring are prefetched into L2 and copied as stages free up); 1 allocates tensor
-memory and issues the MMAs; 2-7 read the projection's two scalars, zero the activation stages,
-then after the dependency wait load the BF16 rows, quantize each 16-value block and store the E2M1
-codes in the 128-byte swizzle the MMA reads and the E4M3 scales in the 128x4 scale atom; 4-7 then
-drain the accumulator and store the output. Only ``x`` is read after the wait: the weights, their
-scales, the activation scale and ``alpha`` must not be written by the kernel launched just before.
+Warp 0 streams weight tiles and scales by TMA before ``griddepcontrol.wait`` and prefetches later
+tiles into L2. Warp 1 allocates tensor memory and issues the MMA instructions. Warps 2-7 load the
+projection scalars, zero activation stages, wait on ``griddepcontrol``, quantize BF16 rows, and
+store swizzled E2M1 codes and E4M3 scales. Warps 4-7 then drain the accumulator and store the
+output. Only ``x`` is read after the wait; weights, weight scales, activation scale, and ``alpha``
+must not change in the prior kernel.
 """
 
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
 
 import cuda.bindings.driver as cuda
 import cutlass
@@ -43,7 +43,7 @@ from cutlass.cutlass_dsl import T, dsl_user_op
 from tensorrt_llm._torch.cute_dsl_utils import gmem_ptr
 from tensorrt_llm._torch.kernels.blackwell.ptx_helpers import s2t_copy
 
-from ..dense.act_quant import padded_scale_cols
+from ..dense.act_quant import padded_rows, padded_scale_cols, sf_offset
 from ..dense.ptx_math import ENABLE_PDL
 
 TILE_M = 128  # weight rows per CTA (the MMA's M)
@@ -408,7 +408,7 @@ class Nvfp4LowMKernel:
         y_addr: Int64,
         scale_addr: Int64,
         alpha_addr: Int64,
-        dq_addr: Int64,
+        x_sf_or_dq_addr: Int64,
         ds_addr: Int64,
         table_addr: Int64,
         rows: Int32,
@@ -465,7 +465,7 @@ class Nvfp4LowMKernel:
             y_addr,
             scale_addr,
             alpha_addr,
-            dq_addr,
+            x_sf_or_dq_addr,
             ds_addr,
             table_addr,
             rows,
@@ -498,7 +498,7 @@ class Nvfp4LowMKernel:
         y_addr: Int64,
         scale_addr: Int64,
         alpha_addr: Int64,
-        dq_addr: Int64,
+        x_sf_or_dq_addr: Int64,
         ds_addr: Int64,
         table_addr: Int64,
         rows: Int32,
@@ -630,7 +630,7 @@ class Nvfp4LowMKernel:
                     t0,
                     n_local,
                     x_addr,
-                    dq_addr,
+                    x_sf_or_dq_addr,
                     rows,
                 )
             else:
@@ -645,7 +645,7 @@ class Nvfp4LowMKernel:
                     n_local,
                     x_addr,
                     sf_scale,
-                    dq_addr,
+                    x_sf_or_dq_addr,
                     ds_addr,
                     rows,
                     x_stride,
@@ -897,14 +897,7 @@ class Nvfp4LowMKernel:
                         + chunk * 16
                         + (jb % 2) * 8
                     )
-                    sf_dst = (
-                        sfb_base
-                        + s * SF_STAGE_BYTES
-                        + (jb // 4) * 512
-                        + (m % 32) * 16
-                        + (m // 32) * 4
-                        + (jb % 4)
-                    )
+                    sf_dst = sfb_base + s * SF_STAGE_BYTES + sf_offset(m, jb, BLOCKS)
                     if k0 < self.k:
                         lo, hi, sf = _quantize_block(
                             vals[r, 0],
@@ -1156,7 +1149,7 @@ def _deepest(tile_n, local, ksplit=2):
     )
 
 
-def supported(n_pad, k, rows):
+def supported(n_pad: int, k: int, rows: int) -> bool:
     """Return True when shape ``(n_pad, k, rows)`` fits the low-M kernel constraints."""
     if n_pad % TILE_M or k % 64 or not 1 <= rows <= TILE_NS[-1]:
         return False
@@ -1166,8 +1159,8 @@ def supported(n_pad, k, rows):
     return _fits(tile_n, _local_tiles(k, widest), 1, widest)
 
 
-def default_tactic(n_pad, k, rows):
-    """Select default ``(tile_n, ksplit, stages)`` tactic before autotuning."""
+def default_tactic(n_pad: int, k: int, rows: int, max_ctas: int = 0) -> tuple[int, int, int]:
+    """Select default ``(tile_n, ksplit, stages)`` tactic respecting ``max_ctas`` for K-split."""
     tile_n = next(t for t in TILE_NS if t >= rows)
     m_tiles = n_pad // TILE_M
     k_tiles = -(-k // TILE_K)
@@ -1177,9 +1170,11 @@ def default_tactic(n_pad, k, rows):
     for ksplit in KSPLITS:
         if ksplit > k_tiles:
             continue
+        ctas = m_tiles * ksplit
+        if max_ctas > 0 and ksplit > 1 and ctas > max_ctas:
+            continue
         local = _local_tiles(k, ksplit)
         stages = min(_deepest(tile_n, local, ksplit), DEFAULT_STAGES)
-        ctas = m_tiles * ksplit
         if stages == 0 or ctas > _ctas_per_sm(tile_n, local, stages, ksplit) * _num_sms():
             continue
         key = (stages == local, ctas)
@@ -1191,25 +1186,30 @@ def default_tactic(n_pad, k, rows):
         for ksplit in KSPLITS:
             if ksplit > k_tiles:
                 continue
+            ctas = m_tiles * ksplit
+            if max_ctas > 0 and ksplit > 1 and ctas > max_ctas:
+                continue
             local = _local_tiles(k, ksplit)
             for stages in dict.fromkeys(min(s, local) for s in rings):
                 if not _fits(tile_n, local, stages, ksplit):
                     continue
                 slots = _ctas_per_sm(tile_n, local, stages, ksplit) * _num_sms()
-                waves = -(-(m_tiles * ksplit) // slots)
+                waves = -(-ctas // slots)
                 key = (-waves * (local + 4), stages)
                 if best is None or key > best[0]:
                     best = (key, (tile_n, ksplit, stages))
     return best[1]
 
 
-def candidate_tactics(n_pad, k, rows, max_ctas=0):
+def candidate_tactics(
+    n_pad: int, k: int, rows: int, max_ctas: int = 0
+) -> list[tuple[int, int, int]]:
     """Return AutoTuner candidate tactics ``(tile_n, ksplit, stages)`` for this shape."""
     tile_n = next(t for t in TILE_NS if t >= rows)
     m_tiles = n_pad // TILE_M
     k_tiles = -(-k // TILE_K)
-    out = {}
-    d_t = default_tactic(n_pad, k, rows)
+    out: dict[tuple[int, int, int], None] = {}
+    d_t = default_tactic(n_pad, k, rows, max_ctas=max_ctas)
     if max_ctas <= 0 or m_tiles * d_t[1] <= max_ctas or d_t[1] == 1:
         out[d_t] = None
     for ksplit in KSPLITS:
@@ -1233,42 +1233,120 @@ def candidate_tactics(n_pad, k, rows, max_ctas=0):
 _COMPILED = {}
 
 
-def _key(n_pad, k, tactic, debug, act=False, prequant=False):
+def _key(
+    n_pad: int,
+    k: int,
+    tactic: tuple[int, int, int],
+    debug: bool,
+    act: bool = False,
+    prequant: bool = False,
+):
     return (n_pad, k, *tactic, ENABLE_PDL, debug, act, prequant)
 
 
-_ACT_TABLES = {}
+def validate_act_table(act_table: torch.Tensor | None, device: torch.device) -> None:
+    """Validate an optional 65536-entry BF16 activation LUT on ``device``."""
+    if act_table is not None:
+        assert (
+            act_table.is_cuda
+            and act_table.device == device
+            and act_table.dtype == torch.int16
+            and act_table.shape == (65536,)
+            and act_table.is_contiguous()
+        ), "act_table must be a contiguous CUDA int16[65536] tensor on the input device"
 
 
-def activation_table(fn, name, device):
-    """Build or fetch a 65536-entry BF16 lookup table (int16) for elementwise ``fn``."""
-    key = (name, device)
-    if key not in _ACT_TABLES:
-        bits = torch.arange(1 << 16, dtype=torch.int32, device=device).to(torch.int16)
-        table = fn(bits.view(torch.bfloat16))
-        assert table.dtype == torch.bfloat16 and table.shape == bits.shape
-        _ACT_TABLES[key] = table.contiguous().view(torch.int16)
-    return _ACT_TABLES[key]
+def validate_weight_and_scales(
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    device: torch.device,
+    k: int,
+    *,
+    inverse_input_scale: torch.Tensor | None = None,
+) -> None:
+    """Validate NVFP4 weight, swizzled weight scales, and scalar multipliers on ``device``."""
+    assert (
+        weight.ndim == 2
+        and weight.dtype == torch.uint8
+        and weight.is_cuda
+        and weight.device == device
+        and weight.is_contiguous()
+        and weight.data_ptr() % 32 == 0
+    ), "weight must be a contiguous 32-byte-aligned 2-D CUDA uint8 tensor on the input device"
+    assert weight.shape[1] * 2 == k, "weight K must match input K"
+    min_scale_bytes = padded_rows(weight.shape[0]) * padded_scale_cols(k)
+    assert (
+        weight_scale.is_cuda
+        and weight_scale.device == device
+        and weight_scale.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and weight_scale.is_contiguous()
+        and weight_scale.data_ptr() % 16 == 0
+        and weight_scale.numel() >= min_scale_bytes
+    ), (
+        f"weight_scale must be contiguous 16-byte-aligned CUDA uint8/e4m3 on the input device "
+        f"with at least {min_scale_bytes} bytes"
+    )
+    assert (
+        alpha.is_cuda
+        and alpha.device == device
+        and alpha.dtype == torch.float32
+        and alpha.numel() == 1
+    ), "alpha must be a 1-element CUDA FP32 tensor on the input device"
+    if inverse_input_scale is not None:
+        assert (
+            inverse_input_scale.is_cuda
+            and inverse_input_scale.device == device
+            and inverse_input_scale.dtype == torch.float32
+            and inverse_input_scale.numel() == 1
+        ), "inverse_input_scale must be a 1-element CUDA FP32 tensor on the input device"
+
+
+def build_activation_table(
+    fn: Callable[[torch.Tensor], torch.Tensor],
+    device: torch.device | str,
+) -> torch.Tensor:
+    """Build a contiguous 65536-entry BF16 lookup table (int16) for elementwise ``fn``."""
+    bits = torch.arange(1 << 16, dtype=torch.int32, device=device).to(torch.int16)
+    table = fn(bits.view(torch.bfloat16))
+    if table.dtype != torch.bfloat16 or table.shape != bits.shape:
+        raise ValueError(
+            f"activation fn must preserve shape {tuple(bits.shape)} and dtype bfloat16"
+        )
+    return table.contiguous().view(torch.int16)
 
 
 def nvfp4_low_m(
-    x,
-    weight,
-    weight_scale,
-    inverse_input_scale,
-    alpha,
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    inverse_input_scale: torch.Tensor,
+    alpha: torch.Tensor,
     *,
-    tactic=None,
-    debug=None,
-    act_table=None,
-):
+    tactic: tuple[int, int, int] | None = None,
+    debug: tuple[torch.Tensor, torch.Tensor] | None = None,
+    act_table: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Compute ``bf16(alpha * (fp4_quantize(x) @ weight.T))`` for BF16 ``x`` [M <= 64, K]."""
-    assert x.ndim == 2 and weight.ndim == 2
+    assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16
     rows, k = x.shape
     n_pad = weight.shape[0]
-    assert x.dtype == torch.bfloat16 and x.stride(1) == 1 and x.stride(0) % 8 == 0
-    assert x.data_ptr() % 16 == 0 and weight.shape[1] * 2 == k and supported(n_pad, k, rows)
-    tactic = tuple(tactic) if tactic is not None else default_tactic(n_pad, k, rows)
+    assert x.stride(1) == 1 and x.stride(0) >= 0 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0
+    validate_weight_and_scales(
+        weight,
+        weight_scale,
+        alpha,
+        x.device,
+        k,
+        inverse_input_scale=inverse_input_scale,
+    )
+    validate_act_table(act_table, x.device)
+    assert supported(n_pad, k, rows)
+    tactic = (
+        tuple(tactic)
+        if tactic is not None
+        else default_tactic(n_pad, k, rows, max_ctas=_inline_cta_cap(rows))
+    )
     tile_n, ksplit, stages = tactic
     assert rows <= tile_n
     local = _local_tiles(k, ksplit)
@@ -1315,25 +1393,37 @@ def nvfp4_low_m(
 
 
 def nvfp4_preq_low_m(
-    x_q,
-    x_sf,
-    weight,
-    weight_scale,
-    alpha,
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
     *,
-    tactic=None,
-    act_table=None,
-):
+    tactic: tuple[int, int, int] | None = None,
+    act_table: torch.Tensor | None = None,
+) -> torch.Tensor:
     """Compute ``bf16(alpha * (x_q @ weight.T))`` for pre-quantized NVFP4 ``x_q`` [M <= 64, K/2]."""
-    assert x_q.ndim == 2 and weight.ndim == 2 and x_q.dtype == torch.uint8
+    assert x_q.ndim == 2 and x_q.is_cuda and x_q.dtype == torch.uint8 and x_q.is_contiguous()
     rows = x_q.shape[0]
     k = x_q.shape[1] * 2
     n_pad = weight.shape[0]
-    assert weight.shape[1] == x_q.shape[1] and k % TILE_K == 0
-    assert x_q.is_contiguous() and x_sf.is_contiguous()
-    assert x_sf.numel() >= 128 * padded_scale_cols(k)
-    assert x_q.data_ptr() % 16 == 0 and x_sf.data_ptr() % 16 == 0 and supported(n_pad, k, rows)
-    tactic = tuple(tactic) if tactic is not None else default_tactic(n_pad, k, rows)
+    assert k % TILE_K == 0
+    assert (
+        x_sf.is_cuda
+        and x_sf.device == x_q.device
+        and x_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
+        and x_sf.is_contiguous()
+        and x_sf.numel() >= 128 * padded_scale_cols(k)
+    )
+    assert x_q.data_ptr() % 16 == 0 and x_sf.data_ptr() % 16 == 0
+    validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
+    validate_act_table(act_table, x_q.device)
+    assert supported(n_pad, k, rows)
+    tactic = (
+        tuple(tactic)
+        if tactic is not None
+        else default_tactic(n_pad, k, rows, max_ctas=_preq_cta_cap(rows))
+    )
     tile_n, ksplit, stages = tactic
     assert rows <= tile_n
     local = _local_tiles(k, ksplit)
@@ -1385,25 +1475,54 @@ def nvfp4_preq_low_m(
 # Tactic choice by the AutoTuner
 # ------------------------------------------------------------------------------------------------
 
-#: The most rows the inline-quant projections run here; past it prequant or separate GEMM runs.
+#: Maximum rows for inline-quantized low-M NVFP4 projections.
 MAX_ROWS = 32
-#: The most rows the pre-quantized low-M projection runs here (M=33..64 is gated strictly to
-#: non-overlapped large-K dense_dn K>=16384, 1.35-1.38x vs cuBLASLt with zero dual-stream contention).
+#: Maximum rows for pre-quantized low-M NVFP4 projections.
+#: For Nemotron shortcut dual-stream schedules, M=33..64 runs uncapped for non-overlapped large-K
+#: projections (K >= 16384 or allow_high_m=True).
 MAX_PREQ_ROWS = 64
-#: Cap CTAs for rows > 16 so dual-stream MoE kernels on moe_stream are never starved.
+#: CTA cap for M=17..32 to preserve SM headroom for concurrent MoE kernels on ``moe_stream``.
 _HIGH_M_MAX_CTAS = 112
 _TUNED_OP = "trtllm::shortcut_nvfp4_low_m"
 _TUNED_PREQ_OP = "trtllm::shortcut_nvfp4_preq_low_m"
 _ROW_BUCKETS = (1, 2, 3, 4, 5, 6, 7, 8, 12, 16, 24, 32)
+# Serving routes M <= 16 (NVFP4_IN_GEMM_ROWS) to inline quantization, so prequant omits smaller
+# buckets to avoid extra warmup overhead.
 _PREQ_ROW_BUCKETS = (24, 32, 48, 64)
 
 
-def _row_bucket(rows):
+def _inline_cta_cap(rows: int) -> int:
+    return _HIGH_M_MAX_CTAS if rows > 16 else 0
+
+
+def _preq_cta_cap(rows: int) -> int:
+    # Nemotron shortcut dual-stream policy: M=17..32 caps CTAs for concurrent MoE; M <= 16 and
+    # non-overlapped M=33..64 projections run uncapped.
+    return 0 if (rows > 32 or rows <= 16) else _HIGH_M_MAX_CTAS
+
+
+def _row_bucket(rows: int) -> int:
     return rows if rows <= 8 else next((b for b in _ROW_BUCKETS if b >= rows), -1)
 
 
-def _preq_row_bucket(rows):
+def _preq_row_bucket(rows: int) -> int:
     return next((b for b in _PREQ_ROW_BUCKETS if b >= rows), -1)
+
+
+def _direct_cublaslt_nvfp4_gemm(
+    act_fp4: torch.Tensor,
+    weight: torch.Tensor,
+    act_sf: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    output_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Run rank-local cuBLASLt NVFP4 GEMM directly without nested collective AutoTuner dispatch."""
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import CublasLtFP4GemmRunner
+
+    return CublasLtFP4GemmRunner(0, output_dtype)(
+        [act_fp4, weight, act_sf, weight_scale, alpha.reshape(1)], tactic=-1
+    )
 
 
 @functools.lru_cache(maxsize=None)
@@ -1421,8 +1540,10 @@ def _tuning():
 
         def get_valid_tactics(self, inputs, profile, **kwargs):
             x, weight = inputs[0], inputs[1]
-            cap = _HIGH_M_MAX_CTAS if x.shape[0] > 16 else 0
-            return candidate_tactics(weight.shape[0], x.shape[1], x.shape[0], max_ctas=cap)
+            rows = x.shape[0]
+            return candidate_tactics(
+                weight.shape[0], x.shape[1], rows, max_ctas=_inline_cta_cap(rows)
+            )
 
         def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
             x, weight, weight_scale, inverse_input_scale, alpha = inputs
@@ -1435,22 +1556,21 @@ def _tuning():
                 tactic=None if tactic == -1 else tactic,
             )
 
-    class SeparateFp4Runner(TunableRunner):
+    class SeparateCublasLtRunner(TunableRunner):
         def unique_id(self):
-            return ("shortcut_nvfp4_separate",)
+            return ("shortcut_nvfp4_separate_cublaslt",)
 
         def get_valid_tactics(self, inputs, profile, **kwargs):
             return [0]
 
         def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
             from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import (
                 fp4_quantize,
             )
 
             x, weight, weight_scale, inverse_input_scale, alpha = inputs
-            packed, scales = fp4_quantize(x, inverse_input_scale, 16)
-            return nvfp4_gemm(packed, weight, scales, weight_scale, alpha, x.dtype)
+            packed, scales = fp4_quantize(x, inverse_input_scale.reshape(1), 16)
+            return _direct_cublaslt_nvfp4_gemm(packed, weight, scales, weight_scale, alpha, x.dtype)
 
     config = TuningConfig(
         dynamic_tensor_specs=(
@@ -1464,19 +1584,35 @@ def _tuning():
         # Time the kernels as the decode CUDA graphs replay them, the weights cold in L2.
         use_cold_l2_cache=True,
         use_cuda_graph=True,
-        # Each rank holds its own weight shard and tunes it alone.
-        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+        # Keep winner selection consistent across TP ranks so fallback dispatch never diverges.
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
     )
-    return Nvfp4LowMRunner(), SeparateFp4Runner(), config
+    return Nvfp4LowMRunner(), SeparateCublasLtRunner(), config
 
 
-def tuned_nvfp4_low_m(x, weight, weight_scale, inverse_input_scale, alpha, act_table=None):
-    """Run :func:`nvfp4_low_m` with the AutoTuner's chosen tactic, or return ``None`` if unsupported."""
+def tuned_nvfp4_low_m(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    inverse_input_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    act_table: torch.Tensor | None = None,
+) -> torch.Tensor | None:
+    """Run :func:`nvfp4_low_m` with AutoTuner selection, or return ``None`` on fallback."""
     from tensorrt_llm._torch.autotuner import AutoTuner
 
     rows, k = x.shape
     n_pad = weight.shape[0]
     act = act_table is not None
+    validate_weight_and_scales(
+        weight,
+        weight_scale,
+        alpha,
+        x.device,
+        k,
+        inverse_input_scale=inverse_input_scale,
+    )
+    validate_act_table(act_table, x.device)
     if rows > MAX_ROWS or not supported(n_pad, k, rows):
         return None
     capturing = torch.cuda.is_current_stream_capturing()
@@ -1487,7 +1623,11 @@ def tuned_nvfp4_low_m(x, weight, weight_scale, inverse_input_scale, alpha, act_t
     )
     if runner is sep_runner:
         return None
-    tactic = default_tactic(n_pad, k, rows) if tactic == -1 else tuple(tactic)
+    tactic = (
+        default_tactic(n_pad, k, rows, max_ctas=_inline_cta_cap(rows))
+        if tactic == -1
+        else tuple(tactic)
+    )
     if capturing and _key(n_pad, k, tactic, False, act) not in _COMPILED:
         return None
     return nvfp4_low_m(
@@ -1511,9 +1651,7 @@ def _preq_tuning():
         def get_valid_tactics(self, inputs, profile, **kwargs):
             x_q, _, weight = inputs[0], inputs[1], inputs[2]
             rows, k = x_q.shape[0], x_q.shape[1] * 2
-            # Non-overlapped large-K dense_dn (K>=16384) gets full ksplit; M=17..32 caps CTAs for dual-stream.
-            cap = 0 if (rows > 32 or rows <= 16) else _HIGH_M_MAX_CTAS
-            return candidate_tactics(weight.shape[0], k, rows, max_ctas=cap)
+            return candidate_tactics(weight.shape[0], k, rows, max_ctas=_preq_cta_cap(rows))
 
         def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
             x_q, x_sf, weight, weight_scale, alpha = inputs
@@ -1526,20 +1664,18 @@ def _preq_tuning():
                 tactic=None if tactic == -1 else tactic,
             )
 
-    class CublasPreQRunner(TunableRunner):
+    class CublasLtPreQRunner(TunableRunner):
         def unique_id(self):
-            return ("shortcut_nvfp4_preq_cublas",)
+            return ("shortcut_nvfp4_preq_cublaslt",)
 
         def get_valid_tactics(self, inputs, profile, **kwargs):
             return [0]
 
         def forward(self, inputs, *, tactic=-1, do_preparation=False, **kwargs):
-            from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
-
             x_q, x_sf, weight, weight_scale, alpha = inputs
             k = x_q.shape[1] * 2
-            sf_need = 128 * (-(-(k // SF_VEC) // 4) * 4)
-            return nvfp4_gemm(
+            sf_need = 128 * padded_scale_cols(k)
+            return _direct_cublaslt_nvfp4_gemm(
                 x_q, weight, x_sf.reshape(-1)[:sf_need], weight_scale, alpha, torch.bfloat16
             )
 
@@ -1554,21 +1690,30 @@ def _preq_tuning():
         ),
         use_cold_l2_cache=True,
         use_cuda_graph=True,
-        distributed_tuning_strategy=DistributedTuningStrategy.INDEPENDENT,
+        distributed_tuning_strategy=DistributedTuningStrategy.PARALLEL,
     )
-    return Nvfp4PreQRunner(), CublasPreQRunner(), config
+    return Nvfp4PreQRunner(), CublasLtPreQRunner(), config
 
 
 def tuned_nvfp4_preq_low_m(
-    x_q, x_sf, weight, weight_scale, alpha, act_table=None, *, allow_high_m: bool = False
-):
-    """Run :func:`nvfp4_preq_low_m` with AutoTuner vs ``nvfp4_gemm`` for M <= 64, or return ``None``."""
+    x_q: torch.Tensor,
+    x_sf: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    alpha: torch.Tensor,
+    act_table: torch.Tensor | None = None,
+    *,
+    allow_high_m: bool = False,
+) -> torch.Tensor | None:
+    """Run :func:`nvfp4_preq_low_m` with AutoTuner selection for M <= 64, or return ``None``."""
     from tensorrt_llm._torch.autotuner import AutoTuner
 
     rows = x_q.shape[0]
     k = x_q.shape[1] * 2
     n_pad = weight.shape[0]
     act = act_table is not None
+    validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
+    validate_act_table(act_table, x_q.device)
     if (
         rows > MAX_PREQ_ROWS
         or (rows > 32 and not allow_high_m and k < 16384)
@@ -1586,7 +1731,11 @@ def tuned_nvfp4_preq_low_m(
     )
     if runner is cublas_runner:
         return None
-    tactic = default_tactic(n_pad, k, rows) if tactic == -1 else tuple(tactic)
+    tactic = (
+        default_tactic(n_pad, k, rows, max_ctas=_preq_cta_cap(rows))
+        if tactic == -1
+        else tuple(tactic)
+    )
     if capturing and _key(n_pad, k, tactic, False, act, True) not in _COMPILED:
         return None
     return nvfp4_preq_low_m(

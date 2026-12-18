@@ -11,7 +11,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.dense.act_quant import NONE
-from ...kernels.dense.rms_norm import launch_row_rms_norm, supports_row_rms_norm
+from ...kernels.dense.rms_norm import launch_row_rms_norm, rms_norm_expr, supports_row_rms_norm
 
 
 def _rms_norm_ref(
@@ -27,8 +27,7 @@ def _rms_norm_ref(
         row = row + addends[0]
     elif len(addends) == 2:
         row = row + (addends[0] + addends[1])
-    inv = torch.rsqrt(row.float().square().mean(dim=-1, keepdim=True) + eps)
-    normed = (row.float() * inv).to(torch.bfloat16) * weight
+    normed = rms_norm_expr(row, weight, eps)
     if out is not None:
         out.copy_(normed)
         normed = out

@@ -44,16 +44,19 @@ def _fp8_merged_ref(
             torch.empty((0, split_out), dtype=x.dtype, device=x.device),
             torch.empty((0, weight.shape[0] - split_out), dtype=x.dtype, device=x.device),
         )
+    scale_a = input_scale.float().reshape(())
     if x_fp8 is None:
-        x_q, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(x, input_scale)
+        fp8_max = float(torch.finfo(torch.float8_e4m3fn).max)
+        x_q = (x.float() / scale_a).clamp(-fp8_max, fp8_max).to(torch.float8_e4m3fn)
     else:
         x_q = x_fp8
-    x_f = x_q.float() * input_scale.float()
+    x_f = x_q.float() * scale_a
+    ws = weight_scales.reshape(-1).float()
     parts = []
     offset = 0
     with true_fp32_matmul():
         for i, sr in enumerate(segment_rows):
-            w_f = weight[offset : offset + sr].float() * weight_scales[i].float()
+            w_f = weight[offset : offset + sr].float() * ws[i]
             parts.append((x_f @ w_f.t()).to(x.dtype))
             offset += sr
     full = torch.cat(parts, dim=-1)
@@ -61,7 +64,15 @@ def _fp8_merged_ref(
 
 
 class Fp8MergedGemm(OpWrapper):
-    """Run concatenated FP8 projections with per-segment weight scales and split at ``split_out``."""
+    """Run concatenated FP8 projections with per-segment weight scales and split at ``split_out``.
+
+    Returns ``None`` when the caller should fall back to separate projections:
+    - ``rows > CUBLAS_RESCALE_MAX_ROWS``
+    - ``rows > MAX_ROWS`` with ``x_fp8 is None`` (medium-M cuBLAS path requires pre-quantized FP8)
+    - ``x`` requires grad with autograd enabled, ``torch.compiler.is_compiling()``, or ``x`` is
+      not contiguous BF16
+    - the required low-M CuTe DSL kernel is not yet compiled during CUDA graph capture
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
@@ -72,6 +83,10 @@ class Fp8MergedGemm(OpWrapper):
         Cell(
             why="decode batch M=8 through low-M warp-MMA merged FP8 kernel",
             spec=dict(rows=8, k=512, segment_rows=(256, 128, 128), split_out=384, preq=False),
+        ),
+        Cell(
+            why="decode batch M=24 spanning the second low-M row tile",
+            spec=dict(rows=24, k=512, segment_rows=(256, 128, 128), split_out=384, preq=False),
         ),
         Cell(
             why="medium batch M=64 through single-GEMM cuBLAS + fused segment rescale-split",
@@ -136,27 +151,54 @@ class Fp8MergedGemm(OpWrapper):
         segment_rows: tuple[int, ...],
         x_fp8: Optional[torch.Tensor] = None,
     ) -> None:
-        assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_contiguous(), (
-            "x must be a contiguous 2-D BF16 tensor"
+        assert x.ndim == 2 and x.is_cuda and x.dtype == torch.bfloat16 and x.is_contiguous(), (
+            "x must be a contiguous 2-D CUDA BF16 tensor"
         )
         assert not x.requires_grad, "x must not require gradients for inference FP8 merged GEMM"
-        assert weight.ndim == 2 and weight.dtype == torch.float8_e4m3fn, (
-            "weight must be a 2-D FP8 E4M3 tensor"
-        )
+        assert (
+            weight.ndim == 2
+            and weight.is_cuda
+            and weight.device == x.device
+            and weight.dtype == torch.float8_e4m3fn
+            and weight.is_contiguous()
+        ), "weight must be a contiguous 2-D CUDA FP8 E4M3 tensor on the input device"
         assert weight.shape[1] == x.shape[1], "weight K must match x.shape[1]"
         assert sum(segment_rows) == weight.shape[0], "segment_rows must sum to weight.shape[0]"
         assert 0 < split_out < weight.shape[0], "split_out must lie inside (0, weight.shape[0])"
-        assert weight_scales.numel() == len(segment_rows), (
-            "weight_scales length must match segment_rows"
-        )
-        assert input_scale.numel() == 1 and ws0.numel() == 1, "input_scale and ws0 must be scalars"
-        assert scales_rel.shape == (weight.shape[0],), (
-            "scales_rel length must match weight.shape[0]"
-        )
+        assert (
+            weight_scales.is_cuda
+            and weight_scales.device == x.device
+            and weight_scales.dtype == torch.float32
+            and weight_scales.is_contiguous()
+            and weight_scales.numel() == len(segment_rows)
+        ), "weight_scales must be contiguous CUDA FP32 on the input device matching segment_rows"
+        assert (
+            input_scale.is_cuda
+            and input_scale.device == x.device
+            and input_scale.dtype == torch.float32
+            and input_scale.numel() == 1
+        ), "input_scale must be a 1-element CUDA FP32 tensor on the input device"
+        assert (
+            ws0.is_cuda
+            and ws0.device == x.device
+            and ws0.dtype == torch.float32
+            and ws0.numel() == 1
+        ), "ws0 must be a 1-element CUDA FP32 tensor on the input device"
+        assert (
+            scales_rel.is_cuda
+            and scales_rel.device == x.device
+            and scales_rel.dtype == torch.float32
+            and scales_rel.is_contiguous()
+            and scales_rel.shape == (weight.shape[0],)
+        ), "scales_rel must be contiguous CUDA FP32[weight.shape[0]] on the input device"
         if x_fp8 is not None:
-            assert x_fp8.shape == x.shape and x_fp8.dtype == torch.float8_e4m3fn, (
-                "x_fp8 must match x shape with FP8 E4M3 dtype"
-            )
+            assert (
+                x_fp8.is_cuda
+                and x_fp8.device == x.device
+                and x_fp8.shape == x.shape
+                and x_fp8.dtype == torch.float8_e4m3fn
+                and x_fp8.is_contiguous()
+            ), "x_fp8 must be a contiguous CUDA FP8 E4M3 tensor matching x shape and device"
 
 
 fp8_merged_gemm = Fp8MergedGemm()

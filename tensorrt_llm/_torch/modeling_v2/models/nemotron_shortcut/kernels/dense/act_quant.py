@@ -13,6 +13,8 @@ in registers and can write quantized outputs explicitly for the downstream proje
   the 128x4-swizzled layout with zeros in padding rows.
 """
 
+from typing import Optional
+
 import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int8, Int16, Int32
@@ -219,3 +221,32 @@ def alloc_nvfp4(rows: int, k: int, device: torch.device) -> tuple[torch.Tensor, 
     data = torch.empty((rows, k // 2), dtype=torch.uint8, device=device)
     scales = torch.empty(padded_rows(rows) * padded_scale_cols(k), dtype=torch.uint8, device=device)
     return data, scales
+
+
+def _byte_span(t: torch.Tensor) -> Optional[tuple[int, int]]:
+    """Return the inclusive-exclusive byte range ``[start, end)`` of ``t``, or None if empty."""
+    if t.numel() == 0:
+        return None
+    elem = t.element_size()
+    base = t.data_ptr()
+    low = 0
+    high = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size > 1:
+            span = (size - 1) * stride * elem
+            if span < 0:
+                low += span
+            else:
+                high += span
+    return base + low, base + high + elem
+
+
+def tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when two tensors on the same device share any byte range."""
+    if a.device != b.device:
+        return False
+    span_a = _byte_span(a)
+    span_b = _byte_span(b)
+    if span_a is None or span_b is None:
+        return False
+    return span_a[0] < span_b[1] and span_b[0] < span_a[1]

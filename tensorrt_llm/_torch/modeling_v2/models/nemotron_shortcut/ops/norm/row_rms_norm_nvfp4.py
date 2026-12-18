@@ -17,7 +17,11 @@ from .row_rms_norm import _rms_norm_ref
 
 
 class RowRmsNormNvfp4(OpWrapper):
-    """Apply BF16 RMSNorm and also return NVFP4 packed codes and swizzled E4M3 scales."""
+    """Apply BF16 RMSNorm and also return NVFP4 packed codes and swizzled E4M3 scales.
+
+    ``nvfp4_scale`` is the NVFP4 global encoding scale: each 16-element block scale multiplies
+    its block maximum by ``nvfp4_scale / 6`` (``block_scale = e4m3(nvfp4_scale * amax / 6)``).
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
@@ -36,7 +40,7 @@ class RowRmsNormNvfp4(OpWrapper):
         x: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-        q_scale: torch.Tensor,
+        nvfp4_scale: torch.Tensor,
         addends: tuple[torch.Tensor, ...] = (),
         out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -48,7 +52,7 @@ class RowRmsNormNvfp4(OpWrapper):
             keep_sum=False,
             out=out,
             quant=NVFP4,
-            q_scale=q_scale,
+            q_scale=nvfp4_scale,
         )
         return normed, q_data, q_sf
 
@@ -57,13 +61,13 @@ class RowRmsNormNvfp4(OpWrapper):
         x: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-        q_scale: torch.Tensor,
+        nvfp4_scale: torch.Tensor,
         addends: tuple[torch.Tensor, ...] = (),
         out: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Compute BF16 RMSNorm and matching NVFP4 quantization."""
         normed = _rms_norm_ref(x, weight, eps, addends=addends, keep_sum=False, out=out)
-        q_data, q_sf = fp4_quantize(normed, q_scale, 16)
+        q_data, q_sf = fp4_quantize(normed, nvfp4_scale, 16)
         return normed, q_data, q_sf
 
     def is_valid(
@@ -71,15 +75,15 @@ class RowRmsNormNvfp4(OpWrapper):
         x: torch.Tensor,
         weight: torch.Tensor,
         eps: float,
-        q_scale: torch.Tensor,
+        nvfp4_scale: torch.Tensor,
         addends: tuple[torch.Tensor, ...] = (),
         out: Optional[torch.Tensor] = None,
     ) -> None:
         assert supports_row_rms_norm(
-            x, weight, addends=addends, out=out, quant=NVFP4, q_scale=q_scale
+            x, weight, addends=addends, out=out, quant=NVFP4, q_scale=nvfp4_scale
         ), (
             f"unsupported row_rms_norm_nvfp4 inputs: x={tuple(x.shape)} {x.dtype}, "
-            f"q_scale={tuple(q_scale.shape)} {q_scale.dtype}"
+            f"nvfp4_scale={tuple(nvfp4_scale.shape)} {nvfp4_scale.dtype}"
         )
         assert eps >= 0.0, "eps must be non-negative"
 

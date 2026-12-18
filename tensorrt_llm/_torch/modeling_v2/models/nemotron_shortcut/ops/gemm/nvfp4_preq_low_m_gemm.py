@@ -18,6 +18,8 @@ from ...kernels.gemm.nvfp4_low_m import (
     nvfp4_preq_low_m,
     supported,
     tuned_nvfp4_preq_low_m,
+    validate_act_table,
+    validate_weight_and_scales,
 )
 from .nvfp4_low_m_gemm import _apply_table
 
@@ -29,7 +31,15 @@ __all__ = [
 
 
 class Nvfp4PreqLowMGemm(OpWrapper):
-    """Project pre-quantized NVFP4 activations ``(x_q, x_sf)`` through an NVFP4 weight."""
+    """Project pre-quantized NVFP4 activations ``(x_q, x_sf)`` through an NVFP4 weight.
+
+    When ``tactic is None``, returns ``None`` if the caller should fall back to cuBLASLt NVFP4
+    GEMM:
+    - ``rows > MAX_PREQ_ROWS``, or ``rows > 32`` with ``not allow_high_m`` and ``k < 16384``
+    - ``k % TILE_K != 0``, non-contiguous or unaligned ``x_q``/``x_sf``, or unsupported shape
+    - the AutoTuner selected the cuBLASLt fallback runner for this shape bucket
+    - the tuned kernel is not yet compiled during CUDA graph capture
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
@@ -40,6 +50,10 @@ class Nvfp4PreqLowMGemm(OpWrapper):
         Cell(
             why="medium batch M=48 (tile_n=64) with ksplit=4 and activation LUT",
             spec=dict(rows=48, n=256, k=2048, with_act=True, tactic=(64, 4, 2)),
+        ),
+        Cell(
+            why="medium batch M=48 automatic tuned dispatch with allow_high_m=True",
+            spec=dict(rows=48, n=256, k=2048, with_act=False, allow_high_m=True, tactic=None),
         ),
     )
 
@@ -89,7 +103,7 @@ class Nvfp4PreqLowMGemm(OpWrapper):
         act = nvfp4_gemm._dequantize(x_q, x_sf)
         mat = nvfp4_gemm._dequantize(weight, weight_scale)
         with true_fp32_matmul():
-            out = ((act @ mat.T) * alpha.float()).to(torch.bfloat16)
+            out = ((act @ mat.T) * alpha.float().reshape(())).to(torch.bfloat16)
         return _apply_table(out, act_table)
 
     def is_valid(
@@ -109,22 +123,20 @@ class Nvfp4PreqLowMGemm(OpWrapper):
         k = x_q.shape[1] * 2
         assert k % TILE_K == 0, f"K={k} must be a multiple of {TILE_K}"
         assert (
-            weight.ndim == 2 and weight.dtype == torch.uint8 and weight.shape[1] == x_q.shape[1]
-        ), "weight must be a 2-D uint8 tensor matching x_q K"
-        assert x_sf.is_contiguous() and x_sf.numel() >= 128 * padded_scale_cols(k), (
-            "x_sf must be contiguous with at least 128 padded scale rows"
+            x_sf.is_cuda
+            and x_sf.device == x_q.device
+            and x_sf.dtype in (torch.uint8, torch.float8_e4m3fn)
+            and x_sf.is_contiguous()
+            and x_sf.numel() >= 128 * padded_scale_cols(k)
+        ), (
+            "x_sf must be contiguous CUDA uint8/e4m3 on x_q device with at least 128 padded scale rows"
         )
         assert (x_q.data_ptr() | x_sf.data_ptr()) % 16 == 0, "x_q and x_sf must be 16-byte aligned"
+        validate_weight_and_scales(weight, weight_scale, alpha, x_q.device, k)
+        validate_act_table(act_table, x_q.device)
         assert supported(weight.shape[0], k, x_q.shape[0]), (
             f"unsupported NVFP4 prequant low-M shape {(weight.shape[0], k, x_q.shape[0])}"
         )
-        assert alpha.dtype == torch.float32 and alpha.numel() == 1, (
-            "alpha must be a 1-element FP32 tensor"
-        )
-        if act_table is not None:
-            assert act_table.dtype == torch.int16 and act_table.shape == (65536,), (
-                "act_table must be int16[65536]"
-            )
 
 
 nvfp4_preq_low_m_gemm = Nvfp4PreqLowMGemm()

@@ -8,6 +8,7 @@ order for the same row count (``aten_reduce``) and rounds at the same points.
 """
 
 import functools
+from collections.abc import Sequence
 from typing import Optional
 
 import cutlass
@@ -187,12 +188,17 @@ class RowRmsNormKernel:
         normalize_into(result, values, inv, w_vecs, j, weight)
         cute.autovec_copy(result, o_vecs[(None, j)])
 
-    def _output_reloaded(self, result, x_vecs, a_vecs, inv, w_vecs, o_vecs, j):
-        """``_output`` for rows too long to keep: the row's vector is loaded again."""
-        raw, adds = self._row_fragments()
-        self._load_row(x_vecs, a_vecs, j, raw, adds)
-        values = self._row_values(raw, adds)
-        self._output(result, values.load(), inv, w_vecs, o_vecs, j, None)
+    def _output_reloaded(self, result, x_vecs, a_vecs, s_vecs, inv, w_vecs, o_vecs, j):
+        """Reload one row vector when the row exceeds the register-keep limit."""
+        if cutlass.const_expr(self.keep_sum):
+            summed_frag = cute.make_rmem_tensor((VECTOR,), BFloat16)
+            cute.autovec_copy(s_vecs[(None, j)], summed_frag)
+            values = summed_frag.load().to(Float32)
+        else:
+            raw, adds = self._row_fragments()
+            self._load_row(x_vecs, a_vecs, j, raw, adds)
+            values = self._row_values(raw, adds).load()
+        self._output(result, values, inv, w_vecs, o_vecs, j, None)
 
     def _quantize(self, qc, result):
         """Codes of the lane's output vector; every lane of the warp takes part."""
@@ -238,12 +244,12 @@ class RowRmsNormKernel:
                     wfrag = cute.make_rmem_tensor((VECTOR,), BFloat16)
                     cute.autovec_copy(w_vecs[(None, lane + wi * self.block)], wfrag)
                     weights[wi] = wfrag
-        qc = None
-        if cutlass.const_expr(self.quant != NONE):
-            qc = QuantConstants(self.quant, q_scale)
         if cutlass.const_expr(ENABLE_PDL):
             cute.arch.griddepcontrol_wait()
             cute.arch.griddepcontrol_launch_dependents()
+        qc = None
+        if cutlass.const_expr(self.quant != NONE):
+            qc = QuantConstants(self.quant, q_scale)
         rows = x.shape[0]
         row = cta * self.rows_per_cta + sub
         # A padding row of the last CTA reads the final row and stores nothing.
@@ -295,13 +301,17 @@ class RowRmsNormKernel:
                             result, kept[out_it].load(), inv, w_vecs, o_vecs, jo, weights[out_it]
                         )
                     else:
-                        self._output_reloaded(result, x_vecs, a_vecs, inv, w_vecs, o_vecs, jo)
+                        self._output_reloaded(
+                            result, x_vecs, a_vecs, s_vecs, inv, w_vecs, o_vecs, jo
+                        )
                 else:
                     if jo < self.vectors:
                         if cutlass.const_expr(self.keep):
                             self._output(result, kept[out_it].load(), inv, w_vecs, o_vecs, jo, None)
                         else:
-                            self._output_reloaded(result, x_vecs, a_vecs, inv, w_vecs, o_vecs, jo)
+                            self._output_reloaded(
+                                result, x_vecs, a_vecs, s_vecs, inv, w_vecs, o_vecs, jo
+                            )
                 if cutlass.const_expr(self.quant != NONE):
                     code, byte = self._quantize(qc, result)
                     if cutlass.const_expr(full) or jo < self.vectors:
@@ -378,11 +388,18 @@ def _compile(
     )
 
 
-def _rows_ok(t: torch.Tensor, shape, dtype: torch.dtype, align: int) -> bool:
+def rms_norm_expr(row: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """Compute BF16 RMSNorm preserving the intermediate BF16 rounding point."""
+    inv = torch.rsqrt(row.float().square().mean(dim=-1, keepdim=True) + eps)
+    return (row.float() * inv).to(weight.dtype) * weight
+
+
+def _rows_ok(t: torch.Tensor, shape: tuple[int, int], dtype: torch.dtype, align: int) -> bool:
     return (
         t.dtype == dtype
         and t.shape == shape
         and t.stride(-1) == 1
+        and t.stride(0) >= 0
         and t.stride(0) % VECTOR == 0
         and t.data_ptr() % align == 0
     )
@@ -391,7 +408,7 @@ def _rows_ok(t: torch.Tensor, shape, dtype: torch.dtype, align: int) -> bool:
 def supports_row_rms_norm(
     x: torch.Tensor,
     weight: torch.Tensor,
-    addends=(),
+    addends: Sequence[torch.Tensor] = (),
     out: Optional[torch.Tensor] = None,
     quant: int = NONE,
     q_scale: Optional[torch.Tensor] = None,
@@ -411,21 +428,30 @@ def supports_row_rms_norm(
     ):
         return False
     wide = x.dtype == torch.float32
-    if not _rows_ok(x, x.shape, x.dtype, 16 if wide else 8):
+    shape = (x.shape[0], x.shape[1])
+    if not _rows_ok(x, shape, x.dtype, 16 if wide else 8):
         return False
     others = list(addends) + ([out] if out is not None else [])
-    if not all(t.device == x.device and _rows_ok(t, x.shape, torch.bfloat16, 8) for t in others):
+    if not all(t.device == x.device and _rows_ok(t, shape, torch.bfloat16, 8) for t in others):
         return False
     if quant != NONE:
         if not (
             x.shape[1] % 64 == 0
-            and (out is None or out.is_contiguous())
+            and (out is None or (out.is_contiguous() and out.data_ptr() % 16 == 0))
             and q_scale is not None
             and q_scale.is_cuda
             and q_scale.device == x.device
             and q_scale.dtype == torch.float32
             and q_scale.numel() == 1
         ):
+            return False
+    if out is not None:
+        if x.shape[0] > 1 and out.stride(0) < x.shape[1]:
+            return False
+        live = [x, weight, *addends]
+        if quant != NONE and q_scale is not None:
+            live.append(q_scale)
+        if any(act_quant.tensors_overlap(out, src) for src in live):
             return False
     return True
 
@@ -434,7 +460,7 @@ def launch_row_rms_norm(
     x: torch.Tensor,
     weight: torch.Tensor,
     eps: float,
-    addends=(),
+    addends: Sequence[torch.Tensor] = (),
     keep_sum: bool = False,
     out: Optional[torch.Tensor] = None,
     quant: int = NONE,

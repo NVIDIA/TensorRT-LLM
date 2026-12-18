@@ -12,7 +12,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 from ...kernels.dense.act_quant import NONE
-from ...kernels.dense.clamped_relu2 import launch_clamped_relu2
+from ...kernels.dense.clamped_relu2 import clamped_relu2_expr, launch_clamped_relu2
 
 
 def _clamped_relu2_ref(
@@ -20,7 +20,7 @@ def _clamped_relu2_ref(
     clamp: float,
     row_scale: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    y = (clamp * torch.tanh(x.float() / clamp)).to(torch.bfloat16).relu().square()
+    y = clamped_relu2_expr(x, clamp)
     if row_scale is not None:
         y = (y.float() * row_scale.unsqueeze(-1)).to(torch.bfloat16)
     return y

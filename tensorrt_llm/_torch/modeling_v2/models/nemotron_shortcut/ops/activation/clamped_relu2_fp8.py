@@ -14,7 +14,11 @@ from .clamped_relu2 import _clamped_relu2_ref
 
 
 class ClampedRelu2Fp8(OpWrapper):
-    """Apply soft-clamped squared ReLU and also return static per-tensor FP8 E4M3 codes."""
+    """Apply soft-clamped squared ReLU and also return static per-tensor FP8 E4M3 codes.
+
+    ``fp8_scale`` is the static FP8 dequantization scale: outputs are divided by ``fp8_scale``
+    before E4M3 rounding (``code = e4m3(y / fp8_scale)``).
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
@@ -32,35 +36,35 @@ class ClampedRelu2Fp8(OpWrapper):
         self,
         x: torch.Tensor,
         clamp: float,
-        q_scale: torch.Tensor,
+        fp8_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        res = launch_clamped_relu2(x, clamp, quant=FP8, q_scale=q_scale)
+        res = launch_clamped_relu2(x, clamp, quant=FP8, q_scale=fp8_scale)
         if res is not None:
             return res[0], res[1]
         y = _clamped_relu2_ref(x, clamp)
-        packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(y, q_scale)
+        packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(y, fp8_scale)
         return y, packed
 
     def reference(
         self,
         x: torch.Tensor,
         clamp: float,
-        q_scale: torch.Tensor,
+        fp8_scale: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute reference soft-clamped squared ReLU and static FP8 E4M3 quantization."""
         y = _clamped_relu2_ref(x, clamp)
-        packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(y, q_scale)
+        packed, _ = torch.ops.tensorrt_llm.static_quantize_e4m3_per_tensor(y, fp8_scale)
         return y, packed
 
     def is_valid(
         self,
         x: torch.Tensor,
         clamp: float,
-        q_scale: torch.Tensor,
+        fp8_scale: torch.Tensor,
     ) -> None:
-        assert supports_clamped_relu2(x, clamp, quant=FP8, q_scale=q_scale), (
+        assert supports_clamped_relu2(x, clamp, quant=FP8, q_scale=fp8_scale), (
             f"unsupported clamped_relu2_fp8 inputs: x={tuple(x.shape)} {x.dtype}, "
-            f"clamp={clamp}, q_scale={tuple(q_scale.shape)} {q_scale.dtype}"
+            f"clamp={clamp}, fp8_scale={tuple(fp8_scale.shape)} {fp8_scale.dtype}"
         )
 
 

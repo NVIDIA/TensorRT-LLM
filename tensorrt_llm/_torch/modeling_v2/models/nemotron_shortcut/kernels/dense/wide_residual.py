@@ -17,6 +17,7 @@ long prefill batches one.
 """
 
 import functools
+from collections.abc import Sequence
 from typing import Optional
 
 import cutlass
@@ -402,6 +403,8 @@ class WideResidualKernel:
         cute.arch.sync_threads()
         # Slots below ``run`` now hold ATen's last-warp values t = rank * run + u.
         if cutlass.const_expr(self.split > 1):
+            cute.arch.cluster_arrive()
+            cute.arch.cluster_wait()
             if tid < 32:
                 peer = tid // self.run
                 own = tid % self.run
@@ -560,7 +563,7 @@ def _compile(
     )
 
 
-def _vector_ok(t: torch.Tensor, dtype: torch.dtype, size: int, device) -> bool:
+def _vector_ok(t: torch.Tensor, dtype: torch.dtype, size: int, device: torch.device) -> bool:
     return (
         t.dtype == dtype
         and t.shape == (size,)
@@ -575,19 +578,21 @@ def _rows_ok(t: torch.Tensor, dtype: torch.dtype, rows: int, width: int, align: 
         t.dtype == dtype
         and t.shape == (rows, width)
         and t.stride(1) == 1
+        and t.stride(0) >= 0
         and t.stride(0) % VECTOR == 0
         and t.data_ptr() % align == 0
     )
 
 
 def supports_wide_residual_reads(
-    streams,
-    pending,
-    reads,
-    q_kinds=(NONE, NONE),
-    q_scales=(None, None),
+    streams: torch.Tensor,
+    pending: Optional[tuple],
+    reads: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    q_kinds: Sequence[int] = (NONE, NONE),
+    q_scales: Sequence[Optional[torch.Tensor]] = (None, None),
+    keep: bool = True,
 ) -> bool:
-    """Return True when ``WideResidualKernel`` supports these inputs."""
+    """Return True when ``WideResidualKernel`` supports these inputs without copying ``streams``."""
     if not streams.is_cuda or streams.dtype != torch.float32 or streams.ndim != 3:
         return False
     tokens, n, hidden = streams.shape
@@ -598,9 +603,12 @@ def supports_wide_residual_reads(
         return False
     device = streams.device
     broadcast = n > 1 and streams.stride(1) == 0
-    source = streams[:, 0] if broadcast else streams.reshape(tokens, n * hidden)
-    if source.data_ptr() != streams.data_ptr() or not _rows_ok(
-        source, torch.float32, tokens, source.shape[1], 16
+    if not (
+        streams.stride(2) == 1
+        and streams.stride(0) >= 0
+        and streams.stride(0) % VECTOR == 0
+        and streams.data_ptr() % 16 == 0
+        and (broadcast or n == 1 or streams.stride(1) == hidden)
     ):
         return False
     for factors, weight in reads:
@@ -609,6 +617,7 @@ def supports_wide_residual_reads(
             and _vector_ok(weight, torch.bfloat16, hidden, device)
         ):
             return False
+    live_inputs: list[torch.Tensor] = [t for pair in reads for t in pair]
     if pending is not None:
         update, gains, keeps = pending
         updates = tuple(update) if isinstance(update, (tuple, list)) else (update,)
@@ -622,6 +631,7 @@ def supports_wide_residual_reads(
             and _vector_ok(keeps, torch.float32, n, device)
         ):
             return False
+        live_inputs.extend((*updates, gains, keeps))
     for r in range(len(reads)):
         kind = q_kinds[r] if r < len(q_kinds) else NONE
         scale = q_scales[r] if r < len(q_scales) else None
@@ -635,33 +645,52 @@ def supports_wide_residual_reads(
                 and scale.numel() == 1
             ):
                 return False
+            live_inputs.append(scale)
+    if pending is not None and keep and not broadcast:
+        if tokens > 1 and streams.stride(0) < n * hidden:
+            return False
+        if any(act_quant.tensors_overlap(streams, src) for src in live_inputs):
+            return False
     return True
 
 
 def launch_wide_residual_reads(
-    streams,
-    pending,
-    reads,
-    eps,
-    keep=True,
-    q_kinds=(NONE, NONE),
-    q_scales=(None, None),
-):
-    """Run ``WideResidualKernel`` and return ``(new_streams, outs, q_datas, q_sfs)``.
+    streams: torch.Tensor,
+    pending: Optional[tuple],
+    reads: Sequence[tuple[torch.Tensor, torch.Tensor]],
+    eps: float,
+    keep: bool = True,
+    q_kinds: Sequence[int] = (NONE, NONE),
+    q_scales: Sequence[Optional[torch.Tensor]] = (None, None),
+) -> Optional[
+    tuple[
+        Optional[torch.Tensor],
+        list[torch.Tensor],
+        list[Optional[torch.Tensor]],
+        list[Optional[torch.Tensor]],
+    ]
+]:
+    """Run ``WideResidualKernel`` and return ``(new_streams, outs, q_datas, q_sfs)``, or None.
 
-    Warning: when ``pending is not None``, ``keep=True``, and ``streams`` is not broadcast
+    When ``pending is not None``, ``keep=True``, and ``streams`` is not broadcast
     (``streams.stride(1) != 0``), this kernel overwrites ``streams`` in place to avoid
     per-layer stream allocations.
     """
     if not supports_wide_residual_reads(
-        streams, pending, reads, q_kinds=q_kinds, q_scales=q_scales
+        streams, pending, reads, q_kinds=q_kinds, q_scales=q_scales, keep=keep
     ):
         return None
     tokens, n, hidden = streams.shape
     block = vectorized_row_block(tokens, hidden)
     device = streams.device
     broadcast = n > 1 and streams.stride(1) == 0
-    source = streams[:, 0] if broadcast else streams.reshape(tokens, n * hidden)
+    source = (
+        streams[:, 0]
+        if (broadcast or n == 1)
+        else torch.as_strided(
+            streams, (tokens, n * hidden), (streams.stride(0), 1), streams.storage_offset()
+        )
+    )
     write = (None, None, None, None)
     parts = 1
     if pending is not None:
@@ -730,7 +759,10 @@ def launch_wide_residual_reads(
         mean_factor(tokens, hidden),
         eps,
     )
-    out_streams = (
-        streams if pending is None else (new_streams.view(tokens, n, hidden) if store else None)
-    )
+    if pending is None or (store and not broadcast):
+        out_streams = streams
+    elif store:
+        out_streams = new_streams.view(tokens, n, hidden)
+    else:
+        out_streams = None
     return out_streams, outs, q_datas, q_sfs

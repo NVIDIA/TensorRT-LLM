@@ -19,8 +19,10 @@ from .wide_residual_reads import _wide_residual_ref
 class WideResidualReadsNvfp4Fp8(OpWrapper):
     """Apply an optional pending stream write and fuse two reads: NVFP4 read 0 and FP8 read 1.
 
-    Note: when ``pending is not None``, ``keep=True``, and ``streams`` is not broadcast,
-    the kernel overwrites ``streams`` in place.
+    ``nvfp4_scale`` is the NVFP4 global encoding scale (multiplies each block ``amax / 6``).
+    ``fp8_scale`` is the static FP8 dequantization scale (divides read 1 before E4M3 rounding).
+    When ``pending is not None``, ``keep=True``, and ``streams`` is not broadcast, the kernel
+    overwrites ``streams`` in place.
     """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
@@ -105,6 +107,7 @@ class WideResidualReadsNvfp4Fp8(OpWrapper):
             reads,
             q_kinds=(NVFP4, FP8),
             q_scales=(nvfp4_scale, fp8_scale),
+            keep=keep,
         ), "unsupported wide_residual_reads_nvfp4_fp8 inputs"
         assert eps >= 0.0, "eps must be non-negative"
 

@@ -13,17 +13,19 @@ from tensorrt_llm._torch.modeling_v2.catalog.gemm.nvfp4_gemm import nvfp4_gemm
 
 from ...kernels.gemm.nvfp4_low_m import (
     MAX_ROWS,
-    activation_table,
+    build_activation_table,
     nvfp4_low_m,
     supported,
     tuned_nvfp4_low_m,
+    validate_act_table,
+    validate_weight_and_scales,
 )
 from .block_scaled import nvfp4_roundtrip
 
 __all__ = [
     "MAX_ROWS",
     "Nvfp4LowMGemm",
-    "activation_table",
+    "build_activation_table",
     "nvfp4_low_m_gemm",
 ]
 
@@ -36,13 +38,24 @@ def _apply_table(out: torch.Tensor, act_table: Optional[torch.Tensor]) -> torch.
 
 
 class Nvfp4LowMGemm(OpWrapper):
-    """Project BF16 rows through an NVFP4 weight with inline quantization and optional BF16 LUT."""
+    """Project BF16 rows through an NVFP4 weight with inline quantization and optional BF16 LUT.
+
+    When ``tactic is None``, returns ``None`` if the caller should fall back to separate
+    quantization + cuBLASLt GEMM:
+    - ``rows > MAX_ROWS`` or ``not supported(n_pad, k, rows)``
+    - the AutoTuner selected the cuBLASLt fallback runner for this shape bucket
+    - the tuned kernel is not yet compiled during CUDA graph capture
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
     CELLS: tuple[Cell, ...] = (
         Cell(
             why="single decode token M=1 with K=512 (no K-split)",
             spec=dict(rows=1, n=256, k=512, with_act=False, tactic=None),
+        ),
+        Cell(
+            why="decode batch M=4 with partial K tile (K=320, K % 256 != 0)",
+            spec=dict(rows=4, n=256, k=320, with_act=False, tactic=(8, 1, 2)),
         ),
         Cell(
             why="decode batch M=8 with K=1024 and fused activation LUT",
@@ -97,7 +110,7 @@ class Nvfp4LowMGemm(OpWrapper):
         act = nvfp4_roundtrip(x, inverse_input_scale)
         mat = nvfp4_gemm._dequantize(weight, weight_scale)
         with true_fp32_matmul():
-            out = ((act @ mat.T) * alpha.float()).to(torch.bfloat16)
+            out = ((act @ mat.T) * alpha.float().reshape(())).to(torch.bfloat16)
         return _apply_table(out, act_table)
 
     def is_valid(
@@ -113,26 +126,24 @@ class Nvfp4LowMGemm(OpWrapper):
         assert x.ndim == 2 and x.dtype == torch.bfloat16 and x.is_cuda, (
             "x must be a 2-D CUDA BF16 tensor"
         )
-        assert x.stride(1) == 1 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0, (
-            "x must have unit inner stride, stride(0) % 8 == 0, and 16-byte alignment"
+        assert (
+            x.stride(1) == 1
+            and x.stride(0) >= 0
+            and x.stride(0) % 8 == 0
+            and x.data_ptr() % 16 == 0
+        ), "x must have unit inner stride, non-negative stride(0) % 8 == 0, and 16-byte alignment"
+        validate_weight_and_scales(
+            weight,
+            weight_scale,
+            alpha,
+            x.device,
+            x.shape[1],
+            inverse_input_scale=inverse_input_scale,
         )
-        assert weight.ndim == 2 and weight.dtype == torch.uint8, (
-            "weight must be a 2-D uint8 packed NVFP4 tensor"
-        )
-        assert weight.shape[1] * 2 == x.shape[1], "weight K must match x.shape[1]"
+        validate_act_table(act_table, x.device)
         assert supported(weight.shape[0], x.shape[1], x.shape[0]), (
             f"unsupported NVFP4 low-M shape {(weight.shape[0], x.shape[1], x.shape[0])}"
         )
-        assert inverse_input_scale.dtype == torch.float32 and inverse_input_scale.numel() == 1, (
-            "inverse_input_scale must be a 1-element FP32 tensor"
-        )
-        assert alpha.dtype == torch.float32 and alpha.numel() == 1, (
-            "alpha must be a 1-element FP32 tensor"
-        )
-        if act_table is not None:
-            assert act_table.dtype == torch.int16 and act_table.shape == (65536,), (
-                "act_table must be int16[65536]"
-            )
 
 
 nvfp4_low_m_gemm = Nvfp4LowMGemm()
