@@ -20,7 +20,7 @@ from tensorrt_llm.logger import logger
 
 from ..base_worker import BaseWorker
 from ..request import GenerationRequest
-from ..utils import ErrorResponse, RequestError, ResponseWrapper
+from ..utils import EngineDeadError, ErrorResponse, RequestError, ResponseWrapper
 
 _State = Literal["queued", "submitting", "in_flight", "retiring", "terminal"]
 
@@ -471,7 +471,7 @@ class DirectWorkerAdapter:
             return False
         try:
             self._worker.submit(request)
-        except RequestError as exc:
+        except (RequestError, EngineDeadError) as exc:
             _release_request_handles(request)
             self._finish(entry, str(exc))
             return False

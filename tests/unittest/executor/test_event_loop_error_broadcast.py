@@ -20,7 +20,7 @@ from collections.abc import Callable
 import pytest
 
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
-from tensorrt_llm.executor.utils import ErrorResponse, RequestError
+from tensorrt_llm.executor.utils import EngineDeadError, ErrorResponse
 from tensorrt_llm.executor.worker import GenerationExecutorWorker
 
 pytestmark = pytest.mark.cpu_only
@@ -127,16 +127,17 @@ class _StartThreadWorkerStub:
 class TestStartThreadAfterExit:
     """start_thread must surface an engine crash instead of restarting."""
 
-    def test_surfaces_engine_error_as_request_error(self):
+    def test_surfaces_engine_error_as_engine_dead_error(self):
         original = RuntimeError("kv cache OOM")
         worker = _StartThreadWorkerStub(event_loop_error=original)
         thread = _ThreadStub()
 
-        with pytest.raises(RequestError) as excinfo:
+        with pytest.raises(EngineDeadError) as excinfo:
             GenerationExecutorWorker.start_thread(worker, thread)
 
         # Chained, not re-raised: the caller still sees the real cause.
         assert excinfo.value.__cause__ is original
+        assert excinfo.value.root_cause is original
         assert "kv cache OOM" in str(excinfo.value)
         assert thread.starts == 0
 
@@ -149,7 +150,7 @@ class TestStartThreadAfterExit:
 
         raised = []
         for _ in range(3):
-            with pytest.raises(RequestError) as excinfo:
+            with pytest.raises(EngineDeadError) as excinfo:
                 GenerationExecutorWorker.start_thread(worker, thread)
             raised.append(excinfo.value)
 

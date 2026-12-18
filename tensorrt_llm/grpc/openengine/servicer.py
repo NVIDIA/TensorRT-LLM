@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 import grpc
 
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
+from tensorrt_llm.executor.utils import RequestError
 from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.llmapi.llm import LLM
 from tensorrt_llm.logger import logger
@@ -733,7 +734,7 @@ class OpenEngineInferenceServicer(openengine_pb2_grpc.InferenceServicer):
                 cache_salt=cache_salt,
                 priority=DEFAULT_REQUEST_PRIORITY,
             )
-        except ValueError as error:
+        except (ValueError, RequestError) as error:
             await context.abort(grpc.StatusCode.INVALID_ARGUMENT, str(error))
             return
         # A TypeError here is generate_async's signature drifting under us, not

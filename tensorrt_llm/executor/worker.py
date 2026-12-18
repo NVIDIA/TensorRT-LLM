@@ -46,9 +46,9 @@ from .mpi_session import set_mpi_session_cpp
 from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
-from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
-                    RequestError, RequestRejectedError, WorkerCommIpcAddrs,
-                    _check_collective_rpc_guard)
+from .utils import (EngineDeadError, ErrorResponse, IntraProcessQueue,
+                    PostprocWorkerConfig, RequestError, RequestRejectedError,
+                    WorkerCommIpcAddrs, _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
 
@@ -155,7 +155,7 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 # MPI-collective hang. Wrap, since start() runs on every submit().
                 err = getattr(self.engine, "_event_loop_error", None)
                 if err is not None:
-                    raise RequestError(str(err)) from err
+                    raise EngineDeadError(err) from err
                 return
             thread.start()
 
