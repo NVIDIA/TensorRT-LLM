@@ -111,9 +111,9 @@ Report the measured commit, score and threshold, delivered tests, elapsed time a
    lost (a dropped login, a rebooted host), the spool job it was waiting on goes on: `journal.md`
    names each job where it was queued, so wait for it or cancel it with `spoolctl.py wait|cancel
    <name>`, then run `accept` again in a new directory. A job its session lost or a void
-   measurement is reported as unconfirmed, not submitted again. Keep the original task intact.
-   For local model and dataset directories, acceptance compares file paths, sizes and
-   timestamps, not every byte of the weights. Use immutable inputs throughout the run.
+   measurement is reported as unconfirmed, not submitted again. Each check records the task
+   entries it reads and the content of each file they name outside the checkout; the weights
+   and dataset directories are recorded by path only, so keep them unchanged during a run.
 
 To validate the onboarding workflow itself, start from a checkout without this ModelCore. Time one
 run from the initial request to the first passing core accuracy check and to `delivered`. Record
@@ -280,9 +280,6 @@ confirmation. See `milestones` for the recorded bring-up and correctness commits
 `uncovered_features` lists requested units and variants with **no required check**, not
 checks waiting to pass. It is `null` without the task or compiled contract; without a
 contract `cells.states` is `null` and `cells.holding` is empty. No `coverage.yaml` is needed.
-`cells.best` is `null` on new runs: gate rows do not record which commit held the most
-cells at each progress update. Old `cells.json` best records (including `ref`) remain
-readable; neither the file nor an existing `-best` branch is updated on resume.
 
 ## Code map
 

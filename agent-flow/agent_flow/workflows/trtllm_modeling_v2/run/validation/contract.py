@@ -44,7 +44,7 @@ from ...checks.check_config import (
     resolve_runtime,
 )
 from ...infra.compute.scheduler import MPI_SETTINGS_KEPT
-from ...infra.files import read_json, write_text_atomic
+from ...infra.files import write_text_atomic
 from ...spec import variants as variants_mod
 from ...spec import verification as verification_mod
 from ...spec.task_schema import (
@@ -1410,9 +1410,6 @@ def bringup_holds(contract: Contract, evaluation: Evaluation) -> bool:
 
 # ------------------------------------------------------------------- the cells
 
-#: Read-only record from workspaces that kept per-cell commits and a best ref.
-CELLS_FILENAME = "cells.json"
-
 
 def cell_name(cell: tuple[str, str]) -> str:
     """``core@tp1`` for ``("core", "tp1")``."""
@@ -1443,18 +1440,7 @@ def cell_states(contract: Contract, evaluation: Evaluation) -> dict[str, str]:
     return states
 
 
-def load_cells(workspace: Path) -> dict[str, Any]:
-    """``cells.json``: ``{"cells": {name: {sha, at}}, "best": {sha, cells, ref, at} | None}``."""
-    data = read_json(Path(workspace) / CELLS_FILENAME) or {}
-    recorded, best = data.get("cells"), data.get("best")
-    return {
-        "cells": recorded if isinstance(recorded, dict) else {},
-        "best": best if isinstance(best, dict) and best.get("sha") else None,
-    }
-
-
 __all__ = [
-    "CELLS_FILENAME",
     "CONTRACT_FILENAME",
     "Check",
     "Contract",
@@ -1487,7 +1473,6 @@ __all__ = [
     "evaluate",
     "landing_budget",
     "latest_milestone",
-    "load_cells",
     "load_contract",
     "measured_commit",
     "milestones",

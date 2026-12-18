@@ -80,14 +80,19 @@ def test_accept_never_adopts_old_state(tmp_path: Path) -> None:
     assert not (tmp_path / ownership.NATIVE).exists()
 
 
-def test_a_boot_image_outside_the_checkout_is_an_input(tmp_path, task_file):
+def test_a_boot_image_outside_the_checkout_is_a_check_input(tmp_path, task_file):
     task = native_accept.load_run_task(task_file, tmp_path / "evidence")
     image = tmp_path / "images" / "probe.png"
+    image.parent.mkdir()
+    image.write_bytes(b"one")
     task["accuracy"]["boot"] = {"prompts": [{"prompt": "Describe it.", "images": [str(image)]}]}
-    assert image in native_accept._input_dirs(task, 1)
-    # A relative image is read from the checkout, which the commit already identifies.
-    task["accuracy"]["boot"]["prompts"][0]["images"] = ["tests/input.png"]
-    assert not any(p.name == "input.png" for p in native_accept._input_dirs(task, 1))
+
+    def inputs():
+        return [c.inputs for c in contract.compile_contract(task, 1).required()]
+
+    before = inputs()
+    image.write_bytes(b"two")
+    assert inputs() != before
 
 
 def test_workspace_ownership_is_shared_with_planner(tmp_path: Path) -> None:
@@ -240,11 +245,11 @@ def test_cold_acceptance_requires_gate_and_delivery(local_run, task_file, monkey
         assert contract.latest_milestone(workspace).sha == tree.name
 
 
-@pytest.mark.parametrize("change", ["HEAD", "task", "copy", "base", "snapshot"])
+@pytest.mark.parametrize("change", ["HEAD", "base", "snapshot", "task"])
 def test_changes_during_delivery_block_acceptance(local_run, repo, task_file, monkeypatch, change):
     workspace, tree, _, _ = local_run
 
-    def delivered(workflow, report, *, run):
+    def delivered(context, report, *, run):
         assert run
         if change == "HEAD":
             _git(repo, "commit", "--allow-empty", "-sm", "concurrent integration")
@@ -254,13 +259,16 @@ def test_changes_during_delivery_block_acceptance(local_run, repo, task_file, mo
             (tree / CASES).unlink()
             (tree / CASES).write_text("cases: []\n")
         else:
-            _change_task(task_file if change == "task" else workflow.task_path)
+            # The checks are judged by what each read when it ran, not by the file afterwards.
+            _change_task(task_file)
         return delivery.Check("tests", True, "passed")
 
     monkeypatch.setattr(completion, "tests_check", delivered)
-    assert _accept(task_file, workspace) == 1
-    assert load_state(workspace / STATE_FILENAME).verdict == "delivery-failed"
-    assert not contract.latest_milestone(workspace)
+    blocked = change != "task"
+    assert _accept(task_file, workspace) == int(blocked)
+    verdict = load_state(workspace / STATE_FILENAME).verdict
+    assert verdict == ("delivery-failed" if blocked else "delivered")
+    assert bool(contract.latest_milestone(workspace)) is not blocked
 
 
 def _change_task(path: Path) -> None:
@@ -344,16 +352,6 @@ def test_an_acceptance_measures_once_and_is_never_resumed(two_nodes, task_file, 
     assert not contract.ContractStatus.load(workspace).verdicts
     assert _accept(task_file, workspace) == 2
     queue.assert_called_once()
-
-
-def test_changed_inputs_are_caught_before_any_job(tmp_path, repo, task_file, checkpoint):
-    _integrated(repo, task_file)
-    task = native_accept.load_run_task(task_file, tmp_path / "evidence")
-    world = 1
-    spec = contract.compile_contract(task, world)
-    identity = native_accept._identity(task, spec, world)
-    (checkpoint / "model.safetensors").write_bytes(b"different checkpoint")
-    assert native_accept._identity(task, spec, world) != identity
 
 
 def test_accept_refuses_uncommitted_bytes_even_when_size_and_seconds_match(

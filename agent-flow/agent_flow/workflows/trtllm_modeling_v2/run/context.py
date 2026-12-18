@@ -487,11 +487,6 @@ class VerificationContext:
         if states is not None:
             progress = ", ".join(f"{name}: {status}" for name, status in states.items()) or "none"
         bare = (", ".join(uncovered) or "none") if uncovered is not None else "unknown"
-        history = []
-        best = report["cells"]["best"]
-        if best:
-            ref = f" (branch `{best['ref']}`)" if best.get("ref") else ""
-            history.append(f"- historical best: `{best['sha']}`{ref}")
         self.journal.close(
             summary="\n".join(
                 [
@@ -499,7 +494,6 @@ class VerificationContext:
                     f"- stage reached: `{state.stage}`",
                     f"- cells (latest required checks): {progress}",
                     f"- features with no required check: {bare}",
-                    *history,
                     f"- metrics: `{metrics}`",
                     "",
                     "### Gates",

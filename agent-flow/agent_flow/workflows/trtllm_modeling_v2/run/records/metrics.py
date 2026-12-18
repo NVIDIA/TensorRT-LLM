@@ -202,7 +202,6 @@ def collect(workspace: Path, *, opened: datetime | None = None) -> dict[str, Any
         "cells": {
             "states": states,
             "holding": sorted(name for name, state in (states or {}).items() if state == "holding"),
-            "best": contract_mod.load_cells(workspace)["best"],
         },
         "uncovered_features": uncovered,
         "checks": _checks(status),

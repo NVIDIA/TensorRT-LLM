@@ -69,9 +69,9 @@ def test_preflight_failure_ends_the_run_before_any_agent(tmp_path, task_file, mo
 def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, survey):
     wf = _workflow(tmp_path, event_window_s=0)
     ws = wf.workspace
-    best = {"sha": "feed123", "cells": 1, "ref": "previous-best", "at": 1} if survey else None
-    legacy = json.dumps({"cells": {"retired@tp4": {"sha": "feed123"}}, "best": best})
-    if best:
+    # Files an older run left are neither read nor rewritten.
+    legacy = json.dumps({"cells": {"retired@tp4": {"sha": "feed123"}}, "best": {"sha": "feed123"}})
+    if survey:
         (ws / "cells.json").write_text(legacy)
         (ws / "coverage.yaml").write_text("retired: []\n")
     point_branch = Mock(wraps=wf.ctx.point_branch)
@@ -130,23 +130,18 @@ def test_only_the_planner_dispatches_workers(tmp_path, task_file, monkeypatch, s
     for removed in ("surface.md", "prior_art.md", "tree_map.md"):
         assert not (ws / removed).exists()
     report = json.loads((ws / "metrics.json").read_text())
-    assert report["cells"] == {
-        "states": {"core@tp1": "holding"},
-        "holding": ["core@tp1"],
-        "best": best,
-    }
+    assert report["cells"] == {"states": {"core@tp1": "holding"}, "holding": ["core@tp1"]}
     assert report["uncovered_features"] == []
     assert {call.args[0] for call in point_branch.call_args_list} == {"bringup", "correct"}
     assert report["milestones"]["bringup"]["sha"] == "c0ffee1"
     journal = (ws / "journal.md").read_text()
     assert "cells (latest required checks): core@tp1: holding" in journal
-    if best:
+    assert "historical best" not in journal
+    if survey:
         assert (ws / "cells.json").read_text() == legacy
         assert (ws / "coverage.yaml").read_text() == "retired: []\n"
-        assert "historical best: `feed123` (branch `previous-best`)" in journal
     else:
         assert not (ws / "cells.json").exists() and not (ws / "coverage.yaml").exists()
-        assert "historical best:" not in journal
     assert calls[0][0] == "planner"
     assert sum(role == "surveyor" for role, _ in calls) == int(survey)
     kernels = [text for role, text in calls if role == "kernel_writer"]

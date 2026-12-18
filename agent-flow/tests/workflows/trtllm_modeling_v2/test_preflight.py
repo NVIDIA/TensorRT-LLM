@@ -236,14 +236,13 @@ def test_metrics_distinguish_uncovered_features_from_unproven_cells(tmp_path: Pa
     record("mtp", "boot", "tp1", True)
     record("mtp", "acceptance", "tp1", True, inputs="previous")
     # Without the compiled contract, even a ledger full of passes cannot prove a cell.
-    assert metrics.collect(tmp_path)["cells"] == {"states": None, "holding": [], "best": None}
+    assert metrics.collect(tmp_path)["cells"] == {"states": None, "holding": []}
     c.write_contract(tmp_path, contract)
     report = metrics.collect(tmp_path)
     assert report["uncovered_features"] == ["kv_fp8"]
     assert report["cells"] == {
         "states": {"core@tp4": "holding", "mtp@tp1": "missing"},
         "holding": ["core@tp4"],
-        "best": None,
     }
     record("core", "e2e", "tp4", False)
     assert metrics.collect(tmp_path)["cells"]["states"]["core@tp4"] == "failed"

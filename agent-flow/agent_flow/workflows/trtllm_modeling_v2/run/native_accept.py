@@ -9,16 +9,10 @@ Every acceptance starts in a new evidence directory and measures each required c
 from __future__ import annotations
 
 import argparse
-import hashlib
-import stat
 import sys
 from pathlib import Path
 from typing import Sequence
 
-import yaml
-
-from ..checks import boot, check_config, e2e
-from ..infra.compute.environment import resolve_environment
 from ..infra.files import write_json_atomic
 from ..infra.git import DEFAULT_BASE_REFS, git_checked, resolve_base, resolve_commit
 from ..spec.task_schema import parse_parallel_segment, widest_world_size
@@ -30,84 +24,6 @@ from .startup.preflight import DEFAULT_UNIFIED_WORLD_SIZE
 from .validation import completion, contract
 from .validation.check_runner import CheckRunner
 from .workspace import ownership, snapshots
-
-
-def _input_dirs(task: dict, world: int) -> set[Path]:
-    """Track only the model and corpus inputs, not the entire models mount."""
-    roots = {Path(task["checkpoint_path"])}
-    env = resolve_environment(task, world_size=world)
-    for test in contract.run_tests(task, world):
-        if not test.whole_model:
-            continue
-        members = contract.test_members(task, test, world)
-        if not members:
-            continue
-        spec = check_config.spec_for(task, test.feature, world)
-        root = (test.env or {}).get(e2e.MODELS_ROOT_ENV) or e2e.models_root(spec)
-        benchmarks, paths = e2e.dataset_inputs(spec, test)
-        dataset = (spec.get("accuracy") or {}).get("dataset_path")
-        if benchmarks and dataset:
-            paths.add(dataset)
-        elif root:
-            roots.update(
-                Path(root) / e2e.DATASET_DIRS[b] for b in benchmarks if b in e2e.DATASET_DIRS
-            )
-
-        config = check_config.check_configuration(
-            spec, env, unit=test.feature, features=None, max_tokens=32, member=members[0]
-        )
-        options = check_config.merge_options(config["llm"], test.config or {})
-        draft = options.get("speculative_config") or {}
-        # An image a boot prompt names by an absolute path is outside the checkout's identity.
-        images = [
-            i for item in boot.resolve_boot_spec(spec, test.feature).items for i in item.images
-        ]
-        for path in [
-            *paths,
-            *images,
-            draft.get("speculative_model"),
-            draft.get("speculative_model_dir"),
-        ]:
-            if isinstance(path, str) and path:
-                actual = Path(path.replace(e2e.MODELS_ROOT_PREFIX, str(root)) if root else path)
-                if actual.is_absolute():
-                    roots.add(actual)
-    return roots
-
-
-def _directory_versions(roots: set[Path]) -> list[tuple]:
-    """Version large inputs by resolved file, size and timestamps, not by re-reading weights."""
-    versions = []
-    seen = set()
-    pending = list(roots)
-    while pending:
-        path = pending.pop()
-        try:
-            resolved = path.resolve(strict=True)
-            info = resolved.stat()
-        except (FileNotFoundError, NotADirectoryError):
-            versions.append((str(path), "missing"))
-            continue
-        if path != resolved:
-            versions.append((str(path), str(resolved)))
-        if resolved in seen:
-            continue
-        seen.add(resolved)
-        if stat.S_ISDIR(info.st_mode):
-            pending.extend(
-                p for p in resolved.iterdir() if p.name not in (".cache", "__pycache__", ".git")
-            )
-        elif stat.S_ISREG(info.st_mode):
-            versions.append((str(resolved), info.st_size, info.st_mtime_ns, info.st_ctime_ns))
-    return sorted(versions)
-
-
-def _identity(task: dict, spec: contract.Contract, world: int) -> str:
-    text = yaml.safe_dump([task, spec.as_dict()], sort_keys=True)
-    digest = hashlib.sha256(text.encode())
-    for entry in _directory_versions(_input_dirs(task, world)):
-        digest.update(repr(entry).encode())
-    return digest.hexdigest()
 
 
 def _clean(repo: Path, head: str, *, snapshot: bool = False) -> bool:
@@ -127,7 +43,7 @@ def _check_scope(task: dict, world: int, spec: contract.Contract) -> None:
     if not spec.required():
         raise ValueError("no required checks to measure")
     if any(c.unit == "disagg" or c.runner == RUN_DISAGG for c in spec.required()):
-        raise ValueError("accept does not verify disaggregated serving: use the graph context")
+        raise ValueError("accept does not verify disaggregated serving: use the graph workflow")
     if (task.get("environment") or {}).get("kind", "local") == "local":
         if (
             world != 1
@@ -179,7 +95,7 @@ def _measure(context: VerificationContext, state, checks, head: str, marker: str
     return True
 
 
-def _verify(context: VerificationContext, state: WorkflowState, source: Path) -> bool:
+def _verify(context: VerificationContext, state: WorkflowState) -> bool:
     task = context.task_data
     repo = Path(task["trtllm_repo_path"]).resolve()
     head = state.starting_commit
@@ -193,11 +109,8 @@ def _verify(context: VerificationContext, state: WorkflowState, source: Path) ->
     world = widest_world_size(task, DEFAULT_UNIFIED_WORLD_SIZE)
     spec = contract.compile_contract(task, world)
     _check_scope(task, world, spec)
-    identity = _identity(task, spec, world)
     pin = context.workspace / ownership.NATIVE
     tree = context.workspace / snapshots.SNAPSHOTS_DIRNAME / head
-    if load_run_task(context.task_path, context.workspace) != task:
-        raise ValueError("workspace task inputs changed; use a new directory")
     stale = e2e_tests.stale(repo, head, task, spec)
     if stale:
         raise ValueError(
@@ -210,7 +123,7 @@ def _verify(context: VerificationContext, state: WorkflowState, source: Path) ->
     marker = context.target_marker()
     if not marker or env.world_size != world or context.head() != head:
         raise ValueError("could not establish the requested commit, build and topology")
-    write_json_atomic(pin, {"head": head, "base": base, "marker": marker, "inputs": identity})
+    write_json_atomic(pin, {"head": head, "base": base, "marker": marker})
     bootstrap._write_contract(context, None)
     if not bootstrap._check_processor(context, env, None):
         return False
@@ -233,12 +146,6 @@ def _verify(context: VerificationContext, state: WorkflowState, source: Path) ->
             gaps.append("snapshot changed during acceptance")
         if resolve_base(repo, refs) != base:
             gaps.append("commit audit base changed during acceptance")
-        if any(
-            load_run_task(path, context.workspace) != task for path in {source, context.task_path}
-        ):
-            gaps.append("task changed during acceptance")
-        if _identity(task, contract.compile_contract(task, world), world) != identity:
-            gaps.append("check inputs changed during acceptance")
         # Stronger than graph confirmation: every required check must identify this HEAD.
         if contract.measured_commit(recorded, evaluated, spec.required(), marker) != head:
             gaps.append("required measurements do not identify the accepted commit")
@@ -281,7 +188,7 @@ def accept(task: Path, workspace: Path) -> bool:
         context.task_data = data
         (workspace / ownership.NATIVE).touch(exist_ok=False)
         state = context.new_state(task)
-        return _verify(context, state, task)
+        return _verify(context, state)
 
 
 def main(argv: list[str]) -> int:
