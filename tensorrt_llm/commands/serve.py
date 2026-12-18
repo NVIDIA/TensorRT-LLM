@@ -693,8 +693,8 @@ def _apply_default_checkpoint_page_cache_release(llm_args: dict,
     overrides = llm_args.get("env_overrides")
     if overrides and _RELEASE_CHECKPOINT_PAGE_CACHE_ENV in overrides:
         return
-    effective_value = os.environ.get(_RELEASE_CHECKPOINT_PAGE_CACHE_ENV,
-                                     default_value)
+    env_value = envs.TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE
+    effective_value = default_value if env_value is None else env_value
     llm_args["env_overrides"] = {
         **(overrides or {}),
         _RELEASE_CHECKPOINT_PAGE_CACHE_ENV: effective_value,
@@ -852,11 +852,10 @@ def launch_server(
             if backend == 'pytorch':
                 llm_args = dict(llm_args)
                 llm_args.pop("build_config", None)
-                default_page_cache = ("0" if (os.environ.get(
-                    DisaggLauncherEnvs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT
-                ) == "1" and os.environ.get(
-                    DisaggLauncherEnvs.TLLM_DISAGG_COLOCATED_INSTANCES) == "1")
-                                      else "auto")
+                default_page_cache = ("0" if (
+                    envs.TLLM_DISAGG_RUN_REMOTE_MPI_SESSION_CLIENT == "1"
+                    and envs.TLLM_DISAGG_COLOCATED_INSTANCES == "1") else
+                                      "auto")
                 _apply_default_checkpoint_page_cache_release(
                     llm_args, default_value=default_page_cache)
                 llm = PyTorchLLM(**llm_args)
