@@ -1675,7 +1675,7 @@ class BlackwellFusedMultiHeadAttentionForward:
                         if cutlass.const_expr(cum_seqlen_q is not None):
                             block_offset_o = cum_seqlen_q[batch_coord]
                         mO_ = cute.make_tensor(
-                            mO.iterator + block_offset_o * mO.stride[0],
+                            mO.iterator + Int64(block_offset_o) * Int64(mO.stride[0]),
                             cute.make_layout(
                                 (seqlen_q, mO.shape[1], mO.shape[2]),
                                 stride=mO.stride,

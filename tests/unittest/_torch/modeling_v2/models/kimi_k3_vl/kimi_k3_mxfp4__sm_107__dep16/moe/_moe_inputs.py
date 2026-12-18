@@ -165,6 +165,7 @@ def assert_mxfp8_close(q: torch.Tensor, sf: torch.Tensor, ref: torch.Tensor, wha
     every element within one E4M3 step of the reference value (a block may take the neighbouring scale), and at
     least 98 % of the elements on the reference's own E4M3 grid point."""
     got = dequant_mxfp8(q, sf)
+    assert bool(torch.isfinite(got).all() and torch.isfinite(ref).all()), f"{what}: not finite"
     blocks = ref.abs().view(ref.shape[0], -1, SF_VEC).amax(-1)
     floor = (blocks / 448.0 * 2.0**-6).repeat_interleave(SF_VEC, 1)
     err = (got - ref).abs()

@@ -8,6 +8,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...fgs import SPIN_LIMIT
 from ...kernels.mla.mla_output_gate import mla_output_gate as _mla_output_gate
 from ...kernels.mla.mla_output_gate import supported
 
@@ -42,7 +43,7 @@ class MlaOutputGate(OpWrapper):
         ),
         Cell(
             why="every bf16 gate value through the prefill config",
-            spec=dict(rows=6, fgs=False, values="every_gate"),
+            spec=dict(rows=65, fgs=False, values="every_gate"),
         ),
         Cell(
             why="edge gates (+-0, +-80..104, inf, nan, denormals) and an inf row, decode config",
@@ -66,8 +67,9 @@ class MlaOutputGate(OpWrapper):
     ) -> torch.Tensor:
         if fgs:
             return _mla_output_gate(
-                o, g, out=out, fgs_consumer=True, fgs_producer=True, fgs_store="tma"
-            )
+                o, g, out=out, fgs_consumer=True, fgs_producer=True, fgs_store="tma",
+                fgs_spin_limit=SPIN_LIMIT,
+            )  # fmt: skip
         return _mla_output_gate(o, g, out=out)
 
     def reference(

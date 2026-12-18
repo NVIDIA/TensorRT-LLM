@@ -101,14 +101,24 @@ _PLAN_CAPACITY = mla_split_kv_plan.MAX_REQUESTS
 # Persistent buffers every MLA layer of a device shares, by (name, dtype, device). Layers run one after the other
 # and the reduction of a layer is the last reader of the decode workspace before the next layer's split kernel.
 _SHARED: Dict[tuple, torch.Tensor] = {}
+# Keys of the shared buffers a CUDA graph captured: a larger buffer would free the memory the graph replays into.
+_CAPTURED: set = set()
 
 
 def _shared(name: str, numel: int, dtype: torch.dtype, device, zero: bool = False) -> torch.Tensor:
     key = (name, dtype, torch.device(device))
     buf = _SHARED.get(key)
+    capturing = torch.cuda.is_current_stream_capturing()
     if buf is None or buf.numel() < numel:
+        if capturing or key in _CAPTURED:
+            raise RuntimeError(
+                f"Kimi K3 MLA: the shared buffer {name!r} needs {numel} elements inside or after a CUDA graph "
+                "capture; run the largest decode batch eagerly before the capture"
+            )
         buf = (torch.zeros if zero else torch.empty)(numel, dtype=dtype, device=device)
         _SHARED[key] = buf
+    if capturing:
+        _CAPTURED.add(key)
     return buf[:numel]
 
 
@@ -200,6 +210,7 @@ class K3GatedMLA(nn.Module):
 
         self.layer_idx = layer_idx
         self.hidden_size = hidden_size
+        self._attn_o: Optional[torch.Tensor] = None
         self.num_heads = num_heads
         self.num_heads_tp = num_heads
         self.q_lora_rank = q_lora_rank
@@ -369,9 +380,20 @@ class K3GatedMLA(nn.Module):
         mla_output_gate(attn_out, g, gated, True)
         fgs.consumed(leases[ATTN_OUT])
         fgs.consumed(leases[GATE])
-        o = chain.slot(ATTN_O) if ATTN_O in leases else gated.new_empty(rows, self.hidden_size)
+        o = chain.slot(ATTN_O) if ATTN_O in leases else self._attn_o_rows(rows, gated)
         linear(gated, self.o_proj.weight, o)
         return o
+
+    def _attn_o_rows(self, rows: int, like: torch.Tensor) -> torch.Tensor:
+        """o_proj's output for rows above the ``mla.attn_o`` window. o_proj reads the gated slot without a grid
+        wait, so it writes this layer's own buffer, never an allocator block an earlier kernel may still read."""
+        if self._attn_o is None or self._attn_o.shape[0] < rows:
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "Kimi K3 MLA: run one eager decode forward before the CUDA graph capture"
+                )
+            self._attn_o = like.new_empty(max(rows, fgs.MLA_MAX_ROWS), self.hidden_size)
+        return self._attn_o[:rows]
 
     def _forward_stock(self, hidden_states: torch.Tensor, md: AttentionMetadata) -> torch.Tensor:
         num_tokens = md.num_tokens

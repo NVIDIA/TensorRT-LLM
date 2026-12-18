@@ -53,6 +53,9 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from ...fgs import SPIN_LIMIT
+from .comm import _trap
+
 HIDDEN = 7168
 LATENT = 3584
 SF_VEC = 32
@@ -551,6 +554,15 @@ class K3MoeLatentDownKernel:
                         parity = parity ^ bit
                         if invalid:
                             retries = retries + 1
+                            if retries > Int32(SPIN_LIMIT):
+                                cute.printf(
+                                    "K3 MoE latent down: k tile {} still holds the sentinel after {} re-loads "
+                                    "(block {})",
+                                    k_tile_start + base + i,
+                                    retries,
+                                    cute.arch.block_idx()[0],
+                                )
+                                _trap()
                             # Re-arm with both producer arrivals; only the activation bytes are re-loaded.
                             with cute.arch.elect_one():
                                 cute.arch.mbarrier_arrive_and_expect_tx(bar_full + stage, tx_bytes)
@@ -856,8 +868,13 @@ def run(
         or x_sf.stride(1) != 1
     ):
         raise ValueError("latent_down: x_sf must be uint8 [M, >=112]")
-    if bf16_out is not None and (bf16_out.shape != (m, LATENT) or not bf16_out.is_contiguous()):
-        raise ValueError("latent_down: bf16_out must be contiguous [M, 3584]")
+    if bf16_out is not None and (
+        bf16_out.dtype != torch.bfloat16
+        or bf16_out.shape != (m, LATENT)
+        or not bf16_out.is_contiguous()
+        or bf16_out.data_ptr() % 16
+    ):
+        raise ValueError("latent_down: bf16_out must be contiguous, 16-byte aligned BF16 [M, 3584]")
 
     flags = {"use_pdl": bool(enable_pdl or slot_wait)}
     if slot_wait:

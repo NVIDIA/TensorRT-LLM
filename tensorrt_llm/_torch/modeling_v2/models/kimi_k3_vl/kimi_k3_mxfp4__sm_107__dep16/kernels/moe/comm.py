@@ -490,13 +490,25 @@ def _group8(a, j: int, o: int):
 
 
 @cute.jit
+def _timeout_trap(addr: Int64):
+    """Report a wait for peer data that timed out, then trap."""
+    cute.printf(
+        "K3 MoE all-to-all: no peer data at {} before the timeout (block {}, thread {})",
+        addr,
+        cute.arch.block_idx()[0],
+        cute.arch.thread_idx()[0],
+    )
+    _trap()
+
+
+@cute.jit
 def _spin_ne(addr: Int64, sentinel: Int32, timeout_ns: Int64) -> Int32:
     """Relaxed system-scope polling of an int32 until it differs from ``sentinel``; traps after the timeout."""
     start = _globaltimer()
     val = _ld_sys_b32(addr)
     while val == sentinel:
         if _globaltimer() - start > timeout_ns:
-            _trap()
+            _timeout_trap(addr)
         val = _ld_sys_b32(addr)
     return val
 
@@ -506,7 +518,7 @@ def _spin_eq(addr: Int64, expected: Int32, timeout_ns: Int64):
     start = _globaltimer()
     while _ld_sys_b32(addr) != expected:
         if _globaltimer() - start > timeout_ns:
-            _trap()
+            _timeout_trap(addr)
 
 
 @cute.jit
@@ -514,7 +526,7 @@ def _spin_ge64(addr: Int64, target: Int64, timeout_ns: Int64):
     start = _globaltimer()
     while _ld_sys_b64(addr) < target:
         if _globaltimer() - start > timeout_ns:
-            _trap()
+            _timeout_trap(addr)
 
 
 class CftLayout(NamedTuple):
@@ -952,6 +964,7 @@ class K3MoeA2ADispatchKernel:
                                 target,
                                 timeout_ns,
                             )
+                            _fence_fabric_acquire()
                             _st_b64(base_addr, target)
 
 
@@ -979,7 +992,10 @@ class K3MoeA2APrepareCombineKernel:
         stream,
     ):
         self.kernel(mY, my_ws, src_stride, rank, max_tokens).launch(
-            grid=[max_tokens, 1, 1], block=[_THREADS, 1, 1], stream=stream, use_pdl=self.pdl
+            grid=[cutlass.max(max_tokens, Int32(1)), 1, 1],
+            block=[_THREADS, 1, 1],
+            stream=stream,
+            use_pdl=self.pdl,
         )
 
     @cute.kernel
@@ -1177,6 +1193,15 @@ class K3MoeA2APushKernel:
                                 bar_put,
                             )
                             _fabric_submit_wait()
+                else:
+                    cute.printf(
+                        "K3 MoE all-to-all: rank {} sent {} rows, above max_tokens {}; the ranks disagree "
+                        "on all_rank_num_tokens",
+                        source,
+                        n,
+                        max_tokens,
+                    )
+                    _trap()
 
 
 K3MoeA2APushKernel.kernel.set_name_prefix(
@@ -1198,7 +1223,8 @@ class K3MoeA2AReduceKernel:
         pdl: bool,
         lpc: bool = False,
     ):
-        assert top_k <= 32 and hidden % 16 == 0
+        # The sum tree adds 1, 2 or 4 groups of 8 sources.
+        assert (top_k + 7) // 8 in (1, 2, 4) and hidden % 16 == 0
         self.ep, self.top_k, self.hidden, self.lay, self.pdl = ep, top_k, hidden, dict(lay), pdl
         self.lpc = lpc
 
@@ -1728,6 +1754,10 @@ class CuteA2A:
         top_k = self.top_k
         assert token_selected_slots.dtype == torch.int32 and token_selected_slots.shape[1] == top_k
         assert runtime_max <= self.lay.max_tokens
+        if n > runtime_max:
+            raise ValueError(
+                f"dispatch: {n} local tokens exceed max(all_rank_num_tokens) = {runtime_max}"
+            )
         widths, nbytes, offsets = [], [], []
         off = self.lay.dispatch_payload
         for p in payloads:
@@ -1802,6 +1832,8 @@ class CuteA2A:
         n, runtime_max = self._pending
         y = final_hidden_states.reshape(self.ep * runtime_max, -1)
         if y.dtype != torch.bfloat16 or not y.is_contiguous() or y.data_ptr() % 16:
+            # Without the combine, the next dispatch must still be accepted.
+            self.finish()
             raise ValueError("CuteA2A combine takes a contiguous bf16 payload")
         return y, n, runtime_max
 

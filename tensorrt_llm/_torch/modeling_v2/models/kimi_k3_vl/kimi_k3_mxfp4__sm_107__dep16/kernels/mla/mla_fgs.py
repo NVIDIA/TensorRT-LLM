@@ -28,8 +28,8 @@ Consumer protocol for plain (non-TMA) loads, used by the elementwise kernels:
   warp loops (nanosleep backoff, reload of the pending chunks only) until no lane does. It must be called from
   warp-converged code; lanes without work pass chunks that hold no sentinel.
 * Deadlock freedom comes from the PDL chain: every kernel of an FGS chain triggers on entry, so all CTAs of every
-  upstream producer are resident or done before a consumer CTA can spin. ``spin_limit`` (diagnostic) traps after that
-  many sweeps instead of spinning forever.
+  upstream producer are resident or done before a consumer CTA can spin. ``spin_limit`` > 0 bounds the wait: after
+  that many sweeps the warp reports the wait and traps instead of spinning forever.
 
 Stats (optional int32 tensor, 4 entries, accumulated with one atomic per warp that waited):
 [0] reload sweeps, [1] warps that waited, [2] chunks reloaded, [3] unused.
@@ -40,6 +40,8 @@ import cutlass.cute as cute
 from cutlass._mlir import ir
 from cutlass._mlir.dialects import llvm
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from ..fgs.wait_timeout import wait_timeout
 
 BF16_SENTINEL = 0x8000
 F32_SENTINEL = -0x80000000
@@ -311,7 +313,7 @@ def poll_chunks(
             sweeps = sweeps + 1
             if cutlass.const_expr(spin_limit > 0):
                 if sweeps > cutlass.Int32(spin_limit):
-                    trap()
+                    wait_timeout("MLA chunk poll")
             again = cute.arch.vote_any_sync(pending != cutlass.Int32(0))
         if cutlass.const_expr(with_stats):
             reloads = cute.arch.warp_reduction_sum(reloads)

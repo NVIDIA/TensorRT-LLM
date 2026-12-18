@@ -47,6 +47,9 @@ def _text_config(**overrides) -> SimpleNamespace:
         num_attention_heads=96,
         q_lora_rank=1536,
         kv_lora_rank=512,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        v_head_dim=128,
         vocab_size=163840,
         routed_expert_hidden_size=3584,
         moe_intermediate_size=3072,
@@ -132,6 +135,9 @@ def _llm_args(**overrides) -> SimpleNamespace:
 def _clean_env(monkeypatch):
     for name in ("TRTLLM_ENABLE_PDL", routing.KIMI_K3_FGS_ENV):
         monkeypatch.delenv(name, raising=False)
+    # The GPU probes of the MoE all-to-all's requirements; the fabric tests below override them.
+    monkeypatch.setattr(routing, "_nvlink_fabric", lambda: True)
+    monkeypatch.setattr(routing, "_logical_endpoint_api_missing", lambda: None)
 
 
 def test_route_returns_the_dep16_core_with_fgs_on():
@@ -254,6 +260,7 @@ _DECLINES = {
         "moe_intermediate_size",
     ),
     "attention-residual block": (_text(attn_res_block_size=6), _llm_args(), "attn_res_block_size"),
+    "MLA head dims": (_text(qk_rope_head_dim=128), _llm_args(), "qk_rope_head_dim"),
     "DSA": (_text(dsa_config={"dsa_layers": [4]}), _llm_args(), "dense MLA"),
     "KDA heads": (_kda(head_dim=64), _llm_args(), "KDA layer"),
     "KDA gate bound": (_kda(gate_lower_bound=None), _llm_args(), "gate_lower_bound"),
@@ -338,6 +345,11 @@ _DECLINES = {
         "routed experts",
     ),
     "torch.compile": (_model_config(), _llm_args(torch_compile_config=object()), "torch.compile"),
+    "prefill CUDA graph": (
+        _model_config(),
+        _llm_args(prefill_cuda_graph_backend="breakable"),
+        "prefill_cuda_graph_backend",
+    ),
     "beam search": (_model_config(), _llm_args(max_beam_width=4), "beam width 1"),
     "KV cache manager V1": (_model_config(), _kv(use_kv_cache_manager_v2=False), "V2"),
     "KV pool rebalance": (_model_config(), _kv(enable_kv_pool_rebalance=True), "rebalance"),
@@ -366,3 +378,18 @@ def test_declines_with_the_reason(case):
 def test_accepts_the_python_nixl_transceiver():
     routing.route(_model_config(), _transceiver("NIXL", "PYTHON"), _SM107)
     routing.route(_model_config(), _transceiver("NIXL", "auto"), _SM107)
+
+
+@pytest.mark.parametrize(
+    "fabric, endpoints, reason",
+    [
+        (False, None, "NVLink fabric"),
+        (True, "cuLogicalEndpointCreate is not exported by the driver", "logical endpoint API"),
+    ],
+    ids=["no_shared_fabric", "no_endpoint_api"],
+)
+def test_declines_without_the_all_to_all_hardware(monkeypatch, fabric, endpoints, reason):
+    monkeypatch.setattr(routing, "_nvlink_fabric", lambda: fabric)
+    monkeypatch.setattr(routing, "_logical_endpoint_api_missing", lambda: endpoints)
+    with pytest.raises(NoTarget, match=reason):
+        routing.route(_model_config(), _llm_args(), _SM107)

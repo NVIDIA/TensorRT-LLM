@@ -46,6 +46,7 @@ from .comm import (
     _bf16x4_to_e4m3x4,
     _f32x2_to_bf16x2,
     _fence_fabric_acquire,
+    _globaltimer,
     _group8,
     _ld_b32,
     _ld_b64,
@@ -57,6 +58,7 @@ from .comm import (
     _st_b64,
     _st_v2,
     _st_v4,
+    _trap,
     _v,
 )
 from .latent import _THREADS_PER_ROW, _VEC
@@ -381,7 +383,7 @@ class K3MoeReduceNormKernel:
                         if row >= 0:
                             pending = pending | (Int32(1) << s)
                             self._issue(tma_atom, tS, tG, bars, s, row)
-                    self._land(tma_atom, tS, tG, bars, s_row, count0, pending)
+                    self._land(tma_atom, tS, tG, bars, s_row, count0, pending, timeout_ns)
             cute.arch.sync_threads()
             # Threads load slots warp 0 waited for: each fences after the barrier.
             if cutlass.const_expr(self.lamport == 0):
@@ -431,11 +433,13 @@ class K3MoeReduceNormKernel:
         )
 
     @cute.jit
-    def _land(self, tma_atom, tS, tG, bars, s_row, count, pending):
-        """Wait until every slot of ``pending`` landed valid; a slot that landed with sentinel data is re-issued.
-        Bit s of ``phase`` is the primary-phase parity slot s completes next. Returns the re-issue count."""
+    def _land(self, tma_atom, tS, tG, bars, s_row, count, pending, timeout_ns):
+        """Wait until every slot of ``pending`` landed valid; a slot that landed with sentinel data is re-issued, and
+        traps after ``timeout_ns``. Bit s of ``phase`` is the primary-phase parity slot s completes next. Returns the
+        re-issue count."""
         phase = Int32(0)
         retries = Int32(0)
+        start = _globaltimer()
         while pending != 0:
             for s in cutlass.range(count, unroll=1):
                 bit = Int32(1) << s
@@ -447,6 +451,13 @@ class K3MoeReduceNormKernel:
                         phase = phase ^ bit
                         if invalid:
                             retries = retries + 1
+                            if _globaltimer() - start > timeout_ns:
+                                cute.printf(
+                                    "K3 MoE combine: inbox row {} holds the sentinel at the timeout (block {})",
+                                    s_row[s],
+                                    cute.arch.block_idx()[0],
+                                )
+                                _trap()
                             self._issue(
                                 tma_atom, tS, tG, bars, s, cute.arch.make_warp_uniform(s_row[s])
                             )

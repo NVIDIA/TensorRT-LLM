@@ -9,6 +9,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ... import fgs
 from ...kernels.norm.attn_res_mix import attn_res_mix as _attn_res_mix
 
 HIDDEN = 7168
@@ -108,6 +109,22 @@ class AttnResMix(OpWrapper):
             build="consumer_producer_rearm",
             rearm_rows="rows",
         ),
+        *(
+            _cell(
+                f"M={tokens}: pre-MoE mix as FGS consumer, bank and prefix rows from armed slots",
+                tokens,
+                n,
+                build="consumer_rows",
+                add=add,
+            )
+            for tokens, n, add in ((1, 3, False), (16, 5, True))
+        ),
+        _cell(
+            "M=8: pre-attention mix stores updated into an armed slot, no -0.0 stored",
+            8,
+            5,
+            build="pzo_updated",
+        ),
     )
     note = """
     Every tensor is BF16, contiguous and 16-byte aligned; H = 7168 and
@@ -125,6 +142,9 @@ class AttnResMix(OpWrapper):
     fgs_consumer reads the attention output (addend, else prefix) while its
     producer runs: TMA report_valid in the register kernel, a software poll in
     the pipe kernel; fgs_counters (int32 [4]) counts the re-reads.
+    fgs_check_rows (register consumer) also lands the bank and prefix rows,
+    then armed slots, by TMA report_valid; fgs_pzo_updated (register kernel)
+    stores updated, an armed slot row, with -0.0 mapped to +0.0.
     Every build computes the same values. ARCHS lists sm_107 only: the tuning
     is Rubin's and the FGS builds need TMA report_valid.
     """
@@ -146,6 +166,8 @@ class AttnResMix(OpWrapper):
         fgs_producer: bool = False,
         fgs_counters: Optional[torch.Tensor] = None,
         rearm_prev: Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
+        fgs_check_rows: bool = False,
+        fgs_pzo_updated: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         return _attn_res_mix(
             prefix,
@@ -163,6 +185,9 @@ class AttnResMix(OpWrapper):
             fgs_producer=fgs_producer,
             fgs_counters=fgs_counters,
             rearm_prev=rearm_prev,
+            fgs_spin_limit=fgs.SPIN_LIMIT,
+            fgs_check_rows=fgs_check_rows,
+            fgs_pzo_updated=fgs_pzo_updated,
         )
 
     def reference(
@@ -182,9 +207,11 @@ class AttnResMix(OpWrapper):
         fgs_producer: bool = False,
         fgs_counters: Optional[torch.Tensor] = None,
         rearm_prev: Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
+        fgs_check_rows: bool = False,
+        fgs_pzo_updated: bool = False,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """FP32 mix, one BF16 rounding of the mix and of the norm (two up to ``KIMI_NORM_MAX_TOKENS`` tokens);
-        ``fgs_consumer`` and ``fgs_counters`` only schedule."""
+        ``fgs_consumer``, ``fgs_counters`` and ``fgs_check_rows`` only schedule."""
         M, H = prefix.shape
         last = prefix if addend is None else (prefix.float() + addend.float()).to(torch.bfloat16)
         q = rms_weight.float() * res_weight.float()
@@ -204,6 +231,7 @@ class AttnResMix(OpWrapper):
         y = y.to(torch.bfloat16)
         if fgs_producer:
             y = torch.where(y == 0, torch.zeros_like(y), y)
+        if fgs_producer or fgs_pzo_updated:
             last = torch.where(last == 0, torch.zeros_like(last), last)
         if out is not None:
             out.copy_(y)
@@ -237,6 +265,8 @@ class AttnResMix(OpWrapper):
         fgs_producer: bool = False,
         fgs_counters: Optional[torch.Tensor] = None,
         rearm_prev: Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
+        fgs_check_rows: bool = False,
+        fgs_pzo_updated: bool = False,
     ) -> None:
         M, H = prefix.shape
         assert H == HIDDEN, f"hidden size {H}: the kernels are built for {HIDDEN}"

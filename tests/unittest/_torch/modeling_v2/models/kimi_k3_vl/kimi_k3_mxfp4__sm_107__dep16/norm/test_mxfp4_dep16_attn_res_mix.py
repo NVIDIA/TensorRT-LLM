@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test of the attention-residual mix: every cell of ``attn_res_mix.CELLS`` (decode and prefill token counts,
 snapshot and add sites, both norm roundings, the FGS builds the decoder layer runs) against the op's FP32 reference.
-The fused add must equal the ATen BF16 add bit for bit, and every FGS build must give the default build's bits. A
-second test feeds an FGS consumer an attention output that lands while it runs."""
+The fused add must equal the ATen BF16 add bit for bit, and every FGS build must give the default build's bits. Two
+more tests feed an FGS consumer an attention output, or bank and prefix rows, that land while it runs."""
 
 import functools
 import zlib
@@ -68,7 +68,7 @@ def _inputs(tokens: int, candidates: int, seed: int) -> dict:
         out_w=(1.0 + 0.2 * randn(HIDDEN)).to(torch.bfloat16),
     )
     # An FGS consumer reads a chunk that starts with -0.0 as not yet written.
-    for key in ("prefix", "addend"):
+    for key in ("bank", "prefix", "addend"):
         bits = x[key].view(torch.int16)
         bits.copy_(torch.where(bits == NEG_ZERO, 0, bits))
     return x
@@ -91,6 +91,10 @@ def _kwargs(spec: dict, x: dict) -> dict:
         kwargs.update(
             fgs_consumer=True, fgs_counters=torch.zeros(4, dtype=torch.int32, device="cuda")
         )
+    if build == "consumer_rows":
+        kwargs["fgs_check_rows"] = True
+    if build == "pzo_updated":
+        kwargs["fgs_pzo_updated"] = True
     if "producer" in build:
         kwargs["fgs_producer"] = True
     if "rearm" in build:
@@ -137,8 +141,8 @@ def _ld_relaxed_u32(addr: Int64, *, loc=None, ip=None):
 
 
 @cute.kernel
-def _reread_gate_kernel(counters: cute.Tensor, timed_out: cute.Tensor):
-    rereads = (counters.iterator + 1).toint()
+def _reread_gate_kernel(counter: cute.Tensor, timed_out: cute.Tensor):
+    rereads = counter.iterator.toint()
     give_up = cute.arch.globaltimer() + Int64(REREAD_TIMEOUT_NS)
     while (_ld_relaxed_u32(rereads) == 0) & (cute.arch.globaltimer() < give_up):
         cute.arch.nanosleep(sleep_time=500)
@@ -147,24 +151,24 @@ def _reread_gate_kernel(counters: cute.Tensor, timed_out: cute.Tensor):
 
 
 @cute.jit
-def _reread_gate(counters: cute.Tensor, timed_out: cute.Tensor, stream: cuda.CUstream):
-    _reread_gate_kernel(counters, timed_out).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
+def _reread_gate(counter: cute.Tensor, timed_out: cute.Tensor, stream: cuda.CUstream):
+    _reread_gate_kernel(counter, timed_out).launch(grid=(1, 1, 1), block=(1, 1, 1), stream=stream)
 
 
 @functools.cache
 def _reread_gate_compiled():
     """The gate, compiled once. It must outlive every launch: CuTe DSL unloads the library of a released compiled
     function, and the unload waits for a running gate."""
-    counters = torch.zeros(4, dtype=torch.int32, device="cuda")
+    counter = torch.zeros(1, dtype=torch.int32, device="cuda")
     timed_out = torch.zeros(1, dtype=torch.int32, device="cuda")
-    args = [from_dlpack(t, assumed_align=4) for t in (counters, timed_out)]
+    args = [from_dlpack(t, assumed_align=4) for t in (counter, timed_out)]
     return cute.compile(_reread_gate, *args, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
 
 
-def _wait_for_reread(counters: torch.Tensor, timed_out: torch.Tensor) -> None:
-    """Hold the current stream until the FGS consumer counts a re-read round in ``counters[1]``. After
+def _wait_for_reread(counters: torch.Tensor, timed_out: torch.Tensor, index: int = 1) -> None:
+    """Hold the current stream until the FGS consumer counts a re-read round in ``counters[index]``. After
     ``REREAD_TIMEOUT_NS`` the stream continues and ``timed_out[0]`` becomes 1."""
-    args = [from_dlpack(t, assumed_align=4) for t in (counters, timed_out)]
+    args = [from_dlpack(t, assumed_align=4) for t in (counters[index : index + 1], timed_out)]
     _reread_gate_compiled()(*args, cuda.CUstream(torch.cuda.current_stream().cuda_stream))
 
 
@@ -210,7 +214,7 @@ def test_certified_cells(cell) -> None:
 @torch.no_grad()
 def test_fgs_producer_stores_positive_zero_for_negative_zero() -> None:
     """-0.0 prefix and addend and a zero output norm weight make the default build store -0.0 in both outputs; the
-    producer build must store +0.0 there."""
+    producer build must store +0.0 there, and ``fgs_pzo_updated`` must store +0.0 in updated."""
     tokens, candidates = 8, 5
     prefix = torch.full((tokens, HIDDEN), -0.0, dtype=torch.bfloat16, device="cuda")
     bank = torch.full((candidates - 1, tokens, HIDDEN), -1.0, dtype=torch.bfloat16, device="cuda")
@@ -228,11 +232,16 @@ def test_fgs_producer_stores_positive_zero_for_negative_zero() -> None:
             **kwargs,
         )
     )
+    slot_row = _outputs(
+        attn_res_mix(*args, updated=torch.empty_like(prefix), fgs_pzo_updated=True, **kwargs)
+    )
     for a, b in zip(plain, prod):
         assert bool((a.view(torch.int16) == NEG_ZERO).any()), "the default build stored no -0.0"
         canon = a.view(torch.int16).clone()
         canon[canon == NEG_ZERO] = 0
         assert torch.equal(b.view(torch.int16), canon)
+    assert torch.equal(slot_row[0].view(torch.int16), prod[0].view(torch.int16))
+    assert torch.equal(slot_row[1].view(torch.int16), plain[1].view(torch.int16))
 
 
 @pytest.mark.parametrize("add", [True, False], ids=["add_norm", "snapshot_norm"])
@@ -280,6 +289,56 @@ def test_fgs_consumer_reads_an_attention_output_that_lands_while_it_runs(tokens:
     torch.cuda.synchronize()
     assert timed_out.item() == 0, "the consumer counted no re-read before the writer's timeout"
     assert counters[1].item() > 0, "the consumer read no sentinel"
+    for a, b in zip(got, ref):
+        assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize("add", [True, False], ids=["bank_and_prefix", "bank"])
+@torch.no_grad()
+def test_fgs_consumer_reads_bank_and_prefix_rows_that_land_while_it_runs(add: bool):
+    """With ``fgs_check_rows`` the bank rows (and the prefix with the add) are armed slots. They start as -0.0, and
+    another stream writes them only after the consumer counts a TMA re-issue of them in ``fgs_counters[3]``. The
+    attention output is ready. The ready-input call is the control."""
+    tokens = 16
+    x = _inputs(tokens, 5, seed=5)
+    attn = x["addend"] if add else x["prefix"]
+
+    def call(bank, prefix, counters):
+        return _outputs(
+            attn_res_mix(
+                prefix if add else attn,
+                bank,
+                x["res_w"],
+                x["rms_w"],
+                EPS,
+                out_norm_weight=x["out_w"],
+                out_norm_eps=EPS,
+                addend=attn if add else None,
+                out=torch.empty_like(attn),
+                updated=torch.empty_like(attn) if add else None,
+                fgs_consumer=True,
+                fgs_counters=counters,
+                fgs_check_rows=True,
+            )
+        )
+
+    ref = call(x["bank"], x["prefix"], torch.zeros(4, dtype=torch.int32, device="cuda"))
+    late_bank = torch.full_like(x["bank"], -0.0)
+    late_prefix = torch.full_like(x["prefix"], -0.0)
+    counters = torch.zeros(4, dtype=torch.int32, device="cuda")
+    timed_out = torch.zeros(1, dtype=torch.int32, device="cuda")
+    writer = torch.cuda.Stream()
+    writer.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(writer):
+        _wait_for_reread(counters, timed_out, index=3)
+        late_bank.copy_(x["bank"])
+        late_prefix.copy_(x["prefix"])
+    got = call(late_bank, late_prefix, counters)
+    torch.cuda.synchronize()
+    assert timed_out.item() == 0, (
+        "the consumer counted no bank or prefix re-issue before the writer's timeout"
+    )
+    assert counters[3].item() > 0, "the consumer read no sentinel in the bank or prefix rows"
     for a, b in zip(got, ref):
         assert torch.equal(a, b)
 

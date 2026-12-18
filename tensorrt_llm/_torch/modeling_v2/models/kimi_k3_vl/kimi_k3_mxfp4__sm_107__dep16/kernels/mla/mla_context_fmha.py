@@ -140,6 +140,11 @@ def mla_context_fmha(
     if cu_seqlens.dtype != torch.int32 or not cu_seqlens.is_contiguous():
         raise ValueError("cu_seqlens must be a contiguous int32 tensor")
     total, num_heads, _ = q.shape
+    if total * num_heads * HEAD_DIM_V >= 2**31:
+        # The output base offset is Int64, but the offsets inside the output layout are Int32.
+        raise ValueError(
+            f"mla_context_fmha: {total} tokens x {num_heads} heads overflow the Int32 output layout"
+        )
     key = tuple(sorted((tuning if tuning is not None else dict(DEFAULT_TUNING)).items()))
     kernel = _compile(num_heads, key)
     q5 = q.view(1, total, num_heads, 1, HEAD_DIM_QK)

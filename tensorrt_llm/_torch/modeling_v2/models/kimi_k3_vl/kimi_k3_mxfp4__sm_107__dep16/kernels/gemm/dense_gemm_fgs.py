@@ -32,6 +32,8 @@ Consumer (A is a sentinel-armed edge slot; B, the weights, is never checked):
   store (an output buffer the predecessor may still read).
 - ``retry_poll``: ``"try"`` suspends on each stage's primary phase (bounded by the hardware time limit), ``"test"``
   polls it.
+- ``spin_limit``: a CTA that re-issues more A stages than this prints the wait site and traps. 0 re-issues without a
+  bound.
 
 ``retry_count[0]`` accumulates the A re-issues of report_valid builds.
 
@@ -55,6 +57,8 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from tensorrt_llm._torch.kernels.blackwell.custom_pipeline import PipelineTmaUmma, PipelineUmmaAsync
 from tensorrt_llm._torch.kernels.rubin.dense_bf16_gemm_persistent import PersistentDenseGemmKernel
+
+from ..fgs.wait_timeout import wait_timeout
 
 # k3_cute_gemm table entries.
 O_PROJ_TACTIC = ("base", True, (256, 256), (2, 1), 0, 1)
@@ -89,6 +93,7 @@ class FgsDenseGemmKernel(PersistentDenseGemmKernel):
         store_wait: bool = False,
         retry_poll: Literal["try", "test"] = "try",
         n_order: Optional[Tuple[int, int]] = None,
+        spin_limit: int = 0,
     ):
         super().__init__(
             acc_dtype=acc_dtype,
@@ -110,6 +115,7 @@ class FgsDenseGemmKernel(PersistentDenseGemmKernel):
         self.use_pdl = use_pdl
         self.report_valid = report_valid
         self.retry_warp = retry_warp
+        self.spin_limit = spin_limit
         self.wait_input = wait_input or not use_pdl
         self.store_wait = store_wait and not self.wait_input
         self.retry_poll = retry_poll
@@ -858,6 +864,9 @@ class FgsDenseGemmKernel(PersistentDenseGemmKernel):
                                         report_valid=True,
                                     )
                                     reissues += 1
+                                    if cutlass.const_expr(self.spin_limit > 0):
+                                        if reissues > self.spin_limit:
+                                            wait_timeout("dense GEMM activation")
                             else:
                                 parity = parity ^ bit
                                 done = done | bit
@@ -1013,6 +1022,10 @@ def _scratch(device: torch.device, name: str, numel: int) -> torch.Tensor:
     index = device.index if device.index is not None else torch.cuda.current_device()
     key = (index, name)
     if key not in _SCRATCH:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"dense FGS GEMM: allocate the {name} scratch before CUDA graph capture (reserve_scratch)"
+            )
         _SCRATCH[key] = torch.zeros(numel, dtype=torch.int32, device=device)
     return _SCRATCH[key]
 
@@ -1035,6 +1048,26 @@ def _parse_tactic(tactic: tuple):
     return use_2cta, tuple(mma_mn), tuple(cluster_mn), max_stage
 
 
+def _check_implementable(tactic: tuple, m: int, n: int, k: int, batch: int) -> None:
+    use_2cta, mma_mn, cluster_mn, _ = _parse_tactic(tactic)
+    if not FgsDenseGemmKernel.can_implement(
+        cutlass.BFloat16,
+        cutlass.Float32,
+        cutlass.BFloat16,
+        use_2cta,
+        mma_mn,
+        cluster_mn,
+        m,
+        n,
+        k,
+        batch,
+        "k",
+        "k",
+        "n",
+    ):
+        raise ValueError(f"tactic {tactic} cannot run M={m} N={n} K={k} batch={batch}")
+
+
 def run_gemm_fgs(
     a: torch.Tensor,
     w: torch.Tensor,
@@ -1046,6 +1079,7 @@ def run_gemm_fgs(
     wait_input: bool = False,
     store_wait: bool = False,
     retry_poll: Literal["try", "test"] = "try",
+    spin_limit: int = 0,
     pzo: bool = False,
     early_trigger: bool = False,
     raster_along: Literal["m", "n"] = "m",
@@ -1074,6 +1108,7 @@ def run_gemm_fgs(
         raise ValueError("K must be innermost in a and w, N innermost in out")
     use_2cta, mma_mn, cluster_mn, max_stage = _parse_tactic(tactic)
     _check_n_order(n_order, n, mma_mn)
+    _check_implementable(tactic, m, n, k, batch)
     if retry_counter is None:
         retry_counter = _scratch(a.device, "retry", RETRY_COUNTER_SLOTS)
     elif retry_counter.dtype != torch.int32 or retry_counter.numel() != RETRY_COUNTER_SLOTS:
@@ -1101,6 +1136,7 @@ def run_gemm_fgs(
         store_wait=store_wait,
         retry_poll=retry_poll,
         n_order=n_order,
+        spin_limit=spin_limit,
     )
     key = (
         "strided",
@@ -1112,7 +1148,9 @@ def run_gemm_fgs(
         raster_along,
         swizzle_size,
         tuple(sorted(flags.items())),
-        tuple(c_mnl.stride()),
+        # C's strides are dynamic in the compiled kernel: key on the unit-stride mode and 16 B alignment, not on
+        # the values, which change with M (batch stride M * N).
+        tuple((s == 1, 0 if s == 0 else min(s & -s, 8)) for s in c_mnl.stride()),
         clusters,
     )
     compiled = _COMPILED.get(key)
@@ -1182,6 +1220,7 @@ def run_dense_fgs(
         raise ValueError(f"shapes a {tuple(a.shape)} w {tuple(w.shape)} out {tuple(out.shape)}")
     use_2cta, mma_mn, cluster_mn, max_stage = _parse_tactic(tactic)
     _check_n_order(n_order, n, mma_mn)
+    _check_implementable(tactic, m, n, k, 1)
 
     device_index = a.get_device()
     clusters = _max_active_clusters(device_index, cluster_mn[0] * cluster_mn[1])

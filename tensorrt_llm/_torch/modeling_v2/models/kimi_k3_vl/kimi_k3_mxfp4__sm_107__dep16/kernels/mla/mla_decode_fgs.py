@@ -106,6 +106,7 @@ from tensorrt_llm._torch.attention.kernels.blackwell.mla.mla_helpers import (
     create_mla_static_tile_scheduler,
 )
 
+from ..fgs.wait_timeout import wait_timeout
 from . import mla_fgs_tma as tma
 from .mla_fgs import (
     BF16_SENTINEL,
@@ -300,7 +301,7 @@ def _poll_words(
             sweeps = sweeps + 1
             if cutlass.const_expr(spin_limit > 0):
                 if sweeps > cutlass.Int32(spin_limit):
-                    trap()
+                    wait_timeout("MLA LSE poll")
             again = cute.arch.vote_any_sync(pending != cutlass.Int32(0))
         if cutlass.const_expr(with_stats):
             reloads = cute.arch.warp_reduction_sum(reloads)
@@ -1370,7 +1371,7 @@ class KimiK3MlaDecodeFgs(BlackwellMultiHeadLatentAttentionForwardFP16):
                         reissues = reissues + 1
                         if cutlass.const_expr(self.spin_limit > 0):
                             if reissues > cutlass.Int32(self.spin_limit):
-                                trap()
+                                wait_timeout("MLA decode Q check")
                         if cutlass.const_expr(self.fgs_q_pace == "sleep"):
                             nanosleep(sleep_ns)
                             sleep_ns = cutlass.min(sleep_ns * 2, cutlass.Int32(SPIN_NS_MAX))
@@ -2032,8 +2033,9 @@ class KimiK3MlaDecodeFgs(BlackwellMultiHeadLatentAttentionForwardFP16):
                         cutlass.Int32(0),
                     )
                     # The flags were observed through the async proxy; the partial O below is read with generic
-                    # loads.
+                    # loads, ordered after the flags by the acquire fence (as on the software path) and the barrier.
                     cute.arch.fence_proxy("async.global")
+                    _fence_acquire_gpu()
                 cute.arch.barrier()
             if warp_idx % row_warps == 0:
                 lse_per_thread = cute.ceil_div(self.reducer_max_splits, self.threads_per_warp)

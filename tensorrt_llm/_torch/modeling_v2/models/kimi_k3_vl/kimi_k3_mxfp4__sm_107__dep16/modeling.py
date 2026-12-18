@@ -77,6 +77,7 @@ from .mla import K3GatedMLA
 from .moe import K3MoE
 from .moe import mix_out as moe_mix_out
 from .ops.gemm.k3_cute_gemm import linear
+from .ops.gemm.k3_cute_gemm import reserve_scratch as reserve_gemm_scratch
 from .ops.kda.gated_rmsnorm import gated_rmsnorm
 from .ops.kda.kda_decode import kda_decode
 from .ops.kda.reset_state_rows import reset_state_rows
@@ -239,6 +240,7 @@ class K3KdaLayer(nn.Module):
         # The decode core's output buffer, allocated by the first (eager) decode; its address stays fixed for the
         # captured graphs.
         self._o_dense: Optional[torch.Tensor] = None
+        self._o_proj_out: Optional[torch.Tensor] = None
 
         fgs.declare(CORE, d, layer_idx)
         _declare_chain(layer_idx, hidden, self.head_dim + self.num_heads, d)
@@ -294,9 +296,27 @@ class K3KdaLayer(nn.Module):
         core = self._forward_impl(hidden_states, attn_metadata)
         num_padding_rows = hidden_states.shape[0] - attn_metadata.num_tokens
         if num_padding_rows > 0:
-            core = torch.cat([core, core.new_zeros((num_padding_rows,) + core.shape[1:])])
-        # A decode core in a CORE slot makes this GEMM its FGS consumer.
-        return linear(core.reshape(-1, self.proj_size), self.o_proj.weight)
+            padded = torch.cat([core, core.new_zeros((num_padding_rows,) + core.shape[1:])])
+            # The concatenation is the CORE slot's reader; o_proj then reads the padded copy.
+            lease = fgs.lease_containing(core)
+            if lease is not None:
+                fgs.consumed(lease)
+            core = padded
+        core = core.reshape(-1, self.proj_size)
+        if fgs.lease_containing(core) is None:
+            return linear(core, self.o_proj.weight)
+        # A decode core in a CORE slot makes this GEMM its FGS consumer, which starts before earlier grids end: its
+        # output is a persistent buffer, not an allocator block they may still read.
+        rows = core.shape[0]
+        if self._o_proj_out is None:
+            assert not torch.cuda.is_current_stream_capturing(), (
+                "KDA o_proj captured before an eager decode allocated its output buffer"
+            )
+            self._o_proj_out = core.new_empty(self._o_dense.shape[0], self.o_proj.weight.shape[0])
+        assert self._o_proj_out.shape[0] >= rows, (
+            f"KDA o_proj output buffer holds {self._o_proj_out.shape[0]} rows but the decode batch is {rows}"
+        )
+        return linear(core, self.o_proj.weight, self._o_proj_out[:rows])
 
     def _forward_impl(
         self, hidden_states: torch.Tensor, attn_metadata: AttentionMetadata
@@ -636,6 +656,23 @@ class K3DecoderLayer(nn.Module):
             cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype
         )
         self.attn_res_block_size = cfg.attn_res_block_size
+        # The pre-MoE mix as an ``mla.attn_o`` consumer reads the bank and the prefix sum from slots.
+        attn_o_window = fgs.span((fgs.MLA_ATTN_O,))
+        if attn_o_window is not None:
+            if layer_idx % self.attn_res_block_size == 0:
+                name = fgs.ATTN_RES_BANK
+            elif not self.is_kda:
+                name = fgs.ATTN_RES_PREFIX
+            else:
+                name = None
+            if name is not None:
+                fgs.declare(
+                    name,
+                    cfg.hidden_size,
+                    layer_idx,
+                    max_rows=attn_o_window[1],
+                    min_rows=attn_o_window[0],
+                )
         self.self_attention_res_norm = RMSNormWeight(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype)
         self.mlp_res_norm = RMSNormWeight(cfg.hidden_size, cfg.rms_norm_eps, dtype=dtype)
         self.self_attention_res_proj = nn.Linear(cfg.hidden_size, 1, bias=False, dtype=dtype)
@@ -676,6 +713,22 @@ class K3DecoderLayer(nn.Module):
         prefix_sum = hidden_states
         snapshot_layer = self.layer_idx % self.attn_res_block_size == 0
 
+        # With the bank in slots, the prefix sum this layer's pre-MoE mix reads is a slot too, and both are stored
+        # without -0.0.
+        rows_in_slots = fgs.lease_containing(block_residual) is not None
+        prefix_lease = None
+        if rows_in_slots and not snapshot_layer and not self.is_kda:
+            prefix_lease = fgs.acquire(
+                fgs.ATTN_RES_PREFIX, rows, window=fgs.span((fgs.MLA_ATTN_O,))
+            )
+            if prefix_lease is None:
+                raise RuntimeError(
+                    f"Kimi K3 layer {self.layer_idx}: no prefix slot for the slot bank"
+                )
+        updated_kw = {}
+        if rows_in_slots and (snapshot_layer or prefix_lease is not None):
+            updated_kw = dict(fgs_pzo_updated=True)
+
         # The pre-attention mix publishes x_norm into a slot the attention chain consumes (both KDA GEMMs, or the
         # MLA fused-A and g_proj GEMMs).
         x_norm_lease = None
@@ -696,8 +749,11 @@ class K3DecoderLayer(nn.Module):
                 self.self_attention_res_norm,
                 self.input_layernorm,
                 addend=residual_addend,
-                updated=block_residual[num_snapshots] if snapshot_layer else None,
+                updated=block_residual[num_snapshots]
+                if snapshot_layer
+                else (None if prefix_lease is None else prefix_lease.tensor),
                 **x_norm_fgs,
+                **updated_kw,
             )
         elif num_snapshots > 0:
             hidden_states = _attn_res(
@@ -714,7 +770,10 @@ class K3DecoderLayer(nn.Module):
             )
 
         if snapshot_layer:
-            if residual_addend is None:
+            if residual_addend is None and rows_in_slots:
+                # x + 0.0 is x, except -0.0 becomes +0.0.
+                torch.add(prefix_sum, 0.0, out=block_residual[num_snapshots])
+            elif residual_addend is None:
                 block_residual[num_snapshots].copy_(prefix_sum)
             num_snapshots += 1
             valid_block_residual = block_residual[:num_snapshots]
@@ -730,7 +789,11 @@ class K3DecoderLayer(nn.Module):
         # The MoE input into a -0.0 armed slot, the mix as its FGS producer.
         mix_lease = moe_mix_out(self.block_sparse_moe, rows) if self.is_moe else None
         if attn_o_lease is not None:
-            mix_fgs = dict(fgs_consumer=True, fgs_counters=self._mix_counters(hidden_states.device))
+            mix_fgs = dict(
+                fgs_consumer=True,
+                fgs_counters=self._mix_counters(hidden_states.device),
+                fgs_check_rows=rows_in_slots,
+            )
             if mix_lease is not None:
                 mix_fgs.update(fgs_producer=True, rearm_prev=mix_lease.rearm_prev)
             if prefix_sum is None:
@@ -789,6 +852,8 @@ class K3DecoderLayer(nn.Module):
                     addend=hidden_states,
                     **mix_out_kw,
                 )
+        if prefix_lease is not None:
+            fgs.consumed(prefix_lease)
 
         if self.is_moe:
             hidden_states = self.block_sparse_moe(
@@ -854,12 +919,29 @@ class K3TextModel(DecoderModel):
         if (input_ids is None) ^ (inputs_embeds is not None):
             raise ValueError("You must specify exactly one of input_ids or inputs_embeds")
         hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
-        block_residual = hidden_states.new_empty(
-            self.num_attn_res_snapshots, hidden_states.shape[0], hidden_states.shape[1]
-        )
+        rows = hidden_states.shape[0]
         num_snapshots = 0
         residual_addend = None
-        with fgs.model_scope(rows=hidden_states.shape[0]):
+        with fgs.model_scope(rows=rows):
+            # The pre-MoE mix as an mla.attn_o consumer reads the bank while earlier grids may still write it, so a
+            # decode step at those rows keeps the bank in slots.
+            bank = None
+            window = fgs.span((fgs.MLA_ATTN_O,))
+            if (
+                window is not None
+                and attn_metadata.num_contexts == 0
+                and fgs.slot_allowed(fgs.MLA_ATTN_O, rows)
+            ):
+                bank = fgs.acquire_stack(
+                    fgs.ATTN_RES_BANK, self.num_attn_res_snapshots, rows, window=window
+                )
+            if bank is None:
+                block_residual = hidden_states.new_empty(
+                    self.num_attn_res_snapshots, rows, hidden_states.shape[1]
+                )
+                bank_leases = []
+            else:
+                block_residual, bank_leases = bank
             for layer in self.layers:
                 hidden_states, num_snapshots, residual_addend = layer(
                     hidden_states,
@@ -868,14 +950,20 @@ class K3TextModel(DecoderModel):
                     attn_metadata,
                     residual_addend=residual_addend,
                 )
-        return _attn_res(
-            hidden_states,
-            block_residual[:num_snapshots],
-            self.output_attn_res_proj,
-            self.output_attn_res_norm,
-            self.norm,
-            addend=residual_addend,
-        )[1]
+            if bank_leases:
+                # The bank stays held until the output mix has read it: re-arm the other slots now.
+                fgs.flush()
+            output = _attn_res(
+                hidden_states,
+                block_residual[:num_snapshots],
+                self.output_attn_res_proj,
+                self.output_attn_res_norm,
+                self.norm,
+                addend=residual_addend,
+            )[1]
+            for lease in bank_leases:
+                fgs.release(lease)
+        return output
 
 
 class K3ForCausalLM(DecoderModelForCausalLM[K3TextModel, Any]):
@@ -1019,6 +1107,7 @@ class ModelingV2KimiK3Mxfp4Sm107Dep16(PreTrainedModel):
         text_model_config._frozen = True
 
         self.llm = K3ForCausalLM(text_model_config)
+        self._weights_loaded = False
         self._prefill = PrefillTarget(self.llm)
         self._decode = DecodeTarget(self.llm)
 
@@ -1066,8 +1155,17 @@ class ModelingV2KimiK3Mxfp4Sm107Dep16(PreTrainedModel):
         return self.llm.infer_max_seq_len()
 
     def load_weights(self, weights, weight_mapper=None, **kwargs) -> None:
-        """The checkpoint's ``language_model.*`` keys into ``llm``; the vision tower keys are not read."""
+        """The checkpoint's ``language_model.*`` keys into ``llm``; the vision tower keys are not read.
+
+        Weights load once: the packed experts and the derived KDA copies are not rebuilt, so a second load raises.
+        """
+        if self._weights_loaded:
+            raise RuntimeError(
+                "Kimi K3 MXFP4 dep16 ModelCore: weights load once; reloading or refitting them is not supported"
+            )
         core_weights.load(self, weights)
+        self._weights_loaded = True
+        reserve_gemm_scratch(torch.device("cuda", torch.cuda.current_device()))
 
     @torch.inference_mode()
     def forward(

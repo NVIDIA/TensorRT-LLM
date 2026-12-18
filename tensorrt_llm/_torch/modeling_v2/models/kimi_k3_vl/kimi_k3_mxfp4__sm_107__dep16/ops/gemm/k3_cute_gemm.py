@@ -46,6 +46,7 @@ from tensorrt_llm._torch.custom_ops.cute_dsl_custom_ops import (
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
 from ... import fgs
+from ...kernels.gemm import dense_gemm_fgs, direct_gemm_fgs, splitk_gemm_fgs
 from ...kernels.gemm.dense_gemm_fgs import run_gemm_fgs
 from ...kernels.gemm.direct_gemm_fgs import DirectTactic, run_direct_dense_fgs
 from ...kernels.gemm.splitk_gemm_fgs import SplitKTactic, default_tactic, run_splitk_dense_fgs
@@ -184,6 +185,17 @@ def _roles(consume: bool, produce: bool) -> _Roles:
     return _Roles(check=consume, wait=not consume, arm=produce, early=produce)
 
 
+def _spin_limit(roles: _Roles) -> int:
+    return fgs.SPIN_LIMIT if roles.check else 0
+
+
+def reserve_scratch(device: torch.device) -> None:
+    """Allocate the FGS GEMMs' retry counters on ``device``. Call it before CUDA graph capture."""
+    dense_gemm_fgs._scratch(device, "retry", dense_gemm_fgs.RETRY_COUNTER_SLOTS)
+    direct_gemm_fgs._scratch_retry_counter(device)
+    splitk_gemm_fgs._scratch_retry_counter(device)
+
+
 # KDA qkvg projection (N, K) and its heads (q | k | v | gate sections of one-tile heads).
 _QKVG = (49152, 7168)
 _QKVG_HEADS = 96
@@ -277,6 +289,7 @@ def _fgs_consume(x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, roles
             pdl_wait_activation=roles.wait,
             exact_smem=exact,
             smem_carveout=VSPLITK_CARVEOUT if exact else None,
+            retry_limit=_spin_limit(roles),
         )
 
 
@@ -295,7 +308,8 @@ def _fgs_rubin(
     n_order: Optional[Tuple[int, int]] = None,
 ) -> None:
     if tactic is None:
-        tactic = _FGS_SMALL_TACTIC if x3.shape[1] <= 64 else _FGS_LARGE_TACTIC
+        # The 2-CTA tactic needs more than one 128-row CTA tile in M for its (2, 1) cluster.
+        tactic = _FGS_SMALL_TACTIC if x3.shape[1] <= 128 else _FGS_LARGE_TACTIC
     run_gemm_fgs(
         x3,
         w3,
@@ -304,6 +318,7 @@ def _fgs_rubin(
         report_valid=roles.check,
         retry_warp=roles.check,
         wait_input=roles.wait,
+        spin_limit=_spin_limit(roles),
         pzo=roles.arm,
         early_trigger=roles.early,
         use_pdl=_PDL,
@@ -322,6 +337,7 @@ def _fgs_direct(x, weight, out, tactic, roles: _Roles, produce: str) -> None:
         DirectTactic(*tactic),
         check_valid=roles.check,
         pdl_wait_activation=roles.wait,
+        spin_limit=_spin_limit(roles),
         pzo=bool(produce),
         early_trigger=roles.early,
         group8=produce == "group8",
@@ -396,6 +412,7 @@ def _fgs_linear(x, weight, out, consume: bool, produce: bool) -> None:
             pzo=roles.arm,
             early_trigger=roles.early,
             tma_store=roles.arm,
+            retry_limit=_spin_limit(roles),
         )
 
 
@@ -475,6 +492,17 @@ class K3Linear(OpWrapper):
     def __call__(
         self, x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        # Every exit releases this read of an input slot: the early returns and a launch that raises too.
+        in_lease = fgs.lease_containing(x)
+        try:
+            return self._call(x, weight, out, in_lease is not None)
+        finally:
+            if in_lease is not None:
+                fgs.consumed(in_lease)
+
+    def _call(
+        self, x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor], consume: bool
+    ) -> torch.Tensor:
         m, k = x.shape
         n = weight.shape[0]
         if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
@@ -486,11 +514,9 @@ class K3Linear(OpWrapper):
         if m == 0 or n == 0:
             return out
         dense = _row_major(x) and _row_major(out)
-        in_lease, out_lease = _fgs_leases(x, out)
-        if in_lease is not None or out_lease is not None:
-            _fgs_linear(x, weight, out, in_lease is not None, out_lease is not None)
-            if in_lease is not None:
-                fgs.consumed(in_lease)
+        produce = fgs.lease_containing(out) is not None
+        if consume or produce:
+            _fgs_linear(x, weight, out, consume, produce)
             return out
         backend, tactic = select(GEMM_TABLE.get((n, k)), m)
         if backend == "fi_direct" and dense:
@@ -623,6 +649,17 @@ class K3Bmm(OpWrapper):
     def __call__(
         self, x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor] = None
     ) -> torch.Tensor:
+        # Every exit releases this read of an input slot: the early returns and a launch that raises too.
+        in_lease = fgs.lease_containing(x)
+        try:
+            return self._call(x, weight, out, in_lease is not None)
+        finally:
+            if in_lease is not None:
+                fgs.consumed(in_lease)
+
+    def _call(
+        self, x: torch.Tensor, weight: torch.Tensor, out: Optional[torch.Tensor], consume: bool
+    ) -> torch.Tensor:
         b, m, k = x.shape
         n = weight.shape[1]
         if x.dtype != torch.bfloat16 or weight.dtype != torch.bfloat16:
@@ -633,7 +670,8 @@ class K3Bmm(OpWrapper):
         if b == 0 or m == 0 or n == 0:
             return out
         if (
-            m > 64
+            not consume
+            and m > 64
             and x.stride(0) == 0
             and weight.is_contiguous()
             and out.transpose(0, 1).is_contiguous()
@@ -643,12 +681,10 @@ class K3Bmm(OpWrapper):
             linear(x[0], weight.view(b * n, k), out.transpose(0, 1).view(m, b * n))
             return out
         _, tactic = select(BMM_TABLE.get((b, n, k)), m)
-        in_lease, out_lease = _fgs_leases(x, out)
-        if in_lease is not None or out_lease is not None:
-            roles = _roles(in_lease is not None, out_lease is not None)
+        produce = fgs.lease_containing(out) is not None
+        if consume or produce:
+            roles = _roles(consume, produce)
             _fgs_rubin(x, weight, out, tactic, roles, FGS_BMM_MAX_CTAS.get((b, n, k)))
-            if in_lease is not None:
-                fgs.consumed(in_lease)
             return out
         _run_bmm(x, weight, out, tactic)
         return out

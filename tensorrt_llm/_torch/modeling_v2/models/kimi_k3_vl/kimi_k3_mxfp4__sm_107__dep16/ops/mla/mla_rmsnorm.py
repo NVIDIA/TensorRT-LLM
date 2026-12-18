@@ -6,6 +6,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...fgs import SPIN_LIMIT
 from ...kernels.mla.mla_rmsnorm import mla_rmsnorm as _mla_rmsnorm
 
 _CHAIN_ROWS = (1, 2, 4, 8, 16, 32, 64)
@@ -48,8 +49,9 @@ class MlaRmsNorm(OpWrapper):
         self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, eps: float
     ) -> torch.Tensor:
         return _mla_rmsnorm(
-            x, weight, out, eps, fgs_consumer=True, fgs_producer=True, fgs_store="tma"
-        )
+            x, weight, out, eps, fgs_consumer=True, fgs_producer=True, fgs_store="tma",
+            fgs_spin_limit=SPIN_LIMIT,
+        )  # fmt: skip
 
     def reference(
         self, x: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, eps: float

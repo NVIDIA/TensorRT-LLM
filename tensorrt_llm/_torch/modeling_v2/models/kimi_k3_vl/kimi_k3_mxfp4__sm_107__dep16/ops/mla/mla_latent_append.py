@@ -6,6 +6,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ...fgs import SPIN_LIMIT
 from ...kernels.mla.mla_latent_append import kv_pool_geometry
 from ...kernels.mla.mla_latent_append import mla_latent_append as _mla_latent_append
 
@@ -87,7 +88,7 @@ class MlaLatentAppend(OpWrapper):
         if fgs:
             _mla_latent_append(
                 q_pe, compressed_kv, k_pe, fused_q, kv_pool, page_table_rows, kv_lens,
-                fgs_consumer=True, fgs_producer=True, fgs_store="tma",
+                fgs_consumer=True, fgs_producer=True, fgs_store="tma", fgs_spin_limit=SPIN_LIMIT,
             )  # fmt: skip
         else:
             _mla_latent_append(

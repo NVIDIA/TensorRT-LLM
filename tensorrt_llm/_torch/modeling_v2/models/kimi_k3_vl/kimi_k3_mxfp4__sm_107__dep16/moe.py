@@ -62,6 +62,7 @@ from ..ops.activation.situ_and_mul import situ_and_mul
 from ..ops.activation.sm107_mlp import GatedMlp
 from ..ops.norm.sm107_norm import RMSNormWeight, rms_norm
 from . import fgs
+from .kernels.moe import shared_expert as shared_expert_kernel
 from .kernels.moe.plan import ExpertWeights, RoutingPlan, bucket_rows, max_permuted, tile_n_for
 from .ops.moe.ep_dispatch_combine import K3EpAllToAll, create_ep_all_to_all
 from .ops.moe.k3_cute_a2a import k3_cute_combine_norm, k3_cute_dispatch
@@ -91,10 +92,13 @@ SF_VEC = 32
 MAX_TOKENS_PER_RANK = 128
 #: Rows per rank the fc1_fc2 and recv_norm edges can serve.
 FGS_MAX_ROWS = 128
-#: Rows up to which the fused router runs; the FP32 gate GEMM and noaux_tc above.
-ROUTER_MAX_ROWS = 64
+#: Rows up to which the fused router runs; the FP32 gate GEMM and noaux_tc above. It covers every decode step
+#: (``MAX_TOKENS_PER_RANK``), so the two paths, whose logits differ in precision, never split one decode batch size.
+ROUTER_MAX_ROWS = 128
 #: Rows of a mix slot (the mix_latent window ends here).
 MIX_MAX_ROWS = 64
+#: Width of the two shared experts the CuTe DSL shared-expert kernels serve.
+SHARED_INTER = 6144
 #: Rows up to which the CuTe DSL shared expert runs.
 SHARED_MAX_ROWS = 32
 #: Rows up to which the entry kernels run on the calling stream, one after the other.
@@ -404,6 +408,11 @@ class K3MoE(nn.Module):
             )
         if not getattr(cfg, "latent_moe_use_norm", False):
             raise ValueError("Kimi K3 MoE expects latent_moe_use_norm=True")
+        shared_width = cfg.moe_intermediate_size * cfg.num_shared_experts
+        if shared_width != SHARED_INTER:
+            raise ValueError(
+                f"Kimi K3 shared-expert kernels serve a {SHARED_INTER}-wide shared expert; got {shared_width}"
+            )
         mapping = model_config.mapping
         self.caps = situ_caps(cfg)
         dtype = torch.bfloat16
@@ -480,6 +489,8 @@ class K3MoE(nn.Module):
 
     def post_load_weights(self) -> None:
         self.routed_experts.post_load_weights()
+        # Every shared-expert scratch size up front: a later, larger one would free buffers a graph captured.
+        shared_expert_kernel.reserve(self.gate.weight.device, SHARED_CTAS, SHARED_MAX_ROWS)
 
     def mix_out(self, rows: int) -> Optional[MixSlot]:
         """The slot the pre-MoE mix writes this layer's input into when ``moe.mix_latent`` runs at ``rows``, else

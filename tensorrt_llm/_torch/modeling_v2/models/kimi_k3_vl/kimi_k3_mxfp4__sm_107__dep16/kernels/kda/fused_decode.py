@@ -41,7 +41,8 @@ are prefetched first, then warp 0 issues the item's boxes (q, k, v and the outpu
 qkvg, g, the 16-B beta chunk its 8 heads share) into shared memory by TMA with
 ``report_valid`` (the TMA unit tests element 0 of every 16 B for the bf16 -0.0 sentinel)
 onto a v1 mbarrier, waits for the primary phase and re-issues every box while a completion
-reports a sentinel; the setup items then read shared memory, and no software load touches a
+reports a sentinel (after ``max_spins`` > 0 re-issues of one item, it prints the wait site and traps); the setup
+items then read shared memory, and no software load touches a
 slot. With the software check (``input_tma`` off) the setup warps instead read every input
 as 16-B chunks with ``ld.relaxed.gpu`` loads; a chunk counts as written once none of its
 lanes is the sentinel. While any lane of a warp holds an unwritten chunk, the whole warp
@@ -65,6 +66,8 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream, make_fake_tensor
 from cutlass.cutlass_dsl import T, dsl_user_op
 from cutlass.utils import SmemAllocator
+
+from ..fgs.wait_timeout import wait_timeout
 
 F32 = cutlass.Float32
 BF16 = cutlass.BFloat16
@@ -1279,6 +1282,9 @@ class KdaDecodeT1:
                 phase = phase ^ 1
                 if invalid:
                     reissues = reissues + 1
+                    if cutlass.const_expr(self.max_spins > 0):
+                        if reissues > self.max_spins:
+                            wait_timeout("KDA decode input")
                     self._tma_issue(
                         gate,
                         tma_x,
@@ -1634,6 +1640,7 @@ def kda_decode_t1(
     fgs_input_check: str = "tma",
     fgs_tma_store: bool = False,
     fgs_max_spins: int = 1 << 16,
+    fgs_spin_limit: int = 0,
 ) -> torch.Tensor:
     """Fused T=1 KDA decode; updates ``conv_state`` and ``state`` rows in place.
 
@@ -1670,7 +1677,8 @@ def kda_decode_t1(
     slots (see the module docstring) instead of waiting for the PDL primary grid, also in a
     persistent grid (every item checks its own inputs): by TMA with ``report_valid`` when
     ``fgs_input_check`` is ``tma``, or by the ``sw`` poll, which falls back to
-    ``griddepcontrol.wait`` after ``fgs_max_spins`` reload rounds. Each of them must be armed
+    ``griddepcontrol.wait`` after ``fgs_max_spins`` reload rounds. With ``fgs_spin_limit`` > 0 the TMA check
+    traps after that many re-issues of one item's boxes. Each of them must be armed
     with -0.0 before its producer runs, have 16-B aligned rows whose stride is a multiple of 8
     elements, and be published in whole 16-B chunks, never as -0.0. The state and conv pools
     and ``state_indices`` are read before any input is validated, so they must be complete
@@ -1712,7 +1720,7 @@ def kda_decode_t1(
     input_tma = fgs_consumer and fgs_input_check == "tma"
     if fgs_consumer and heads % 8:
         raise ValueError("kda_decode_t1: fgs_consumer needs a head count divisible by 8")
-    max_spins = 0
+    max_spins = fgs_spin_limit if input_tma else 0
     if fgs_consumer and not input_tma:
         if fgs_max_spins < 1:
             raise ValueError("kda_decode_t1: fgs_input_check='sw' needs fgs_max_spins >= 1")

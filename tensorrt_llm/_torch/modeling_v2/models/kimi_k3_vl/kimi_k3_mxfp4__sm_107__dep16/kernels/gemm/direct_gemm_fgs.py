@@ -31,8 +31,8 @@ Compile-time consumer roles:
     weight registers stay live instead of being consumed by interleaved rows (spills at 4 outputs x 14 K tiles);
     this mode keeps the default body's register use there.
 - ``relaxed_first`` (diagnostic, ``row``): the first activation loads are ``ld.relaxed.gpu`` as well.
-- ``spin_limit`` (diagnostic): after that many reload rounds a warp (or a chunk-head CTA) stops waiting, uses what it
-  holds and counts a give-up, so a test reports a stuck wait instead of hanging.
+- ``spin_limit``: after that many reload rounds a warp (or a chunk-head CTA) counts a give-up, prints the wait site
+  and traps, so a missed producer stops the step instead of hanging it. 0 waits without a bound.
 - ``pdl_wait_activation``: ``griddepcontrol.wait`` before the weight and activation loads (the default build's
   only wait). Without it the weight rows stream from launch.
 
@@ -72,6 +72,8 @@ from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from ..fgs.wait_timeout import wait_timeout
 
 _VECTOR_WIDTH = 8
 _SUPPORTED_BLOCK_SIZES = (32, 64, 96, 128, 192, 256, 384)
@@ -540,12 +542,16 @@ class DirectFgsGemmKernel:
                 byte_alignment=16,
             )
             rank = block_idx % self.group
+            # The leader's shared memory must be live before a peer stores into it; the wait follows the reduction.
+            cute.arch.cluster_arrive_relaxed()
         with cute.arch.elect_one():
             for mi in cutlass.range_constexpr(num_rows):
                 for ni in cutlass.range_constexpr(outputs_per_block):
                     partials[mi, ni, warp_idx] = acc[mi, ni]
 
         cute.arch.sync_threads()
+        if const_expr(self.gather):
+            cute.arch.cluster_wait()
         if tidx == 0:
             for mi in cutlass.range_constexpr(num_rows):
                 for ni in cutlass.range_constexpr(outputs_per_block):
@@ -703,13 +709,15 @@ class DirectFgsGemmKernel:
 
     @cute.jit
     def _count(self, retry_count: cute.Tensor, rounds, bad):
-        """Lane 0 adds the warp's reload rounds and, if a ``spin_limit`` wait ended unwritten, one give-up."""
+        """Lane 0 adds the warp's reload rounds; a ``spin_limit`` wait that ended unwritten also traps."""
         stuck = cute.arch.vote_any_sync(bad)
         if cute.arch.lane_idx() == 0:
             if rounds > 0:
                 cute.arch.atomic_add(retry_count.iterator, rounds)
             if stuck:
                 cute.arch.atomic_add(retry_count.iterator + 1, Int32(1))
+                if const_expr(self.spin_limit):
+                    wait_timeout("direct GEMM activation")
 
     @cute.jit
     def _chunk_unwritten(
@@ -956,6 +964,10 @@ _SCRATCH_RETRY_COUNTERS: dict[int, _torch.Tensor] = {}
 def _scratch_retry_counter(device: _torch.device) -> _torch.Tensor:
     index = device.index if device.index is not None else _torch.cuda.current_device()
     if index not in _SCRATCH_RETRY_COUNTERS:
+        if _torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "direct FGS GEMM: allocate the retry counter before CUDA graph capture (reserve_scratch)"
+            )
         _SCRATCH_RETRY_COUNTERS[index] = _torch.zeros(
             RETRY_COUNTER_SLOTS, dtype=_torch.int32, device=device
         )
@@ -990,6 +1002,8 @@ def run_direct_dense_fgs(
     ``default_min_ctas_per_sm`` when any role is on and 1 (the default build's) otherwise.
     """
     m, n, k = _validate_runtime_tensors(a, b, out, tactic)
+    if pdl and not (check_valid or pdl_wait_activation):
+        raise ValueError("under PDL the activation needs check_valid or pdl_wait_activation")
     if not check_valid:
         check_mode = "row"
     elif check_mode is None:

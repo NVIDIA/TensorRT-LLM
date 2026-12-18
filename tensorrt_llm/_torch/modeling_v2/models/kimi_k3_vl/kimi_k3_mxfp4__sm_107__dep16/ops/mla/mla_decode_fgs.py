@@ -14,7 +14,8 @@ from cutlass.cute.runtime import from_dlpack
 from tensorrt_llm._torch.attention.kernels.blackwell.mla.mla_helpers import MAX_SPLITS
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
 
-from ...kernels.mla.mla_decode_fgs import LATENT_DIM, ROPE_DIM, KimiK3MlaDecodeFgs
+from ...fgs import SPIN_LIMIT
+from ...kernels.mla.mla_decode_fgs import LATENT_DIM, LSE_TMA_SPLITS, ROPE_DIM, KimiK3MlaDecodeFgs
 
 # The runner's default tactic: mma_qk / mma_pv tilers, non-persistent grid.
 _MMA_QK_TILER = (128, 128)
@@ -48,9 +49,10 @@ def _compile(key: tuple, q_latent, q_rope, c_latent, c_rope, page_table, o, lse,
     clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
     mla = KimiK3MlaDecodeFgs(
         cutlass.Float32, cutlass.Float32, _MMA_QK_TILER, _MMA_PV_TILER, clusters, page_size, 0.0, False, True,
-        var_split, num_heads=heads, seq_len_q=1, reducer_max_splits=MAX_SPLITS if var_split else 32,
+        var_split, num_heads=heads, seq_len_q=1, reducer_max_splits=MAX_SPLITS if var_split else LSE_TMA_SPLITS,
         fgs_consumer=True, fgs_producer=True, fgs_reduction=True, fgs_red_rows=red_rows, fgs_rows_check="tma",
         fgs_lse_check="tma" if var_split else "sw", fgs_q_pace="try", fgs_store="tma",
+        spin_limit=SPIN_LIMIT,
     )  # fmt: skip
     o_ct = (
         from_dlpack(o, assumed_align=16)
@@ -130,6 +132,9 @@ class MlaDecodeFgs(OpWrapper):
         plan: Optional[torch.Tensor],
         softmax_scale: float,
     ) -> torch.Tensor:
+        if plan is not None and split_kv > LSE_TMA_SPLITS:
+            # The reduction's TMA LSE check loads one box of LSE_TMA_SPLITS entries per head.
+            raise ValueError(f"planned decode serves split_kv <= {LSE_TMA_SPLITS}, got {split_kv}")
         batch, heads = fused_q.shape[0], fused_q.shape[1]
         q4 = fused_q.view(batch, 1, heads, -1)
         q_latent = q4[..., :LATENT_DIM].permute(2, 3, 1, 0)

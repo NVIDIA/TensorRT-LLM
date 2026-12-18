@@ -363,10 +363,12 @@ def test_middle_kernel_pzo_early_trigger(name: str) -> None:
     """Consumer of its input and early-triggering PZO producer of its output: equal up to -0.0,
     which it never stores."""
     case = Case(name)
-    # -0.0 rows times positive weight rows give -0.0 without .pzo
-    case.w[:, :16] = case.w[:, :16].abs()
+    # These outputs are -2^-140, which rounds to -0.0 in BF16 without .pzo.
+    case.w[:, :16] = 0.0
+    case.w[:, :16, 0] = -(2.0**-70)
     neg = case.base.clone()
-    neg[: max(1, case.M // 4)] = -0.0
+    neg[: max(1, case.M // 4)] = 0.0
+    neg[: max(1, case.M // 4), ..., 0] = 2.0**-70
     a = case.with_a(neg)
     ref_buf, ref_out = case.new_out()
     run_stock(case, a, ref_out)
@@ -384,6 +386,7 @@ def test_middle_kernel_pzo_early_trigger(name: str) -> None:
     )
     torch.cuda.synchronize()
     canon = bits(ref_buf).clone()
+    assert bool((canon == NEG0).any()), "the stock build produced no -0.0"
     canon[canon == NEG0] = 0
     assert torch.equal(bits(buf), canon)
     assert not bool((bits(out) == NEG0).any())

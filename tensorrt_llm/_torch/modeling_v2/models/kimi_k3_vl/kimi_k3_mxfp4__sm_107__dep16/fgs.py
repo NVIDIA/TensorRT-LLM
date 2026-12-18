@@ -49,6 +49,18 @@ whole forward with one :meth:`EdgeWorkspaces.scope`. An edge has one slot per de
 are re-armed by one batched fill after the last release. Outside a scope, or for a batch outside the row window,
 :func:`acquire` returns None and the producer writes its usual buffer. All streams and events are created before
 capture.
+
+Consumer contract. A consumer build starts under PDL and has no ``griddepcontrol.wait``, so producers that trigger
+their dependents at entry can chain several grids ahead of their own completion, and a consumer can end before its
+producers. A consumer therefore:
+
+1. reads a slot only through the sentinel check (TMA ``report_valid`` or a software poll);
+2. reads any other input only when that input was complete before the chain started (weights, committed KV
+   history, data that a grid with a ``griddepcontrol.wait`` wrote before the chain's first early trigger). An input
+   that the step writes during the chain is a slot: the pre-MoE mix reads the attention-residual bank
+   (``ATTN_RES_BANK``) and the prefix sum (``ATTN_RES_PREFIX``) as slots;
+3. writes into a slot or a persistent buffer, never into a caching-allocator block that an earlier grid may still
+   read.
 """
 
 from __future__ import annotations
@@ -69,6 +81,10 @@ KDA_EDGES = ("kda.x_norm", "kda.qkvg", "kda.bfa", "kda.g", "kda.core_o")
 MLA_CHAIN = "mla.chain"
 MLA_ATTN_O = "mla.attn_o"
 MOE_EDGES = ("moe.recv_norm", "moe.fc1_fc2", "moe.mix_latent")
+#: Inputs of the pre-MoE mix as an ``mla.attn_o`` consumer that the step writes: the snapshot bank (one slot per
+#: snapshot layer, acquired together by :func:`acquire_stack`) and the prefix sum of a layer without a snapshot.
+ATTN_RES_BANK = "attn_res.bank"
+ATTN_RES_PREFIX = "attn_res.prefix"
 #: Edge -> row windows of the decode edge table.
 DEFAULT_EDGES: Dict[str, Tuple[Tuple[int, int], ...]] = {
     "kda.x_norm": ((8, 64),),
@@ -83,6 +99,9 @@ DEFAULT_EDGES: Dict[str, Tuple[Tuple[int, int], ...]] = {
     "moe.mix_latent": ((1, 64),),
 }
 _FAMILIES = frozenset(("kda", "mla", "moe"))
+#: Poll rounds an FGS or combine consumer waits for an input before it reports the wait and traps. A round takes
+#: at least about 0.5 us, so a slow but live producer never reaches it; a missed producer fails in seconds.
+SPIN_LIMIT = 1 << 24
 
 #: KDA chain row window: the span of the ``kda.*`` windows (empty when FGS is off).
 MIN_ROWS = 8
@@ -350,12 +369,22 @@ class EdgeWorkspaces:
             failed = True
             raise
         finally:
-            leaked = self._drain_leases(origin)
-            self.flush()
-            origin.wait_stream(self.reset_stream)
-            self._origin = None
-            for ws in self._workspaces.values():
-                ws._pending = [False] * ws.num_slots
+            leaked = []
+            try:
+                leaked = self._drain_leases(origin)
+                self.flush()
+                origin.wait_stream(self.reset_stream)
+            except Exception as cleanup_error:
+                # The forward's own exception is the one to report.
+                if not failed:
+                    raise
+                logger.error(
+                    f"Kimi K3 FGS: edge slot cleanup after a failed forward also failed: {cleanup_error}"
+                )
+            finally:
+                self._origin = None
+                for ws in self._workspaces.values():
+                    ws._pending = [False] * ws.num_slots
             if leaked and not failed:
                 raise RuntimeError(f"scope ended with unreleased edge slots: {leaked}")
 
@@ -749,6 +778,37 @@ def acquire(
     return lease
 
 
+def acquire_stack(
+    name: str, count: int, rows: int, window: Optional[Tuple[int, int]] = None
+) -> Optional[Tuple[torch.Tensor, List[EdgeLease]]]:
+    """``count`` consecutive slots of ``name`` as one [count, rows, width] tensor and their leases, or None.
+
+    The first acquire of a packed workspace in a scope starts at slot 0, so its slots are adjacent in the storage.
+    Each lease has one reader; the caller releases every lease after the last read of the tensor.
+    """
+    leases: List[EdgeLease] = []
+    for _ in range(count):
+        lease = acquire(name, rows, window=window)
+        if lease is None:
+            for held in leases:
+                release(held)
+            return None
+        leases.append(lease)
+    first = leases[0].tensor
+    width = first.shape[1]
+    if any(
+        lease.tensor.storage_offset() != first.storage_offset() + i * rows * width
+        for i, lease in enumerate(leases)
+    ):
+        for held in leases:
+            release(held)
+        raise RuntimeError(f"edge {name}: {count} slots are not adjacent")
+    stack = leases[0].workspace.storage.as_strided(
+        (count, rows, width), (rows * width, width, 1), first.storage_offset()
+    )
+    return stack, leases
+
+
 def lease_containing(t: torch.Tensor) -> Optional[EdgeLease]:
     """The live lease whose slot holds ``t``'s first element (``t`` may be any view of it), else None."""
     live = getattr(_local, "live", None)
@@ -778,6 +838,12 @@ def consumed(lease: EdgeLease) -> None:
         lease._join(torch.cuda.current_stream())
     else:
         release(lease)
+
+
+def flush() -> None:
+    """Re-arm every slot released so far in the open ``model_scope`` with one batched fill (a no-op outside one)."""
+    if in_scope():
+        _state()[0].flush()
 
 
 def ledger() -> Optional[list]:

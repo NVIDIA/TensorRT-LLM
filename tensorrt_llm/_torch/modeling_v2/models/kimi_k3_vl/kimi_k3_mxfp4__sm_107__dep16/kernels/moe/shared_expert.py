@@ -745,6 +745,10 @@ _SCRATCH: dict = {}
 
 
 def _scratch(device: torch.device, ws_floats: int, tiles: int, key: str) -> Dict[str, torch.Tensor]:
+    # Key on the device index, so reserve(torch.device("cuda")) and a launch on x.device find the same entry.
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     cur = _SCRATCH.get((device, key))
     if cur is None or cur["ws"].numel() < ws_floats or cur["cnt"].numel() < tiles:
         if torch.cuda.is_current_stream_capturing():

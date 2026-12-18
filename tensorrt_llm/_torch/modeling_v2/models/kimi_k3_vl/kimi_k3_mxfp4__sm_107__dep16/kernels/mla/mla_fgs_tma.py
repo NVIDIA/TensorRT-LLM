@@ -32,7 +32,7 @@ import cutlass.cute as cute
 from cutlass import Boolean, Int32
 from cutlass.cute.nvgpu import cpasync
 
-from .mla_fgs import trap
+from ..fgs.wait_timeout import wait_timeout
 
 BF16_PATTERN = cpasync.SentinelPattern.PER_16BYTES_8000
 F32_PATTERN = cpasync.SentinelPattern.PER_16BYTES_80000000
@@ -123,7 +123,7 @@ def checked_load(
                     retries = retries + 1
                     if cutlass.const_expr(spin_limit > 0):
                         if retries > Int32(spin_limit):
-                            trap()
+                            wait_timeout("MLA TMA check")
                     with cute.arch.elect_one():
                         cute.arch.mbarrier_arrive_and_expect_tx(bar, tx_bytes)
                     issue()

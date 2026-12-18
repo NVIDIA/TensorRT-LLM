@@ -31,7 +31,9 @@ Fine-grained sync builds (see :func:`attn_res_mix`): ``fgs_consumer`` reads the 
 producer still runs; the register kernel lands the attention row by a TMA load with ``report_valid`` (hardware
 sentinel check, re-issued by warp 0 while it reads -0.0), the pipe kernel re-reads it in software.
 ``fgs_producer`` (register kernel) triggers its dependents at entry, never stores -0.0 and stages its outputs in
-shared memory for TMA stores, so every 16-byte chunk lands whole.
+shared memory for TMA stores, so every 16-byte chunk lands whole. ``check_rows`` (register consumer) also reads the
+bank and prefix rows as armed slots: one TMA load with ``report_valid``, re-issued like the attention row's.
+``pzo_updated`` stores ``updated`` without -0.0, for an ``updated`` row in an armed slot.
 """
 
 from __future__ import annotations
@@ -46,6 +48,8 @@ from cutlass import BFloat16, Float32, Int32
 from cutlass._mlir.dialects import llvm
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cutlass_dsl import T, dsl_user_op
+
+from ..fgs.wait_timeout import wait_timeout
 
 _VEC = 8
 _LOG2E = 1.4426950408889634
@@ -108,10 +112,14 @@ class AttnResMixKernel:
         fgs_consumer: bool = False,
         fgs_producer: bool = False,
         rearm_prev: bool = False,
+        spin_limit: int = 0,
+        check_rows: bool = False,
+        pzo_updated: bool = False,
     ):
         assert 2 <= num_candidates <= _MAX_CANDIDATES
         assert norm_mode in ("flashinfer", "kimi")
         assert not fgs_consumer or enable_pdl, "the FGS consumer must be launched with PDL"
+        assert not check_rows or fgs_consumer, "check_rows needs the FGS consumer"
         cols_per_thread = _VEC * vecs_per_thread
         assert hidden_size % (cluster_n * cols_per_thread) == 0
         self.N = num_candidates
@@ -133,12 +141,17 @@ class AttnResMixKernel:
         self.enable_pdl = enable_pdl
         self.fgs_consumer = fgs_consumer
         self.fgs_producer = fgs_producer
+        self.spin_limit = spin_limit
+        self.check_rows = check_rows
+        self.pzo_updated = pzo_updated
         self.cols = self.threads * cols_per_thread
         self.tma_load = fgs_consumer
         self.tma_store = fgs_producer
         if self.tma_load or self.tma_store:
             assert self.cols % _TMA_BOX == 0 and self.cols // _TMA_BOX <= 256, self.cols
         self.boxes = self.cols // _TMA_BOX
+        # check_rows: the K bank rows and, with fuse_add, the prefix row land on one barrier.
+        self.rows_bytes = (num_candidates - 1 + int(fuse_add)) * self.cols * 2
         self.early_trigger = fgs_producer
         # rearm_prev: after its tokens each CTA stores -0.0 over its columns of the previous MoE layer's mix slot
         # (the rows it writes, or the previous slot's rows word when given) and CTA (0, 0) stores M into the rows
@@ -152,6 +165,10 @@ class AttnResMixKernel:
         nbytes += 4 * 8 + 64
         if self.tma_load:
             nbytes += self.cols * 2 + 128 + 16
+        if self.check_rows:
+            nbytes += self.rows_bytes + 128 + 16
+            if self.fuse_add:
+                nbytes += 128
         if self.tma_store:
             nbytes += (self.cols * 2 + 128) * (2 if self.fuse_add else 1)
         return nbytes
@@ -246,6 +263,23 @@ class AttnResMixKernel:
         smem_layout = cute.make_layout((_TMA_BOX, self.boxes, 1), stride=(1, _TMA_BOX, self.cols))
         return cpasync.make_tiled_tma_atom(op, m3, smem_layout, (_TMA_BOX, self.boxes, 1))
 
+    def _bank_tma_atom(self, mB: cute.Tensor, M: Int32):
+        """TMA load atom over the bank [K * M, H] viewed as (256, H / 256, M, K); one box covers a CTA's columns
+        of one token in all K slots."""
+        K = self.N - 1
+        m4 = cute.make_tensor(
+            mB.iterator,
+            cute.make_layout(
+                (_TMA_BOX, self.H // _TMA_BOX, M, K), stride=(1, _TMA_BOX, self.H, M * self.H)
+            ),
+        )
+        smem_layout = cute.make_layout(
+            (_TMA_BOX, self.boxes, 1, K), stride=(1, _TMA_BOX, self.cols, self.cols)
+        )
+        return cpasync.make_tiled_tma_atom(
+            cpasync.CopyBulkTensorTileG2SOp(), m4, smem_layout, (_TMA_BOX, self.boxes, 1, K)
+        )
+
     def _launch(
         self,
         mB,
@@ -265,11 +299,15 @@ class AttnResMixKernel:
         stream,
     ):
         vec = (1, _VEC)
-        tma_a = gA3 = tma_o = gO3 = tma_u = gU3 = None
+        tma_a = gA3 = tma_o = gO3 = tma_u = gU3 = tma_b = gB4 = tma_p = gP3 = None
         if self.tma_load:
             tma_a, gA3 = self._tma_atom(
                 cpasync.CopyBulkTensorTileG2SOp(), mA if self.fuse_add else mP
             )
+        if self.check_rows:
+            tma_b, gB4 = self._bank_tma_atom(mB, M)
+            if self.fuse_add:
+                tma_p, gP3 = self._tma_atom(cpasync.CopyBulkTensorTileG2SOp(), mP)
         if self.tma_store:
             tma_o, gO3 = self._tma_atom(cpasync.CopyBulkTensorTileS2GOp(), mO)
             if self.fuse_add:
@@ -293,6 +331,10 @@ class AttnResMixKernel:
             gO3,
             tma_u,
             gU3,
+            tma_b,
+            gB4,
+            tma_p,
+            gP3,
             *rearm,
         ).launch(
             grid=[grid_x, self.C, 1],
@@ -370,6 +412,10 @@ class AttnResMixKernel:
         gO3: Optional[cute.Tensor],
         tma_u: Optional[cute.CopyAtom],
         gU3: Optional[cute.Tensor],
+        tma_b: Optional[cute.CopyAtom],
+        gB4: Optional[cute.Tensor],
+        tma_p: Optional[cute.CopyAtom],
+        gP3: Optional[cute.Tensor],
         mPrev: Optional[cute.Tensor],
         mMineRows: Optional[cute.Tensor],
         mPrevRows: Optional[cute.Tensor],
@@ -412,6 +458,17 @@ class AttnResMixKernel:
             sL = smem.allocate_tensor(BFloat16, row_layout, byte_alignment=128)
             sLv = cute.zipped_divide(sL, (1, _VEC))
             land_bar = smem.allocate_array(cutlass.Int64, num_elems=1)
+        rows = None
+        if cutlass.const_expr(self.check_rows):
+            sB = smem.allocate_tensor(
+                BFloat16,
+                cute.make_layout((K, self.cols), stride=(self.cols, 1)),
+                byte_alignment=128,
+            )
+            sP = sB
+            if cutlass.const_expr(self.fuse_add):
+                sP = smem.allocate_tensor(BFloat16, row_layout, byte_alignment=128)
+            rows_bar = smem.allocate_array(cutlass.Int64, num_elems=1)
         sOv = tSo = tGo = sUv = tSu = tGu = None
         if cutlass.const_expr(self.tma_store):
             sO = smem.allocate_tensor(BFloat16, row_layout, byte_alignment=128)
@@ -430,6 +487,11 @@ class AttnResMixKernel:
             if tidx == 0:
                 cute.arch.mbarrier_v1_init(land_bar, 1)
                 cpasync.prefetch_descriptor(tma_a)
+                if cutlass.const_expr(self.check_rows):
+                    cute.arch.mbarrier_v1_init(rows_bar, 1)
+                    cpasync.prefetch_descriptor(tma_b)
+                    if cutlass.const_expr(self.fuse_add):
+                        cpasync.prefetch_descriptor(tma_p)
             cute.arch.mbarrier_init_fence()
             cute.arch.barrier()
             tSa, tGa = cpasync.tma_partition(
@@ -440,6 +502,38 @@ class AttnResMixKernel:
                 cute.group_modes(
                     cute.local_tile(gA3, (_TMA_BOX, self.boxes, 1), (0, bidy, None)), 0, 3
                 ),
+            )
+        if cutlass.const_expr(self.check_rows):
+            bank_box = cute.make_layout(
+                (_TMA_BOX, self.boxes, 1, K, 1),
+                stride=(1, _TMA_BOX, self.cols, self.cols, K * self.cols),
+            )
+            tSb, tGb = cpasync.tma_partition(
+                tma_b,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(cute.make_tensor(sB.iterator, bank_box), 0, 4),
+                cute.group_modes(
+                    cute.local_tile(gB4, (_TMA_BOX, self.boxes, 1, K), (0, bidy, None, 0)), 0, 4
+                ),
+            )
+            loads = [(tma_b, tGb, tSb)]
+            if cutlass.const_expr(self.fuse_add):
+                tSp, tGp = cpasync.tma_partition(
+                    tma_p,
+                    0,
+                    cute.make_layout(1),
+                    cute.group_modes(cute.make_tensor(sP.iterator, box_layout), 0, 3),
+                    cute.group_modes(
+                        cute.local_tile(gP3, (_TMA_BOX, self.boxes, 1), (0, bidy, None)), 0, 3
+                    ),
+                )
+                loads.append((tma_p, tGp, tSp))
+            rows = (
+                rows_bar,
+                loads,
+                cute.zipped_divide(sB, (1, _VEC)),
+                cute.zipped_divide(sP, (1, _VEC)),
             )
         if cutlass.const_expr(self.tma_store):
             tSo, tGo = cpasync.tma_partition(
@@ -479,6 +573,7 @@ class AttnResMixKernel:
         nstats = cute.make_rmem_tensor(cute.make_layout((1,)), Float32)
         it = Int32(0)
         pphase = Int32(0)
+        rphase = Int32(0)
         for tok in cutlass.range(bidx, M, gdim, unroll=1):
             parity = it & 1
             phase = (it >> 1) & 1
@@ -491,7 +586,7 @@ class AttnResMixKernel:
 
             xs = []
             if cutlass.const_expr(self.tma_load):
-                pphase = self._fgs_token_tma(
+                pphase, rphase = self._fgs_token_tma(
                     xs,
                     gB,
                     gP,
@@ -510,6 +605,8 @@ class AttnResMixKernel:
                     sLv,
                     land_bar,
                     pphase,
+                    rows,
+                    rphase,
                     it,
                     warp,
                 )
@@ -525,6 +622,8 @@ class AttnResMixKernel:
                         last[v] = (last[v].to(Float32) + a.to(Float32)).to(BFloat16)
                         if cutlass.const_expr(self.fgs_producer):
                             self._emit(gU, sUv, tok, col, tidx + v * self.threads, _pzo(last[v]))
+                        elif cutlass.const_expr(self.pzo_updated):
+                            gU[(None, (tok, col))].store(_pzo(last[v]))
                         else:
                             gU[(None, (tok, col))].store(last[v])
                 xs.append(last)
@@ -696,19 +795,24 @@ class AttnResMixKernel:
         sLv: cute.Tensor,
         bar: cute.Pointer,
         pphase: Int32,
+        rows,
+        rphase: Int32,
         it: Int32,
         warp: Int32,
     ):
         """Consumer token body with the hardware check: warp 0 issues the TMA load of this CTA's part of the
         attention row with ``report_valid`` while every warp sums the bank rows; then warp 0 polls the primary
         phase and re-issues the load while it lands with the -0.0 sentinel, the other warps block on the
-        conditional phase (complete and valid). Returns the primary-phase parity to wait for next."""
+        conditional phase (complete and valid). With ``check_rows`` the bank and prefix rows land the same way
+        on their own barrier (``rows``) before the sums. Returns the primary-phase parities to wait for next."""
         K = self.N - 1
         V = self.V
         tidx, _, _ = cute.arch.thread_idx()
         lane = cute.arch.lane_idx()
         tx_bytes = self.cols * 2
         if warp == 0:
+            if cutlass.const_expr(self.check_rows):
+                self._issue_rows(rows, tok)
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(bar, tx_bytes)
             cute.copy(
@@ -719,11 +823,19 @@ class AttnResMixKernel:
                 report_valid=cpasync.SentinelPattern.PER_16BYTES_8000,
             )
         last = []
-        for n in cutlass.range_constexpr(K):
-            row = n * M + tok
-            xs.append([gB[(None, (row, col0 + v * self.threads))].load() for v in range(V)])
-        if cutlass.const_expr(self.fuse_add):
-            last = [gP[(None, (tok, col0 + v * self.threads))].load() for v in range(V)]
+        if cutlass.const_expr(self.check_rows):
+            rphase = self._land_rows(rows, rphase, tok, cnt, it, warp)
+            _, _, sBv, sPv = rows
+            for n in cutlass.range_constexpr(K):
+                xs.append([sBv[(None, (n, tidx + v * self.threads))].load() for v in range(V)])
+            if cutlass.const_expr(self.fuse_add):
+                last = [sPv[(None, (0, tidx + v * self.threads))].load() for v in range(V)]
+        else:
+            for n in cutlass.range_constexpr(K):
+                row = n * M + tok
+                xs.append([gB[(None, (row, col0 + v * self.threads))].load() for v in range(V)])
+            if cutlass.const_expr(self.fuse_add):
+                last = [gP[(None, (tok, col0 + v * self.threads))].load() for v in range(V)]
         for n in cutlass.range_constexpr(K):
             self._row_stats(xs[n], q, stats, n)
         if warp == 0:
@@ -735,6 +847,9 @@ class AttnResMixKernel:
                     pphase = pphase ^ 1
                     if cute.arch.vote_any_sync(invalid):
                         retries = retries + 1
+                        if cutlass.const_expr(self.spin_limit > 0):
+                            if retries > self.spin_limit:
+                                wait_timeout("attention-residual mix input")
                         with cute.arch.elect_one():
                             cute.arch.mbarrier_arrive_and_expect_tx(bar, tx_bytes)
                         cute.copy(
@@ -754,7 +869,49 @@ class AttnResMixKernel:
             cute.arch.mbarrier_wait_conditional(bar, it & 1)
         row = [sLv[(None, (0, tidx + v * self.threads))].load() for v in range(V)]
         self._finish_row(xs, row, last, gU, sUv, q, stats, tok, col0)
-        return pphase
+        return pphase, rphase
+
+    @cute.jit
+    def _issue_rows(self, rows, tok: Int32):
+        """Warp 0: TMA loads of this CTA's columns of the K bank rows and, with ``fuse_add``, the prefix row."""
+        bar, loads, _, _ = rows
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(bar, self.rows_bytes)
+        for i in cutlass.range_constexpr(len(loads)):
+            atom, tG, tS = loads[i]
+            cute.copy(
+                atom,
+                tG[(None, tok)],
+                tS[(None, 0)],
+                tma_bar_ptr=bar,
+                report_valid=cpasync.SentinelPattern.PER_16BYTES_8000,
+            )
+
+    @cute.jit
+    def _land_rows(self, rows, rphase: Int32, tok: Int32, cnt: cute.Tensor, it: Int32, warp: Int32):
+        """Wait until the bank and prefix rows land valid. Warp 0 re-issues them while they land with the
+        sentinel and counts each re-issue in ``cnt[3]``; the other warps block on the conditional phase."""
+        bar = rows[0]
+        if warp == 0:
+            retries = Int32(0)
+            pending = Int32(1)
+            while pending != 0:
+                complete, invalid = cute.arch.mbarrier_try_wait_primary(bar, rphase)
+                if cute.arch.vote_all_sync(complete):
+                    rphase = rphase ^ 1
+                    if cute.arch.vote_any_sync(invalid):
+                        retries = retries + 1
+                        if cutlass.const_expr(self.spin_limit > 0):
+                            if retries > self.spin_limit:
+                                wait_timeout("attention-residual mix bank or prefix row")
+                        with cute.arch.elect_one():
+                            _red_add((cnt.iterator + 3).toint(), Int32(1))
+                        self._issue_rows(rows, tok)
+                    else:
+                        pending = Int32(0)
+        else:
+            cute.arch.mbarrier_wait_conditional(bar, it & 1)
+        return rphase
 
 
 @dsl_user_op
@@ -1696,6 +1853,9 @@ def _compiled(
     fgs_max_spins: int = 1 << 16,
     fgs_producer_check: bool = False,
     rearm: str = "",
+    fgs_spin_limit: int = 0,
+    check_rows: bool = False,
+    pzo_updated: bool = False,
 ):
     """``rearm``: "" (no re-arm), "rows" (the previous slot's first M rows) or "word" (its rows word's rows)."""
     if config[0] == "pipe":
@@ -1729,6 +1889,9 @@ def _compiled(
             fgs_consumer=fgs_consumer,
             fgs_producer=fgs_producer,
             rearm_prev=bool(rearm),
+            spin_limit=fgs_spin_limit,
+            check_rows=check_rows,
+            pzo_updated=pzo_updated,
         )
     entry = kernel
     extra = []
@@ -1792,7 +1955,7 @@ def _producer_check(fgs_check: str, fuse_add: bool, num_candidates: int) -> bool
 def make_fgs_counters(device=None) -> torch.Tensor:
     """Counters of ``fgs_consumer`` calls, never reset by the kernels.
 
-    [warps that waited, re-read rounds, fallbacks, unused].
+    [warps that waited, re-read rounds, fallbacks, bank and prefix TMA re-issues (``fgs_check_rows``)].
     """
     return torch.zeros(4, dtype=torch.int32, device=device or "cuda")
 
@@ -1823,6 +1986,9 @@ def attn_res_mix(
     fgs_links_off: bool = False,
     fgs_trigger: str = "entry",
     rearm_prev: Optional[Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]] = None,
+    fgs_spin_limit: int = 0,
+    fgs_check_rows: bool = False,
+    fgs_pzo_updated: bool = False,
 ):
     """Attention-residual mix (+ optional fused add / output RMSNorm).
 
@@ -1835,15 +2001,23 @@ def attn_res_mix(
     ``fgs_consumer`` skips the PDL wait and reads the attention output -- ``addend``, or ``prefix`` when there is
     none -- while its producer still runs, re-reading 16-B chunks that hold a -0.0 (producers must never store
     -0.0; after ``fgs_max_spins`` rounds the kernel waits for the producer grid); the other inputs must already
-    be complete. Counters go to ``fgs_counters`` (:func:`make_fgs_counters`). ``out`` and
+    be complete, or come from armed slots with ``fgs_check_rows``. Counters go to ``fgs_counters``
+    (:func:`make_fgs_counters`). ``out`` and
     ``updated`` must be given: the kernel may start before the producer ends, so its outputs must not share memory
     the producer still uses. ``fgs_producer`` ("reg" kernel) triggers its dependents at entry and never stores
     -0.0. Both launch with PDL. ``fgs_check`` ("pipe" kernel): "consumer" warps or the "producer" warp test the
     attention row; "auto" takes the producer warp for snapshot sites with N <= 4, where it measured faster.
     The "reg" consumer lands the row by a TMA load with ``report_valid`` and re-issues it while it reads -0.0 (no
-    software poll, no grid-wait fallback); the "reg" producer writes its outputs through shared memory and TMA
+    software poll, no grid-wait fallback); with ``fgs_spin_limit`` > 0 it traps after that many re-issues of one
+    row. The "reg" producer writes its outputs through shared memory and TMA
     stores and triggers its dependents at entry. ``fgs_attn_check``, ``fgs_tma_store``, ``fgs_links_off`` and
     ``fgs_trigger`` accept only those builds ("tma", True, False, "entry").
+
+    ``fgs_check_rows`` ("reg" ``fgs_consumer``): the bank rows and, with ``addend``, the prefix are armed slots. The
+    kernel lands them by TMA loads with ``report_valid`` and re-issues them while a 16-B chunk starts with -0.0, so
+    their producers store whole 16-B chunks; with ``fgs_spin_limit`` > 0 it traps after that many re-issues.
+    ``fgs_pzo_updated`` ("reg", with ``addend``) stores ``updated`` with -0.0 mapped to +0.0, for an ``updated``
+    row in an armed slot.
 
     ``rearm_prev`` (``(prev, rows, prev_rows)``, "reg" ``fgs_producer``): after its own stores the kernel re-arms the
     previous MoE layer's mix slot ``prev`` (bf16 [>= M, H]) with -0.0 over its first M rows, or ``prev_rows[0]`` rows
@@ -1868,6 +2042,10 @@ def attn_res_mix(
     extra = []
     if fgs_producer and config[0] != "reg":
         raise ValueError("attn_res_mix: fgs_producer needs the register kernel")
+    if fgs_check_rows and (not fgs_consumer or config[0] != "reg"):
+        raise ValueError("attn_res_mix: fgs_check_rows needs the register kernel's fgs_consumer")
+    if fgs_pzo_updated and (not fuse_add or config[0] != "reg"):
+        raise ValueError("attn_res_mix: fgs_pzo_updated needs the register kernel and addend")
     if (fgs_consumer and (fgs_links_off or (config[0] == "reg" and fgs_attn_check != "tma"))) or (
         fgs_producer and (not fgs_tma_store or fgs_trigger != "entry")
     ):
@@ -1916,6 +2094,9 @@ def attn_res_mix(
         fgs_max_spins if fgs_consumer else 1 << 16,
         fgs_consumer and config[0] == "pipe" and _producer_check(fgs_check, fuse_add, N),
         rearm,
+        fgs_spin_limit if fgs_consumer and config[0] != "pipe" else 0,
+        fgs_check_rows,
+        fgs_pzo_updated and not fgs_producer,
     )
     if grid_x <= 0:
         grid_x = min(M, _num_sms(prefix.device.index)) if config[0] == "pipe" else M

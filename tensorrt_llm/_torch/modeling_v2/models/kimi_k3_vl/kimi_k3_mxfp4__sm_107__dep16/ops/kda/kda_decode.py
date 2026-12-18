@@ -8,6 +8,7 @@ import torch
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
+from ... import fgs
 from ...kernels.kda.fused_decode import kda_decode_t1, unsupported
 from ..gemm import k3_cute_gemm
 
@@ -60,7 +61,9 @@ def _fgs_build(
     if producer:
         build.update(fgs_producer=True, fgs_tma_store=tma)
     if consumer:
-        build.update(fgs_consumer=True, fgs_input_check="tma" if tma else "sw")
+        build.update(
+            fgs_consumer=True, fgs_input_check="tma" if tma else "sw", fgs_spin_limit=fgs.SPIN_LIMIT
+        )
     if producer and consumer and PERSISTENT_ROWS[0] <= rows <= PERSISTENT_ROWS[1]:
         heads = output.shape[1]
         split = _o_proj_split(rows, heads)

@@ -24,13 +24,13 @@ def _asm(result_type, operands, text, constraints, loc, ip):
 
 @dsl_user_op
 def atom_add_acq_rel(addr: cutlass.Int64, val: Int32, *, loc=None, ip=None) -> Int32:
-    """``atom.acq_rel.gpu.add``: returns the old value."""
+    """``atom.acq_rel.gpu.add``: returns the old value. The memory clobber keeps later loads after the acquire."""
     return Int32(
         _asm(
             T.i32(),
             [cutlass.Int64(addr).ir_value(loc=loc, ip=ip), Int32(val).ir_value(loc=loc, ip=ip)],
             "atom.acq_rel.gpu.global.add.s32 $0, [$1], $2;",
-            "=r,l,r",
+            "=r,l,r,~{memory}",
             loc,
             ip,
         )
@@ -39,7 +39,11 @@ def atom_add_acq_rel(addr: cutlass.Int64, val: Int32, *, loc=None, ip=None) -> I
 
 @dsl_user_op
 def ld_cg_v4(addr: cutlass.Int64, *, loc=None, ip=None):
-    """Four int32 at a 16-byte aligned address, read at L2 (no L1 allocation)."""
+    """Four int32 at a 16-byte aligned address, read at L2 (no L1 allocation).
+
+    A weak load for payload only: the caller orders it behind an acquire (``atom_add_acq_rel`` or a grid wait). Flags
+    and counters are never read with it.
+    """
     res = _asm(
         llvm.StructType.get_literal([T.i32()] * 4),
         [cutlass.Int64(addr).ir_value(loc=loc, ip=ip)],
@@ -53,6 +57,7 @@ def ld_cg_v4(addr: cutlass.Int64, *, loc=None, ip=None):
 
 @dsl_user_op
 def ld_cg_b32(addr: cutlass.Int64, *, loc=None, ip=None) -> Int32:
+    """One int32 read at L2; a weak payload load like :func:`ld_cg_v4`."""
     return Int32(
         _asm(
             T.i32(),

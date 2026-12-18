@@ -108,6 +108,21 @@ def test_off_is_inert(monkeypatch) -> None:
     assert edges.ledger() is None
 
 
+def test_acquire_stack_views_adjacent_slots(fgs_on) -> None:
+    """The stack is one [count, rows, width] view of the leased slots; releasing every lease re-arms them."""
+    rows = 16
+    with edges.model_scope():
+        stack, leases = edges.acquire_stack(EDGE, LAYERS, rows)
+        assert stack.shape == (LAYERS, rows, K)
+        for i, lease in enumerate(leases):
+            assert stack[i].data_ptr() == lease.tensor.data_ptr()
+        assert edges.lease_containing(stack) is leases[0]
+        stack.fill_(1.0)
+        for lease in leases:
+            edges.release(lease)
+    _assert_armed()
+
+
 def test_unreleased_slot_raises(fgs_on) -> None:
     with pytest.raises(RuntimeError, match="unreleased"):
         with edges.model_scope():

@@ -274,9 +274,9 @@ def _load_logical_tp_shard(
     return shard.to(device)
 
 
-#: Permute indices by ``(destination shape, "w31" | "w2", values per scale or -1)``: the same
+#: Permute indices by ``(device, destination shape, "w31" | "w2", values per scale or -1)``: the same
 #: shape always gives the same indices, and computing them costs far more than the shuffle.
-_PERMUTE_INDICES: Dict[Tuple[torch.Size, str, int], torch.Tensor] = {}
+_PERMUTE_INDICES: Dict[Tuple[torch.device, torch.Size, str, int], torch.Tensor] = {}
 
 
 def _w3_w1_permute_indices(
@@ -284,7 +284,7 @@ def _w3_w1_permute_indices(
 ) -> torch.Tensor:
     """Row order of a ``[w3; w1]`` slot: the gated-activation row reorder, then the epilogue-tile
     shuffle (of weight rows, or of scale rows when ``num_elts_per_sf`` is given)."""
-    key = (dst_w3_w1.shape, "w31", int(num_elts_per_sf or -1))
+    key = (dst_w3_w1.device, dst_w3_w1.shape, "w31", int(num_elts_per_sf or -1))
     if key not in _PERMUTE_INDICES:
         permute0 = get_reorder_rows_for_gated_act_gemm_row_indices(dst_w3_w1)
         if num_elts_per_sf is None:
@@ -301,7 +301,7 @@ def _w2_permute_indices(
     dst_w2: torch.Tensor, num_elts_per_sf: Optional[int] = None
 ) -> torch.Tensor:
     """Row order of a ``w2`` slot: the epilogue-tile shuffle of weight rows, or of scale rows."""
-    key = (dst_w2.shape, "w2", int(num_elts_per_sf or -1))
+    key = (dst_w2.device, dst_w2.shape, "w2", int(num_elts_per_sf or -1))
     if key not in _PERMUTE_INDICES:
         if num_elts_per_sf is None:
             permute_indices = get_shuffle_matrix_a_row_indices(dst_w2, EPILOGUE_TILE_M).to(

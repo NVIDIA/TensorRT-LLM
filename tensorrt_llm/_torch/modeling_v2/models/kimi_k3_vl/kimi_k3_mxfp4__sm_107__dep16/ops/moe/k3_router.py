@@ -32,7 +32,9 @@ class K3MoeRouter(OpWrapper):
         _rows(16, "last count with 7 K slices and MMA N 16"),
         _rows(17, "first count with 8 K slices of 896, MMA N 32"),
         _rows(32, "last count of MMA N 32"),
-        _rows(64, "ROUTER_MAX_ROWS: MMA N 64, the largest decode batch the router serves"),
+        _rows(64, "last count of MMA N 64"),
+        _rows(65, "first count of MMA N 128"),
+        _rows(128, "ROUTER_MAX_ROWS: MMA N 128, the largest decode batch the router serves"),
     )
     note = """
     The logits are a TF32 GEMM: x is exact in TF32, the weight is rounded to TF32 on load, FP32 accumulation per K
@@ -63,12 +65,12 @@ class K3MoeRouter(OpWrapper):
         weights: torch.Tensor,
         routed_scaling_factor: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """FP32 logits (TF32 off), noaux_tc's top-16 by ``sigmoid + bias`` (stable descending sort), the weights in
-        FP64 rounded once to BF16 (``ids`` / ``weights`` are not read)."""
+        """FP32 logits (TF32 off), noaux_tc's top-16 by the FP32 ``sigmoid + bias`` (stable descending sort), the
+        weights in FP64 rounded once to BF16 (``ids`` / ``weights`` are not read)."""
         with true_fp32_matmul():
             logits = x.float() @ weight.float().t()
         score = torch.sigmoid(logits.double())
-        key = score + bias.double()
+        key = torch.sigmoid(logits) + bias.float()
         top = torch.sort(key, dim=-1, descending=True, stable=True).indices[:, :TOP_K]
         chosen = torch.gather(score, 1, top)
         w = chosen * routed_scaling_factor / (chosen.sum(-1, keepdim=True) + 1e-20)

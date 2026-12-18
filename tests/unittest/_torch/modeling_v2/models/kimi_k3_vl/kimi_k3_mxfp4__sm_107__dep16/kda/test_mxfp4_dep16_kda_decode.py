@@ -115,7 +115,9 @@ def _build_kwargs(spec: dict) -> dict:
 
 
 def _run(step: _Step, op=kda_decode, **kwargs):
-    conv, state = step.conv.clone(), step.state.clone()
+    # clone() would drop the slot padding.
+    conv, state = (_padded(t, t.stride(0) - t[0].numel()) for t in (step.conv, step.state))
+    assert conv.stride() == step.conv.stride() and state.stride() == step.state.stride()
     # -0.0 everywhere: the producer builds must cover every chunk.
     out = torch.full((step.rows, H, D), -0.0, dtype=torch.bfloat16, device="cuda")
     result = op(

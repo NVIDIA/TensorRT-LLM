@@ -28,7 +28,7 @@ from typing import List, NamedTuple, Optional, Sequence, Tuple
 import pynvml
 import torch
 
-from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory, cuda
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm.bindings import internal as _tllm_internal
 from tensorrt_llm.logger import logger
@@ -486,10 +486,19 @@ def _local_one_sided_mismatch(mapping: Mapping) -> Optional[str]:
     return None
 
 
-def _one_sided_unavailable(mapping: Mapping) -> Optional[str]:
-    """Agree on the exchange before any rank enters its setup collectives."""
-    reasons = MnnvlMemory.get_comm(mapping).allgather(_local_one_sided_mismatch(mapping))
-    return next((reason for reason in reasons if reason is not None), None)
+def _one_sided_unavailable(mapping: Mapping, lamport_rows: int) -> Optional[str]:
+    """Agree on the exchange and its Lamport inboxes before any rank enters its setup collectives."""
+    votes = MnnvlMemory.get_comm(mapping).allgather(
+        (_local_one_sided_mismatch(mapping), lamport_rows)
+    )
+    reason = next((reason for reason, _ in votes if reason is not None), None)
+    rows = [rank_rows for _, rank_rows in votes]
+    if reason is None and len(set(rows)) > 1:
+        return (
+            f"the ranks disagree on the Lamport inbox rows {rows}: set TRTLLM_KIMI_K3_FGS to the same value on "
+            "every rank"
+        )
+    return reason
 
 
 class SentinelRow(NamedTuple):
@@ -579,14 +588,8 @@ def workspace_layout(
 
 
 class K3A2AMnnvlMemory(MnnvlMemory):
-    """The all-to-all workspace: fabric handles (a logical endpoint binds only fabric memory), its own address
-    window."""
-
-    @classmethod
-    def get_allocation_prop(cls, dev_id: int):
-        prop = super().get_allocation_prop(dev_id)
-        prop.requestedHandleTypes = cuda.CUmemAllocationHandleType.CU_MEM_HANDLE_TYPE_FABRIC
-        return prop
+    """The all-to-all workspace, with its own address window. A logical endpoint binds only fabric memory, which
+    ``MnnvlMemory`` allocates on aarch64 hosts."""
 
 
 class K3InboxMnnvlMemory(MnnvlMemory):
@@ -617,7 +620,7 @@ class K3EpAllToAll:
         cute_max_tokens: int,
         lamport_rows: int = 0,
     ) -> None:
-        if (reason := _one_sided_unavailable(mapping)) is not None:
+        if (reason := _one_sided_unavailable(mapping, lamport_rows)) is not None:
             raise RuntimeError(f"the one-sided all-to-all is not available here: {reason}")
         self.mapping = mapping
         self.ep_rank = mapping.moe_ep_rank

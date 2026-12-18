@@ -11,6 +11,7 @@ import torch
 
 pytest.importorskip("cutlass")
 
+from tensorrt_llm._torch.modeling_v2.catalog.moe.noaux_tc_op import noaux_tc_op  # noqa: E402
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_107__dep16.ops.moe.k3_router import (  # noqa: E501, E402
     HIDDEN,
     NUM_EXPERTS,
@@ -45,9 +46,10 @@ def test_router_cells(cell) -> None:
     x = (torch.randn(rows, HIDDEN, generator=gen, device="cuda") + boost @ dual).to(torch.bfloat16)
     ids = torch.empty(rows, TOP_K, dtype=torch.int32, device="cuda")
     weights = torch.empty(rows, TOP_K, dtype=torch.bfloat16, device="cuda")
+    scale = 2.5 if rows == 1 else 1.0
     with validating(k3_moe_router):
-        k3_moe_router(x, weight, bias, ids, weights, 1.0)
-    ref_ids, ref_weights = k3_moe_router.reference(x, weight, bias, ids, weights, 1.0)
+        k3_moe_router(x, weight, bias, ids, weights, scale)
+    ref_ids, ref_weights = k3_moe_router.reference(x, weight, bias, ids, weights, scale)
 
     logits = x.double() @ weight.double().t()
     keys = torch.sigmoid(logits) + bias.double()
@@ -63,3 +65,23 @@ def test_router_cells(cell) -> None:
     ref_w = torch.gather(ref_weights, 1, ref_order).float()[clear]
     # The weights are rounded once to BF16 from scores that differ only by the TF32 logits: one BF16 step.
     torch.testing.assert_close(got_w, ref_w, rtol=2**-7, atol=1e-6)
+
+
+@pytest.mark.parametrize("rows", [129, 2048], ids=["above_decode", "prefill_chunk"])
+def test_noaux_tc_at_the_k3_shape(rows) -> None:
+    """The prefill router, noaux_tc at 896 experts, one group and top-16 on SM107, against its reference. Its own
+    cells cover only the 256-expert grouped shape on SM100 and SM103."""
+    gen = generator(rows)
+    logits = torch.randn(rows, NUM_EXPERTS, generator=gen, device="cuda")
+    bias = torch.randn(NUM_EXPERTS, generator=gen, device="cuda") * 0.01
+    weights, ids = noaux_tc_op(logits, bias, 1, 1, TOP_K, 2.5)
+    ref_weights, ref_ids = noaux_tc_op.reference(logits, bias, 1, 1, TOP_K, 2.5)
+    keys = (torch.sigmoid(logits.double()) + bias.double()).topk(TOP_K + 1, dim=-1).values
+    clear = (keys[:, TOP_K - 1] - keys[:, TOP_K]) > 1e-6
+    assert clear.float().mean().item() > 0.9
+    got_sorted, got_order = ids.to(torch.int32).sort(-1)
+    ref_sorted, ref_order = ref_ids.sort(-1)
+    assert torch.equal(got_sorted[clear], ref_sorted[clear])
+    assert torch.equal(
+        torch.gather(weights, 1, got_order)[clear], torch.gather(ref_weights, 1, ref_order)[clear]
+    )

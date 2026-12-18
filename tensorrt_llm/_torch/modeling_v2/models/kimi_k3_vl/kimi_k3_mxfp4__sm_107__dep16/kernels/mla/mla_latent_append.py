@@ -38,13 +38,16 @@ Fine-grained sync (Lamport) modes:
                 ``report_valid`` (sentinel in element 0 of each 16-B chunk) and re-issues a load while its
                 completion reports a sentinel.
   fgs_producer  (with ``fgs_consumer``) fused_q[..., latent:] and the cache rows are published to FGS consumers:
-                dependents are triggered on entry; the copied chunks hold no -0.0. ``fgs_store="tma"``: the smem
+                dependents are triggered on entry. The copies hold no -0.0 because the inputs hold none: their
+                producers (the q_b and kv_a GEMMs, the kv_a RMSNorm) store -0.0 as +0.0; this kernel copies the bits
+                unchanged. A caller that passes other inputs must give the same guarantee. ``fgs_store="tma"``: the smem
                 tiles leave through TMA stores (the fused_q rope tile and the 1152-B cache row), else every 16-B
                 chunk is one ``st.global.v4``.
 In the FGS modes the page table is not written (the decode kernel prefetches it before its first wait, so it must be
 complete before the step: ``mla_decode_page_table``).
 """
 
+import os
 from typing import Callable, Optional
 
 import cuda.bindings.driver as cuda
@@ -55,12 +58,27 @@ from cutlass.base_dsl.dsl import BaseDSL
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import make_ptr
 
+from ..fgs.wait_timeout import _trap
 from . import mla_fgs_tma as tma
 from .mla_fgs import st_global_v4
 
 THREADS = 256
 VEC = 8  # bf16 elements per 16-byte access
 STORES = ("thread", "tma")
+# "1" builds the append with a range check on every page-table row (debug only; the default build has none).
+DEBUG_CHECKS_ENV = "TRTLLM_KIMI_K3_DEBUG_CHECKS"
+
+
+@cute.jit
+def _check_pool_row(row: cutlass.Int32, mPool: cute.Tensor):
+    """Trap when a page-table row is outside the latent pool. Called only in debug builds."""
+    rows = cutlass.Int32(cute.size(mPool, mode=[0]))
+    if row < cutlass.Int32(0):
+        cute.printf("Kimi K3 latent append: pool row %d outside [0, %d)", row, rows)
+        _trap()
+    if row >= rows:
+        cute.printf("Kimi K3 latent append: pool row %d outside [0, %d)", row, rows)
+        _trap()
 
 
 @cute.jit
@@ -144,6 +162,7 @@ def _append_tma(
     page_size: cutlass.Constexpr,
     tma_store: cutlass.Constexpr,
     spin_limit: cutlass.Constexpr,
+    debug_checks: cutlass.Constexpr,
 ):
     """One CTA per token: q_pe (H, rope) and the cache row [compressed_kv | k_pe] TMA-loaded into smem on two
     barriers (re-issued while invalid), then stored by TMA or by 16-B thread stores."""
@@ -176,6 +195,8 @@ def _append_tma(
             cutlass.Int32(mPtIn[b * pt_in_stride + pos // cutlass.Int32(page_size)]) + page_offset
         )
         row_index = page * cutlass.Int32(page_size) + pos % cutlass.Int32(page_size)
+        if cutlass.const_expr(debug_checks):
+            _check_pool_row(row_index, mPool)
     if warp_idx == 0:
         gQ = cute.local_tile(tma_q, (1, num_heads, rope), (None, 0, 0))
         tSq, tGq = cpasync.tma_partition(
@@ -315,6 +336,7 @@ def _latent_append_kernel(
     tma_in: cutlass.Constexpr,
     tma_store: cutlass.Constexpr,
     spin_limit: cutlass.Constexpr,
+    debug_checks: cutlass.Constexpr,
 ):
     if cutlass.const_expr(producer):
         cute.arch.griddepcontrol_launch_dependents()
@@ -336,7 +358,7 @@ def _latent_append_kernel(
             _append_tma(
                 mQpe, mFusedQ, mCkv, mKpe, mPool, mPtIn, mKvLens, atom_q, tma_q, atom_ckv, tma_ckv, atom_kpe,
                 tma_kpe, atom_fq, tma_fq, atom_row, tma_row, seq_len_q, pt_in_stride, page_offset,
-                pool_row_stride, num_heads, latent, rope, page_size, tma_store, spin_limit,
+                pool_row_stride, num_heads, latent, rope, page_size, tma_store, spin_limit, debug_checks,
             )  # fmt: skip
         else:
             if cutlass.const_expr(write_meta):
@@ -374,6 +396,10 @@ def _latent_append_kernel(
                         cutlass.Int32(mPtIn[b * pt_in_stride + pos // cutlass.Int32(page_size)])
                         + page_offset
                     )
+                    if cutlass.const_expr(debug_checks):
+                        _check_pool_row(
+                            page * cutlass.Int32(page_size) + pos % cutlass.Int32(page_size), mPool
+                        )
                     dst = (
                         cutlass.Int64(page) * cutlass.Int64(page_size)
                         + cutlass.Int64(pos % cutlass.Int32(page_size))
@@ -455,6 +481,7 @@ def _latent_append_host(
     tma_in: cutlass.Constexpr,
     tma_store: cutlass.Constexpr,
     spin_limit: cutlass.Constexpr,
+    debug_checks: cutlass.Constexpr,
 ):
     mQpe = cute.make_tensor(
         q_pe_ptr,
@@ -546,6 +573,7 @@ def _latent_append_host(
         tma_in,
         tma_store,
         spin_limit,
+        debug_checks,
     ).launch(
         grid=(ctas_q + ctas_kv + ctas_pt + n_meta, 1, 1),
         block=(THREADS, 1, 1),
@@ -573,7 +601,7 @@ def _compiled(key: tuple, addrs, stream) -> Callable:
     fn = _COMPILED.get(key)
     if fn is None:
         (num_heads, latent, rope, page_size, write_pt, write_meta, consumer, producer, tma_in, tma_store,
-         spin_limit) = key  # fmt: skip
+         spin_limit, debug_checks) = key  # fmt: skip
         one32, eight64 = cutlass.Int32(1), cutlass.Int64(8)
         with BaseDSL.enable_pyir():
             fn = cute.compile(
@@ -593,6 +621,7 @@ def _compiled(key: tuple, addrs, stream) -> Callable:
                 tma_in,
                 tma_store,
                 spin_limit,
+                debug_checks,
             )
         _COMPILED[key] = fn
     return fn
@@ -711,6 +740,10 @@ def mla_latent_append(
         num_heads > 256 or rope > 256 or latent % 64 or rope % 64 or (latent + rope) % 64
     ):
         raise ValueError("the TMA append needs H, rope <= 256 and latent / rope multiples of 64")
+    if tma_in and (num_heads * rope // VEC) % THREADS:
+        raise ValueError(
+            f"the TMA append stores H * rope / {VEC} q_pe chunks with {THREADS} threads per pass"
+        )
     if page_table_rows.dtype != torch.int32 or page_table_rows.stride(1) != 1:
         raise ValueError("page_table_rows must be int32 with unit last stride")
     if kv_lens.dtype != torch.int32 or not kv_lens.is_contiguous() or kv_lens.numel() < batch:
@@ -774,8 +807,9 @@ def mla_latent_append(
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     spin_limit = fgs_spin_limit if fgs_consumer else 0
+    debug_checks = os.environ.get(DEBUG_CHECKS_ENV, "0") == "1"
     key = (num_heads, latent, rope, page_size, write_pt, write_meta, fgs_consumer, fgs_producer, tma_in, tma_store,
-           spin_limit)  # fmt: skip
+           spin_limit, debug_checks)  # fmt: skip
     fn = _compiled(key, addrs, stream)
     i32, i64 = cutlass.Int32, cutlass.Int64
     fn(
@@ -828,7 +862,7 @@ def mla_decode_page_table(
     pt = page_table_rows.data_ptr()
     addrs = (base, base, base, base, base, pt, pt, page_table_out.data_ptr(), pt, pt, pt)
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
-    key = (1, 8, 8, kv_pool.shape[2], True, False, False, False, False, False, 0)
+    key = (1, 8, 8, kv_pool.shape[2], True, False, False, False, False, False, 0, False)
     fn = _compiled(key, addrs, stream)
     i32, i64 = cutlass.Int32, cutlass.Int64
     fn(

@@ -1212,6 +1212,37 @@ finally:
     assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
 
 
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_context_release_drops_cached_hardware_info_function(monkeypatch, release_fails):
+    """A cached CUfunction dies with its primary context, whose handle the next context can reuse."""
+    import cutlass.utils
+    from cuda.bindings import driver
+
+    from tensorrt_llm._torch import cute_dsl_utils
+
+    ok = driver.CUresult.CUDA_SUCCESS
+    released = driver.CUresult.CUDA_ERROR_INVALID_CONTEXT if release_fails else ok
+    monkeypatch.setattr(driver, "cuCtxGetCurrent", lambda: (ok, None))
+    monkeypatch.setattr(driver, "cuInit", lambda flags: (ok,))
+    monkeypatch.setattr(driver, "cuDeviceGet", lambda ordinal: (ok, ordinal))
+    monkeypatch.setattr(driver, "cuDevicePrimaryCtxRetain", lambda dev: (ok, object()))
+    monkeypatch.setattr(driver, "cuCtxPushCurrent", lambda ctx: (ok,))
+    monkeypatch.setattr(driver, "cuCtxPopCurrent", lambda: (ok, None))
+    monkeypatch.setattr(driver, "cuDevicePrimaryCtxRelease", lambda dev: (released,))
+    cache = {0: "function 0", 1: "function 1"}
+    monkeypatch.setattr(cutlass.utils.HardwareInfo, "_device_function_cache", cache)
+
+    if release_fails:
+        with pytest.raises(RuntimeError, match="cuDevicePrimaryCtxRelease"):
+            with cute_dsl_utils.ensure_cuda_context(0):
+                pass
+        assert cache == {0: "function 0", 1: "function 1"}
+    else:
+        with cute_dsl_utils.ensure_cuda_context(0):
+            assert 0 in cache
+        assert cache == {1: "function 1"}
+
+
 @pytest.mark.parametrize("split_k", [1, 2, 3, 4])
 def test_prequantized_split_k_tactics(split_k):
     mod = _kernel_module()

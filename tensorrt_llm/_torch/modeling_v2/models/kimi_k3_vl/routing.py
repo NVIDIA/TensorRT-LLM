@@ -869,14 +869,17 @@ def _check_sm107(model_config: ModelConfig, llm_args: TorchLlmArgs) -> str:
 _MXFP4_FORMAT = "mxfp4-pack-quantized"
 _MXFP4_DEP16_TARGET = "kimi_k3_mxfp4__sm_107__dep16"
 # (routed expert hidden size, routed expert width, attention-residual block, first dense layers, MoE layer
-# frequency), read from ``text_config``.
-_MXFP4_DEP16_SHAPE = (3584, 3072, 12, 1, 1)
+# frequency, MLA NoPE / RoPE / V head dims), read from ``text_config``.
+_MXFP4_DEP16_SHAPE = (3584, 3072, 12, 1, 1, 128, 64, 128)
 _MXFP4_DEP16_SHAPE_FIELDS = (
     "routed_expert_hidden_size",
     "moe_intermediate_size",
     "attn_res_block_size",
     "first_k_dense_replace",
     "moe_layer_freq",
+    "qk_nope_head_dim",
+    "qk_rope_head_dim",
+    "v_head_dim",
 )
 # The KDA layer of linear_attn_config the decode and prefill kernels run.
 _MXFP4_DEP16_KDA = {"num_heads": 96, "head_dim": 128, "short_conv_kernel_size": 4}
@@ -1047,6 +1050,33 @@ def _mxfp4_dep16_layout_mismatch(mapping: Mapping, llm_args: TorchLlmArgs) -> Op
     return None
 
 
+def _nvlink_fabric() -> bool:
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    return MnnvlMemory.supports_mnnvl()
+
+
+def _logical_endpoint_api_missing() -> Optional[str]:
+    from .kimi_k3_mxfp4__sm_107__dep16.ops.moe.cft_endpoints import _driver
+
+    try:
+        _driver()
+    except (OSError, RuntimeError) as e:
+        return str(e)
+    return None
+
+
+def _mxfp4_dep16_fabric_mismatch() -> Optional[str]:
+    """Why this GPU cannot run the dep16 MoE all-to-all, or None. It needs the ranks on one NVLink fabric and the
+    driver's counted logical endpoint API, also with FGS off."""
+    if not _nvlink_fabric():
+        return "the MoE all-to-all needs every rank on one NVLink fabric (MNNVL), which this GPU does not report"
+    missing = _logical_endpoint_api_missing()
+    if missing is not None:
+        return f"the MoE all-to-all needs the driver's counted logical endpoint API ({missing})"
+    return None
+
+
 def _mxfp4_dep16_engine_mismatch(
     model_config: ModelConfig, llm_args: TorchLlmArgs
 ) -> Optional[str]:
@@ -1091,6 +1121,9 @@ def _mxfp4_dep16_engine_mismatch(
         )
     if getattr(llm_args, "torch_compile_config", None) is not None:
         return "torch_compile_config set: torch.compile does not trace the dep16 ModelCore"
+    prefill_cg = getattr(llm_args, "prefill_cuda_graph_backend", None)
+    if prefill_cg is not None and str(prefill_cg).lower() != "disabled":
+        return f"prefill_cuda_graph_backend={prefill_cg!r}: the dep16 ModelCore runs prefill without CUDA graphs"
     if (llm_args.max_beam_width or 1) > 1:
         return f"max_beam_width {llm_args.max_beam_width}: the dep16 ModelCore runs beam width 1"
     kv = llm_args.kv_cache_config
@@ -1154,6 +1187,7 @@ def _check_sm107_mxfp4(model_config: ModelConfig, llm_args: TorchLlmArgs) -> boo
         lambda: _mxfp4_dep16_quant_mismatch(model_config, text),
         lambda: _mxfp4_dep16_layout_mismatch(model_config.mapping, llm_args),
         lambda: _mxfp4_dep16_engine_mismatch(model_config, llm_args),
+        _mxfp4_dep16_fabric_mismatch,
     ):
         mismatch = check()
         if mismatch is not None:

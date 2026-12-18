@@ -1229,5 +1229,9 @@ def run(
     stream = cuda.CUstream(torch.cuda.current_stream(x.device).cuda_stream)
     compiled = _compiled.get(key)
     if compiled is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                f"router: {tokens} tokens need a kernel compile; run this batch size once before CUDA graph capture"
+            )
         compiled = _compiled[key] = cute.compile(K3MoeRouterKernel(*key), *args, stream)
     compiled(*args, stream)

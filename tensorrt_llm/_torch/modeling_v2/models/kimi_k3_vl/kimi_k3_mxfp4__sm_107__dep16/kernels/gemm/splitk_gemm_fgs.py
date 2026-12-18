@@ -71,6 +71,8 @@ from cutlass.cute.nvgpu import tcgen05
 from cutlass.cute.runtime import from_dlpack
 from cutlass.cutlass_dsl import T, dsl_user_op
 
+from ..fgs.wait_timeout import wait_timeout
+
 #: Per-CTA SMEM capacity reported by CuTeDSL on SM100/SM103.
 _SMEM_CAPACITY_BYTES = utils.get_smem_capacity_in_bytes("sm_100")
 
@@ -406,7 +408,7 @@ EPILOG_BARRIER = 1
 #: Epilogue warp that issues the tma_store of the staged tile.
 TMA_STORE_WARP = 4
 
-#: Slots of the retry counter: activation re-issues, stages released invalid after retry_limit.
+#: Slots of the retry counter: activation re-issues, stages that exceeded retry_limit.
 RETRY_COUNTER_SLOTS = 2
 
 
@@ -440,6 +442,10 @@ class SplitKFgsGemmKernel:
             raise ValueError("retry_limit applies only with report_valid")
         if ready_wait and (report_valid or not pdl_wait_activation):
             raise ValueError("ready_wait replaces the plain activation wait")
+        if has_bias and use_pdl and not pdl_wait_activation:
+            raise ValueError(
+                "the bias / addend is not a slot: it needs pdl_wait_activation under PDL"
+            )
         self.acc_dtype = cutlass.Float32
         self.cta_m = tactic.mma_m
         self.cta_n = tactic.mma_n
@@ -457,9 +463,9 @@ class SplitKFgsGemmKernel:
         self.addend = addend
         self.ready_wait = ready_wait
         self.l2_prefetch = l2_prefetch
-        # Per-CTA re-issue budget after which an invalid stage is released with
-        # its sentinel data (counted in retry_count[1]), so a never-published
-        # stage cannot hang the kernel. Diagnostic builds only; 0 retries forever.
+        # Per-CTA re-issue budget after which the CTA prints the wait site and
+        # traps, so a never-published stage stops the step instead of hanging
+        # it. 0 retries forever.
         self.retry_limit = retry_limit
         # FlashInfer requests the whole SM100 capacity, which keeps every other
         # CTA off the SM; exact_smem requests the tactic's footprint (plus the
@@ -885,9 +891,8 @@ class SplitKFgsGemmKernel:
                             if cutlass.const_expr(self.retry_limit > 0):
                                 give_up = retries > self.retry_limit
                             if give_up:
-                                # Complete the phase without a load; the stage
-                                # keeps its sentinel data.
                                 unchecked = unchecked + 1
+                                wait_timeout("split-K GEMM activation")
                                 with cute.arch.elect_one():
                                     cute.arch.mbarrier_arrive(bar_full + stage)
                                     cute.arch.mbarrier_arrive(bar_full + stage)
@@ -1374,6 +1379,10 @@ _SCRATCH_RETRY_COUNTERS: dict[int, _torch.Tensor] = {}
 def _scratch_retry_counter(device: _torch.device) -> _torch.Tensor:
     index = device.index if device.index is not None else _torch.cuda.current_device()
     if index not in _SCRATCH_RETRY_COUNTERS:
+        if _torch.cuda.is_current_stream_capturing():
+            raise RuntimeError(
+                "split-K FGS GEMM: allocate the retry counter before CUDA graph capture (reserve_scratch)"
+            )
         _SCRATCH_RETRY_COUNTERS[index] = _torch.zeros(
             RETRY_COUNTER_SLOTS, dtype=_torch.int32, device=device
         )
@@ -1406,8 +1415,8 @@ def run_splitk_dense_fgs(
     """Run ``A[M,K] @ B[K,N]`` with the ``mm_bf16`` layouts; ``a`` is the FGS-checked operand.
 
     ``retry_counter`` (int32, ``RETRY_COUNTER_SLOTS`` elements) accumulates the
-    activation re-issues and, with ``retry_limit``, the stages released invalid
-    after a CTA exceeded its re-issue budget. ``exact_smem`` and
+    activation re-issues. A CTA that exceeds ``retry_limit`` re-issues traps
+    with the wait site. ``exact_smem`` and
     ``smem_carveout`` (percent, CUDA preferred carveout) let a consumer CTA share
     an SM with a concurrently running producer. ``pzo``, ``early_trigger`` and
     ``tma_store`` are the producer roles (module docstring). ``addend`` takes ``bias`` as a ``[M, N]``

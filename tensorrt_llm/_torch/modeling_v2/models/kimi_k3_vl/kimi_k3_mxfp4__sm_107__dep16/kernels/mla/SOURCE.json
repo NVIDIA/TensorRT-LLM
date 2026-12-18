@@ -8,9 +8,10 @@
         "Constructor argument tuning: a dict of overrides of the _setup_attributes and register-split attributes (kv_stage, num_regs_*, rescale_threshold, ...) and 'persistent', which the caller reads.",
         "The sO shared-memory buffer is allocated only for the TMA-store epilogue; the st.global epilogue keeps 64 elements, so four K/V stages of a 192-wide head fit on SM107.",
         "The constructor rejects a q_stage tuning other than 2: the kernel is built for two Q tiles.",
-        "Imports the family FMHA helpers (kimi_k3_vl/kernels/k3r_mla_ctx/k3_context_fmha_helpers.py) instead of a vendored copy of FlashInfer's helpers."
+        "Imports the family FMHA helpers (kimi_k3_vl/kernels/k3r_mla_ctx/k3_context_fmha_helpers.py) instead of a vendored copy of FlashInfer's helpers.",
+        "Forms the st.global output offset in Int64, so a packed prefill past 2^31 output elements does not wrap."
       ],
-      "sha256": "2bead3d09ca3594db8dfc2f1d721a1bad81485f6f907ce3283872cca3467e530"
+      "sha256": "bae9badd839e13a56f2855fe23ae951594ee3bce439a24e04bd4108057801fb2"
     },
     "mla_rmsnorm.py": {
       "source": "derived from FlashInfer's flashinfer/norm/kernels/rmsnorm.py (RMSNormKernel, single-CTA case)",

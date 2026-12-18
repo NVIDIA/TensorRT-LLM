@@ -23,6 +23,9 @@ together, so the shuffles that follow see a converged warp. After ``max_spins``
 rounds the warp falls back to ``griddepcontrol.wait`` (producer grid complete) and
 takes the values it then reads. Optional ``stats`` (int32 [2]) accumulates reload
 rounds per thread and fallbacks per thread.
+
+The consumer build checks only o and skips ``griddepcontrol.wait``: the caller must make sure
+that z is written and that earlier readers of out are complete before this grid starts.
 """
 
 from functools import cache

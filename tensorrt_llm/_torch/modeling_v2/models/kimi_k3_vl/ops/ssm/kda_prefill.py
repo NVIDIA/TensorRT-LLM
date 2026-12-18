@@ -128,8 +128,9 @@ class KdaPrefill(OpWrapper):
         cu_chunks: Optional[torch.Tensor] = None,
         sm_reserve: int = 0,
     ) -> torch.Tensor:
-        qf = torch.nn.functional.normalize(q.float(), dim=-1, eps=1e-12) * scale
-        kf = torch.nn.functional.normalize(k.float(), dim=-1, eps=1e-12)
+        # FLA's l2norm, as the prefill and decode kernels compute it.
+        qf = q.float() * torch.rsqrt(q.float().square().sum(-1, keepdim=True) + 1e-6) * scale
+        kf = k.float() * torch.rsqrt(k.float().square().sum(-1, keepdim=True) + 1e-6)
         vf = v.float()
         gate = g.float() + dt_bias.float().reshape(q.shape[-2:])
         rate = A_log.float().exp().reshape(-1, 1)

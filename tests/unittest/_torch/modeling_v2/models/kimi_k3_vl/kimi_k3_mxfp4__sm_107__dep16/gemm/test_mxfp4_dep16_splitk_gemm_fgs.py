@@ -244,9 +244,13 @@ def test_producer_build_changes_only_negative_zero(shape: str, m: int, store: st
     tactic = fgs.SplitKTactic(*tactics[m])
     torch.manual_seed(m)
     x = torch.randn(m, k, device="cuda").to(torch.bfloat16)
-    x[: m // 2] = -0.0
     w = (torch.randn(n, k, device="cuda") * 0.02).to(torch.bfloat16)
-    w[:16] = w[:16].abs()  # -0.0 rows times positive weight rows: -0.0 without .pzo
+    # These outputs are -2^-140, which rounds to -0.0 in BF16 without .pzo.
+    neg0_rows = max(1, m // 2)
+    x[:neg0_rows] = 0.0
+    x[:neg0_rows, 0] = 2.0**-70
+    w[:16] = 0.0
+    w[:16, 0] = -(2.0**-70)
 
     def run(**flags):
         buf = torch.full((m + 1, n), float("nan"), device="cuda", dtype=torch.bfloat16)
@@ -257,6 +261,7 @@ def test_producer_build_changes_only_negative_zero(shape: str, m: int, store: st
     prod = run(**PRODUCER, **STORES[store])
     torch.cuda.synchronize()
     canon = plain.view(torch.int16).clone()
+    assert bool((canon == NEG0).any()), "the plain build produced no -0.0"
     canon[canon == NEG0] = 0
     assert torch.equal(prod.view(torch.int16), canon)
     assert bool(torch.isnan(prod[m].float()).all())

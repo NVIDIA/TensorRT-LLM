@@ -263,7 +263,8 @@ def _rank_one_sided() -> dict:
         payloads = [_payload(r, counts[r], seed, real[r]) for r in range(WORLD)]
         x, x_sf, ids, w = payloads[rank]
         with validating(*entries):
-            recv = a2a.dispatch(x, x_sf, ids, w, counts)
+            # A peer that finished the combine may start the next cell and overwrite this workspace.
+            recv = [r.clone() for r in a2a.dispatch(x, x_sf, ids, w, counts)]
             payload = a2a.combine_payload(HIDDEN, torch.bfloat16)
             payload.copy_(_moe(rank, recv[0], recv[2], recv[3]))
             out = a2a.combine(payload, payload_in_workspace=True)

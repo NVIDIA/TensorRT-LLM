@@ -438,6 +438,11 @@ def _shape(rows: int, num_local: int) -> tuple:
 
 @functools.lru_cache(maxsize=None)
 def _compiled(num_local: int, tile_n: int, ctas: int, warps: int, *options):
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "routing plan: a new kernel configuration needs a compile; run this batch size once before CUDA graph "
+            "capture"
+        )
     kernel = K3MoeRoutingKernel(num_local, tile_n, ctas, warps, *options)
     ids = cute.runtime.make_fake_compact_tensor(
         Int32, (cute.sym_int(), TOP_K), stride_order=(1, 0), assumed_align=16
