@@ -428,13 +428,14 @@ class StandbyInstance:
                 self.mutated = previously_mutated if recoverable or action == "drain" else True
                 return self._finish_command()
         finally:
-            if self.thread.watchdog is not None:
-                if time.monotonic() >= deadline:
-                    # Memory work can return before the expired timer runs.
-                    # Let its single callback own termination, including MPI_Abort.
-                    self.thread.watchdog.join()
-                else:
-                    self.thread.watchdog.cancel()
+            watchdog = self.thread.watchdog
+            if watchdog is not None:
+                # An expired timer owns termination even if its callback has
+                # not run yet. A cancelled timer must also exit before return.
+                if time.monotonic() < deadline:
+                    watchdog.cancel()
+                watchdog.join()
+                self.thread.watchdog = None
             self.thread.communicator = None
             self.thread.authorized = False
             self.thread.deadline = None

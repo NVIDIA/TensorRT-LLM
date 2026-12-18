@@ -254,6 +254,7 @@ def test_watchdog_covers_managed_memory_mutation(
         kill.assert_called_once_with(diagnostics=False, communicator=communicator)
         assert result.result(timeout=10)["last_error"] == "native mutation failed"
     timer.return_value.cancel.assert_called_once()
+    timer.return_value.join.assert_called_once()
     assert not queue.can_enqueue_request()
 
 
