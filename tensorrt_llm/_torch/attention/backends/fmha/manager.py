@@ -836,7 +836,7 @@ class FmhaManager:
         cache_key: _FmhaCacheKey | None = None,
     ) -> Fmha | None:
         if attn.is_mla_enable:
-            return self._select_mla(attn, q, k, v, metadata, forward_args, cache_key=cache_key)
+            return self._select_mla(q, k, v, metadata, forward_args, attn=attn, cache_key=cache_key)
         declined = tuple(
             fmha
             for fmha, serves in self._mixed_generation_choices(metadata, forward_args)
@@ -1053,13 +1053,13 @@ class FmhaManager:
 
     def _select_mla(
         self,
-        attn: TrtllmAttention,
         q: torch.Tensor,
         k: torch.Tensor | None,
         v: torch.Tensor | None,
         metadata: TrtllmAttentionMetadata,
         forward_args: AttentionForwardArgs,
         *,
+        attn: TrtllmAttention | None = None,
         cache_key: _FmhaCacheKey | None = None,
     ) -> Fmha | None:
         if forward_args.attention_input_type == AttentionInputType.context_only:
@@ -1069,9 +1069,12 @@ class FmhaManager:
         else:
             return None
 
-        candidates = self._rank_candidates(
-            attn, q, metadata, forward_args, phase=phase, cache_key=cache_key
-        )
+        if getattr(self, "_selector", None) is not None and attn is not None:
+            candidates = self._rank_candidates(
+                attn, q, metadata, forward_args, phase=phase, cache_key=cache_key
+            )
+        else:
+            candidates = self.fmha_libs
         for fmha in candidates:
             if isinstance(fmha, PhasedFmha):
                 supported = fmha.is_supported(

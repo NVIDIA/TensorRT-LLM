@@ -670,3 +670,113 @@ def test_minimax_m3_sm103_tp4_target_fmha_rules_loading_and_ranking():
     ranked, matched = cfg.fmha_selector.rank_library_names(draft_bf16, expanded)
     assert ranked[:3] == ["trtllm_gen", "flashinfer_trtllm_gen", "prims_ts"]
     assert matched == ("sm103_drafter_gqa_generation_bf16_prefer_trtllm_gen",)
+
+
+def test_cute_dsl_mla_sm103_vs_sm100_perf_thresholds() -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import CuteDslMlaFmha
+
+    with patch(
+        "tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla.get_sm_version",
+        return_value=103,
+    ):
+        for seq_len_q in (1, 2, 4):
+            ok, _ = CuteDslMlaFmha._is_perf_favorable(128, 1, seq_len_q, torch.float8_e4m3fn)
+            assert ok is True
+        ok_16_64, _ = CuteDslMlaFmha._is_perf_favorable(16, 64, 1, torch.float8_e4m3fn)
+        assert ok_16_64 is True
+        ok_16_32, _ = CuteDslMlaFmha._is_perf_favorable(16, 32, 1, torch.float8_e4m3fn)
+        assert ok_16_32 is False
+        ok_128_8, _ = CuteDslMlaFmha._is_perf_favorable(128, 4, 8, torch.float8_e4m3fn)
+        assert ok_128_8 is False
+
+    with patch(
+        "tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla.get_sm_version",
+        return_value=100,
+    ):
+        ok_sm100_b16, _ = CuteDslMlaFmha._is_perf_favorable(128, 16, 1, torch.float8_e4m3fn)
+        assert ok_sm100_b16 is False
+        ok_sm100_b64, _ = CuteDslMlaFmha._is_perf_favorable(128, 64, 1, torch.float8_e4m3fn)
+        assert ok_sm100_b64 is True
+        ok_sm100_q4, _ = CuteDslMlaFmha._is_perf_favorable(128, 16, 4, torch.float8_e4m3fn)
+        assert ok_sm100_q4 is False
+        ok_sm100_16_q1, _ = CuteDslMlaFmha._is_perf_favorable(16, 64, 1, torch.float8_e4m3fn)
+        assert ok_sm100_16_q1 is False
+
+
+def test_deepseek_r1_example_rules_split_sm103_and_sm100_ranking() -> None:
+    cfg = load_target_fmha_config(_EXAMPLE_RULES, use_fmha_libs_env=False)
+    assert cfg.fmha_selector is not None
+    assert cfg.fmha_libs is not None
+    expanded = list(expand_fmha_lib_names(cfg.fmha_libs))
+
+    # SM103 (GB300): H=128 FP8 decode at B=1, q in {1, 2, 4} routes to cute_dsl_mla.
+    for q_len, expected_rule in (
+        (1, "sm103_fp8_mla_decode_128h_q1_q2_cute_dsl"),
+        (2, "sm103_fp8_mla_decode_128h_q1_q2_cute_dsl"),
+        (4, "sm103_fp8_mla_decode_128h_q4_spec_cute_dsl"),
+    ):
+        ctx = FmhaSelectionContext(
+            phase="generation",
+            sm_version=103,
+            is_mla=True,
+            has_fp8_kv_cache=True,
+            num_heads=128,
+            generation_batch_size=1,
+            generation_seq_len_q=q_len,
+        )
+        ranked, matched = cfg.fmha_selector.rank_library_names(ctx, expanded)
+        assert ranked[0] == "cute_dsl_mla"
+        assert "prims_ts" not in ranked
+        assert matched[0] == expected_rule
+
+    # SM103 TP8 H=16: B=64 routes to cute_dsl_mla, B=16 falls back to flashinfer_trtllm_gen.
+    ctx_16_64 = FmhaSelectionContext(
+        phase="generation",
+        sm_version=103,
+        is_mla=True,
+        has_fp8_kv_cache=True,
+        num_heads=16,
+        generation_batch_size=64,
+        generation_seq_len_q=1,
+    )
+    ranked_16_64, matched_16_64 = cfg.fmha_selector.rank_library_names(ctx_16_64, expanded)
+    assert ranked_16_64[0] == "cute_dsl_mla"
+    assert matched_16_64[0] == "sm103_fp8_mla_decode_16h_q1_large_batch_cute_dsl"
+
+    ctx_16_16 = FmhaSelectionContext(
+        phase="generation",
+        sm_version=103,
+        is_mla=True,
+        has_fp8_kv_cache=True,
+        num_heads=16,
+        generation_batch_size=16,
+        generation_seq_len_q=1,
+    )
+    ranked_16_16, matched_16_16 = cfg.fmha_selector.rank_library_names(ctx_16_16, expanded)
+    assert ranked_16_16[0] == "flashinfer_trtllm_gen"
+    assert matched_16_16 == ("sm103_fp8_mla_decode_other_trtllm_gen",)
+
+    # SM100 (B100/B200): preserves B<64 -> flashinfer_trtllm_gen and B>=64 -> cute_dsl_mla.
+    ctx_sm100_16 = FmhaSelectionContext(
+        phase="generation",
+        sm_version=100,
+        is_mla=True,
+        has_fp8_kv_cache=True,
+        num_heads=128,
+        generation_batch_size=16,
+        generation_seq_len_q=1,
+    )
+    ranked_sm100_16, _ = cfg.fmha_selector.rank_library_names(ctx_sm100_16, expanded)
+    assert ranked_sm100_16[0] == "flashinfer_trtllm_gen"
+
+    ctx_sm100_64 = FmhaSelectionContext(
+        phase="generation",
+        sm_version=100,
+        is_mla=True,
+        has_fp8_kv_cache=True,
+        num_heads=128,
+        generation_batch_size=64,
+        generation_seq_len_q=1,
+    )
+    ranked_sm100_64, _ = cfg.fmha_selector.rank_library_names(ctx_sm100_64, expanded)
+    assert ranked_sm100_64[0] == "cute_dsl_mla"
