@@ -12,10 +12,83 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from types import SimpleNamespace
+
 import pytest
 import torch
 
 from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width, split_kv_pages
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+from tensorrt_llm.bindings import DataType
+from tensorrt_llm.bindings.internal.batch_manager import CacheType
+from tensorrt_llm.llmapi import KvCacheConfig
+from tensorrt_llm.mapping import Mapping
+
+
+@pytest.fixture
+def packed_cache_config():
+    return KvCacheConfig(
+        dtype="fp8_k_nvfp4_v",
+        use_kv_cache_manager_v2=True,
+        tokens_per_block=32,
+        max_gpu_total_bytes=32 << 20,
+        enable_block_reuse=False,
+    )
+
+
+@pytest.mark.cpu_only
+def test_packed_cache_cost(packed_cache_config):
+    model = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            num_attention_heads=8, num_key_value_heads=2, head_dim=128
+        ),
+        quant_config=None,
+    )
+    slope, fixed = KVCacheManagerV2.get_cache_size_per_token(
+        model, Mapping(), num_layers=2, tokens_per_block=32, kv_cache_config=packed_cache_config
+    )
+    assert (slope, fixed) == (2 * 2 * (128 + 64 + 8), 0)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_manager_pages(packed_cache_config):
+    manager = KVCacheManagerV2(
+        packed_cache_config,
+        CacheType.SELF,
+        num_layers=2,
+        num_kv_heads=2,
+        head_dim=128,
+        tokens_per_block=32,
+        max_seq_len=128,
+        max_batch_size=1,
+        mapping=Mapping(),
+        dtype=DataType.FP8,
+        vocab_size=4096,
+    )
+    requests = None
+    try:
+        assert manager.kv_factor == 1
+        assert manager.get_cache_bytes_per_token() == 2 * 2 * (128 + 64 + 8)
+        requests = manager.add_dummy_requests([1], token_nums=[40])
+        assert requests
+        pages = []
+        for layer in range(2):
+            cache = manager.get_buffers(layer, kv_layout="HND")
+            assert cache.shape[1:] == (1, 2, 32, 200)
+            (slots,) = manager.get_batch_cache_indices([1], layer_idx=layer, raw_indices=True)
+            (indices,) = manager.get_batch_cache_indices([1], layer_idx=layer)
+            assert indices == [slot * manager.get_layer_page_index_scale(layer) for slot in slots]
+            assert len(set(indices)) == 2 and 0 <= min(indices) <= max(indices) < len(cache)
+            for index in indices:
+                page = cache[index].view(torch.uint8)
+                page.fill_(len(pages) + 1)
+                pages.append(page)
+        for i, page in enumerate(pages, 1):
+            assert (page == i).all()
+    finally:
+        for request in requests or []:
+            manager.free_resources(request)
+        manager.shutdown()
 
 
 @pytest.mark.cpu_only
