@@ -217,7 +217,9 @@ def test_registration_fallback(failure: str) -> None:
     status = driver.CUresult.CUDA_ERROR_INVALID_CONTEXT if failure == "register-failed" else ok
     with (
         patch.object(engram_memory, "host_numa_node", return_value=None),
-        patch.object(remote_donor, "_mbind_numa_node", return_value=failure != "mbind-failed"),
+        patch.object(
+            remote_donor, "_mbind_numa_node", return_value=failure != "mbind-failed"
+        ) as mbind,
         patch.object(driver, "cuMemHostRegister", return_value=(status,)) as register,
         patch.object(
             driver, "cuMemHostGetDevicePointer", side_effect=lambda a, f: (ok, a + 4096)
@@ -232,6 +234,7 @@ def test_registration_fallback(failure: str) -> None:
         assert "PyTorch" in warning.call_args.args[0]
         native.assert_called_once_with((32,), dtype=torch.int32, device="cpu", pin_memory=True)
         assert result is native.return_value
+        mbind.assert_called_once()
         assert register.call_count == int(failure != "mbind-failed")
         if failure == "different-gpu-address":
             pointer.assert_called_once()
