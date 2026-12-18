@@ -601,12 +601,12 @@
     {
       "capture_policy": "int",
       "kind": "value",
-      "path": "engram_fabric_config.export_tp"
+      "path": "engram_config.fabric_sharing.export_tp"
     },
     {
       "capture_policy": "int",
       "kind": "value",
-      "path": "engram_fabric_config.replicas"
+      "path": "engram_config.fabric_sharing.replicas"
     },
     {
       "allowed_values": [
@@ -615,12 +615,12 @@
       ],
       "capture_policy": "literal",
       "kind": "categorical",
-      "path": "engram_fabric_config.role"
+      "path": "engram_config.fabric_sharing.role"
     },
     {
       "capture_policy": "float",
       "kind": "value",
-      "path": "engram_fabric_config.timeout_s"
+      "path": "engram_config.fabric_sharing.timeout_s"
     },
     {
       "capture_policy": "bool",

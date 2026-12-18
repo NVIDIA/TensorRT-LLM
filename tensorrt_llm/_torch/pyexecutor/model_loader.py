@@ -2298,8 +2298,7 @@ class ModelLoader:
         if self.spec_config is not None:
             object.__setattr__(self.spec_config, "_k31_trust_remote_code",
                                bool(self.llm_args.trust_remote_code))
-        config.extra_attrs["engram_fabric_config"] = (
-            self.llm_args.engram_fabric_config)
+        config.extra_attrs["engram_config"] = self.llm_args.engram_config
         config.extra_attrs["bounded_replay_on_generation"] = (
             self.llm_args.bounded_replay_on_generation)
         config.extra_attrs[

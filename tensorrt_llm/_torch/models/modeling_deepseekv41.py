@@ -1341,6 +1341,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         # The checkpoint loader reads the same quantization_config to check the table's layout.
         text = getattr(pretrained, "text_config", pretrained)
         quantization_config = getattr(text, "quantization_config", None)
+        runtime = self.model_config.extra_attrs.get("engram_config")
         return DeepseekV41Engram(
             layer_id=layer_idx,
             config=engram_config,
@@ -1349,7 +1350,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
             mapping=self.mapping,
             allreduce_strategy=self.model_config.allreduce_strategy,
             table_share_key=share_key,
-            fabric_config=self.model_config.extra_attrs.get("engram_fabric_config"),
+            fabric_config=runtime.fabric_sharing if runtime is not None else None,
             table_mxfp4=engram_table_is_mxfp4(quantization_config, layer_idx),
         )
 

@@ -475,21 +475,23 @@ For generation TP4 and context TP2, add this block to the generation worker's
 `--config` file.
 
 ```yaml
-engram_fabric_config:
-  role: gen_export
-  directory: /shared/run-42/engram
-  export_tp: 2
+engram_config:
+  fabric_sharing:
+    role: gen_export
+    directory: /shared/run-42/engram
+    export_tp: 2
 ```
 
 Use the same directory in the context worker's `--config` file.
 
 ```yaml
-engram_fabric_config:
-  role: ctx_import
-  directory: /shared/run-42/engram
-  export_tp: 2
-  replicas: 1
-  timeout_s: 60
+engram_config:
+  fabric_sharing:
+    role: ctx_import
+    directory: /shared/run-42/engram
+    export_tp: 2
+    replicas: 1
+    timeout_s: 60
 ```
 
 - Set `export_tp` to the context table parallelism on both workers. It defaults to two.
@@ -509,7 +511,7 @@ engram_fabric_config:
 
 Keep generation workers running while context workers use their tables.
 Stop context workers first. Remove the launch directory after all workers exit.
-To disable sharing, omit `engram_fabric_config` on both sides and restart.
+To disable sharing, omit `fabric_sharing` from `engram_config` on both sides and restart.
 
 ### DeepSeek-V4.1 DSpark context KV
 
