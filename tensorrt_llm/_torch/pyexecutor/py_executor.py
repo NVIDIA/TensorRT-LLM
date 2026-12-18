@@ -3768,6 +3768,8 @@ class PyExecutor:
         self.draft_kv_cache_manager = None
         self.kv_cache_transceiver = None
         self.kv_connector_manager = None
+        # It holds the KV cache V2 scheduler, and with it the retired manager.
+        self._admission_query_scheduler = None
         self.async_transfer_manager = None
         self.adp_router = None
         self.ctx_decoder_batcher = None
