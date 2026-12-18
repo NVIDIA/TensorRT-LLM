@@ -375,7 +375,26 @@ public:
 
     // ---- Resize -----------------------------------------------------------
 
-    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false);
+    //! Resize \p level toward \p quota bytes.
+    //!
+    //! When \p bestEfforts is false, every living KvCache must be SUSPENDED because shrinking may
+    //! defragment and relocate pages. The requested \p quota is quantized to the level's
+    //! allocation granularity (rounded up for a single locality domain, or divided across domains
+    //! and rounded down per domain), so a successful call may apply a quota that differs from the
+    //! exact byte count requested; call getQuota(level) for the applied quota.
+    //!
+    //! When \p bestEfforts is true, ACTIVE KvCaches are allowed: no HELD or LOCKED page is ever
+    //! relocated. The requested \p quota is quantized downward to the level's allocation
+    //! granularity (per domain when localized) so shrinking reclaims at least the requested
+    //! reduction and repeated unaligned calls stay idempotent. Shrinking reclaims only tail free
+    //! slots and DROPPABLE pages above the highest immovable slot (respecting min-slot constraints
+    //! and any optional hot-level \p minBatchConstraints floor), discarding those tail DROPPABLE
+    //! pages regardless of retention priority and without offloading them to colder tiers.
+    //! Expanding grows tail backing while stepping down on allocation failure and zeroes newly
+    //! exposed GPU slots before publishing them. Returns true if the level reached \p quota or made
+    //! progress toward it (inspect getQuota(level) for the resulting quota).
+    bool resize(CacheLevel level, size_t quota, bool bestEfforts = false,
+        std::vector<BatchDesc> const& minBatchConstraints = {});
     size_t getQuota(CacheLevel level) const;
 
     // ---- Statistics -------------------------------------------------------

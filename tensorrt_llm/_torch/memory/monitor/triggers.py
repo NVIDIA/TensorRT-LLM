@@ -140,6 +140,7 @@ __all__ = [
     "install_oom_reporter",
     "is_device_oom",
     "notify_error",
+    "oom_retry_guard",
     "release_oom_reporter",
     "report_now",
     "report_log_message",
@@ -191,6 +192,30 @@ _rate_lock = threading.Lock()
 #: Set on a thread while it builds a report, so the report's own logging
 #: cannot trigger another.
 _reporting = threading.local()
+#: Nesting depth of :func:`oom_retry_guard` on the current thread so a single
+#: recovery retry that OOMs on the same ``(device, size)`` key keeps the first
+#: failure's captured record instead of marking it ambiguous.
+_retry_guard = threading.local()
+
+
+@contextlib.contextmanager
+def oom_retry_guard() -> Iterator[None]:
+    """Keep an existing same-key OOM observation intact across an allocation retry.
+
+    When a caller catches ``torch.OutOfMemoryError``, frees memory, and retries
+    the same allocation once, a failed retry would fire PyTorch's OOM observer
+    again with the same ``(device, requested_bytes)`` key and mark the first
+    observation ambiguous (dropping its fault-time snapshot). Wrapping the retry
+    in this guard suppresses only that same-key re-marking on the current thread.
+    """
+    depth = getattr(_retry_guard, "depth", 0)
+    _retry_guard.depth = depth + 1
+    try:
+        yield
+    finally:
+        _retry_guard.depth = depth
+
+
 #: The thread building a report for a logged error, while it runs.
 _background_report: threading.Thread | None = None
 #: How long disarming waits for a report still being built for a logged error.
@@ -1094,6 +1119,8 @@ def _on_out_of_memory(
         key = (device, requested_bytes)
         previous = _recent_failures.get(key)
         if previous is not None:
+            if getattr(_retry_guard, "depth", 0) > 0:
+                return
             # Keep the original ``at`` so the 30 s window expires even under a
             # steady retry loop and the next failure is captured fresh.
             _recent_failures[key] = replace(previous, ambiguous=True, snapshot_summary="")

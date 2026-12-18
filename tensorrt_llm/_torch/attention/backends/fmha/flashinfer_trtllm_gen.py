@@ -945,7 +945,13 @@ class FlashInferTrtllmGenFmha(PhasedFmha):
                     "required size for trtllm-gen."
                 )
             required_workspace_numel = math.ceil(required_workspace_size / workspace.element_size())
-            workspace.resize_((required_workspace_numel,))
+            from ....memory.oom_kv_borrow import resize_tensor_with_oom_kv_borrow
+
+            resize_tensor_with_oom_kv_borrow(
+                workspace,
+                (required_workspace_numel,),
+                site=f"{type(self).__name__}.prepare_workspace",
+            )
 
     def _get_multi_ctas_kv_counter_buffer(self) -> torch.Tensor:
         counter_buffer = self._multi_ctas_kv_counter_buffer

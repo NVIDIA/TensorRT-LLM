@@ -97,6 +97,7 @@ from ..memory.monitor import providers as monitor_providers
 from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import triggers as monitor_triggers
 from ..memory.monitor.ranks import RankReporter
+from ..memory.oom_kv_borrow import OomKvCacheBorrower, use_kv_cache_borrower
 from ..models.modeling_multimodal_mixin import (
     MultimodalModelMixin, _active_encoder_layout, _require_encoder_dp_metadata,
     maybe_prefetch_mm_encoder_for_next_iter)
@@ -1012,7 +1013,7 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
-_TORCH_MEM_FRACTION_LOCK = threading.Lock()
+_TORCH_MEM_FRACTION_LOCK = threading.RLock()
 _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
                                                                  float]] = {}
 
@@ -2249,6 +2250,11 @@ class PyExecutor:
         # the executor's creator.
         self._memory_monitor_token: Optional[
             monitor_providers.ExecutorToken] = None
+        # Runtime OOM KV-cache borrower, attached by the creator after
+        # startup/warmup when KVCacheManagerV2 is eligible for live borrowing.
+        self._oom_kv_borrower: Optional[OomKvCacheBorrower] = None
+        # Last KVCacheManagerV2.pool_generation reflected in _kv_cache_capacity.
+        self._last_kv_pool_generation: Optional[int] = None
         # Serialize the group protocol independently of the local scheduler
         # boundary, which a checkpoint can retain across multiple RPC calls.
         self._sleep_wakeup_lock = threading.Lock()
@@ -3302,6 +3308,7 @@ class PyExecutor:
             self._release_memory_monitor_locked()
 
     def _release_memory_monitor_locked(self) -> None:
+        self._oom_kv_borrower = None
         rank_reporter = getattr(self, "_rank_reporter", None)
         self._rank_reporter = None
         if rank_reporter is not None:
@@ -3655,8 +3662,8 @@ class PyExecutor:
 
     def register_torch_mem_fraction(self, fraction: Optional[float]) -> None:
         """Record this executor as an active memory-cap owner on its CUDA device."""
-        self._torch_mem_fraction = fraction
         with _TORCH_MEM_FRACTION_LOCK:
+            self._torch_mem_fraction = fraction
             owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
             if fraction is None:
                 if owners is not None:
@@ -3669,13 +3676,61 @@ class PyExecutor:
                 _ACTIVE_TORCH_MEM_FRACTIONS[self.device_id] = owners
             owners[self] = fraction
 
-    def _release_torch_mem_fraction(self) -> None:
-        """Release this executor's memory-cap ownership on its CUDA device."""
-        own_fraction = self._torch_mem_fraction
-        self._torch_mem_fraction = None
-        if own_fraction is None:
+    def raise_torch_mem_fraction_by_bytes(self, freed_bytes: int) -> None:
+        """Raise the PyTorch per-process CUDA memory cap by ``freed_bytes``.
+
+        Called right after KV-cache OOM borrowing unmaps non-PyTorch VMM chunks
+        so PyTorch's caching allocator can actually allocate the newly freed
+        device memory on the retry. Updates this executor's own cap entry and
+        any later-registered owner entries on the same device under
+        ``_TORCH_MEM_FRACTION_LOCK`` so shutdown cap hand-off stays consistent.
+        """
+        if freed_bytes <= 0:
             return
         with _TORCH_MEM_FRACTION_LOCK:
+            if self._torch_mem_fraction is None:
+                return
+            if not (torch.cuda.is_available() and torch.cuda.is_initialized()):
+                return
+            try:
+                _, mem_total = torch.cuda.mem_get_info(self.device_id)
+                if mem_total <= 0:
+                    return
+                delta = freed_bytes / mem_total
+                current = torch.cuda.get_per_process_memory_fraction(
+                    self.device_id)
+                new_cap = min(1.0, current + delta)
+                if not math.isclose(new_cap, current, rel_tol=0.0,
+                                    abs_tol=1e-9):
+                    torch.cuda.set_per_process_memory_fraction(
+                        new_cap, device=self.device_id)
+                owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
+                if owners is not None:
+                    seen_self = False
+                    for owner in list(owners.keys()):
+                        if owner is self:
+                            seen_self = True
+                        if seen_self:
+                            updated = min(1.0, owners[owner] + delta)
+                            owners[owner] = updated
+                            owner._torch_mem_fraction = updated
+                else:
+                    self._torch_mem_fraction = min(
+                        1.0, self._torch_mem_fraction + delta)
+            except RuntimeError as exc:
+                logger.warning(
+                    "Failed to raise PyTorch CUDA memory fraction on device %s after KV borrow: %s",
+                    self.device_id,
+                    exc,
+                )
+
+    def _release_torch_mem_fraction(self) -> None:
+        """Release this executor's memory-cap ownership on its CUDA device."""
+        with _TORCH_MEM_FRACTION_LOCK:
+            own_fraction = self._torch_mem_fraction
+            self._torch_mem_fraction = None
+            if own_fraction is None:
+                return
             owners = _ACTIVE_TORCH_MEM_FRACTIONS.get(self.device_id)
             if owners is not None:
                 owners.pop(self, None)
@@ -14604,6 +14659,8 @@ class PyExecutor:
                 enable_spec_decode=self.enable_spec_decode,
                 runtime_draft_len=self.runtime_draft_len)
 
+        oom_borrower = (getattr(self, "_oom_kv_borrower", None) if
+                        self._is_kv_manager_v2 and not self.is_warmup else None)
         try:
             # Test-only fault injection: fail the Nth non-warmup forward step
             # (1-based, comma-separated list) so the forward-error survival
@@ -14634,7 +14691,11 @@ class PyExecutor:
                 self.execution_stream.wait_event(
                     self._stream_ordering_events[0])
             self._attach_encoder_output_to_execution_stream(scheduled_requests)
-            with CudaStreamScope(self.execution_stream):
+            if oom_borrower is not None:
+                borrow_scope = use_kv_cache_borrower(oom_borrower)
+            else:
+                borrow_scope = nullcontext()
+            with CudaStreamScope(self.execution_stream), borrow_scope:
                 if custom_region_enabled(
                         "workflow") and torch.autograd._profiler_enabled():
                     # The enclosing forward scope owns batch metadata; the
@@ -14720,6 +14781,12 @@ class PyExecutor:
                 self._kv_connector_fail(error_msg)
             self._handle_errors(error_msg)
             return None
+        finally:
+            if oom_borrower is not None:
+                pool_gen = self.kv_cache_manager.pool_generation
+                if pool_gen != self._last_kv_pool_generation:
+                    self._last_kv_pool_generation = pool_gen
+                    self._kv_cache_capacity = self._read_kv_cache_capacity()
 
     def _update_generation_requests_that_will_complete_next_iteration(
             self, generation_requests: list[LlmRequest]):

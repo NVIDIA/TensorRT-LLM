@@ -2783,10 +2783,21 @@ class KVCacheManagerV2(BaseResourceManager):
     # Context-MLA admission token cap attached by KvCacheCreator after capacity
     # estimation; None when uncapped or before final sizing.
     fp8_ctx_mla_kv_len_cap: Optional[int] = None
-    # Monotonic counter bumped whenever expand_from_estimation() grows this
+    # Monotonic counter bumped whenever an in-place pool resize (such as
+    # expand_from_estimation() or runtime OOM KV borrowing) changes this
     # manager's pools in place, so FMHA libraries that cache get_buffers()
-    # views per manager invalidate estimation-sized views.
+    # views or page counts per manager refresh them.
     pool_generation: int = 0
+    # Opt-in class capability checked via type(self).__dict__ (not inherited by
+    # subclasses) so subclasses with subclass-owned GPU storage stay excluded
+    # from runtime OOM GPU-tier borrowing until explicitly opted in.
+    supports_oom_gpu_borrow: bool = True
+    # Initial GPU quota recorded before the first runtime OOM borrow so warning
+    # logs can report the reduced quota alongside the pre-borrow baseline.
+    _oom_borrow_baseline_quota: Optional[int] = None
+    # Recorded from kv_cache_config.enable_kv_pool_rebalance (class default for
+    # stubs built with object.__new__).
+    _enable_kv_pool_rebalance: bool = False
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         super().__init_subclass__(**kwargs)
@@ -3113,6 +3124,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # The engine's sequence limit, speculative padding included; `max_seq_len` can later be lowered to fit the pool.
         self._engine_max_seq_len = max_seq_len
         self.max_batch_size = max_batch_size
+        self._enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         self.max_cuda_graph_batch_size = max_cuda_graph_batch_size
         self.max_num_tokens = max_num_tokens
         self.kv_factor = 1 if kv_cache_type == CacheTypeCpp.SELFKONLY else 2
@@ -5973,6 +5985,169 @@ class KVCacheManagerV2(BaseResourceManager):
             if self._clamps_to_completion_pool:
                 self._clamp_max_seq_len_to_completion_pool()
         return True
+
+    def can_borrow_gpu_memory_for_oom(self) -> bool:
+        """Whether this manager may shrink its GPU VMM tier during serving OOM recovery.
+
+        Managers whose GPU pool backing is externally registered (disaggregated
+        transceiver, KV connector, or cross-process KV sharing), in estimation
+        mode, subclasses that have not explicitly opted in via
+        ``supports_oom_gpu_borrow = True``, sparse KV offload configurations,
+        prototype KV pool rebalance configurations (``enable_kv_pool_rebalance=True``,
+        whose ``adjust()`` re-splits quota against construction floors only),
+        beam-search configurations (``max_beam_width > 1``, whose captured
+        beam shared-prefix graphs bake ``num_pages - 1`` as a clamp constant),
+        or members of a lockstep parallel group (TP/PP/CP without attention DP)
+        are excluded: unmapping tail VMM chunks could invalidate registered
+        RDMA/NIXL regions, sparse host-history budgets, captured beam graphs,
+        or subclass-owned storage, and rank-local quota reduction in a lockstep
+        group would cause admission decisions and model collectives to diverge.
+        """
+        from ...memory.oom_kv_borrow import is_oom_kv_borrow_enabled
+
+        if not is_oom_kv_borrow_enabled():
+            return False
+        if not bool(type(self).__dict__.get("supports_oom_gpu_borrow", False)):
+            return False
+        if self.is_estimating_kv_cache or self.is_draft or self.is_disagg:
+            return False
+        if self._sleep_restore_mode is not None:
+            return False
+        if self.kv_connector_manager is not None and not self.kv_connector_manager.capacity_only:
+            return False
+        if self._sharing is not None:
+            return False
+        if self._sparse_kv_offload is not None:
+            return False
+        if self._enable_kv_pool_rebalance:
+            return False
+        if int(self.max_beam_width) > 1:
+            return False
+        # Require independent per-rank scheduling (matches V2Scheduler._ranks_schedule_independently):
+        # rank-local OOM borrowing on a lockstep TP/PP/CP peer would shrink only this rank's
+        # GPU quota and cause peers to make divergent batch admission decisions.
+        mapping = self.mapping
+        if mapping is not None:
+            pp_size = getattr(mapping, "pp_size", 1)
+            cp_size = getattr(mapping, "cp_size", 1)
+            tp_size = getattr(mapping, "tp_size", 1)
+            if (isinstance(pp_size, int) and pp_size > 1) or (
+                isinstance(cp_size, int) and cp_size > 1
+            ):
+                return False
+            if (
+                isinstance(tp_size, int)
+                and tp_size > 1
+                and getattr(mapping, "enable_attention_dp", False) is not True
+            ):
+                return False
+        return True
+
+    def _oom_borrow_min_batch_constraints(self) -> list[BatchDesc]:
+        """Return hot-level batch constraints preserving room for one max_seq_len request.
+
+        Models both the request's last full prefill chunk (so sliding-window
+        groups retain their window plus the chunk) and its last decode step
+        (including beam width and generation draft headroom), alongside any
+        resident guard-page and CUDA-graph padding dummy caches that stay
+        allocated for the executor's lifetime.
+        """
+        seq_len = int(self.max_seq_len)
+        if seq_len <= 0:
+            return []
+        extra = self._kv_alloc_extra_tokens
+        chunk = int(self.max_num_tokens) if self.max_num_tokens is not None else seq_len
+        beam_width = max(1, int(self.max_beam_width))
+        gen_headroom = int(self._generation_kv_capacity_headroom)
+        prefill_capacity = max(1, seq_len - 1 + extra + int(self.max_draft_len))
+        prefill_history = max(0, seq_len - 1 - chunk)
+        decode_capacity = max(1, seq_len + gen_headroom)
+        decode_history = max(0, seq_len - 1)
+        reserved_descs = [
+            KVCacheDesc(
+                capacity=int(cache.capacity),
+                history_length=int(cache.history_length),
+                beam_width=max(1, int(cache.beam_width)),
+            )
+            for req_id, cache in self.kv_cache_map.items()
+            if req_id >= _GUARD_PAGE_REQUEST_ID
+        ]
+        return [
+            BatchDesc(
+                [
+                    KVCacheDesc(
+                        capacity=prefill_capacity,
+                        history_length=prefill_history,
+                        beam_width=1,
+                    ),
+                    *reserved_descs,
+                ]
+            ),
+            BatchDesc(
+                [
+                    KVCacheDesc(
+                        capacity=decode_capacity,
+                        history_length=decode_history,
+                        beam_width=beam_width,
+                    ),
+                    *reserved_descs,
+                ]
+            ),
+        ]
+
+    def _sync_gpu_quota_metadata(self, final_gpu_quota: int) -> None:
+        """Update cached Python quota metadata and bump pool_generation after a live GPU resize."""
+        self.pool_generation += 1
+        tiers = list(self.kv_cache_manager_py_config.cache_tiers)
+        if tiers and isinstance(tiers[0], GpuCacheTierConfig):
+            tiers[0] = GpuCacheTierConfig(
+                quota=final_gpu_quota,
+                enable_locality_domains=getattr(tiers[0], "enable_locality_domains", False),
+            )
+            self.kv_cache_manager_py_config = replace(
+                self.kv_cache_manager_py_config,
+                cache_tiers=tiers,
+            )
+
+    def get_oom_borrow_quota_status(self) -> tuple[int, Optional[int]]:
+        """Return ``(current_gpu_quota, pre_borrow_baseline_quota)`` in bytes."""
+        return int(self.impl.get_quota(GPU_LEVEL)), self._oom_borrow_baseline_quota
+
+    def borrow_gpu_memory_for_oom(self, requested_bytes: int) -> int:
+        """Shrink the GPU tier without relocating HELD/LOCKED pages or breaking the single-request floor.
+
+        The reduced GPU quota is kept across subsequent steps so memory held by
+        grown runtime buffers or workspaces is not reclaimed back into the KV
+        tier while still needed.
+
+        Args:
+            requested_bytes: Bytes to reclaim from the GPU KV tier.
+
+        Returns:
+            Actual bytes released from the GPU tier (0 if borrowing is
+            disallowed or no tail VMM chunk above live pages and the
+            single-``max_seq_len``-request floor can be reclaimed).
+        """
+        if requested_bytes <= 0 or not self.can_borrow_gpu_memory_for_oom():
+            return 0
+        current_quota = int(self.impl.get_quota(GPU_LEVEL))
+        if current_quota <= 0:
+            return 0
+        target_quota = max(0, current_quota - int(requested_bytes))
+        min_batch_constraints = self._oom_borrow_min_batch_constraints()
+        self.impl.resize(
+            GPU_LEVEL,
+            target_quota,
+            best_efforts=True,
+            min_batch_constraints=min_batch_constraints,
+        )
+        after_quota = int(self.impl.get_quota(GPU_LEVEL))
+        freed_bytes = max(0, current_quota - after_quota)
+        if freed_bytes > 0:
+            if self._oom_borrow_baseline_quota is None:
+                self._oom_borrow_baseline_quota = current_quota
+            self._sync_gpu_quota_metadata(after_quota)
+        return freed_bytes
 
     def _get_external_cache_bytes(self, cache: KVCacheManagerPy) -> int:
         """Return GPU storage owned outside the native pools for this capacity."""

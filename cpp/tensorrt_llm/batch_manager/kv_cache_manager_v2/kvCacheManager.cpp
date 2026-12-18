@@ -1402,19 +1402,49 @@ TypedVec<CacheGroupId, std::vector<BufferId>> KvCacheManager::bufferGrouping() c
 
 // ---- Resize ---------------------------------------------------------------
 
-bool KvCacheManager::resize(CacheLevel level, size_t quota, bool bestEfforts)
+bool KvCacheManager::resize(
+    CacheLevel level, size_t quota, bool bestEfforts, std::vector<BatchDesc> const& minBatchConstraints)
 {
     KVCM2_API_GUARD();
     auto const apiLock = lockExclusive();
     TLLM_CHECK_WITH_INFO(mMemoryState == MemoryState::kActive, "Cache memory is not ready for pool resize");
+    if (bestEfforts)
+    {
+        try
+        {
+            // Keep the current pool-group ratio during best-effort live resize so we only move
+            // capacities monotonically in the requested direction without rebalancing across groups.
+            auto const ratioList = mStorage->getRatioList(level);
+            TypedVec<PoolGroupIndex, SlotCount> extraMinSlots;
+            if (level == kHotLevel && !minBatchConstraints.empty())
+            {
+                extraMinSlots = mStorage->computePoolGroupMinSlotsFromConstraints(
+                    minBatchConstraints, mConfig.tokensPerBlock, mConfig.swaScratchReuse, mConfig.maxUtilForResume);
+            }
+            return mStorage->adjustCacheLevelBestEfforts(level, quota, ratioList, extraMinSlots);
+        }
+        catch (OutOfMemoryError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+        catch (OutOfPagesError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+        catch (RemoteMemError const& e)
+        {
+            TLLM_LOG_WARNING("Failed best-efforts resize of cache level %d to %zu: %s", level.value(), quota, e.what());
+            return false;
+        }
+    }
     // Same precondition as adjust(): _adjustLevel may defragment, invalidating any page index an
     // ACTIVE cache holds.
     for (KvCache* kvc : mLivingKvCaches)
         TLLM_CHECK_WITH_INFO(kvc->status() == KvCache::Status::SUSPENDED,
             "level adjustment requires every KvCache to be SUSPENDED: _adjustLevel may "
             "defragment, which relocates pages and invalidates indices an ACTIVE cache holds");
-    if (bestEfforts)
-        throw std::runtime_error("best_efforts resize not implemented");
     try
     {
         _adjustLevel(level, quota);

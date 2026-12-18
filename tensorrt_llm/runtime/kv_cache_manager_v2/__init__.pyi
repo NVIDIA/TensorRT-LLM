@@ -2063,7 +2063,23 @@ class KVCacheManager:
         reuse_scope: ReuseScope | None = None,
         input_tokens: Sequence[TokenIdExt] | None = None,
     ) -> bytes | None: ...
-    def resize(self, cache_level: CacheLevel, quota: int, best_efforts: bool = False) -> bool: ...
+    def resize(
+        self,
+        cache_level: CacheLevel,
+        quota: int,
+        best_efforts: bool = False,
+        min_batch_constraints: Sequence[BatchDesc] = ...,
+    ) -> bool:
+        """Resize ``cache_level`` toward ``quota`` bytes.
+
+        When ``best_efforts`` is False, all KvCaches must be SUSPENDED and ``quota`` is quantized
+        (rounded up for one locality domain, down per domain when localized). When ``best_efforts``
+        is True, ACTIVE KvCaches are allowed without relocating HELD/LOCKED pages, ``quota`` is
+        rounded down to the allocation granularity, tail DROPPABLE pages are discarded regardless
+        of retention priority without offloading (respecting min-slot constraints and any optional
+        hot-level ``min_batch_constraints`` floor), and newly exposed GPU slots are zeroed; returns
+        True if the level reached ``quota`` or made progress toward it.
+        """
     def get_quota(self, cache_level: CacheLevel) -> int: ...
     def get_storage_statistics(self, cache_level: CacheLevel = ...) -> list[StorageStatistics]: ...
     def set_gil_fast_path(self, enabled: bool) -> None: ...

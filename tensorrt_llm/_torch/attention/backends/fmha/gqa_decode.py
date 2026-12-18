@@ -531,7 +531,13 @@ class GqaDecodeFmha(FlashInferTrtllmGenFmha):
                     f"The attention CUDA graph workspace on {workspace.device} must grow from {current_bytes} to "
                     f"{required_bytes} bytes for the segment attention before CUDA graph capture."
                 )
-            workspace.resize_((math.ceil(required_bytes / workspace.element_size()),))
+            from ....memory.oom_kv_borrow import resize_tensor_with_oom_kv_borrow
+
+            resize_tensor_with_oom_kv_borrow(
+                workspace,
+                (math.ceil(required_bytes / workspace.element_size()),),
+                site=f"{type(self).__name__}._reserve_segment_stats",
+            )
             log_tensor_size(
                 "gqa_decode/attention_workspace",
                 workspace,

@@ -64,6 +64,7 @@ from ..memory.monitor import settings as monitor_settings
 from ..memory.monitor import startup as monitor_startup
 from ..memory.monitor import tagging as monitor_tagging
 from ..memory.monitor import triggers as monitor_triggers
+from ..memory.oom_kv_borrow import OomKvCacheBorrower
 from ..models.modeling_utils import declares_recurrent_state, timing_metric
 from ..speculative import (get_num_extra_kv_tokens, get_spec_drafter,
                            get_spec_resource_manager,
@@ -2017,10 +2018,28 @@ def _create_py_executor(
                 py_executor.shutdown()
             raise
 
-    torch_mem_fraction = _adjust_torch_mem_fraction(
-        runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
-    if torch_mem_fraction is not None and isinstance(py_executor, PyExecutor):
-        py_executor.register_torch_mem_fraction(torch_mem_fraction)
+    from .py_executor import _TORCH_MEM_FRACTION_LOCK
+    with _TORCH_MEM_FRACTION_LOCK:
+        torch_mem_fraction = _adjust_torch_mem_fraction(
+            runtime_hooks_of(model_engine.model).torch_mem_safety_margin)
+        if torch_mem_fraction is not None and isinstance(
+                py_executor, PyExecutor):
+            py_executor.register_torch_mem_fraction(torch_mem_fraction)
+
+    # Attach the per-executor OOM borrower after startup/warmup and before
+    # _start_worker() launches the serving worker thread so the worker sees the
+    # borrower without a cross-thread publication race.
+    kv_mgr = getattr(py_executor, "kv_cache_manager", None)
+    if (isinstance(py_executor, PyExecutor)
+            and isinstance(kv_mgr, KVCacheManagerV2)
+            and kv_mgr.can_borrow_gpu_memory_for_oom()):
+        py_executor._last_kv_pool_generation = kv_mgr.pool_generation
+        py_executor._oom_kv_borrower = OomKvCacheBorrower(
+            kv_mgr,
+            device=torch.cuda.current_device()
+            if torch.cuda.is_available() else None,
+            on_memory_freed=py_executor.raise_torch_mem_fraction_by_bytes,
+        )
 
     if mapping.rank == 0:
         logger.info(f"LLM Args:\n{llm_args}")
@@ -2050,6 +2069,7 @@ def _create_py_executor(
         if getattr(py_executor, "_openengine_node_server", None) is not None:
             py_executor._openengine_node_server.close()
         if isinstance(py_executor, PyExecutor):
+            py_executor._oom_kv_borrower = None
             py_executor._release_torch_mem_fraction()
         raise
 

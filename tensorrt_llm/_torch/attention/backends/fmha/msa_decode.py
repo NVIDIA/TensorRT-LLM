@@ -131,7 +131,13 @@ class MsaDecodeFmha(PhasedFmha):
                     "MiniMax-M3 dense decode needs. The scratch is sized by the "
                     "head geometry alone, so this should not move."
                 )
-            workspace.resize_((math.ceil(layout.total_bytes / workspace.element_size()),))
+            from ....memory.oom_kv_borrow import resize_tensor_with_oom_kv_borrow
+
+            resize_tensor_with_oom_kv_borrow(
+                workspace,
+                (math.ceil(layout.total_bytes / workspace.element_size()),),
+                site=f"{type(self).__name__}._reserve_dense_workspace",
+            )
         self._dense_layout = layout
 
     def run_generation(self, params: FmhaParams) -> None:
