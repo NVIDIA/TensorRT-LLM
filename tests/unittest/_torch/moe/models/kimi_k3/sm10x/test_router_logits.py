@@ -4,7 +4,7 @@
 
 import pytest
 import torch
-from _torch.moe.models.kimi_k3.ref.kimi_k3_moe_block import _K3Config
+from _torch.moe.models.kimi_k3.test_k3_config import _K3Config
 
 from tensorrt_llm._torch.models.modeling_kimi_linear import KimiK3MoEGate
 

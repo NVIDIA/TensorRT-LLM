@@ -32,7 +32,8 @@ import pytest
 import torch
 import torch.distributed as dist
 from _torch.moe.models.kimi_k3.ref._moe_kernels import is_native_situ_supported
-from _torch.moe.models.kimi_k3.ref.kimi_k3_moe_block import KimiK3SparseMoeBlock, _K3Config
+from _torch.moe.models.kimi_k3.ref.kimi_k3_moe_block import KimiK3SparseMoeBlock
+from _torch.moe.models.kimi_k3.test_k3_config import _K3Config
 from utils.util import check_accuracy
 
 import tensorrt_llm._torch.models.modeling_kimi_linear as modeling_kimi_linear
