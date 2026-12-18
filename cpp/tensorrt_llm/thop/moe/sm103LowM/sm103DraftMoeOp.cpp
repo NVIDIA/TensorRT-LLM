@@ -35,16 +35,6 @@ namespace draft = kernels::sm103DraftMoe;
 using at::Tensor;
 using OptionalTensor = std::optional<Tensor>;
 
-bool supported(Tensor const& x)
-{
-    if (!x.is_cuda())
-    {
-        return false;
-    }
-    auto const* props = at::cuda::getDeviceProperties(x.get_device());
-    return props->major == 10 && props->minor == 3;
-}
-
 bool aligned(Tensor const& x, int bytes)
 {
     return reinterpret_cast<uintptr_t>(x.data_ptr()) % bytes == 0;
@@ -66,44 +56,69 @@ std::tuple<Tensor, Tensor, Tensor> draftMoe(Tensor const& x, Tensor const& scale
     Tensor const& w2, Tensor const& s2, OptionalTensor const& clamp, Tensor const& ids, Tensor const& weights,
     int64_t offset, int64_t local, OptionalTensor const& table)
 {
-    TORCH_CHECK_NOT_IMPLEMENTED(
-        supported(x) && x.dim() == 2 && local >= 1 && local <= 128 && offset >= 0 && offset <= 128 - local,
+    TORCH_CHECK_NOT_IMPLEMENTED(x.is_cuda(), "Draft MoE requires CUDA");
+    auto const* props = at::cuda::getDeviceProperties(x.get_device());
+    TORCH_CHECK_NOT_IMPLEMENTED(props->major == 10 && props->minor == 3 && x.dim() == 2 && local >= 1
+            && local <= draft::kExperts && offset >= 0 && offset <= draft::kExperts - local,
         "SM103 draft MoE requires a 2D input and a valid local expert range");
     auto const dev = x.device();
     auto const rows = x.size(0);
-    TORCH_CHECK_NOT_IMPLEMENTED(rows >= 1 && rows <= 40 && matches(x, dev, at::kFloat8_e4m3fn, {rows, 5120}, 16)
-            && matches(scales, dev, at::kByte, {rows * 160}, 4) && matches(w1, dev, at::kByte, {local, 1280, 2560}, 32)
-            && matches(s1, dev, at::kByte, {local, 1280, 160}, 16)
-            && matches(w2, dev, at::kByte, {local, 5120, 320}, 32) && matches(s2, dev, at::kByte, {local, 5120, 20}, 16)
-            && (!clamp || matches(*clamp, dev, at::kFloat, {local})) && matches(ids, dev, at::kInt, {rows, 3})
-            && matches(weights, dev, at::kBFloat16, {rows, 3}),
+    TORCH_CHECK_NOT_IMPLEMENTED(rows >= 1 && rows <= draft::kMaxRows
+            && matches(x, dev, at::kFloat8_e4m3fn, {rows, draft::kHDim}, 16)
+            && matches(scales, dev, at::kByte, {rows * (draft::kHDim / 32)}, 4)
+            && matches(w1, dev, at::kByte, {local, 2 * draft::kIPad, draft::kHDim / 2}, 32)
+            && matches(s1, dev, at::kByte, {local, 2 * draft::kIPad, (draft::kHDim / 32)}, 16)
+            && matches(w2, dev, at::kByte, {local, draft::kHDim, draft::kIPad / 2}, 32)
+            && matches(s2, dev, at::kByte, {local, draft::kHDim, draft::kIPad / 32}, 16)
+            && (!clamp || matches(*clamp, dev, at::kFloat, {local}))
+            && matches(ids, dev, at::kInt, {rows, draft::kTopK})
+            && matches(weights, dev, at::kBFloat16, {rows, draft::kTopK}),
         "Unsupported SM103 draft MoE input layout or alignment");
-    int64_t const routes = rows * 3;
+    int64_t const routes = rows * draft::kTopK;
     int64_t const used = std::min(local, routes);
-    int64_t const capacity = used + (routes - used) / 8;
+    int64_t const capacity = used + (routes - used) / draft::kTileRows;
     TORCH_CHECK_NOT_IMPLEMENTED(!table
-            || (rows <= 8 && matrix(*table, dev, at::kInt, 5, std::max(routes, capacity * 8))
+            || (rows <= draft::kTileRows
+                && matrix(*table, dev, at::kInt, 5, std::max(routes, capacity * draft::kTileRows))
                 && table->is_contiguous()),
         "Unsupported SM103 draft MoE routing table");
     c10::cuda::CUDAGuard const guard(dev);
     // Graph-private allocations keep the workspace alive across replay and isolate concurrent streams.
-    auto const scratch = at::empty({capacity * 8, 660}, s1.options());
-    auto const output = at::empty({capacity * 8, 5120}, weights.options());
-    auto const permutation = at::empty({table ? 0 : rows, table ? 8 : 3}, ids.options());
-    auto const copied = at::empty({table ? 0 : rows, 3}, weights.options());
-    auto const routing = table ? *table : at::empty({capacity * 10 + 1}, ids.options());
+    auto const scratch = at::empty({capacity * draft::kTileRows, draft::kIPad + draft::kIPad / 32}, s1.options());
+    auto const output = at::empty({capacity * draft::kTileRows, draft::kHDim}, weights.options());
+    auto const permutation = at::empty({table ? 0 : rows, table ? draft::kTileRows : draft::kTopK}, ids.options());
+    auto const emptyWeights = at::empty({0, draft::kTopK}, weights.options());
+    auto const routing = table ? *table : at::empty({capacity * (draft::kTileRows + 2) + 1}, ids.options());
     auto* tokens = routing.data_ptr<int>() + (table ? table->stride(0) : 0);
-    auto* experts = tokens + (table ? table->stride(0) : capacity * 8);
+    auto* experts = tokens + (table ? table->stride(0) : capacity * draft::kTileRows);
     auto* limits = experts + (table ? table->stride(0) : capacity);
     auto* count = limits + (table ? table->stride(0) : capacity);
-    draft::Draft p{static_cast<uint8_t const*>(x.data_ptr()), scales.data_ptr<uint8_t>(), w1.data_ptr<uint8_t>(),
-        s1.data_ptr<uint8_t>(), w2.data_ptr<uint8_t>(), s2.data_ptr<uint8_t>(),
-        clamp ? clamp->data_ptr<float>() : nullptr, ids.data_ptr<int>(), weights.data_ptr(),
-        table ? nullptr : permutation.data_ptr<int>(), tokens, experts, limits, count, scratch.data_ptr<uint8_t>(),
-        scratch.data_ptr<uint8_t>() + capacity * 8 * 640, output.data_ptr(), copied.data_ptr(), static_cast<int>(rows),
-        static_cast<int>(offset), static_cast<int>(local), static_cast<int>(capacity), x.get_device()};
+    draft::Draft const p{
+        .x = static_cast<uint8_t const*>(x.data_ptr()),
+        .xScale = scales.data_ptr<uint8_t>(),
+        .fc1 = w1.data_ptr<uint8_t>(),
+        .fc1Scale = s1.data_ptr<uint8_t>(),
+        .fc2 = w2.data_ptr<uint8_t>(),
+        .fc2Scale = s2.data_ptr<uint8_t>(),
+        .clamp = clamp ? clamp->data_ptr<float>() : nullptr,
+        .ids = ids.data_ptr<int>(),
+        .permutation = table ? nullptr : permutation.data_ptr<int>(),
+        .rowToToken = tokens,
+        .experts = experts,
+        .limits = limits,
+        .count = count,
+        .intermediate = scratch.data_ptr<uint8_t>(),
+        .intermediateScale = scratch.data_ptr<uint8_t>() + capacity * draft::kTileRows * draft::kIPad,
+        .output = output.data_ptr(),
+        .rows = static_cast<int>(rows),
+        .offset = static_cast<int>(offset),
+        .local = static_cast<int>(local),
+        .capacity = static_cast<int>(capacity),
+        .device = x.get_device(),
+        .smCount = props->multiProcessorCount,
+    };
     C10_CUDA_CHECK(draft::draftMoe(p, at::cuda::getCurrentCUDAStream()));
-    return {output, copied, permutation};
+    return {output, emptyWeights, permutation};
 }
 } // namespace
 } // namespace torch_ext

@@ -1361,8 +1361,7 @@ def _register_fake():
             output = weights.new_empty((tiles * 8, 5120))
             if table is not None:
                 return output, weights.new_empty((0, 3)), ids.new_empty((0, 8))
-            return output, weights.new_empty((rows, 3)), ids.new_empty(
-                (rows, 3))
+            return output, weights.new_empty((0, 3)), ids.new_empty((rows, 3))
 
     if hasattr(torch.ops.trtllm, "dspark_markov_chain_sm103"):
 

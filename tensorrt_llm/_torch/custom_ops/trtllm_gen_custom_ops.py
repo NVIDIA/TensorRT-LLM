@@ -2000,7 +2000,8 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
                  tune_max_num_tokens: int = 8192,
                  use_dp: bool = False,
                  do_finalize: bool = True,
-                 cute_fc2_rows: int = 0):
+                 cute_fc2_rows: int = 0,
+                 sm103_draft_moe: bool = False):
 
         self.num_experts = num_experts
         self.top_k = top_k
@@ -2018,6 +2019,7 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
         self.use_dp = use_dp
         # MoEDecodeOptions.cute_fc2_rows of the calling model (decode_moe.cute_fc2_opt_in).
         self.cute_fc2_rows = cute_fc2_rows
+        self.sm103_draft_moe = sm103_draft_moe
 
         self.tuning_config = MxE4m3MxE2m1BlockScaleMoERunner.get_tuning_config(
             self.num_experts // self.local_num_experts,
@@ -2063,11 +2065,12 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
 
         args = MxE4m3MxE2m1BlockScaleMoEInputs(*inputs)
 
-        # Preserve measured tactics. Graph replay removes eager submission
-        # costs, so keep the original runner for small or sharded batches.
-        if (tactic == [-1, -1] and not self.do_finalize and output is None
-                and self.num_experts == 128 and self.top_k == 3
-                and self.intermediate_size == 640
+        # Only replace the untuned fallback (e.g. enable_autotuner=False).
+        # Finalized warmup can populate this same key. Honor any measured
+        # tactic and use the same row and sharding bounds during capture.
+        if (self.sm103_draft_moe and tactic == [-1, -1] and not self.do_finalize
+                and output is None and self.num_experts == 128
+                and self.top_k == 3 and self.intermediate_size == 640
                 and self.valid_intermediate_size == 576
                 and self.valid_hidden_size in (None, 5120)
                 and self.act_type == ActType_TrtllmGen.SwiGlu
@@ -2075,12 +2078,11 @@ class MxE4m3MxE2m1BlockScaleMoERunner(_TrtllmGenMoERunner):
                 and args.gemm1_alpha is None and args.gemm1_beta is None
                 and args.topk_ids is not None and args.topk_weights is not None
                 and args.hidden_states.is_cuda and args.hidden_states.ndim == 2
-                and 0 < args.hidden_states.shape[0] <= 40
+                and 8 <= args.hidden_states.shape[0] <= 40
                 and not AutoTuner.get().is_tuning_mode
                 and (routing_tables is None or 8 in routing_tiles)
-                and ((self.local_num_experts == 128
-                      and args.hidden_states.shape[0] >= 8)
-                     or not torch.cuda.is_current_stream_capturing())):
+                and self.local_num_experts == 128
+                and self.local_expert_offset == 0):
             native = getattr(torch.ops.trtllm, "dsv4_draft_moe_sm103", None)
             if native is not None:
                 table = (None if routing_tables is None else
@@ -2443,7 +2445,8 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         use_dp: bool = False,
         routing_tables: Optional[torch.Tensor] = None,
         routing_tiles: Optional[List[int]] = None,
-        cute_fc2_rows: int = 0) -> List[torch.Tensor]:
+        cute_fc2_rows: int = 0,
+        sm103_draft_moe: bool = False) -> List[torch.Tensor]:
     """The finalizing op with ``do_finalize``, ``routing_tables`` and ``cute_fc2_rows``
     (``MoEDecodeOptions.cute_fc2_rows``), same tuner key: [output], or
     un-finalized [gemm2 output, weights, permutation]. When ``topk_weights``
@@ -2467,6 +2470,7 @@ def mxe4m3_mxe2m1_block_scale_moe_runner_ext(
         use_dp=use_dp,
         do_finalize=do_finalize,
         cute_fc2_rows=cute_fc2_rows,
+        sm103_draft_moe=sm103_draft_moe,
     )
     routing_logits_for_tuner, topk_weights_for_tuner, topk_ids_for_tuner, tuning_config_with_hook = \
         prepare_dummy_topk_and_hook(
@@ -2563,7 +2567,8 @@ def _(routing_logits,
       use_dp=False,
       routing_tables=None,
       routing_tiles=None,
-      cute_fc2_rows=0) -> List[torch.Tensor]:
+      cute_fc2_rows=0,
+      sm103_draft_moe=False) -> List[torch.Tensor]:
     num_tokens = hidden_states.shape[0]
     hidden_size = hidden_states.shape[1]
     if do_finalize:

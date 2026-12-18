@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check the exact-dtype SM103 draft expert pair on one GPU."""
 
+from collections.abc import Callable
+
 import pytest
 import torch
 
@@ -13,7 +15,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _draft_inputs(rows: int) -> list[torch.Tensor | None]:
+def _draft_inputs(rows: int, experts: int = 4) -> list[torch.Tensor | None]:
     torch.manual_seed(31)
 
     def scales(*shape: int) -> torch.Tensor:
@@ -23,49 +25,81 @@ def _draft_inputs(rows: int) -> list[torch.Tensor | None]:
         return torch.randint(256, shape, dtype=torch.uint8, device="cuda")
 
     ids = torch.tensor([[4, 5, 7], [6, 5, 8]], device="cuda", dtype=torch.int32)
+    ids = ids.repeat((rows + 1) // 2, 1)[:rows]
+    if experts == 128:
+        # Spread 120 routes over all four warp groups and force accumulator reuse.
+        ids = torch.randperm(experts, device="cuda", dtype=torch.int32)[: rows * 3].view(rows, 3)
     return [
         None,
         None,
         torch.randn(rows, 5120, device="cuda").to(torch.float8_e4m3fn),
         scales(rows * 160),
-        packed(4, 1280, 2560),
-        scales(4, 1280, 160),
+        packed(experts, 1280, 2560),
+        scales(experts, 1280, 160),
         None,
         None,
         None,
-        torch.full((4,), 1.5, device="cuda"),
-        packed(4, 5120, 320),
-        scales(4, 5120, 20),
+        torch.full((experts,), 1.5, device="cuda"),
+        packed(experts, 5120, 320),
+        scales(experts, 5120, 20),
         None,
         torch.randn(rows, 3, dtype=torch.bfloat16, device="cuda"),
-        ids.repeat((rows + 1) // 2, 1)[:rows],
+        ids,
     ]
 
 
-@pytest.mark.parametrize("rows", [5, 9, 40])
+def _stable_permutation(ids: torch.Tensor, offset: int, experts: int) -> torch.Tensor:
+    expected = torch.full_like(ids, -1)
+    start = 0
+    for expert in range(offset, offset + experts):
+        mask = ids == expert
+        count = int(mask.sum().item())
+        expected[mask] = start + torch.arange(count, device=ids.device, dtype=ids.dtype)
+        start += (count + 7) // 8 * 8
+    return expected
+
+
+@pytest.mark.parametrize("rows", [8, 9, 40])
 @torch.inference_mode()
 def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
-    args = _draft_inputs(rows)
+    args = _draft_inputs(rows, 128)
     runner = MxE4m3MxE2m1BlockScaleMoERunner(
-        128, 3, None, None, 640, 5120, 576, 4, 4, None, 0, 0, do_finalize=False
+        128,
+        3,
+        None,
+        None,
+        640,
+        5120,
+        576,
+        0,
+        128,
+        None,
+        0,
+        0,
+        do_finalize=False,
+        sm103_draft_moe=True,
     )
-    tactic = runner.get_runner().get_valid_configs(3, 5120, 640, 4, rows, 5120, 576)[0]
+    tactic = runner.get_runner().get_valid_configs(3, 5120, 640, 128, rows, 5120, 576)[0]
     op = torch.ops.trtllm.dsv4_draft_moe_sm103
     tables = None
-    if rows == 5:
+    next_route = None
+    if rows == 8:
         from tensorrt_llm._torch.attention.kernels.blackwell.dspark.draft_routing import (
             dspark_draft_route_mxfp8,
         )
 
         logits = torch.randn(rows, 128, device="cuda")
-        logits[:, 4:9] += 12
         bias = torch.zeros(128, device="cuda")
         x = torch.randn(rows, 5120, device="cuda", dtype=torch.bfloat16)
 
         args[-1], args[-2], args[2], sf, tables = dspark_draft_route_mxfp8(
-            logits, bias, x, 3, 1.5, torch.bfloat16, (4, 4), (8,)
+            logits, bias, x, 3, 1.5, torch.bfloat16, (0, 128), (8,)
         )
         args[3] = sf.flatten()
+        assert tables is not None
+        next_route = dspark_draft_route_mxfp8(
+            logits.roll(17, 1), bias, x, 3, 1.5, torch.bfloat16, (0, 128), (8,)
+        )
 
     inputs = (
         args[2],
@@ -77,8 +111,8 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
         args[9],
         args[-1],
         args[-2],
-        4,
-        4,
+        0,
+        128,
         None if tables is None else tables[0],
     )
     assert args[3] is not None
@@ -86,9 +120,28 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
         op(args[2], args[3].view(rows, 160), *inputs[2:])
 
     def run() -> list[torch.Tensor]:
-        result = runner.forward(args, routing_tables=tables, routing_tiles=(8,))
-        assert isinstance(result, list)
-        return result
+        return torch.ops.trtllm.mxe4m3_mxe2m1_block_scale_moe_runner_ext(
+            *args[:13],
+            128,
+            3,
+            None,
+            None,
+            640,
+            5120,
+            576,
+            0,
+            128,
+            None,
+            0,
+            0,
+            False,
+            topk_weights=args[-2],
+            topk_ids=args[-1],
+            routing_tables=tables,
+            routing_tiles=[8],
+            cute_fc2_rows=16,
+            sm103_draft_moe=True,
+        )
 
     def reference() -> list[torch.Tensor]:
         with monkeypatch.context() as patch:
@@ -101,19 +154,17 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
         want = reference()
         ids = args[-1]
         assert ids is not None
-        local = (ids >= 4) & (ids < 8)
+        assert got[1].shape == (0, 3)
         perm = got[2]
         if tables is not None:
-            assert got[1].shape == (0, 3)
             assert perm.shape == (0, 8)
             perm = tables[0, 0, : rows * 3].view(rows, 3)
         else:
-            assert args[-2] is not None
-            torch.testing.assert_close(got[1], args[-2])
-        assert torch.equal(perm >= 0, local)
+            assert torch.equal(perm, _stable_permutation(ids, 0, 128))
+        assert (perm >= 0).all()
         # Expert blocks can permute rows. Compare only live rows in route order.
-        actual = got[0][perm[local].long()]
-        expected = want[0][want[2][local].long()]
+        actual = got[0][perm.long()]
+        expected = want[0][want[2].long()]
         torch.testing.assert_close(actual, expected)
 
     with monkeypatch.context() as patch:
@@ -121,31 +172,36 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
 
         def traced(*inputs: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             out = op(*inputs)
-            calls.append(bool(out))
+            calls.append(out[0].shape)
             return out
 
         patch.setattr(torch.ops.trtllm, "dsv4_draft_moe_sm103", traced)
         eager = run()
-        assert calls == [True]
+        assert calls == [eager[0].shape]
         runner.forward(args, tactic)
-        assert calls == [True]
+        assert calls == [eager[0].shape]
     check(eager)
     # Check the metadata for all three outputs with and without a routing table.
     torch.library.opcheck(op.default, inputs, test_utils=("test_faketensor",))
     compiled = torch.compile(op.default, backend="eager", fullgraph=True)
     check(list(compiled(*inputs)))
 
-    # Capture the native kernel even for shapes that use the original runner in graphs.
+    # Replay the same storage with a different routing decision.
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         replay = list(op(*inputs))
     ids = args[-1]
     assert ids is not None
     if tables is None:
-        ids[0, 0] = 9
+        ids.copy_(ids.roll(1, 0))
     else:
-        assert args[2] is not None
-        args[2].zero_()
+        assert next_route is not None
+        changed, weights, _, _, new_tables = next_route
+        assert not torch.equal(ids, changed)
+        ids.copy_(changed)
+        assert args[-2] is not None and new_tables is not None
+        args[-2].copy_(weights)
+        tables.copy_(new_tables)
     graph.replay()
     check(replay)
 
@@ -153,9 +209,22 @@ def test_draft_moe(monkeypatch: pytest.MonkeyPatch, rows: int) -> None:
 @pytest.mark.parametrize("weight_index", [4, 10])
 @torch.inference_mode()
 def test_draft_alignment_fallback(weight_index: int) -> None:
-    args = _draft_inputs(9)
+    args = _draft_inputs(9, 128)
     runner = MxE4m3MxE2m1BlockScaleMoERunner(
-        128, 3, None, None, 640, 5120, 576, 4, 4, None, 0, 0, do_finalize=False
+        128,
+        3,
+        None,
+        None,
+        640,
+        5120,
+        576,
+        0,
+        128,
+        None,
+        0,
+        0,
+        do_finalize=False,
+        sm103_draft_moe=True,
     )
     expected = runner.forward(args)
     weight = args[weight_index]
@@ -174,8 +243,8 @@ def test_draft_alignment_fallback(weight_index: int) -> None:
             args[9],
             args[-1],
             args[-2],
-            4,
-            4,
+            0,
+            128,
             None,
         )
 
@@ -215,14 +284,7 @@ def test_draft_tile8_boundaries() -> None:
         if not local:
             ids.fill_(8)
         graph.replay()
-        expected = torch.full_like(ids, -1)
-        offset = 0
-        for expert in range(4, 8):
-            mask = ids == expert
-            count = int(mask.sum().item())
-            expected[mask] = offset + torch.arange(count, device=ids.device, dtype=ids.dtype)
-            offset += (count + 7) // 8 * 8
-        assert torch.equal(permutation, expected)
+        assert torch.equal(permutation, _stable_permutation(ids, 4, 4))
 
 
 @torch.inference_mode()
@@ -257,7 +319,7 @@ def test_draft_graph_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
 
     calls = []
 
-    def projection(name: str):
+    def projection(name: str) -> Callable[..., tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
         def run(*args: object) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
             calls.append(name)
             return x.clone(), weights, ids
@@ -280,6 +342,10 @@ def test_draft_graph_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
         inputs[2], inputs[-1], inputs[-2] = x, ids, weights
         calls.clear()
         runner.forward(inputs)
+        assert calls == ["fallback"]
+        runner.sm103_draft_moe = True
+        calls.clear()
+        runner.forward(inputs)
         with torch.cuda.graph(torch.cuda.CUDAGraph()):
             runner.forward(inputs)
-        assert calls == ["native", captured]
+        assert calls == [captured, captured]
