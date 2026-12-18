@@ -510,6 +510,7 @@ def _collection_paths(repo: Path, db_commit: str, pr_head: str) -> dict | None:
             "diff",
             "--no-ext-diff",
             "--find-renames",
+            "-l0",  # Keep inexact matches even when many Python files moved.
             "--diff-filter=R",
             "--name-status",
             "-z",

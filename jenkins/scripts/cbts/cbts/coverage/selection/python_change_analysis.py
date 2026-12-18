@@ -539,17 +539,66 @@ def _cache_forwarding(node: ast.stmt, before: ast.Module, after: ast.Module) -> 
     return True
 
 
+def _new_annotation_imports(before: ast.Module, after: ast.Module) -> set[str]:
+    """Find fresh names used only in annotations or trusted type guards."""
+    if not any(isinstance(n, ast.ImportFrom) for n in after.body):
+        return set()
+    imports = _module_import_from_bindings(after)
+    if not imports or "*" in _direct_scope_bindings(before.body):
+        return set()
+    modules = {(n.level, n.module) for n in before.body if isinstance(n, ast.ImportFrom)}
+    candidates = {
+        name
+        for name, target in imports.items()
+        if name == target.name
+        and target.module != "__future__"
+        and (
+            (target.level, target.module) in modules
+            or (not target.level and target.module in {"typing", "collections.abc"})
+        )
+    }
+    candidates -= _direct_scope_bindings(before.body)
+    candidates -= {n.id for n in ast.walk(before) if isinstance(n, ast.Name)}
+    if not candidates:
+        return set()
+    deferred = imports.get("annotations") == ImportTarget("__future__", 0, "annotations")
+    allowed: set[int] = set()
+    for node in after.body:
+        if (
+            isinstance(node, ast.If)
+            and isinstance(node.test, ast.Name)
+            and imports.get(node.test.id) == ImportTarget("typing", 0, "TYPE_CHECKING")
+            and _trusted_type_checking_guard(node, after.body)
+        ):
+            allowed.add(id(node.test))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            allowed.update(
+                _annotation_name_loads(node, candidates, set(), set(), future_annotations=deferred)
+            )
+    uses = [n for n in ast.walk(after) if isinstance(n, ast.Name) and n.id in candidates]
+    return {n.id for n in uses} - {n.id for n in uses if id(n) not in allowed}
+
+
 def _import_effects(
-    tree: ast.Module, previous: ast.Module | None = None, *, added_exports: bool = False
+    tree: ast.Module,
+    previous: ast.Module | None = None,
+    *,
+    added_exports: bool = False,
+    annotation_imports: set[str] | None = None,
 ) -> list[str]:
-    """Compare effects outside functions. Exclude new literal fields and added exports."""
+    """Compare effects outside functions. Exclude verified additions."""
     effects = []
     old_classes = _recorded_classes(previous)
     for node in tree.body:
-        if isinstance(node, (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             continue
         if isinstance(node, ast.If) and _trusted_type_checking_guard(node, tree.body):
             continue
+        if annotation_imports and isinstance(node, ast.ImportFrom):
+            node = copy.copy(node)
+            node.names = [a for a in node.names if a.name not in annotation_imports or a.asname]
+            if not node.names:
+                continue
         if (
             added_exports
             and isinstance(node, ast.Assign)
@@ -637,6 +686,9 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
     # Inspect the wrapper before the declaration comparison removes function bodies.
     forwards = [node for node in trees[1].body if _cache_forwarding(node, *trees)]
 
+    # Inspect name loads before the declaration comparison removes function bodies.
+    annotation_imports = _new_annotation_imports(*trees) if result.import_qualnames else set()
+
     # Diff alignment can match a block that moved between two methods.
     # Compare bodies independently of headers and line positions.
     (old, old_classes, old_loads), (new, new_classes, _) = [
@@ -668,7 +720,9 @@ def analyze_execution_phases(source: str, pre_source: str | None) -> PythonExecu
         if forwards:
             trees[1].body = [node for node in trees[1].body if node not in forwards]
         added_exports = _added_exports(*trees)
-        after = _import_effects(trees[1], trees[0], added_exports=added_exports)
+        after = _import_effects(
+            trees[1], trees[0], added_exports=added_exports, annotation_imports=annotation_imports
+        )
         result.changed_import_effects = after != _import_effects(
             trees[0], added_exports=added_exports
         )

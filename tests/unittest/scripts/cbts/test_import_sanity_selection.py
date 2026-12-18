@@ -124,6 +124,10 @@ def setup_case(tmp_path: Path) -> Case:
     "before, after",
     [
         ("VALUE = 1\n", "VALUE = opaque_registration()\n"),
+        (
+            "import old as backend\ndef read(): return backend.value\n",
+            "import new as backend\ndef read(): return backend.value\n",
+        ),
         ("def caller(): return 1\n", "class caller: pass\n"),
         ("@register('old')\nclass C: pass\n", "@register('new')\nclass C: pass\n"),
         ("class Args:\n    size = Field(1)\n", "class Args:\n    size = Field(2)\n"),
@@ -866,6 +870,33 @@ def test_helper_in_fixture_without_collection_hook_keeps_coverage(tmp_path: Path
 @pytest.mark.parametrize(
     "before, after, allowed",
     [
+        (
+            "from lib import Base\n",
+            "from lib import Base, Params\ndef check(x: Params): pass\n",
+            True,
+        ),
+        (
+            "from __future__ import annotations\n",
+            "from __future__ import annotations\nfrom collections.abc import Callable\n"
+            "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    import helper\n"
+            "def check(x: Callable[[], str]): pass\n",
+            True,
+        ),
+        (
+            "from lib import Base\n",
+            "from lib import Base, Params\ndef check(x: Params): return Params()\n",
+            False,
+        ),
+        (
+            "from lib import Base\ndef read(): return Params\n",
+            "from lib import Base, Params\ndef check(x: Params): pass\n",
+            False,
+        ),
+        (
+            "from lib import Params\n",
+            "from other import Params\ndef check(x: Params): pass\n",
+            False,
+        ),
         ("__all__ = ['old']\n", "__all__ = ['old', 'caller']\n", True),
         ("__all__ = ['old']\n", "__all__ = ['caller']\n", False),
         ("class C:\n    x = 1\n", "class C:\n    x = 1\n    _new: factory() = False\n", False),
