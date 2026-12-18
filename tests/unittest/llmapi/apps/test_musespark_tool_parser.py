@@ -268,6 +268,38 @@ def test_musespark_referenced_strings_keep_text_and_nullable_values(
     assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
 
 
+def test_musespark_preserves_inline_strings_before_later_arguments() -> None:
+    nullable = {"type": ["string", "null"]}
+    parameters = {
+        "type": "object",
+        "$defs": {"Hint": {"properties": {"key": {}}}},
+        "properties": {
+            "cursor": {"allOf": [nullable]},
+            "alias": {
+                "allOf": [
+                    nullable,
+                    {"if": {"type": "null"}, "then": {"type": "string"}},
+                    {"$ref": "#/$defs/Hint"},
+                ]
+            },
+            "optional": nullable,
+            "mode": {"type": "string"},
+        },
+        "if": {"properties": {"mode": {"const": "strict"}}, "required": ["mode"]},
+        "then": {"properties": {"cursor": {"type": "string"}}},
+    }
+    tools = [
+        ChatCompletionToolsParam(function=FunctionDefinition(name="page", parameters=parameters))
+    ]
+    values = {"cursor": "null", "alias": "null", "optional": "null", "mode": "strict"}
+    text = musespark_block(musespark_invoke("page", **values))
+    expected = [(0, "page", {**values, "optional": None})]
+    whole = MuseSparkToolParser().detect_and_parse(text, tools)
+    assert musespark_calls_as_dicts(whole.calls) == expected
+    _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))
+    assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
+
+
 def test_musespark_unknown_reference_does_not_prove_nullability() -> None:
     nullable = {"type": ["string", "null"]}
     deep = {"$ref": "#/$defs/N0"}
@@ -279,6 +311,7 @@ def test_musespark_unknown_reference_does_not_prove_nullability() -> None:
         "$defs": definitions,
         "properties": {
             "negated": {"allOf": [nullable], "not": deep},
+            "explicit": {**nullable, "not": deep},
             "exclusive": {"oneOf": [nullable, deep]},
             "conditional": {"type": ["string", "null"], "if": deep, "then": False},
             "short": {"$ref": "#/$defs/Short"},

@@ -4,6 +4,7 @@
 import itertools
 import json
 import re
+import sys
 from json import JSONDecodeError, JSONDecoder
 # pyrefly: ignore [missing-module-attribute]
 from json.decoder import WHITESPACE
@@ -86,6 +87,7 @@ _MAX_REFS_FOLLOWED = 32
 
 # A JSON pointer token that indexes an array (RFC 6901, section 4).
 _ARRAY_INDEX = re.compile(r"0|[1-9][0-9]*")
+_MAX_INDEX_DIGITS = len(str(sys.maxsize))
 
 
 def _resolve_local_ref(ref: Any, root: Any) -> Any:
@@ -121,6 +123,9 @@ def _resolve_local_ref(ref: Any, root: Any) -> Any:
             # (RFC 6901, section 4); "-", other digit characters such as "²",
             # and out-of-range indices name nothing.
             if not _ARRAY_INDEX.fullmatch(token):
+                return None
+            # Bound the decimal conversion by the largest possible list index.
+            if len(token) > _MAX_INDEX_DIGITS:
                 return None
             index = int(token)
             if index >= len(node):

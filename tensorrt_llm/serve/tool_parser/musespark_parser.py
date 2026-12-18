@@ -49,6 +49,24 @@ def _declared_schema(
     return None, None
 
 
+def _declares_null(schema: Any) -> bool:
+    """Check for an explicit null alternative in an inline string declaration."""
+    if not isinstance(schema, dict):
+        return False
+    declared = schema.get("type")
+    if declared == "null" or (isinstance(declared, list) and "null" in declared):
+        return True
+    enum = schema.get("enum")
+    if isinstance(enum, list) and None in enum:
+        return True
+    return any(
+        _declares_null(branch)
+        for key in ("anyOf", "oneOf")
+        if isinstance(schema.get(key), list)
+        for branch in schema[key]
+    )
+
+
 def _combine_nullability(keyword: str, matches: Iterator[bool | None]) -> bool | None:
     """Stop when the result is certain so later constraints can still follow references."""
     saw_unknown = False
@@ -133,14 +151,20 @@ def _parse_param_value(raw: str, schema: Optional[dict], root: Optional[dict]) -
     `NaN`, `Infinity` or an overflowing number such as `1e999` stays text,
     because the arguments must be valid JSON and those are not.
 
-    A string parameter whose schema also admits `null` reads a bare `null`
-    as `None`: the chat template writes a `None` argument that way, so it is
-    how the model says "no value".
+    The template writes `None` as a bare `null`. For inline strings, only
+    an explicit null alternative selects that interpretation.
     """
-    if schema is not None and infer_type_from_json_schema(schema, root=root) == "string":
-        if raw.strip() == "null" and _admits_null(schema, root, itertools.count()) is True:
-            return None
-        return raw
+    if schema is not None:
+        bare_null = raw.strip() == "null"
+        # Resolving a reference must not turn an inline string into JSON null.
+        # A later argument may restrict the string, and a stream cannot retract a value.
+        inline_string = bare_null and infer_type_from_json_schema(schema) == "string"
+        if inline_string and not _declares_null(schema):
+            return raw
+        if inline_string or infer_type_from_json_schema(schema, root=root) == "string":
+            if bare_null and _admits_null(schema, root, itertools.count()) is True:
+                return None
+            return raw
     try:
         value = json.loads(raw)
         json.dumps(value, allow_nan=False)

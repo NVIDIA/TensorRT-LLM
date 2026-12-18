@@ -10416,3 +10416,22 @@ def test_minimax_m3_tool_argument_uses_its_own_schema_root():
     expected = [("lookup", {"code": "1"})]
     assert _whole_calls(parser_cls(), text, tools) == expected
     assert _streamed_calls(parser_cls(), list(text), tools) == expected
+
+
+def test_minimax_m3_out_of_range_reference_keeps_json_fallback() -> None:
+    """An array index can exceed Python's decimal conversion limit."""
+    parameters = {
+        "type": "object",
+        "properties": {
+            "count": {
+                "$ref": "#/allOf/" + "1" * 5000
+            }
+        },
+        "allOf": [{}],
+    }
+    tools = _make_tools(("lookup", parameters))
+    parser_cls, opener, closer, invoke = _MINIMAX_FORMATS["m3"]
+    text = opener + invoke("lookup", "count", "1") + closer
+    expected = [("lookup", {"count": 1})]
+    assert _whole_calls(parser_cls(), text, tools) == expected
+    assert _streamed_calls(parser_cls(), list(text), tools) == expected
