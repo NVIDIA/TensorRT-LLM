@@ -7218,7 +7218,11 @@ class K31HelixDFlashWorker(K31DFlashWorker):
 
 def multimodal_disaggregated() -> bool:
     """Whether the deployment sets encoder / prefill disaggregation (``TLLM_MULTIMODAL_DISAGGREGATED``): the
-    prefill server then runs no local vision tower."""
+    prefill server then runs no local vision tower.
+
+    The switch exists because the engine sets ``model_config.disable_mm_encoder`` from it on every worker but the
+    encoder worker, and this ModelCore also reads it directly. It defaults to off (``0``); set it to ``1`` only for a
+    multimodal deployment that runs its vision encoder on a separate worker, and leave it unset otherwise."""
     return os.getenv("TLLM_MULTIMODAL_DISAGGREGATED", "0") == "1"
 
 
