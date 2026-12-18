@@ -88,6 +88,8 @@ SWIGLU_LIMIT_SCALAR_DISABLED = -1.0
 _CUDA_MAX_GRID_DIM_Z = 65_535
 _CUTEDSL_FC2_N_TILE_SIZE_ENV = "TRTLLM_CUTEDSL_FC2_N_TILE_SIZE"
 _CUTEDSL_FC2_N_TILE_SIZES = (128, 256)
+_F32_MIN_NORMAL = float.fromhex("0x1p-126")
+_F32_MAX_RECIP_NORMAL = float.fromhex("0x1p126")
 
 # Legacy Rubin ops use a float sentinel for absent SiTU soft-caps.
 # The Blackwell act-fusion op accepts Optional[float] directly.
@@ -566,7 +568,8 @@ class GroupedGemmInputsHelper:
             assert (token_selected_experts >= 0).all().item()
         return token_selected_experts
 
-    def inputs_pre_hook(self, inputs: List[torch.Tensor]) -> List[torch.Tensor]:
+    def inputs_pre_hook(self,
+                        inputs: List[torch.Tensor]) -> Sequence[torch.Tensor]:
         a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, num_non_exiting_tiles, *others = inputs
         num_tokens = self.infer_num_tokens(a.size(0))
         num_tokens_per_expert = self.generate_num_tokens_per_expert(
@@ -3471,10 +3474,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      scaling_vector_size: int = 16,
                      use_expert_counts: bool = False,
                      weights_evict_first: bool = False,
-                     weights_evict_first_max_tokens: int = 0):
+                     weights_evict_first_max_tokens: int = 0,
+                     round_to_bf16_before_reduce: bool = False):
             """``weights_evict_first``: load the expert weights (B / SFB) evict-first. Such a runner serves calls
             of up to ``weights_evict_first_max_tokens`` tokens (the caller's bound; 0: unknown), and its tuning
-            covers row buckets up to that bound whatever the tuning call's rows."""
+            covers row buckets up to that bound whatever the tuning call's rows.
+            ``round_to_bf16_before_reduce``: round each scaled expert output to BF16 and widen it to FP32
+            before the reduction. Requires ``output_dtype=torch.float32``."""
             super().__init__()
             self.num_experts = num_experts
             self.top_k = top_k
@@ -3482,8 +3488,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
             self.local_expert_offset = local_expert_offset
             self.tile_size = tile_size
 
-            assert output_dtype == torch.bfloat16
+            assert output_dtype in (torch.bfloat16, torch.float32)
             self.output_dtype = output_dtype
+            if round_to_bf16_before_reduce and self.output_dtype != torch.float32:
+                raise ValueError(
+                    "round_to_bf16_before_reduce requires output_dtype=torch.float32"
+                )
+            self.round_to_bf16_before_reduce = round_to_bf16_before_reduce
             self.scaling_vector_size = scaling_vector_size
             self.use_expert_counts = use_expert_counts
             if self.use_expert_counts:
@@ -3523,6 +3534,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
             if self.weights_evict_first:
                 runner_id += ("weights_evict_first", )
+            if self.round_to_bf16_before_reduce:
+                runner_id += ("round_to_bf16_before_reduce", )
             return runner_id
 
         def _get_default_tactic(
@@ -3533,6 +3546,27 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 (self.tile_size // 128, 1),
                 False,
             )
+
+        def _is_valid_tactic(self, out_dtype: Type[cutlass.Numeric],
+                             mma_tiler_mn: Tuple[int, int],
+                             cluster_shape_mn: Tuple[int, int], m: int, n: int,
+                             k: int, l: int) -> bool:  # noqa: E741
+            return (n % (mma_tiler_mn[1] * cluster_shape_mn[1]) == 0
+                    and self.__class__.kernel_class.can_implement(
+                        ab_dtype=cutlass.Float4E2M1FN,
+                        sf_dtype=cutlass.Float8E4M3FN,
+                        sf_vec_size=self.scaling_vector_size,
+                        out_dtype=out_dtype,
+                        mma_tiler_mn=mma_tiler_mn,
+                        cluster_shape_mn=cluster_shape_mn,
+                        m=m,
+                        n=n,
+                        k=k,
+                        l=l,
+                        a_major="k",
+                        b_major="k",
+                        out_major="n",
+                    ))
 
         def get_valid_tactics(
             self,
@@ -3557,6 +3591,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             raster_along_m_candidates = [False]
 
             valid_tactics = []
+            out_dtype = (cutlass.Float32 if self.output_dtype == torch.float32
+                         else cutlass.BFloat16)
             for mma_tiler_mn, cluster_shape_mn, raster_along_m in itertools.product(
                     mma_tiler_mn_candidates, cluster_shape_mn_candidates,
                     raster_along_m_candidates):
@@ -3566,21 +3602,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 if (ceil_div(m, mma_tiler_mn[0]) < cluster_shape_mn[0]
                         or ceil_div(n, mma_tiler_mn[1]) < cluster_shape_mn[1]):
                     continue
-                if self.__class__.kernel_class.can_implement(
-                        ab_dtype=cutlass.Float4E2M1FN,
-                        sf_dtype=cutlass.Float8E4M3FN,
-                        sf_vec_size=self.scaling_vector_size,
-                        out_dtype=cutlass.BFloat16,
-                        mma_tiler_mn=mma_tiler_mn,
-                        cluster_shape_mn=cluster_shape_mn,
-                        m=m,
-                        n=n,
-                        k=k,
-                        l=l,
-                        a_major="k",
-                        b_major="k",
-                        out_major="n",
-                ):
+                if self._is_valid_tactic(out_dtype, mma_tiler_mn,
+                                         cluster_shape_mn, m, n, k, l):
                     valid_tactics.append(
                         (mma_tiler_mn, cluster_shape_mn, raster_along_m))
 
@@ -3674,6 +3697,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             assert c.dtype == self.output_dtype
             assert c.dim() == 2
+            if not c.is_contiguous():
+                raise ValueError(
+                    "CuTeDSL grouped GEMM finalize output must be contiguous")
             num_tokens = c.size(0)
             assert c.size(1) == n
             expert_capacity = 0
@@ -3740,7 +3766,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             token_final_scales_ptr = make_ptr(cutlass.Float32,
                                               token_final_scales.data_ptr(),
                                               cute.AddressSpace.gmem)
-            c_ptr = make_ptr(cutlass.BFloat16,
+            out_dtype = (cutlass.Float32 if self.output_dtype == torch.float32
+                         else cutlass.BFloat16)
+            c_ptr = make_ptr(out_dtype,
                              c.data_ptr(),
                              cute.AddressSpace.gmem,
                              assumed_align=16)
@@ -3754,6 +3782,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     self._get_default_tactic())
             assert mma_tiler_mn[
                 0] == self.tile_size, f"Tactic ({tactic}) is incompatible with tile size ({self.tile_size})"
+            if not self._is_valid_tactic(out_dtype, mma_tiler_mn,
+                                         cluster_shape_mn, m, n, k, l):
+                mma_tiler_mn, cluster_shape_mn, raster_along_m = (
+                    self._get_default_tactic())
+                if not self._is_valid_tactic(out_dtype, mma_tiler_mn,
+                                             cluster_shape_mn, m, n, k, l):
+                    raise ValueError(
+                        f"Unsupported finalize tactic {(mma_tiler_mn, cluster_shape_mn)} "
+                        f"for N={n} (fc2_n_tile_size_override={self.fc2_n_tile_size_override})"
+                    )
 
             # A kernel class a subclass swaps in need not take the L2 hint. The
             # runner's own weights_evict_first (a model-declared token bound)
@@ -3769,7 +3807,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             cache_key = (self.scaling_vector_size, self.tile_size, mma_tiler_mn,
                          cluster_shape_mn, raster_along_m,
                          self.use_expert_counts, self.num_local_experts,
-                         weight_evict_first)
+                         weight_evict_first, self.output_dtype)
+            if self.round_to_bf16_before_reduce:
+                cache_key += ("round_to_bf16_before_reduce", )
             if cache_key not in self.__class__.kernel_cache:
                 gemm = self.__class__.kernel_class(
                     sf_vec_size=self.scaling_vector_size,
@@ -3781,6 +3821,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     **({
                         "weight_evict_first": True
                     } if weight_evict_first else {}),
+                    **({
+                        "round_to_bf16_before_reduce": True
+                    } if self.round_to_bf16_before_reduce else {}),
                 )
                 # Compute max active clusters on current device
                 hardware_info = cutlass.utils.HardwareInfo()
@@ -3871,11 +3914,14 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         weights_evict_first: bool = False,
         weights_evict_first_max_tokens: int = 0,
+        round_to_bf16_before_reduce: bool = False,
     ) -> None:
         """``weights_evict_first``: load the expert weights (B / SFB) with an L2 evict_first policy (same math).
         ``weights_evict_first_max_tokens``: the most tokens of a call that takes ``weights_evict_first`` (the
         caller's bound): that runner is tuned up to it, whatever the tuning call's tokens (0: up to the tuning
-        call's)."""
+        call's).
+        ``round_to_bf16_before_reduce``: round each scaled expert output to BF16 and widen it to FP32 before
+        the reduction. Requires ``output_dtype=torch.float32``."""
         tuner = AutoTuner.get()
         if expert_counts is None and expert_capacity != 0:
             raise ValueError(
@@ -3888,6 +3934,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             if output.size(0) != num_local_experts * expert_capacity:
                 raise ValueError("Expert-major output rows must equal "
                                  "num_local_experts * expert_capacity")
+        if not output.is_contiguous():
+            raise ValueError(
+                "CuTeDSL grouped GEMM finalize output must be contiguous")
 
         runner = Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner(
             num_experts,
@@ -3899,7 +3948,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
             scaling_vector_size,
             use_expert_counts=expert_counts is not None,
             weights_evict_first=weights_evict_first,
-            weights_evict_first_max_tokens=weights_evict_first_max_tokens)
+            weights_evict_first_max_tokens=weights_evict_first_max_tokens,
+            round_to_bf16_before_reduce=round_to_bf16_before_reduce)
 
         inputs = [
             input, weight, input_scale, weight_scale, alpha, output,
@@ -3941,6 +3991,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         weights_evict_first: bool = False,
         weights_evict_first_max_tokens: int = 0,
+        round_to_bf16_before_reduce: bool = False,
     ) -> None:
         num_tokens = token_final_scales.size(0)
         n = weight.size(1)
@@ -3952,6 +4003,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             raise ValueError(
                 "CuTeDSL grouped GEMM finalize output dtype must match "
                 f"output_dtype={output_dtype}, got {output.dtype}")
+        if not output.is_contiguous():
+            raise ValueError(
+                "CuTeDSL grouped GEMM finalize output must be contiguous")
         if expert_counts is None and expert_capacity != 0:
             raise ValueError(
                 "expert_capacity must be zero when expert_counts is absent")
@@ -4380,7 +4434,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      swiglu_limit_scalar: float = float("inf"),
                      use_expert_counts: bool = False,
                      situ_beta: Optional[float] = None,
-                     situ_linear_beta: Optional[float] = None):
+                     situ_linear_beta: Optional[float] = None,
+                     relu2_clamp: Optional[float] = None,
+                     has_row_scales: bool = False):
             """Initialize the runner.
 
             Args:
@@ -4391,12 +4447,32 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 situ_beta: Gate-side SiTU soft-cap. Required for -- and only
                     valid with -- ``ActivationType.SiTu``.
                 situ_linear_beta: Linear-side SiTU soft-cap, same rule.
+                relu2_clamp: Optional positive normal float32 soft-cap for
+                    ``ActivationType.Relu2`` whose reciprocal is also normal.
+                    It cannot combine with ``swiglu_limit_scalar``.
+                has_row_scales: Whether ``forward`` receives contiguous
+                    float32 ``[orig_m, top_k]`` per-route scales. Sorted
+                    ``Relu2`` inputs only.
             """
             super().__init__()
             self.activation_type = validate_activation_type(activation_type)
             self.is_gated = is_gated_activation(self.activation_type)
             self.situ_beta = situ_beta
             self.situ_linear_beta = situ_linear_beta
+            self.swiglu_limit_scalar = swiglu_limit_scalar
+            self.has_row_scales = has_row_scales
+            if relu2_clamp is not None:
+                if self.activation_type != ActivationType.Relu2:
+                    raise ValueError(
+                        "relu2_clamp requires ActivationType.Relu2")
+                if not _F32_MIN_NORMAL <= relu2_clamp <= _F32_MAX_RECIP_NORMAL:
+                    raise ValueError(
+                        "relu2_clamp and its reciprocal must be normal float32")
+                if self.swiglu_limit_scalar != float("inf"):
+                    raise ValueError(
+                        "relu2_clamp cannot be combined with swiglu_limit")
+            self.relu2_clamp = None if relu2_clamp is None else float(
+                relu2_clamp)
             self.num_experts = num_experts
             self.top_k = top_k
             self.num_local_experts = num_local_experts
@@ -4407,8 +4483,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 )
             self.tile_size = tile_size
             self.scaling_vector_size = scaling_vector_size
-            self.swiglu_limit_scalar = swiglu_limit_scalar
             self.use_expert_counts = use_expert_counts
+            if self.has_row_scales and (self.use_expert_counts
+                                        or self.activation_type
+                                        != ActivationType.Relu2):
+                raise ValueError("row scales require sorted Relu2 inputs")
             if self.use_expert_counts:
                 if self.top_k != 1:
                     raise ValueError("Expert-count scheduling requires top_k=1")
@@ -4432,7 +4511,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             soft-caps appear: ``swiglu_limit_scalar`` and the two SiTU betas
             are baked in as ``const_expr``, not passed at launch.
             """
-            return (
+            runner_id = (
                 self.num_experts,
                 self.top_k,
                 self.num_local_experts,
@@ -4445,6 +4524,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 self.situ_beta,
                 self.situ_linear_beta,
             )
+            if self.relu2_clamp is not None:
+                runner_id += ("relu2_clamp", self.relu2_clamp)
+            if self.has_row_scales:
+                runner_id += ("has_row_scales", )
+            return runner_id
 
         def get_valid_tactics(
             self,
@@ -4541,16 +4625,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
                         GatherGroupedGemmInputsHelper.IDX_SHAPE_INFER, 0,
                         helper.gen_tuning_buckets,
                         helper.map_to_tuning_buckets), ),
-                    constraint_specs=(ConstraintSpec(
-                        0, 0, helper.infer_shape_num_tokens),
-                                      ConstraintSpec(
-                                          2, 0, helper.infer_shape_num_tokens),
-                                      ConstraintSpec(
-                                          5, 0,
-                                          helper.infer_shape_max_num_tiles),
-                                      ConstraintSpec(
-                                          6, 0,
-                                          helper.infer_shape_max_num_tiles)),
+                    constraint_specs=(
+                        ConstraintSpec(0, 0, helper.infer_shape_num_tokens),
+                        ConstraintSpec(2, 0, helper.infer_shape_num_tokens),
+                        ConstraintSpec(5, 0, helper.infer_shape_max_num_tiles),
+                        ConstraintSpec(6, 0, helper.infer_shape_max_num_tiles))
+                    + ((ConstraintSpec(10, 0, helper.infer_shape_num_tokens), )
+                       if self.has_row_scales else ()),
                     inputs_pre_hook=helper.inputs_pre_hook,
                     use_cold_l2_cache=True,
                     build_strategy=BuildStrategy.SHARED,
@@ -4585,7 +4666,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             """
             a, b, a_sf, b_sf, alpha, tile_idx_to_group_idx, \
                 tile_idx_to_mn_limit, permuted_idx_to_expanded_idx, \
-                num_non_exiting_tiles, global_sf = inputs
+                num_non_exiting_tiles, global_sf = inputs[:10]
 
             # Verify input dtypes and dimensions
             assert a.dtype == torch.float4_e2m1fn_x2
@@ -4601,6 +4682,20 @@ if IS_CUTLASS_DSL_AVAILABLE:
 
             # a.size(0) is orig_m (original input size before gather).
             orig_m, k = a.size(0), a.size(1) * 2
+            token_final_scales_ptr = None
+            if self.has_row_scales:
+                assert len(inputs) == 11
+                token_final_scales = inputs[10]
+                assert token_final_scales.dtype == torch.float32
+                assert token_final_scales.dim() == 2
+                assert token_final_scales.size() == (orig_m, self.top_k)
+                assert token_final_scales.is_contiguous()
+                token_final_scales_ptr = make_ptr(cutlass.Float32,
+                                                  token_final_scales.data_ptr(),
+                                                  cute.AddressSpace.gmem)
+            row_scale_kwargs = ({
+                "token_final_scales_ptr": token_final_scales_ptr
+            } if self.has_row_scales else {})
             expert_capacity = 0
             if self.use_expert_counts:
                 helper = GroupedGemmInputsHelper(
@@ -4725,7 +4820,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                          self.activation_type, self.swiglu_limit_scalar,
                          self.use_expert_counts, self.num_local_experts,
                          self.situ_beta, self.situ_linear_beta,
-                         weight_evict_first)
+                         weight_evict_first, self.relu2_clamp,
+                         self.has_row_scales)
             # The scheduler warp also zeroes [address, address + bytes).
             zero_args = getattr(self, "zero_args", None)
             zero_kwargs = {}
@@ -4750,6 +4846,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     situ_linear_beta=self.situ_linear_beta,
                     zero_fill=zero_args is not None,
                     weight_evict_first=weight_evict_first,
+                    relu2_clamp=self.relu2_clamp,
+                    has_row_scales=self.has_row_scales,
                 )
                 hardware_info = cutlass.utils.HardwareInfo()
                 max_active_clusters = hardware_info.get_max_active_clusters(
@@ -4784,6 +4882,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     max_active_clusters=max_active_clusters,
                     stream=stream,
                     activation_type=self.activation_type,
+                    **row_scale_kwargs,
                     **zero_kwargs,
                 )
                 self.__class__.kernel_cache[cache_key] = compiled_gemm
@@ -4813,7 +4912,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 expert_capacity,
             ]
 
-            compiled_gemm(*exec_args, stream=stream, **zero_kwargs)
+            compiled_gemm(*exec_args,
+                          stream=stream,
+                          **row_scale_kwargs,
+                          **zero_kwargs)
 
             return c, c_sf
 
@@ -4843,6 +4945,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """CuteDSL-based NVFP4 gather grouped GEMM with activation fusion.
 
@@ -4853,6 +4957,13 @@ if IS_CUTLASS_DSL_AVAILABLE:
         ``situ_beta`` / ``situ_linear_beta`` carry the two SiTU soft-caps, and
         are ``None`` for every other activation. The runner rejects a mismatch
         against ``activation_type`` in either direction.
+
+        ``relu2_clamp``: optional positive normal float32 soft-cap for
+        ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
+        combine with ``swiglu_limit_scalar``.
+        ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
+        per-route scales applied before requantization; sorted ``Relu2``
+        only.
         """
         tuner = AutoTuner.get()
         swiglu_limit_scalar = _canonicalize_swiglu_limit_scalar(
@@ -4880,12 +4991,16 @@ if IS_CUTLASS_DSL_AVAILABLE:
             swiglu_limit_scalar=swiglu_limit_scalar,
             use_expert_counts=expert_counts is not None,
             situ_beta=situ_beta,
-            situ_linear_beta=situ_linear_beta)
+            situ_linear_beta=situ_linear_beta,
+            relu2_clamp=relu2_clamp,
+            has_row_scales=token_final_scales is not None)
         inputs = [
             input, weight, input_scale, weight_scale, alpha,
             tile_idx_to_group_idx, tile_idx_to_mn_limit,
             permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf
         ]
+        if token_final_scales is not None:
+            inputs.append(token_final_scales)
 
         _, best_tactic = tuner.choose_one(
             "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
@@ -4920,9 +5035,21 @@ if IS_CUTLASS_DSL_AVAILABLE:
         scaling_vector_size: int = 16,
         activation_type: int = int(ActivationType.Swiglu),
         swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+        situ_beta: Optional[float] = None,
+        situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """``cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell`` (with its tactic) whose
-        scheduler warp also zeroes the contiguous ``zero_out`` while FC1 runs."""
+        scheduler warp also zeroes the contiguous ``zero_out`` while FC1 runs.
+
+        ``relu2_clamp``: optional positive normal float32 soft-cap for
+        ``ActivationType.Relu2`` whose reciprocal is also normal; it cannot
+        combine with ``swiglu_limit_scalar``.
+        ``token_final_scales``: contiguous float32 ``[orig_m, top_k]``
+        per-route scales applied before requantization; sorted ``Relu2``
+        only.
+        """
         tuner = AutoTuner.get()
         swiglu_limit_scalar = _canonicalize_swiglu_limit_scalar(
             swiglu_limit_scalar)
@@ -4938,12 +5065,18 @@ if IS_CUTLASS_DSL_AVAILABLE:
             tile_size,
             scaling_vector_size,
             activation_type=ActivationType(activation_type),
-            swiglu_limit_scalar=swiglu_limit_scalar)
+            swiglu_limit_scalar=swiglu_limit_scalar,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            relu2_clamp=relu2_clamp,
+            has_row_scales=token_final_scales is not None)
         inputs = [
             input, weight, input_scale, weight_scale, alpha,
             tile_idx_to_group_idx, tile_idx_to_mn_limit,
             permuted_idx_to_expanded_idx, num_non_exiting_tiles, global_sf
         ]
+        if token_final_scales is not None:
+            inputs.append(token_final_scales)
         _, best_tactic = tuner.choose_one(
             "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell",
             [runner],
@@ -4979,6 +5112,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
         scaling_vector_size: int = 16,
         activation_type: int = int(ActivationType.Swiglu),
         swiglu_limit_scalar: float = SWIGLU_LIMIT_SCALAR_DISABLED,
+        situ_beta: Optional[float] = None,
+        situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return _fake_single_b(input, weight, input_scale, weight_scale, alpha,
                               tile_idx_to_group_idx, tile_idx_to_mn_limit,
@@ -4986,7 +5123,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                               num_non_exiting_tiles, global_sf, num_experts,
                               top_k, num_local_experts, local_expert_offset,
                               tile_size, scaling_vector_size, activation_type,
-                              swiglu_limit_scalar)
+                              swiglu_limit_scalar, None, 0, situ_beta,
+                              situ_linear_beta, relu2_clamp, token_final_scales)
 
     @torch.library.register_fake(
         "trtllm::cute_dsl_nvfp4_gather_grouped_gemm_act_fusion_blackwell")
@@ -5013,6 +5151,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
         expert_capacity: int = 0,
         situ_beta: Optional[float] = None,
         situ_linear_beta: Optional[float] = None,
+        relu2_clamp: Optional[float] = None,
+        token_final_scales: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Meta-device shapes for the FC1 output and its block scales.
 
@@ -13349,6 +13489,19 @@ if IS_CUTLASS_DSL_AVAILABLE:
     #  CuTE DSL FP4 Paged MQA Logits (SM100 family)                      #
     # ------------------------------------------------------------------ #
 
+    from ..attention.kernels.blackwell.paged_mqa_logits.fp4_paged_mqa_logits import (
+        MAX_DWS_BATCH, Fp4MqaTactic, _target_is_rubin)
+
+    @functools.cache
+    def fp4_mqa_num_sms(device: torch.device) -> int:
+        """Return the SM count for the query device after validating the CuTe target."""
+        props = torch.cuda.get_device_properties(device)
+        if props.major != 10 or (props.minor >= 7) != _target_is_rubin():
+            raise ValueError(
+                f"FP4 MQA needs a matching CuTe target for {device} (SM{props.major}{props.minor})"
+            )
+        return props.multi_processor_count
+
     class CuteDSLFP4PagedMQALogitsRunner:
         """Runner for CuTe DSL FP4 Paged MQA Logits kernel (SM100 family).
 
@@ -13383,14 +13536,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                      num_next_n_atoms=1,
                      atom=None,
                      row_heads=0,
-                     emit_block_max=False):
+                     emit_block_max=False,
+                     tactic=None):
             """Compile kernel using fake tensors + TVM FFI."""
             key = (compute_block_kv, phys_block_kv, num_heads, head_dim, next_n,
                    num_sms, num_epi_subtiles, epi_dtype, output_dtype,
                    remove_online_sf_transpose, emit_block_meta, emit_hit_stats,
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
-                   row_heads, emit_block_max)
+                   row_heads, emit_block_max, tactic)
             if key in cls.kernel_cache:
                 return
 
@@ -13582,6 +13736,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 accept_cap=accept_cap,
                 row_heads=row_heads,
                 emit_block_max=emit_block_max,
+                tactic=tactic,
             )
 
             compiled = cute.compile(
@@ -13650,6 +13805,7 @@ if IS_CUTLASS_DSL_AVAILABLE:
             row_heads: int = 0,
             block_max32_out: Optional[torch.Tensor] = None,
             row_visible: Optional[torch.Tensor] = None,
+            tactic: Optional[Fp4MqaTactic] = None,
         ) -> torch.Tensor:
             """Execute FP4 paged MQA logits kernel.
 
@@ -13665,6 +13821,8 @@ if IS_CUTLASS_DSL_AVAILABLE:
                 num_epi_subtiles: epilogue sub-tile count (1, 2, or 4)
                 epi_dtype: epilogue compute dtype
                 output_dtype: output logits dtype
+                tactic: optional SM103 FP32 schedule. Tapering raises ValueError
+                    above 1024 requests. A cold capture raises RuntimeError.
                 row_heads: when nonzero, each H-head query row holds H / row_heads
                     rows of row_heads heads, each its own logits row (FP32, one
                     epilogue sub-tile, no emission); block_table rows may be strided.
@@ -13692,6 +13850,9 @@ if IS_CUTLASS_DSL_AVAILABLE:
             eager / CUDA-graph only.
             """
             B, next_n, H, half_D = q.shape
+            if q.device.index != torch.cuda.current_device():
+                raise ValueError(f"Select {q.device} before launching FP4 MQA")
+            num_sms = fp4_mqa_num_sms(q.device)
             if row_heads:
                 if (H % row_heads or num_next_n_atoms != 1 or atom is not None
                         or num_epi_subtiles != 1 or epi_dtype != torch.float32
@@ -13711,7 +13872,10 @@ if IS_CUTLASS_DSL_AVAILABLE:
             phys_block_kv = kv_fused.shape[1]
             compute_block_kv = 128
             num_phys_blocks = kv_fused.shape[0]
-            num_sms = _get_num_sms()
+            if tactic is not None and not tactic.supports_batch(B):
+                raise ValueError(
+                    f"Batch {B} exceeds the FP4 MQA schedule capacity {MAX_DWS_BATCH}"
+                )
 
             # Reshape Q: [B, next_n, H, D/2] -> [B, N, D/2] -> [N, D/2, B]
             # NOTE: do NOT call .contiguous() — that would repack memory and
@@ -13922,8 +14086,11 @@ if IS_CUTLASS_DSL_AVAILABLE:
                    remove_online_sf_transpose, emit_block_meta, emit_hit_stats,
                    emit_seed_counts, seed_packed, emit_cand, cand_cap,
                    emit_cand_bucketed, accept_cap, num_next_n_atoms, atom,
-                   row_heads, emit_block_max)
+                   row_heads, emit_block_max, tactic)
             if key not in cls.kernel_cache:
+                if tactic is not None and _reserve:
+                    raise RuntimeError(
+                        "Warm up CSA2 FP4 MQA before CUDA graph capture")
                 cls._compile(
                     compute_block_kv,
                     phys_block_kv,
@@ -13946,8 +14113,15 @@ if IS_CUTLASS_DSL_AVAILABLE:
                     num_next_n_atoms=num_next_n_atoms,
                     atom=atom,
                     row_heads=row_heads,
-                    emit_block_max=emit_block_max)
+                    emit_block_max=emit_block_max,
+                    tactic=tactic)
             compiled = cls.kernel_cache[key]
+            if tactic is not None and tactic.taper:
+                # A private ticket replaces the static schedule. Capture the
+                # reset so replays never share work with a previous launch.
+                schedule_meta = torch.zeros((1, 2),
+                                            device=q.device,
+                                            dtype=torch.int32)
 
             # TVM FFI: pass raw tensors, no dlpack/stream needed
             if emit_block_meta:
@@ -13994,10 +14168,6 @@ if IS_CUTLASS_DSL_AVAILABLE:
         block_max32_out: Optional[torch.Tensor] = None,
         row_visible: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        if not is_sm_100f():
-            raise ValueError(
-                f"CuteDSL: SM version {get_sm_version()} is not supported. "
-                f"CuteDSL FP4 Paged MQA Logits only supports SM 100 family.")
         if num_epi_subtiles not in (1, 2, 4):
             raise ValueError(
                 f"num_epi_subtiles must be one of (1, 2, 4), got {num_epi_subtiles}"
@@ -14018,35 +14188,36 @@ if IS_CUTLASS_DSL_AVAILABLE:
             f"epi_dtype={epi_dtype} output_dtype={output_dtype}",
             key="cute_dsl_fp4_paged_mqa_logits_inputs",
         )
-        ret = CuteDSLFP4PagedMQALogitsRunner.forward(
-            q,
-            sf_q,
-            kv_fused,
-            weights,
-            context_lens,
-            block_table,
-            schedule_meta,
-            max_context_len,
-            num_epi_subtiles=num_epi_subtiles,
-            epi_dtype=epi_dtype,
-            output_dtype=output_dtype,
-            remove_online_sf_transpose=remove_online_sf_transpose,
-            emit_block_meta=block_max_out is not None,
-            emit_hit_stats=False,
-            block_max_out=block_max_out,
-            emit_seed_counts=seed_thr is not None,
-            seed_thr=seed_thr,
-            emit_cand_bucketed=cand_out is not None,
-            accept_cap=accept_cap,
-            cand_out=cand_out,
-            cand_idx_out=cand_idx_out,
-            cand_ctl_out=cand_ctl_out,
-            cand_cur_out=cand_cur_out,
-            num_next_n_atoms=num_next_n_atoms,
-            atom=atom,
-            row_heads=row_heads,
-            block_max32_out=block_max32_out,
-            row_visible=row_visible)
+        with torch.cuda.device(q.device):
+            ret = CuteDSLFP4PagedMQALogitsRunner.forward(
+                q,
+                sf_q,
+                kv_fused,
+                weights,
+                context_lens,
+                block_table,
+                schedule_meta,
+                max_context_len,
+                num_epi_subtiles=num_epi_subtiles,
+                epi_dtype=epi_dtype,
+                output_dtype=output_dtype,
+                remove_online_sf_transpose=remove_online_sf_transpose,
+                emit_block_meta=block_max_out is not None,
+                emit_hit_stats=False,
+                block_max_out=block_max_out,
+                emit_seed_counts=seed_thr is not None,
+                seed_thr=seed_thr,
+                emit_cand_bucketed=cand_out is not None,
+                accept_cap=accept_cap,
+                cand_out=cand_out,
+                cand_idx_out=cand_idx_out,
+                cand_ctl_out=cand_ctl_out,
+                cand_cur_out=cand_cur_out,
+                num_next_n_atoms=num_next_n_atoms,
+                atom=atom,
+                row_heads=row_heads,
+                block_max32_out=block_max32_out,
+                row_visible=row_visible)
         # with emission on the runner returns a tuple; the op returns
         # logits only (emission buffers are caller-owned)
         return ret[0] if isinstance(ret, tuple) else ret

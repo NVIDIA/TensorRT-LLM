@@ -253,7 +253,10 @@ def _run_1m(spec, seed) -> None:
 
 @pytest.mark.parametrize(
     "cell",
-    [pytest.param(c, marks=[pytest.mark.large] if c.spec.get("large") else []) for c in op.CELLS],
+    [
+        pytest.param(c, marks=[pytest.mark.post_merge] if c.spec.get("large") else [])
+        for c in op.CELLS
+    ],
     ids=lambda c: c.why[:60],
 )
 def test_certified_cells(cell, certifying) -> None:  # noqa: F811 — fixture by name
@@ -550,7 +553,7 @@ def test_global_split_concurrent_graph_workspaces(heads: int, use_wrapper: bool)
             assert bool(torch.isnan(parent[:3]).all())
 
 
-@pytest.mark.large
+@pytest.mark.post_merge
 @pytest.mark.parametrize("heads", [8, 16])
 @pytest.mark.parametrize("nope", [False, True])
 def test_global_split_at_1m_large_address(heads: int, nope: bool) -> None:

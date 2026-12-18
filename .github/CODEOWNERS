@@ -130,6 +130,7 @@
 /cpp/tests @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_tensorrt_engine @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/_torch @NVIDIA/trt-llm-runtime-devs
+/tensorrt_llm/_torch/kda_prefill_schedule.py @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-models-devs @xguannv @jasxu-nvidia
 /tensorrt_llm/commands/__init__.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/commands/serve.py @NVIDIA/trt-llm-runtime-devs
 /tensorrt_llm/commands/utils.py @NVIDIA/trt-llm-runtime-devs
@@ -154,8 +155,10 @@
 # Matches nothing today -- PR #17968 moved these tests out -- but kept so a recreated custom_ops/ lands here instead of on the global fallback.
 /tests/unittest/_torch/custom_ops @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/distributed @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/memory @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/peft @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/misc/test_autotuner.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/misc/test_host_staging.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/modules @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/multi_gpu @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/pyexecutor @NVIDIA/trt-llm-runtime-devs
@@ -163,6 +166,7 @@
 /tests/unittest/_torch/sampler @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/speculative @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/speculative_hw_agnostic @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/test_nccl_window_graph.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/contracts @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/executor @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/grpc/openengine @NVIDIA/trt-llm-runtime-devs @NVIDIA/trt-llm-dynamo-devs
@@ -199,11 +203,21 @@
 /tests/integration/defs/accuracy/ @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-qa-function
 /tests/unittest/_torch/modeling @NVIDIA/trt-llm-models-devs
 /tests/unittest/_torch/models @NVIDIA/trt-llm-models-devs
+/tests/unittest/_torch/modules @NVIDIA/trt-llm-models-devs
+/tests/unittest/_torch/modules/dwdp @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/modules/test_alltoall_watchdog.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/modules/test_awq_quantization.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/modules/test_cuda_graph_gemm_tuning.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/modules/test_linear_*.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/modules/test_mxfp8_linear*.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/modules/test_triton_linear.py @NVIDIA/trt-llm-runtime-devs
+/tests/unittest/_torch/modules/test_w4a16_nvfp4_linear.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/modules/mamba @NVIDIA/trt-llm-models-devs
 /tests/unittest/_torch/multi_gpu_modeling @NVIDIA/trt-llm-models-devs
 /tests/unittest/_torch/multimodal @NVIDIA/trt-llm-models-devs
 /tests/unittest/models @NVIDIA/trt-llm-models-devs
 /tests/unittest/others/test_multimodal_registry.py @NVIDIA/trt-llm-models-devs
+/tests/unittest/quantization @NVIDIA/trt-llm-models-devs
 
 # ===== GENERAL PERF =====
 /benchmarks @NVIDIA/trt-llm-perf-devs
@@ -349,6 +363,7 @@
 # CACHE MANAGER section.
 /tensorrt_llm/_torch/attention/backends/sparse/*/cache_manager.py @NVIDIA/trt-llm-kv-cache-manager-devs
 /tensorrt_llm/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
+/tests/unittest/_torch/modules/fla @NVIDIA/trt-llm-torch-attention-devs
 /tests/microbenchmarks/cute_dsl_kernels/paged_mqa_logits @NVIDIA/trt-llm-torch-attention-devs
 /scripts/trtllm_gen_fmha_stage_kv @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/attention @NVIDIA/trt-llm-torch-attention-devs
@@ -384,6 +399,7 @@
 /tensorrt_llm/_torch/moe @NVIDIA/trt-llm-moe-devs
 /tensorrt_llm/_torch/kernels/blackwell/moe_* @NVIDIA/trt-llm-kernels-devs @NVIDIA/trt-llm-moe-devs
 /tensorrt_llm/_torch/modules/expert_l2_prefetch.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-moe-devs
+/tests/unittest/_torch/modules/test_expert_l2_prefetch.py @NVIDIA/trt-llm-models-devs @NVIDIA/trt-llm-moe-devs
 /tensorrt_llm/deep_ep @NVIDIA/trt-llm-moe-devs
 /tests/microbenchmarks/bench_moe @NVIDIA/trt-llm-moe-devs
 /tests/microbenchmarks/bench_moe_comm.py @NVIDIA/trt-llm-moe-devs
@@ -438,6 +454,12 @@
 # Domain-local overrides and co-ownership rules also live in the module sections.
 # Later sections can override these entries; keep intentional precedence explicit.
 # New files use directory rules unless another matching rule overrides them.
+
+# Serving YAML schema generator, generated schemas, and regression tests.
+/scripts/generate_trtllm_serve_schemas.py @Mgluhovskoi @NVIDIA/trt-llm-usage-telemetry-devs
+/tensorrt_llm/schemas/trtllm-serve-*.schema.json @Mgluhovskoi @NVIDIA/trt-llm-usage-telemetry-devs
+/tests/unittest/llmapi/test_trtllm_serve_config_schemas.py @Mgluhovskoi @NVIDIA/trt-llm-usage-telemetry-devs
+
 /tests/unittest/_torch/disaggregation/test_kv_cache_transceiver_creation.py @NVIDIA/trt-llm-kv-cache-manager-devs @NVIDIA/trt-llm-disagg-devs
 /tests/unittest/_torch/kernels/fused_ops/test_gelu_tanh_mul_fp4_quant.py @NVIDIA/trt-llm-runtime-devs
 /tests/unittest/_torch/kernels/fused_ops/test_rmsnorm_fp4_quant.py @NVIDIA/trt-llm-runtime-devs
@@ -518,9 +540,11 @@
 # Shared attention and MoE catalogs and tests are co-owned with their domain teams.
 /tensorrt_llm/_torch/modeling_v2/catalog/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/modeling_v2/catalog/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tensorrt_llm/_torch/modeling_v2/weight_layout/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tensorrt_llm/_torch/modeling_v2/weight_layout/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 /tests/unittest/_torch/modeling_v2/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modeling_v2/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
+/tests/unittest/_torch/modeling_v2/weight_layout/attention @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-torch-attention-devs
 /tests/unittest/_torch/modeling_v2/weight_layout/moe @NVIDIA/trt-llm-modeling_v2-dev @NVIDIA/trt-llm-moe-devs
 
 # Model families / targets
@@ -551,6 +575,8 @@
 /tensorrt_llm/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
 /tests/unittest/_torch/modeling_v2/models/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
 /tests/integration/defs/accuracy/modeling_v2/minimax_m3 @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tensorrt_llm/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
+/tests/unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx @brb-nv @peihu-nv @NVIDIA/trt-llm-modeling-fallback
 
 # Nemotron shortcut
 /tensorrt_llm/_torch/modeling_v2/models/nemotron_shortcut @BoyueZ

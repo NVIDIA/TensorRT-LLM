@@ -667,6 +667,8 @@ WEIGHTS_BF16_F64_FAST = "bf16_f64_fast"
 #: only the selection score through the top-k), summed over the top-16 by the butterfly warp sum, divided in FP32
 #: (round to nearest), then BF16. Unit routed scale only (the kernel multiplies by it before the division).
 WEIGHTS_RUNNER = "runner"
+#: Exact FP32 weights of ``noaux_tc`` (returned as IEEE-754 uint32 bits for MegaMoE FP32 staging).
+WEIGHTS_FP32 = "fp32"
 
 
 # ---------------------------------------------------------------------------
@@ -683,11 +685,11 @@ class RouteTailKernel:
         num_warps: Warps per CTA.
         use_pdl: Launch with programmatic dependent launch (the logits come from the
             previous kernel).
-        weights: :data:`WEIGHTS_BF16`, :data:`WEIGHTS_BF16_F64_FAST` or :data:`WEIGHTS_RUNNER`.
+        weights: :data:`WEIGHTS_BF16`, :data:`WEIGHTS_BF16_F64_FAST`, :data:`WEIGHTS_RUNNER` or :data:`WEIGHTS_FP32`.
     """
 
     def __init__(self, num_warps: int, use_pdl: bool, weights: str):
-        if weights not in (WEIGHTS_BF16, WEIGHTS_BF16_F64_FAST, WEIGHTS_RUNNER):
+        if weights not in (WEIGHTS_BF16, WEIGHTS_BF16_F64_FAST, WEIGHTS_RUNNER, WEIGHTS_FP32):
             raise ValueError(f"weights={weights!r} is not a weights mode of this kernel")
         self.weights = weights
         self.threads = 32 * num_warps
@@ -810,6 +812,8 @@ class RouteTailKernel:
             weight = _div_rn_f32(score, total)
         else:
             weight = _renormalize(score, total, scale_bits)
+        if cutlass.const_expr(self.weights == WEIGHTS_FP32):
+            return expert, _f32_bits(weight)
         # BF16 bits of noaux_tc's FP32 weight (round to nearest even, like a torch cast).
         return expert, _bf16_bits_of_f32(weight)
 
