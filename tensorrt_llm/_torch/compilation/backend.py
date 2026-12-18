@@ -30,6 +30,7 @@ import tensorrt_llm
 from tensorrt_llm import logger
 from tensorrt_llm.mapping import Mapping
 
+from ..memory_buffer_utils import retire_memory_buffers_for_pool
 from ..nccl_window_graph import release_nccl_window_graph_owner
 from .multi_stream.auto_multi_stream import multi_stream_schedule
 from .nccl_window import (insert_nccl_window_tensor_scopes,
@@ -137,6 +138,9 @@ class Backend:
         if release_nccl_window_owners:
             for graph_pool in old_pools:
                 release_nccl_window_graph_owner(graph_pool)
+        else:
+            for graph_pool in old_pools:
+                retire_memory_buffers_for_pool(graph_pool)
 
         # CUDACachingAllocator does not allow a private pool handle to be
         # reused after its last graph is reset. Preserve the sharing between

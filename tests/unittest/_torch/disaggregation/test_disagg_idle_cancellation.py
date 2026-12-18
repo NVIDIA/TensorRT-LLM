@@ -3685,6 +3685,7 @@ def test_failed_receive_pages_remain_visible_to_scheduler(
     executor._fatal_error = None
     manager = Mock(
         spec=KVCacheManagerV2,
+        dkv=None,
         enable_joint_kv_cache_reuse=False,
         enable_block_reuse=False,
         can_share_inflight_prefix=False,
@@ -5148,6 +5149,7 @@ def test_peer_fatal_closes_gen_admission_before_scheduler_prepares_kv(
     peer.active_requests = [parent, child, complete, healthy]
     manager = Mock(
         spec=KVCacheManagerV2,
+        dkv=None,
         enable_joint_kv_cache_reuse=False,
         can_share_inflight_prefix=False,
         tokens_per_block=16,

@@ -755,19 +755,32 @@ def _serve_schema() -> dict:
 
 
 def _router_schema(router_type: dict) -> dict:
-    """A disaggregated server block's ``router`` mapping, with pooled generation dispatch's startup rules.
+    """Validate pooled dispatch and conversation options in a disaggregated server's router.
 
     Mirrors extract_disagg_cfg() (``max_queue_wait_s`` needs ``max_requests_per_server``), create_router()
     (pooling needs the ``load_balancing`` type, matched case-insensitively), PooledLoadBalancingRouter (no
     ``use_tokens``) and SeatPool (seats an integer >= 1, wait > 0). A null value is unset, as at runtime.
     """
-    pooled_type = "load_balancing"
-    any_case = "".join(f"[{c.lower()}{c.upper()}]" if c.isalpha() else c for c in pooled_type)
+    pooled_type = _any_case("load_balancing")
+    conversation_type = _any_case("conversation")
     falsy = [False, None, 0, "", [], {}]
     return {
         "type": "object",
         "properties": {
             "type": router_type,
+            "args": False,
+            "active_kv_ttl_s": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0,
+                "description": "Conversation KV residency lifetime in seconds. Zero disables tracking.",
+            },
+            "active_kv_inflight_weight": {
+                "type": "number",
+                "minimum": 0,
+                "default": 0.5,
+                "description": "Weight of normalized in-flight requests in the active KV score.",
+            },
             "max_requests_per_server": {
                 "type": ["integer", "null"],
                 "minimum": 1,
@@ -784,6 +797,15 @@ def _router_schema(router_type: dict) -> dict:
         "additionalProperties": True,
         "allOf": [
             {
+                "if": {
+                    "anyOf": [
+                        {"required": ["active_kv_ttl_s"]},
+                        {"required": ["active_kv_inflight_weight"]},
+                    ]
+                },
+                "then": _is_set_to("type", {"type": "string", "pattern": f"^{conversation_type}$"}),
+            },
+            {
                 "if": _is_set_to("max_queue_wait_s", {"type": "number"}),
                 "then": _is_set_to("max_requests_per_server", {"type": "integer"}),
             },
@@ -791,7 +813,7 @@ def _router_schema(router_type: dict) -> dict:
                 "if": _is_set_to("max_requests_per_server", {"type": "integer"}),
                 "then": {
                     "properties": {
-                        "type": {"type": "string", "pattern": f"^{any_case}$"},
+                        "type": {"type": "string", "pattern": f"^{pooled_type}$"},
                         "use_tokens": {"enum": falsy},
                     },
                     "required": ["type"],

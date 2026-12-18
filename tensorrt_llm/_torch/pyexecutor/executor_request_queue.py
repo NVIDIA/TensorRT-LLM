@@ -81,6 +81,9 @@ class RequestQueueItem:
     # that owns such a request (see RequestBroadcaster).
     num_input_tokens: Optional[int] = None
     prompt_token_ids: Optional[np.ndarray] = None
+    # When the broadcast skips prompt IDs, merge_helix_requests uses
+    # num_input_tokens to reconstruct this rank's positions and placeholders.
+    gen_skip_prompt: bool = False
 
     def __post_init__(self) -> None:
         # Normalize bound inputs before any queue, ADP, or broadcast handoff.

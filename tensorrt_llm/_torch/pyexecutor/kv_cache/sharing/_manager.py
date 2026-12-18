@@ -79,6 +79,11 @@ def mapping(manager: KVCacheManagerV2) -> Mapping:
     return value
 
 
+def has_dkv(manager: KVCacheManagerV2) -> bool:
+    """Return whether the manager distributes each logical block across ranks."""
+    return manager.dkv is not None
+
+
 def has_lossy_cold_page_codec(manager: KVCacheManagerV2) -> bool:
     """Whether the configured cold-page codec changes the original KV bytes."""
     return bool(getattr(manager, "_has_lossy_cold_page_codec", False))
