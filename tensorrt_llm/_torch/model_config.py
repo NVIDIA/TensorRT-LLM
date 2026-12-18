@@ -33,9 +33,7 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (is_nemotron_hybrid,
-                                                         is_nemotron_shortcut,
-                                                         load_pretrained_config)
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -2689,11 +2687,10 @@ class ModelConfig(Generic[TConfig]):
                                     attn_tp_size * attn_cp_size)
             model_config_cpp.set_num_kv_heads(num_kv_heads)
 
-        # For hybrid models (e.g., Nemotron-H with Mamba + Attention), LoRA can be applied
-        # to non-attention layers (e.g., Mamba in_proj/out_proj). Set num_lora_layers to
-        # total layers so the C++ LoRA validation accepts all layer indices.
-        if is_nemotron_hybrid(self.pretrained_config) or is_nemotron_shortcut(
-                self.pretrained_config):
+        # Hybrid models whose decoder includes non-attention layers still index
+        # LoRA modules by global layer index. Set num_lora_layers to total
+        # layers so C++ LoRA validation accepts every layer index.
+        if num_attention_layers < num_layers:
             model_config_cpp.set_num_lora_layers(num_layers)
 
         mlp_hidden_size = None

@@ -64,8 +64,8 @@ The following is a table of supported models for the PyTorch backend:
 | `Qwen3_5ForCausalLM`                 | Qwen3.8-27B, Qwen3.5 (text)        | `Qwen/Qwen3.5-27B`, `RadixArk/Qwen3.8-27B-NVFP4` |
 | `Qwen3_5ForConditionalGeneration` [^38] | Qwen3.8-27B, Qwen3.5            | `Qwen/Qwen3.5-27B`, `RadixArk/Qwen3.8-27B-NVFP4` |
 | `Qwen3_5MoeForCausalLM`              | Qwen3.8-MoE, Qwen3.5-MoE           | `Qwen/Qwen3.8-2.4T-A95B`, `Qwen/Qwen3.5-397B-A17B` |
-| `Qwen4ExpForCausalLM`                | Qwen3.8-Flash-Next (text)          | `Qwen/Qwen3.8-Flash-Next`                    |
-| `Qwen4ExpForConditionalGeneration`   | Qwen3.8-Flash-Next                 | `Qwen/Qwen3.8-Flash-Next`                    |
+| `Qwen4ExpForCausalLM`                | Qwen4-35B-A3B, Qwen3.8-Flash-Next (text) | `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8`, `Qwen/Qwen3.8-Flash-Next` |
+| `Qwen4ExpForConditionalGeneration` [^40] | Qwen4-35B-A3B, Qwen3.8-Flash-Next    | `Qwen/Qwen4-35B-A3B`, `Qwen/Qwen4-35B-A3B-FP8`, `Qwen/Qwen3.8-Flash-Next` |
 | `Step3p7ForConditionalGeneration` [^8]| Step-3.7-Flash                    | `stepfun-ai/Step-3.7-Flash`                  |
 | `T5ForConditionalGeneration`         | T5, Flan-T5, ByT5                  | `google/flan-t5-small`                       |
 | `WhisperForConditionalGeneration`    | Whisper                            | `openai/whisper-large-v3`                    |
@@ -162,6 +162,7 @@ statuses for the same architecture in the two matrices.
 [^37]: Nemotron Shortcut runs only through modeling_v2 (`modeling_v2: auto` or `require`; no Modeling V1 fallback) on `SM100`, `SM103`, and `SM107` (BF16 on 4× `SM103` or `SM107` with at least 256 GiB per GPU, 2×4 `SM100`/`SM103`, and 1×8 `SM103`; MXFP8/NVFP4 on `SM100`/`SM103`/`SM107`), supporting text, image, and video inputs, one-model MTP, LoRA, static EPLB (and online EPLB on `SM100`/`SM103`), KV cache reuse, and disaggregated serving. Image and video inputs require `opencv-python-headless`.
 [^38]: On `SM120` (TP1), the `qwen3_5` modeling_v2 target claims the ModelOpt `MIXED_PRECISION` `Qwen3.8-27B-NVFP4` checkpoint with `kv_cache_config.mamba_ssm_cache_dtype: int8` for text-only serving; set `modeling_v2: off` and a non-`int8` recurrent-state dtype for image/video inputs or built-in numerics. See the [Qwen3.8 / Qwen3.5 deployment guide](../deployment-guide/deployment-guide-for-qwen3.8-qwen3.5-on-trtllm.md#qwen38-27b-nvfp4-on-rtx-pro-6000-blackwell).
 [^39]: MiniMax-M3.1-Flash is supported on NVIDIA Rubin (`SM107`) only through Modeling V2 text-only targets (`TP2`/`TP4`/`TP8`, `DEP`, and disaggregated context workers `TP2ctx`/`DEP2ctx`); routing declines it on `SM103` (GB300). With DSpark enabled, sampling runs inside the draft loop. See [Serving MiniMax-M3.1-Flash](../deployment-guide/deployment-guide-for-minimax-m3-on-trtllm.md#serving-minimax-m31-flash) in the MiniMax-M3 deployment guide.
+[^40]: Supports Qwen4-35B-A3B (`model_type: qwen4_moe`, BF16 and block-scaled FP8) and Qwen3.8-Flash-Next (`model_type: qwen4_exp`, BF16, block-scaled FP8, and NVFP4). See the [Qwen4-35B-A3B and Qwen3.8-Flash-Next deployment guide](../deployment-guide/deployment-guide-for-qwen4-35b-a3b-qwen3.8-flash-next-on-trtllm.md) for GPU-specific configurations and feature support.
 
 # Encoder-Decoder Feature Support Matrix (PyTorch Backend)
 
@@ -214,7 +215,7 @@ not used to mark a feature as supported here.
 | `Cosmos3EdgeForConditionalGeneration` [^13] | Yes               | Yes        | Untested        | Yes           | Untested       | Untested              | Untested                  | Untested | Untested | L + I + V |
 | `Qwen3_5ForConditionalGeneration`    | Yes               | Yes        | Untested        | Yes           | No             | Untested              | Yes                       | Untested | Untested | L + I + V |
 | `Qwen3_5MoeForConditionalGeneration` | Yes               | Yes        | Untested        | Yes           | No             | Untested              | Yes                       | Untested | Untested | L + I + V |
-| `Qwen4ExpForConditionalGeneration`   | Yes               | Yes        | Yes             | Yes           | No             | Yes                   | No                        | Untested | Untested | L + I + V |
+| `Qwen4ExpForConditionalGeneration` [^40] | Yes          | Yes        | Yes             | Yes           | No             | Yes                   | No                        | Untested | Untested | L + I + V |
 | `KimiK3ForConditionalGeneration` [^15] | Yes               | Yes        | Yes             | Yes           | Untested       | Untested              | No                        | No | No | L + I     |
 | `KimiK31ForConditionalGeneration`    | Yes               | Yes        | Yes             | Yes           | Untested       | Yes                   | No                        | No | No | L + I     |
 | `MistralLarge4ForCausalLM` [^32]     | Yes               | Yes        | Yes             | Yes           | Yes            | Untested              | Untested                  | No | No | L + I     |

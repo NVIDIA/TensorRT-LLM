@@ -1625,32 +1625,62 @@ def test_mtp_checkpoint_names_map_to_recurrent_runtime_layer() -> None:
     }
 
 
+@pytest.mark.cpu_only
 @pytest.mark.parametrize("wrapped", [False, True])
 def test_mtp_resource_hidden_size_includes_all_hc_streams(wrapped) -> None:
     from tensorrt_llm._torch.speculative.utils import get_mtp_hidden_size
 
     text_config = SimpleNamespace(
+        architectures=["Qwen4ExpForCausalLM"],
         model_type="qwen4_exp_text",
         hidden_size=2560,
         hc_count=4,
     )
     pretrained_config = (
-        SimpleNamespace(model_type="qwen4_exp", text_config=text_config) if wrapped else text_config
+        SimpleNamespace(
+            architectures=["Qwen4ExpForConditionalGeneration"],
+            model_type="qwen4_exp",
+            text_config=text_config,
+        )
+        if wrapped
+        else text_config
     )
     model_config = SimpleNamespace(pretrained_config=pretrained_config)
 
     assert get_mtp_hidden_size(model_config) == 10240
 
 
+@pytest.mark.cpu_only
 def test_mtp_hidden_size_uses_architecture_specific_hc_field() -> None:
+    from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
     from tensorrt_llm._torch.speculative.utils import get_mtp_hidden_size
+
+    class _V2TargetStub(DecoderModelForCausalLM):
+        pass
 
     deepseek = SimpleNamespace(
         pretrained_config=SimpleNamespace(
+            architectures=["DeepseekV4ForCausalLM"],
             model_type="deepseek_v4",
             hidden_size=128,
             hc_mult=3,
             hc_count=99,
+        )
+    )
+    glm5_next = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            architectures=["Glm5NextForCausalLM"],
+            model_type="glm5_next_text",
+            hidden_size=128,
+            hc_mult=4,
+        )
+    )
+    qwen4_text = SimpleNamespace(
+        pretrained_config=SimpleNamespace(
+            architectures=["Qwen4ExpForCausalLM"],
+            model_type="qwen4_exp_text",
+            hidden_size=128,
+            hc_count=4,
         )
     )
     generic = SimpleNamespace(
@@ -1662,13 +1692,24 @@ def test_mtp_hidden_size_uses_architecture_specific_hc_field() -> None:
     )
 
     assert get_mtp_hidden_size(deepseek) == 384
+    assert get_mtp_hidden_size(glm5_next) == 128
+    assert get_mtp_hidden_size(qwen4_text, model_cls=_V2TargetStub) == 512
     assert get_mtp_hidden_size(generic) == 128
 
 
-def test_dynamic_tree_resource_uses_full_qwen_hc_width(monkeypatch) -> None:
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("compiled", [False, True], ids=["registered_arch", "compiled_model_cls"])
+def test_dynamic_tree_resource_uses_full_qwen_hc_width(
+    monkeypatch: pytest.MonkeyPatch, compiled: bool
+) -> None:
     from tensorrt_llm._torch.speculative import utils
 
-    captured = {}
+    class _DeclaredMtpModel:
+        @staticmethod
+        def get_mtp_hidden_size(pretrained_config: SimpleNamespace) -> int:
+            return pretrained_config.hidden_size * 4
+
+    captured: dict[str, object] = {}
 
     def make_manager(
         config: object,
@@ -1695,17 +1736,29 @@ def test_dynamic_tree_resource_uses_full_qwen_hc_width(monkeypatch) -> None:
         use_dynamic_tree=True,
         sa_config=None,
     )
-    model_config = SimpleNamespace(
-        torch_dtype=torch.bfloat16,
-        pretrained_config=SimpleNamespace(
-            model_type="qwen4_exp_text",
-            hidden_size=128,
-            hc_count=4,
-        ),
-    )
+    if compiled:
+        model_config = SimpleNamespace(
+            torch_dtype=torch.bfloat16,
+            pretrained_config=SimpleNamespace(
+                architectures=["UnregisteredArch"],
+                hidden_size=128,
+            ),
+        )
+        model = SimpleNamespace(_orig_mod=_DeclaredMtpModel(), config=model_config)
+    else:
+        model_config = SimpleNamespace(
+            torch_dtype=torch.bfloat16,
+            pretrained_config=SimpleNamespace(
+                architectures=["Qwen4ExpForCausalLM"],
+                model_type="qwen4_exp_text",
+                hidden_size=128,
+                hc_count=4,
+            ),
+        )
+        model = SimpleNamespace(config=model_config)
     model_engine = SimpleNamespace(
         spec_config=spec_config,
-        model=SimpleNamespace(config=model_config),
+        model=model,
         batch_size=16,
         max_seq_len=1024,
         max_num_tokens=256,

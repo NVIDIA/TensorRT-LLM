@@ -93,7 +93,11 @@ def _route(
     text_settings.update(settings or {})
     text = NemotronShortcutTextConfig(**text_settings)
     if spec is not None:
-        update_spec_config_from_model_config(spec, text)
+        from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import (
+            ShortcutForCausalLM,
+        )
+
+        update_spec_config_from_model_config(spec, text, ShortcutForCausalLM)
     model = ModelConfig(
         pretrained_config=text,
         spec_config=spec,
@@ -825,3 +829,43 @@ def test_served_archs_sets_agree() -> None:
     assert set(archs.BF16_FOUR_RANK_SMS) <= set(archs.SERVED_SMS)
     assert archs.served(archs.SM_107) and not archs.served((9, 0))
     assert archs.served_names() == "SM100, SM103 or SM107"
+
+
+def test_shortcut_text_config_defaults_architectures() -> None:
+    assert NemotronShortcutTextConfig().architectures == [
+        NemotronShortcutTextConfig.causal_lm_architecture
+    ]
+    assert NemotronShortcutTextConfig(architectures=[]).architectures == []
+
+
+@pytest.mark.parametrize(
+    ("num_layers", "repeated", "expected_declared", "expected_spec_layers", "expect_eagle"),
+    [
+        (2, True, 1, 1, True),
+        (2, False, None, 2, False),
+        (0, True, None, None, False),
+    ],
+    ids=["repeated_shared_layer", "unshared_layers", "zero_layers"],
+)
+def test_num_mtp_layers_declaration(
+    num_layers: int,
+    repeated: bool,
+    expected_declared: int | None,
+    expected_spec_layers: int | None,
+    expect_eagle: bool,
+) -> None:
+    from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.decoder import ShortcutForCausalLM
+    from tensorrt_llm._torch.models.modeling_utils import resolve_num_mtp_layers
+
+    text = NemotronShortcutTextConfig(
+        num_nextn_predict_layers=num_layers,
+        mtp_use_repeated_layer=repeated,
+    )
+    assert resolve_num_mtp_layers(text, model_cls=ShortcutForCausalLM) == expected_declared
+
+    if num_layers > 0:
+        spec = MTPDecodingConfig(max_draft_len=num_layers)
+        update_spec_config_from_model_config(spec, text, target_model_cls=ShortcutForCausalLM)
+        assert spec.num_nextn_predict_layers == expected_spec_layers
+        assert spec.spec_dec_mode.is_mtp_eagle_one_model() is expect_eagle
+        assert spec.max_draft_len == num_layers

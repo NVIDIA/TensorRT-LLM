@@ -101,6 +101,9 @@ class MoEDecodeOptions:
     sm103_lowm_route_quant: bool = False
     # SM103 swap-AB FP8 shared-expert FC1+SwiGLU for 1..8 rows at hidden size 5120.
     sm103_fast_shared_fc1: bool = False
+    # Tune SM103 shared-expert FP8 FC2 grid size and FC1 dependency release for 1..8 rows.
+    # Distributed callers must enable RuntimeHooks.merge_tuned_tactics_across_ranks.
+    sm103_fast_shared_fc2: bool = False
 
     @classmethod
     def of(cls, extra_attrs: Dict) -> "MoEDecodeOptions":
