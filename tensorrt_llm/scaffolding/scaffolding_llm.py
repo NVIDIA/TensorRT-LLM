@@ -248,7 +248,7 @@ class ScaffoldingLlm:
                     controller=self.prototype_controller.clone(),
                 )
             except Exception as e:
-                self.task_queue.put(None)
+                result.set_output(None)
                 print(
                     f"Error: build ScaffoldingRequest failed: {e} \n {traceback.format_exc()}"
                 )
