@@ -91,10 +91,6 @@ def get_visual_gen_attention_backend(
     Returns:
         Diffusion attention backend class
 
-    Raises:
-        ValueError: for PLP attention on a backend other than CUTEDSL or with a sparse
-            algorithm, which no class serves.
-
     Backend Selection Guide:
         - "VANILLA": Full support for cross-attention (different Q/KV seq lengths)
                      Uses torch SDPA backend
@@ -113,16 +109,6 @@ def get_visual_gen_attention_backend(
 
     backend_name = backend_name.upper()
 
-    if quant_algorithm == "plp_attention":
-        if backend_name != "CUTEDSL" or sparse_algorithm is not None:
-            sparse = f" with sparse algorithm '{sparse_algorithm}'" if sparse_algorithm else ""
-            raise ValueError(
-                "PLP attention (algorithm='plp_attention') runs on the CUTEDSL backend without "
-                f"a sparse algorithm only, got backend '{backend_name}'{sparse}."
-            )
-        from .cute_dsl import PlpAttention
-
-        return PlpAttention
     if sparse_algorithm == "vsa" and backend_name == "TRTLLM":
         from .sparse.vsa.backend import VSATrtllmAttention
 
@@ -143,6 +129,10 @@ def get_visual_gen_attention_backend(
         from .cute_dsl import DeCoAttention
 
         return DeCoAttention
+    elif quant_algorithm == "plp_attention" and backend_name == "CUTEDSL":
+        from .cute_dsl import PlpAttention
+
+        return PlpAttention
     elif backend_name == "VANILLA":
         from .vanilla import VanillaAttention
 

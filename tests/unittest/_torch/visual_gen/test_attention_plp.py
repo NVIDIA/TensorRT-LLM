@@ -150,21 +150,14 @@ def _model_config(recipe: PlpQuantAttentionConfig, **fields) -> DiffusionModelCo
 
 
 def test_plp_selection() -> None:
-    """A PlpQuantAttentionConfig selects PlpAttention on CUTEDSL. No other backend and no
-    sparse algorithm serves the recipe, so the selection raises for them instead of returning
-    their class. The backend takes no padding of a sequence."""
+    """A PlpQuantAttentionConfig selects PlpAttention on CUTEDSL. The backend takes no padding
+    of a sequence."""
     recipe = _recipe("nvfp4")
     assert get_quant_algorithm(recipe) == "plp_attention"
     assert get_visual_gen_attention_backend("CUTEDSL") is CuTeDSLAttention
     assert (
         get_visual_gen_attention_backend("cutedsl", quant_algorithm="plp_attention") is PlpAttention
     )
-    for backend in ("VANILLA", "TRTLLM", "CUDNN", "FLASHINFER", "FA4"):
-        with pytest.raises(ValueError, match=f"got backend '{backend}'"):
-            get_visual_gen_attention_backend(backend, quant_algorithm="plp_attention")
-    for sparse_algorithm in ("vsa", "sol_attn", "skip_softmax"):
-        with pytest.raises(ValueError, match=f"sparse algorithm '{sparse_algorithm}'"):
-            get_visual_gen_attention_backend("CUTEDSL", sparse_algorithm, "plp_attention")
 
     config = AttentionConfig(backend="CUTEDSL", quant_attention_config=recipe)
     assert get_padding_support(config) == (False, False, False)
