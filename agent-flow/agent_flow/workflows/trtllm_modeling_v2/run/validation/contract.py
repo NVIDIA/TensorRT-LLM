@@ -43,6 +43,7 @@ from ...checks.check_config import (
     resolve_llm_api_options,
     resolve_runtime,
 )
+from ...infra.compute.scheduler import MPI_SETTINGS_KEPT
 from ...infra.files import write_text_atomic
 from ...spec import variants as variants_mod
 from ...spec import verification as verification_mod
@@ -54,6 +55,7 @@ from ...spec.task_schema import (
     SPECULATORS,
     TaskSchemaError,
     assembly_units,
+    features_through,
     members_for,
     parse_parallel_segment,
     profile_of,
@@ -87,7 +89,8 @@ MILESTONE_CORRECTNESS = "correctness"
 #: The benchmark of a unit whose spec names none.
 DEFAULT_BENCHMARK = verification_mod.DEFAULT_BENCHMARK
 #: Seconds one of the flow's e2e tests may take at one member, unless ``verification`` says.
-E2E_TIMEOUT_S = 4 * 60 * 60
+#: A job is admitted only where this limit fits in its allocation.
+E2E_TIMEOUT_S = 2 * 60 * 60
 
 #: What each of the flow's tests proves, as the contract and the report say it.
 _PURPOSE: dict[str, str] = {
@@ -132,6 +135,16 @@ class Check:
     @property
     def key(self) -> str:
         return f"{self.unit}:{self.gate}@{self.member}"
+
+    def has_scores(self, measured: float | None, scores: Mapping[str, float]) -> bool:
+        """Legacy single-benchmark results carry the primary score in measured."""
+        if not self.scores:
+            return True
+        if _score(measured) is None:
+            return False
+        if not scores:
+            return len(self.benchmarks) <= 1
+        return all(_score(scores.get(name)) is not None for name in self.benchmarks)
 
 
 @dataclass(frozen=True)
@@ -218,15 +231,6 @@ class LandingBudget:
         return "\n".join(lines)
 
 
-def _effective_evaluator_kwargs(
-    spec: Mapping[str, Any], test: verification_mod.Test
-) -> dict[str, Any]:
-    """``accuracy.evaluator_kwargs`` with ``test.evaluator_kwargs`` laid over it."""
-    merged = dict((spec.get("accuracy") or {}).get("evaluator_kwargs") or {})
-    merged.update(test.evaluator_kwargs or {})
-    return merged
-
-
 def landing_budget(
     task_data: Mapping[str, Any], contract: Contract, world_size: int
 ) -> LandingBudget:
@@ -256,12 +260,9 @@ def landing_budget(
         if test is None:
             unestimated += 1
             continue
-        if variants_mod.is_variant(task_data, check.unit) and check.unit not in specs:
-            specs[check.unit] = check_config.variant_spec(
-                task_data, check.unit, world_size=world_size
-            )
-        spec = specs.get(check.unit, task_data)
-        kwargs = _effective_evaluator_kwargs(spec, test)
+        if check.unit not in specs:
+            specs[check.unit] = check_config.spec_for(task_data, check.unit, world_size)
+        kwargs = check_config.evaluator_kwargs(specs[check.unit], test.evaluator_kwargs)
 
         minutes = verification_mod.estimate_run_minutes(test, evaluator_kwargs=kwargs)
         if minutes is None:
@@ -326,13 +327,13 @@ _ACCURACY_RESOLVERS: dict[str, Callable[[Mapping[str, Any], str], Any]] = {
 }
 
 
-#: File digests by ``(path, size, mtime)``: an input is read once per change.
-_DIGESTS: dict[tuple[str, int, int], str] = {}
+#: Cache by path and version; a replacement can preserve size and modification time.
+_DIGESTS: dict[tuple[str, int, int, int, int], str] = {}
 
 
 def _file_digest(path: Path) -> str:
     stat = path.stat()
-    key = (str(path), stat.st_size, stat.st_mtime_ns)
+    key = (str(path), stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_ino)
     if key not in _DIGESTS:
         digest = hashlib.sha1()
         with path.open("rb") as handle:
@@ -374,6 +375,34 @@ def _for_unit(value: Any, unit: str, others: set[str]) -> list[Any]:
     if isinstance(value, Mapping):
         return ["run", {k: v for k, v in value.items() if k not in others}]
     return ["run", value]
+
+
+#: Only known launcher settings and temporary directories. Unknown settings,
+#: including collective algorithms, model roots and import paths, remain inputs.
+_INFRA_ENV_NAMES = frozenset(
+    {
+        "CLAUDE_CODE_TMPDIR",
+        "PIP_CACHE_DIR",
+        "TMPDIR",
+        "CUDA_CACHE_PATH",
+        "TRITON_CACHE_DIR",
+        "OMPI_MCA_btl_tcp_if_include",
+        *MPI_SETTINGS_KEPT,
+        "PMIX_MCA_gds",
+        "NCCL_SOCKET_IFNAME",
+        "NCCL_DEBUG",
+        "NCCL_DEBUG_SUBSYS",
+        "UCX_LOG_LEVEL",
+    }
+)
+
+
+def _semantic_env(env: Any) -> dict[str, Any] | None:
+    """``environment.env`` without pure infrastructure, transport, and cache settings."""
+    if not isinstance(env, Mapping):
+        return None
+    kept = {str(k): v for k, v in env.items() if str(k) not in _INFRA_ENV_NAMES}
+    return kept or None
 
 
 def check_inputs(
@@ -424,7 +453,7 @@ def check_inputs(
         "parallel": task_data.get("parallel"),
         "runtime": resolve_runtime(task_data, unit),
         "accuracy": entries,
-        "env": environment.get("env") if isinstance(environment, Mapping) else None,
+        "env": _semantic_env(environment.get("env")) if isinstance(environment, Mapping) else None,
         "variant": variants_mod.variants(task_data).get(unit),
     }
     if test.whole_model:
@@ -475,11 +504,8 @@ def test_members(
         return [verification_mod.module_member(test.devices or 1)]
     if test.members and list(test.members) != [verification_mod.ALL_MEMBERS]:
         return list(test.members)
-    if variants_mod.is_variant(task_data, test.feature):
-        spec = check_config.variant_spec(task_data, test.feature, world_size=world_size)
-        everywhere = order_members_by_cost(members_for(spec, test.feature, world_size))
-    else:
-        everywhere = order_members_by_cost(members_for(task_data, test.feature, world_size))
+    spec = check_config.spec_for(task_data, test.feature, world_size)
+    everywhere = order_members_by_cost(members_for(spec, test.feature, world_size))
     return everywhere if test.members else everywhere[:1]
 
 
@@ -699,16 +725,6 @@ def e2e_pytest_nodes(task_data: Mapping[str, Any], world_size: int) -> dict[str,
     return out
 
 
-def _built(task_data: Mapping[str, Any], units: Sequence[str], feature: str) -> list[str]:
-    """The features the target of ``feature`` implements (a variant's unit's)."""
-    unit = (
-        variants_mod.base_unit(task_data, feature)
-        if variants_mod.is_variant(task_data, feature)
-        else feature
-    )
-    return list(units[1 : units.index(unit) + 1]) if unit in units else []
-
-
 def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
     """Every check the run owes: each test (:func:`run_tests`) at each of its members, in order.
 
@@ -723,10 +739,10 @@ def compile_contract(task_data: Mapping[str, Any], world_size: int) -> Contract:
     specs: dict[str, Mapping[str, Any]] = {}
     for test in tests:
         feature = test.feature
-        if variants_mod.is_variant(task_data, feature) and feature not in specs:
-            specs[feature] = check_config.variant_spec(task_data, feature, world_size=world_size)
-        spec = specs.get(feature, task_data)
-        built = _built(task_data, units, feature)
+        if feature not in specs:
+            specs[feature] = check_config.spec_for(task_data, feature, world_size)
+        spec = specs[feature]
+        built = features_through(task_data, feature)
         relative = bool(relative_benchmark(task_data, test, tests))
         base = variants_mod.base_unit(task_data, feature) if relative else ""
         members = test_members(task_data, test, world_size)
@@ -789,11 +805,7 @@ def benchmark_rows(
         if not datasets and not pytest_e2e:
             continue
         if test.feature not in specs:
-            specs[test.feature] = (
-                check_config.variant_spec(task_data, test.feature, world_size=world_size)
-                if variants_mod.is_variant(task_data, test.feature)
-                else task_data
-            )
+            specs[test.feature] = check_config.spec_for(task_data, test.feature, world_size)
         if pytest_e2e:
             accuracy = specs[test.feature].get("accuracy") or {}
             path = resolve_per_unit(accuracy, "reference_yaml", test.feature)
@@ -918,8 +930,23 @@ def _confirm(checks: Sequence[Check], units: Sequence[str], variants: Sequence[s
 
 def write_contract(workspace: Path, contract: Contract) -> Path:
     path = Path(workspace) / CONTRACT_FILENAME
-    path.write_text(yaml.safe_dump(contract.as_dict(), sort_keys=False), encoding="utf-8")
+    write_text_atomic(path, yaml.safe_dump(contract.as_dict(), sort_keys=False))
     return path
+
+
+def load_contract(workspace: Path) -> Contract | None:
+    """Read the published contract without recompiling against today's checkout or devices."""
+    path = workspace / CONTRACT_FILENAME
+    if not path.is_file():
+        return None
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("checks"), list):
+        return None
+    return Contract(
+        checks=tuple(Check(**row) for row in data["checks"]),
+        notes=tuple(data.get("notes", ())),
+        confirm=data.get("confirm", ""),
+    )
 
 
 @dataclass
@@ -930,7 +957,7 @@ class Verdict:
     passed: bool
     detail: str = ""
     tree_state: str = ""
-    #: The target's identity when the check ran (``workflow._target_marker``).
+    #: The target's identity when the check ran (``VerificationContext.target_marker``).
     marker: str = ""
     #: The commit each command of the check imported the package under test
     #: from (``GateResult.imported``): one per leg or engine job that said.
@@ -941,7 +968,7 @@ class Verdict:
     #: The check's :attr:`Check.inputs` when it ran.
     inputs: str = ""
     #: What the check read of the tree: the id of its list of Python files
-    #: (``workflow._narrowed``), and the target's marker narrowed to them on
+    #: (``VerificationContext.narrowed``), and the target's marker narrowed to them on
     #: the commit it measured. With both, the verdict holds on any later state
     #: of the target whose narrowed marker is the same (:func:`evaluate`).
     reads: str = ""
@@ -959,14 +986,7 @@ class Verdict:
         return not check.inputs or self.inputs == check.inputs
 
     def has_scores(self, check: Check) -> bool:
-        """Legacy single-benchmark verdicts carry the primary score in measured."""
-        if not check.scores:
-            return True
-        if _score(self.measured) is None:
-            return False
-        if not self.benchmark_scores:
-            return len(check.benchmarks) <= 1
-        return all(_score(self.benchmark_scores.get(name)) is not None for name in check.benchmarks)
+        return check.has_scores(self.measured, self.benchmark_scores)
 
 
 #: Fields written only when they say something.
@@ -1390,9 +1410,6 @@ def bringup_holds(contract: Contract, evaluation: Evaluation) -> bool:
 
 # ------------------------------------------------------------------- the cells
 
-#: Where each cell's latest holding commit is kept, and the commit holding the most at once.
-CELLS_FILENAME = "cells.json"
-
 
 def cell_name(cell: tuple[str, str]) -> str:
     """``core@tp1`` for ``("core", "tp1")``."""
@@ -1407,32 +1424,23 @@ def cells(contract: Contract) -> dict[tuple[str, str], tuple[Check, ...]]:
     return {cell: tuple(checks) for cell, checks in out.items()}
 
 
-def cells_holding(contract: Contract, evaluation: Evaluation) -> list[tuple[str, str]]:
-    """The cells every one of whose checks passed in ``evaluation``, in the contract's order."""
+def cell_states(contract: Contract, evaluation: Evaluation) -> dict[str, str]:
+    """One state per required unit/member: a failure dominates an incomplete set of passes."""
     passed = {c.key for c in evaluation.passed}
-    return [cell for cell, owed in cells(contract).items() if all(c.key in passed for c in owed)]
-
-
-def load_cells(workspace: Path) -> dict[str, Any]:
-    """``cells.json``: ``{"cells": {name: {sha, at}}, "best": {sha, cells, ref, at} | None}``."""
-    path = Path(workspace) / CELLS_FILENAME
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        data = {}
-    if not isinstance(data, dict):
-        data = {}
-    return {"cells": dict(data.get("cells") or {}), "best": data.get("best")}
-
-
-def save_cells(workspace: Path, record: Mapping[str, Any]) -> None:
-    write_text_atomic(
-        Path(workspace) / CELLS_FILENAME, json.dumps(record, indent=1, sort_keys=True)
-    )
+    failed = {c.key for c, _ in evaluation.failed}
+    states = {}
+    for cell, owed in cells(contract).items():
+        if any(c.key in failed for c in owed):
+            state = "failed"
+        elif all(c.key in passed for c in owed):
+            state = "holding"
+        else:
+            state = "missing"
+        states[cell_name(cell)] = state
+    return states
 
 
 __all__ = [
-    "CELLS_FILENAME",
     "CONTRACT_FILENAME",
     "Check",
     "Contract",
@@ -1451,8 +1459,8 @@ __all__ = [
     "bringup_holds",
     "bringup_milestone",
     "cell_name",
+    "cell_states",
     "cells",
-    "cells_holding",
     "check_inputs",
     "compile_contract",
     "DEFAULT_BENCHMARK",
@@ -1465,11 +1473,10 @@ __all__ = [
     "evaluate",
     "landing_budget",
     "latest_milestone",
-    "load_cells",
+    "load_contract",
     "measured_commit",
     "milestones",
     "record_milestone",
-    "save_cells",
     "standing",
     "write_contract",
 ]

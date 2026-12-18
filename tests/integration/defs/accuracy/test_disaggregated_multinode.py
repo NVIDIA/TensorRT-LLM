@@ -49,6 +49,7 @@ from tensorrt_llm.llmapi.tokenizer import DeepseekV4Tokenizer
 
 from ..conftest import get_device_memory, llm_models_root, skip_pre_blackwell
 from .accuracy_core import GSM8K, LlmapiAccuracyTestHarness
+from .modeling_v2.nemotron_shortcut._engine import BF16_MEMORY_MIB
 from .test_disaggregated_serving import DuckLLM, MyThreadPoolExecutor, Result, run_accuracy_test
 
 # The OpenAI server launchers live in the unit-test tree.
@@ -415,7 +416,13 @@ def test_nemotron_shortcut_tp4_handoff(precision, record_property) -> None:
 
 @pytest.mark.timeout(5400)
 @pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
+@pytest.mark.parametrize(
+    "precision",
+    [
+        pytest.param("bf16", marks=pytest.mark.skip_less_device_memory(BF16_MEMORY_MIB)),
+        "nvfp4",
+    ],
+)
 def test_nemotron_shortcut_tp4_prefix_mtp_handoff(precision, record_property) -> None:
     """A warm P-side prefix resumes on an overlapping D-side MTP worker."""
     _check_shortcut_handoff(record_property, precision, use_mtp=True)

@@ -59,12 +59,9 @@ class TestResourceGovernor:
     def _governor(self, tokenizer, chat_template=None):
         from tensorrt_llm.serve.resource_governor import ResourceGovernor
 
-        governor = object.__new__(ResourceGovernor)
-        governor.tokenizer = tokenizer
-        governor.model_config = SimpleNamespace(model_type=MODEL_TYPE)
-        governor.processor = None
-        governor.chat_template = chat_template
-        return governor
+        return ResourceGovernor(
+            None, tokenizer, SimpleNamespace(model_type=MODEL_TYPE), chat_template=chat_template
+        )
 
     async def _convert(self, governor, **overrides):
         kwargs = {
@@ -128,6 +125,107 @@ class TestResourceGovernor:
             tokenize=True,
         )
         assert queue.get_nowait().messages == expected.token_ids
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "retain_only", [False, True], ids=["messages_and_retain", "retain_only"]
+    )
+    async def test_truncate_preserves_replayed_tool_calls(
+        self, tokenizer, retain_only: bool
+    ) -> None:
+        """KV cache truncation keeps replayed assistant tool calls intact after extension prep."""
+        from queue import Queue
+
+        from tensorrt_llm.serve.openai_protocol import KVCacheTruncateRequest
+        from tensorrt_llm.serve.resource_governor import ResourceGovernor
+
+        retained = [
+            {"role": "user", "content": "Weather in Paris?"},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'},
+                    }
+                ],
+            },
+            {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
+        ]
+        full = retained + [{"role": "user", "content": "And tomorrow?"}]
+        queue = Queue()
+        governor = ResourceGovernor(queue, tokenizer, SimpleNamespace(model_type=MODEL_TYPE))
+        request = KVCacheTruncateRequest(
+            model="m",
+            messages=[] if retain_only else full,
+            messages_to_retain=retained,
+            tools=[WEATHER_TOOL],
+        )
+
+        response = await governor._truncate_kv_cache(request)
+
+        assert response.status_code == 200, response.body
+        queued = queue.get_nowait()
+        res = resources(tokenizer)
+        expected_retain = render_chat(
+            chat_request(messages=retained, tools=[WEATHER_TOOL]), res, tokenize=True
+        )
+        assert "get_weather" in expected_retain.text
+        assert queued.messages_to_retain == expected_retain.token_ids
+        if retain_only:
+            assert queued.messages == []
+        else:
+            expected_full = render_chat(
+                chat_request(messages=full, tools=[WEATHER_TOOL]), res, tokenize=True
+            )
+            assert queued.messages == expected_full.token_ids
+
+    @pytest.mark.parametrize("use_harmony", [False, True], ids=["chat", "harmony"])
+    @pytest.mark.parametrize("field_name", ["messages", "messages_to_retain"])
+    def test_truncate_rejects_object_valued_tool_arguments(
+        self, tokenizer, use_harmony: bool, field_name: str
+    ) -> None:
+        """Both KV cache truncation paths reject object-valued tool arguments at validation."""
+        from queue import Queue
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from tensorrt_llm.serve.resource_governor import ResourceGovernor
+
+        queue = Queue()
+        governor = ResourceGovernor(
+            queue,
+            tokenizer,
+            SimpleNamespace(model_type=MODEL_TYPE),
+            harmony_adapter_factory=(lambda: mock.MagicMock()) if use_harmony else None,
+        )
+        app = FastAPI()
+        governor.register_routes(app)
+
+        body = {
+            "model": "m",
+            field_name: [
+                {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {"name": "get_weather", "arguments": {"city": "Paris"}},
+                        }
+                    ],
+                }
+            ],
+        }
+        response = TestClient(app).post("/_control/kv_cache/truncate", json=body)
+
+        assert response.status_code == 422
+        assert queue.empty()
 
 
 class _Router:
@@ -1009,7 +1107,11 @@ class TestKimiK3MessagesAndCountTokens:
 
         def generate_async(*, inputs, **kwargs):
             # Token ids run as given; text is tokenized the way kimi_k3's input processor does.
-            executed = inputs.get("prompt_token_ids") or tokenizer(inputs["prompt"]).input_ids
+            raw_ids = inputs.get("prompt_token_ids")
+            if raw_ids is not None:
+                executed = raw_ids.tolist() if hasattr(raw_ids, "tolist") else list(raw_ids)
+            else:
+                executed = tokenizer(inputs["prompt"]).input_ids
             engine["executed"] = executed
             return SimpleNamespace(request_id=1, prompt_token_ids=executed, finished=True)
 

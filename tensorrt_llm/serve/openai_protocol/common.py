@@ -43,6 +43,33 @@ def ensure_request_chat_template_allowed(request: Any,
             "chat templates are enabled at server startup.")
 
 
+def _strip_streaming_tool_call_index(messages: Any) -> Any:
+    """Return ``messages`` with streaming-only ``index`` keys dropped from tool calls."""
+    if not isinstance(messages, list):
+        return messages
+    copied_messages = None
+    for msg_idx, message in enumerate(messages):
+        if not isinstance(message, dict):
+            continue
+        tool_calls = message.get("tool_calls")
+        if not isinstance(tool_calls, list):
+            continue
+        copied_calls = None
+        for call_idx, call in enumerate(tool_calls):
+            if isinstance(call, dict) and "index" in call:
+                if copied_calls is None:
+                    copied_calls = list(tool_calls)
+                copied_calls[call_idx] = {
+                    k: v
+                    for k, v in call.items() if k != "index"
+                }
+        if copied_calls is not None:
+            if copied_messages is None:
+                copied_messages = list(messages)
+            copied_messages[msg_idx] = {**message, "tool_calls": copied_calls}
+    return copied_messages if copied_messages is not None else messages
+
+
 def _materialize_validator_iterators(value, _depth=0):
     """Recursively replace pydantic ValidatorIterator objects with lists.
 
@@ -180,7 +207,7 @@ class DisaggregatedParams(OpenAIBaseModel):
     first_gen_log_probs: Optional[List] = None
     first_gen_logits: Optional[List] = None
     ctx_request_id: Optional[int] = None
-    encoded_opaque_state: Optional[str] = None
+    encoded_opaque_state: Optional[str] = Field(default=None, repr=False)
     draft_tokens: Optional[List[int]] = None
     disagg_request_id: Optional[int] = None
     ctx_dp_rank: Optional[int] = None

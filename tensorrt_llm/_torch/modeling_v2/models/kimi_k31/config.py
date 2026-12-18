@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""The Kimi text config the K3.1 targets read.
+"""Shared configuration and supported layouts for the Kimi K3.1 targets.
 
 A K3.1 checkpoint (``model_type: kimi_k31``) has Kimi K3's composite layout: a ``text_config`` (model_type
 ``kimi_linear``) and a MoonViT ``vision_config``. Its config class is Kimi K3's under K3.1's model_type
@@ -25,6 +25,11 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 
 #: model_types of the composite (text + vision) Kimi configs whose ``text_config`` the target reads.
 KIMI_K3_COMPOSITE_MODEL_TYPES = ("kimi_k3", "kimi_k31")
+
+# SM103 NVFP4 PP4 shares the prefill fast path across EP6 through EP12.
+# The smaller frozen MoE groups have separate attention checks.
+PP4_PREFILL_EP_SIZES = range(6, 13)
+FROZEN_PP4_MOE_EP_SIZES = (2, 4, 5, *PP4_PREFILL_EP_SIZES)
 
 
 def text_config_of(pretrained_config: PretrainedConfig) -> PretrainedConfig:

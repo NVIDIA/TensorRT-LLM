@@ -29,6 +29,7 @@ import torch.nn as nn
 from pydantic import ConfigDict, Field, model_validator
 
 from tensorrt_llm._torch.autotuner import autotune
+from tensorrt_llm._torch.modules.linear import Linear
 from tensorrt_llm._torch.nccl_window_graph import release_nccl_window_graph_owner
 from tensorrt_llm._torch.nccl_window_tensor_scope import (
     discard_nccl_window_tensor_outputs,
@@ -96,6 +97,12 @@ class ExtraParamSchema(StrictBaseModel):
         "tensor format and rejects an explicit encoder format. Declared here "
         "rather than hard-coded in the routes so the serving layer needs no "
         "per-model knowledge.",
+    )
+
+    tensor_output_values: Optional[tuple[str, ...]] = Field(
+        default=None,
+        description="Specific string values of this parameter that require a tensor "
+        "payload instead of encoded media. Other values keep normal format routing.",
     )
 
 
@@ -359,6 +366,10 @@ class BasePipeline(nn.Module):
     # warmup did not reach, such as a later sparse-attention phase) run without graphs and
     # log a warning once per new input.
     supports_blockwise_cuda_graphs: bool = False
+    # [completed, total] steps of each denoise loop of the current pipeline call.
+    # DiffusionExecutor._run_request sets a new list for each call and logs it.
+    # None (warmup, direct calls and the streaming executor): not recorded.
+    denoise_progress: Optional[List[List[Optional[int]]]] = None
 
     @classmethod
     def resolve_variant(cls, config: "DiffusionPipelineConfig") -> Type["BasePipeline"]:
@@ -470,7 +481,8 @@ class BasePipeline(nn.Module):
         It also publishes each step as ``(step, num_steps)`` under
         ``denoise_step`` in every transformer component's attention metadata
         state, for the attention recipes that follow the step schedule, and
-        clears it when the loop ends.
+        clears it when the loop ends. It records the loop's progress in
+        ``denoise_progress`` (see ``_count_denoise_steps``).
         """
         try:
             num_steps = len(timesteps) if hasattr(timesteps, "__len__") else None
@@ -480,11 +492,35 @@ class BasePipeline(nn.Module):
             if not self._is_warmup and num_steps is not None:
                 self._validate_quant_ignore_steps(num_steps)
             steps = enumerate(timesteps) if self._is_warmup else self._profiler.steps(timesteps)
-            for i, t in steps:
+            for i, t in self._count_denoise_steps(steps, num_steps):
                 self._publish_denoise_step(None if num_steps is None else (i, num_steps))
                 yield i, t
         finally:
             self._publish_denoise_step(None)
+
+    def _count_denoise_steps(
+        self, steps: Iterable[Tuple[int, Any]], num_steps: Optional[int]
+    ) -> Iterator[Tuple[int, Any]]:
+        """Pass a denoise loop's ``(step, timestep)`` pairs through and record its progress.
+
+        When ``denoise_progress`` is a list, the loop adds one ``[completed, num_steps]``
+        entry. A step counts as completed when the loop asks for the next step or ends
+        normally, so a step that raises does not count. Recording never consumes ``steps``
+        ahead of the loop: a ``num_steps`` of ``None`` (an iterable without a length) becomes
+        the completed count when the loop runs out, and stays ``None`` if it stops early.
+        A loop that does not use ``_profile_denoise_steps`` wraps its ``enumerate()`` in
+        this method.
+        """
+        if self.denoise_progress is None:
+            yield from steps
+            return
+        progress = [0, num_steps]
+        self.denoise_progress.append(progress)
+        for i, t in steps:
+            yield i, t
+            progress[0] = i + 1
+        if progress[1] is None:
+            progress[1] = progress[0]
 
     def _validate_quant_ignore_steps(self, num_steps: int) -> None:
         """Validate exclusions against the active stage's local step range."""
@@ -1169,6 +1205,17 @@ class BasePipeline(nn.Module):
         for _, model in self.transformer_quant_models("transformer"):
             if model is not None and hasattr(model, "post_load_weights"):
                 model.post_load_weights()
+
+    def prepare_fused_gemm_allreduce(self, device: torch.device) -> None:
+        """Prepare native Linear bindings in the same model order on all ranks."""
+        visited: set[int] = set()
+        for _, model in self.transformer_quant_models():
+            if model is None:
+                continue
+            for module in model.modules():
+                if isinstance(module, Linear) and id(module) not in visited:
+                    visited.add(id(module))
+                    module.prepare_fused_gemm_allreduce(device)
 
     def default_offload_stages(self) -> tuple[OffloadPipelineStage, ...]:
         """Return model-specific offload stages requested by shorthand config.

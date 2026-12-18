@@ -41,7 +41,8 @@ from tensorrt_llm.scheduling_params import AgentHierarchy
 from tensorrt_llm.serve.openai_protocol.common import (
     ConversationParams, DisaggregatedParams, EarlyStopping, OpenAIBaseModel,
     ResponseFormat, SpeculativeDecodingStats, StreamOptions, UsageInfo,
-    _materialize_validator_iterators, _OmitsAbsentSpecDecodeStats)
+    _materialize_validator_iterators, _OmitsAbsentSpecDecodeStats,
+    _strip_streaming_tool_call_index)
 from tensorrt_llm.serve.openai_protocol.sampling import (
     _early_stopping_to_int, _logit_bias_to_embedding_bias,
     _record_sampling_params_request_fields,
@@ -402,14 +403,16 @@ class ChatCompletionRequest(OpenAIBaseModel):
             "Per-request override for the server's `--media_io_kwargs`. "
             "Shape: `{modality: {kwarg: value}}` with modality in "
             "{\"image\", \"video\", \"audio\"}; unknown modality keys are "
-            "rejected. The keys `format` and `device` are unsupported, and "
-            "`video.enable_fast_seek` can only be set by the server. "
+            "rejected. The loader manages `format`, `device`, "
+            "`select_video_frames`, and `decoded_memory_reserver` internally, "
+            "and `video.enable_fast_seek` can only be set by the server. "
             "Per modality, request kwargs are shallow-merged "
             "onto the server defaults (request wins per key). For "
             "`video`, overriding only one of `fps`/`num_frames` drops "
             "the other from the server default so the loader's built-in "
-            "is used. "
-            "Example: `{\"video\": {\"num_frames\": 32}}`."),
+            "is used. The video frame count and rate cap the number decoded. "
+            "A model's sampling rule may choose fewer frames. For example, "
+            "`{\"video\": {\"num_frames\": 32}}` allows up to 32 frames."),
     )
 
     disaggregated_params: Optional[DisaggregatedParams] = Field(
@@ -442,8 +445,12 @@ class ChatCompletionRequest(OpenAIBaseModel):
 
     mm_processor_kwargs: Optional[Dict[str, Any]] = Field(
         default=None,
-        description=
-        "Per-request kwargs forwarded to the multimodal HF processor (e.g. num_frames for video models).",
+        description=(
+            "Per-request multimodal processor options. For models with a video "
+            "frame selector, use a positive `fps` or `num_frames` as the "
+            "sampling target supported by the model. Supply each option either "
+            "directly or in `videos_kwargs`. Already sampled videos keep the "
+            "delivered frames and their source times."),
     )
 
     # doc: end-chat-completion-extra-params
@@ -609,32 +616,9 @@ class ChatCompletionRequest(OpenAIBaseModel):
         if not isinstance(data, dict):
             return data
         messages = data.get("messages")
-        if not isinstance(messages, list):
-            return data
-        copied_messages = None
-        for msg_idx, message in enumerate(messages):
-            if not isinstance(message, dict):
-                continue
-            tool_calls = message.get("tool_calls")
-            if not isinstance(tool_calls, list):
-                continue
-            copied_calls = None
-            for call_idx, call in enumerate(tool_calls):
-                if isinstance(call, dict) and "index" in call:
-                    if copied_calls is None:
-                        copied_calls = list(tool_calls)
-                    copied_calls[call_idx] = {
-                        k: v
-                        for k, v in call.items() if k != "index"
-                    }
-            if copied_calls is not None:
-                if copied_messages is None:
-                    copied_messages = list(messages)
-                copied_messages[msg_idx] = {
-                    **message, "tool_calls": copied_calls
-                }
-        if copied_messages is not None:
-            return {**data, "messages": copied_messages}
+        stripped = _strip_streaming_tool_call_index(messages)
+        if stripped is not messages:
+            return {**data, "messages": stripped}
         return data
 
     @field_validator("messages", mode="wrap")

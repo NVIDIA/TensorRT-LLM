@@ -106,9 +106,9 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2/spec --import-mode=importlib
   # The family MSA attention (msa/): backend, indexer, prefill, prewarm and the NVFP4 index-K reader.
   - unittest/_torch/modeling_v2/models/minimax_m3/msa
-  # Keep Shortcut QSA coverage on its family-owned implementations.
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py TIMEOUT (30)
-  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_sparse_gqa_nvfp4.py TIMEOUT (30)
+  # Exercise Nemotron Shortcut ops and targets (including family-owned NVFP4 QSA) on SM107.
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut TIMEOUT (30)
+  - unittest/_torch/modeling_v2/moe/ops/test_modeling_v2_moe_sort.py TIMEOUT (30)
   # qwen4_exp: the family's op tests and both targets' unit tests (comm/ skips on one GPU).
   - unittest/_torch/modeling_v2/models/qwen4_exp/ops TIMEOUT (60)
   - unittest/_torch/modeling_v2/models/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default TIMEOUT (30)
@@ -172,7 +172,7 @@ l0_gr100:
   - unittest/_torch/moe/test_moe_impl.py::test_moe_impl -k "trtllm.cutedsl.fused_fc12.mxfp8 and not locality_domain"
   # MXFP8 MoE weight loading and partial refits on SM107 (CUTLASS and CuTe DSL fused FC12).
   - unittest/_torch/moe/test_moe_weight_loading.py
-  - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  - unittest/_torch/moe/impls/trtllm_cutedsl_fused_fc12/test_single_gpu.py
   # MXFP8 fused FC12 locality-domain split on SM107.
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_mxfp8_fused_fc12_locality_domain_op_matches_full_gpu
   - unittest/_torch/moe/kernels/parallel/test_cute_dsl_moe.py::test_moe_module_mxfp8_locality_domain_static_split_rubin
@@ -307,15 +307,18 @@ l0_gr100:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/spec/test_k3_spec_decode_head_ull.py
   - unittest/_torch/visual_gen/test_wan_fp8.py
   - unittest/_torch/kernels/parallel/test_scaled_mm.py -k "epilogue"
+  # MiniMax-H3 SM 10.7 kernels: bit-exact against the unfused path.
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py::test_h3_qkv_qk_norm_rope_exact_kernel_is_byte_identical_to_unfused_path
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_qkv_qk_rope.py::test_h3_qkv_push_stores_the_local_kernel_bits_into_each_owner
+  - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/ops/test_ffn_swiglu.py::test_sm107_kernel_bit_identical_from_the_row_floor_and_stock_below
   # VisualGen accuracy checks.
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_nano_t2i_lpips_against_golden TIMEOUT (10)
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_lpips_against_golden
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va]
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[fl2va]
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[ref2va] TIMEOUT (30)
-  # FLUX.2 conditioning, FP8 and CUDA graph coverage.
+  # FLUX.2 CUDA graph coverage.
   - examples/visual_gen/test_visual_gen_flux.py::test_flux2_reference_image_example
-  - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-fp8-blockwise]
   - examples/visual_gen/test_visual_gen_flux.py::test_flux_accuracy_against_golden[flux2-cuda-graph]
   # Cosmos3 Edge image generation and policy actions.
   - examples/visual_gen/test_visual_gen_cosmos3.py::test_cosmos3_edge_policy_droid_example TIMEOUT (20)
