@@ -709,6 +709,14 @@ class TrtllmAttentionMetadata(AttentionMetadata):
                 "SM100-family GPUs. Set "
                 "kv_cache_config.enable_swa_scratch_reuse=False.")
 
+    def _shared_block_offsets(self) -> Optional[torch.Tensor]:
+        """Return shared offsets for all local layers, or None for the default allocation.
+
+        The cache manager can write a single plane with its own layer stride.
+        Eager and graph metadata may share it. Its address must stay fixed for replay.
+        """
+        return None
+
     def _post_init_with_buffers(self, buffers) -> None:
 
         # Set a default value, as max_num_sequences is not always set.
@@ -797,19 +805,21 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self._ensure_locality_domain_workspaces()
 
         if self.kv_cache_manager is not None:
-            num_attention_op_pools = getattr(self.kv_cache_manager,
-                                             "num_attention_op_pools",
-                                             self.kv_cache_manager.num_pools)
-            self.kv_cache_block_offsets = self.get_empty(
-                buffers,
-                [
-                    num_attention_op_pools, self.max_num_sequences, 2,
-                    self.kv_cache_manager.max_blocks_per_seq
-                ],
-                cache_name="kv_cache_block_offsets",
-                dtype=torch.int32,
-                capture_graph=capture_graph,
-            )
+            self.kv_cache_block_offsets = self._shared_block_offsets()
+            if self.kv_cache_block_offsets is None:
+                num_attention_op_pools = getattr(
+                    self.kv_cache_manager, "num_attention_op_pools",
+                    self.kv_cache_manager.num_pools)
+                self.kv_cache_block_offsets = self.get_empty(
+                    buffers,
+                    [
+                        num_attention_op_pools, self.max_num_sequences, 2,
+                        self.kv_cache_manager.max_blocks_per_seq
+                    ],
+                    cache_name="kv_cache_block_offsets",
+                    dtype=torch.int32,
+                    capture_graph=capture_graph,
+                )
             self.host_kv_cache_block_offsets = self.kv_cache_manager.host_kv_cache_block_offsets
             self.block_ids_per_seq = None
             self.kv_block_ids_per_seq = None
