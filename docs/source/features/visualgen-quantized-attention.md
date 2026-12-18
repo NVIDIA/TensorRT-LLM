@@ -15,6 +15,7 @@ This feature is in **beta** stage. APIs, supported models, and optimization opti
 - [MXFP8 and NVFP4 in the `CUTEDSL` and `FlashInfer` backends](#mxfp8-and-nvfp4-in-the-cutedsl-and-flashinfer-backends)
 - [DeCo-Attention in the `CUTEDSL` backend](#deco-attention-in-the-cutedsl-backend)
   - [Tuning DeCo-Attention](#tuning-deco-attention)
+- [PLP Attention in the `CUTEDSL` backend](#plp-attention-in-the-cutedsl-backend)
 - [Layer and step exclusions](#layer-and-step-exclusions)
 - [Interaction With Other Features](#interaction-with-other-features)
 
@@ -44,6 +45,9 @@ A recipe names its algorithm and its Q/K and V formats. The Fields column lists 
 | `CUTEDSL` | `mxfp8` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | MXFP8 Q/K |
 | `CUTEDSL` | `nvfp4` | `fp8` | `v_scale_granularity`: `per_tensor`, `per_channel` | NVFP4 Q/K |
 | `CUTEDSL` | `nvfp4` (default) or `mxfp8` (SM100/SM103/SM107) | `fp8` (default) or `nvfp4` (SM120 only) | `q_channels`, `k_channels` in nonnegative multiples of 16 or `null`<br>`basis`: `"shared"` (default), `"separate"`<br>`qk_smoothing`: `false` (default) or `true`<br>`q_sample_rate`, `k_sample_rate` in (0, 1]<br>`min_sample_rows` ≥ 1 (integer) | DeCo-Attention (`algorithm: deco_attention`). See [`DeCoQuantAttentionConfig` field defaults](#configuration-surface). |
+| `CUTEDSL` | `nvfp4` | `fp8` | — | PLP attention with paired NVFP4 Q/K for B200/GB200 and B300/GB300 (`algorithm: plp_attention`) |
+| `CUTEDSL` | `fp6` | `fp8` | — | PLP attention with FP6 Q/K for B200/GB200 and B300/GB300 (`algorithm: plp_attention`) |
+| `CUTEDSL` | `fp8` | `fp8` | — | PLP attention with FP8 Q/K for B200/GB200 and B300/GB300 (`algorithm: plp_attention`) |
 | `FLASHINFER` | `mxfp8` | `fp8` | — | MXFP8 Q/K |
 | `FLASHINFER` | `nvfp4` | `fp8` | — | NVFP4 Q/K |
 | `FLASHINFER` | `nvfp4` | `nvfp4` | — | NVFP4 Attention |
@@ -73,9 +77,9 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 
 | Field | Type | Default | Meaning |
 |---|---|---|---|
-| `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention"` | `"default"` | Selects the config class. `default` (or unset) uses `QuantAttentionConfig`; the other values select an algorithm-specific config class below. |
-| `qk_dtype` | `"bf16" \| "fp8" \| "int8" \| "mxfp8" \| "nvfp4"` | config-dependent | Q/K format for BMM1. `QuantAttentionConfig`: `"bf16"` (default), `"fp8"`, `"mxfp8"`, `"nvfp4"`; `SageQuantAttentionConfig`: `"int8"` or `"fp8"` (unset resolves to GPU recommendation: `int8` on SM90/SM100, `fp8` on SM103); `VCQuantAttentionConfig`: `"bf16"` or `"fp8"`; `DeCoQuantAttentionConfig`: `"nvfp4"` (default) or `"mxfp8"` (SM100/SM103/SM107). |
-| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V format for BMM2. `SageQuantAttentionConfig` and `VCQuantAttentionConfig` use `"fp8"`; `DeCoQuantAttentionConfig` accepts `"fp8"` on all supported GPUs and `"nvfp4"` on SM120 only. |
+| `algorithm` | `"default" \| "sage_attention" \| "vc_attention" \| "deco_attention" \| "plp_attention"` | `"default"` | Selects the config class. `default` (or unset) uses `QuantAttentionConfig`; the other values select an algorithm-specific config class below. |
+| `qk_dtype` | `"bf16" \| "fp6" \| "fp8" \| "int8" \| "mxfp8" \| "nvfp4"` | config-dependent | Q/K format for BMM1. `QuantAttentionConfig`: `"bf16"` (default), `"fp8"`, `"mxfp8"`, `"nvfp4"`; `SageQuantAttentionConfig`: `"int8"` or `"fp8"` (unset resolves to GPU recommendation: `int8` on SM90/SM100, `fp8` on SM103); `VCQuantAttentionConfig`: `"bf16"` or `"fp8"`; `DeCoQuantAttentionConfig`: `"nvfp4"` (default) or `"mxfp8"` (SM100/SM103/SM107); `PlpQuantAttentionConfig`: `"nvfp4"`, `"fp6"` or `"fp8"` (required, no default). |
+| `v_dtype` | `"fp8" \| "mxfp8" \| "nvfp4"` | `"fp8"` | V format for BMM2. `SageQuantAttentionConfig`, `VCQuantAttentionConfig` and `PlpQuantAttentionConfig` use `"fp8"`; `DeCoQuantAttentionConfig` accepts `"fp8"` on all supported GPUs and `"nvfp4"` on SM120 only. |
 | `ignore` | list of strings | `[]` | Attention module paths that keep native BF16/FP16 at every step. Uses the same patterns as Linear exclusions. |
 | `ignore_steps` | list of integers ≥ 0 | `[]` | Denoising steps that use native BF16/FP16 attention for every layer (step 0 is the first step). |
 
@@ -112,6 +116,10 @@ After a recipe meets the quality target, benchmark its end-to-end throughput wit
 | `k_sample_rate` | float in `(0, 1]` | `1/64` | Fraction of the sequence length used for the K Gram sample budget. |
 | `min_sample_rows` | int ≥ 1 | `1024` | Minimum sample budget per Gram matrix. |
 
+#### PLP attention (`PlpQuantAttentionConfig`, `algorithm: plp_attention`)
+
+`PlpQuantAttentionConfig` has no fields of its own. It takes the common fields, with `qk_dtype` required.
+
 To migrate a configuration from an earlier release:
 
 - For VC-Attention, replace `vc_attention: true` with `algorithm: vc_attention` (`VCQuantAttentionConfig` in Python) and rename `vc_repair_budget` to `repair_budget`. Remove any explicit block-size fields because the algorithm fixes their values.
@@ -121,7 +129,7 @@ To migrate a configuration from an earlier release:
 
 Remove any remaining `vc_attention`, `deco_attention`, and `vc_repair_budget` fields, including values set to `false` or `0.0`. Keep `smooth_k` and `smooth_v` only for SageAttention.
 
-Routing (`tensorrt_llm/_torch/visual_gen/attention/backends/utils.py`) forwards the validated `quant_attention_config` into the backend constructor: `TrtllmAttention` for `TRTLLM`, `CuDNNAttention` for `CUDNN`, `FlashInferAttention` for `FLASHINFER`, and for `CUTEDSL` the dense `CuTeDSLAttention` FMHA backend, or `DeCoAttention` for a `DeCoQuantAttentionConfig`.
+Routing (`tensorrt_llm/_torch/visual_gen/attention/backends/utils.py`) forwards the validated `quant_attention_config` into the backend constructor: `TrtllmAttention` for `TRTLLM`, `CuDNNAttention` for `CUDNN`, `FlashInferAttention` for `FLASHINFER`, and for `CUTEDSL` the dense `CuTeDSLAttention` FMHA backend, `DeCoAttention` for a `DeCoQuantAttentionConfig`, or `PlpAttention` for a `PlpQuantAttentionConfig`.
 
 ## QK16PV8 Attention Kernels in the CUTEDSL Backend
 
@@ -432,6 +440,54 @@ Start with the minimal YAML above and check that the target layer runs DeCo. Sel
 | Reduce preparation time | Lower `q_sample_rate` and `k_sample_rate` together. With the default `min_sample_rows: 1024`, halving both rates from 1/64 to `0.0078125` (1/128) cuts each sample budget from 2,048 to 1,024 at a padded length of 131,072. At 65,536 both rates give 1,024, so a smaller budget also requires lowering `min_sample_rows`. |
 | Prioritize throughput on RTX Blackwell (SM120) | Try `v_dtype: nvfp4`. Compare outputs per second at your production batch size and LPIPS against the `v_dtype: fp8` default. |
 
+## PLP Attention in the `CUTEDSL` backend
+
+**What it does.** PLP attention computes full attention on Q, K and V that it quantizes on the GPU inside every call. It needs no calibration data and no change to the checkpoint. `qk_dtype` selects the Q/K format, and every format has one kernel; it has no default.
+
+| `qk_dtype` | Q and K | V |
+|---|---|---|
+| `nvfp4` | Rotated with a Hadamard transform and stored as two NVFP4 blocks per row. The second block corrects the rounding error of the first, and BMM1 is one NVFP4 product of twice the width. | FP8 |
+| `fp6` | Rotated over all 128 channels and stored as 6-bit floating point (E2M3). The preparation costs more than for `fp8` and a score costs less, so this is the faster of the two on long sequences. | FP8 |
+| `fp8` | Rotated in groups of 16 channels and stored as FP8 (E4M3). The preparation is the cheapest of the three, so this is the faster of the two on short sequences. | FP8 |
+
+**Requirements and behavior.**
+
+- **GPUs.** B200/GB200 (SM100) and B300/GB300 (SM103). The first attention call on another GPU raises an error.
+- **Calls on the kernels.** Full attention without a mask or padding, head dimension 128, a number of query heads that is a multiple of the K/V heads, and contiguous BF16 Q, K and V. The queries and the keys may differ in number, so the kernels serve self-attention and cross-attention.
+- **Calls on other backends.** A call the kernels do not take runs unquantized, and the backend logs it once. A call with a causal mask, and every call of a layer with another head dimension, runs on the dense `CUTEDSL` kernels, the same kernels a layer excluded with `ignore` runs on (see [Layer and step exclusions](#layer-and-step-exclusions)). A call with a key padding mask runs on `VANILLA`, which honors the mask.
+- **Errors.** A valid sequence length and a K/V cache raise an error, and so do Q, K or V of a full attention call that are not contiguous BF16: the backend neither copies nor casts an operand. With `qk_dtype: nvfp4`, a batch of more than one entry needs the number of queries times the number of query heads to be a multiple of 4; another batch raises `NotImplementedError`.
+- **Unsupported combinations.** Sequence parallelism (Ulysses, Attention2D, Ring) and `sparse_attention_config` (see [Interaction With Other Features](#interaction-with-other-features)). The model fails at load.
+- **Cosmos3.** The attention of the generation tower meets these requirements. The understanding tower runs causal attention over the text tokens, which runs on the dense `CUTEDSL` kernels.
+
+The [Configuration Surface](#configuration-surface) lists the fields `PlpQuantAttentionConfig` takes. Select it in YAML with `algorithm: plp_attention`.
+
+**Configuration.**
+
+```python
+from tensorrt_llm import VisualGenArgs
+from tensorrt_llm.visual_gen import AttentionConfig, PlpQuantAttentionConfig
+
+args = VisualGenArgs(
+    model="nvidia/Cosmos3-Nano",
+    attention_config=AttentionConfig(
+        backend="CUTEDSL",
+        quant_attention_config=PlpQuantAttentionConfig(
+            qk_dtype="nvfp4",
+        ),
+    ),
+)
+```
+
+```yaml
+attention_config:
+  backend: CUTEDSL
+  quant_attention_config:
+    algorithm: plp_attention
+    qk_dtype: nvfp4
+```
+
+For the FP6 or the FP8 kernel, set `qk_dtype` to `fp6` or `fp8`.
+
 ## Layer and step exclusions
 
 Use `ignore` for layer exclusions or `ignore_steps` for step exclusions under
@@ -479,5 +535,5 @@ attention_config:
 ## Interaction With Other Features
 
 - **Linear-layer quantization** (`VisualGenArgs.quant_config`, e.g. FP8 block scales or NVFP4) is independent and can be combined with any attention recipe.
-- **Sparse attention.** On `CUTEDSL`, quantized attention and Video Sparse Attention (VSA) are mutually exclusive and rejected by the validator. On `TRTLLM`, Skip Softmax uses the same backend and the SageAttention unit tests exercise the two together. VC-Attention (`algorithm: vc_attention`) and DeCo-Attention (`algorithm: deco_attention`) are rejected together with any `sparse_attention_config`.
-- **Parallelism.** SageAttention is covered by a multi-GPU Ulysses test (`tests/unittest/_torch/visual_gen/multi_gpu/test_ulysses_sage_attention.py`). The CuTe DSL dense backend produces LSE, so it also composes with Attention2D / Ring context parallelism; the TRTLLM Sage path does not expose LSE through this wrapper. DeCo-Attention does not produce LSE either: it composes with Ulysses, not with Attention2D / Ring.
+- **Sparse attention.** On `CUTEDSL`, quantized attention and Video Sparse Attention (VSA) are mutually exclusive and rejected by the validator. On `TRTLLM`, Skip Softmax uses the same backend and the SageAttention unit tests exercise the two together. VC-Attention (`algorithm: vc_attention`), DeCo-Attention (`algorithm: deco_attention`) and PLP attention (`algorithm: plp_attention`) are rejected together with any `sparse_attention_config`.
+- **Parallelism.** SageAttention is covered by a multi-GPU Ulysses test (`tests/unittest/_torch/visual_gen/multi_gpu/test_ulysses_sage_attention.py`). The CuTe DSL dense backend produces LSE, so it also composes with Attention2D / Ring context parallelism; the TRTLLM Sage path does not expose LSE through this wrapper. DeCo-Attention does not produce LSE either: it composes with Ulysses, not with Attention2D / Ring. PLP attention attends a whole sequence on one rank: a layer that sequence parallelism shards fails when the model is built.
