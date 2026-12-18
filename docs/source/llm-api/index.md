@@ -399,7 +399,9 @@ SHA-256 of each file, and prints `warm:<name>`, where `<name>` is the newest run
 that added units; with none, it leaves the directory empty and prints `cold`.
 `store` adds the units that the pool lacks, each file once by its SHA-256, and
 lists which units of the pool the job read, apart from the records that `load`
-reads; it removes nothing. `prune` removes the units that no job added or read
+reads; it removes nothing. Run `store` once every process that uses the directory
+has exited, since a process that still runs can leave a file half written.
+`prune` removes the units that no job added or read
 in the last 10 days (`--keep-days`), for every GPU and library version, at most
 once an hour. Nothing else removes units, so run `prune` from a job of its own,
 such as one after each run of the jobs that store. Units are kept apart by GPU

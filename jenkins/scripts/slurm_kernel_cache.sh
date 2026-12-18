@@ -81,14 +81,27 @@ kernel_cache_load() {
     _kernel_cache_phase "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"kernel_cache_load\",\"start_ms\":${start_ms},\"end_ms\":$(_kernel_cache_now_ms),\"meta\":{\"state\":\"${state%%:*}\"}}"
 }
 
-# In slurm_run.sh, on every rank, before a single-node run clears the Slurm variables: note where
-# the task runs.
+# In slurm_run.sh, on every rank, before a single-node run clears the Slurm variables and before
+# the rank barrier: note where the task runs. In a named run, the task also marks its start on its
+# node, so that every task of the node has marked its start before any of them runs a test.
 kernel_cache_init() {
     [ -n "${TRTLLM_CI_KERNEL_CACHE_STORE:-}" ] && [ -n "${jobWorkspace:-}" ] || return 0
     _kc_localid="${SLURM_LOCALID:-0}"
     _kc_nodeid="${SLURM_NODEID:-0}"
     _kc_nnodes="${SLURM_STEP_NUM_NODES:-${SLURM_JOB_NUM_NODES:-1}}"
     _kc_state_dir="$jobWorkspace/kernel_cache_job_${SLURM_JOB_ID:-local}"
+    _kc_tasks_dir="$_kc_state_dir/tasks_step${SLURM_STEP_ID:-0}_node${_kc_nodeid}"
+    if [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] && [ -z "${DISAGG_SERVING_TYPE:-}" ]; then
+        { mkdir -p "$_kc_tasks_dir" && : > "$_kc_tasks_dir/${_kc_localid}.started"; } || true
+    fi
+}
+
+# Whether every task that marked its start on this node has marked the end of its tests.
+_kernel_cache_node_ended() {
+    local started ended
+    started=("$_kc_tasks_dir"/*.started)
+    ended=("$_kc_tasks_dir"/*.ended)
+    [ -e "${ended[0]}" ] && [ "${#ended[@]}" -ge "${#started[@]}" ]
 }
 
 # After the rank barrier, on every rank: let the tests use the kernel cache directory that
@@ -105,9 +118,12 @@ kernel_cache_export() {
 }
 
 # After the tests, on every rank, with the exit code of the rank's tests: rank 0 records the job's
-# result. In a named run, the first task of each node then adds the node's new kernels to the store
-# if the job passed. A failed job adds nothing and quarantines nothing: a failure does not
-# tell which kernels of the store, if any, it came from.
+# result. In a named run, each task marks the end of its tests, and the first task of each node
+# then adds the node's new kernels to the store if the job passed, once every task of the node has
+# ended its tests: a task that still runs can leave a file of the kernel cache directory half
+# written. The first task waits 15 minutes at most for both, and without them adds nothing. A
+# failed job adds nothing and quarantines nothing: a failure does not tell which kernels of the
+# store, if any, it came from.
 # The servers of a disaggregated run stop apart from the benchmark, so they store nothing.
 kernel_cache_finish() {
     local exit_code="$1"
@@ -116,15 +132,22 @@ kernel_cache_finish() {
         { printf '%s\n' "$exit_code" > "$_kc_state_dir/verdict.tmp" &&
             mv -f "$_kc_state_dir/verdict.tmp" "$_kc_state_dir/verdict"; } || true
     fi
-    [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] && [ "${_kc_localid:-}" = "0" ] || return 0
+    [ -n "${TRTLLM_CI_KERNEL_CACHE_NAME:-}" ] || return 0
+    : > "$_kc_tasks_dir/${_kc_localid}.ended" || true
+    [ "${_kc_localid:-}" = "0" ] || return 0
 
-    local deadline=$((SECONDS + 900)) verdict start_ms module
-    while [ ! -f "$_kc_state_dir/verdict" ] && [ "$SECONDS" -lt "$deadline" ]; do
+    local deadline=$((SECONDS + 900)) verdict="" start_ms module
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        verdict=$(cat "$_kc_state_dir/verdict" 2>/dev/null) || verdict=""
+        if [ -n "$verdict" ] && { [ "$verdict" != "0" ] || _kernel_cache_node_ended; }; then
+            break
+        fi
         sleep 5
     done
-    verdict=$(cat "$_kc_state_dir/verdict" 2>/dev/null) || verdict=""
     start_ms=$(_kernel_cache_now_ms)
-    if [ "$verdict" = "0" ] && [ -f "$KERNEL_CACHE_DIR/$KERNEL_CACHE_MARKER" ] &&
+    if [ "$verdict" = "0" ] && ! _kernel_cache_node_ended; then
+        echo "Not storing the kernels of node ${_kc_nodeid}: not every task of the node ended its tests"
+    elif [ "$verdict" = "0" ] && [ -f "$KERNEL_CACHE_DIR/$KERNEL_CACHE_MARKER" ] &&
         module=$(_kernel_cache_module); then
         timeout 1500 python3 -I "$module" store \
             --store "$TRTLLM_CI_KERNEL_CACHE_STORE" \
