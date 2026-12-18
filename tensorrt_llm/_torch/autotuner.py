@@ -1427,6 +1427,7 @@ class AutoTuner:
     """
     _CUDA_GRAPH_DELAY_MICRO_SECS = 100
     _instance = None
+    _stats_custom_op: Optional[str] = None
 
     def __init__(self, warmup=2, repeat=10, stream_delay_micro_secs=1000):
         # Increase log level for AutoTuner associated logger`
@@ -2204,9 +2205,11 @@ class AutoTuner:
         self._prime_cached_tactics(custom_op, runners, tuning_config, inputs,
                                    **kwargs)
         if len(self._primed_cached_tactics) > before:
-            self.stats.primed_op_seconds[custom_op] = (
-                self.stats.primed_op_seconds.get(custom_op, 0.0) +
-                time.perf_counter() - prime_start)
+            stats = getattr(self, "stats", None)
+            if stats is not None:
+                stats.primed_op_seconds[custom_op] = (
+                    stats.primed_op_seconds.get(custom_op, 0.0) +
+                    time.perf_counter() - prime_start)
 
     def _search_cache_resolving_bundles(
             self, custom_op: str, runners: List[TunableRunner],
@@ -2390,8 +2393,10 @@ class AutoTuner:
             local_pairs = 1
             if "do_preparation" in runner_arg_names:
                 runner(input_tensors, tactic=-1, do_preparation=True, **kwargs)
-            self.stats.tuned_op_tactic_runs[custom_op] = (
-                self.stats.tuned_op_tactic_runs.get(custom_op, 0) + 1)
+            stats = getattr(self, "stats", None)
+            if stats is not None:
+                stats.tuned_op_tactic_runs[custom_op] = (
+                    stats.tuned_op_tactic_runs.get(custom_op, 0) + 1)
             call_start = time.perf_counter()
             try:
                 try:
@@ -2400,9 +2405,11 @@ class AutoTuner:
                         self._run_profile_runner(runner, input_tensors, tac,
                                                  **kwargs)
                 finally:
-                    self.stats.tuned_op_first_call_seconds[custom_op] = (
-                        self.stats.tuned_op_first_call_seconds.get(
-                            custom_op, 0.0) + time.perf_counter() - call_start)
+                    if stats is not None:
+                        stats.tuned_op_first_call_seconds[custom_op] = (
+                            stats.tuned_op_first_call_seconds.get(
+                                custom_op, 0.0) + time.perf_counter() -
+                            call_start)
                 best_runner_id, best_tactic = runner_id, tac
                 # No comparable measurement exists; min_time stays 0.0 to
                 # distinguish "recorded without profiling" from a real
@@ -2460,9 +2467,11 @@ class AutoTuner:
                         **kwargs,
                     )
 
+                stats = getattr(self, "stats", None)
                 for tac in valid_tactics:
-                    self.stats.tuned_op_tactic_runs[custom_op] = (
-                        self.stats.tuned_op_tactic_runs.get(custom_op, 0) + 1)
+                    if stats is not None:
+                        stats.tuned_op_tactic_runs[custom_op] = (
+                            stats.tuned_op_tactic_runs.get(custom_op, 0) + 1)
                     prev_stats_op = self._stats_custom_op
                     self._stats_custom_op = custom_op
                     try:
@@ -2869,10 +2878,12 @@ class AutoTuner:
                                          tactic, **kwargs)
             finally:
                 if i == 0 and self._stats_custom_op is not None:
-                    op = self._stats_custom_op
-                    self.stats.tuned_op_first_call_seconds[op] = (
-                        self.stats.tuned_op_first_call_seconds.get(op, 0.0) +
-                        time.perf_counter() - call_start)
+                    stats = getattr(self, "stats", None)
+                    if stats is not None:
+                        op = self._stats_custom_op
+                        stats.tuned_op_first_call_seconds[op] = (
+                            stats.tuned_op_first_call_seconds.get(op, 0.0) +
+                            time.perf_counter() - call_start)
 
         fewer_repeat_avg_time = pure_profile(stream, profile_fewer_repeat)
 
@@ -2921,10 +2932,12 @@ class AutoTuner:
                 runner(input_tensor_batches[-1], tactic=tactic, **kwargs)
             finally:
                 if i == 0 and self._stats_custom_op is not None:
-                    op = self._stats_custom_op
-                    self.stats.tuned_op_first_call_seconds[op] = (
-                        self.stats.tuned_op_first_call_seconds.get(op, 0.0) +
-                        time.perf_counter() - call_start)
+                    stats = getattr(self, "stats", None)
+                    if stats is not None:
+                        op = self._stats_custom_op
+                        stats.tuned_op_first_call_seconds[op] = (
+                            stats.tuned_op_first_call_seconds.get(op, 0.0) +
+                            time.perf_counter() - call_start)
         repeat = max(self.repeat, 3)
         stamps = torch.zeros(2 * repeat, dtype=torch.int64, device="cuda")
         base = stamps.data_ptr()
