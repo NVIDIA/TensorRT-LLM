@@ -142,7 +142,7 @@
         },
         "enable_cuda_graph_bucket_routing": {
           "default": false,
-          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism).",
+          "description": "Place a new request without an attention_dp_rank first on the attention-DP ranks whose next captured decode CUDA graph batch size is smallest, then by token load. Requires cuda_graph_config.enable_padding. Has no effect on requests placed by enable_kv_balanced_admission, on rounds with context-only or multi-return (child) requests, with kv_cache_routing_conversation_affinity, or when enable_kv_cache_aware_routing uses the KV cache-aware router (KV cache block reuse on, no helix context parallelism). It also has no effect when enable_work_aware_routing builds the work-aware router.",
           "status": "prototype",
           "title": "Enable Cuda Graph Bucket Routing",
           "type": "boolean"
