@@ -4177,7 +4177,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
         .def(
             "transfer_blocks",
             [](kv::KvCacheManager& self, std::vector<std::shared_ptr<kv::KvCache>> const& kvCaches,
-                std::vector<std::vector<int>> const& blocks, int dstLevel)
+                std::vector<std::vector<int>> const& blocks, int dstLevel,
+                std::optional<std::vector<int>> layerGroupIds, bool allowDestinationEviction)
             {
                 std::vector<kv::KvCache*> caches;
                 caches.reserve(kvCaches.size());
@@ -4190,11 +4191,21 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                     }
                     caches.push_back(kvCache.get());
                 }
+                std::vector<kv::LayerGroupId> groups;
+                if (layerGroupIds.has_value())
+                {
+                    groups.reserve(layerGroupIds->size());
+                    for (int const lg : *layerGroupIds)
+                    {
+                        groups.emplace_back(lg);
+                    }
+                }
                 auto const ordinals = toBlockOrdinalLists(blocks);
                 std::vector<kv::BlockTransferResult> raw;
                 {
                     nb::gil_scoped_release release;
-                    raw = kv::KvCache::transferBlocks(caches, ordinals, kv::CacheLevel{dstLevel});
+                    raw = kv::KvCache::transferBlocks(
+                        caches, ordinals, kv::CacheLevel{dstLevel}, groups, allowDestinationEviction);
                 }
                 std::vector<std::pair<std::vector<int>, bool>> out;
                 out.reserve(raw.size());
@@ -4210,7 +4221,8 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
                 }
                 return out;
             },
-            nb::arg("kv_caches"), nb::arg("blocks"), nb::arg("dst_level"),
+            nb::arg("kv_caches"), nb::arg("blocks"), nb::arg("dst_level"), nb::arg("layer_group_ids") = nb::none(),
+            nb::arg("allow_destination_eviction") = true,
             "Move the named full committed blocks to dst_level along declared transfer routes. "
             "Returns per-request (moved_block_ordinals, retry_needed).")
         .def("sparse_index_table_specs", &kv::KvCacheManager::sparseIndexTableSpecs,
