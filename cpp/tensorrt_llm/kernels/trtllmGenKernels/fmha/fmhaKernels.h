@@ -329,8 +329,8 @@ public:
             return true;
         }
         // Mixed FP8 K / NVFP4 V also ships SwapsMmaAb generation cubins.
-        return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration
-            && options.mDtypeKv != tg::Dtype::E2m1 && !fmha::isFp8KNvFp4V(options);
+        return options.mFmhaKernelType == FmhaKernelType::SwapsMmaAbForGeneration && options.mDtypeKv != tg::Dtype::E2m1
+            && !fmha::isFp8KNvFp4V(options);
     }
 
     // The dynamic sparse MLA kernels compiled here have no precompiled fallback, and NVRTC 13.0 cannot build them: it
