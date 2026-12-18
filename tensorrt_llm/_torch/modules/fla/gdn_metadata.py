@@ -287,7 +287,8 @@ class GDNMambaMetadata(Mamba2Metadata):
         mode = getattr(kv_cache_manager, "gdn_verify_mode", None)
         if mode in (None, GDNVerifyMode.INTERMEDIATE):
             return
-        replay_metadata = kv_cache_manager.get_replay_state_update_metadata()
+        get_replay_metadata = getattr(kv_cache_manager, "get_replay_state_update_metadata")
+        replay_metadata = get_replay_metadata()
         if replay_metadata is None:
             return
         batch_size = attn_metadata.seq_lens.shape[0]

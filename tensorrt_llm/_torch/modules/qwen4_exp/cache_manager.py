@@ -1445,18 +1445,6 @@ class Qwen4ExpHybridCacheManager(
         self._inforward_stage_qsa_tail_pos = None
         super().shutdown()
 
-    @property
-    @override
-    def commits_every_generation_step(self) -> bool:
-        """Commit the target token even when the schedule selects zero drafts."""
-        return self.supports_dynamic_draft_len
-
-    @property
-    def supports_dynamic_draft_len(self) -> bool:
-        """Whether the selected replay policy supports scheduled verification widths."""
-        state = self._speculative_state
-        return isinstance(state, GDNReplayState) and state.supports_dynamic_draft_len
-
 
 def get_qwen4_exp_ple_cache_params(config, *, total_layers: int, is_draft: bool):
     """Align target-only PLE state with a target/draft cache layout."""
