@@ -30,6 +30,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._utils import get_sm_version
 
+from .cache_key import FmhaCacheKeySpec, has_both_phases
 from .interface import Fmha
 from .utils import (
     MAX_KV_POOL_INDEX,
@@ -191,10 +192,26 @@ class PhasedFmha(Fmha):
     # tokens; FmhaManager then keys its selection cache on that (``generation_rows_uniform``).
     requires_uniform_generation_rows: ClassVar[bool] = False
 
+    def cache_key_spec(self) -> tuple[FmhaCacheKeySpec, ...]:
+        """Keep the default key safe for phased libraries that use the capability flags."""
+        specs = super().cache_key_spec()
+        if self.requires_uniform_generation_rows:
+            from .combined import generation_rows_uniform_key
+
+            specs += (FmhaCacheKeySpec(generation_rows_uniform_key),)
+        if self.pairs_with_whole_batch_context:
+            specs += (FmhaCacheKeySpec(self._mixed_generation_choice),)
+        return specs
+
+    def _mixed_generation_choice(
+        self, q: torch.Tensor, metadata: "TrtllmAttentionMetadata", args: AttentionForwardArgs
+    ) -> bool:
+        return not has_both_phases(metadata, args) or self.serves_mixed_generation_rows(metadata)
+
     def serves_mixed_generation_rows(self, metadata: "TrtllmAttentionMetadata") -> bool:
         """Per-step choice of a library paired with a whole-batch context library: whether it
-        should serve this mixed batch's generation rows. FmhaManager selects and keys its cache
-        on it; host-side only, called on every layer of a mixed step."""
+        should serve this mixed batch's generation rows. A custom cache spec must cover
+        changes to this decision. Use only host data."""
         return True
 
     def __init__(self, attn: "TrtllmAttention"):

@@ -17,7 +17,7 @@ import gc
 import weakref
 from types import SimpleNamespace
 from typing import cast
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -25,6 +25,10 @@ from fmha_test_utils import FakeAttention, FakeFmha, FakePhasedFmha
 
 from tensorrt_llm._torch.attention.backends.fmha import manager as fmha_manager
 from tensorrt_llm._torch.attention.backends.fmha import registry as fmha_registry
+from tensorrt_llm._torch.attention.backends.fmha.cache_key import (
+    FmhaCacheKeySpec,
+    generation_batch_size,
+)
 from tensorrt_llm._torch.attention.backends.fmha.combined import (
     CombinedFmha,
     generation_rows_uniform,
@@ -452,22 +456,20 @@ def test_select_non_mla_fmha_follows_the_fa4_mixed_kv_threshold(
         FlashAttn4GenerationFmha,
     )
 
-    class Fa4(_PairingFakePhasedFmha):
-        serves_mixed_generation_rows = FlashAttn4GenerationFmha.serves_mixed_generation_rows
-
     monkeypatch.delenv(MIXED_MIN_KV_ENV, raising=False)
     events: list[tuple] = []
     attn, manager = _make_manager()
-    fa4 = Fa4(attn, {FmhaPhase.GENERATION}, "fa4", events)
+    fa4 = FlashAttn4GenerationFmha(attn)
+    monkeypatch.setattr(fa4, "_is_supported", lambda *args, phase: phase == FmhaPhase.GENERATION)
     fmha_v2 = FakePhasedFmha(attn, {FmhaPhase.CONTEXT}, "fmha_v2", events)
     xqa = FakePhasedFmha(attn, {FmhaPhase.GENERATION}, "xqa", events)
     manager.fmha_libs = [fa4, fmha_v2, *([xqa] if with_xqa else [])]
 
     selected = []
     with patch.object(fmha_manager, "_is_fmha_cache_enabled", return_value=True):
-        for mean_kv in (2047, 2048, 2047):
+        for total_kv in (4095, 4096, 4):
             metadata = _make_metadata(num_contexts=1, num_generations=2, num_ctx_tokens=1)
-            metadata.host_total_kv_lens = torch.tensor([1, 2 * mean_kv])
+            metadata.host_total_kv_lens = torch.tensor([1, total_kv])
             selected.append(
                 manager.select(
                     attn,
@@ -509,21 +511,24 @@ def test_only_flash_attn4_opts_in_to_whole_batch_pairing() -> None:
     } == {"flash_attn4_generation"}
 
 
-def test_fmha_cache_separates_non_uniform_generation_rows() -> None:
+def test_fmha_cache_separates_non_uniform_generation_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two rows of 3 + 3 and of 1 + 5 tokens (a row without drafts next to a 1 + K row) have the
     same batch size and average Q length; with a library that serves only uniform rows, one selected
     for the first is not reused from the cache for the second."""
+    from tensorrt_llm._torch.attention.backends.fmha.flash_attn4_generation import (
+        FlashAttn4GenerationFmha,
+    )
+
     events: list[tuple] = []
     attn, manager = _make_manager()
-    uniform_only = FakeFmha(
-        attn,
-        "uniform-only",
-        events,
-        request_support_predicate=lambda q, metadata: generation_rows_uniform(q, metadata),
+    uniform_only = FlashAttn4GenerationFmha(attn)
+    monkeypatch.setattr(
+        uniform_only,
+        "_is_supported",
+        lambda q, k, v, metadata, args, *, phase: generation_rows_uniform(q, metadata),
     )
     fallback = FakeFmha(attn, "fallback", events)
     manager.fmha_libs = [uniform_only, fallback]
-    manager._keys_rows_uniform = True
     q = torch.empty((6, 4))
     forward_args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
     metadata_by_rows = {}
@@ -543,6 +548,11 @@ def test_fmha_cache_separates_non_uniform_generation_rows() -> None:
             assert selected == {True: uniform_only, False: fallback}
 
     assert len(manager._cache) == 2
+
+    manager.fmha_libs = [fallback]
+    for metadata in metadata_by_rows.values():
+        assert manager.select(attn, q, None, None, metadata, forward_args) is fallback
+    assert len(manager._cache) == 1
 
 
 @pytest.mark.parametrize(("lower_q_length", "upper_q_length"), [(3, 4), (7, 8)])
@@ -661,6 +671,57 @@ def test_fmha_cache_separates_generation_batch_boundaries(
     assert len(manager._cache) == 2
     assert events.count(("support", "upper-boundary", None)) == 2
     assert events.count(("support", "fallback", None)) == 1
+
+
+def test_fmha_cache_merges_library_batch_grids() -> None:
+    """Each library can change the winner inside a single default bucket (57 through 63)."""
+
+    read_batch = Mock(wraps=generation_batch_size)
+
+    class AtLeast(FakeFmha):
+        def __init__(self, threshold: int) -> None:
+            super().__init__(
+                attn,
+                str(threshold),
+                events,
+                request_support_predicate=lambda _q, meta: meta.num_generations >= threshold,
+            )
+            self.threshold = threshold
+
+        def cache_key_spec(self) -> tuple[FmhaCacheKeySpec, ...]:
+            return (FmhaCacheKeySpec(read_batch, (self.threshold,)),)
+
+    events: list[tuple] = []
+    attn, manager = _make_manager()
+    high, low = AtLeast(62), AtLeast(59)
+    fallback = FakeFmha(attn, "fallback", events)
+    manager.fmha_libs = [low, fallback]
+    manager.fmha_libs.insert(0, high)
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+    for batch, expected in ((58, fallback), (59, low), (61, low), (62, high)):
+        metadata = _make_metadata(num_contexts=0, num_generations=batch)
+        assert manager.select(attn, torch.empty(batch, 4), None, None, metadata, args) is expected
+    assert read_batch.call_count == 4
+    assert events.count(("support", "62", None)) == 3
+
+
+def test_fmha_cache_separates_mla_workspace_index_limit() -> None:
+    """At 128 heads and 65 queries per row, 504 rows first exceed the 32-bit workspace limit."""
+    from tensorrt_llm._torch.attention.backends.fmha.cute_dsl_mla import CuteDslMlaFmha
+
+    attn, manager = _make_manager()
+    attn.is_mla_enable = True
+    attn.num_heads = 128
+    attn.kv_lora_rank = 512
+    manager.fmha_libs = [CuteDslMlaFmha(attn)]
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    def key(batch: int) -> tuple:
+        metadata = _make_metadata(num_contexts=0, num_generations=batch)
+        q = torch.empty(batch * 65, 1, device="meta")
+        return manager._make_cache_key(q, metadata, args)
+
+    assert key(502) == key(503) != key(504)
 
 
 def test_fmha_cache_reuses_grid_cell() -> None:
