@@ -924,8 +924,18 @@ def test_uncovered_consumer_keeps_import_target_coverage(tmp_path: Path) -> None
     assert result.impacted == {"A10-PyTorch": {"test_new"}}
 
 
-def test_unresolved_import_preserves_target_and_runtime_consumer(tmp_path: Path) -> None:
+@pytest.mark.parametrize("split_import", [False, True])
+def test_unresolved_import_preserves_target_and_runtime_consumer(
+    tmp_path: Path, split_import: bool
+) -> None:
     path, diff = _write_import_replacement_files(tmp_path)
+    if split_import:
+        before = (
+            "from external import old_helper, stable\n\ndef consumer():\n    return old_helper()\n"
+        )
+        after = "from external import stable\n" + (tmp_path / path).read_text()
+        (tmp_path / path).write_text(after)
+        diff = "".join(difflib.unified_diff(before.splitlines(True), after.splitlines(True)))
     selector = CoverageSelector(
         _ImportReplacementDB(),
         tmp_path,
