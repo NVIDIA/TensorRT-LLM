@@ -115,7 +115,8 @@ def getContainerURIs()
         "LLM_SBSA_DOCKER_IMAGE",
         "LLM_SBSA_WHEEL_DOCKER_IMAGE",
         "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE",
-        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE"
+        "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE",
+        "LLM_SBSA_WHEEL_PY314_DOCKER_IMAGE"
     ]
     for (key in keys) {
         uris[key] = tagProps[key]
@@ -2002,8 +2003,10 @@ def getMultiGpuFileChanged(pipeline, testFilter, globalVars)
         "tests/unittest/_torch/moe/features/test_halo_r_breakable_graph.py",
         "tests/unittest/_torch/moe/features/test_halo_r_relay.py",
         "tests/unittest/_torch/moe/multi_gpu/",
-        "tests/unittest/_torch/moe/test_megamoe_before_launch.py",
-        "tests/unittest/_torch/moe/test_megamoe_live_rows_gpu.py",
+        "tests/unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_transport_peer.py",
+        "tests/unittest/_torch/moe/features/test_megamoe_online_eplb.py",
+        "tests/unittest/_torch/moe/impls/trtllm_cutedsl_mega_moe/test_multi_gpu.py",
+        "tests/unittest/_torch/moe/megamoe_live_rows_test_utils.py",
         "tests/unittest/kv_cache_manager_v2_tests/",
         "tests/unittest/_torch/multi_gpu_modeling/",
         "tests/unittest/_torch/visual_gen/conftest.py",
@@ -2849,8 +2852,7 @@ def launchStages(pipeline, reuseBuild, testFilter, enableFailFast, globalVars)
                 // and post-merge consumers; case-level narrowing happens later
                 // in L0_Test.groovy::launchTestJobs (Layer 2) and renderTestDB
                 // (Layer 3).
-                // Nightly publishes the PackageSanityCheck wheel, while this
-                // build still provides the source tar consumed by test runners.
+                // Build provides the source tarballs and release wheels consumed below.
                 def testStageName = "[Build-x86_64] Remote Run"
                 def buildInfraIncomplete = false
                 stage(testStageName) {
