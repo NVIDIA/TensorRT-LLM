@@ -25,6 +25,7 @@ from queue import Empty
 from threading import Thread
 from types import SimpleNamespace
 from typing import Any, Literal
+from unittest.mock import Mock
 
 import pytest
 import zmq
@@ -35,11 +36,26 @@ from tensorrt_llm.executor.ipc import SERVE_ENGINE_FRAME_MAGIC, RawServeEngineFr
 pytestmark = pytest.mark.cpu_only
 
 
-def test_fused_queue_finalizer_with_cleared_globals(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fused_queue_finalizer_skips_debug_hook(monkeypatch: pytest.MonkeyPatch) -> None:
     queue = ipc_module.FusedIpcQueue(address=("inproc://finalizer", None), is_server=True)
-    monkeypatch.setattr(ipc_module, "enable_llm_debug", None)
+    # The hook can still be callable after its own globals have been cleared.
+    debug = Mock(side_effect=AttributeError("debug globals cleared"))
+    monkeypatch.setattr(ipc_module, "enable_llm_debug", debug)
 
     queue.__del__()
+    assert queue.queue.socket is None
+    assert queue.queue.context is None
+    debug.assert_not_called()
+
+
+def test_fused_queue_explicit_close_reports_stats(monkeypatch: pytest.MonkeyPatch) -> None:
+    queue = ipc_module.FusedIpcQueue(address=("inproc://explicit-close", None), is_server=True)
+    monkeypatch.setattr(ipc_module, "enable_llm_debug", lambda: True)
+    stats = Mock()
+    monkeypatch.setattr(queue, "print_fuse_stats", stats)
+
+    queue.close()
+    stats.assert_called_once()
     assert queue.queue.socket is None
     assert queue.queue.context is None
 

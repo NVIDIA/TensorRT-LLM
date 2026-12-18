@@ -1166,7 +1166,7 @@ class FusedIpcQueue:
     def __del__(self):
         if getattr(self, "_skip_del_close", False):
             return
-        self.close()
+        self._close_resources()
 
     def print_fuse_stats(self):
         if self._message_counter > 0:
@@ -1174,7 +1174,7 @@ class FusedIpcQueue:
                 f"IPCQueue: {self._message_counter} messages, {self._obj_counter} objects sent, average: {self._obj_counter/self._message_counter}.\n",
                 "green")
 
-    def close(self):
+    def _close_resources(self) -> None:
         self.queue.close()
 
         if self._send_thread is not None:
@@ -1182,6 +1182,7 @@ class FusedIpcQueue:
             self._send_thread.join()
             self._send_thread = None
 
-        # The debug hook may already be cleared when __del__ calls close().
-        if enable_llm_debug is not None and enable_llm_debug():
+    def close(self):
+        self._close_resources()
+        if enable_llm_debug():
             self.print_fuse_stats()
