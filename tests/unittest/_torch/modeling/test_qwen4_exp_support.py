@@ -528,12 +528,17 @@ def test_text_model_registration_and_defaults() -> None:
     reason="requires CUDA with bfloat16 support",
 )
 @torch.inference_mode()
-def test_conditional_generation_text_forward() -> None:
+@pytest.mark.parametrize("ple", [False, True], ids=["no_ple", "ple"])
+def test_conditional_generation_text_forward(ple: bool, monkeypatch) -> None:
     from tensorrt_llm._torch.attention.backends import TrtllmAttentionMetadata
     from tensorrt_llm._torch.configs import Qwen4ExpConfig
     from tensorrt_llm._torch.model_config import ModelConfig
-    from tensorrt_llm._torch.models.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
+    from tensorrt_llm._torch.models.modeling_qwen4_exp import (
+        Qwen4ExpForConditionalGeneration,
+        Qwen4ExpGatedDeltaNet,
+    )
     from tensorrt_llm._torch.models.modeling_utils import get_registered_model_class
+    from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import DecoderRunner
 
     assert (
         get_registered_model_class("Qwen4ExpForConditionalGeneration")
@@ -542,8 +547,9 @@ def test_conditional_generation_text_forward() -> None:
     fields = _text_config_dict()
     fields.update(
         num_hidden_layers=1,
-        layer_types=["full_attention"],
-        ple_layer_ids=[],
+        # PLE sits on a linear-attention layer; without PLE, keep full attention.
+        layer_types=["linear_attention" if ple else "full_attention"],
+        ple_layer_ids=[1] if ple else [],
         max_position_embeddings=32,
         pad_token_id=None,
         bos_token_id=1,
@@ -578,6 +584,13 @@ def test_conditional_generation_text_forward() -> None:
         max_num_tokens=4,
         max_seq_len=32,
     )
+    if ple:
+        # The Gated DeltaNet needs a cache manager's recurrent state; PLE reads only the ids.
+        monkeypatch.setattr(
+            Qwen4ExpGatedDeltaNet,
+            "forward",
+            lambda self, hidden_states, *args, **kwargs: torch.zeros_like(hidden_states),
+        )
     with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
         torch.manual_seed(141)
         with torch.device("cuda"):
@@ -618,7 +631,7 @@ def test_conditional_generation_text_forward() -> None:
 
     embeddings = model.llm.model.embed_tokens(input_ids)
     # Different raw IDs: the logits must come from the supplied embeddings
-    # rather than from re-embedding input_ids (PLE is disabled above).
+    # rather than from re-embedding input_ids; only PLE reads the raw IDs.
     embedded_logits = model(
         attn_metadata=prepare_metadata(),
         input_ids=input_ids + 100,
@@ -626,7 +639,39 @@ def test_conditional_generation_text_forward() -> None:
         inputs_embeds=embeddings,
         return_context_logits=True,
     )
-    torch.testing.assert_close(context_logits, embedded_logits, rtol=1.6e-2, atol=1e-5)
+    assert torch.allclose(context_logits, embedded_logits, rtol=1.6e-2, atol=1e-5) != ple
+
+    def overlay_logits(target: nn.Module, ids: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
+        # The runner's prompt_embeds overlay at positions 1 and 2, for the text
+        # model and for the wrapper that writes the rows after multimodal fusion.
+        inputs = DecoderRunner._apply_prompt_embeds_overlay(
+            SimpleNamespace(_model=target),
+            {
+                "attn_metadata": prepare_metadata(),
+                "input_ids": ids,
+                "position_ids": position_ids,
+                "return_context_logits": True,
+            },
+            torch.tensor([1, 2], device="cuda"),
+            rows,
+        )
+        return target(**inputs)
+
+    placeholder_ids = input_ids.clone()
+    placeholder_ids[1:3] = 0
+    for target in (model.llm, model):
+        # Rows matching the ids' embeddings reproduce the plain-id logits.
+        torch.testing.assert_close(
+            overlay_logits(target, input_ids, embeddings[1:3]),
+            context_logits,
+            rtol=1.6e-2,
+            atol=1e-5,
+        )
+        changed_rows = overlay_logits(target, input_ids, embeddings[1:3] * 4)
+        assert not torch.allclose(changed_rows, context_logits, rtol=1.6e-2, atol=1e-5)
+        # The scheduled placeholder ids reach PLE alone.
+        placeholders = overlay_logits(target, placeholder_ids, embeddings[1:3])
+        assert torch.allclose(placeholders, context_logits, rtol=1.6e-2, atol=1e-5) != ple
     last_logits = model(
         attn_metadata=prepare_metadata(),
         input_ids=input_ids,
