@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Byte layout shared by the cache allocator and FlashInfer attention."""
+"""Byte layout shared by the cache allocator and TRTLLM-Gen attention."""
 
 import torch
 
@@ -35,7 +35,7 @@ def split_kv_pages(
         or width != packed_kv_width(head_dim)
         or cache.dtype != fp8
         or head_dim not in (128, 256)
-        or tokens != 64
+        or tokens != 32
     ):
         raise ValueError(f"Invalid fp8_k_nvfp4_v cache: {cache.shape}, {cache.dtype}")
     n = heads * tokens * head_dim

@@ -89,7 +89,7 @@ def test_torch_llm_args_syncs_fp8_ds_mla_kv_cache_dtype(tmp_path):
 
 
 def test_fp8_keys_nvfp4_values(tmp_path):
-    cache = KvCacheConfig(dtype="FP8_K_NVFP4_V", use_kv_cache_manager_v2=True, tokens_per_block=64)
+    cache = KvCacheConfig(dtype="FP8_K_NVFP4_V", use_kv_cache_manager_v2=True, tokens_per_block=32)
     args = TorchLlmArgs(model=str(tmp_path), attn_backend="FLASHINFER", kv_cache_config=cache)
     assert args.kv_cache_config.dtype == "fp8_k_nvfp4_v"
     assert args.kv_cache_config.mixed_precision_kv is None
@@ -98,7 +98,7 @@ def test_fp8_keys_nvfp4_values(tmp_path):
 
 @pytest.mark.parametrize(
     "backend, v2, block",
-    [("TRTLLM", True, 64), ("FLASHINFER", False, 64), ("FLASHINFER", True, 32)],
+    [("TRTLLM", True, 32), ("FLASHINFER", False, 32), ("FLASHINFER", True, 64)],
 )
 def test_reject_incompatible_fp8_keys_nvfp4_values(tmp_path, backend, v2, block):
     cache = KvCacheConfig(dtype="fp8_k_nvfp4_v", use_kv_cache_manager_v2=v2, tokens_per_block=block)

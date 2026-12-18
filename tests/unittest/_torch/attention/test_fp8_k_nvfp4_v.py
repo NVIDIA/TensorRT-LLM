@@ -24,24 +24,24 @@ from tensorrt_llm._torch.fp8_k_nvfp4_v import packed_kv_width, split_kv_pages
 def test_packed_pages(dim: int, width: int, heads: int) -> None:
     assert packed_kv_width(dim) == width
     # Adjacent physical slots can contain pages for other layers.
-    raw = torch.zeros((6, 1, heads, 64, width), dtype=torch.uint8)
+    raw = torch.zeros((6, 1, heads, 32, width), dtype=torch.uint8)
     cache = raw[::2].view(torch.float8_e4m3fn)
     k, v, sf = split_kv_pages(cache, dim)
-    n = heads * 64 * dim
+    n = heads * 32 * dim
     for i, plane in enumerate((k, v, sf), 1):
-        assert plane.stride(0) == 2 * heads * 64 * width
+        assert plane.stride(0) == 2 * heads * 32 * width
         plane[1].view(torch.uint8).fill_(i)
     page = raw[2].flatten()
     assert (page[:n] == 1).all()
     assert (page[n : n + n // 2] == 2).all()
     assert (page[n + n // 2 :] == 3).all()
-    assert raw.count_nonzero() == heads * 64 * width
+    assert raw.count_nonzero() == heads * 32 * width
 
 
 @pytest.mark.cpu_only
 def test_reject_homogeneous_pages() -> None:
     with pytest.raises(ValueError, match="Invalid fp8_k_nvfp4_v cache"):
-        split_kv_pages(torch.empty((3, 2, 1, 64, 128), dtype=torch.float8_e4m3fn), 128)
+        split_kv_pages(torch.empty((3, 2, 1, 32, 128), dtype=torch.float8_e4m3fn), 128)
 
 
 @pytest.mark.parametrize("dim, heads", [(128, 2), (256, 1)])
@@ -51,17 +51,13 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
         (10, 3),
     ):
         pytest.skip("Requires SM100 or SM103")
-    import flashinfer
-
-    if not hasattr(flashinfer, "paged_fp8_k_nvfp4_v_fmha"):
-        pytest.skip("FlashInfer does not provide mixed paged attention")
     from tensorrt_llm._torch.attention.kernels.blackwell.fp8_k_nvfp4_v import append_and_attend
 
     with torch.cuda.stream(torch.cuda.Stream()), torch.device("cuda"):
         torch.manual_seed(123)
         fp8 = torch.float8_e4m3fn
-        cache = torch.zeros((3, 1, heads, 64, packed_kv_width(dim)), dtype=fp8)
-        table = torch.tensor([[2, 0]], dtype=torch.int32)
+        cache = torch.zeros((4, 1, heads, 32, packed_kv_width(dim)), dtype=fp8)
+        table = torch.tensor([[2, 0, 3]], dtype=torch.int32)
         q = torch.randn(67, heads * 4, dim, dtype=torch.bfloat16)
         k = torch.randn(67, heads, dim, dtype=torch.bfloat16)
         # Exactly representable E2M1 values, varying E4M3 scales per token and group.
@@ -71,7 +67,8 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
         out = torch.empty_like(q)
         rows = torch.zeros(67, dtype=torch.int32)
         pos = torch.arange(67, dtype=torch.int32)
-        lens = torch.tensor([65], dtype=torch.int32)
+        cu_kv = torch.tensor([0, 65], dtype=torch.int32)
+        lens = cu_kv[1:]
         ptr = torch.tensor([0, 65], dtype=torch.int32)
 
         def run(start: int, end: int) -> None:
@@ -85,6 +82,7 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
                 pos[start:end],
                 lens,
                 ptr,
+                cu_kv,
                 end - start,
                 out[start:end],
                 dim**-0.5,
