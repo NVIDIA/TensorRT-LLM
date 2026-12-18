@@ -1216,9 +1216,16 @@ def test_worker_spawner_cancel_interrupts_env_lock_wait(monkeypatch: pytest.Monk
     log_warning.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("n_workers", "expected_at_start"),
+    [(2, ["32", "32"]), (1, [None])],
+    ids=["two-workers", "single-worker"],
+)
 def test_concurrent_client_does_not_take_another_batch_value_for_the_user_value(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, n_workers: int, expected_at_start: list[str | None]
 ) -> None:
+    # A single-worker batch has no override of its own; it still waits for the lock, so its
+    # worker does not start with the other batch's temporary value.
     monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
     monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK_TIMEOUT", 3600.0)
     spawner_thread_name = "visualgen-worker-process-spawner"
@@ -1238,7 +1245,7 @@ def test_concurrent_client_does_not_take_another_batch_value_for_the_user_value(
     environ_before = dict(os.environ)
     seen_at_start = []
     processes = []
-    for _ in range(2):
+    for _ in range(n_workers):
         process = MagicMock()
         process.pid = None
         process.is_alive.return_value = False
@@ -1247,7 +1254,7 @@ def test_concurrent_client_does_not_take_another_batch_value_for_the_user_value(
     context = MagicMock()
     context.Process.side_effect = processes
     args = MagicMock()
-    args.parallel_config.n_workers = 2
+    args.parallel_config.n_workers = n_workers
     clients = []
     errors = []
 
@@ -1289,7 +1296,7 @@ def test_concurrent_client_does_not_take_another_batch_value_for_the_user_value(
     assert not constructor.is_alive()
     assert errors == []
     assert len(clients) == 1
-    assert seen_at_start == ["32", "32"]
+    assert seen_at_start == expected_at_start
     assert dict(os.environ) == environ_before
 
 
@@ -1415,7 +1422,13 @@ def test_shutdown_waits_for_spawn_batch_before_reaping() -> None:
     second_process.join.assert_not_called()
 
 
-def test_shutdown_bounds_inflight_spawn_and_spawner_reaps_late_worker() -> None:
+def test_shutdown_bounds_inflight_spawn_and_spawner_reaps_late_worker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMP_NUM_THREADS", raising=False)
+    # Bounds the wait of the batch that follows if the lock were left held.
+    monkeypatch.setattr(executor_module, "_SPAWN_ENVIRON_LOCK_TIMEOUT", 5.0)
+    environ_before = dict(os.environ)
     spawn_blocked = threading.Event()
     release_spawn = threading.Event()
     started_process = MagicMock()
@@ -1431,9 +1444,13 @@ def test_shutdown_bounds_inflight_spawn_and_spawner_reaps_late_worker() -> None:
         in_flight_process.pid = 456
 
     in_flight_process.start.side_effect = block_in_process_start
-    spawner = executor_module._WorkerProcessSpawner([started_process, in_flight_process])
+    spawner = executor_module._WorkerProcessSpawner(
+        [started_process, in_flight_process], env_overrides={"OMP_NUM_THREADS": "7"}
+    )
     spawner.start()
     assert spawn_blocked.wait(timeout=10.0)
+    # The override is applied while the cancelled start is in flight.
+    assert os.environ["OMP_NUM_THREADS"] == "7"
 
     client = DiffusionRemoteClient.__new__(DiffusionRemoteClient)
     client._shutdown_lock = threading.Lock()
@@ -1468,7 +1485,16 @@ def test_shutdown_bounds_inflight_spawn_and_spawner_reaps_late_worker() -> None:
         spawner._thread.join(timeout=10.0)
 
     assert not spawner._thread.is_alive()
+    assert spawner.wait_for_spawn(timeout=0)
     in_flight_process.join.assert_called_once_with(timeout=executor_module.WORKER_TIMEOUT)
+    # Once the released start finishes, the environment is restored exactly and the lock is
+    # free: the next batch takes it and applies its own override.
+    assert dict(os.environ) == environ_before
+    with patch.object(executor_module.logger, "warning") as log_warning:
+        with executor_module._spawn_environ({"OMP_NUM_THREADS": "5"}, threading.Event()):
+            assert os.environ["OMP_NUM_THREADS"] == "5"
+    log_warning.assert_not_called()
+    assert dict(os.environ) == environ_before
 
 
 def test_shutdown_skips_registered_process_that_never_started() -> None:
