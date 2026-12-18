@@ -56,9 +56,8 @@ tk::TllmGenFmhaRunner& runnerFor(int device)
     {
         it = runners
                  .emplace(device,
-                     std::make_unique<tk::TllmGenFmhaRunner>(
-                         tk::DATA_TYPE_E4M3, tk::DATA_TYPE_E4M3, Mixed ? tk::DATA_TYPE_E2M1 : tk::DATA_TYPE_E4M3,
-                         tk::DATA_TYPE_BF16))
+                     std::make_unique<tk::TllmGenFmhaRunner>(tk::DATA_TYPE_E4M3, tk::DATA_TYPE_E4M3,
+                         Mixed ? tk::DATA_TYPE_E2M1 : tk::DATA_TYPE_E4M3, tk::DATA_TYPE_BF16))
                  .first;
     }
     return *it->second;
@@ -182,11 +181,11 @@ bool fmha_paged_context_fp8(torch::Tensor const& q, torch::Tensor const& kv_pool
 // Each logical block owns three HND planes [K | packed V | interleaved V scales].
 // A single page id addresses all three. Decode and context use the shipped P32 cubins.
 void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages, torch::Tensor const& table,
-    torch::Tensor const& lens, torch::Tensor const& cuQ, torch::Tensor const& cuKv, torch::Tensor& out,
-    int64_t maxQLen, double qkScale)
+    torch::Tensor const& lens, torch::Tensor const& cuQ, torch::Tensor const& cuKv, torch::Tensor& out, int64_t maxQLen,
+    double qkScale)
 {
-    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.scalar_type() == c10::ScalarType::Float8_e4m3fn
-            && q.is_contiguous() && q.numel() > 0 && q.size(0) <= INT_MAX,
+    TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.scalar_type() == c10::ScalarType::Float8_e4m3fn && q.is_contiguous()
+            && q.numel() > 0 && q.size(0) <= INT_MAX,
         "Expected contiguous CUDA E4M3 Q [tokens, heads, dim]");
     auto const d = q.size(2);
     TORCH_CHECK(pages.dim() == 4 && (d == 128 || d == 256) && pages.size(2) == 32 && pages.size(3) == 25 * d / 16
@@ -235,8 +234,9 @@ TRTLLM_NAMESPACE_END
 
 TORCH_LIBRARY_FRAGMENT(trtllm, m)
 {
-    m.def("fmha_paged_fp8_k_nvfp4_v(Tensor q, Tensor pages, Tensor table, Tensor lens, Tensor cu_q, "
-          "Tensor cu_kv, Tensor(a!) out, int max_q_len, float qk_scale) -> ()");
+    m.def(
+        "fmha_paged_fp8_k_nvfp4_v(Tensor q, Tensor pages, Tensor table, Tensor lens, Tensor cu_q, "
+        "Tensor cu_kv, Tensor(a!) out, int max_q_len, float qk_scale) -> ()");
     m.def(
         "fmha_paged_context_fp8(Tensor q, Tensor kv_pool, Tensor block_tables, Tensor seq_lens_kv, "
         "Tensor cu_seqlens_q, Tensor cu_seqlens_kv, Tensor(a!) out, Tensor scale_bmm1, Tensor scale_out, "
