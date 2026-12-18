@@ -737,6 +737,9 @@ class DeepgemmCudaW4a8Mxfp4Mxfp8Impl(MoEImplBase):
             self.intermediate_size,
             self.dg_activation,
         )
+        from tensorrt_llm._torch.distributed.communicator import Distributed
+
+        Distributed.record_megamoe_workspace()
         cached = _take_cached_symm_buffer(key, self._ep_pg)
         if cached is None:
             cached = self._dg.get_symm_buffer_for_mega_moe(

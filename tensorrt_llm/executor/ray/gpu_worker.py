@@ -145,12 +145,13 @@ class RayWorkerWrapper:
 
         args = self.worker_kwargs.get("llm_args")
         self.vote_setup = None
-        if (self.world_size > 1 and getattr(args, "backend", None) == "pytorch"
-                and not args.disable_overlap_scheduler):
+        if self.world_size > 1 and getattr(args, "backend", None) == "pytorch":
             from tensorrt_llm._torch.distributed.communicator import Distributed
             from tensorrt_llm.executor.ray.vote_monitor import VoteSetup
 
-            self.vote_setup = VoteSetup(self.store, self.rank)
+            # PP pipelines microbatches even with the overlap scheduler off.
+            if not args.disable_overlap_scheduler or args.pipeline_parallel_size > 1:
+                self.vote_setup = VoteSetup(self.store, self.rank)
             Distributed.vote_setup = self.vote_setup
 
         self.worker = self.worker_cls(device_id=self.local_gpu,

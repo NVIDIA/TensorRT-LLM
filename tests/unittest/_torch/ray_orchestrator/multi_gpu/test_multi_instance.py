@@ -229,6 +229,7 @@ def test_multi_instance(
         for i in range(num_instances):
             llm_args = SimpleNamespace(
                 backend="pytorch",
+                disable_overlap_scheduler=False,
                 env_overrides={},
                 moe_config=None,
                 ray_worker_nsight_options=None,

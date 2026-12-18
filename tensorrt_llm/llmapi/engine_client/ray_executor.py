@@ -37,7 +37,7 @@ except ImportError:
 
 from tensorrt_llm._utils import nvtx_range_debug
 from tensorrt_llm.executor.ray.utils import unwrap_ray_errors
-from tensorrt_llm.executor.ray.vote_monitor import VoteLeases
+from tensorrt_llm.executor.ray.vote_monitor import VOTE_TIMEOUT_S, VoteLeases
 from tensorrt_llm.logger import logger
 
 from ...executor._load_balance_env import uses_collective_shutdown
@@ -99,7 +99,6 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
     _group_failed = False
     _setup_state = "ready"
     _gate = None
-    _startup_timeout_s = 1800.0
 
     def __init__(self,
                  worker_kwargs: Dict,
@@ -114,6 +113,9 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                          is_llm_executor)
 
         self._memory_control_lock = threading.Lock()
+        # Response delivery must not wait for an unrelated RPC send. When
+        # both locks are needed, take the admission lock before publication.
+        self._publish_lock = threading.Lock()
         self._shutdown_lock = threading.RLock()
         self._shutdown_event = threading.Event()
         self._setup_state = "new"
@@ -259,12 +261,12 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             pending.extend((begin, verdict))
         else:
             begin = None
-        deadline = self._setup_deadline
+        deadline = float("inf")
         results = {}
         while pending:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("Ray worker setup timed out")
+                raise TimeoutError("Ray vote transport setup timed out")
             if self._setup_state == "failed":
                 raise RuntimeError("Ray worker setup was cancelled")
             done, pending = ray.wait(pending,
@@ -278,9 +280,9 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 # The worker itself may wedge during native mapping or host
                 # enqueue. Bound that phase separately from loading weights.
                 if verdict in pending:
-                    deadline = min(deadline, time.monotonic() + 300)
+                    deadline = time.monotonic() + VOTE_TIMEOUT_S
             elif ref == verdict:
-                deadline = self._setup_deadline
+                deadline = float("inf")
                 if value:
                     self._start_vote_failure_monitor(self._vote_port)
                 pending.append(self._gate.acknowledge.remote())
@@ -289,7 +291,6 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         return [results[ref] for ref in refs]
 
     def _init_workers(self):
-        self._setup_deadline = time.monotonic() + self._startup_timeout_s
         with self._shutdown_lock:
             if self._setup_state != "starting":
                 raise RuntimeError("Ray worker setup was cancelled")
@@ -640,8 +641,9 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             self._group_failed = True
             if stop is not None:
                 stop.set()
-            self._set_fatal_error(error)
-            pending = list(self._results.values())
+            with self._publish_lock:
+                self._set_fatal_error(error)
+                pending = list(self._results.values())
             workers = list(self.workers or [])
         try:
             for result in pending:
@@ -978,7 +980,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 try:
                     self.rpc_client.submit(request).remote(need_response=False)
                 except Exception:
-                    self._results.pop(request.id, None)
+                    with self._publish_lock:
+                        self._results.pop(request.id, None)
                     raise
 
         return result
@@ -989,13 +992,13 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
     def handle_responses(self, responses):
         # Enqueue and retirement are one publication with respect to both
         # the fatal snapshot and the iterator's final readiness scan.
-        with self._memory_control_lock:
+        with self._publish_lock:
             return super().handle_responses(responses)
 
     def wait_first_completed(self, futures):
         remaining = dict.fromkeys(futures)
         while remaining:
-            with self._memory_control_lock:
+            with self._publish_lock:
                 fatal = self._fatal_error
                 ready = [
                     f for f in remaining

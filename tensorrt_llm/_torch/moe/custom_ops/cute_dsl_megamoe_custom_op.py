@@ -3024,6 +3024,9 @@ if IS_MEGAMOE_OP_AVAILABLE:
             cache_key += (ugpu_weight_layout,)
         if num_experts_per_rank is not None:
             cache_key += (int(num_experts_per_rank),)
+        from tensorrt_llm._torch.distributed.communicator import Distributed
+
+        Distributed.record_megamoe_workspace()
         cached = _MEGAMOE_SYMM_PROVIDER_CACHE.get(cache_key)
         if cached is not None:
             _register_megamoe_symm_buffer(cached._buf)

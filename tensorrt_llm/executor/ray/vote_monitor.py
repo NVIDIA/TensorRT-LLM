@@ -25,24 +25,30 @@ class VoteSetup:
         self.store = store
         self.rank = rank
         self.requested = os.getenv(VOTE_ENV) == "1"
+        self.megamoe_workspace = False
         self.gate = None
         self.comm = None
+        self.thread = None
         self.stop = threading.Event()
         self.failure = None
         self.counter = 0
         self.timeout = VOTE_TIMEOUT_S
 
-    def configure(self, comm, megamoe):
+    def configure(self, comm, megamoe, *, overlap=True):
         from tensorrt_llm._torch.distributed.communicator import Distributed
 
         if comm.world_size <= 1:
             return
+        persistent = overlap and (megamoe or self.megamoe_workspace)
+        modes = comm._world_gather((persistent, self.requested))
+
+        # Every rank has finished loading. Only time the transport setup.
         if self.gate is not None:
             import ray
 
             ray.get(self.gate.begin.remote(), timeout=30)
-        modes = comm._world_gather((megamoe, self.requested))
-        affected = any(persistent for persistent, _ in modes)
+
+        affected = any(active for active, _ in modes)
         requests = {requested for _, requested in modes}
         if not affected:
             # A resolved fallback keeps the original transport policy.
@@ -59,6 +65,9 @@ class VoteSetup:
                     f"{VOTE_ENV}=1 requires SM-free votes with overlapping MegaMoE "
                     f"({comm.sm_free_object_collectives_status}). Unset it to use Gloo."
                 )
+            # c10d can hold its client's operation lock while waiting for a
+            # peer. Renew leases independently, including on the store host.
+            self.store = self.store.clone()
             self.comm = comm
         else:
             logger.info("Using Gloo for Ray MegaMoE overlap votes")

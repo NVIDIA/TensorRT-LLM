@@ -133,10 +133,10 @@ def _driver(workers):
     driver.master_address = ray.util.get_node_ip_address()
     driver.workers = list(workers)
     driver._memory_control_lock = threading.Lock()
+    driver._publish_lock = threading.Lock()
     driver._shutdown_lock = threading.RLock()
     driver._shutdown_event = threading.Event()
     driver._setup_state = "workers"
-    driver._setup_deadline = time.monotonic() + 180
     driver._owns_pg = False
     driver.has_start_local_cluser = False
     driver._memory_control_failed = False
@@ -191,7 +191,6 @@ def test_native_rendezvous_failure_stops_all_ray_workers(setup_ray_cluster, asyn
     driver = _driver(workers)
     client = driver.rpc_client
     try:
-        driver._setup_deadline = time.monotonic() + 45
         with pytest.raises(SymmetricMemoryRendezvousError, match="injected import failure"):
             if asynchronous:
                 asyncio.run(asyncio.wait_for(driver.setup_engine_remote_async(), timeout=60))
@@ -299,7 +298,8 @@ def test_fatal_snapshot_cannot_hide_queued_success(monkeypatch):
     publish = threading.Thread(target=driver.handle_responses, args=([reply],))
     publish.start()
     assert sent.wait(5)
-    assert driver._memory_control_lock.locked()
+    assert driver._publish_lock.locked()
+    assert not driver._memory_control_lock.locked()
     cause = RuntimeError("injected stall")
     failure = threading.Thread(target=driver._fail_worker_group, args=(cause,))
     failure.start()
@@ -339,6 +339,38 @@ def test_off_never_arms_a_live_monitor(asynchronous, monkeypatch):
     assert driver._vote_monitor_stop is None
     driver._fail_memory_group()
     assert driver._memory_control_failed
+
+
+@pytest.mark.gpu2
+def test_only_vote_setup_has_a_deadline(monkeypatch):
+    from tensorrt_llm.llmapi.engine_client import ray_executor
+
+    driver = _driver([])
+    gate = driver._gate = Mock()
+    begin = gate.wait_for_begin.remote.return_value
+    verdict = gate.verdict.remote.return_value
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(ray_executor, "time", SimpleNamespace(monotonic=clock))
+    monkeypatch.setattr(ray, "get", lambda ref: False)
+
+    # Empty polls simulate an hour of loading and another hour of warmup.
+    worker = object()
+    events = iter([None, begin, verdict, gate.acknowledge.remote.return_value, None, worker])
+
+    def wait(refs, **kwargs):
+        ready = next(events)
+        if ready is None:
+            clock.return_value += 3600
+            return [], refs
+        assert ready in refs
+        return [ready], [ref for ref in refs if ref != ready]
+
+    monkeypatch.setattr(ray, "wait", wait)
+    assert driver._wait_setup([worker], verdict) == [False]
+
+    events = iter([begin, None])
+    with pytest.raises(TimeoutError, match="vote transport setup"):
+        driver._wait_setup([], verdict)
 
 
 @pytest.mark.gpu2

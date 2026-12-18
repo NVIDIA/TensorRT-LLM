@@ -3,6 +3,8 @@
 """Ray overlap votes use Gloo unless every affected rank explicitly opts in."""
 
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -77,6 +79,68 @@ def test_actual_target_and_draft_override_requested_family(monkeypatch):
     comm.use_sm_free_object_collectives.assert_not_called()
     model.draft = leaf("mega_moe", "nvfp4")
     assert _uses_megamoe(model)
+
+
+@pytest.mark.parametrize("overlap", [False, True])
+def test_unregistered_megamoe_workspace_is_scoped_to_overlapping_engine(monkeypatch, overlap):
+    monkeypatch.setenv(monitor.VOTE_ENV, "1")
+    setup = monitor.VoteSetup(None, 0)
+    monkeypatch.setattr(Distributed, "vote_setup", setup)
+    # Modeling V2 builds providers directly, without a registry leaf.
+    Distributed.record_megamoe_workspace()
+    comm = Mock(world_size=2, sm_free_object_collectives_status="probe declined")
+    comm._world_gather.side_effect = lambda value: [value, value]
+    comm.use_sm_free_object_collectives.return_value = False
+    if overlap:
+        with pytest.raises(ValueError, match="probe declined"):
+            setup.configure(comm, False, overlap=overlap)
+        comm._init_cuda_object_groups.assert_called_once_with(sm_free=True)
+    else:
+        setup.configure(comm, True, overlap=overlap)
+        comm._init_cuda_object_groups.assert_called_once_with()
+        comm.use_sm_free_object_collectives.assert_not_called()
+
+    # An earlier engine's cached provider alone must not select MegaMoE.
+    next_setup = monitor.VoteSetup(None, 0)
+    monkeypatch.setattr(Distributed, "vote_setup", next_setup)
+    comm.reset_mock()
+    next_setup.configure(comm, False)
+    comm._init_cuda_object_groups.assert_called_once_with()
+
+
+def test_watchdog_renews_while_process_group_waits_for_peer(monkeypatch):
+    import torch.distributed as dist
+
+    monkeypatch.setenv(monitor.VOTE_ENV, "1")
+    store = dist.TCPStore("127.0.0.1", 0, 1, True, timeout=timedelta(seconds=30))
+    observer = store.clone()
+    setup = monitor.VoteSetup(store, 0)
+    comm = Mock(world_size=2)
+    comm._world_gather.side_effect = lambda value: [value, value]
+    comm.sm_free_vote_failure.return_value = None
+    entered = threading.Event()
+
+    def wait_for_peer():
+        group = dist.PrefixStore("default_pg", store)
+        entered.set()
+        return group.get("peer")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(wait_for_peer)
+        try:
+            assert entered.wait(5)
+            setup.configure(comm, True)
+            key = monitor.heartbeat_key(0)
+            observer.wait([key], timedelta(seconds=5))
+            assert int(observer.get(key)) > 0
+            assert not pending.done()
+        finally:
+            setup.stop.set()
+            dist.PrefixStore("default_pg", observer).set("peer", "ready")
+            if setup.thread is not None:
+                setup.thread.join(timeout=5)
+        assert pending.result(timeout=5) == b"ready"
+        assert not setup.thread.is_alive()
 
 
 def _check_min(rank, rendezvous):

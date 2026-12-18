@@ -209,6 +209,7 @@ def test_ray_process_failure_requires_group_restart(
     executor._fatal_error = None
     executor._results = {}
     executor._memory_control_lock = threading.Lock()
+    executor._publish_lock = threading.Lock()
     executor._memory_control_failed = False
     executor._memory_operation_active = None
     executor._memory_parked_tags = set()
@@ -295,6 +296,7 @@ def test_ray_process_long_control_allows_status_polling(
     executor._fatal_error = None
     executor._results = {}
     executor._memory_control_lock = threading.Lock()
+    executor._publish_lock = threading.Lock()
     executor._memory_control_failed = False
     executor._memory_operation_active = None
     executor._memory_parked_tags = set()

@@ -253,6 +253,16 @@ class Distributed(ABC):
     vote_setup = None
     vote_batch_fill = False
 
+    @staticmethod
+    def record_megamoe_workspace() -> None:
+        """Include launchers outside the MoE registry (e.g. Modeling V2).
+
+        Record use in this worker's setup, including cache hits. A non-empty
+        process-wide workspace cache can belong to an earlier engine.
+        """
+        if Distributed.vote_setup is not None:
+            Distributed.vote_setup.megamoe_workspace = True
+
     @property
     def sm_free_votes_active(self):
         return False

@@ -1389,8 +1389,11 @@ def _create_py_executor(
     # cached communicator before KV sizing or an overlapping forward.
     if Distributed.vote_setup is not None:
         dist.vote_batch_fill = bool(llm_args.batch_wait_timeout_ms)
+        # Speculative decoding may have disabled overlap after worker setup.
+        overlap = mapping.has_pp() or not llm_args.disable_overlap_scheduler
         Distributed.vote_setup.configure(dist,
-                                         _uses_megamoe(model_engine.model))
+                                         _uses_megamoe(model_engine.model),
+                                         overlap=overlap)
 
     # Model loading can disable reuse after runtime features were created.
     model_engine.attn_runtime_features.cache_reuse = (
