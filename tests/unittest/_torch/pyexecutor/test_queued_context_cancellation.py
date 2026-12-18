@@ -9,6 +9,7 @@ qualify in-flight transfer cancellation or GPU/NIXL retirement.
 
 import datetime
 import threading
+from collections import deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
@@ -46,8 +47,15 @@ from tensorrt_llm._torch.pyexecutor.scheduler import (
     WaitingQueue,
 )
 from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
+from tensorrt_llm._torch.pyexecutor.scheduler.gen_admission_queue import (
+    GenAdmissionConfig,
+    GenAdmissionWaitingQueue,
+)
 from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
-from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import PriorityWaitingQueue
+from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import (
+    AgingPriorityWaitingQueue,
+    PriorityWaitingQueue,
+)
 from tensorrt_llm.bindings.executor import (
     FinishReason,
     OutputConfig,
@@ -233,6 +241,33 @@ def _pp_completed_batch(engine: PyExecutor, request: LlmRequest) -> BatchStatePP
 
     engine._handle_responses = finish_request
     return BatchStatePP(scheduled_requests=batch, sample_state=None)
+
+
+def _aging_queue() -> AgingPriorityWaitingQueue:
+    queue = AgingPriorityWaitingQueue(max_wait_s=60.0)
+    queue.set_now(0.0)
+    return queue
+
+
+def _record_container_walks(owner: object, walks: list[str]) -> None:
+    """Replace ``owner``'s containers with copies that record each walk."""
+    for name, value in list(vars(owner).items()):
+        kind = type(value)
+        if kind not in (list, set, dict, deque):
+            continue
+        walk_methods = ("__iter__", "keys", "values", "items") if kind is dict else ("__iter__",)
+
+        def recorder(method: Callable, name: str = name) -> Callable:
+            def walk(self: object, *args: object) -> object:
+                walks.append(name)
+                return method(self, *args)
+
+            return walk
+
+        counted = type(
+            f"Walked{kind.__name__}", (kind,), {m: recorder(getattr(kind, m)) for m in walk_methods}
+        )
+        setattr(owner, name, counted(value))
 
 
 def _assert_no_resource_cleanup(executor: PyExecutor) -> None:
@@ -2186,16 +2221,57 @@ def test_cancel_uses_request_id_when_client_id_is_absent(executor: PyExecutor) -
     assert response.client_id == response.request_id == 7
 
 
-def test_activation_winner_stays_on_existing_cancel_path(executor: PyExecutor) -> None:
-    entry = RequestQueueItem(1, _request())
-    executor.waiting_queue.add_request(entry)
-    activated = executor.waiting_queue.pop_request()
+@pytest.mark.parametrize(
+    "make_queue",
+    [
+        FCFSWaitingQueue,
+        PriorityWaitingQueue,
+        _aging_queue,
+        lambda: GenAdmissionWaitingQueue(GenAdmissionConfig(ttft_percentile=100.0)),
+    ],
+    ids=["fcfs", "priority", "aging", "gen-admission"],
+)
+def test_activation_winner_stays_on_existing_cancel_path(
+    executor: PyExecutor,
+    make_queue: Callable[[], WaitingQueue],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An active cancel held across fetches (a deferred connector load) walks no queue,
+    and a queued request cancelled meanwhile is still answered."""
+    queue = executor.waiting_queue = make_queue()
+    queue.add_request(RequestQueueItem(1, _request()))
+    activated = queue.pop_request()
     active = executor_request_to_llm_request(
         activated.id, activated.request, child_req_ids=[], exclude_last_generation_logits=False
     )
     executor.active_requests = [active]
+    queue.add_requests(
+        [RequestQueueItem(i, _request(priority=(i - 10) / 10)) for i in range(10, 14)]
+    )
+    backlog = [item.id for item in queue]
     executor.canceled_req_ids = [1]
-    executor._cancel_queued_requests(executor.waiting_queue)
+    walks = []
+    queue_iter = type(queue).__iter__
+    monkeypatch.setattr(type(queue), "__iter__", lambda q: walks.append("queue") or queue_iter(q))
+    _record_container_walks(queue, walks)
+    _record_container_walks(queue.queued_load, walks)
+    state = dict(vars(queue))
+    for _ in range(2):
+        executor._cancel_queued_requests(queue)
+        queue.remove_by_ids({1})
+    # Neither the queue, its backing containers nor its id index was walked,
+    # and no removal rebuilt them.
+    assert walks == []
+    assert all(vars(queue)[name] is value for name, value in state.items())
+
+    queue.add_request(RequestQueueItem(20, _request()))
+    executor.canceled_req_ids.append(20)
+    executor._cancel_queued_requests(queue)
+
+    (response,) = _results(executor, 20)
+    assert response.result.finish_reasons == [FinishReason.CANCELLED]
+    monkeypatch.undo()
+    assert [item.id for item in queue] == backlog
     assert executor.active_requests == [active]
     assert not active.is_finished
     assert executor.canceled_req_ids == [1]
