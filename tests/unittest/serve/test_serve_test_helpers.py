@@ -625,7 +625,7 @@ def test_raise_on_call_returns_400_and_records_the_call(
         ((level, msg),) = logged
         assert level == "error" and msg.startswith("Traceback") and 'File "' in msg
         assert msg.rstrip().endswith(f"{error_type.__name__}: {message}")
-    assert not any("TRTLLM_SH1" in msg for _, msg in logged)
+    assert not any("TRTLLM_SH1" in msg for msg in [msg for _, msg in logged] + debugged)
     call = server.generator.generate_calls[0]
     assert call.result is None  # recorded before the scripted exception fired
     if config.role is not ServerRole.MM_ENCODER:  # the encoder samples nothing
