@@ -2129,6 +2129,11 @@ def getKernelCacheLaunch(String stageName, String clusterName)
     ]
     // L0_MergeRequest.groovy sets the post-merge build number in post-merge jobs only.
     def postMergeBuildNumber = globalVars[POST_MERGE_BUILD_NUMBER]?.toString()
+    // DO NOT MERGE: to test the store before this pull request merges, its pre-merge jobs add their
+    // kernels too, under their own build number. Revert this before the merge.
+    if (!(postMergeBuildNumber ==~ /\d+/) && env.BUILD_NUMBER?.toString() ==~ /\d+/) {
+        postMergeBuildNumber = env.BUILD_NUMBER.toString()
+    }
     if (!(postMergeBuildNumber ==~ /\d+/)) {
         return [
             mount: "${hostDir}:${KERNEL_CACHE_STORE_MOUNT}:ro",
