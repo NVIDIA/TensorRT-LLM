@@ -14,10 +14,12 @@ import triton.language as tl
 # surface; its row-count PDL policy is reached as Python. The split-K buckets are this
 # entry's own: an NVFP4 tile needs 16 tokens where the bf16 one takes 64.
 from tensorrt_llm._torch.attention.backends.sparse.qsa.kernels import _qsa_pdl_enabled
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper, true_fp32_matmul
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 from ...kernels.attention._nvfp4_kv import _load_halves
+from ...kernels.attention._nvfp4_kv import _nvfp4_halves as _nvfp4_halves
 
 #: Base-2 online softmax: scores are scaled by log2(e) once.
 _LOG2_E = tl.constexpr(1.4426950408889634)
@@ -943,7 +945,7 @@ class QsaPagedSparseGqaNvfp4(OpWrapper):
     K/V to the pool, and q's projection, norm, RoPE and output gate are not.
     """
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103, Arch.SM_107})
+    ARCHS = SERVED_ARCHS
 
     CELLS: tuple[Cell, ...] = (
         Cell(

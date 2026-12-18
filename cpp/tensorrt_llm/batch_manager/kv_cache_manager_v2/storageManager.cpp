@@ -1142,12 +1142,6 @@ void logHostDropError(char const* where, int64_t count, char const* what)
     }
 }
 
-int64_t steadyNowNs()
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
-
 //! `page` as a committed page, or null.
 CommittedPage const* asCommitted(Page const& page) noexcept
 {
@@ -1160,53 +1154,12 @@ std::string blockKey(CommittedPage const& page)
     return std::string(reinterpret_cast<char const*>(key.data()), key.size());
 }
 
-bool sameLosslessConfig(HostDropLosslessConfig const& a, HostDropLosslessConfig const& b) noexcept
-{
-    return a.enabled == b.enabled && a.maxWaitS == b.maxWaitS && a.minChunk == b.minChunk;
-}
-
 } // namespace
 
-void StorageManager::_handOffDroppedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level)
+void StorageManager::_handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level)
 {
-    try
-    {
-        std::vector<HostDropRecord> records;
-        records.reserve(pages.size());
-        for (auto const& page : pages)
-        {
-            auto const* committed = asCommitted(*page);
-            if (committed == nullptr || committed->block == nullptr || !page->hasValidSlot())
-            {
-                continue;
-            }
-            // The copy that brought the page here may still be in flight.
-            page->readyEvent.synchronize();
-            PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
-            auto const memAddress = std::get<MemAddress>(slotAddress(level, pgIdx, page->slotId(), PoolIndex{0}));
-            records.push_back(HostDropRecord{.key = blockKey(*committed),
-                .lifeCycle = static_cast<int32_t>(page->lifeCycle.value()),
-                .numTokens = static_cast<int32_t>(committed->numTokensInBlock),
-                .address = static_cast<uint64_t>(memAddress),
-                .bytes = static_cast<uint64_t>(slotSize(level, pgIdx).at(PoolIndex{0}))});
-        }
-        if (!records.empty())
-        {
-            mHostDropHook(records);
-            mHostDropStats.handed += static_cast<int64_t>(records.size());
-        }
-    }
-    catch (std::exception const& error)
-    {
-        // A failed hand-off only costs a later pool miss; eviction must go on.
-        logHostDropError("eviction", ++mHostDropStats.errors, error.what());
-    }
-}
-
-void StorageManager::_handOffEvictedPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait)
-{
-    _handOffPages(pages, level, mayWait);
-    if (!hostDropAsync() && !mHostDropHook)
+    _handOffPages(pages, level);
+    if (!hostDropAsync())
     {
         return;
     }
@@ -1227,34 +1180,27 @@ void StorageManager::_handOffEvictedPages(std::vector<SharedPtr<Page>> const& pa
     }
     for (auto const& [prunedLevel, pruned] : prunedByLevel)
     {
-        _handOffPages(pruned, prunedLevel, mayWait);
+        _handOffPages(pruned, prunedLevel);
     }
 }
 
-void StorageManager::_handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level, bool mayWait)
+void StorageManager::_handOffPages(std::vector<SharedPtr<Page>> const& pages, CacheLevel level)
 {
-    if (cacheTier(level) == CacheTier::HOST_MEM)
+    if (cacheTier(level) == CacheTier::HOST_MEM && hostDropAsync())
     {
-        if (hostDropAsync())
+        try
         {
-            try
+            std::vector<Page*> rawPages;
+            rawPages.reserve(pages.size());
+            for (auto const& page : pages)
             {
-                std::vector<Page*> rawPages;
-                rawPages.reserve(pages.size());
-                for (auto const& page : pages)
-                {
-                    rawPages.push_back(page.get());
-                }
-                _queueHostDrops(rawPages, level, mayWait);
+                rawPages.push_back(page.get());
             }
-            catch (std::exception const& error)
-            {
-                logHostDropError("eviction", ++mHostDropStats.errors, error.what());
-            }
+            _queueHostDrops(rawPages, level);
         }
-        else if (mHostDropHook)
+        catch (std::exception const& error)
         {
-            _handOffDroppedPages(pages, level);
+            logHostDropError("eviction", ++mHostDropStats.errors, error.what());
         }
     }
     for (auto const& page : pages)
@@ -1304,19 +1250,13 @@ std::vector<SharedPtr<Page>> StorageManager::_pagesPrunedWith(std::vector<Shared
     return pruned;
 }
 
-HostDropRingInfo StorageManager::setUpHostDropRing(
-    size_t ringBytes, bool preferKernel, HostDropLosslessConfig const& lossless)
+HostDropRingInfo StorageManager::setUpHostDropRing(size_t ringBytes)
 {
-    TLLM_CHECK_WITH_INFO(
-        std::isfinite(lossless.maxWaitS) && lossless.maxWaitS > 0 && lossless.maxWaitS <= kHostDropMaxWaitS,
-        "setUpHostDropRing: lossless maxWaitS must be finite and in (0, %g] s, got %g", kHostDropMaxWaitS,
-        lossless.maxWaitS);
     std::lock_guard<std::mutex> lock(mHostDropMutex);
     if (mHostDropRing)
     {
-        TLLM_CHECK_WITH_INFO(ringBytes == mHostDropRequest.ringBytes && preferKernel == mHostDropRequest.preferKernel
-                && sameLosslessConfig(lossless, mHostDropRequest.config),
-            "setUpHostDropRing: the ring is already set up with other arguments");
+        TLLM_CHECK_WITH_INFO(ringBytes == mHostDropRingBytes,
+            "setUpHostDropRing: the ring is already set up with %zu bytes, not %zu", mHostDropRingBytes, ringBytes);
     }
     else
     {
@@ -1341,8 +1281,7 @@ HostDropRingInfo StorageManager::setUpHostDropRing(
         cuCheck(cuCtxGetCurrent(&context));
         auto stream = std::make_unique<CachedCudaStream>();
         auto copier = std::make_unique<BatchedPageCopier>();
-        bool const kernel
-            = preferKernel && copier->kernelEnabled() && copier->pageIndexLocation() == PageIndexLocation::kDevice;
+        bool const kernel = copier->kernelEnabled() && copier->pageIndexLocation() == PageIndexLocation::kDevice;
         auto pairs
             = kernel ? allocateDeviceMemory<PageIndexPair>(kHostDropMaxPairsPerLaunch) : CudaUniqPtr<PageIndexPair>{};
         // The ring first: it is the allocation a request too large fails, and the slot tables scale with it.
@@ -1365,18 +1304,11 @@ HostDropRingInfo StorageManager::setUpHostDropRing(
         mHostDropSlotBytes = slotBytes;
         mHostDropFree = std::move(freeSlots);
         mHostDropSlotState = std::move(slotState);
-        mHostDropRequest
-            = HostDropRingRequest{.ringBytes = ringBytes, .preferKernel = preferKernel, .config = lossless};
-        mHostDropLossless = lossless.enabled;
-        mHostDropMaxWaitNs
-            = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::duration<double>(lossless.maxWaitS))
-                  .count();
-        mHostDropMinChunk = std::clamp<size_t>(lossless.minChunk, 1, std::max<size_t>(1, numSlots / 2));
-        mHostDropWaitSpans.clear();
+        mHostDropRingBytes = ringBytes;
         mHostDropClosing = false;
         mHostDropAsync.store(true, std::memory_order_release);
-        TLLM_LOG_INFO("KV cache host-drop ring: %zu slots x %zu B, copy=%s, lossless=%s", numSlots, slotBytes,
-            mHostDropKernel ? "kernel" : "hostfn", mHostDropLossless ? "on" : "off");
+        TLLM_LOG_INFO("KV cache host-drop ring: %zu slots x %zu B, copy=%s", numSlots, slotBytes,
+            mHostDropKernel ? "kernel" : "hostfn");
     }
     return HostDropRingInfo{.address = static_cast<uint64_t>(mHostDropRing->address()),
         .slotBytes = static_cast<uint64_t>(mHostDropSlotBytes),
@@ -1509,8 +1441,6 @@ void StorageManager::_releaseHostDropResources()
         mHostDropStats.handed -= undrained;
         mHostDropStats.ringFull += undrained;
     }
-    // A lossless hand-off waiting for slots sees the ring going away and stops staging.
-    mHostDropSlotsFreed.notify_all();
     // The consumer that releases slots may be a Python thread.
     OptionalGilRelease const gilRelease;
     std::unique_lock<std::mutex> lock(mHostDropMutex);
@@ -1551,51 +1481,10 @@ void StorageManager::_leakHostDropResources() noexcept
     static_cast<void>(mHostDropCopier.release());
 }
 
-int64_t StorageManager::_hostDropWaitBudgetNs(int64_t atNs)
-{
-    int64_t const intervalStart = atNs - 2 * mHostDropMaxWaitNs;
-    while (!mHostDropWaitSpans.empty() && mHostDropWaitSpans.front().second <= intervalStart)
-    {
-        mHostDropWaitSpans.pop_front();
-    }
-    int64_t used = 0;
-    for (auto const& [start, end] : mHostDropWaitSpans)
-    {
-        used += end - std::max(start, intervalStart);
-    }
-    return std::max<int64_t>(0, mHostDropMaxWaitNs - used);
-}
-
-void StorageManager::_waitForHostDropSlots(std::unique_lock<std::mutex>& lock, size_t want)
-{
-    // Every wait is charged to one budget over a sliding interval of 2 x maxWait. A wait may take only what is left
-    // of it at its start; the interval ending with this wait then holds this wait and earlier waits that fell inside
-    // the interval ending at its start, so no interval of 2 x maxWait ever holds more than maxWait of waiting.
-    int64_t const start = steadyNowNs();
-    int64_t const budget = _hostDropWaitBudgetNs(start);
-    if (budget <= 0)
-    {
-        return;
-    }
-    mHostDropStats.waits += 1;
-    bool const ready = mHostDropSlotsFreed.wait_for(lock, std::chrono::nanoseconds(budget),
-        [&] { return mHostDropFree.size() >= want || !mHostDropAsync.load(std::memory_order_acquire); });
-    int64_t const end = steadyNowNs();
-    mHostDropWaitSpans.emplace_back(start, end);
-    mHostDropStats.waitNs += end - start;
-    if (!ready)
-    {
-        mHostDropStats.timeouts += 1;
-    }
-}
-
-void StorageManager::_queueHostDrops(std::vector<Page*> const& pages, CacheLevel level, bool mayWait)
+void StorageManager::_queueHostDrops(std::vector<Page*> const& pages, CacheLevel level)
 {
     // The slots are released right after this returns. Each copy is queued behind its page's ready event, which then
     // becomes the copy's completion, so the slot's next owner waits for it in-stream and nothing is awaited here.
-    //
-    // With a lossless ring, the pages are staged in chunks queued as separate batches, so the consumer can release a
-    // chunk's slots while the call waits for the next; _waitForHostDropSlots bounds the wait.
     struct Item
     {
         Page* page;
@@ -1726,110 +1615,34 @@ void StorageManager::_queueHostDrops(std::vector<Page*> const& pages, CacheLevel
     {
         items.reserve(pages.size());
         int64_t ringFull = 0;
-        if (!mHostDropLossless || !mayWait)
         {
+            std::lock_guard<std::mutex> lock(mHostDropMutex);
+            for (auto* page : pages)
             {
-                std::lock_guard<std::mutex> lock(mHostDropMutex);
-                for (auto* page : pages)
+                auto const* committed = asCommitted(*page);
+                if (committed == nullptr || committed->block == nullptr || !page->hasValidSlot())
                 {
-                    auto const* committed = asCommitted(*page);
-                    if (committed == nullptr || committed->block == nullptr || !page->hasValidSlot())
-                    {
-                        continue;
-                    }
-                    PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
-                    size_t const bytes = slotSize(level, pgIdx).at(PoolIndex{0});
-                    if (bytes > mHostDropSlotBytes || mHostDropFree.empty())
-                    {
-                        ++ringFull;
-                        continue;
-                    }
-                    items.push_back(
-                        Item{.page = page, .committed = committed, .pgIdx = pgIdx, .bytes = bytes, .slot = takeSlot()});
+                    continue;
                 }
-            }
-            mHostDropStats.ringFull += ringFull;
-            stageItems();
-            return;
-        }
-
-        struct Pending
-        {
-            Page* page;
-            CommittedPage const* committed;
-            PoolGroupIndex pgIdx;
-            size_t bytes;
-        };
-
-        std::vector<Pending> todo;
-        todo.reserve(pages.size());
-        for (auto* page : pages)
-        {
-            auto const* committed = asCommitted(*page);
-            if (committed == nullptr || committed->block == nullptr || !page->hasValidSlot())
-            {
-                continue;
-            }
-            PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
-            size_t const bytes = slotSize(level, pgIdx).at(PoolIndex{0});
-            if (bytes > mHostDropSlotBytes)
-            {
-                ++ringFull; // no ring slot can ever hold it
-                continue;
-            }
-            todo.push_back(Pending{.page = page, .committed = committed, .pgIdx = pgIdx, .bytes = bytes});
-        }
-        size_t next = 0;
-        while (next < todo.size())
-        {
-            size_t const left = todo.size() - next;
-            size_t const want = std::min(left, mHostDropMinChunk);
-            bool mustWait = false;
-            {
-                std::lock_guard<std::mutex> lock(mHostDropMutex);
-                mustWait = mHostDropAsync.load(std::memory_order_acquire) && mHostDropFree.size() < want
-                    && _hostDropWaitBudgetNs(steadyNowNs()) > 0;
-            }
-            if (mustWait)
-            {
-                // Declared after the GIL release, so the lock is dropped before the GIL is taken back.
-                OptionalGilRelease const gilRelease;
-                std::unique_lock<std::mutex> lock(mHostDropMutex);
-                _waitForHostDropSlots(lock, want);
-            }
-            {
-                // Free slots are taken even while paused, never once the ring is going away.
-                std::lock_guard<std::mutex> lock(mHostDropMutex);
-                if (mHostDropAsync.load(std::memory_order_acquire))
+                PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page->lifeCycle);
+                size_t const bytes = slotSize(level, pgIdx).at(PoolIndex{0});
+                if (bytes > mHostDropSlotBytes || mHostDropFree.empty())
                 {
-                    size_t const n = std::min(left, mHostDropFree.size());
-                    for (size_t j = 0; j < n; ++j)
-                    {
-                        auto const& p = todo[next + j];
-                        items.push_back(Item{.page = p.page,
-                            .committed = p.committed,
-                            .pgIdx = p.pgIdx,
-                            .bytes = p.bytes,
-                            .slot = takeSlot()});
-                    }
+                    ++ringFull;
+                    continue;
                 }
+                items.push_back(
+                    Item{.page = page, .committed = committed, .pgIdx = pgIdx, .bytes = bytes, .slot = takeSlot()});
             }
-            if (items.empty())
-            {
-                // The waiting budget is spent, or the ring is going away: drop the rest without a hand-off.
-                ringFull += static_cast<int64_t>(left);
-                break;
-            }
-            next += items.size();
-            stageItems();
         }
         mHostDropStats.ringFull += ringFull;
+        stageItems();
     }
     catch (std::exception const& error)
     {
         // Never give a slot to its next owner while a copy may still write it: finish the stream first, then give back
-        // the slots of the chunk that was not queued (queued chunks belong to the consumer). If the stream cannot be
-        // shown idle, those slots stay out of circulation (staged, with no batch to drain them) until teardown.
+        // the slots of the batch that was not queued. If the stream cannot be shown idle, those slots stay out of
+        // circulation (staged, with no batch to drain them) until teardown.
         CUresult const idle
             = launched && mHostDropStream ? cuStreamSynchronize(mHostDropStream->handle()) : CUDA_SUCCESS;
         if (idle == CUDA_SUCCESS)
@@ -1864,24 +1677,8 @@ void StorageManager::handOffDestroyedPage(Page& page)
         }
         if (hostDropAsync())
         {
-            // The destructor may run on any thread, so it never waits for ring slots.
-            _queueHostDrops({&page}, level, /*mayWait=*/false);
-            return;
+            _queueHostDrops({&page}, level);
         }
-        if (!mHostDropHook)
-        {
-            return;
-        }
-        page.readyEvent.synchronize();
-        PoolGroupIndex const pgIdx = getPoolGroupIndex(level, page.lifeCycle);
-        auto const memAddress = std::get<MemAddress>(slotAddress(level, pgIdx, page.slotId(), PoolIndex{0}));
-        std::vector<HostDropRecord> records{HostDropRecord{.key = blockKey(*committed),
-            .lifeCycle = static_cast<int32_t>(page.lifeCycle.value()),
-            .numTokens = static_cast<int32_t>(committed->numTokensInBlock),
-            .address = static_cast<uint64_t>(memAddress),
-            .bytes = static_cast<uint64_t>(slotSize(level, pgIdx).at(PoolIndex{0}))}};
-        mHostDropHook(records);
-        mHostDropStats.handed += 1;
     }
     catch (std::exception const& error)
     {
@@ -2914,12 +2711,12 @@ void StorageManager::forceEvict(CacheLevel level, TypedVec<PoolGroupIndex, SlotC
             }
         }
         // Forced eviction (resize, defragmentation) hands its host drops off like the capacity eviction that follows
-        // it in shrinkPoolGroup, but never waits for ring slots: a full ring drops them and counts them in ringFull.
+        // it in shrinkPoolGroup.
         for (auto const& pages : evicted)
         {
             if (level != kHotLevel && !pages.empty())
             {
-                _handOffEvictedPages(pages, level, /*mayWait=*/false);
+                _handOffEvictedPages(pages, level);
             }
         }
         if (dropRecorder)
@@ -3267,7 +3064,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
         }
         if (!dropped.empty())
         {
-            _handOffEvictedPages(dropped, lvlId, /*mayWait=*/true);
+            _handOffEvictedPages(dropped, lvlId);
         }
     }
 
@@ -3318,7 +3115,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                 held.clear();
                 auto& rejected = fallenPages.at(lifeCycle);
                 // Host pages the level below could not take are destroyed with `rejected`. Hand them off here, in the
-                // eviction, so a lossless ring waits for slots for them too.
+                // eviction, with the rest.
                 std::map<CacheLevel, std::vector<SharedPtr<Page>>> rejectedHostPages;
                 for (auto const& page : rejected)
                 {
@@ -3329,7 +3126,7 @@ void StorageManager::_prepareFreeSlots(TypedVec<CacheLevel, TypedVec<PoolGroupIn
                 }
                 for (auto const& [fromLevel, pages] : rejectedHostPages)
                 {
-                    _handOffEvictedPages(pages, fromLevel, /*mayWait=*/true);
+                    _handOffEvictedPages(pages, fromLevel);
                 }
                 if (dropRecorder && !rejected.empty() && !isLastLevel(lvlId))
                 {

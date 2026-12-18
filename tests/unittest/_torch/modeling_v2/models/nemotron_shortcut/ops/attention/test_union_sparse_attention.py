@@ -197,8 +197,8 @@ def test_union_sparse_attention_certified_cells(cell, certifying):  # noqa: F811
         natural_kv = decode_kv_nvfp4(
             k, v, ks, vs, table, requests, kv_len, bases, int(kv_len.sum()), max(kv_lengths), True
         )
-        with pytest.raises(TypeError, match="SplitHalfKv"):
-            union_sparse_attention_nvfp4(
+        with pytest.raises(AssertionError, match="SplitHalfKv"):
+            union_sparse_attention_nvfp4.is_valid(
                 *args, tile_h, causal=False, dense_kv=(natural_kv[0], natural_kv[1], tile_bases)
             )
 
@@ -543,4 +543,30 @@ def test_is_valid_checks_nvfp4_strides_and_page_width() -> None:
             D**-0.5,
             4,
             causal=True,
+        )
+
+    # Direct __call__ without certifying wrapper must reject raw (k, v, base) dense_kv with TypeError.
+    bases = torch.zeros((1,), dtype=torch.int32, device=DEV)
+    natural_kv = decode_kv_nvfp4(k2, v2, ks2, vs2, table2, request, row_len, bases, 8, 8, True)
+    with pytest.raises(TypeError, match="SplitHalfKv"):
+        union_sparse_attention_nvfp4(
+            q,
+            k2,
+            v2,
+            ks2,
+            vs2,
+            scales2,
+            table2,
+            row0,
+            size,
+            request,
+            row_len,
+            None,
+            None,
+            None,
+            TPB,
+            D**-0.5,
+            4,
+            causal=True,
+            dense_kv=(natural_kv[0], natural_kv[1], bases),
         )
