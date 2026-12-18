@@ -6,7 +6,9 @@ from weakref import ref
 
 import pytest
 import torch
-from transformers import LlamaConfig, Qwen3Config, Qwen3MoeConfig
+from transformers import LlamaConfig
+from transformers.models.qwen3.configuration_qwen3 import Qwen3Config
+from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 
 from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm._torch.attention.attention import Attention
@@ -62,14 +64,16 @@ def _recipe_args(**cache_options) -> SimpleNamespace:
 
 
 def test_recipe_rejects_active_sliding_window():
+    pretrained = LlamaConfig()
+    pretrained.update({"sliding_window": 4096})
     config = ModelConfig(
-        pretrained_config=LlamaConfig(sliding_window=4096),
+        pretrained_config=pretrained,
         attn_backend="TRTLLM",
         layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "FP8"},
     )
     with pytest.raises(UnsupportedError, match="full-context"):
         _resolve_layerwise_kv_cache(config, _recipe_args())
-    config.pretrained_config.use_sliding_window = False
+    pretrained.update({"use_sliding_window": False})
     assert _resolve_layerwise_kv_cache(config, _recipe_args()) is config
 
 
