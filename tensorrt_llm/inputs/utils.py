@@ -520,6 +520,8 @@ def base64_char_limit(max_bytes: int, num_payloads: int = 1) -> int:
     The limit allows for the padding and MIME line breaks of each of the
     ``num_payloads`` payloads.
     """
+    if num_payloads <= 0:
+        return 0
     extra = 2 * (num_payloads - 1)
     encoded_limit = base64_encoded_len(max_bytes + extra)
     return encoded_limit + max_base64_line_breaks(encoded_limit) + extra
@@ -1161,6 +1163,8 @@ class MultimodalDataTracker:
         The archive counts as at least `min_part_bytes`. Raises `ValueError`
         once the request's decoded embeddings together exceed `max_bytes`.
         """
+        if not self._charge_embeddings:
+            return
         self._embedding_decoded_bytes += max(num_bytes, min_part_bytes)
         if self._embedding_decoded_bytes > max_bytes:
             _raise_embedding_limit(max_bytes, setting, min_part_bytes)

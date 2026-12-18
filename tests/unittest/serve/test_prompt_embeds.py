@@ -22,6 +22,7 @@ from test_common.llm_data import llm_models_root
 from test_common.serve.app_factory import AggConfig, ServeTestEnv, isolated_serve_env
 from test_common.serve.fakes import FakeLLM
 
+import tensorrt_llm.serve.prompt_embeds as prompt_embeds_module
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
 from tensorrt_llm.inputs.prompt_embeds import PromptEmbeds
 from tensorrt_llm.inputs.registry import DefaultInputProcessor
@@ -178,9 +179,17 @@ def test_completion_malformed_payload(serve_env: ServeTestEnv) -> None:
 def test_completion_request_byte_limit(
     serve_env: ServeTestEnv, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Payloads of one request share the byte limit."""
+    """Payloads of one request share the byte limit; too much base64 decodes none."""
     monkeypatch.setenv(PROMPT_EMBEDS_MAX_BYTES_ENV, "10000")
     payload = _b64(torch.zeros(16, HIDDEN))  # ~5 KB each
+    decodes = []
+    decode = prompt_embeds_module.load_base64_tensor_sized
+
+    def counting_decode(*args: Any, **kwargs: Any) -> Any:
+        decodes.append(args)
+        return decode(*args, **kwargs)
+
+    monkeypatch.setattr(prompt_embeds_module, "load_base64_tensor_sized", counting_decode)
     server, client = _client(serve_env)
     with client:
         assert _completion(client, prompt_embeds=payload).status_code == 200
@@ -188,6 +197,17 @@ def test_completion_request_byte_limit(
     assert response.status_code == 400
     assert "limit" in response.json()["message"]
     assert len(_generator(server).generate_calls) == 1
+    assert len(decodes) == 1
+    # At the base64 cutoff for two payloads decoding starts; one past it, none does.
+    # The base64 of 10000 bytes plus one extra payload's 2 padding bytes is
+    # 13336 characters; add 352 possible line breaks and those 2.
+    cutoff = 13690
+    for extra, starts in ((0, True), (1, False)):
+        decodes.clear()
+        first = "A" * (cutoff // 2)
+        with pytest.raises(ValueError):
+            decode_prompt_embeds([first, "A" * (cutoff - len(first) + extra)], max_bytes=10000)
+        assert bool(decodes) == starts
 
 
 def test_completion_byte_limit_counts_whole_storage(

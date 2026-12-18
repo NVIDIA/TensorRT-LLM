@@ -24,6 +24,7 @@ from tensorrt_llm.inputs.media_io import BaseMediaIO
 from tensorrt_llm.inputs.utils import (
     async_load_base64_tensor,
     async_load_base64_tensor_sized,
+    base64_char_limit,
     load_base64_tensor,
 )
 
@@ -294,6 +295,9 @@ def test_line_wrapped_base64_near_limit_accepted() -> None:
     limit = len(base64.b64decode(payload))
     assert len(wrapped) > 4 * ((limit + 2) // 3)
     assert torch.equal(load_base64_tensor(wrapped, max_bytes=limit), tensor)
+    # No payloads allow no characters, whatever the limit.
+    assert base64_char_limit(1, 0) == base64_char_limit(limit, 0) == 0
+    assert base64_char_limit(limit, -1) == 0
 
 
 _BASE64_REJECTED = {

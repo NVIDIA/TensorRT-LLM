@@ -1533,6 +1533,13 @@ class TestEmbedsParts:
             gc.collect()
         decoder.assert_not_called()
         assert not [w for w in caught if "never awaited" in str(w.message)]
+        # Neither charge applies to a tracker that does not resolve media.
+        tracker = MultimodalDataTracker(
+            model_type="dummy", multimodal_server_config=server_config, charge_embeddings=False
+        )
+        limit = server_config.embeds_max_bytes
+        tracker.charge_embedding_payload(8 * limit, limit)
+        tracker.charge_decoded_embedding(2 * limit, limit)
 
     @pytest.mark.parametrize(
         ("failure", "match"),
