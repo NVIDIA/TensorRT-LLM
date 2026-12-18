@@ -1107,6 +1107,8 @@ class FusedIpcQueue:
                  queue_cls=ZeroMqQueue,
                  **kwargs):
 
+        self._close_lock = threading.Lock()
+        self._closed = False
         self.queue = queue_cls(address=address, is_server=is_server, **kwargs)
         self.fuse_message = fuse_message
         self.error_queue = error_queue
@@ -1117,6 +1119,8 @@ class FusedIpcQueue:
         self.sending_queue = Queue() if fuse_message else None
 
     def setup_sender(self):
+        if self._closed:
+            raise RuntimeError("Cannot send on a closed FusedIpcQueue")
         if not self.fuse_message or self._send_thread is not None:
             return
 
@@ -1164,7 +1168,8 @@ class FusedIpcQueue:
             abandon()
 
     def __del__(self):
-        if getattr(self, "_skip_del_close", False):
+        if getattr(self, "_skip_del_close",
+                   False) or not hasattr(self, "queue"):
             return
         self._close_resources()
 
@@ -1174,16 +1179,23 @@ class FusedIpcQueue:
                 f"IPCQueue: {self._message_counter} messages, {self._obj_counter} objects sent, average: {self._obj_counter/self._message_counter}.\n",
                 "green")
 
-    def _close_resources(self) -> None:
-        self.queue.close()
+    def _close_resources(self) -> bool:
+        """Return True only for the call that finishes cleanup."""
+        with self._close_lock:
+            if self._closed and self._send_thread is None:
+                return False
 
-        if self._send_thread is not None:
-            self._send_thread.stop()
-            self._send_thread.join()
-            self._send_thread = None
+            # A failed sender join can be retried without closing the queue twice.
+            if not self._closed:
+                self.queue.close()
+                self._closed = True
+
+            if self._send_thread is not None:
+                self._send_thread.stop()
+                self._send_thread.join()
+                self._send_thread = None
+            return True
 
     def close(self):
-        self._close_resources()
-        self._skip_del_close = True
-        if enable_llm_debug():
+        if self._close_resources() and enable_llm_debug():
             self.print_fuse_stats()

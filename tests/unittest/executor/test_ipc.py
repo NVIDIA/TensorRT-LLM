@@ -48,20 +48,47 @@ def test_fused_queue_finalizer_skips_debug_hook(monkeypatch: pytest.MonkeyPatch)
     debug.assert_not_called()
 
 
-def test_fused_queue_explicit_close_before_finalization(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fused_queue_close_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> None:
     queue = ipc_module.FusedIpcQueue(address=("inproc://explicit-close", None), is_server=True)
-    monkeypatch.setattr(ipc_module, "enable_llm_debug", lambda: True)
+    debug = Mock(return_value=True)
+    monkeypatch.setattr(ipc_module, "enable_llm_debug", debug)
     close = Mock(wraps=queue.queue.close)
     monkeypatch.setattr(queue.queue, "close", close)
     stats = Mock()
     monkeypatch.setattr(queue, "print_fuse_stats", stats)
 
     queue.close()
+    queue.close()
     queue.__del__()
     close.assert_called_once_with()
+    debug.assert_called_once_with()
     stats.assert_called_once()
+    with pytest.raises(RuntimeError, match="closed FusedIpcQueue"):
+        queue.put("late message")
     assert queue.queue.socket is None
     assert queue.queue.context is None
+
+
+def test_fused_queue_abandon_allows_explicit_close() -> None:
+    queue = ipc_module.FusedIpcQueue(is_server=True, queue_cls=Mock)
+    queue.abandon_on_del()
+    queue.__del__()
+    queue.queue.close.assert_not_called()
+
+    queue.close()
+    queue.close()
+    queue.queue.close.assert_called_once_with()
+
+
+def test_fused_queue_close_retries_after_failure() -> None:
+    queue = ipc_module.FusedIpcQueue(is_server=True, queue_cls=Mock)
+    queue.queue.close.side_effect = [RuntimeError("close failed"), None]
+    with pytest.raises(RuntimeError, match="close failed"):
+        queue.close()
+
+    queue.close()
+    queue.__del__()
+    assert queue.queue.close.call_count == 2
 
 
 @pytest.fixture(params=[zmq.PAIR, zmq.ROUTER], ids=["pair", "router"])
