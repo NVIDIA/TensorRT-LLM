@@ -145,6 +145,10 @@ KV_TRANSFER_NUM_THREADS = int(os.environ.get("TRTLLM_KV_TRANSFER_NUM_THREADS", "
 # stays held (cancellation keeps refusing, as while the worker waited), the worker serves the slices queued behind
 # it, and the parked slice completes or fails through the normal delivery once the transfer agent reports a
 # terminal state. Slices of the same (request, peer) wait behind a parked one, so result ordering is kept.
+# Parking is a capability of one kind of write, decided per write at submission: a single KV write without
+# physical ownership, submitted through the transfer agent's fallback path, whose status reports in_progress.
+# Every other write keeps its own wait: direct writes under agent recovery, owned writes, fabric writes, grouped
+# submissions, AUX writes, and statuses without in_progress (the Python NIXL agent's).
 _model_send_slice_deadline_s: Optional[float] = None
 # Slices a worker parks at most; past that it waits as without a deadline.
 _SEND_PARK_MAX = 8

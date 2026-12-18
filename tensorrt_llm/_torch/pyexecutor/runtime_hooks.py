@@ -604,8 +604,10 @@ class RuntimeHooks:
     # Per-slice wait deadline, in seconds, of the native KV sender's writes without physical ownership: a slice still
     # in flight past it is parked (its pages and in-flight reservation stay held) so the sender worker serves the
     # slices queued behind it, and it completes or fails through the normal delivery once the transfer agent reports a
-    # terminal state; slices of its (request, peer) stream wait behind it. None waits for every slice. Applied before
-    # the KV cache transceiver is created (transfer.set_model_send_slice_deadline).
+    # terminal state; slices of its (request, peer) stream wait behind it. None waits for every slice. Only a single
+    # unowned KV write through the transfer agent's fallback path, with a status that reports in_progress, can be
+    # parked; every other write keeps its own wait (see native/transfer.py). Applied before the KV cache transceiver
+    # is created (transfer.set_model_send_slice_deadline).
     # MV2-EXCEPTION(modelcore): engine KV transfer - kv_send_slice_deadline_s: the sender's per-slice wait; applied
     # before the transceiver is created.
     kv_send_slice_deadline_s: Optional[float] = None
