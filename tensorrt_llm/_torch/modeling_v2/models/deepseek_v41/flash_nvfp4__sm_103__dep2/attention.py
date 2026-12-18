@@ -21,11 +21,11 @@ from torch import nn
 
 from tensorrt_llm._torch.attention.backends.sparse.params import get_indexer_mqa_logits_elem_budget
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
-from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.flash_nvfp4__sm_103__dep2.ops.attention.csa2_compress_decode import (  # noqa: E501
-    csa2_compress_decode,
-)
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_chunk_window import (
     csa2_chunk_window,
+)
+from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_compress_decode import (
+    csa2_compress_decode,
 )
 from tensorrt_llm._torch.modeling_v2.models.deepseek_v41.ops.attention.csa2_indexer_decode import (
     csa2_indexer_topk_decode,

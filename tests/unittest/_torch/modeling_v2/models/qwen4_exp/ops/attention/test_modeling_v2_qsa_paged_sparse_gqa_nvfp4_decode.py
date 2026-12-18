@@ -230,7 +230,7 @@ def _replay_in_place(args, seed) -> None:
 
 
 def _marks(cell):
-    return (pytest.mark.high_cuda_memory,) if cell.spec.get("large") else ()
+    return (pytest.mark.high_cuda_memory, pytest.mark.post_merge) if cell.spec.get("large") else ()
 
 
 #: Qwen4's tp1 rank under NVFP4 KV: 16 q heads over 2 KV heads (8 a KV head), max_batch_size 160

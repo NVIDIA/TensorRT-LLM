@@ -1865,13 +1865,15 @@ def test_one_model_prompt_lookahead_configures_reuse_backoff(
     [
         (False, False, False, False, 1, 1, [6]),
         (True, False, False, False, 1, TOKENS_PER_BLOCK, [6]),
-        # `drops_reuse_match_backoff` cannot disable the runtime backoff.
-        (True, True, False, False, 1, TOKENS_PER_BLOCK, [6]),
+        # A dropped backoff has no rewind, so the SWA window is not widened; the match
+        # still aligns to whole blocks, since trimming it to an SWA layer's pages can end
+        # it mid-block.
+        (True, True, False, False, 0, TOKENS_PER_BLOCK, [5]),
         (True, True, True, False, 1, 1, [6]),
         # A paired draft pool keeps its backoff but aligns with the target.
         (True, True, False, True, 1, TOKENS_PER_BLOCK, [6]),
     ],
-    ids=["no_declaration", "align", "legacy_override_ignored", "capacity_only", "joint_draft"],
+    ids=["no_declaration", "align", "drop", "capacity_only", "joint_draft"],
 )
 @pytest.mark.parametrize(
     "spec_config",
@@ -1907,6 +1909,7 @@ def test_kv_connector_reuse_declarations_shape_the_core_match(
         capacity_only=capacity_only,
         requires_block_aligned_reuse=requires and not capacity_only,
         drops_reuse_match_backoff=drops and not capacity_only,
+        requires_completion_reservation=False,
         reports_failed_loads=False,
     )
     manager, _ = _make_manager_for_cache_tier_test(
@@ -6315,6 +6318,7 @@ def _native_config_with_sparse_arena(
     kv_cache_config: KvCacheConfig | None = None,
     host_history_budget: int = 0,
     host_pinnable_bytes: float = float("inf"),
+    kv_connector_manager: object | None = None,
 ) -> KVCacheManagerConfig:
     """Construct a manager that reserves ``arena_bytes`` for its arena and
     ``batch_buffer_bytes`` for its offload buffers, and plans
@@ -6440,6 +6444,7 @@ def _native_config_with_sparse_arena(
             execution_stream=Mock(),
             is_disagg=True,
             sparse_kv_offload_config=sparse_kv_offload_config,
+            kv_connector_manager=kv_connector_manager,
         )
     # A lease follows Batch membership, so the arena is sized by the rows rather than by
     # the 5 indices the mapper can hand out -- disagg doubling and padding included.
@@ -6604,6 +6609,30 @@ def test_automatic_host_tier_gets_what_offload_leaves(monkeypatch) -> None:
     assert isinstance(host_tier, HostCacheTierConfig)
     assert host_tier.quota == int((10 << 20) * 0.8)
     assert not any("cache tier" in c.args[0] for c in warning.call_args_list)
+
+
+@pytest.mark.cpu_only
+def test_automatic_host_tier_leaves_what_the_connector_pins(monkeypatch) -> None:
+    """Two ranks share 136 MiB; each connector pins 64 MiB once the manager is built."""
+    monkeypatch.setattr(
+        kv_cache_v2_module,
+        "get_host_memory_limits",
+        (lambda mapping: HostMemoryLimits(2, float(2 * ((64 << 20) + (4 << 20))), float("inf"))),
+    )
+    connector = SimpleNamespace(
+        capacity_only=False,
+        accepts_cache_tiers_below_gpu=True,
+        requires_block_aligned_reuse=False,
+        requires_completion_reservation=False,
+        pinned_host_bytes=64 << 20,
+    )
+
+    config = _native_config_with_sparse_arena(
+        arena_bytes=0, budget=16 << 20, kv_connector_manager=connector
+    )
+
+    _, host_tier = config.cache_tiers
+    assert host_tier.quota == int((4 << 20) * kv_cache_v2_module.AUTO_HOST_MEMORY_SHARE)
 
 
 @pytest.mark.cpu_only

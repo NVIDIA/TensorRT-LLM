@@ -521,6 +521,7 @@ def test_dflash_paged_cache_dtype_is_validated_before_allocation(
 
     wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
     torch.nn.Module.__init__(wrapper)
+    wrapper.input_adapter = None
     wrapper.dflash_attention_backend = backend
     wrapper._dflash_trtllm_gen_ops = None
     wrapper._dflash_fa4_fwd = None
@@ -712,6 +713,7 @@ def test_paged_fp8_rejection_precedes_model_or_cache_mutation(backend: str, bad_
 
     wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
     torch.nn.Module.__init__(wrapper)
+    wrapper.input_adapter = None
     wrapper.dflash_attention_backend = backend
     caches = [torch.randn(1, 2, 1, 16, 8).to(torch.bfloat16) for _ in range(2)]
     caches[bad_layer] = caches[bad_layer].to(torch.float8_e4m3fn)
