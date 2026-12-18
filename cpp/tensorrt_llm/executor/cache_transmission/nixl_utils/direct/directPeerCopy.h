@@ -61,19 +61,21 @@ struct DirectPeerCopyStats
 //! VRAM that peers export. It writes eligible requests with an SM kernel or the copy engine. All methods are
 //! thread-safe.
 //!
-//! Each peer has one mapping of all the regions that it exports. onLoadRemoteAgent queues the import, and one worker
-//! thread maps the regions and publishes the mapping. A changed export, onInvalidateRemoteAgent, idle time and stop()
-//! retire the mapping under the exclusive lock. trySubmit holds the shared lock from the lookup to its last stream
-//! operation. Thus each copy that uses a retired mapping is on a copy stream before the retirement. The worker unmaps
-//! the mapping after it synchronizes each copy stream. When a synchronization fails, the mapping stays.
+//! Each peer has one mapping of the regions that it exports. onLoadRemoteAgent queues the import, and one worker
+//! thread maps the regions and publishes the mapping. A region that does not map is left out, and writes to it use
+//! bounce or NIXL. After a failed fetch of POSIX_FD handles, the import also leaves out the later POSIX_FD regions of
+//! the peer. A changed export, onInvalidateRemoteAgent, idle time and stop() retire the mapping under the exclusive
+//! lock. trySubmit holds the shared lock from the lookup to its last stream operation. Thus each copy that uses a
+//! retired mapping is on a copy stream before the retirement. The worker unmaps the mapping after it synchronizes each
+//! copy stream. When a synchronization fails, the mapping stays.
 class DirectPeerCopy
 {
 public:
     //! How long stop() waits for the copies in flight unless the caller says otherwise.
     static constexpr std::chrono::milliseconds kStopTimeout{5000};
 
-    //! Start the transport on device `deviceId`. Returns nullptr, after a WARNING that tells why, when it cannot run.
-    //! The agent then works as without direct peer copy.
+    //! Start the transport on device `deviceId`. Returns nullptr, after a WARNING that tells why, when it cannot run,
+    //! also when the constructor throws. The agent then works as without direct peer copy.
     [[nodiscard]] static std::unique_ptr<DirectPeerCopy> create(
         DirectPeerCopyConfig const& config, std::string agentName, int deviceId);
 
@@ -149,7 +151,7 @@ private:
         kReady,
         //! Unmapped after idle time. The next write starts a new import.
         kIdle,
-        //! The import failed. The peer stays on bounce or NIXL until it loads a different export.
+        //! No region mapped, or the import threw. The peer stays on bounce or NIXL until it loads a different export.
         kFailed,
     };
 
@@ -225,6 +227,8 @@ private:
     std::string const mPciBusId;
     //! Random. It names the handle server of this agent.
     std::uint64_t const mExporterId;
+    //! Random. The handle server and its clients prove with it that they hold the export.
+    ExportSecret const mSecret;
     //! The primary context of the device, retained while this object or one of its statuses lives.
     std::shared_ptr<CUctx_st> const mContext;
     std::array<CUstream, kStreams> const mStreams;

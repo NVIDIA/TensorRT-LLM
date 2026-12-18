@@ -194,6 +194,7 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
         // holds for the whole metadata load. BindingsNixlTransferStatus.__del__ (nixl/_agent_cpp.py)
         // calls this before the status is destroyed, so that wait does not hold the GIL.
         .def("release", &kvc::TransferStatus::release, nb::call_guard<nb::gil_scoped_release>())
+        .def("is_unquiesced", &kvc::TransferStatus::isUnquiesced, nb::call_guard<nb::gil_scoped_release>())
         .def("wait_for_bounce_scatter_drain", &kvc::TransferStatus::waitForBounceScatterDrain, nb::arg("timeout_ms"),
             nb::call_guard<nb::gil_scoped_release>())
         // Failure detail for the last terminal state (empty if unavailable). Named to match the
@@ -386,8 +387,8 @@ NB_MODULE(tensorrt_llm_transfer_agent_binding, m)
             })
         .def("direct_peer_copy_stop", &kvc::NixlTransferAgent::stopDirectPeerCopy,
             nb::call_guard<nb::gil_scoped_release>(),
-            "Stop direct peer copy for good. True when it is off, or when every copy is proven complete and every peer "
-            "is unmapped.")
+            "Stop direct peer copy for good. It waits a bounded time for the copies in flight. True when it is off, "
+            "or when every copy is proven complete and every peer is unmapped.")
         .def("direct_peer_copy_stats",
             [](kvc::NixlTransferAgent const& self)
             {

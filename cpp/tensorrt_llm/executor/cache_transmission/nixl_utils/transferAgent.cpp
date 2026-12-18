@@ -1885,8 +1885,10 @@ void NixlTransferAgent::shutdown() noexcept
     }
     TLLM_LOG_DEBUG("NixlTransferAgent::shutdown");
 
-    // Direct copies read the local KV memory and write mapped peer memory: prove them complete before any of it goes.
-    // When stop() cannot prove it, ~DirectPeerCopy keeps everything a copy can still use.
+    // Direct copies read the local KV memory and write mapped peer memory, so stop them before any of it goes. stop()
+    // waits at most DirectPeerCopy::kStopTimeout for the copies in flight. When it cannot prove them complete,
+    // ~DirectPeerCopy keeps the mappings, the streams and the context. A late copy can still read local memory that the
+    // caller frees.
     if (mDirectPeerCopy)
     {
         (void) mDirectPeerCopy->stop();

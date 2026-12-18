@@ -27,8 +27,8 @@ namespace
 {
 
 constexpr std::uint64_t kChunk = 32ULL << 20;
-//! The header: u64 exporter id, char[32] PCI bus id, u32 region count, u32 reserved.
-constexpr std::size_t kHeaderBytes = 48;
+//! The header: u64 exporter id, char[32] PCI bus id, u32 region count, u32 reserved, u8[32] secret.
+constexpr std::size_t kHeaderBytes = 80;
 //! A region record: u64 base, size, epoch, chunk base, chunk size; u32 kind, chunk count.
 constexpr std::size_t kRegionBytes = 48;
 
@@ -37,6 +37,10 @@ PeerExport sampleExport()
     PeerExport exported;
     exported.exporterId = 0x1234;
     exported.pciBusId = "00000000:1B:00.0";
+    for (std::size_t i = 0; i < exported.secret.size(); ++i)
+    {
+        exported.secret[i] = static_cast<std::uint8_t>(0xA0 + i);
+    }
     ExportedRegion fabric;
     fabric.base = 0x100000000ULL + 4096; // Starts inside its first chunk, so it needs three chunks.
     fabric.size = 2 * kChunk;
@@ -70,6 +74,7 @@ TEST(DirectPeerCopyExportBlobTest, RoundTripKeepsEveryField)
     ASSERT_TRUE(decoded.has_value());
     EXPECT_EQ(decoded->exporterId, original.exporterId);
     EXPECT_EQ(decoded->pciBusId, original.pciBusId);
+    EXPECT_EQ(decoded->secret, original.secret);
     ASSERT_EQ(decoded->regions.size(), 2U);
     for (std::size_t r = 0; r < 2; ++r)
     {
@@ -92,7 +97,7 @@ TEST(DirectPeerCopyExportBlobTest, MalformedExportsAreRejected)
     EXPECT_FALSE(decodeExport("").has_value());
     EXPECT_FALSE(decodeExport(blob.substr(0, blob.size() - 1)).has_value());
     EXPECT_FALSE(decodeExport(blob + "x").has_value());
-    EXPECT_FALSE(decodeExport(encodeExport(PeerExport{1, "bus", {}})).has_value());
+    EXPECT_FALSE(decodeExport(encodeExport(PeerExport{1, "bus", {}, {}})).has_value());
 
     // The chunks must be exactly the ones that hold the region.
     auto tooFew = sampleExport();

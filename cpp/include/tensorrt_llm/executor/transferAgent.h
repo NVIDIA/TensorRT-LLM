@@ -417,6 +417,14 @@ public:
         return false;
     }
 
+    /// True when the transfer is in a terminal state but nothing proves that it stopped reading the local source and
+    /// writing the destination. Then the caller must keep both the local source memory and the destination memory: it
+    /// must not reuse or free them. NIXL and bounce statuses always return false.
+    [[nodiscard]] virtual bool isUnquiesced() const
+    {
+        return false;
+    }
+
     /// Human-readable detail for the most recent terminal state (empty when unavailable). Backends
     /// override this so a kFAILURE from wait() can carry its cause to the caller.
     [[nodiscard]] virtual std::string getLastStatusStr() const

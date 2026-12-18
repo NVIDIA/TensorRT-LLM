@@ -41,6 +41,10 @@ enum class HandleKind : std::uint32_t
 
 using FabricHandle = std::array<std::uint8_t, 64>;
 
+//! A random secret of each agent. Only the holders of its export know it. The POSIX_FD handle exchange uses its first
+//! half to prove the client and its second half to prove the server (see fdExchange.h).
+using ExportSecret = std::array<std::uint8_t, 32>;
+
 //! One registered VRAM region [base, base + size). Chunk i lies at chunkBase + i * chunkSize. The first chunk holds
 //! the first byte of the region and the last chunk holds the last byte.
 struct ExportedRegion
@@ -64,6 +68,7 @@ struct PeerExport
     std::uint64_t exporterId{0};
     //! The PCI bus id of the exporting GPU, as cuDeviceGetPCIBusId writes it.
     std::string pciBusId;
+    ExportSecret secret{};
     std::vector<ExportedRegion> regions;
 };
 

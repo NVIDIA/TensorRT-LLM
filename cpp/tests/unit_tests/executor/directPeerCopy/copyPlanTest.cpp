@@ -101,6 +101,52 @@ TEST(DirectPeerCopyPlanTest, KernelPlanSplitsSegmentsIntoUnits)
     EXPECT_EQ(plan[3].size, 8U);
 }
 
+TEST(DirectPeerCopyPlanTest, KernelPlanCopiesTheAlignedPartOfACopyInVectors)
+{
+    CopySegments segments;
+    // Same offset 3 from a 16-byte boundary on both sides; other offsets (1 and 3); same offset 5 over two full units;
+    // same offset 3, shorter than the head.
+    segments.srcs = {0x1003, 0x2001, 0x3005, 0x4003};
+    segments.dsts = {0x8003, 0x9003, 0xA005, 0xB003};
+    segments.sizes = {100, 100, 2 * kCopyKernelMaxUnitBytes + 40, 5};
+    auto const plan = buildKernelPlan(segments);
+    std::vector<CopyUnit> const expected{
+        {0x1003, 0x8003, 13},
+        {0x1010, 0x8010, 80},
+        {0x1060, 0x8060, 7},
+        {0x2001, 0x9003, 100},
+        {0x3005, 0xA005, 11},
+        {0x3010, 0xA010, kCopyKernelMaxUnitBytes},
+        {0x3010 + kCopyKernelMaxUnitBytes, 0xA010 + kCopyKernelMaxUnitBytes, kCopyKernelMaxUnitBytes},
+        {0x3010 + 2 * kCopyKernelMaxUnitBytes, 0xA010 + 2 * kCopyKernelMaxUnitBytes, 16},
+        {0x3020 + 2 * kCopyKernelMaxUnitBytes, 0xA020 + 2 * kCopyKernelMaxUnitBytes, 13},
+        {0x4003, 0xB003, 5},
+    };
+    ASSERT_EQ(plan.size(), expected.size());
+    for (std::size_t i = 0; i < plan.size(); ++i)
+    {
+        EXPECT_EQ(plan[i].src, expected[i].src) << "unit " << i;
+        EXPECT_EQ(plan[i].dst, expected[i].dst) << "unit " << i;
+        EXPECT_EQ(plan[i].size, expected[i].size) << "unit " << i;
+    }
+}
+
+TEST(DirectPeerCopyPlanTest, AutoUsesTheCopyEngineWhenMostBytesAreNotInVectors)
+{
+    std::uint64_t const threshold = 128ULL << 10;
+    CopySegments segments;
+    // 4 KiB copies, far below the threshold. The first has other offsets on each side, the second the same offset.
+    segments.srcs = {0x1001, 0x3005};
+    segments.dsts = {0x9003, 0xB005};
+    segments.sizes = {4096, 4096};
+    // Half of the bytes, plus the head and tail of the second copy, cannot use vectors.
+    EXPECT_EQ(chooseCopyPath(DirectPeerCopyMethod::kAUTO, threshold, segments), CopyPath::kCopyEngine);
+    EXPECT_EQ(chooseCopyPath(DirectPeerCopyMethod::kSM_KERNEL, threshold, segments), CopyPath::kSmKernel);
+    // With the same offset on each side, only the head and the tail cannot use vectors.
+    segments.dsts[0] = 0x9001;
+    EXPECT_EQ(chooseCopyPath(DirectPeerCopyMethod::kAUTO, threshold, segments), CopyPath::kSmKernel);
+}
+
 TEST(DirectPeerCopyPlanTest, KernelCtasFollowUnitsAndBound)
 {
     EXPECT_EQ(kernelCtas(1, 8, 8), 1U);

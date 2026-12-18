@@ -14,7 +14,8 @@
 # the License.
 
 # Direct peer copy tests. The host tests cover the export format, the copy plan
-# and the handle server; the GPU test runs two processes on one GPU.
+# and the handle server; the GPU test runs two processes on one GPU. Its cases
+# run serially: some of them read the free memory of the whole device.
 add_tllm_gtest(
   directPeerCopyExportBlobTest
   OWNER
@@ -50,12 +51,14 @@ add_tllm_gtest(
   OWNER
   executor
   NO_GTEST_MAIN
+  RUN_SERIAL
   TIMEOUT
   120
   SOURCES
   directPeerCopyGpuTest.cpp
   LINK_LIBRARIES
   tllm::executor_direct_peer_copy
+  tllm::common_cuda
   CUDA::cudart
   LABELS
   "unit;executor;gpu")

@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/exportBlob.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -26,7 +28,9 @@
 
 //! The POSIX_FD handle exchange: the HandleServer of an exporting agent, and fetchFds, which an importing agent calls.
 //! The socket is a Unix seqpacket socket in the abstract namespace, named after the exporter id. So both ends must
-//! run on one host, in one network namespace, and as one user.
+//! run on one host, in one network namespace, and as one user. Any process can see the name, so both ends prove that
+//! they know the secret of the export: the request carries the first half of the secret, and the reply carries the
+//! second half.
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
@@ -44,7 +48,8 @@ struct FdRequest
 };
 
 //! The handle server of one exporting agent. One thread serves one request on each connection, from clients of its
-//! own user only (SO_PEERCRED). It exports the file descriptors when they are requested, sends them and closes them.
+//! own user only (SO_PEERCRED) that prove the secret. It exports the file descriptors when they are requested, sends
+//! them and closes them.
 class HandleServer
 {
 public:
@@ -53,7 +58,7 @@ public:
 
     //! Listen on the name of `exporterId` and start the thread. Returns nullptr and sets `error` on failure.
     [[nodiscard]] static std::unique_ptr<HandleServer> start(
-        std::uint64_t exporterId, Exporter exporter, std::string& error);
+        std::uint64_t exporterId, ExportSecret const& secret, Exporter exporter, std::string& error);
 
     //! Stops the thread and closes the socket. Then clients cannot connect.
     ~HandleServer();
@@ -61,16 +66,19 @@ public:
     HandleServer& operator=(HandleServer const&) = delete;
 
 private:
-    HandleServer(int listenFd, Exporter exporter);
+    HandleServer(int listenFd, ExportSecret const& secret, Exporter exporter);
     void serve();
 
     int mListenFd;
+    ExportSecret const mSecret;
     Exporter mExporter;
     std::thread mThread;
 };
 
-//! Fetch the file descriptors of `request` from the handle server of `exporterId`. Each socket call waits at most
-//! 5 s. Returns false, with `fds` empty, when the server cannot be reached, runs as another user, or refuses.
-[[nodiscard]] bool fetchFds(std::uint64_t exporterId, FdRequest const& request, std::vector<int>& fds);
+//! Fetch the file descriptors of `request` from the handle server of `exporterId`, which has `secret`. The fetch takes
+//! at most 5 s. Returns false, with `fds` empty, when the server cannot be reached, runs as another user, refuses, or
+//! does not prove the secret. Then every received file descriptor is closed.
+[[nodiscard]] bool fetchFds(
+    std::uint64_t exporterId, ExportSecret const& secret, FdRequest const& request, std::vector<int>& fds);
 
 } // namespace tensorrt_llm::executor::kv_cache::direct
