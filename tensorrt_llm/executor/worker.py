@@ -1110,8 +1110,8 @@ def worker_main(
                 )
                 msg = (
                     f"await_response_thread did not stop within the shutdown timeout. "
-                    f"Skipping {skipped} to avoid concurrent ZMQ socket access."
-                )
+                    f"Skipping {skipped} to avoid concurrent ZMQ socket access. "
+                    "The worker world must be restarted.")
                 if stop_err_detail:
                     msg = f"{msg} ({stop_err_detail})"
                 logger.error(msg)
