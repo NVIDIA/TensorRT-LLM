@@ -588,7 +588,7 @@ def test_qwen2vl_processor_skips_the_cache_for_special_token_tokenizers(
 
 
 def _fast_tokenizer(bos_token: str | None = "<s>"):
-    """A small byte-level BPE fast tokenizer, trained in process, with ``bos_token`` added."""
+    """A small byte-level BPE fast tokenizer, trained in process, with bos_token added."""
     tokenizers = pytest.importorskip("tokenizers")
     from transformers import PreTrainedTokenizerFast
 

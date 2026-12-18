@@ -196,17 +196,15 @@ class _SplitEncoder:
     """Tokenize text as independent pieces cut before occurrences of one added token.
 
     A fast tokenizer extracts its non-normalized added tokens from the raw text
-    first and normalizes, pre-tokenizes and encodes the text between them
-    independently, so no merge crosses an added token. Cutting the text right
-    before an occurrence of such a token therefore yields, concatenated, the
-    same ids as encoding the whole text, provided no other added token can match
+    first and encodes the text between them independently, so no merge crosses
+    an added token. Cutting the text right before such a token therefore gives
+    the same ids as encoding it whole, provided no other added token can match
     across a cut and the token neither strips the whitespace before it nor
-    depends on a word boundary. Occurrences are found left to right without
-    overlap, as the tokenizer matches them, and the text is cut at enough of them
-    to make at most ``max_pieces`` pieces of similar length: many small pieces
-    cost more per character, and concurrent requests share one thread pool. The
-    pieces go to one backend ``encode_batch`` call, which releases the GIL and
-    encodes them in parallel.
+    matches single words only. Occurrences are found left to right without
+    overlap, as the tokenizer matches them. The text is cut at enough of them to
+    make at most max_pieces pieces of similar length, since small pieces cost
+    more per character and concurrent requests share one thread pool. One
+    backend encode_batch call encodes the pieces in parallel without the GIL.
     """
 
     def __init__(self, backend, token: str, max_pieces: int = SPLIT_ENCODE_MAX_PIECES) -> None:
@@ -218,7 +216,7 @@ class _SplitEncoder:
     def create(
         cls, tokenizer: object, max_pieces: int = SPLIT_ENCODE_MAX_PIECES
     ) -> _SplitEncoder | None:
-        """A split encoder cutting before ``tokenizer``'s BOS token, or None (with a warning)."""
+        """A split encoder that cuts before the tokenizer's BOS token, or None with a warning."""
         if not hasattr(tokenizer, "backend_tokenizer"):
             # A wrapper (TransformersTokenizer) around the Hugging Face tokenizer.
             tokenizer = getattr(tokenizer, "tokenizer", tokenizer)
@@ -275,11 +273,10 @@ class _SplitEncoder:
     def backend_state_is_set(self) -> bool:
         """Whether the shared backend truncates, pads or encodes special tokens as text.
 
-        Another caller of the same tokenizer can leave this state behind (a
-        request with ``truncate_prompt_tokens`` enables truncation). The
-        tokenizer's own call resets it before it encodes; ``__call__`` encodes
-        on the backend directly and would not, so a caller falls back to the
-        tokenizer's call while it is set.
+        Another caller of the tokenizer can leave this state set, for example a
+        request with truncate_prompt_tokens. The tokenizer's own call resets it
+        before it encodes, but __call__ encodes on the backend directly, so
+        callers use the tokenizer's call while it is set.
         """
         backend = self._backend
         return (
@@ -291,8 +288,8 @@ class _SplitEncoder:
     def cuts(self, text: str) -> list[int]:
         """Character positions the text is cut at, starting with 0.
 
-        Every piece but the last has at least ``ceil(len(text) / max_pieces)``
-        characters, so there are at most ``max_pieces`` pieces.
+        Every piece but the last has at least ceil(len(text) / max_pieces)
+        characters, so there are at most max_pieces pieces.
         """
         cuts = [0]
         token, n = self.token, len(self.token)
@@ -318,12 +315,12 @@ class _SplitEncoder:
     def matches(
         self, text: str, full_ids: Sequence[int], full_offsets: Sequence[Sequence[int]]
     ) -> bool:
-        """Whether ``text`` encodes in pieces to ``full_ids`` and ``full_offsets``."""
+        """Whether text encodes in pieces to full_ids and full_offsets."""
         ids, offsets = self(text)
         return list(full_ids) == ids and [tuple(o) for o in full_offsets] == list(offsets)
 
     def matches_full_encode(self, tokenizer: OffsetTokenizer, text: str) -> bool:
-        """Whether ``text`` gets the same ids and offsets as the tokenizer's own call."""
+        """Whether text gets the same ids and offsets in pieces as from the tokenizer's own call."""
         full = tokenizer(text, add_special_tokens=False, return_offsets_mapping=True)
         return self.matches(text, full["input_ids"], full["offset_mapping"])
 
@@ -394,19 +391,18 @@ class PrefixTokenCache:
         # Prompts tokenized here because the route failed.
         self.route_failures = 0
         self._route: Callable[[str, str], list[int] | None] | None = None
-        # Tokenizes what the cache tokenizes, when set (enable_split_encode). The
-        # first text is also tokenized by the tokenizer's own call and compared;
-        # until that check passes, every thread uses the tokenizer's own call.
+        # Set by enable_split_encode. Used only after it matches the tokenizer's
+        # own call on a first text.
         self._split: _SplitEncoder | None = None
         self._split_claimed = False
         self._split_verified = False
         self.split_encodes = 0
-        # Texts tokenized by the tokenizer's own call because the backend carried
-        # state another caller set (see _SplitEncoder.backend_state_is_set).
+        # Texts the tokenizer's own call encoded because the backend had state set
+        # (see _SplitEncoder.backend_state_is_set).
         self.split_fallbacks = 0
 
     def enable_split_encode(self, tokenizer: object) -> bool:
-        """Tokenize the texts the cache tokenizes in pieces cut before ``tokenizer``'s BOS token.
+        """Tokenize the texts the cache tokenizes in pieces cut before the tokenizer's BOS token.
 
         Returns False, with a warning, when the pieces would not encode to the
         same ids as the whole text.
@@ -575,7 +571,6 @@ class PrefixTokenCache:
                 )
             return ids, offsets
         if split.backend_state_is_set():
-            # The tokenizer's own call resets the backend's state.
             with self._lock:
                 self.split_fallbacks += 1
             return self._tokenize(tokenizer, text)
