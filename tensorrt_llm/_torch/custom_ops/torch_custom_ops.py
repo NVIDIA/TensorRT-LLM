@@ -3679,6 +3679,117 @@ class Fp8BlockScaleGemmAllreduceRunner:
         return self.runner.run_gemm(mat1, mat2, mat1_scale, mat2_scale, tactic)
 
 
+class Fp8RowwiseGemmAllreduceRunner:
+    """ProcessGroup-bound FP8 rowwise GEMM + all-reduce runner (SM90).
+
+    Computes ``AllReduce(act_scale[m] * weight_scale[n] * act @ weight.T +
+    bias[n])`` in one kernel, where only rank 0 adds ``bias``. Uses the
+    collective ordering and workspace lifetime contract documented by
+    :class:`GemmAllreduceRunner`: prepare() is collective and must run before
+    inference or capture, all ranks issue calls in matching order with the
+    same row count and tactic, a prepared binding fixes its tactic, and the 16
+    bindings per device are shared by every GEMM + all-reduce runner.
+    """
+
+    runner_dict = dict()
+
+    def __init__(self, output_dtype: torch.dtype,
+                 process_group: torch.distributed.ProcessGroup,
+                 device: torch.device) -> None:
+        device = torch.device(device)
+        if device.index is None:
+            device = torch.device(device.type, torch.cuda.current_device())
+        self.device = device
+        self._prepared_token: Optional[int] = None
+        instance_key = (output_dtype, device.index, process_group)
+        if instance_key not in self.runner_dict:
+            with torch.cuda.device(device):
+                self.runner_dict[instance_key] = (
+                    torch.classes.trtllm.Fp8RowwiseGemmAllreduceRunner(
+                        output_dtype, process_group.boxed()))
+        self.runner = self.runner_dict[instance_key]
+
+    def prepare(self, columns: int, tactic: int = -1) -> bool:
+        """Collectively prepare an immutable binding before inference or capture.
+
+        Args:
+            columns: Positive shared output width N, matching all ranks and
+                subsequent calls.
+            tactic: Launch-configuration index; negative values select this
+                runner's default, the configuration with the largest tile
+                along the rows of ``act``. The effective configuration must
+                match across ranks and subsequent prepared calls.
+
+        Returns:
+            False if every rank agreed to fall back because no binding slot or
+            TorchDist allocation memory is available. Other setup failures raise.
+        """
+        token = self.runner.prepare_gemm(columns, self.device.index, tactic)
+        self._prepared_token = token if token >= 0 else None
+        return self._prepared_token is not None
+
+    def __call__(self,
+                 act: torch.Tensor,
+                 weight: torch.Tensor,
+                 act_scale: torch.Tensor,
+                 weight_scale: torch.Tensor,
+                 bias: Optional[torch.Tensor] = None,
+                 tactic: int = -1,
+                 prepared_token: int = -1) -> torch.Tensor:
+        if prepared_token < 0 and self._prepared_token is not None:
+            prepared_token = self._prepared_token
+        if prepared_token >= 0:
+            return self.runner.run_prepared(act, weight, act_scale,
+                                            weight_scale, bias, tactic,
+                                            prepared_token)
+        return self.runner.run_gemm(act, weight, act_scale, weight_scale, bias,
+                                    tactic)
+
+
+@torch.library.custom_op("trtllm::fp8_rowwise_gemm_allreduce", mutates_args=())
+def fp8_rowwise_gemm_allreduce(
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    group_name: str,
+    bias: Optional[torch.Tensor] = None,
+    tactic: int = -1,
+    prepared_token: int = -1,
+) -> torch.Tensor:
+    """All-reduce of a row-parallel FP8 rowwise GEMM over ``group_name``.
+
+    See :class:`Fp8RowwiseGemmAllreduceRunner`. Every rank must pass the same
+    row count and ``tactic``. ``prepared_token`` is a token that
+    :meth:`Fp8RowwiseGemmAllreduceRunner.prepare` bound for this group, width
+    and tactic; -1 runs the checked unprepared path. Taking the group by name
+    lets a compiled forward trace this op without a graph break.
+    """
+    # Key on the group object: c10d reuses names after a group is destroyed.
+    process_group = torch.distributed.distributed_c10d._resolve_process_group(
+        group_name)
+    runner = Fp8RowwiseGemmAllreduceRunner(output_dtype, process_group,
+                                           act.device)
+    return runner(act, weight, act_scale, weight_scale, bias, tactic,
+                  prepared_token)
+
+
+@fp8_rowwise_gemm_allreduce.register_fake
+def _(
+    act: torch.Tensor,
+    weight: torch.Tensor,
+    act_scale: torch.Tensor,
+    weight_scale: torch.Tensor,
+    output_dtype: torch.dtype,
+    group_name: str,
+    bias: Optional[torch.Tensor] = None,
+    tactic: int = -1,
+    prepared_token: int = -1,
+) -> torch.Tensor:
+    return act.new_empty((act.size(0), weight.size(0)), dtype=output_dtype)
+
+
 class Fp4GemmAllreduceRunner(TunableRunner):
     """FP4 runner using GemmAllreduceRunner's collective preparation contract.
 

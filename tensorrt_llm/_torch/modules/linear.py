@@ -25,9 +25,9 @@ from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
     _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP, IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
     BufferKind, FlashInferMXFP8GemmRunner, Fp4GemmAllreduceRunner,
     Fp8BlockScaleGemmAllreduceRunner, FP8BlockScaleGemmRunner,
-    GemmAllreduceRunner, MXFP8QuantizeRunner, fp8_block_scale_gemm_autotuned,
-    fp8_block_scale_swiglu_prefers_bf16, mxfp8_quantize_gemm_autotuned,
-    small_m_applies_on_tuning_group)
+    Fp8RowwiseGemmAllreduceRunner, GemmAllreduceRunner, MXFP8QuantizeRunner,
+    fp8_block_scale_gemm_autotuned, fp8_block_scale_swiglu_prefers_bf16,
+    mxfp8_quantize_gemm_autotuned, small_m_applies_on_tuning_group)
 from tensorrt_llm._torch.peft.lora.layer import LoraLayer
 from tensorrt_llm._utils import is_device_integrated, mpi_disabled
 from tensorrt_llm.bindings import ipc_nvls_supported
@@ -1531,22 +1531,7 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
                 "Fp8PerTokenQuantizedTensor must be [num_tokens, hidden]")
             input = input.reshape(-1, input.shape[-1])
 
-        if isinstance(input, Fp8PerTokenQuantizedTensor):
-            qinput, cur_input_scale = input.fp8_tensor, input.per_token_scale
-        # FP8 tensor inputs are from attention. Directly use ones as scale.
-        elif input.dtype == torch.float8_e4m3fn:
-            qinput = input
-            cur_input_scale = torch.ones(input.shape[0],
-                                         device=input.device,
-                                         dtype=torch.float32)
-        else:
-            # Use dynamic per-token quantization for activation
-            if FP8RowwiseLinearMethod.use_tunable_quantize:
-                qinput, cur_input_scale = torch.ops.trtllm.tunable_fp8_per_token_quant(
-                    input)
-            else:
-                qinput, cur_input_scale = torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(
-                    input)
+        qinput, cur_input_scale = self._quantize_input(input)
 
         # This op does not support bias now.
         output_buffer_kind = (
@@ -1573,6 +1558,45 @@ class FP8RowwiseLinearMethod(UnquantizedLinearMethod):
         if len(orig_shape) > 2:
             output = output.reshape(*orig_shape[:-1], output.shape[-1])
         return output
+
+    def apply_linear_allreduce(self, module: Linear, input: torch.Tensor,
+                               bias: Optional[torch.Tensor], tp_rank: int,
+                               tp_group: List[int], *args,
+                               **kwargs) -> torch.Tensor:
+        orig_shape = input.shape
+        if len(orig_shape) > 2:
+            assert not isinstance(input, Fp8PerTokenQuantizedTensor), (
+                "Fp8PerTokenQuantizedTensor must be [num_tokens, hidden]")
+            input = input.reshape(-1, input.shape[-1])
+        qinput, cur_input_scale = self._quantize_input(input)
+        # Read only the token bound at setup: a compiled forward then traces
+        # the op alone and never calls the torchbind runner.
+        runner = getattr(module,
+                         '_torch_dist_fp8_rowwise_gemm_allreduce_runner', None)
+        prepared_token = (runner._prepared_token if runner is not None
+                          and runner._prepared_token is not None else -1)
+        # The kernel adds the bias once, to rank 0's partial sum.
+        output = torch.ops.trtllm.fp8_rowwise_gemm_allreduce(
+            qinput, module.weight, cur_input_scale.float(), module.weight_scale,
+            module.dtype, module._gemm_allreduce_group_name, bias, -1,
+            prepared_token)
+        if len(orig_shape) > 2:
+            output = output.reshape(*orig_shape[:-1], output.shape[-1])
+        return output
+
+    def _quantize_input(
+            self, input: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(input, Fp8PerTokenQuantizedTensor):
+            return input.fp8_tensor, input.per_token_scale
+        # FP8 tensor inputs are from attention. Directly use ones as scale.
+        if input.dtype == torch.float8_e4m3fn:
+            return input, torch.ones(input.shape[0],
+                                     device=input.device,
+                                     dtype=torch.float32)
+        # Use dynamic per-token quantization for activation
+        if FP8RowwiseLinearMethod.use_tunable_quantize:
+            return torch.ops.trtllm.tunable_fp8_per_token_quant(input)
+        return torch.ops.tensorrt_llm.vectorized_per_token_fp8_quant(input)
 
     def _get_scale_name(self, weights: List[Dict]):
         # `weight_scale_inv` for DS recipe and `weight_scale` for ModelOpt recipe.
@@ -5064,9 +5088,11 @@ class Linear(nn.Module):
         is_fp8_block_scaled = (self.quant_config is not None
                                and self.quant_config.quant_algo
                                == QuantAlgo.FP8_BLOCK_SCALES)
+        is_fp8_rowwise = (self.quant_config is not None and
+                          self.quant_config.layer_quant_mode.has_fp8_rowwise())
         has_torch_dist_rendezvous = self._gemm_allreduce_process_group is not None
         if not has_nvfp4_activation_quantization and not (
-            (is_unquantized or is_fp8_block_scaled)
+            (is_unquantized or is_fp8_block_scaled or is_fp8_rowwise)
                 and has_torch_dist_rendezvous):
             self.use_fused_gemm_allreduce = False
 
@@ -5459,13 +5485,21 @@ class Linear(nn.Module):
             fp8_block_scaled = (self.quant_config is not None
                                 and self.quant_config.quant_algo
                                 == QuantAlgo.FP8_BLOCK_SCALES)
-            runner_attribute = (
-                '_torch_dist_fp8_blockscale_gemm_allreduce_runner'
-                if fp8_block_scaled else '_torch_dist_gemm_allreduce_runner')
+            fp8_rowwise = (self.quant_config is not None and
+                           self.quant_config.layer_quant_mode.has_fp8_rowwise())
+            if fp8_block_scaled:
+                runner_attribute = (
+                    '_torch_dist_fp8_blockscale_gemm_allreduce_runner')
+                runner_type = Fp8BlockScaleGemmAllreduceRunner
+            elif fp8_rowwise:
+                runner_attribute = (
+                    '_torch_dist_fp8_rowwise_gemm_allreduce_runner')
+                runner_type = Fp8RowwiseGemmAllreduceRunner
+            else:
+                runner_attribute = '_torch_dist_gemm_allreduce_runner'
+                runner_type = GemmAllreduceRunner
             runner = getattr(self, runner_attribute, None)
             if runner is None:
-                runner_type = (Fp8BlockScaleGemmAllreduceRunner
-                               if fp8_block_scaled else GemmAllreduceRunner)
                 runner = runner_type(self.dtype,
                                      self._gemm_allreduce_process_group, device)
                 setattr(self, runner_attribute, runner)
@@ -5499,6 +5533,7 @@ class Linear(nn.Module):
     def _refresh_fused_gemm_allreduce(self) -> None:
         """Recompute the fused GEMM/all-reduce gate from final quantization."""
         self._gemm_allreduce_process_group = None
+        self._gemm_allreduce_group_name = None
         self._fused_gemm_allreduce_workspace_size = 0
         self.use_fused_gemm_allreduce = False
         if not all([
@@ -5525,13 +5560,15 @@ class Linear(nn.Module):
                            False):
                 return
             unquantized = self.quant_config is None or self.quant_config.quant_algo is None
-            if unquantized and self.tp_size > 8:
+            fp8_rowwise = (self.quant_config is not None and
+                           self.quant_config.layer_quant_mode.has_fp8_rowwise())
+            if (unquantized or fp8_rowwise) and self.tp_size > 8:
                 return
             fp8_block_scaled = (self.quant_config is not None
                                 and self.quant_config.quant_algo
                                 == QuantAlgo.FP8_BLOCK_SCALES)
             if get_sm_version() != 90 or not (
-                    unquantized or
+                    unquantized or fp8_rowwise or
                 (fp8_block_scaled and self.dtype == torch.bfloat16)):
                 return
             # Every rank must select the same collective. Custom shard layouts
@@ -5550,10 +5587,16 @@ class Linear(nn.Module):
                 widths = [
                     self._gemm_allreduce_global_in_features // self.tp_size
                 ]
-            if any(width == 0 or width % 128 for width in widths):
+            # The rowwise kernel needs only 16-byte aligned FP8 rows.
+            width_alignment = 16 if fp8_rowwise else 128
+            if any(width == 0 or width % width_alignment for width in widths):
                 return
-            runner_name = ('Fp8BlockScaleGemmAllreduceRunner'
-                           if fp8_block_scaled else 'GemmAllreduceRunner')
+            if fp8_block_scaled:
+                runner_name = 'Fp8BlockScaleGemmAllreduceRunner'
+            elif fp8_rowwise:
+                runner_name = 'Fp8RowwiseGemmAllreduceRunner'
+            else:
+                runner_name = 'GemmAllreduceRunner'
             try:
                 getattr(torch.classes.trtllm, runner_name)
             except RuntimeError:
@@ -5564,6 +5607,11 @@ class Linear(nn.Module):
             except (AttributeError, NotImplementedError):
                 return
             eligible = self._gemm_allreduce_process_group is not None
+            if eligible and fp8_rowwise:
+                # The rowwise op names its group, so a compiled forward reads
+                # only this string.
+                self._gemm_allreduce_group_name = (
+                    self._gemm_allreduce_process_group.group_name)
             # TorchDist agrees on NVLS support during collective preparation.
         self.use_fused_gemm_allreduce = eligible
 
