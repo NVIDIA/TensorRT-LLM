@@ -2227,6 +2227,10 @@ def worker_publish_responses(
                 wrapped = ErrorResponse(rsp.client_id, rsp.error_msg, rsp.request_id)
             else:
                 wrapped = _maybe_wrap_response(worker, rsp)
+                if isinstance(wrapped, ErrorResponse):
+                    # Preparation answered this request with an error and released its
+                    # exports, so a rollback of the batch must not release them again.
+                    released_orig_ids.add(id(rsp))
             prepared_in_order.append(wrapped)
 
             raw_cid = getattr(wrapped, "client_id", None)
