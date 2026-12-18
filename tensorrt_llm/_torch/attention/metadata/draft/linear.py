@@ -29,7 +29,7 @@ if TYPE_CHECKING:
     from ..batch_inputs import MetadataConfig
 
 
-def build_draft_metadata(
+def build_linear_draft_metadata(
     mode: DraftMetadata, *, dense: bool, shared_kv_cache: bool
 ) -> TrtllmCoreMetadata:
     """Build one draft core for the linear draft hooks and forward pass.
@@ -95,7 +95,7 @@ class LinearDraftMetadata(DraftMetadata):
 
     def __init__(self, registry: _Registry, config: MetadataConfig) -> None:
         super().__init__(registry, config)
-        self.draft_metadata = build_draft_metadata(self, dense=False, shared_kv_cache=False)
+        self.draft_metadata = build_linear_draft_metadata(self, dense=False, shared_kv_cache=False)
 
     def init_cuda_graph_metadata(self, graph_metadata: LinearDraftMetadata) -> None:
         self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)

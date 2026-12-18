@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING
 from ..base import _Registry
 from ..core import TrtllmCoreMetadata
 from .base import DraftMetadata
-from .linear import build_draft_metadata
+from .linear import build_linear_draft_metadata
 
 if TYPE_CHECKING:
     from ..batch_inputs import MetadataConfig
@@ -36,7 +36,7 @@ class SharedKVCacheLinearDraftMetadata(DraftMetadata):
 
     def __init__(self, registry: _Registry, config: MetadataConfig) -> None:
         super().__init__(registry, config)
-        self.draft_metadata = build_draft_metadata(self, dense=False, shared_kv_cache=True)
+        self.draft_metadata = build_linear_draft_metadata(self, dense=False, shared_kv_cache=True)
 
     def init_cuda_graph_metadata(self, graph_metadata: SharedKVCacheLinearDraftMetadata) -> None:
         self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)

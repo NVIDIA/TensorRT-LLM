@@ -23,7 +23,7 @@ from ..core import TrtllmCoreMetadata
 from ..sparse import SparseMetadata
 from ..spec_decoding import SpecDecodingMetadata
 from .base import DraftMetadata
-from .linear import build_draft_metadata
+from .linear import build_linear_draft_metadata
 
 if TYPE_CHECKING:
     from ..batch_inputs import MetadataConfig
@@ -38,7 +38,7 @@ class DenseLinearDraftMetadata(DraftMetadata):
 
     def __init__(self, registry: _Registry, config: MetadataConfig) -> None:
         super().__init__(registry, config)
-        self.draft_metadata = build_draft_metadata(self, dense=True, shared_kv_cache=False)
+        self.draft_metadata = build_linear_draft_metadata(self, dense=True, shared_kv_cache=False)
 
     def init_cuda_graph_metadata(self, graph_metadata: DenseLinearDraftMetadata) -> None:
         self.draft_metadata.init_cuda_graph_metadata(graph_metadata.draft_metadata)

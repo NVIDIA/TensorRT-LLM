@@ -1519,7 +1519,6 @@ def test_metadata_v2_draft_loop_restores_binding_and_transitions(
         spec=SpecStepInputs(
             spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
             runtime_draft_len=runtime_draft_len,
-            max_draft_len=runtime_draft_len,
             max_total_draft_tokens=runtime_draft_len,
             tokens_per_gen_step=runtime_draft_len + 1,
         ),
