@@ -45,6 +45,7 @@ from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm._torch.pyexecutor.scheduler import FCFSWaitingQueue
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import ScheduledRequests
+from tensorrt_llm._torch.route_capture import RouteCapture
 from tensorrt_llm.bindings.executor import Request, SamplingConfig
 from tensorrt_llm.bindings.internal.batch_manager import ReqIdsSet
 from tensorrt_llm.inputs.multimodal import (
@@ -455,6 +456,20 @@ def test_v1_pause_keeps_id_until_final_cleanup(
     request = executor_request_to_llm_request(
         item.id, item.request, item.child_req_ids, exclude_last_generation_logits=False
     )
+    assert request.context_current_position == 0
+    assert request.context_chunk_size == request.py_prompt_len == 3
+    capture_batch = ScheduledRequests()
+    capture_batch.context_requests_last_chunk = [request]
+    route_capture = RouteCapture(rank=0)
+    route_capture.prepare(capture_batch)
+    assert route_capture._req_plen[request_id] == 3
+    layout = route_capture._layout
+    assert layout is not None
+    assert layout == [(request_id, position) for position in range(3)]
+    captured_routes = torch.tensor([[[3, 4]], [[5, 6]], [[7, 8]]], dtype=torch.int32)
+    expected_routes = captured_routes.to(torch.int16).clone()
+    route_capture.commit(captured_routes, layout)
+    executor.model_engine.route_capture = route_capture
     request.state = LlmRequestState.GENERATION_IN_PROGRESS
     request.add_new_token(4, 0)
     executor.active_requests = [request]
@@ -485,6 +500,9 @@ def test_v1_pause_keeps_id_until_final_cleanup(
     executor.resource_manager.free_resources.assert_called_once_with(request)
     executor.sampler.release_request.assert_called_once_with(request)
     assert executor._response_channel.result_wait_queues[request_id] is route
+    captured_after_pause = route_capture.assemble(request_id)
+    assert captured_after_pause is not None
+    assert torch.equal(captured_after_pause, expected_routes)
     with pytest.raises(ValueError, match="already in use"):
         executor.executor_request_queue.enqueue_request(new_request())
 
@@ -501,6 +519,7 @@ def test_v1_pause_keeps_id_until_final_cleanup(
     ]
     assert executor.sampler.release_request.call_count == 2
     assert request_id not in executor._response_channel.result_wait_queues
+    assert route_capture.assemble(request_id) is None
     assert executor.executor_request_queue.enqueue_request(new_request()) == request_id
 
 
