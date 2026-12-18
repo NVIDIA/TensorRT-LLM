@@ -784,7 +784,7 @@ def _leader_socket_source(
     link: str | None,
     vrf: str | None,
     port: int | None = None,
-) -> tuple[str | None, str | None, str | None]:
+) -> tuple[str | None, str | None, tuple[str, int] | None, str | None]:
     """Where the leader's TCP connection to a follower whose address is on its card ``device`` leaves.
 
     From the leader's own card on that rail (:func:`_leader_rail_card`, for the
@@ -792,21 +792,22 @@ def _leader_socket_source(
     (``remote_wake.card_address``).
 
     Returns:
-        ``(address, vrf, None)``, with the card's VRF (``None`` without one);
-        ``(None, None, None)`` without the leader's topology (it could not
-        be read), which connects by the main routing table; or
-        ``(None, None, why)`` when no card of the leader's has an address on
-        that rail.
+        ``(address, vrf, card, None)``, with the card's VRF (``None`` without
+        one) and the card, its device and port, which a domain bound to the
+        address names (``remote_wake.TcpDomain``); ``(None, None, None, None)``
+        without the leader's topology (it could not be read), which connects
+        by the main routing table; or ``(None, None, None, why)`` when no card
+        of the leader's has an address on that rail.
     """
     if topology is None:
-        return None, None, None
+        return None, None, None, None
     card = _leader_rail_card(topology, device, link, vrf, port)
     if card is None:
-        return None, None, _no_rail_card(device, link, vrf)
+        return None, None, None, _no_rail_card(device, link, vrf)
     address = remote_wake.card_address(card)
     if address is None:
-        return None, None, f"the leader's {card.device} has no IPv4 address"
-    return address, card.vrf or None, None
+        return None, None, None, f"the leader's {card.device} has no IPv4 address"
+    return address, card.vrf or None, (card.device, card.port), None
 
 
 def _checked_address(address: str, allow_frontend: bool) -> str | None:
@@ -1747,7 +1748,10 @@ class IdleNotificationRuntime:
         # The leader: whom it connects to and from where, its verdict for each pair, and its
         # descriptor for each follower (or why there is none).
         dialing = None
-        plans: dict[int, tuple[str | None, remote_wake.PairChoice | None, str | None]] = {}
+        plans: dict[
+            int,
+            tuple[str | None, tuple[str, int] | None, remote_wake.PairChoice | None, str | None],
+        ] = {}
         # Each dialed follower's address, and the plain dial's source and its VRF, for the port
         # screen.
         screens: dict[int, tuple[str, str | None, str | None]] = {}
@@ -1764,9 +1768,9 @@ class IdleNotificationRuntime:
                 if offers[follower] is None:
                     continue  # its own failure arrives in the allgather
                 address, card, data, why = offers[follower]
-                local = vrf = None
+                local = vrf = source_card = None
                 if card is not None:
-                    local, vrf, refusal = _leader_socket_source(topology, *card)
+                    local, vrf, source_card, refusal = _leader_socket_source(topology, *card)
                     if refusal is not None:
                         led[follower] = refusal
                         continue
@@ -1826,7 +1830,7 @@ class IdleNotificationRuntime:
                     bound = local  # a pinned channel binds its card's address and device
                 gap = 0 if choice is None else choice.measure_gap_ns
                 dialing[follower] = (None if source is None else source.data, note, gap, strict)
-                plans[follower] = (bound, choice, note)
+                plans[follower] = (bound, source_card, choice, note)
                 screens[follower] = (address, local if vrf else None, vrf)
         dialing = self._comm.bcast(dialing, root=0)
         # Each pair's follower card, as this rank knows it: the leader all, a follower its own.
@@ -1863,7 +1867,15 @@ class IdleNotificationRuntime:
                     mine = f"key: {_error_name(error)}"
                 else:
                     try:
-                        domains.append(remote_wake.TcpDomain(self._address))
+                        # The domain names the card that holds its address (its descriptor's
+                        # dev:port), so NIQL binds in that card's VRF; an address with no card
+                        # (the front end's) names none.
+                        device, port = (
+                            (None, None) if self._card is None else (self._card[0], self._card[3])
+                        )
+                        domains.append(
+                            remote_wake.TcpDomain(self._address, device=device, port=port)
+                        )
                         # When the pair pins, both ends say so, an end in a VRF with no device.
                         channel = remote_wake.Channel(
                             domains[0], receive=True, bind_device=pin, pinned=pin is not None
@@ -1885,11 +1897,15 @@ class IdleNotificationRuntime:
             pinned_by_port: dict[int, str] = {}
             if rank == 0:
                 blobs = [None] * size
-                on_address: dict[str | None, remote_wake.TcpDomain] = {}
+                # One domain per address and the card that holds it: two cards may hold one address
+                # in two VRFs.
+                on_address: dict[
+                    tuple[str | None, tuple[str, int] | None], remote_wake.TcpDomain
+                ] = {}
                 for follower in dialing:
                     if theirs[follower] is None:
                         continue  # its own failure arrives in the allgather
-                    local, choice, _ = plans[follower]
+                    local, source_card, choice, _ = plans[follower]
                     pin = choice.src_bind if choice is not None and choice.pin == 1 else None
                     strict = dialing[follower][3] is not None
                     refusal, unpinned, plain_refused = _port_refusal(
@@ -1925,12 +1941,18 @@ class IdleNotificationRuntime:
                         strict = True
                         pinned_by_port[follower] = plain_refused
                     try:
-                        if local not in on_address:
-                            on_address[local] = remote_wake.TcpDomain(local)
-                            domains.append(on_address[local])
+                        # A domain bound to the card's address names that card, so NIQL binds in
+                        # the card's VRF; the main table's source names none.
+                        named = None if local is None else source_card
+                        if (local, named) not in on_address:
+                            device, port = (None, None) if named is None else named
+                            on_address[(local, named)] = remote_wake.TcpDomain(
+                                local, device=device, port=port
+                            )
+                            domains.append(on_address[(local, named)])
                         # A pair that may use only its pinned path never dials the plain one.
                         channel = remote_wake.Channel(
-                            on_address[local],
+                            on_address[(local, named)],
                             receive=False,
                             bind_device=pin,
                             pinned=pin is not None,
@@ -1968,7 +1990,7 @@ class IdleNotificationRuntime:
                 if follower not in agreed or offers_card.get(follower) is None:
                     continue
                 if rank == 0:
-                    _, choice, choice_note = plans[follower]
+                    _, _, choice, choice_note = plans[follower]
                     where = f"for rank {follower}"
                 else:
                     where = f"at rank {rank}"

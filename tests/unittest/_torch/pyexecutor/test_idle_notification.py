@@ -5055,11 +5055,12 @@ class _FakeNiql:
         cards = self.cards if self.cards is not None else tuple(_card(name) for name in names)
         return remote_wake.Topology(numa=0, gpu=None, cards=cards, choice=None, why="ok", line="")
 
-    def tcp_domain(self, address):
+    def tcp_domain(self, address, device=None, port=None):
         if address in self.tcp_refused:
             raise self.tcp_refused[address]
         domain = SimpleNamespace(
             address=address,
+            card=None if device is None else (device, port),
             device="",
             tcp=True,
             rank=getattr(_RANK, "value", None),
@@ -9404,7 +9405,8 @@ def _run_pin_pair(
 
     ``followers`` maps each follower's rank to its card and netdev, and ``rails`` lists the
     leader's cards (device, netdev, address), one per rail. Every card is in ``vrf``, or the
-    leader's in ``leader_vrf`` where it is given. NIQL's descriptions (``describe``:
+    leader's in ``leader_vrf`` where it is given, or in its own VRF where its entry names one (a
+    follower's third field, a rail's fourth). NIQL's descriptions (``describe``:
     (rank, device) or rank -> Endpoint, OSError, or a function of the ``local_ip`` asked for;
     by default each card above) and its verdict
     (``choice``: a PairChoice, or a function of the two endpoints) are stubbed and recorded.
@@ -9413,7 +9415,8 @@ def _run_pin_pair(
     ``no_ports``: ranks whose listeners report no port.
     Returns a namespace with the transports, the first notice's result (``None`` where the group
     keeps the existing wait), every TCP channel's ``(rank, bind device, domain address)`` in the
-    order they opened, its ``(rank, pinned)`` (NIQL's pin flag) and ``(rank, strict)``, the ranks
+    order they opened, every TCP domain's ``(rank, card, address)`` (the card it names: device and
+    port), each channel's ``(rank, pinned)`` (NIQL's pin flag) and ``(rank, strict)``, the ranks
     that dialed the plain listener after a failed pin (``plain_dials``), the verdict's calls (rank,
     source bytes, destination bytes), the descriptions, the pin lines, the route and inactive
     lines, and the collectives.
@@ -9427,16 +9430,18 @@ def _run_pin_pair(
     followers = followers or {1: ("mlx5_0", "ib_p1r1")}
     rails = rails or [("mlx5_0", "ib_p1r1", "127.0.0.1")]
     leader_vrf = vrf if leader_vrf is None else leader_vrf
+    rail_vrf = [rail[3] if len(rail) > 3 else leader_vrf for rail in rails]
+    follower_vrf = {rank: entry[2] if len(entry) > 2 else vrf for rank, entry in followers.items()}
     cards = [
         _card(
             device,
             link="ib",
-            vrf=leader_vrf,
+            vrf=rail_vrf[k],
             address=address,
             netdevs=(netdev,),
             tier=1 if k == 0 else 0,
         )
-        for k, (device, netdev, address) in enumerate(rails)
+        for k, (device, netdev, address, *_) in enumerate(rails)
     ]
     monkeypatch.setattr(
         remote_wake, "topology", lambda *args, **kwargs: _topology(*cards, choice=rails[0][0])
@@ -9444,12 +9449,12 @@ def _run_pin_pair(
     monkeypatch.setattr(remote_wake, "refused_egress", egress or Mock(return_value=None))
     if describe is None:
         describe = {
-            (0, device): _endpoint("host0", device, netdev, address, vrf=leader_vrf)
-            for device, netdev, address in rails
+            (0, device): _endpoint("host0", device, netdev, address, vrf=rail_vrf[k])
+            for k, (device, netdev, address, *_) in enumerate(rails)
         }
-        for rank, (device, netdev) in followers.items():
+        for rank, (device, netdev, *_) in followers.items():
             describe[(rank, device)] = _endpoint(
-                f"host{rank}", device, netdev, "127.0.0.1", vrf=vrf
+                f"host{rank}", device, netdev, "127.0.0.1", vrf=follower_vrf[rank]
             )
     described = []
 
@@ -9483,7 +9488,7 @@ def _run_pin_pair(
             tiers,
             None,
             remote=("tcp",),
-            card=(followers[rank][0], "ib", vrf, 1) if rank else None,
+            card=(followers[rank][0], "ib", follower_vrf[rank], 1) if rank else None,
         )
         executor = _remote_executor(rank)
         with worker.worker(executor):
@@ -9515,6 +9520,7 @@ def _run_pin_pair(
             for channel in fabric.channels
             if channel.tcp
         ],
+        domains=[(domain.rank, domain.card, domain.address) for domain in fabric.tcp_domains],
         pinned=[
             (channel.domain.rank, channel.pinned) for channel in fabric.channels if channel.tcp
         ],
@@ -10007,6 +10013,56 @@ def test_cards_in_vrfs_are_pinned_by_their_vrfs(monkeypatch) -> None:
     )
 
 
+@pytest.mark.parametrize("case", ["vrf", "pinned", "unpinned"])
+def test_each_end_names_the_card_that_holds_its_tcp_address(monkeypatch, case) -> None:
+    """Each end's TCP domain names the card whose address it binds, its descriptor's dev:port, so
+    NIQL binds in the VRF where that card holds the address. The follower names its card. The
+    leader names its card on the follower's rail where it binds that card's address: in a VRF
+    ("vrf"), or where the pair pins ("pinned"). Unpinned outside a VRF ("unpinned"), the main
+    table picks the leader's source, and its domain names no card. Fail-before: no domain named a
+    card, so where two VRFs held the address, NIQL bound by its holders alone."""
+    if case == "vrf":
+        choice = _pin_choice(pin=1, note="pinned: the source to vrf_r1, the destination to vrf_r1")
+        run = _run_pin_pair(monkeypatch, choice, vrf="vrf_r1", pins={0: (1, "ok"), 1: (1, "ok")})
+    else:
+        run = _run_pin_pair(
+            monkeypatch, _pin_choice(**(_PINNED if case == "pinned" else _UNPINNED))
+        )
+    assert [transport for transport, _ in run.results] == ["tcp", "tcp"]
+    leader = None if case == "unpinned" else "127.0.0.1"
+    assert run.domains == [
+        (1, ("mlx5_0", 1), "127.0.0.1"),
+        (0, None if leader is None else ("mlx5_0", 1), leader),
+    ]
+
+
+def test_two_leader_cards_holding_one_address_in_two_vrfs_bind_their_own(monkeypatch) -> None:
+    """The leader's cards on two rails hold one address, 127.0.0.1, each in its own plane's VRF,
+    and a follower is on each rail. The leader opens a domain for each card, named by it, so NIQL
+    binds each dial in its own card's VRF; one domain per address would have bound both in one
+    VRF. Fail-before: the leader opened one domain on that address and named no card."""
+    choice = _pin_choice(pin=1, note="pinned by the VRFs")
+    run = _run_pin_pair(
+        monkeypatch,
+        choice,
+        followers={1: ("mlx5_0", "ib_p1r1", "vrf_r1"), 2: ("mlx5_1", "ib_p1r2", "vrf_r2")},
+        rails=[
+            ("mlx5_0", "ib_p1r1", "127.0.0.1", "vrf_r1"),
+            ("mlx5_1", "ib_p1r2", "127.0.0.1", "vrf_r2"),
+        ],
+        pins={0: (1, "ok"), 1: (1, "ok"), 2: (1, "ok")},
+    )
+    assert [transport for transport, _ in run.results] == ["tcp"] * 3
+    assert sorted(domain for domain in run.domains if domain[0] == 0) == [
+        (0, ("mlx5_0", 1), "127.0.0.1"),
+        (0, ("mlx5_1", 1), "127.0.0.1"),
+    ]
+    assert sorted(domain for domain in run.domains if domain[0] != 0) == [
+        (1, ("mlx5_0", 1), "127.0.0.1"),
+        (2, ("mlx5_1", 1), "127.0.0.1"),
+    ]
+
+
 def test_a_pair_with_a_vrf_at_one_end_tells_niql_at_both(monkeypatch) -> None:
     """The leader's card is in a VRF and the follower's is not: the verdict pins with no device for
     the source (its VRF pins it) and the follower's card's device for the destination. The leader
@@ -10247,8 +10303,8 @@ def test_the_leader_describes_each_port_of_a_device_at_its_own_address(monkeypat
         (("mlx5_0", "roce", "", 2), "roce_p2r2"),
         (("mlx5_0", "ib", "", 1), "ib_p1r1"),
     ]:
-        local, _, refusal = runtime._leader_socket_source(topology, *card)
-        assert refusal is None
+        local, _, named, refusal = runtime._leader_socket_source(topology, *card)
+        assert refusal is None and named == ("mlx5_0", card[3])
         follower = _endpoint("host1", card[0], netdev, "127.0.0.9", port=card[3]).data
         source, choice, note = runtime._leader_choice(topology, None, card, follower, local, cache)
         assert note is None

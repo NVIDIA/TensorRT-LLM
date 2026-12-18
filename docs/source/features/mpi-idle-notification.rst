@@ -318,7 +318,10 @@ VRF before it binds the address, even where ``net.ipv4.ip_nonlocal_bind=1``
 would let a plain bind succeed. A follower's TCP channel therefore listens
 inside the VRF of the interface that carries its address, and the leader
 connects to it from its own card on that rail, inside that card's VRF. No map
-entry is needed for either. Where NIQL cannot read that VRF, it binds plainly
+entry is needed for either. Each end names that card to NIQL (its device and
+port), so NIQL binds in the VRF where that card holds the address, also where
+another VRF holds the same address; an address in two VRFs that no card names
+is not bound. Where NIQL cannot read that VRF, it binds plainly
 only if ``ip_nonlocal_bind`` reads 0, and otherwise fails closed. An address
 that a port outside every VRF holds binds plainly, as before, and the leader
 then connects from the source address the main routing table picks, which the

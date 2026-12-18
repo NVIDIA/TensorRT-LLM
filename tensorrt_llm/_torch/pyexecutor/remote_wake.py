@@ -1554,19 +1554,29 @@ class TcpDomain(_Domain):
     A follower's receiving channel listens on it, and the leader's sending
     channel connects from it; ``None`` (a sending channel only) leaves the
     source to the main routing table. NIQL binds an address that only a VRF
-    holds inside that VRF.
+    holds inside that VRF. With the card that holds the address, ``device``
+    and ``port`` (the card the pair's descriptors and screens name), NIQL
+    binds in the VRF where that card holds it, whatever another holder's
+    VRF; without one, an address held in two VRFs is not bound.
 
     Raises:
         OSError: The helper cannot be loaded, or the domain cannot be opened.
+        ValueError: Only one of ``device`` and ``port`` is given.
     """
 
-    def __init__(self, address: str | None) -> None:
+    def __init__(
+        self, address: str | None, device: str | None = None, port: int | None = None
+    ) -> None:
+        if (device is None) != (port is None):
+            raise ValueError("A TCP domain's card needs both its device and its port")
         super().__init__(remote_library())
         options = _DomainOptions(
             size=ctypes.sizeof(_DomainOptions),
             transports=_TCP,
             cpu=-1,
             comp_vector=-1,
+            device=None if device is None else os.fsencode(device),
+            port=0 if port is None else port,
             gid_index=-1,
             local_ip=None if address is None else address.encode(),
             max_msg=_MAX_MESSAGE,
