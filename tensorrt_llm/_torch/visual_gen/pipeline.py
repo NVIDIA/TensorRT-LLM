@@ -344,6 +344,7 @@ class AdvanceResult:
 
 
 if TYPE_CHECKING:
+    from .action_policy import ActionPolicySpec
     from .cache import CacheAccelerator
     from .config import DiffusionModelConfig, DiffusionPipelineConfig
     from .executor import DiffusionRequest
@@ -1029,6 +1030,19 @@ class BasePipeline(nn.Module):
         Empty by default (pipeline takes no reference inputs).
         """
         return {}
+
+    @property
+    def action_policy_spec(self) -> Optional["ActionPolicySpec"]:
+        """What this pipeline observes and returns as an action policy, or ``None``.
+
+        A pipeline that maps observations to robot actions returns an
+        :class:`~tensorrt_llm._torch.visual_gen.action_policy.ActionPolicySpec`, which
+        callers read from ``VisualGen.action_policy_spec``. One call is one generation,
+        and its observation keys are extra parameters, so such a pipeline also merges
+        ``action_observation_param_specs(spec)`` into :attr:`extra_param_specs`.
+        ``None`` by default (not an action policy).
+        """
+        return None
 
     @property
     def default_generation_params(self) -> dict:

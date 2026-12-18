@@ -11,6 +11,7 @@ from io import BytesIO
 from typing import TYPE_CHECKING, Any, Dict, Generic, List, Optional, TypeVar
 from urllib.parse import urlparse
 
+import numpy as np
 from PIL import Image, UnidentifiedImageError
 
 from tensorrt_llm.inputs.media_io import read_allowed_local_media, sniff_media_kind
@@ -385,6 +386,77 @@ def _b64(key: str, value: str) -> bytes:
         ) from exc
 
 
+def _decode_inline_arrays(extra_params: dict | None, specs) -> None:
+    """Turn nested lists into numpy arrays for extra params declared as arrays.
+
+    JSON has no array type, so a client sends a camera frame or a state row as
+    nested lists. Held as lists, every number is a Python object that the
+    engine walks again each time it deep-copies, logs and pickles the params:
+    two camera frames cost about a second a call that way. Any extra param
+    whose spec type names ``numpy.ndarray`` is converted here, at the HTTP
+    boundary: the list itself, or each list value of a dict. A list that is
+    not one array of numbers stays a list, so the pipeline's validator
+    reports it.
+    """
+    if not extra_params:
+        return
+    for key, value in list(extra_params.items()):
+        if not _declares_array(specs.get(key) if specs else None):
+            continue
+        if isinstance(value, list):
+            extra_params[key] = _numeric_array(value)
+        elif isinstance(value, Mapping):
+            extra_params[key] = {
+                name: _numeric_array(item) if isinstance(item, list) else item
+                for name, item in value.items()
+            }
+
+
+def _numeric_array(value: list) -> Any:
+    """``value`` as a numpy array if it is one array of numbers, else ``value``."""
+    try:
+        array = np.asarray(value)
+    except (TypeError, ValueError, OverflowError):  # ragged nesting, for one
+        return value
+    return array if array.dtype.kind in "iuf" else value
+
+
+def _declares_array(spec) -> bool:
+    """Whether an extra param's spec declares a numpy array."""
+    return spec is not None and "numpy.ndarray" in getattr(spec, "type", "")
+
+
+def loggable_params(params: VisualGenParams, specs) -> VisualGenParams:
+    """``params`` for a request's log line, with the extra params declared as arrays summarized.
+
+    Such params, an action policy's camera frames and robot state for one, are data the
+    client sent rather than settings: the log line gets each array's dtype and shape, not
+    its values. Returns ``params`` itself when nothing is summarized, and never changes it.
+    """
+    extra = params.extra_params
+    if not extra or not specs:
+        return params
+    summarized = {
+        key: _array_summary(value)
+        for key, value in extra.items()
+        if _declares_array(specs.get(key))
+    }
+    if not summarized:
+        return params
+    return params.model_copy(update={"extra_params": {**extra, **summarized}})
+
+
+def _array_summary(value: Any) -> Any:
+    """``value`` with each array or list in it replaced by its dtype and shape, or its length."""
+    if isinstance(value, Mapping):
+        return {name: _array_summary(item) for name, item in value.items()}
+    if hasattr(value, "shape") and hasattr(value, "dtype"):  # numpy arrays and torch tensors
+        return f"<{value.dtype} array {tuple(value.shape)}>"
+    if isinstance(value, (list, tuple)):
+        return f"<{type(value).__name__} of {len(value)} items>"
+    return value
+
+
 def _decode_base64_media(value: str) -> Optional[bytes]:
     payload = value
     if value.startswith("data:"):
@@ -592,6 +664,7 @@ def parse_visual_gen_params(
 
     _warn_if_set_with_no_semantic(request, getattr(generator, "model", None))
     _decode_inline_media(request.extra_params, generator.extra_param_specs)
+    _decode_inline_arrays(request.extra_params, generator.extra_param_specs)
     _merge_extra_params(params, request.extra_params, generator.extra_param_specs)
 
     return params

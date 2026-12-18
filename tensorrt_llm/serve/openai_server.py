@@ -199,6 +199,7 @@ from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.visual_gen_metrics import (
     build_visual_gen_server_timings, build_visual_gen_timing_headers)
 from tensorrt_llm.serve.visual_gen_utils import (check_path_response_policy,
+                                                 loggable_params,
                                                  parse_visual_gen_params,
                                                  path_response_is_disabled,
                                                  request_reads_files)
@@ -5152,8 +5153,9 @@ class OpenAIServer(_VideoRoutesMixin):
             try:
                 params = await self._parse_visual_gen_params(request)
                 logger.info(
-                    f"Generating image: {image_id} with params: {params} and prompt: {request.prompt}"
-                )
+                    f"Generating image: {image_id} with params: "
+                    f"{loggable_params(params, self.generator.extra_param_specs)} "
+                    f"and prompt: {request.prompt}")
                 image_gen_start = time.perf_counter()
                 # Offload the blocking resolve/enqueue off the event loop but
                 # await it (bad params → 400 here); then await generation.
@@ -5427,8 +5429,9 @@ class OpenAIServer(_VideoRoutesMixin):
                     return path_error
                 params = await self._parse_visual_gen_params(request)
                 logger.info(
-                    f"Editing image: {image_id} with params: {params} and prompt: {request.prompt}"
-                )
+                    f"Editing image: {image_id} with params: "
+                    f"{loggable_params(params, self.generator.extra_param_specs)} "
+                    f"and prompt: {request.prompt}")
                 image_edit_start = time.perf_counter()
 
                 submission_ready = asyncio.Event()

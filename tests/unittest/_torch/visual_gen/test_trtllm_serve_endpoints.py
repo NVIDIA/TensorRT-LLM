@@ -40,6 +40,7 @@ from typing import TYPE_CHECKING, Any, Literal, Optional
 from unittest.mock import MagicMock, create_autospec, patch
 
 import httpx
+import numpy as np
 import pytest
 import pytest_asyncio
 import torch
@@ -262,6 +263,7 @@ class MockVisualGen:
         model: str = "test-model",
         supports_image_edit: bool = False,
         ref_slot_specs: Optional[dict] = None,
+        action_policy_spec=None,
     ):
         from types import SimpleNamespace
 
@@ -278,6 +280,9 @@ class MockVisualGen:
         # where validation_error models a coordinator preflight rejection.
         self._generate_error = generate_error
         self._extra_param_specs = extra_param_specs or {}
+        # Stand-in for VisualGen.action_policy_spec: None unless the pipeline is an
+        # action policy.
+        self.action_policy_spec = action_policy_spec
         self._model = model
         self._healthy = True
         self._req_counter = 0
@@ -639,6 +644,43 @@ def checkpoint_policy_video_client(tmp_path):
     client = _create_server(gen, model_name="nvidia/Cosmos3-Edge-Policy-DROID")
     yield client
     os.environ.pop("TRTLLM_MEDIA_STORAGE_PATH", None)
+
+
+# Distinct values per row and column, so a permuted or zeroed payload is caught.
+_ACTION_ROWS = torch.arange(21 * 13, dtype=torch.float32).reshape(1, 21, 13)
+
+
+def _action_policy_generator() -> MockVisualGen:
+    """An action policy: a call returns action rows and no video.
+
+    Its extra parameters are those an action policy declares, so the routes learn from
+    them, not from a model name, that a call's result needs a tensor payload.
+    """
+    from tensorrt_llm._torch.visual_gen.action_policy import (
+        ActionPolicySpec,
+        action_observation_param_specs,
+    )
+
+    spec = ActionPolicySpec(
+        policy_family="test",
+        camera_keys=["exterior", "wrist"],
+        state_dim=8,
+        action_horizon=24,
+        action_dim=13,
+        predicted_video=True,
+    )
+    return MockVisualGen(
+        action_output=_ACTION_ROWS.clone(),
+        extra_param_specs=action_observation_param_specs(spec),
+        action_policy_spec=spec,
+    )
+
+
+@pytest.fixture()
+def action_policy_client(tmp_path, monkeypatch):
+    """Video client serving an action policy."""
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    return _create_server(_action_policy_generator())
 
 
 @pytest.fixture()
@@ -5558,6 +5600,144 @@ class TestTensorOnlyFormatRule:
         specs = self._specs(action_mode=True)
         with pytest.raises(ValueError, match="action_mode"):
             _resolve_tensor_only_format("mp4", {"action_mode": "policy"}, specs)
+
+
+class TestActionPolicyCalls:
+    """An action policy call over the video routes: a JSON observation in, action rows out."""
+
+    OBSERVATION = {
+        "images": {
+            "exterior": [[[[0, 128, 255]] * 6] * 4],
+            "wrist": [[[[0.0, 0.5, 1.0]] * 6] * 4],
+        },
+        "state": [[0.0] * 8],
+    }
+
+    @classmethod
+    def _body(cls, **fields):
+        return {"prompt": "pick up the block", "seed": 3, "extra_params": cls.OBSERVATION, **fields}
+
+    def test_a_call_returns_its_action_rows(self, action_policy_client):
+        resp = action_policy_client.post("/v1/videos/sync", json=self._body())
+        assert resp.status_code == 200, resp.text
+        # No format named: the observation asks for a tensor payload.
+        assert resp.headers["content-disposition"].endswith('.safetensors"')
+        from safetensors.torch import load as load_safetensors
+
+        tensors = load_safetensors(resp.content)
+        assert set(tensors) == {"action"}
+        assert torch.equal(tensors["action"], _ACTION_ROWS[0])
+        # The engine receives the JSON lists as numpy arrays.
+        extra_params = action_policy_client.mock_gen.last_params.extra_params
+        assert set(extra_params["images"]) == set(self.OBSERVATION["images"])
+        for camera, frames in self.OBSERVATION["images"].items():
+            assert isinstance(extra_params["images"][camera], np.ndarray)
+            np.testing.assert_array_equal(extra_params["images"][camera], frames)
+        assert isinstance(extra_params["state"], np.ndarray)
+        np.testing.assert_array_equal(extra_params["state"], self.OBSERVATION["state"])
+
+    @pytest.mark.threadleak(enabled=False)  # FileResponse spawns AnyIO worker threads
+    @pytest.mark.asyncio
+    async def test_a_queued_call_completes_with_its_action_rows(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        client = _create_async_client(_action_policy_generator())
+        try:
+            resp = await client.post("/v1/videos", json=self._body())
+            assert resp.status_code == 202, resp.text
+            video_id = resp.json()["id"]
+            assert await _adrive_job_to_completion(client, video_id) == "completed"
+            content = await client.get(f"/v1/videos/{video_id}/content")
+        finally:
+            await client.aclose()
+        assert content.status_code == 200
+        from safetensors.torch import load as load_safetensors
+
+        assert torch.equal(load_safetensors(content.content)["action"], _ACTION_ROWS[0])
+
+    def test_the_log_line_names_the_observation_shapes_not_its_values(self, action_policy_client):
+        observation = {**self.OBSERVATION, "state": [[0.123456] + [0.0] * 7]}
+        with patch("tensorrt_llm.serve.openai_video_routes.logger.info") as info:
+            resp = action_policy_client.post(
+                "/v1/videos/sync", json=self._body(extra_params=observation)
+            )
+        assert resp.status_code == 200, resp.text
+        [line] = [
+            str(call.args[0])
+            for call in info.call_args_list
+            if call.args and str(call.args[0]).startswith("Generating video")
+        ]
+        assert "<float64 array (1, 8)>" in line
+        assert "<int64 array (1, 4, 6, 3)>" in line
+        assert "0.123456" not in line
+
+    def test_a_video_format_is_refused(self, action_policy_client):
+        resp = action_policy_client.post("/v1/videos/sync", json=self._body(format="mp4"))
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="images")
+
+    def test_an_invalid_observation_is_a_client_error(self, action_policy_client):
+        observation = {**self.OBSERVATION, "state": [[0.0] * 7]}
+        resp = action_policy_client.post(
+            "/v1/videos/sync", json=self._body(extra_params=observation)
+        )
+        assert resp.status_code == 400
+        _assert_llm_envelope(resp.json(), code=400, message_contains="state rows [T, 8]")
+
+
+class TestMissingVideoStillFails:
+    """Only an action policy call that did not ask for video may come back without it.
+
+    Anything else without its video failed, or a guardrail withheld the video: a Cosmos3
+    action request blocked by its video guardrail still holds its trajectory, which must
+    not go out on its own.
+    """
+
+    BODY = {"prompt": "blocked", "size": "64x64", "seconds": 1.0, "fps": 8, "format": "safetensors"}
+
+    @staticmethod
+    def _withheld_video_generator() -> MockVisualGen:
+        """Not an action policy: its output holds a trajectory but no video."""
+        return MockVisualGen(action_output=torch.zeros((32, 8), dtype=torch.float32))
+
+    def test_the_sync_route_fails(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        client = _create_server(self._withheld_video_generator())
+        resp = client.post("/v1/videos/sync", json=self.BODY)
+        assert resp.status_code == 500
+        _assert_llm_envelope(
+            resp.json(),
+            code=500,
+            err_type="InternalServerError",
+            message_contains="Video generation failed",
+        )
+
+    @pytest.mark.asyncio
+    async def test_the_job_fails(self, tmp_path, monkeypatch):
+        monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+        client = _create_async_client(self._withheld_video_generator())
+        try:
+            resp = await client.post("/v1/videos", json=self.BODY)
+            assert resp.status_code == 202, resp.text
+            video_id = resp.json()["id"]
+            assert await _adrive_job_to_completion(client, video_id) == "failed"
+            job = (await client.get(f"/v1/videos/{video_id}")).json()
+            content = await client.get(f"/v1/videos/{video_id}/content")
+        finally:
+            await client.aclose()
+        assert "output.video is None" in job["error"]
+        assert content.status_code != 200
+
+    def test_a_policy_call_that_asked_for_video_fails_without_it(self, action_policy_client):
+        body = TestActionPolicyCalls._body()
+        body["extra_params"] = {**body["extra_params"], "return_video": True}
+        resp = action_policy_client.post("/v1/videos/sync", json=body)
+        assert resp.status_code == 500
+        _assert_llm_envelope(
+            resp.json(),
+            code=500,
+            err_type="InternalServerError",
+            message_contains="Video generation failed",
+        )
 
 
 @pytest.fixture

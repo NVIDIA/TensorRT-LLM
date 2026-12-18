@@ -476,6 +476,14 @@ l0_b200:
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/kernels
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_loading.py::test_minimax_h3_public_visual_gen_api_smoke TIMEOUT (60)
   - visual_gen/modeling_v2/minimax_h3/h3_pipeline/test_quality.py::test_minimax_h3_diffusers_lpips_and_audio_reference[t2va] TIMEOUT (60)
+  # Runway Praxis-1 on SM100: the GPU kernel tests (the CPU tests run on l0_cpu) and policy
+  # calls on both released checkpoints, offline and through trtllm-serve.
+  - unittest/_torch/visual_gen/modeling_v2/models/praxis/ops/test_moe_kernels.py
+  - unittest/_torch/visual_gen/modeling_v2/models/praxis/ops/test_window_attention.py
+  - unittest/_torch/visual_gen/modeling_v2/models/praxis/components/test_kernel_paths.py
+  - visual_gen/modeling_v2/praxis/praxis1/test_smoke.py::test_policy_calls[yam] TIMEOUT (20)
+  - visual_gen/modeling_v2/praxis/praxis1/test_smoke.py::test_policy_calls[droid] TIMEOUT (20)
+  - visual_gen/modeling_v2/praxis/praxis1/test_serve.py::test_videos_sync TIMEOUT (20)
 - condition:
     ranges:
       system_gpu_count:

@@ -320,6 +320,7 @@ def test_an_engine_record_that_fails_is_a_warning_and_the_load_completes(monkeyp
         extra_param_specs={},
         supports_image_edit=False,
         ref_slot_specs={},
+        action_policy_spec=None,
     )
 
     class Loader:

@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# 1-GPU BF16 Runway Praxis-1 video-action policy (DROID single-arm or YAM bimanual).
+# Model: runwayml/praxis-1-droid or runwayml/praxis-1-yam.
+# Used by the offline example (--visual_gen_args).
+#
+# Praxis-1 runs in BF16 on one GPU of SM100 or SM120 and peaks at about 68 GiB of GPU
+# memory (YAM). Its router refuses quantization, parallel layouts, CPU offload and the other
+# options it does not support. Attention and the MoE pick their kernels per GPU, and the
+# attention compiles itself, so pipeline-level torch.compile stays off. Warmup runs a first
+# call and a later call of an episode before the first request.
+#
+# The text encoder (Qwen/Qwen3.5-2B) and the Wan2.2 VAE (Wan-AI/Wan2.2-TI2V-5B-Diffusers)
+# load from their own Hub repos by default. This file leaves their paths out so it stays
+# model-path-agnostic; set pipeline_config.text_encoder_path and pipeline_config.vae_path
+# (or the example's --text_encoder_path and --vae_path) to use local copies.
+torch_compile_config:
+  enable: false

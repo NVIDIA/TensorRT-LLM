@@ -657,7 +657,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
         runtime_lora_cfg = args.runtime_lora_config if args else None
         enable_layerwise_nvtx_marker = bool(args.enable_layerwise_nvtx_marker) if args else False
 
-        from .pipeline_registry import PipelineComponent
+        from .pipeline_registry import PipelineComponent, load_registered_root_config
 
         component = PipelineComponent.TRANSFORMER
         checkpoint_path = Path(checkpoint_dir)
@@ -697,6 +697,7 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                 raise ValueError("MiniMax-H3 ref2va requires the transformer_ref checkpoint.")
             components[PipelineComponent.TRANSFORMER] = components.pop("transformer_ref")
         component_config_dicts: Dict[str, Dict[str, Any]] = {}
+        root_config = None if components else load_registered_root_config(str(checkpoint_path))
 
         if components:
             # ---------- Diffusers directory layout ----------
@@ -738,6 +739,12 @@ class DiffusionPipelineConfig(_VisualGenConfigBase):
                         pretrained_config.boundary_ratio = model_index["boundary_ratio"]
                 if "expand_timesteps" in model_index:
                     pretrained_config.expand_timesteps = bool(model_index["expand_timesteps"])
+        elif root_config is not None:
+            # ---------- Root config.json of a registered non-Diffusers package ----------
+            config_dict = root_config[1]
+            component_config_dicts[component] = config_dict
+            pretrained_config = SimpleNamespace(**config_dict)
+            pretrained_config._name_or_path = str(checkpoint_path)
         else:
             # ---------- Single safetensors ----------
             native_config = cls._try_load_safetensors_config(checkpoint_path)

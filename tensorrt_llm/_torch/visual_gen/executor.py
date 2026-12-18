@@ -57,6 +57,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.visual_gen.args import VisualGenArgs
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.visual_gen.action_policy import ActionPolicySpec
     from tensorrt_llm.visual_gen.params import VisualGenParams
 
 
@@ -554,6 +555,12 @@ class DiffusionRequest:
             )
 
 
+# The failure class of a response whose request the workers ran, but whose output the
+# client could not receive (rebuilding its tensors failed): the request still gets an
+# answer, so nothing waits for it forever.
+OUTPUT_LOST = "output_lost"
+
+
 @dataclass
 class DiffusionResponse:
     """Response with model-specific output.
@@ -567,8 +574,10 @@ class DiffusionResponse:
         error_type: Failure class when ``error_msg`` is set: ``"client"``
             (unusable request content → 400 / ``ValueError``), ``"capacity"``
             (valid request does not fit the deployment → 503 /
-            ``MemoryError``), or ``None`` for unclassified runtime failures
-            (500 / ``RuntimeError``).
+            ``MemoryError``), :data:`OUTPUT_LOST` (the workers ran the request,
+            but the client could not receive its output → 500 /
+            ``RuntimeError`` with ``output_lost`` set), or ``None`` for
+            unclassified runtime failures (500 / ``RuntimeError``).
         generation: Wall-clock time the executor measured around request
             preparation and the engine's inference call (host
             ``time.perf_counter()``), in seconds. Default ``0.0`` so the
@@ -715,6 +724,7 @@ class DiffusionExecutor:
             "extra_param_specs": self.pipeline.extra_param_specs,
             "supports_image_edit": self.pipeline.supports_image_edit,
             "ref_slot_specs": self.pipeline.ref_slot_specs,
+            "action_policy_spec": self.pipeline.action_policy_spec,
         }
 
     def _broadcast_request(self, req: Optional[DiffusionRequest]) -> Optional[DiffusionRequest]:
@@ -1337,6 +1347,7 @@ class DiffusionRemoteClient:
             self.extra_param_specs: Dict = {}
             self.supports_image_edit: bool = False
             self.ref_slot_specs: Dict = {}
+            self.action_policy_spec: Optional["ActionPolicySpec"] = None
 
             # --- Launch workers ---
             # multiprocessing installs its own timeout-less child joins at import
@@ -1450,14 +1461,27 @@ class DiffusionRemoteClient:
             ipc_queue.close()
 
     def enqueue_requests(self, requests: List[DiffusionRequest]) -> List[int]:
-        """Enqueue requests and return their IDs."""
+        """Enqueue requests and return their IDs.
+
+        Raises:
+            RuntimeError: A worker failed, or shutdown has started: a request queued then
+                would never reach the workers.
+        """
         if self._worker_failure is not None:
             raise RuntimeError(self._worker_failure)
 
         req_ids = []
-        for req in requests:
-            self.pending_requests.put(req)
-            req_ids.append(req.request_id)
+        # Under the shutdown lock, so a request is queued before shutdown starts or refused.
+        with self._shutdown_lock:
+            if self._shutdown_started:
+                for req in requests:
+                    self._discard_unsent_request(req)
+                raise RuntimeError(
+                    "The VisualGen executor is shutting down; the request was not queued."
+                )
+            for req in requests:
+                self.pending_requests.put(req)
+                req_ids.append(req.request_id)
         # Record one snapshot per enqueue so a /metrics consumer sees the
         # queued-request transitions even if the dispatcher drains the queue
         # before the next poll.
@@ -1638,8 +1662,7 @@ class DiffusionRemoteClient:
                     if response.request_id == -1:
                         logger.info("DiffusionClient: Received READY signal")
 
-                    if isinstance(response.output, PipelineOutput):
-                        response.output.to_tensor()
+                    response = self._received(response)
 
                     # Schedule the lock acquisition and event setting in the event loop
                     asyncio.run_coroutine_threadsafe(
@@ -1647,6 +1670,28 @@ class DiffusionRemoteClient:
                     )
         except Exception as e:
             logger.error(f"DiffusionClient: Error processing response: {e}")
+
+    @staticmethod
+    def _received(response: DiffusionResponse) -> DiffusionResponse:
+        """``response`` with its output's tensors rebuilt here, or the answer that it was lost.
+
+        When rebuilding fails, such as when a clone cannot be allocated, the request is
+        still answered (:data:`OUTPUT_LOST`), so nothing waits for it forever.
+        """
+        if isinstance(response.output, PipelineOutput):
+            try:
+                response.output.to_tensor()
+            except Exception as e:
+                logger.error(
+                    f"DiffusionClient: Receiving the output of request {response.request_id} "
+                    f"failed: {e}"
+                )
+                return DiffusionResponse(
+                    request_id=response.request_id,
+                    error_msg=f"the workers' output could not be received: {e}",
+                    error_type=OUTPUT_LOST,
+                )
+        return response
 
     async def _store_response(self, response: DiffusionResponse):
         """Store response in the completed_responses dict (async helper).
@@ -1993,6 +2038,7 @@ class DiffusionRemoteClient:
                         self.extra_param_specs = payload.get("extra_param_specs", {})
                         self.supports_image_edit = bool(payload.get("supports_image_edit", False))
                         self.ref_slot_specs = payload.get("ref_slot_specs", {})
+                        self.action_policy_spec = payload.get("action_policy_spec")
                     if self._worker_failure is not None:
                         raise RuntimeError(self._worker_failure)
                     elapsed = time.time() - start_time
