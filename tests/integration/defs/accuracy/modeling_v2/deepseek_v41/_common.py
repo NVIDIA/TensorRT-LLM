@@ -14,7 +14,8 @@
 # limitations under the License.
 """Shared harness for the DeepSeek-V4.1 modeling_v2 accuracy targets.
 
-GB300 uses DeepSeek-V4.1-Flash-1017-NVFP4. RTX PRO 6000 uses the native DeepSeek-V4.1-Flash release.
+GB300 uses DeepSeek-V4.1-Flash-1017-NVFP4, except cep2, which uses DeepSeek-V4.1-Flash-NVFP4. RTX PRO 6000
+uses the native DeepSeek-V4.1-Flash release.
 
 Every test here passes ``modeling_v2="require"`` to ``LLM``. Under ``"auto"`` a configuration that missed
 a target's criteria would quietly fall back to the built-in implementation, pass, and report the built-in's
