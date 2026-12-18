@@ -94,64 +94,75 @@ def test_dkv_requires_matching_physical_page_sizes():
         sender.register(peer.instance_name, peer.instance_rank, peer)
 
 
-@pytest.mark.parametrize("helix", [True, False], ids=["helix-attention-dp", "matched-tp"])
-def test_each_destination_receives_replicated_and_sharded_state_once(helix: bool) -> None:
-    # One slot holds a rank's recurrent head and a side buffer that all senders share.
+def _state_table(heads: int) -> KVCachePageTable:
+    # One slot holds the local recurrent heads and a side buffer that all senders share.
+    state_bytes = heads * 16
     state = MambaLayerGroup(
         pool_group_idx=0,
         local_layers=[LocalLayer(0, 0)],
         pool_views=[
             PoolView(
                 pool_idx=0,
-                buffer_entries=np.array([(0, 0, 16)], dtype=BUFFER_ENTRY_DTYPE),
+                buffer_entries=np.array([(0, 0, state_bytes)], dtype=BUFFER_ENTRY_DTYPE),
                 pool_role=frozenset({"ssm_state"}),
                 mapper_kind=MapperKind.INDEXED,
-                bytes_per_layer=16,
+                bytes_per_layer=state_bytes,
                 bytes_per_head=16,
             ),
             PoolView(
                 pool_idx=0,
-                buffer_entries=np.array([(0, 16, 8)], dtype=BUFFER_ENTRY_DTYPE),
+                buffer_entries=np.array([(0, state_bytes, 8)], dtype=BUFFER_ENTRY_DTYPE),
                 pool_role=frozenset({"ple_ngram_context"}),
                 mapper_kind=MapperKind.REPLICATED,
                 bytes_per_layer=8,
             ),
         ],
     )
-    pool = PhysicalPool(base_address=1024, slot_bytes=24, num_slots=2)
-    dst_base = pool.base_address + pool.slot_bytes
-    table = KVCachePageTable(
+    pool = PhysicalPool(base_address=1024, slot_bytes=state_bytes + 8, num_slots=2)
+    return KVCachePageTable(
         tokens_per_block=64,
         layer_groups=[state],
         pool_groups=[PhysicalPoolGroup(pools=[pool])],
     )
+
+
+@pytest.mark.parametrize("layout", ["helix-attention-dp", "matched-tp", "helix-sender"])
+def test_each_destination_receives_replicated_and_sharded_state_once(layout: str) -> None:
+    src_table = _state_table(1)
+    dst_heads = 4 if layout == "helix-sender" else 1
+    dst_table = _state_table(dst_heads)
+    pool = dst_table.pool_groups[0].pools[0]
+    dst_base = pool.base_address + pool.slot_bytes
     chunk = Chunk([np.array([0])], [CacheKind.STATE], TokenRange(0, 64), True)
-    for rank in range(4):
-        if helix:
+    for rank in range(4 // dst_heads):
+        if layout == "helix-attention-dp":
             gen = _rank_info(tp=2, rank=1, cp=4, cp_rank=rank, adp=True)
             gen.helix_adp_local_tp = True
         else:
-            gen = _rank_info(tp=4, rank=rank)
-        gen.page_table = table
+            gen = _rank_info(tp=4 // dst_heads, rank=rank)
+        gen.page_table = dst_table
         request = RecvReqInfo(1, "gen", gen.instance_rank, [np.array([1])], 7)
         writes = []
         for source in range(4):
-            ctx = _rank_info(tp=4, rank=source, dkv=helix)
+            if layout == "helix-sender":
+                ctx = _rank_info(cp=4, cp_rank=source)
+            else:
+                ctx = _rank_info(tp=4, rank=source, dkv=layout == "helix-attention-dp")
             ctx.instance_name = "ctx"
-            ctx.page_table = table
+            ctx.page_table = src_table
             sender = object.__new__(Sender)
             sender._shutdown = True
             sender._sessions_lock = threading.Lock()
-            sender._registrar = PeerRegistrar(ctx, KVRegionExtractorV1(table))
+            sender._registrar = PeerRegistrar(ctx, KVRegionExtractorV1(src_table))
             sender._registrar.register("gen", gen.instance_rank, gen)
             task = KVSendTask(chunk, DisaggregatedParams(disagg_request_id=7), 0, 64)
-            task._unique_rid = 7
             meta = sender._build_kv_write_meta(task, request)
             for dst, size in zip(meta.dst_ptrs, meta.sizes, strict=True):
-                if dst == dst_base:
-                    assert source == rank
-                writes.append((dst - dst_base, size))
-        assert sorted(writes) == [(0, 16), (16, 8)]
+                offset = dst - dst_base
+                if offset < dst_heads * 16:
+                    assert source == rank * dst_heads + offset // 16
+                writes.append((offset, size))
+        assert sorted(writes) == [(i * 16, 16) for i in range(dst_heads)] + [(dst_heads * 16, 8)]
 
 
 @pytest.mark.parametrize("size, helix_size", [(2, 2), (4, 2), (2, 4)])
