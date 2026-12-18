@@ -6,7 +6,8 @@ bookkeeping through `DFlashWorker.enable_fused_kv_rewind`.
 * Verify (`sample_and_accept_draft_tokens`): a decode-only, uniform, all-greedy step without logits edits or
   watermarking samples its target tokens as the stock path does, then one launch writes the strict acceptance with the
   forced acceptance the worker is configured for (the same RNG pool draws and counter bump as
-  `fused_accept.fused_strict_accept` / `_apply_force_accepted_tokens`). Inside a CUDA-graph capture the same
+  `fused_accept.fused_strict_accept` / `_apply_force_accepted_tokens`; rows outside the engine's real-draft mask keep
+  their natural counts, as there). Inside a CUDA-graph capture the same
   launch also adds 1 to `kv_lens_cuda[:n]` and writes the rewind amount `1 - num_accepted`, which
   `_prepare_kv_for_draft_forward` then takes through the fused KV rewind hook instead of its two launches.
 * KV rewind after the draft (`apply_kv_rewind_after_draft`): inside a capture of a decode-only step, the deferred
@@ -33,7 +34,7 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._torch.speculative.interface import _watermark_active
+from tensorrt_llm._torch.speculative.interface import _real_draft_rows, _watermark_active
 
 #: Requests per step and columns (draft length + 1) the one-CTA kernels take.
 _BB = 256
@@ -67,6 +68,7 @@ def _verify_kernel(
     kv_lens,
     pool,
     counter,
+    real_rows,
     n,
     K,
     mode,
@@ -82,7 +84,8 @@ def _verify_kernel(
 ):
     """accepted[b, :K+1] = int32(target[b*(K+1) : +K+1]); nacc[b] = 1 + the leading draft == target run (mode 0),
     base_total (mode 1), or min(base_total + (pool[(c * counter_stride + b * slot_stride) & pool_mask] < frac),
-    max_total) with c = ++counter (mode 2). kv_flag: also amount[b] = 1 - nacc[b] and kv_lens[b] += 1."""
+    max_total) with c = ++counter (mode 2); with `real_rows`, rows it does not mark take the mode 0 count instead.
+    kv_flag: also amount[b] = 1 - nacc[b] and kv_lens[b] += 1."""
     rows = tl.arange(0, BB)
     rm = rows < n
     cols = tl.arange(0, KB)
@@ -109,6 +112,15 @@ def _verify_kernel(
         r = tl.load(pool + idx, mask=rm, other=1.0)
         na = tl.minimum(base_total + (r < frac).to(tl.int32), max_total)
     na = na.to(tl.int32)
+    if real_rows is not None:
+        dm = rm[:, None] & (cols[None, :] < K)
+        d = tl.load(
+            draft + rows[:, None].to(tl.int64) * d_stride + cols[None, :], mask=dm, other=0
+        ).to(tl.int64)
+        miss = (d != t.to(tl.int64)) & (cols[None, :] < K)
+        natural = (1 + tl.min(tl.where(miss, cols[None, :], K), 1)).to(tl.int32)
+        real = tl.load(real_rows + rows, mask=rm, other=False)
+        na = tl.where(real, na, natural)
     tl.store(nacc + rows, na, mask=rm)
     if kv_flag != 0:
         tl.store(amount + rows, 1 - na, mask=rm)
@@ -224,10 +236,18 @@ def _int32_vector(t, min_numel: int) -> bool:
     )
 
 
-def verify_accept(target, draft, n: int, force: Optional[tuple], kv_lens: Optional[torch.Tensor]):
+def verify_accept(
+    target,
+    draft,
+    n: int,
+    force: Optional[tuple],
+    kv_lens: Optional[torch.Tensor],
+    real_rows: Optional[torch.Tensor] = None,
+):
     """(accepted int32 [n, K + 1], num_accepted int32 [n], rewind amount int32 [n] or None): the strict acceptance of
     `target` [n * (K + 1)] against `draft` [n, K] with `force` (`SpecWorkerBase._fused_force_params`' tuple,
-    or None); with `kv_lens` also `kv_lens[:n] += 1` and the amount `1 - num_accepted`."""
+    or None) applied to the rows `real_rows` marks (bool [n]; None: every row); with `kv_lens` also
+    `kv_lens[:n] += 1` and the amount `1 - num_accepted`."""
     device = target.device
     K = int(draft.shape[1])
     accepted = torch.empty((n, K + 1), dtype=torch.int32, device=device)
@@ -251,6 +271,7 @@ def verify_accept(target, draft, n: int, force: Optional[tuple], kv_lens: Option
         kv_lens if kv_lens is not None else nacc,
         pool if pool is not None else target,
         counter if counter is not None else target,
+        real_rows if force is not None else None,
         n,
         K,
         mode,
@@ -363,6 +384,11 @@ class DepSpecTail:
         ):
             return None
         K = int(draft.shape[1])
+        real = _real_draft_rows(spec_metadata, n)
+        if real is not None and not (
+            real.is_cuda and real.dtype == torch.bool and real.is_contiguous() and real.numel() == n
+        ):
+            return None
         lg = worker._reshape_logits_for_accept(logits, 0, n, spec_metadata)
         if lg.dim() == 1:
             lg = lg.unsqueeze(0)
@@ -374,7 +400,9 @@ class DepSpecTail:
         force = worker._fused_force_params(K, spec_metadata, target.device)
         kv = getattr(attn_metadata, "kv_lens_cuda", None)
         fold_kv = torch.cuda.is_current_stream_capturing() and _int32_vector(kv, n)
-        accepted, nacc, amount = verify_accept(target, draft, n, force, kv if fold_kv else None)
+        accepted, nacc, amount = verify_accept(
+            target, draft, n, force, kv if fold_kv else None, real_rows=real
+        )
         if fold_kv:
             self._kv_handover = (nacc, kv, amount, n)
         return accepted, nacc

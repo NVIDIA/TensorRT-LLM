@@ -9,6 +9,8 @@
 * The step tail's verify launch gives the strict acceptance (natural, fixed and fractional forced acceptance with the
   same counter bump) and the KV-length increment and rewind amount, and its post launch the next input tokens and the
   rewind, as the stock lines do.
+  With the engine's real-draft row mask, the forced counts land on the marked rows only and the others keep their
+  natural counts, as in `fused_accept.fused_strict_accept`.
 * The post-draft KV rewind the step tail defers to the next-input-tokens launch, captured in a CUDA graph and replayed
   with other acceptance counts, gives the stock tokens and the stock rewound KV lengths, with the fused launch and
   with the fallback it takes for operands that launch declines.
@@ -192,6 +194,45 @@ def test_tail_launches_match_stock(requests, force):
     kv_rewound[0:n].clamp_(min=0)
     out = tail.post_tokens(rows, counts, order, next_draft, n, kv, amount)
     assert torch.equal(out, expected) and torch.equal(kv, kv_rewound)
+
+
+@needs_sm103
+@pytest.mark.parametrize("requests", [3, 256])
+@pytest.mark.parametrize("force", [0.0, 2.0, 2.6])
+def test_forced_acceptance_follows_draft_availability(requests, force):
+    g = torch.Generator(device="cuda")
+    g.manual_seed(requests * 17 + 3)
+    n, k = requests, 7
+    target = torch.randint(0, 50, (n * (k + 1),), device="cuda", generator=g)
+    draft = target.view(n, k + 1)[:, :k].to(torch.int32).clone()
+    real = torch.arange(n, device="cuda") % 2 == 0
+    # Rows outside the mask reject their first draft, so a forced count there would show.
+    cut = torch.randint(0, k + 1, (n, 1), device="cuda", generator=g).masked_fill(~real[:, None], 0)
+    draft = torch.where(torch.arange(k, device="cuda") >= cut, (draft + 1) % 50, draft)
+    _, natural = strict_accept(target, draft, 0, n)
+
+    params = None
+    counters = [torch.tensor(9, dtype=torch.int64, device="cuda") for _ in range(2)]
+    if force:
+        whole = int(force)
+        frac = force - whole
+        base, top = min(whole + 1, k + 1), k + 1
+        pool = torch.rand(1 << 16, device="cuda", generator=g)
+        params = [(base, top, frac, pool, c, 6007, 1009, 1 << 16) for c in counters]
+        stock_accepted, stock_counts = fused_strict_accept(
+            target, draft, 0, n, params[0], real_draft_rows=real
+        )
+    else:
+        stock_accepted, stock_counts = strict_accept(target, draft, 0, n)
+    kv = torch.randint(0, 1000, (n,), device="cuda", generator=g, dtype=torch.int32)
+    kv_after = kv + 1
+    accepted, counts, amount = tail.verify_accept(
+        target, draft, n, None if params is None else params[1], kv, real_rows=real
+    )
+    assert torch.equal(accepted, stock_accepted) and torch.equal(counts, stock_counts)
+    assert torch.equal(counts[~real], natural[~real])
+    assert torch.equal(kv, kv_after) and torch.equal(amount, 1 - stock_counts)
+    assert torch.equal(counters[0], counters[1])
 
 
 def _stock_force(nacc, nc, k, force, pool, counter):
