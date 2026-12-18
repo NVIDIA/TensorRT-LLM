@@ -322,12 +322,12 @@ class KVCacheV2Scheduler(RequestScheduler):
         preempt_least_prefill_progress: Optional[bool] = None,
         store_lease_touch: Optional[bool] = None,
         srpt_aging: Optional[bool] = None,
-        srpt_max_wait_passes: Optional[int] = None,
         ctx_oop_retry_gate: Optional[bool] = None,
         context_chunk_cap: Optional[ContextChunkCapConfig] = None,
         context_demotion_probe: bool = False,
         native_generation_admission: bool = False,
         connector_admission: Optional[KvCacheConnectorAdmissionConfig] = None,
+        srpt_max_wait_passes: Optional[int] = None,
         no_mix: bool = False,
         no_mix_decode_interval: int = 0,
     ) -> None:
@@ -405,6 +405,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 offer needs. Its `max_uncharged_parks` sets how many parking
                 first chunks per pass the scheduler admits with a 0-token
                 charge. Needs context chunking.
+            srpt_max_wait_passes: With srpt_aging, the passes a context
+                request waits before it is aged, or None for 600.
             no_mix: Never run context chunks and generation rows in one step
                 (RuntimeHooks.no_mix_steps).
             no_mix_decode_interval: With no_mix, the scheduling passes after
