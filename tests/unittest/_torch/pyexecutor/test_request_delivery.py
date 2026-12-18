@@ -2,13 +2,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 import pytest
 
 from tensorrt_llm._torch.pyexecutor import request_delivery
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmResponse
-from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.request_delivery import RankZeroIOGate, ResponseChannel
 
 pytestmark = pytest.mark.cpu_only
 
@@ -164,3 +165,41 @@ def test_a_single_sequence_error_does_not_end_its_key():
     channel = ResponseChannel()
     channel.publish([(1, _response(1, client_id=1)), (1, LlmResponse(request_id=1, client_id=1))])
     assert len(channel.await_any(0, is_shutdown=lambda: False)) == 2
+
+
+def test_ordered_postproc_rejects_single_request_waits() -> None:
+    channel = ResponseChannel()
+    channel.ordered_postproc = True
+    with pytest.raises(RuntimeError, match="await_any"):
+        _await_single(channel, 1, timeout=0)
+
+
+@pytest.mark.parametrize("timeout_ms", [1, 30])
+def test_gate_wait_uses_remaining_deadline(
+    monkeypatch: pytest.MonkeyPatch, timeout_ms: int
+) -> None:
+    now = 0.0
+    monkeypatch.setattr(request_delivery, "time", SimpleNamespace(monotonic=lambda: now))
+    gate = RankZeroIOGate(timeout_ms)
+    waits: list[float] = []
+    monkeypatch.setattr(gate._condition, "wait", waits.append)
+
+    gate.defer()
+    now = 0.00025
+    gate.wait()
+    assert waits == [pytest.approx(timeout_ms / 1000 - now)]
+
+    waits.clear()
+    now = timeout_ms / 1000
+    gate.wait()
+    assert not waits
+
+
+def test_gate_deadline_without_notification() -> None:
+    gate = RankZeroIOGate(1)
+    gate.defer()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            pool.submit(gate.wait).result(timeout=1)
+        finally:
+            gate.resume(shutdown=True)

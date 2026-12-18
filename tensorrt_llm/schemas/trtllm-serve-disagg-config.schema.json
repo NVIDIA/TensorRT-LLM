@@ -3004,7 +3004,7 @@
         },
         "enable_client_io_during_gpu_wait": {
           "default": false,
-          "description": "With the overlap scheduler, publish the iteration's responses and parse newly received requests while the executor waits on the GPU, so the response and request threads do not compete with the executor's own host work. Responses reach clients up to one iteration later, and a new request is scheduled up to one iteration later.",
+          "description": "With overlap and pipeline parallel size 1, publish responses and parse new requests during GPU waits. Either can take one extra iteration. Early first tokens bypass staging. A positive executor_runtime_config.rank0_io_gate_ms replaces the intake wait but preserves response staging.",
           "status": "prototype",
           "title": "Enable Client Io During Gpu Wait",
           "type": "boolean"
@@ -3189,6 +3189,19 @@
           "description": "[EXPERIMENTAL] Environment variable overrides. NOTE: import-time-cached env vars in the code won't update unless the code fetches them from os.environ on demand.",
           "status": "prototype",
           "title": "Env Overrides"
+        },
+        "executor_runtime_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExecutorRuntimeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional executor I/O scheduling and response delivery settings.",
+          "status": "prototype"
         },
         "force_dynamic_quantization": {
           "default": false,
@@ -5890,6 +5903,40 @@
         "dtype"
       ],
       "title": "EncodeExtraInputSpec",
+      "type": "object"
+    },
+    "ExecutorRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "Configure executor I/O scheduling and streaming response delivery.",
+      "properties": {
+        "packed_postproc": {
+          "default": false,
+          "description": "Forward packed stream updates from attention DP peers to MPI worker-side IPC postprocessing workers. Requires the engine protocol mode to be off and num_postprocess_workers above zero.",
+          "title": "Packed Postproc",
+          "type": "boolean"
+        },
+        "rank0_io_gate_ms": {
+          "default": 0,
+          "description": "Maximum delay in milliseconds for rank-zero MPI worker I/O during a forward or sampling launch. Requires overlap and pipeline parallel size 1. Zero disables the gate. A positive value replaces the intake wait of enable_client_io_during_gpu_wait but preserves its response staging.",
+          "maximum": 30,
+          "minimum": 0,
+          "title": "Rank0 Io Gate Ms",
+          "type": "integer"
+        },
+        "stage_responses": {
+          "default": false,
+          "description": "With overlap and pipeline parallel size 1, publish responses at the next GPU wait without changing request intake. This can add one iteration. Early first tokens bypass staging.",
+          "title": "Stage Responses",
+          "type": "boolean"
+        },
+        "stagger_stream_interval": {
+          "default": false,
+          "description": "Spread periodic stream responses across decoding iterations by request ID. Keep the first content and final emission rules.",
+          "title": "Stagger Stream Interval",
+          "type": "boolean"
+        }
+      },
+      "title": "ExecutorRuntimeConfig",
       "type": "object"
     },
     "GenPreemptionConfig": {
@@ -12626,7 +12673,7 @@
     },
     "enable_client_io_during_gpu_wait": {
       "default": false,
-      "description": "With the overlap scheduler, publish the iteration's responses and parse newly received requests while the executor waits on the GPU, so the response and request threads do not compete with the executor's own host work. Responses reach clients up to one iteration later, and a new request is scheduled up to one iteration later.",
+      "description": "With overlap and pipeline parallel size 1, publish responses and parse new requests during GPU waits. Either can take one extra iteration. Early first tokens bypass staging. A positive executor_runtime_config.rank0_io_gate_ms replaces the intake wait but preserves response staging.",
       "status": "prototype",
       "title": "Enable Client Io During Gpu Wait",
       "type": "boolean"
@@ -12811,6 +12858,19 @@
       "description": "[EXPERIMENTAL] Environment variable overrides. NOTE: import-time-cached env vars in the code won't update unless the code fetches them from os.environ on demand.",
       "status": "prototype",
       "title": "Env Overrides"
+    },
+    "executor_runtime_config": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ExecutorRuntimeConfig"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Optional executor I/O scheduling and response delivery settings.",
+      "status": "prototype"
     },
     "force_dynamic_quantization": {
       "default": false,

@@ -141,7 +141,8 @@ target_include_directories(${TRTLLM_NB_MODULE}
                            PRIVATE ${TRTLLM_FMHA_PARAMS_GENERATED_INCLUDE_DIR})
 target_include_directories(${TRTLLM_NB_MODULE}
                            PRIVATE ${ENGINE_WIRE_INCLUDE_DIRS})
-add_dependencies(${TRTLLM_NB_MODULE} engine_wire_proto)
+add_subdirectory(postproc)
+add_dependencies(${TRTLLM_NB_MODULE} engine_wire_proto _postproc)
 # protobuf's own target: PyTorch's CMake package can define
 # protobuf::libprotobuf
 target_link_libraries(${TRTLLM_NB_MODULE} PRIVATE libprotobuf)

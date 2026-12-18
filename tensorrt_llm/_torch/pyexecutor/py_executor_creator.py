@@ -729,6 +729,7 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         raise ValueError(
             "Context parallelism is not supported for non-generation models; "
             "set context_parallel_size=1.")
+    runtime = llm_args.executor_runtime_config
     checks = (
         ("lora_config", llm_args.lora_config is not None),
         ("speculative_config", llm_args.speculative_config is not None),
@@ -742,6 +743,8 @@ def _check_scheduled_encoder_support(llm_args: TorchLlmArgs,
         ("sleep_config", llm_args.sleep_config is not None),
         ("store_host_donor", llm_args.store_host_donor is not None),
         ("orchestrator_type='ray'", llm_args.orchestrator_type == "ray"),
+        ("executor_runtime_config", runtime is not None
+         and bool(runtime.model_dump(exclude_defaults=True))),
         ("enable_client_io_during_gpu_wait",
          llm_args.enable_client_io_during_gpu_wait),
     )

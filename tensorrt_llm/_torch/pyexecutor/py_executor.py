@@ -169,7 +169,7 @@ from .perf_metrics_manager import PerfMetricsManager, arm_gpu_timestamps
 from .pp_utils import (MpiProgressPump, PPCommTag, get_with_mpi_progress,
                        make_mpi_progress_exit_hook, make_mpi_progress_pump)
 from .profiling import ProfileController, PyExecutorProfileManager
-from .request_delivery import ResponseChannel, mark_shutdown
+from .request_delivery import RankZeroIOGate, ResponseChannel, mark_shutdown
 from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
@@ -1111,10 +1111,12 @@ class PyExecutor:
                                            List[LlmRequest]]] = None
     # The longest a received request waits for its parse to overlap a GPU wait.
     INTAKE_WAIT_BOUND_S = 0.03  # 30 ms
-    # enable_client_io_during_gpu_wait state, written by the executor thread; the
-    # request-intake thread reads _fetch_may_block (wait_for_intake_window). Declared on
-    # the class: an instance built without __init__ publishes its responses directly.
+    # The executor owns staging. Intake reads _fetch_may_block to avoid waiting
+    # while the executor waits for requests. Bare executors publish directly.
     client_io_during_gpu_wait = False
+    _stagger_stream_interval = False
+    _stage_responses_enabled = False
+    _r0_io_gate: Optional[RankZeroIOGate] = None
     _stage_responses = False
     # (request id, response, result queue) entries.
     _staged_responses: list[tuple[int, LlmResponse,
@@ -1418,6 +1420,17 @@ class PyExecutor:
         self.max_num_tokens = self.llm_args.max_num_tokens
         self.print_log = self.llm_args.print_iter_log
         self.client_io_during_gpu_wait = self.llm_args.enable_client_io_during_gpu_wait
+        runtime_config = self.llm_args.executor_runtime_config
+        self._stagger_stream_interval = runtime_config is not None and runtime_config.stagger_stream_interval
+        overlap_leader = (not disable_overlap_scheduler and self.dist.rank == 0
+                          and self.dist.pp_size == 1)
+        self._stage_responses_enabled = (runtime_config is not None
+                                         and runtime_config.stage_responses
+                                         and overlap_leader)
+        self._r0_io_gate = (RankZeroIOGate(runtime_config.rank0_io_gate_ms)
+                            if runtime_config is not None
+                            and runtime_config.rank0_io_gate_ms
+                            and overlap_leader else None)
         # Responses held for the next GPU wait.
         self._staged_responses = []
         self._staged_retirements: List[int] = []
@@ -2849,6 +2862,8 @@ class PyExecutor:
             # enforces, not this one.
             raise
         finally:
+            if (gate := self._r0_io_gate) is not None:
+                gate.resume(shutdown=True)
             try:
                 node_server = getattr(self, "_openengine_node_server", None)
                 if node_server is not None:
@@ -3529,6 +3544,8 @@ class PyExecutor:
         Args:
             id (int): The request id for which to cancel the response
         """
+        if self._r0_io_gate is not None:
+            self._r0_io_gate.resume()
         self.executor_request_queue.enqueue_cancel_request(id)
 
     def _cancel_context_transfer(self, client_id: int) -> None:
@@ -3539,6 +3556,8 @@ class PyExecutor:
         Args:
             client_id: Original frontend identity of the retained CTX request.
         """
+        if (gate := self._r0_io_gate) is not None:
+            gate.resume()
         self.executor_request_queue.enqueue_context_transfer_cancel(client_id)
 
     def _start_mpi_progress_thread(self) -> None:
@@ -3766,6 +3785,8 @@ class PyExecutor:
             release_model_owned_graphs: bool = False,
             preserve_kv_cache_managers: bool = False) -> bool:
         """Stop execution and release GPU resources; retain model ownership."""
+        if (gate := self._r0_io_gate) is not None:
+            gate.resume(shutdown=True)
         if getattr(self, "_shutdown_runtime_complete", False):
             # A donor whose earlier retirement failed is retried here.
             self._retire_store_host_donor()
@@ -9356,6 +9377,7 @@ class PyExecutor:
         # the action runs against a quiescent executor and nothing consumes it
         # later from a per-rank code path.
         self._retire_inflight_batch_for_control()
+        self._flush_staged_responses()
         self.control_requests.pop(0)
         control_id = getattr(pending, "control_id", None)
         self._active_control_id = control_id
@@ -10007,6 +10029,7 @@ class PyExecutor:
         # release) runs after the next forward is queued instead of before the
         # next batch's preparation.
         defer_kv_close = self._defer_generation_only_release
+        io_gate = self._r0_io_gate
         if defer_kv_close:
             self.kv_cache_manager.enable_deferred_close(True)
         # The events' optional per-iteration call (ExecutorEvents).
@@ -10165,6 +10188,8 @@ class PyExecutor:
                 gpu_forward_start = gpu_forward_end = gpu_sample_end = None
                 fwd_timing = None
                 if can_queue:
+                    if io_gate is not None and self.previous_batch is not None:
+                        io_gate.defer()
                     if self.kv_cache_transceiver:
                         # Return the first token to the client. This
                         # iteration's transfer flush delivers it before any
@@ -10234,6 +10259,8 @@ class PyExecutor:
                     # Closes left by the previous iteration's terminations.
                     self.kv_cache_manager.flush_deferred_closes()
 
+                if io_gate is not None:
+                    io_gate.resume()
                 # Staged responses go out now, so the response threads work
                 # while this thread waits on the sampler event below.
                 self._flush_staged_responses()
@@ -10284,6 +10311,7 @@ class PyExecutor:
                         # Pair the attention-DP gather invoked by
                         # `_emit_first_token_responses` on the active branch.
                         self._enqueue_responses([])
+                        self._flush_staged_responses()
 
                 # Flush outside the conditional so that all DP ranks
                 # participate in the tp_gather collective even when
@@ -10301,6 +10329,8 @@ class PyExecutor:
                 sample_state = None
                 sample_timing = None
                 if batch_outputs is not None:
+                    if io_gate is not None:
+                        io_gate.defer()
                     guided_decoder_failed_requests = None
                     # The one-model speculative sampler only moves the forward's
                     # outputs into its stores, and the next forward reads those
@@ -10329,6 +10359,8 @@ class PyExecutor:
                                 scheduled_batch, batch_outputs)
 
                     assert sample_state is not None, "Sampling failed"
+                    if io_gate is not None:
+                        io_gate.resume()
 
                     # Handle guided decoder errors after _sample_async to avoid state conflicts.
                     # If called before, failed requests would be marked as GENERATION_COMPLETE,
@@ -16158,11 +16190,19 @@ class PyExecutor:
         publish those that must not wait longer: all of them when this rank has no
         active request (the request fetch may block), and any held through a whole pass."""
         self._loop_iteration += 1
-        self._stage_responses = self.client_io_during_gpu_wait
+        self._stage_responses = (self.client_io_during_gpu_wait
+                                 or self._stage_responses_enabled)
         if self._staged_responses and (not self.active_requests
                                        or self._loop_iteration - self._staged_at
                                        > 1):
             self._flush_staged_responses()
+
+    def wait_for_r0_io_window(self) -> None:
+        """Defer worker I/O only while the busy overlap loop launches work."""
+        if (self._r0_io_gate is not None and not self.is_shutdown
+                and self.active_requests and not self._fetch_may_block
+                and self.previous_batch is not None):
+            self._r0_io_gate.wait()
 
     def wait_for_intake_window(self) -> None:
         """Called on the request-intake thread between receiving a request and
@@ -16274,6 +16314,7 @@ class PyExecutor:
             new_responses.append((request.py_request_id, response))
 
         self._enqueue_responses(new_responses)
+        self._flush_staged_responses()
 
     def _should_emit_response(self,
                               request: LlmRequest,
@@ -16281,9 +16322,9 @@ class PyExecutor:
                               first_gen_emit: bool = False) -> bool:
         """Whether ``_handle_responses`` emits a response for ``request`` now.
 
-        Emits on decoding iteration 1, on finish, every ``stream_interval``
-        iterations, on the first generation-only content, and on iterations
-        ``2..first_content_emit_iters``.
+        Emit on finish, first generation content, the configured initial
+        iterations and periodic flushes. Stagger only periodic streaming
+        flushes. Early emission can already have sent iteration one.
         """
         decoding_iter = request.py_decoding_iter
         if request.is_finished:
@@ -16295,7 +16336,13 @@ class PyExecutor:
         if (self.first_content_emit_iters > 1
                 and 1 < decoding_iter <= self.first_content_emit_iters):
             return True
-        return first_gen_emit or decoding_iter % self.stream_interval == 0
+        if first_gen_emit:
+            return True
+        if (self.stream_interval > 1 and self._stagger_stream_interval
+                and request.streaming):
+            # Mix strided attention-DP request IDs before taking the interval.
+            decoding_iter += (request.py_request_id * 2654435761) >> 16
+        return decoding_iter % self.stream_interval == 0
 
     def _create_request_response(
             self, request: LlmRequest,
