@@ -471,6 +471,22 @@ def test_multi_item_graph_validates_declared_inputs_before_eager_fallback() -> N
     assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
 
 
+def test_multi_item_batch_runs_eagerly_without_context_logits() -> None:
+    runner = _graph_enabled_runner()
+    graph = runner._encoder_cuda_graph_runner
+    graph.multi_item_graph_metadata = Mock(
+        return_value=(Mock(), encoder_module.MultiItemEncoderKey((4,)))
+    )
+    runner._stage_encoder_tokens = Mock(return_value={})
+    batch = PackedInputs([11, 12, 13, 14], [4], [[1, 1]], gather_context_logits=False)
+
+    runner._prepare_inputs(batch)
+
+    graph.multi_item_graph_metadata.assert_not_called()
+    runner._prepare_encoder_batch.assert_called_once()
+    assert runner._prepare_encoder_batch.call_args.kwargs["allow_cuda_graph"] is False
+
+
 @pytest.mark.parametrize("key", [None, encoder_module.MultiItemEncoderKey((4,))])
 def test_multi_item_batch_runs_eagerly_with_undeclared_tensor(
     key: encoder_module.MultiItemEncoderKey | None,
