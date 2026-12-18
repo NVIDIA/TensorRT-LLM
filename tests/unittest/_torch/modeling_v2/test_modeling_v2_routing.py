@@ -46,6 +46,8 @@ from tensorrt_llm._torch.modeling_v2._features import (
     BasicFeature,
     MoeLoadBalancer,
     PrefillCudaGraph,
+    ReturnRoutedExperts,
+    Sleep,
 )
 from tensorrt_llm._torch.modeling_v2._router_index import (
     _RESOLVED_MODES,
@@ -2442,11 +2444,15 @@ def _m31_route(monkeypatch):
     import types
 
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
+    from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
     for topology, (directory, name) in _M31_TARGETS.items():
         stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
-        attrs = {"__module__": stub.__name__, "uses_catalog_megamoe": topology == "dep"}
+        attrs: dict[str, object] = {"__module__": stub.__name__}
+        if topology == "dep":
+            attrs["opt_in_feature_checks"] = (ReturnRoutedExperts, Sleep)
+            attrs["sleep_blocked_reason"] = SymmWorkspace.CHECKPOINT_BLOCKED_REASON
         setattr(stub, name, type(name, (), attrs))
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MXFP8)
@@ -2578,12 +2584,22 @@ def test_minimax_m3_1_dep_does_not_ignore_a_requested_placement() -> None:
     [
         ({"enable_return_routed_experts": True}, "enable_return_routed_experts"),
         ({"sleep_config": {}}, "sleep_config.*MegaMoE symmetric workspace"),
-        ({"env_overrides": {"ENABLE_PERFECT_ROUTER": "expert_ids"}}, "ENABLE_PERFECT_ROUTER"),
     ],
 )
 def test_minimax_m3_1_dep_advanced_features(options: dict, reason: str) -> None:
     kwargs = dict(kv_cache_config=dict(dtype="nvfp4"), **options)
     _declined(_m31_model_config("dep"), kwargs, match=f"Sm107Dep does not support {reason}")
+    other = modeling_v2_resolve(_m31_model_config("tp4"), _llm_args("require", **kwargs))
+    assert other is not None and other.__name__ == _M31_TARGETS["tp4"][1]
+
+
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+def test_minimax_m3_1_dep_declines_perfect_router_before_feature_checks() -> None:
+    kwargs = dict(
+        kv_cache_config=dict(dtype="nvfp4"), env_overrides={"ENABLE_PERFECT_ROUTER": "expert_ids"}
+    )
+    with _router_index.without_feature_checks():
+        _declined(_m31_model_config("dep"), kwargs, match="ENABLE_PERFECT_ROUTER='expert_ids'")
     other = modeling_v2_resolve(_m31_model_config("tp4"), _llm_args("require", **kwargs))
     assert other is not None and other.__name__ == _M31_TARGETS["tp4"][1]
 

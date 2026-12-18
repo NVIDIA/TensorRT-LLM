@@ -97,7 +97,7 @@ from tensorrt_llm._torch.custom_ops import BufferKind
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE, sm_reserve
 from tensorrt_llm._torch.distributed import AllReduceParams
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
+from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph, ReturnRoutedExperts, Sleep
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.bmm_out import bmm_out
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._torch.modeling_v2.catalog.moe.megamoe_cutedsl_nvfp4 import megamoe_cutedsl_nvfp4
@@ -4976,7 +4976,8 @@ class ModelingV2KimiK3Nvfp4Sm107Dep16(KimiK3DefaultWeights, PreTrainedModel):
     # The optimizations this target's code is built for (a record: the code reads none of it).
     K3_CONSTANTS: ClassVar[K3Sm107Constants] = CONSTANTS
 
-    uses_catalog_megamoe = True
+    opt_in_feature_checks = (ReturnRoutedExperts, Sleep)
+    sleep_blocked_reason = SymmWorkspace.CHECKPOINT_BLOCKED_REASON
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = KimiK3DefaultForCausalLM.mamba_metadata_cls
 

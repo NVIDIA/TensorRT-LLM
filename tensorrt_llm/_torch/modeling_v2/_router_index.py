@@ -487,6 +487,15 @@ def _refuse_unhonored_moe_tactic(
     )
 
 
+def require_checkpoint_router(llm_args: TorchLlmArgs) -> None:
+    """Decline a router override for a target that only runs the checkpoint router."""
+    name = "ENABLE_PERFECT_ROUTER"
+    overrides = getattr(llm_args, "env_overrides", None) or {}
+    value = str(overrides[name]) if name in overrides else os.environ.get(name)
+    if value in ("1", "expert_ids"):
+        raise NoTarget(f"The target requires the checkpoint router, got {name}={value!r}")
+
+
 def moe_eplb_mode(config: "ModelConfig") -> Optional[str]:
     """The EPLB mode the engine runs this deployment with, for a route to gate layouts on.
 

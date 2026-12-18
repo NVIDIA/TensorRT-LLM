@@ -16,8 +16,10 @@ from transformers import PretrainedConfig
 
 from tensorrt_llm._torch.attention import mla_rope_hadamard
 from tensorrt_llm._torch.model_config import ModelConfig
-from tensorrt_llm._torch.modeling_v2 import _router_index
+from tensorrt_llm._torch.modeling_v2 import _features, _router_index
+from tensorrt_llm._torch.modeling_v2._features import ReturnRoutedExperts, Sleep
 from tensorrt_llm._torch.modeling_v2._router_index import modeling_v2_resolve
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
@@ -218,14 +220,22 @@ def _high_throughput_target(_on_sm107, monkeypatch):
     assert spec is not None
     monkeypatch.setitem(sys.modules, package, module_from_spec(spec))
     from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput._mtp_config import (  # noqa: E501
-        uses_megamoe_workspace,
+        supports_sleep,
     )
+
+    monkeypatch.setattr(_features, "_DECORATED_TARGETS", _features._DECORATED_TARGETS.copy())
+    monkeypatch.setattr(Sleep, "_declared", Sleep._declared.copy())
+
+    @Sleep.supported(when=supports_sleep)
+    class StepTarget:
+        """Prefill and decode share the same workspace requirement."""
 
     _stub_target(
         monkeypatch,
         _GLM52_HIGH_THROUGHPUT_TARGET,
-        uses_catalog_megamoe=True,
-        uses_megamoe_workspace=staticmethod(uses_megamoe_workspace),
+        step_targets=(StepTarget,),
+        opt_in_feature_checks=(ReturnRoutedExperts, Sleep),
+        sleep_blocked_reason=SymmWorkspace.CHECKPOINT_BLOCKED_REASON,
     )
 
 

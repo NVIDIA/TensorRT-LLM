@@ -37,7 +37,13 @@ from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, moe_eplb_mode, routes
+from ..._router_index import (
+    NoTarget,
+    engine_kv_cache_quant_algo,
+    moe_eplb_mode,
+    require_checkpoint_router,
+    routes,
+)
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -743,6 +749,7 @@ def route(
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx
         if not m31_refused and m31_topology == "dep":
+            require_checkpoint_router(llm_args)
             _check_m31_dep(model_config, text_config)
             from .minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,

@@ -411,31 +411,33 @@ def test_route_returns_the_target_class_only_on_sm107():
         routing.route(model_config, llm_args, (10, 3))
 
 
-def test_dep16_advanced_features_use_worker_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_dep16_advanced_features(monkeypatch: pytest.MonkeyPatch) -> None:
     worker = _worker(_DEP16_RECIPE, "gen")
     config = _model_config(_mapping(worker))
-    name = "ENABLE_PERFECT_ROUTER"
-    monkeypatch.setenv(name, "0")
-    args = _llm_args(
-        worker,
-        env_overrides={name: "expert_ids"},
-        sleep_config={},
-        enable_return_routed_experts=True,
-    )
+    monkeypatch.delenv("ENABLE_PERFECT_ROUTER", raising=False)
+    args = _llm_args(worker, sleep_config={}, enable_return_routed_experts=True)
     target = routing.route(config, args, _SM107)
     assert target.__name__ == _TARGET_CLASSES[_RECIPE_TARGETS[_DEP16_RECIPE][1]]
     refusals, warnings = AdvancedFeature.partition_gaps(target, config, args)
     assert not warnings
+    assert len(refusals) == 2
     assert any("enable_return_routed_experts" in why for why in refusals)
-    assert any("ENABLE_PERFECT_ROUTER='expert_ids'" in why for why in refusals)
     assert any("sleep_config" in why and "MegaMoE symmetric workspace" in why for why in refusals)
+    assert AdvancedFeature.partition_gaps(target, config, _llm_args(worker)) == ([], [])
 
+
+def test_dep16_declines_perfect_router_on_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    worker = _worker(_DEP16_RECIPE, "gen")
+    config = _model_config(_mapping(worker))
+    name = "ENABLE_PERFECT_ROUTER"
+    monkeypatch.setenv(name, "0")
+    with pytest.raises(NoTarget, match="ENABLE_PERFECT_ROUTER='expert_ids'"):
+        _route_name(config, _llm_args(worker, env_overrides={name: "expert_ids"}))
     monkeypatch.setenv(name, "1")
-    assert AdvancedFeature.gaps(target, config, _llm_args(worker)) == [
-        f"{target.__name__} does not support ENABLE_PERFECT_ROUTER='1'"
-    ]
+    with pytest.raises(NoTarget, match="ENABLE_PERFECT_ROUTER='1'"):
+        _route_name(config, _llm_args(worker))
     args = _llm_args(worker, env_overrides={name: "0"})
-    assert AdvancedFeature.partition_gaps(target, config, args) == ([], [])
+    assert _route_name(config, args) == "kimi_k3_nvfp4__sm_107__dep16"
 
 
 def test_pdl_off_gets_no_target(monkeypatch):

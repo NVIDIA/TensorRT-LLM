@@ -23,7 +23,7 @@ from tensorrt_llm.quantization.modelopt_config import (
     read_modelopt_quant_config,
 )
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, require_checkpoint_router, routes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -343,6 +343,7 @@ def route(
         and kv_cache_quant_algo == QuantAlgo.NVFP4
         and model_config.moe_backend == "MEGAMOE_CUTEDSL"
     ):
+        require_checkpoint_router(llm_args)
         if os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1":
             raise NoTarget(
                 "MEGAMOE_TACTIC_AUTOTUNE=1 is not supported by the "

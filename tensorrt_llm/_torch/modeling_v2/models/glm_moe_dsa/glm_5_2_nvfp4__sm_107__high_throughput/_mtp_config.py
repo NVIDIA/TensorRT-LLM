@@ -7,6 +7,7 @@ import os
 import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig, MoESelection
+from tensorrt_llm._torch.modeling_v2._features import Sleep
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
 from tensorrt_llm._torch.moe.core.mega_moe.workspace import SUPPORTED_COMBINE_FORMATS, token_buckets
 from tensorrt_llm._torch.peft.lora.validation import has_moe_lora_targets
@@ -186,15 +187,15 @@ def _decoder_moe_layers(model_config: ModelConfig) -> range:
     return range(start, config.num_hidden_layers, freq)
 
 
-def uses_megamoe_workspace(model_config: ModelConfig) -> bool:
-    """A truncated decoder can have only dense layers and a BF16 CUTLASS draft."""
-    active = _active_config(model_config)
+def supports_sleep(feature: Sleep) -> bool:
+    """Neither the retained decoder layers nor the draft may need the symmetric workspace."""
+    active = _active_config(feature.model_config)
     if _decoder_moe_layers(active):
-        return True
-    if active.spec_config is None:
         return False
+    if active.spec_config is None:
+        return True
     draft = resolve_experts_quant_config(active, active.pretrained_config.num_hidden_layers)
-    return draft.quant_algo is not None
+    return draft.quant_algo is None
 
 
 def check_moe_config(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
