@@ -16,9 +16,9 @@
 
 One kernel per format of the stored queries and keys:
 
-nvfp4.py   — operand preparation and launch of the NVFP4 kernel
-fp6_fp8.py — launch of the FP6 and of the FP8 kernel
-kernels/   — the CuTe DSL kernels
+nvfp4.py       — operand preparation and launch of the NVFP4 kernel
+plp_fp6_fp8.py — launch of the FP6 and of the FP8 kernel
+kernels/       — the CuTe DSL kernels
 """
 
 from collections.abc import Callable
@@ -51,9 +51,9 @@ def plp_attention_launcher(qk_dtype: str) -> Callable:
         case "nvfp4":
             from .nvfp4 import cute_dsl_fmha_plp_nvfp4_fwd as launcher
         case "fp6":
-            from .fp6_fp8 import cute_dsl_fmha_plp_fp6_fwd as launcher
+            from .plp_fp6_fp8 import cute_dsl_fmha_plp_fp6_fwd as launcher
         case "fp8":
-            from .fp6_fp8 import cute_dsl_fmha_plp_fp8_fwd as launcher
+            from .plp_fp6_fp8 import cute_dsl_fmha_plp_fp8_fwd as launcher
         case _:
             raise ValueError(f"PLP attention has no kernel that stores Q and K as {qk_dtype!r}.")
     return launcher

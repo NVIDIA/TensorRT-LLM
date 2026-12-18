@@ -41,9 +41,9 @@ from tensorrt_llm._torch.visual_gen.attention.backends.utils import (
 )
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp import (
-    fp6_fp8,
     nvfp4,
     plp_attention_launcher,
+    plp_fp6_fp8,
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
@@ -77,7 +77,7 @@ def launches(monkeypatch: pytest.MonkeyPatch) -> _Launches:
 
         return attend
 
-    for module, qk_dtype in ((nvfp4, "nvfp4"), (fp6_fp8, "fp6"), (fp6_fp8, "fp8")):
+    for module, qk_dtype in ((nvfp4, "nvfp4"), (plp_fp6_fp8, "fp6"), (plp_fp6_fp8, "fp8")):
         name = f"cute_dsl_fmha_plp_{qk_dtype}_fwd"
         monkeypatch.setattr(module, name, recorder(name))
     return recorded
@@ -317,9 +317,9 @@ def test_plp_backend_runs_the_kernels_of_the_launchers(qk_dtype: str) -> None:
     if qk_dtype == "nvfp4":
         nvfp4.cute_dsl_fmha_plp_fwd(nvfp4.plp_prepare(q, k, v), expected)
     elif qk_dtype == "fp6":
-        fp6_fp8.cute_dsl_fmha_plp_fp6_fwd(q, k, v, expected)
+        plp_fp6_fp8.cute_dsl_fmha_plp_fp6_fwd(q, k, v, expected)
     else:
-        fp6_fp8.cute_dsl_fmha_plp_fp8_fwd(q, k, v, expected)
+        plp_fp6_fp8.cute_dsl_fmha_plp_fp8_fwd(q, k, v, expected)
     torch.cuda.synchronize()
     assert torch.isfinite(out.float()).all()
     assert torch.equal(out, expected)
@@ -385,8 +385,8 @@ def test_plp_backend_matches_fp32_attention_with_a_split_last_wave(
     fp8_kernel = kernel_plp_fp6_fp8.BlackwellRotatedFp8Attention
     limits, key_tile, launcher = {
         "nvfp4": (kernel_plp_nvfp4.TAIL_LIMITS, kernel_plp_nvfp4.TILE, nvfp4),
-        "fp6": (fp6_kernel.tail_limits, fp6_kernel.key_tile, fp6_fp8),
-        "fp8": (fp8_kernel.tail_limits, fp8_kernel.key_tile, fp6_fp8),
+        "fp6": (fp6_kernel.tail_limits, fp6_kernel.key_tile, plp_fp6_fp8),
+        "fp8": (fp8_kernel.tail_limits, fp8_kernel.key_tile, plp_fp6_fp8),
     }[qk_dtype]
     mode = TailMode.HELPERS if helpers else TailMode.SLICES
     sms = torch.cuda.get_device_properties(device).multi_processor_count
@@ -461,7 +461,7 @@ def test_plp_launchers_refuse_another_gpu(
     arch = f"sm_{capability[0]}{capability[1]}a"
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
     # The launchers of the FP6 and FP8 kernels look at the GPU in their first launch on a device.
-    monkeypatch.setattr(fp6_fp8, "_SIDE_STREAMS", {})
+    monkeypatch.setattr(plp_fp6_fp8, "_SIDE_STREAMS", {})
     with pytest.raises(ValueError, match=f"Unsupported GPU architecture {arch}. Supported"):
         plp_attention_launcher(qk_dtype)(q, k, v, out)
 
