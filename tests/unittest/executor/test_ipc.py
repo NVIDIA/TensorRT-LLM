@@ -63,8 +63,6 @@ def test_fused_queue_close_is_idempotent(monkeypatch: pytest.MonkeyPatch) -> Non
     close.assert_called_once_with()
     debug.assert_called_once_with()
     stats.assert_called_once()
-    with pytest.raises(RuntimeError, match="closed FusedIpcQueue"):
-        queue.put("late message")
     assert queue.queue.socket is None
     assert queue.queue.context is None
 

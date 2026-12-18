@@ -1107,7 +1107,6 @@ class FusedIpcQueue:
                  queue_cls=ZeroMqQueue,
                  **kwargs):
 
-        self._close_lock = threading.Lock()
         self._closed = False
         self.queue = queue_cls(address=address, is_server=is_server, **kwargs)
         self.fuse_message = fuse_message
@@ -1119,8 +1118,6 @@ class FusedIpcQueue:
         self.sending_queue = Queue() if fuse_message else None
 
     def setup_sender(self):
-        if self._closed:
-            raise RuntimeError("Cannot send on a closed FusedIpcQueue")
         if not self.fuse_message or self._send_thread is not None:
             return
 
@@ -1180,21 +1177,17 @@ class FusedIpcQueue:
                 "green")
 
     def _close_resources(self) -> bool:
-        """Return True only for the call that finishes cleanup."""
-        with self._close_lock:
-            if self._closed and self._send_thread is None:
-                return False
+        if self._closed:
+            return False
 
-            # A failed sender join can be retried without closing the queue twice.
-            if not self._closed:
-                self.queue.close()
-                self._closed = True
+        self.queue.close()
+        if self._send_thread is not None:
+            self._send_thread.stop()
+            self._send_thread.join()
+            self._send_thread = None
 
-            if self._send_thread is not None:
-                self._send_thread.stop()
-                self._send_thread.join()
-                self._send_thread = None
-            return True
+        self._closed = True
+        return True
 
     def close(self):
         if self._close_resources() and enable_llm_debug():
