@@ -121,6 +121,36 @@ def _creator(config: ModelConfig, layers: dict[str, Attention]) -> KvCacheCreato
     return creator
 
 
+def _flashinfer_only_manager() -> FmhaManager:
+    manager = FmhaManager.__new__(FmhaManager)
+    manager.fmha_libs = [FlashInferTrtllmGenFmha.__new__(FlashInferTrtllmGenFmha)]
+    return manager
+
+
+def test_nvfp4_kv_accepts_flashinfer_only_with_fp8_output():
+    config = ModelConfig(
+        pretrained_config=LlamaConfig(num_hidden_layers=1, dtype=torch.float16),
+        attn_backend="TRTLLM",
+        layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
+    )
+    layer = _attention(0, QuantConfig(quant_algo="FP8", kv_cache_quant_algo="NVFP4"))
+    layer.qkv_proj.kv_scales = layer.qkv_proj.inv_kv_scales = torch.ones(3)
+    layer.o_proj = SimpleNamespace(has_nvfp4=False, force_dynamic_quantization=False)
+    layer.attn_output_gate = layer.is_marlin_enabled = False
+    attn = TrtllmAttention.__new__(TrtllmAttention)
+    attn._set_layer_quant_config(layer.quant_config)
+    attn._fmha_manager = _flashinfer_only_manager()
+    layer.attn = attn
+    layer.has_quant_scale = attn.has_fp8_qdq
+    assert layer._use_quantize_output()
+    assert attn.get_quantize_output_dtype(use_nvfp4_output=False) == torch.float8_e4m3fn
+
+    creator = _creator(config, {"0": layer})
+    creator._tokens_per_block = 64
+    specs = creator._build_layerwise_kv_cache_specs()
+    assert specs is not None and specs[0].dtype == DataType.NVFP4
+
+
 @pytest.mark.parametrize(
     "config_cls, kv_heads, sizes",
     [
@@ -170,8 +200,7 @@ def test_layerwise_kv_data_and_scales(config_cls, kv_heads, sizes, monkeypatch):
     creator._tokens_per_block = 32
     attn = layers["model.layers.1.self_attn"].attn
     assert isinstance(attn, TrtllmAttention)
-    fmha_manager = FmhaManager.__new__(FmhaManager)
-    fmha_manager.fmha_libs = [FlashInferTrtllmGenFmha.__new__(FlashInferTrtllmGenFmha)]
+    fmha_manager = _flashinfer_only_manager()
     attn._fmha_manager = fmha_manager
     with pytest.raises(ValueError, match="Layer 1 needs trtllm_gen"):
         creator._build_layerwise_kv_cache_specs()
