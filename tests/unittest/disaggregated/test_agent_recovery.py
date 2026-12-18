@@ -447,6 +447,7 @@ def test_refresh_fences_stale_publications_and_queued_writes(worker, task):
     sender._send_failed_result_to_receiver = Mock()
     receiver = object.__new__(transfer.Receiver)
     receiver._shutdown = True
+    receiver._sessions_lock = threading.Lock()
     receiver._registrar = SimpleNamespace(
         self_rank_info=SimpleNamespace(instance_name="decode", instance_rank=11)
     )

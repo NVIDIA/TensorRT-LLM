@@ -318,6 +318,7 @@ def test_only_result_sends_retry_interruptibly() -> None:
 
     receiver = object.__new__(transfer.Receiver)
     receiver._shutdown = True
+    receiver._sessions_lock = threading.Lock()
     with ZMQMessenger("DEALER", "inproc://absent") as dealer:
         receiver._get_or_connect_dealer = Mock(return_value=dealer)
         with dealer._lock:
@@ -337,6 +338,7 @@ def test_only_result_sends_retry_interruptibly() -> None:
 
     sender = object.__new__(Sender)
     sender._shutdown = True
+    sender._sessions_lock = threading.Lock()
     sender._shutdown_requested = False
     sender._thread_local = threading.local()
     with sender._get_or_connect_thread_dealer("inproc://absent") as result:
