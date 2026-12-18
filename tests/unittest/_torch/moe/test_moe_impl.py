@@ -6537,7 +6537,13 @@ def test_megamoe_cached_local_workspace_is_taken_with_its_tmp_buffer(
     )
     cached = torch.empty(1280 + 4096, dtype=torch.uint8)  # the local bytes padded to 128, then tmp
     megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] = cached
-    assert megamoe_op._get_or_alloc_local_workspace(kernel, "key", torch.device("cpu")) is cached
+    monkeypatch.setattr(megamoe_op, "_MEGAMOE_TUNING_WORKSPACE_KEYS", {"key"})
+    get = megamoe_op._get_or_alloc_local_workspace
+    assert get(kernel, "key", torch.device("cpu")) is cached
+    assert megamoe_op._MEGAMOE_TUNING_WORKSPACE_KEYS == {"key"}
+    assert get(kernel, "key", torch.device("cpu"), latch_in_tuning_mode=False) is cached
+    megamoe_op._evict_latched_tuning_workspaces()
+    assert megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] is cached
     # The tmp buffer behind the unpadded local bytes: only the 128-byte padding is missing.
     megamoe_op._MEGAMOE_LOCAL_WORKSPACE_CACHE["key"] = torch.empty(1216 + 4096, dtype=torch.uint8)
     with pytest.raises(RuntimeError, match="share its layout"):
@@ -11097,21 +11103,23 @@ def test_megamoe_kernel_barrier_mode_resolution_and_pdl_env_guard(monkeypatch):
     reqs = BlockScaledSwapAbMegaMoeKernel.impl_desc_require()
     assert {"nvlink_barrier_mode", "grid_sync_spin_ns", "sm_arch"} <= set(reqs)
 
-    def _build(*, world_size=4, **impl_overrides):
+    def _build(
+        *, world_size=4, tokens=128, local_experts=4, topk=4, combine="bf16", **impl_overrides
+    ):
         problem = ProblemDesc(
             {
-                "expert_count": world_size * 4,
+                "expert_count": world_size * local_experts,
                 "intermediate_gateup_size": 512,
                 "hidden_size": 1024,
                 "quant_kind": "nvfp4",
                 "a_major_mode": OperandMajorMode.K,
                 "b_major_mode": OperandMajorMode.K,
-                "combine_format": CombineFormat.parse("bf16"),
+                "combine_format": CombineFormat.parse(combine),
                 "gate_up_clamp": None,
                 "world_size": world_size,
-                "topk": 4,
+                "topk": topk,
                 "topk_index_dtype": cutlass.Int64,
-                "max_tokens_per_rank": 128,
+                "max_tokens_per_rank": tokens,
                 "apply_topk_at_fc1": True,
             }
         )
@@ -11139,6 +11147,25 @@ def test_megamoe_kernel_barrier_mode_resolution_and_pdl_env_guard(monkeypatch):
     assert k_v6.relaxed_poll is True
     assert k_v6.token_comm.use_local_tail_parity is True
     assert "_nvlbar_lockfree_double_buffered_gss64" in k_v6.name()
+
+    def flash(**kwargs):
+        return _build(sm_arch="sm_103", sm103_flash=True, **kwargs)
+
+    mid = flash()
+    router = mid.token_comm._router
+    assert mid.one_round_pull and router.mid_packed_sort and router.mid_fast_prefix
+    assert mid.ultra96 and mid.spin_ns_override == 8
+    assert not flash(use_2cta_instrs=False, mma_tiler_mnk=(128, 128, 256)).ultra96
+    assert mid.scheduler.num_scheduler_stages == 2
+    for experts, picks in ((1025, 4), (32, 33)):
+        # EP2 fits the metadata router's 129 push CTAs on GB300.
+        wide = flash(world_size=2, launch_cluster_count=72, local_experts=experts, topk=picks)
+        assert not wide.one_round_pull and not wide.one_round_dispatch
+    for combine, quantized in (("bf16", False), ("32e4m3xe8m0", True)):
+        high = flash(tokens=768, token_back_mode="epi_warps", combine=combine)
+        assert high.token_comm.token_back_enabled is quantized
+        assert high.scheduler.num_scheduler_stages == (2 if quantized else 4)
+    assert _build(sm_arch="sm_103", world_size=2).grid_sync_spin_ns == 64
 
     k_std = _build(nvlink_barrier_mode="standard")
     assert k_std.nvlink_barrier_mode == "standard"
