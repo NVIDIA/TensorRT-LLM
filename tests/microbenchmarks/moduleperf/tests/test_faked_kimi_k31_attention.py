@@ -352,6 +352,62 @@ def test_wheel_guard_checks_predictor_result_flows_to_sparse_mla(
         faked._check_topk_flow(predict, forward)
 
 
+#: The measured wheel's generation forward after the conditional-prediction refactor: the
+#: caller may supply ``sparse_attn_indices``, a gated verification path returns ``output`` early,
+#: and ``thop_attention`` still consumes the predicted indices on the general TP1 target.
+_NEW_FORWARD = """def forward(self, hidden, metadata, sparse_attn_indices=None):
+    if sparse_attn_indices is None:
+        sparse_attn_indices = self.sparse_attn_predict(hidden, metadata)
+    output = []
+    if self._verify_tensor_mla.try_run(sparse_attn_indices, output):
+        return output
+    thop_attention(sparse_attn_indices=sparse_attn_indices, output=output)
+    return output
+"""
+
+_NEW_PREDICT = """def sparse_attn_predict(self, hidden, metadata):
+    indexer = self.indexer
+    topk_indices = indexer.forward_from_projected(metadata, hidden, None, is_generation=True)
+    topk_indices_global, _ = transform_local_topk_and_prepare_pool_view(topk_indices, metadata)
+    return topk_indices_global
+"""
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "error"),
+    [
+        ("", "", ""),
+        (
+            "sparse_attn_indices=sparse_attn_indices,",
+            "sparse_attn_indices=unrelated_indices,",
+            "consumes the remapped Top-K",
+        ),
+        (
+            "thop_attention(",
+            "alias = sparse_attn_indices\n    alias[:] = unrelated_indices\n    thop_attention(",
+            "consumes the remapped Top-K",
+        ),
+        (
+            "return output",
+            "return unrelated_indices",
+            "consumes the remapped Top-K",
+        ),
+    ],
+)
+def test_wheel_guard_accepts_conditional_generation_prediction(monkeypatch, old, new, error):
+    """The guard accepts the conditional-prediction forward and still rejects its drifts."""
+    predict, forward = _NEW_PREDICT, _NEW_FORWARD
+    if old:
+        assert old in forward
+        forward = forward.replace(old, new)
+    monkeypatch.setattr(production, "composition_source", lambda fn, _: fn)
+    if error:
+        with pytest.raises(production.CompositionMismatch, match=error):
+            faked._check_topk_flow(predict, forward)
+    else:
+        faked._check_topk_flow(predict, forward)
+
+
 def test_worker_skips_wheel_with_mutated_pool_indices(monkeypatch, tmp_path, dsa_fixture) -> None:
     backend, _, events = dsa_fixture
 
