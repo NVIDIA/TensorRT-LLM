@@ -60,6 +60,8 @@ BLOCK_SELECT_FULL_MIN_ROWS = 256
 def _indexer_sm_version(device: torch.device | None) -> int:
     if device is None:
         return get_sm_version()
+    if device.type != "cuda":
+        return -1
     major, minor = torch.cuda.get_device_capability(device)
     return 10 * major + minor
 
@@ -98,13 +100,18 @@ def split_row_logits_heads(
     top_k: int,
     publish_k: int,
     device: torch.device | None = None,
+    *,
+    native_rows: bool = False,
 ) -> int:
     """Heads per query row for split-row logits on the input tensor's CUDA ``device``, else 0.
 
     A 6-query x 32-head request, passed as 3 rows of 64 heads, runs the CuTe DSL kernel in one
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
-    run it as two rows when the batch can block-select (``block_select_batch``), whose selection
-    reads the kernel's block maxima.
+    run it as two rows for block selection. SM103 also scores two queries as one packed
+    row and three queries as three native rows, using the same request-level schedule.
+    Only the native CSA2 indexer enables two and three queries. Both need a full
+    batch of split rows. A publishing source also needs a pair of queries and a
+    table wide enough to cover the publication.
     """
     if (
         heads != 32
@@ -112,9 +119,19 @@ def split_row_logits_heads(
         or not is_sm_100f(_indexer_sm_version(device))
     ):
         return 0
-    if next_n != 6 and not (
-        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k, device)
-    ):
+    from .sm103_support import is_sm103_device
+
+    rows = requests * next_n
+    if next_n in (2, 3):
+        # Small publishing batches lose more in selection than they save in scoring.
+        # Three-query publication also regresses at 384 rows with short live prefixes.
+        if not native_rows or not is_sm103_device(device) or rows < BLOCK_SELECT_FULL_MIN_ROWS:
+            return 0
+        if publish_k and (next_n == 3 or width < publish_k * PUBLISH_BLOCK):
+            return 0
+    elif next_n not in (4, 6):
+        return 0
+    if next_n != 6 and not block_select_batch(rows, width, top_k, publish_k, device):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -695,6 +712,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             metadata._bind_context_tile(context_lengths)
         return metadata
 
+    @property
+    def indexer_sm(self) -> int:
+        return _indexer_sm_version(self.csa2_token_requests.device)
+
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
@@ -706,15 +727,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         so replays see newly published keys. Reindex layers gather each context
         request's prefix. All descriptors ride one upload.
         """
-        from tensorrt_llm._utils import get_sm_version
-
         from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, _split_prefill_queries
 
         layout = self.kv_cache_manager.layout
         ranges = self.csa2_request_query_ranges
         contexts = self.csa2_num_context_requests
         starts = self.csa2_request_start_positions
-        sm = get_sm_version()
+        sm = self.indexer_sm
         decoded = layout.index_head_dim != 128 or sm < 100
         native_decode = 100 <= sm < 110 and 1 <= layout.index_heads <= 64 and not decoded
         requests = contexts if native_decode else len(ranges)
@@ -3724,7 +3743,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             max_positions,
             layout.index_topk,
             layout.candidate_topk_blocks if publishes else 0,
-            device,
+            device=device,
+            native_rows=True,
         )
         request_context = scratch["request_context"][: count // next_n]
         # Owners of one compression ratio see identical decode context lengths,
