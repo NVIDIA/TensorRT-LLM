@@ -94,6 +94,16 @@ class TestModelingV2DeepseekV41FlashNvfp4Sm103Dep(_AttentionDpGenerationGate):
         "world,batch",
         [
             pytest.param(8, 16, id="dep8", marks=_DEP8),
+            pytest.param(
+                8,
+                16,
+                id="dep8-b300",
+                marks=[
+                    *_DEP8,
+                    pytest.mark.skip_less_device(8),
+                    pytest.mark.skip_device_not_contain(["B300 SXM"]),
+                ],
+            ),
             pytest.param(32, 25, id="dep32", marks=_DEP32),
         ],
     )

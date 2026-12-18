@@ -7,13 +7,14 @@ from __future__ import annotations
 import torch
 from torch.nn import functional as F
 
-from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
+from tensorrt_llm._torch.modeling_v2.models.nemotron_shortcut.archs import SERVED_ARCHS
 
 
 class CausalConvPrefill(OpWrapper):
     """Convolve packed BF16 ``[channels, tokens]`` into ``out`` and update history."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = SERVED_ARCHS
     CELLS = (
         Cell(
             why="fresh and resumed sequences share a strided state pool",
@@ -91,7 +92,7 @@ class CausalConvPrefill(OpWrapper):
 class CausalConvUpdate(OpWrapper):
     """Update one BF16 token per request, overwriting ``x`` and the indexed histories."""
 
-    ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
+    ARCHS = SERVED_ARCHS
     CELLS = (
         Cell(
             why="noncontiguous GDP projection and coalesced history slots",

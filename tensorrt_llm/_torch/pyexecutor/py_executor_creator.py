@@ -1722,9 +1722,8 @@ def _create_py_executor(
             # ranks alike; this covers a caller that reached an executor
             # without the constructor, and a role it could not resolve. The KV
             # cache manager is built after this and reads the result.
-            if not kv_connector_manager.capacity_only:
-                mooncake_settings.apply_transferring_role_overrides(
-                    kv_cache_config)
+            mooncake_settings.apply_connector_overrides(kv_cache_config,
+                                                        kv_connector_manager)
     else:
         kv_connector_manager = None
 
@@ -1960,9 +1959,9 @@ def _create_py_executor(
                 if reuse_kv_cache_manager:
                     if not kv_cache_creator.expand_managers(
                             resources, model_engine_max_seq_len):
-                        # In-place resize rejected the final quota (e.g. quota
-                        # below the estimation min_slots floor); fall back to
-                        # tearing down and rebuilding the final managers.
+                        # Expansion declined (for example GPU allocation
+                        # granularity mismatch) or a tier resize was rejected;
+                        # tear down and rebuild the final managers.
                         kv_cache_creator.teardown_managers(resources)
                         gc.collect()
                         torch.cuda.empty_cache()

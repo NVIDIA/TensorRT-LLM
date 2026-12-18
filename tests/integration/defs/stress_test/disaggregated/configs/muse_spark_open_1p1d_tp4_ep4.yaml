@@ -4,12 +4,12 @@
 model: Muse-Spark-Open-816B-A42B-NVFP4
 
 timeouts:
-  case: 21600
+  case: 13200
   cleanup: 600
   coordination: 300
   worker_startup: 7200
   frontend_startup: 300
-  stress: 18000
+  stress: 12600
   accuracy: 1800
   warmup: 600
   post_stress_warmup: 30
@@ -44,8 +44,8 @@ worker_config:
     use_kv_cache_manager_v2: true
     dtype: fp8
     free_gpu_memory_fraction: 0.4
-    enable_block_reuse: true
-    enable_partial_reuse: true
+    enable_block_reuse: false
+    enable_partial_reuse: false
   cuda_graph_config:
     enable_padding: true
     max_batch_size: 256
@@ -54,7 +54,8 @@ context_config:
   cuda_graph_config: null
   disable_overlap_scheduler: true
 
-generation_config: {}
+generation_config:
+  return_perf_metrics: true
 
 env:
   OMPI_ALLOW_RUN_AS_ROOT: "1"

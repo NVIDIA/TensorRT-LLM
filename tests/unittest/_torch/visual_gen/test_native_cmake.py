@@ -71,9 +71,11 @@ def test_native_objects_load_with_their_owner(tmp_path, monkeypatch):
     legacy = tmp_path / "tensorrt_llm/_torch/visual_gen/models/alpha/csrc"
     legacy.mkdir(parents=True)
     (legacy / "CMakeLists.txt").write_text('message(FATAL_ERROR "Discovered V1 model")\n')
-    subprocess.run([*configure, "-DCMAKE_CUDA_ARCHITECTURES_ORIG=100"], check=True)
+    subprocess.run([*configure, "-DCMAKE_CUDA_ARCHITECTURES_ORIG=100"], check=True, timeout=300)
     subprocess.run(
-        ["cmake", "--build", str(tmp_path / "build"), "--target", "visual_gen_libs"], check=True
+        ["cmake", "--build", str(tmp_path / "build"), "--target", "visual_gen_libs"],
+        check=True,
+        timeout=300,
     )
 
     output = tmp_path / "build/visual_gen"
@@ -94,7 +96,7 @@ def test_native_objects_load_with_their_owner(tmp_path, monkeypatch):
         ctypes.CDLL(str(output / library))
         assert sorted(registrations.read_text().splitlines()) == sorted(expected)
 
-    subprocess.run([*configure, "-DCMAKE_CUDA_ARCHITECTURES_ORIG=90"], check=True)
+    subprocess.run([*configure, "-DCMAKE_CUDA_ARCHITECTURES_ORIG=90"], check=True, timeout=300)
     assert set(json.loads(manifest.read_text())) == {"models/beta/other_arch"}
 
 
@@ -103,7 +105,10 @@ def test_colliding_native_namespaces_fail_at_configure(tmp_path):
     _declare(tmp_path, "models/alpha/fast__path")
     _declare(tmp_path, "models/alpha/fast_path")
     result = subprocess.run(
-        [*configure, "-DCMAKE_CUDA_ARCHITECTURES_ORIG=100"], capture_output=True, text=True
+        [*configure, "-DCMAKE_CUDA_ARCHITECTURES_ORIG=100"],
+        capture_output=True,
+        text=True,
+        timeout=300,
     )
     assert result.returncode != 0
     assert "vg_alpha_fast_path" in result.stderr
