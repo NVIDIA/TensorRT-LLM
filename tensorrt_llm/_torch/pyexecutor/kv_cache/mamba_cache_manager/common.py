@@ -48,7 +48,7 @@ from tensorrt_llm._torch.recurrent_state_spec import (
     _mamba_base_planes,
     build_mamba_layer_masks,
 )
-from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor
+from tensorrt_llm._utils import TensorWrapper, convert_to_torch_tensor, normalize_disagg_role
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
@@ -138,6 +138,7 @@ class MambaBaseGeometry:
         spec_config: object | None = None,
         conv_state_layout: Literal["x_b_c", "q_k_v"] | None = None,
         attention_layer_mask: Sequence[bool] | None = None,
+        is_context_only: bool = False,
     ) -> "MambaStateLayout":
         """Build a pre-allocation :class:`MambaStateLayout` carrying this geometry."""
         conv_state_dtype = (
@@ -167,6 +168,7 @@ class MambaBaseGeometry:
             global_n_groups=self.global_n_groups,
             ssm_state_encoding=self.ssm_state_encoding,
             num_reserved_index_slots=num_reserved_index_slots,
+            is_context_only=is_context_only,
         )
 
     def to_estimation_layout(
@@ -214,6 +216,7 @@ class MambaStateLayout:
     # The caller's explicit reservation, kept apart from the padding dummies that
     # ``state_index_capacity`` also counts and that depend on ``max_batch_size``.
     num_reserved_index_slots: int = 0
+    is_context_only: bool = False
 
     @property
     def conv_bytes(self) -> int:
@@ -309,7 +312,59 @@ class _PrefixReuseDiagnostics(Protocol):
 
 def _is_disagg_context_server(is_disagg: bool) -> bool:
     """Whether this worker only serves the context phase of disagg requests."""
-    return is_disagg and os.getenv("TRTLLM_DISAGG_ROLE") == "context"
+    return is_disagg and normalize_disagg_role(os.getenv("TRTLLM_DISAGG_ROLE")) == "context"
+
+
+def has_non_last_pp_mamba_layers(layout: MambaStateLayout) -> bool:
+    """Whether any non-last PP stage owns a Mamba layer (matching ``get_pp_layers``)."""
+    mapping = layout.mapping
+    if mapping.pp_size <= 1:
+        return False
+    mamba_mask = layout.layer_mask
+    total_layers = len(mamba_mask)
+    if total_layers == 0:
+        return False
+    base_num_layers = (
+        sum(mapping.pp_partition)
+        if mapping.pp_partition is not None and total_layers > sum(mapping.pp_partition)
+        else total_layers
+    )
+    if any(
+        is_mamba and mapping.pp_rank_of_layer(layer_idx, base_num_layers) < mapping.pp_size - 1
+        for layer_idx, is_mamba in enumerate(mamba_mask[:base_num_layers])
+    ):
+        return True
+    # ``get_pp_layers`` backfills layer 0 onto any PP stage whose assigned slice is empty
+    # (e.g., a 0-layer entry in ``pp_partition``), giving that non-last stage a local Mamba
+    # layer when layer 0 is Mamba.
+    if mamba_mask[0] and mapping.pp_partition is not None:
+        return any(count == 0 for count in mapping.pp_partition[:-1])
+    return False
+
+
+def is_non_linear_spec_tree(spec_config: object | None) -> bool:
+    """Whether ``spec_config`` routes to a non-linear or dynamic-tree speculative path.
+
+    Matches ``speculative.utils.get_spec_worker``: ``EAGLE3_ONE_MODEL`` collapses
+    ``use_dynamic_tree=True, dynamic_tree_max_topK == 1`` to the linear worker,
+    while ``MTP_EAGLE_ONE_MODEL`` and other modes keep dynamic-tree routing
+    whenever ``use_dynamic_tree`` is set.
+    """
+    if spec_config is None:
+        return False
+    spec_dec_mode = getattr(spec_config, "spec_dec_mode", None)
+    if (
+        spec_dec_mode is not None
+        and hasattr(spec_dec_mode, "is_eagle3_one_model")
+        and spec_dec_mode.is_eagle3_one_model()
+    ):
+        return bool(
+            getattr(spec_config, "use_dynamic_tree", False)
+            and (getattr(spec_config, "dynamic_tree_max_topK", 0) or 0) > 1
+        )
+    return not getattr(spec_config, "is_linear_tree", True) or bool(
+        getattr(spec_config, "use_dynamic_tree", False)
+    )
 
 
 def _get_num_cuda_graph_padding_dummy_slots(
@@ -622,7 +677,7 @@ def _promote_mamba_state_triton(
             state's bytes -- the case that defeats torch.compile / aot_autograd
             (dtype-view mutation) and Inductor codegen (``XBLOCK`` on the uint8
             pool).
-        intermediate: ``[num_layers, max_batch_size, T, *state_shape]`` dense.
+        intermediate: ``[num_layers, max_batch_size * num_banks, T, *state_shape]`` dense.
         src_state_indices, accepted_position_source, dst_state_indices:
             ``[num_gens]`` int.
         position_source_is_token_count: Whether ``accepted_position_source``
@@ -926,6 +981,7 @@ def _resolve_layout_from_base_planes(
         state_index_capacity=max_batch_size + num_reserved_dummy_slots,
         num_reserved_index_slots=num_reserved_index_slots,
         spec_config=spec_config,
+        is_context_only=_is_disagg_context_server(is_disagg),
     )
 
 
@@ -1182,6 +1238,8 @@ __all__ = [
     "resolve_mamba_base_geometry",
     "resolve_mamba_layer_masks",
     "resolve_mamba_state_layout",
+    "has_non_last_pp_mamba_layers",
+    "is_non_linear_spec_tree",
     "use_py_mamba_cache_manager",
     "get_tensor_size_bytes",
 ]

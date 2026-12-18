@@ -354,6 +354,7 @@ a fact. For the facts below they do not check for a recurrent manager class:
 | `keeps_recurrent_state` / `cache_keeps_recurrent_state(manager)` | Step metadata, decoder warmup, the TRTLLM backend's MLA latent-cache append when a caller skips generation RoPE (`skip_mla_rope_generation`, set only by the attention unit tests), the cache managers' constructors, the KV cache creator, the executor's resource factory and `KvCacheTransceiverV2` (`_resolve_pipelined_transfer`) | Class attribute on `BaseResourceManager` (`False`), overridden to `True` on the `MambaHybridCacheManager` mixin (and so on every hybrid manager) and on the V1 `MambaCacheManager` and `PythonMambaCacheManager`: the cache is that of a recurrent model. The manager answers for the model and not for its rank, so the manager of a rank that holds no recurrent layer still answers `True`. The next two sections say what step metadata and warmup decide with it. A cache manager's constructor turns a positive speculative recompute tail into a full re-prefill for such a cache (in V1 a partial rewind would apply reused tokens to the conv/SSM state twice; in V2 the hybrid snapshot/commit protocol is unvalidated with a partial tail); the TRTLLM backend's `skip_mla_rope_generation` branch appends the MLA latent cache on the graph-safe path for it. `create_py_executor_resources` passes such a cache to `create_kv_cache_transceiver` a second time, as `mamba_cache_manager`: the creation rejects the hybrid managers it cannot serve by that argument, and the C++ transceiver takes the recurrent layers of the rank from it. `KvCacheTransceiverV2._resolve_pipelined_transfer` reads `cache_keeps_recurrent_state()` so pipelined transfer is rejected consistently across pipeline stages |
 | `is_context_only_cache` | Decoder warmup, dummy requests and the executor | `True` when the cache omits generation-only state, so its worker runs context requests only: the KDA draft-verification buffers, or the FP4 MLA V scales and packed V. The KDA and FP4 MLA managers report their own flags. A CSA2 cache pruned for a context worker reports `context_swa_layer_limit` instead |
 | `get_request_state_slot(request_id, layer_group_id)` | `KvCacheTransceiverV2`, when describing a request's local `CacheKind.STATE` group | Implemented on `KVCacheManagerV2` from the active V2 cache's SSM base block for the requested life-cycle layer group; returns `None` when the request is unknown or suspended, or the group holds no SSM state slot |
+| `uses_pp_speculative_state_banks`, `supports_pp_speculative_state_commit`, `requires_context_only_requests` | `PyExecutor` startup, PP microbatch execution/retirement and request admission | Per-rank deferred-commit check (`supports_*`), context-only worker multi-step decode rejection when multi-bank scratch is omitted (`requires_*`, distinct from `is_context_only_cache` so single-bank warmup still runs), and global PP symmetry fallback (`uses_*`). Under `Distributed`, `PyExecutor` aggregates `(supports_*, requires_*, unsupported_pp_recurrent)` across all ranks via startup `allgather` so async relay, admission, and startup rejection of unsupported non-last PP recurrent caches stay rank-symmetric |
 | `resets_recurrent_state_in_context` on the causal LM | The CUDA-graph runner, before it promotes a one-token context request into a decode graph | A class flag, `True` when only the context forward resets the state of a fresh slot. The runner also reads `has_ple` from the decoder, which is how Qwen4-exp reports active PLE |
 | `describes_own_target_layers`, `appended_draft_layers_use_target_kv_factor` | The KV cache creator, when it places the layers of a DFlash or standalone DSpark drafter in the target's cache | Class attributes of the V2 manager, `False` on `KVCacheManagerV2` and `True` on `MambaHybridCacheManagerV2` (`CSA2CacheManager` also sets `describes_own_target_layers = True`). A manager that describes its own target layers is given the drafter's layer specs alone, and the token estimate does not take its group count from the combined layout. Where appended draft layers take the target's `kv_factor`, a target and a drafter of which only one stores K alone keep separate caches |
 | `chunks_at_snapshot_points` | `create_py_executor`, once it has built the KV cache manager | `True` when contexts need FORCE_CHUNK so that block reuse can save the recurrent state at their snapshot points; `MambaHybridCacheManagerV2` answers it with block reuse, outside a draft pool. A model whose class declares recurrent state is forced before the manager is built. A manager a model declares while its class declares no recurrent state gets the forced chunking from this answer, though `_validate_and_adjust_mamba_snapshot_config` does not see it |
@@ -494,9 +495,24 @@ Rules:
 - **Steps without drafts.** After sampling, `skip_drafting()` raises only `BASE_STATE`, and only
   for a batch with generation requests whose cache sets `commits_every_generation_step` to true.
   The default on `BaseResourceManager` is false. KDA MTP replay verifies even single-token steps.
-- **Only the last pipeline-parallel rank raises the event.** The worker is part of the model's
-  epilogue, which the other ranks skip, so their managers keep the state as the verification
-  wrote it.
+  For non-replay Mamba2, a width-1 step (`runtime_draft_len == 0`) updates the live
+  convolution and SSM state in place rather than staging into intermediate scratch, so neither
+  `skip_drafting()` nor non-last-rank PP retirement promotes from scratch.
+- **Last-rank worker events vs. non-last-rank Mamba2 PP commit.** Only the last pipeline-parallel
+  rank runs the speculative worker epilogue and raises `on_speculative_acceptance`. `PyExecutor`
+  rejects speculative decoding at startup when a non-last PP stage owns unsupported recurrent
+  layers (`ReplayHistory`, GDN, KDA, or legacy V1 recurrent caches). For
+  non-replay Mamba2 with linear-tree speculative decoding on `pp_size > 1`, `Mamba2State`
+  allocates `pp_size` intermediate scratch banks on non-last generation-capable ranks (one per
+  in-flight microbatch, with `PyExecutor` disabling `pp_async_broadcast_sample_state` to bound
+  in-flight microbatches to `pp_size`; context-only disaggregated workers keep a single bank and
+  reject multi-step decode admission). Before each forward, `PyExecutor` selects the microbatch's
+  bank (`select_pp_speculative_bank(microbatch_id)`) and arms
+  `needs_pp_mamba_speculative_commit` only when `runtime_draft_len > 0` and the microbatch has
+  generation requests. When that microbatch retires in `_handle_executed_batch`,
+  `_commit_pp_mamba_speculative_states` commits each generation request's accepted scratch step on
+  `execution_stream` through `commit_pp_speculative_states()` before the bank is reused (raising
+  if `sample_state.host.new_tokens_lens` or a request's `py_seq_slot` is missing).
 - **Device operations only.** The event is raised inside the model's forward, which can be under
   CUDA graph capture. A manager launches device operations on the tensors of the record and does
   not synchronize with the host.
