@@ -44,17 +44,22 @@ if _cute_dsl_import_error is None:
     from cutlass import cute
     from cutlass.cute.runtime import from_dlpack
 
-    from .kernels import fp6, fp6_prepare, fp8, fp8_prepare
+    from .kernels import fp6_prepare, fp8_prepare
+    from .kernels.common import PARTIAL_ROW_PITCH
+    from .kernels.kernel_plp_fp6_fp8 import (
+        BlackwellRotatedFp6Attention,
+        BlackwellRotatedFp8Attention,
+    )
     from .kernels.tail_merge import launch_merge_tail
     from .kernels.tail_plan import tail_config
 
 
 @dataclass(frozen=True)
 class _Kernel:
-    """One of the two kernels: its modules and how its launches differ from the other's."""
+    """One of the two kernels: its class, the module of the kernels that prepare its operands,
+    and how its launches differ from the other's."""
 
     qk_dtype: str
-    attention: ModuleType
     prepare: ModuleType
     # The CuTe DSL class of the attention kernel.
     forward: type
@@ -79,9 +84,8 @@ def _kernel(qk_dtype: str) -> "_Kernel":
         case "fp6":
             return _Kernel(
                 qk_dtype,
-                fp6,
                 fp6_prepare,
-                fp6.BlackwellRotatedFp6Attention,
+                BlackwellRotatedFp6Attention,
                 key_center=True,
                 value_center=True,
                 statistics_on_side_stream=True,
@@ -91,9 +95,8 @@ def _kernel(qk_dtype: str) -> "_Kernel":
         case "fp8":
             return _Kernel(
                 qk_dtype,
-                fp8,
                 fp8_prepare,
-                fp8.BlackwellRotatedFp8Attention,
+                BlackwellRotatedFp8Attention,
                 key_center=True,
                 value_center=False,
                 statistics_on_side_stream=False,
@@ -119,11 +122,11 @@ def _view(tensor: torch.Tensor, dtype=None):
 
 def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, out: torch.Tensor):
     """One batch entry: q, out [S_q, H, 128]; k, v [S_k, H_kv, 128]."""
-    attention, prepare = kernel.attention, kernel.prepare
+    attention, prepare = kernel.forward, kernel.prepare
     queries, heads = q.shape[:2]
     keys, kv_heads = k.shape[:2]
     tile = prepare.TILE
-    k_tiles = (keys + attention.KEY_TILE - 1) // attention.KEY_TILE
+    k_tiles = (keys + attention.key_tile - 1) // attention.key_tile
     q_tiles = (queries + 2 * tile - 1) // (2 * tile)
     device = q.device
     main = torch.cuda.current_stream(device)
@@ -136,7 +139,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     main_stream = CUstream(main.cuda_stream)
     side_stream = CUstream(side.cuda_stream)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    tail = tail_config(attention.TAIL_LIMITS, sms, 1, q_tiles, heads, kv_heads, k_tiles, False)
+    tail = tail_config(attention.tail_limits, sms, 1, q_tiles, heads, kv_heads, k_tiles, False)
 
     k_center = v_center = None
     if kernel.key_center:
@@ -149,14 +152,14 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     rotated_query = torch.empty((queries * heads * HEAD_DIM,), dtype=torch.int8, device=device)
     q_scale = torch.empty((queries, heads), dtype=torch.float32, device=device)
     packed_kv = torch.empty(
-        (kv_heads * k_tiles * attention.PACKED_KV_SLOT,), dtype=torch.int8, device=device
+        (kv_heads * k_tiles * attention.packed_kv_slot,), dtype=torch.int8, device=device
     )
     # Without a split last wave the kernel gets a view it never reads or writes.
     partials = (
         q
         if tail is None
         else torch.empty(
-            (tail.partial_tiles * 2 * tile * attention.PARTIAL_ROW_PITCH,),
+            (tail.partial_tiles * 2 * tile * PARTIAL_ROW_PITCH,),
             dtype=torch.bfloat16,
             device=device,
         )
@@ -180,7 +183,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
         q_scale_v,
         k_extent_v,
         v_extent_v,
-        *value_center,
+        value_center[0] if value_center else None,
         _view(packed_kv),
         _view(partials),
         ov,
@@ -202,7 +205,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     if compiled is None:
         logger.info(f"Compiling the CuTe DSL {kernel.qk_dtype} PLP kernels for {key[2:]} ...")
         shares = (
-            kernel.shares_kv_tiles and (q_tiles * (heads // kv_heads)) % attention.MC_CLUSTER == 0
+            kernel.shares_kv_tiles and (q_tiles * (heads // kv_heads)) % attention.cluster_ctas == 0
         )
         launcher = kernel.forward(
             queries,

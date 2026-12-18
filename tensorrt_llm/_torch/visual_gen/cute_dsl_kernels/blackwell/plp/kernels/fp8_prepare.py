@@ -24,7 +24,11 @@ import cutlass.utils as utils
 from cuda.bindings.driver import CUstream
 from cutlass import Float32, Int32, Int64
 
-from .fp8 import KEY_TILE, PACKED_KV_SLOT, PACKED_V_OFFSET
+from .kernel_plp_fp6_fp8 import BlackwellRotatedFp8Attention as _Attention
+
+KEY_TILE = _Attention.key_tile
+PACKED_KV_SLOT = _Attention.packed_kv_slot
+PACKED_V_OFFSET = _Attention.packed_v_offset
 
 SCAN_ROWS = 256
 DIM = 128

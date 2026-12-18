@@ -372,8 +372,7 @@ def test_plp_backend_matches_fp32_attention_with_a_split_last_wave(
     on any of them."""
     device = _require_blackwell()
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.kernels import (
-        fp6,
-        fp8,
+        kernel_plp_fp6_fp8,
         kernel_plp_nvfp4,
     )
     from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell.plp.kernels.tail_plan import (
@@ -382,10 +381,12 @@ def test_plp_backend_matches_fp32_attention_with_a_split_last_wave(
     )
 
     heads, keys = 16, 2880
+    fp6_kernel = kernel_plp_fp6_fp8.BlackwellRotatedFp6Attention
+    fp8_kernel = kernel_plp_fp6_fp8.BlackwellRotatedFp8Attention
     limits, key_tile, launcher = {
         "nvfp4": (kernel_plp_nvfp4.TAIL_LIMITS, kernel_plp_nvfp4.TILE, nvfp4),
-        "fp6": (fp6.TAIL_LIMITS, fp6.KEY_TILE, fp6_fp8),
-        "fp8": (fp8.TAIL_LIMITS, fp8.KEY_TILE, fp6_fp8),
+        "fp6": (fp6_kernel.tail_limits, fp6_kernel.key_tile, fp6_fp8),
+        "fp8": (fp8_kernel.tail_limits, fp8_kernel.key_tile, fp6_fp8),
     }[qk_dtype]
     mode = TailMode.HELPERS if helpers else TailMode.SLICES
     sms = torch.cuda.get_device_properties(device).multi_processor_count
