@@ -52,12 +52,12 @@ attention(operands, out)                   # BF16 [B, SQ, H, 128] out
 | `rescale_thresholds(pv)` | The rescale thresholds that the attention of a PV format offers on the current GPU, the default first. |
 | `min_seq_len(pv)` | On SM120 the default FP8 kernel requires 128 tokens. Explicit NVFP4 on SM120 and FP8 on the other supported GPUs take as few as one token. |
 | `workspace_size(batch, seq_len, heads, device, pv, rank, *, bases, qk, qk_smoothing, seq_len_kv)` | The bytes of workspace of a call, which grow with the query length and with the key length `seq_len_kv` (that of `k` and `v` in cross-attention) at the head count of `q`. |
-| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis, qk, qk_smoothing, k_mean)` | The operands of the attention, views into the workspace that hold until it is written again. |
+| `prepare(q, k, v, workspace, pv, rank, rows, valid_seq_lens, *, bases, grams, basis, qk, qk_smoothing, k_mean, valid_kv_lens, valid_q_lens)` | The operands of the attention, views into the workspace that hold until it is written again. |
 | `attention(operands, out, *, rescale_threshold)` | `out`, written by the attention kernel. |
 | `sample_count(s, rank=None, rate=None, min_rows=None, *, qk=None)` | Requested row count for a sequence of length `s`, including the sampling floor. It can exceed `s` for short sequences. |
 | `sample_rows(seq_len, device, rank, tokens, *, rate, min_rows, qk)` | Basis row indices for `prepare`. A mask describes each sample's valid prefix by its token count. |
-| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight)` | FP32 Q and K mean outer products with the caller's modality weights, ready for `prepare(..., grams=...)`. `k` may hold grouped heads. |
-| `modality_k_mean(k, token_tags, tokens, *, k_rows, visual_weight, heads)` | Modality-weighted FP32 K channel means matching `modality_grams`, required with `prepare(..., grams=..., qk_smoothing=True)`. With grouped `k`, `heads` is the head count of `q`. |
+| `modality_grams(q, k, token_tags, tokens, *, q_rows, k_rows, visual_weight, kv_token_tags)` | FP32 Q and K mean outer products with the caller's modality weights, ready for `prepare(..., grams=...)`. `k` may hold grouped heads. `kv_token_tags` `[SK]`: the tags of the keys when SK differs from SQ. |
+| `modality_k_mean(k, token_tags, tokens, *, k_rows, visual_weight, heads)` | Modality-weighted FP32 K channel means matching `modality_grams`, required with `prepare(..., grams=..., qk_smoothing=True)`. With grouped `k`, `heads` is the head count of `q`. With `kv_token_tags`, pass those as `token_tags`. |
 
 `workspace_size` and `prepare` raise `ValueError` for a PV format, a QK format or a rank that the GPU does not
 offer, for an unknown `bases` and for a sequence shorter than `min_seq_len(pv)`. Caller-supplied `grams` is mutually
@@ -74,7 +74,8 @@ exclusive with `rows` and `basis`. A pair (`rank`, `rows`, `basis`) is a tuple o
   compiles per H / Hkv.
 - **Cross-attention.** `k` and `v` may have a sequence length SK of their own, with the batch of `q`.
   `workspace_size` then takes `seq_len_kv=SK`. The default draw samples the rows of K over SK, and a caller's
-  rows index each tensor in its own sequence. Such a call takes no `valid_seq_lens`.
+  rows index each tensor in its own sequence. Such a call takes `valid_kv_lens` and `valid_q_lens` in place of
+  `valid_seq_lens` (below).
 - **Workspace.** The caller owns it: a one-dimensional `uint8` tensor on the device of `q`, of at least
   `workspace_size(...)` bytes, at an address that is a multiple of 256. The same buffer can serve calls of
   different shapes. Each preparation writes its operands and scratch. A caller-supplied basis can be reused
@@ -199,6 +200,12 @@ tokens = torch.arange(seq_len, device=q.device)[None] < lens[:, None]   # bool [
 rows = sample_rows(seq_len, q.device, tokens=tokens, rate=1 / 64, min_rows=256)   # int32 [B, m]
 attention(prepare(q, k, v, workspace, rows=rows, valid_seq_lens=lens), out)
 ```
+
+### Valid keys and queries
+
+`valid_kv_lens` and `valid_q_lens` have the form of `valid_seq_lens`, for any SK, and exclude it. Batch element b
+attends its first clamp(valid_q_lens[b], 0, SQ) queries over its first clamp(valid_kv_lens[b], 0, SK) keys. The rows
+past the valid queries are zero, and so is every row of a batch element without valid keys.
 
 ## Method
 

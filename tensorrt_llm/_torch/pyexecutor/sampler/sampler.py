@@ -84,7 +84,7 @@ from .sampler_features import (
     scatter_new_tokens,
 )
 from .sampling_resolution import SamplingMode, SlotSamplingParams, request_row_params
-from .seed_manager import _SeedManager
+from .seed_manager import DEFAULT_SAMPLING_SEED, _SeedManager
 from .token_ban import OverlappedTokenBanHandler, SynchronousTokenBanHandler, TokenBanHandler
 from .top_p_decay import TopPDecayHandler
 from .watermark import WatermarkHandler
@@ -100,7 +100,7 @@ else:
 T = TypeVar("T")
 
 # Seed of every unseeded request, the same on every rank.
-_GLOBAL_SEED = 42
+_GLOBAL_SEED = DEFAULT_SAMPLING_SEED
 
 
 @dataclass(kw_only=True)
@@ -124,13 +124,14 @@ class SampleState(Generic[GenericSampleStateTensorsHost, GenericSampleStateTenso
     runtime_draft_len: Optional[int] = None
     nonfinite_requests: list[LlmRequest] = field(default_factory=list)
     """Requests ``update_requests`` stopped because their logits held NaN or
-    +inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
+    +inf, or (speculative decoding) their verified hidden rows held NaN or
+    +-inf; the executor fails them with ``NONFINITE_LOGITS_ERROR``."""
 
 
 NONFINITE_LOGITS_ERROR = (
-    "The model produced non-finite (NaN or +inf) logits for this request, or every token was "
-    "masked, so it was stopped. This usually means the request's inputs, such as "
-    "client-supplied embeddings, overflowed the model's dtype."
+    "The model produced non-finite values (NaN or inf) in this request's logits or final hidden "
+    "states, or every token was masked, so it was stopped. This usually means the request's "
+    "inputs, such as client-supplied embeddings, overflowed the model's dtype."
 )
 
 

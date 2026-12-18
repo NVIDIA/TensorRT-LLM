@@ -28,6 +28,7 @@ is seen. A call whose close tags the model left out is still read where its
 end is not in doubt (see ``KimiK3ToolParser._read_calls``).
 """
 
+import functools
 import json
 import re
 from typing import Any, Dict, Iterator, List, Tuple
@@ -44,6 +45,63 @@ from .core_types import StreamingParseResult, ToolCallItem, _GetInfoFunc
 # message, whatever it left open.
 _CLOSE_TAG = r"<\|close\|>(?:argument|json|call|tools|response|message)<\|sep\|>"
 _CLOSE_RUN_TAG = r"(?:" + _CLOSE_TAG + r"|<\|end_of_msg\|>)"
+
+# JSON-schema keywords whose values are subschemas: a map of them, one, or a list.
+_SUBSCHEMA_MAPS = ("properties", "patternProperties", "$defs", "definitions", "dependentSchemas")
+_SUBSCHEMA_ONE = (
+    "items",
+    "additionalProperties",
+    "additionalItems",
+    "contains",
+    "not",
+    "if",
+    "then",
+    "else",
+    "propertyNames",
+    "unevaluatedItems",
+    "unevaluatedProperties",
+)
+_SUBSCHEMA_LISTS = ("items", "prefixItems", "anyOf", "oneOf", "allOf")
+
+
+def _without_negative_lower_bounds(schema: Any) -> Any:
+    """``schema`` without negative ``minimum`` / ``exclusiveMinimum`` in it or its subschemas.
+
+    xgrammar's range regex for a negative lower bound admits a bare "-" and rejects in-range
+    negative numbers; without the bound the grammar still enforces the type. Only schema positions
+    are rewritten: values of other keywords (``enum``, ``const``, ``default``, ...) stay intact.
+    """
+    if not isinstance(schema, dict):
+        return schema
+    out = {}
+    for key, value in schema.items():
+        if (
+            key in ("minimum", "exclusiveMinimum")
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and value < 0
+        ):
+            continue
+        if key in _SUBSCHEMA_MAPS and isinstance(value, dict):
+            value = {name: _without_negative_lower_bounds(sub) for name, sub in value.items()}
+        elif key in _SUBSCHEMA_LISTS and isinstance(value, list):
+            value = [_without_negative_lower_bounds(sub) for sub in value]
+        elif key in _SUBSCHEMA_ONE and isinstance(value, dict):
+            value = _without_negative_lower_bounds(value)
+        out[key] = value
+    return out
+
+
+@functools.lru_cache(maxsize=1024)
+def _json_schema_compiles(document: str) -> bool:
+    import xgrammar
+
+    try:
+        xgrammar.Grammar.from_json_schema(document)
+    except (RuntimeError, ValueError, TypeError) as e:
+        logger.warning(f"kimi_k3 tool grammar: keeping a schema unconstrained, {e}")
+        return False
+    return True
 
 
 def _unescape_attr(value: str) -> str:
@@ -79,6 +137,11 @@ class KimiK3ToolParser(BaseToolParser):
     # support), so the model output still carries preamble + markup and the
     # serving layer must extract instead of passing raw text through.
     extracts_forced_tool_calls = True
+
+    @classmethod
+    def applies_strict_tool_default(cls) -> bool:
+        """Apply the server-side strict default when TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1."""
+        return envs.TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR
 
     _CALL_CLOSE = "<|close|>call<|sep|>"
 
@@ -157,19 +220,23 @@ class KimiK3ToolParser(BaseToolParser):
             "kimi_k3 XTML tool calls do not support structural-tag constrained decoding"
         )
 
-    def build_strict_structural_tag_format(self, tools: List[Tool]) -> Dict[str, Any] | None:
+    def build_strict_structural_tag_format(
+        self, tools: List[Tool], *, allow_strict_default: bool = True
+    ) -> Dict[str, Any] | None:
         """Xgrammar structural-tag format enforcing well-formed K3 tool calls.
 
-        Any generated tools section is constrained to calls of the declared
-        tools; a strict tool with a parameters schema additionally gets its
-        arguments constrained to that JSON Schema via the K3 json-block body
-        form (the per-argument XTML form has no xgrammar equivalent).
-        Non-strict tools keep free-form bodies. The outer triggered_tags
-        must keep `at_least_one`/`stop_after_first` False: True would
-        forbid the think/response text before the section and the message
-        close after it, deadlocking generation.
+        When ``TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1``, any generated tools section
+        is constrained to calls of the declared tools. Tools with ``strict=True``
+        or (when ``allow_strict_default`` is True) omitted ``strict`` and a
+        ``parameters`` schema get their arguments constrained via the K3
+        json-block body form; tools getting the server default whose schema
+        xgrammar cannot compile fall back to free-form bodies, and tools with
+        explicit ``strict=False`` always keep free-form bodies. The outer
+        ``triggered_tags`` must keep ``at_least_one``/``stop_after_first`` False:
+        True would forbid the think/response text before the section and the
+        message close after it.
         """
-        if not envs.TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR:
+        if not self.applies_strict_tool_default():
             # Experimental, opt-in: under concurrent guided load with
             # production tool schemas, sampling tripped a device-side assert
             # and hard-killed the deployment (KVV schema suite, job 3054205:
@@ -177,7 +244,9 @@ class KimiK3ToolParser(BaseToolParser):
             # Root-cause investigation pending; strict tools fall back to
             # the warn-and-continue path meanwhile.
             return None
-        if not tools:
+        if not tools or all(tool.function.strict is False for tool in tools):
+            return None
+        if not allow_strict_default and not any(tool.function.strict for tool in tools):
             return None
         for tool in tools:
             if "<" in tool.function.name:
@@ -192,10 +261,25 @@ class KimiK3ToolParser(BaseToolParser):
                     "skipping the kimi_k3 strict-tool grammar for this request."
                 )
                 return None
+        if allow_strict_default and any(
+            tool.function.strict is None and tool.function.parameters for tool in tools
+        ):
+            logger.warning_once(
+                "TRTLLM_KIMI_K3_STRICT_TOOL_GRAMMAR=1 now defaults omitted tool 'strict' "
+                "fields to true on xgrammar (pass strict=false per tool to opt out).",
+                key="kimi_k3_strict_tool_default_active",
+            )
         call_tags: List[Dict[str, Any]] = []
         for tool in tools:
             begin = f'<|open|>call tool="{_escape_attr(tool.function.name)}"'
-            if tool.function.strict and tool.function.parameters:
+            schema = None
+            if tool.function.strict is True and tool.function.parameters:
+                schema = tool.function.parameters
+            elif allow_strict_default and tool.function.strict is None and tool.function.parameters:
+                sanitized = _without_negative_lower_bounds(tool.function.parameters)
+                if _json_schema_compiles(json.dumps(sanitized)):
+                    schema = sanitized
+            if schema is not None:
                 call_tags.append(
                     {
                         "type": "tag",
@@ -213,7 +297,7 @@ class KimiK3ToolParser(BaseToolParser):
                                 },
                                 {
                                     "type": "json_schema",
-                                    "json_schema": tool.function.parameters,
+                                    "json_schema": schema,
                                 },
                             ],
                         },

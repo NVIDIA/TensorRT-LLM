@@ -218,6 +218,78 @@ def test_native_mistral_metadata_drives_intake_and_model_loading(tmp_path):
     assert not derive.inspect_checkpoint(checkpoint).native_mistral
 
 
+def test_a_drafter_shipped_in_mtp_config_is_a_dspark_drafter(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    checkpoint = _checkpoint(tmp_path)
+    config = json.loads((checkpoint / "config.json").read_text())
+    del config["num_nextn_predict_layers"]
+    assert derive.checkpoint_drafter({"dspark_config": None, "num_nextn_predict_layers": 1}) == (
+        "mtp",
+        1,
+    )
+    assert derive.checkpoint_drafter(
+        {"dspark_enabled": False, "dspark_config": {"enabled": False}}
+    ) == (None, None)
+    assert derive.checkpoint_drafter({"dspark_config": {"block_size": 4}}) == ("dspark", 4)
+    # An mtp_config block with a Markov head verifies block_size tokens (1 anchor + K drafts).
+    config["mtp_config"] = {
+        "num_hidden_layers": 3,
+        "block_size": 8,
+        "markov_head_type": "rnn_hidden",
+    }
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    facts = derive.inspect_checkpoint(checkpoint)
+    assert (facts.speculator, facts.draft_len) == ("dspark", 7)
+    result = derive.derive_spec(
+        checkpoint, yaml.safe_load(_site(tmp_path).read_text()), derive.parse_goal("tp1")
+    )
+    assert result.spec["features"] == ["dspark", "multimodal"]
+    assert result.llm_api_options["dspark"]["speculative_config"] == {
+        "decoding_type": "DSpark",
+        "max_draft_len": 7,
+    }
+    explicit = derive.derive_spec(
+        checkpoint,
+        yaml.safe_load(_site(tmp_path).read_text()),
+        derive.parse_goal("tp1 benchmark=gsm8k_inferencex kv=bf16/fp8"),
+    )
+    tests = contract_mod.run_tests(explicit.spec, 1)
+    selected = {t.feature: t.datasets for t in tests if t.name == "e2e"}
+    assert set(selected) == {"core", "dspark", "multimodal", "kv_fp8"}
+    assert all("gsm8k_inferencex" in ds and "gsm8k" not in ds for ds in selected.values())
+    assert all("acceptance" in selected[u] for u in ("dspark", "multimodal"))
+    task = {"checkpoint_path": str(checkpoint), "parallel": "tp1"}
+    preflight.check_checkpoint_fit({**task, "features": ["dspark"]}, 1)
+    with pytest.raises(preflight.SpecInconsistencyError, match="build dspark, not mtp"):
+        preflight.check_checkpoint_fit({**task, "features": ["mtp"]}, 1)
+    del config["mtp_config"]
+    (checkpoint / "config.json").write_text(json.dumps(config))
+    with pytest.raises(preflight.SpecInconsistencyError, match="config.json states none"):
+        preflight.check_checkpoint_fit({**task, "features": ["dspark"]}, 1)
+    # An external speculative_model directory satisfies a standalone drafter checkpoint.
+    ext_opts = tmp_path / "dspark_ext.yaml"
+    ext_opts.write_text(
+        yaml.safe_dump(
+            {
+                "speculative_config": {
+                    "decoding_type": "DSpark",
+                    "speculative_model": str(tmp_path / "drafter"),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    preflight.check_checkpoint_fit(
+        {
+            **task,
+            "features": ["dspark"],
+            "accuracy": {"llm_api_options": {"dspark": str(ext_opts)}},
+        },
+        1,
+    )
+
+
 def test_the_goal_overrides_what_the_checkpoint_and_the_site_say(tmp_path):
     goal = (
         "-mtp multimodal:smoke tp1 dep4 isl=1024 osl=256 arch=sm_103 disagg@dep4 kv=bf16/fp8 "
@@ -365,7 +437,7 @@ def test_quantized_core_has_one_kv_dtype_source_and_structural_hybrid_hints(tmp_
         ("GptOssForCausalLM", "gpt_oss"),
         ("Qwen4ExpForConditionalGeneration", "qwen4_exp"),
         ("Qwen3_5ForConditionalGeneration", "qwen3_5"),
-        ("Inkling2ForConditionalGeneration", "inkling2"),
+        ("SampleVlm2ForConditionalGeneration", "sample_vlm2"),
     ],
 )
 def test_derive_family_strips_conditional_generation_and_lm_suffixes(
@@ -392,3 +464,58 @@ def test_derive_keeps_partial_deployment_for_schema_validation(tmp_path: Path) -
     )
     with pytest.raises(task_schema.TaskSchemaError, match="deployment.config"):
         task_schema.load_and_validate_task_yaml(_write(tmp_path, spec))
+
+
+def test_derive_recognizes_embedded_dfly_drafter_in_composite_checkpoint(tmp_path):
+    from agent_flow.workflows.trtllm_modeling_v2.run.startup import preflight
+
+    ckpt = tmp_path / "composite_dflash"
+    ckpt.mkdir()
+    (ckpt / "config.json").write_text(
+        json.dumps(
+            {
+                "architectures": ["SampleHybridForConditionalGeneration"],
+                "model_type": "sample_hybrid",
+                "dfly_num_hidden_layers": 5,
+                "dfly_mask_token_id": 0,
+                "dfly_target_kv_layers": [25, 29, 33, 37, 41],
+                "text_config": {
+                    "num_hidden_layers": 42,
+                    "num_attention_heads": 32,
+                    "num_key_value_heads": 32,
+                    "n_routed_experts": 512,
+                    "quantization_config": {
+                        "quant_method": "fp8",
+                        "weight_block_size": [128, 128],
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    facts = derive.inspect_checkpoint(ckpt)
+    assert facts.speculator == "dflash" and facts.draft_len is None
+    unstated_len = derive.derive_spec(
+        ckpt,
+        yaml.safe_load(_site(tmp_path).read_text()),
+        derive.parse_goal("tep4 model_key=org/sample-hybrid"),
+    )
+    assert any("draft_len" in q for q in unstated_len.questions)
+    assert "max_draft_len" not in unstated_len.llm_api_options["dflash"]["speculative_config"]
+    result = derive.derive_spec(
+        ckpt,
+        yaml.safe_load(_site(tmp_path).read_text()),
+        derive.parse_goal("tep4 draft_len=4 model_key=org/sample-hybrid"),
+    )
+    assert result.spec["features"] == ["dflash"]
+    assert not any("draft_len" in q for q in result.questions)
+    assert result.llm_api_options["dflash"]["speculative_config"] == {
+        "decoding_type": "DFlash",
+        "max_draft_len": 4,
+        "mask_token_id": 0,
+        "target_layer_ids": [25, 29, 33, 37, 41],
+    }
+    task = {"checkpoint_path": str(ckpt), "parallel": "tep4"}
+    preflight.check_checkpoint_fit({**task, "features": ["dflash"]}, 4)
+    with pytest.raises(preflight.SpecInconsistencyError, match="build dflash, not mtp"):
+        preflight.check_checkpoint_fit({**task, "features": ["mtp"]}, 4)
