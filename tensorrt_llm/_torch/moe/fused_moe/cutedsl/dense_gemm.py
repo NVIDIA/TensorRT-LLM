@@ -12,7 +12,6 @@ from ...core.cutedsl.experts.dense_gemm.nvfp4 import (
     dense_gemm_nvfp4_experts,
     pack_dense_gemm_fc2_scales,
     pack_dense_gemm_fc2_weight,
-    unpack_dense_gemm_fc2_,
 )
 from ..activation import DEFAULT_MOE_ACTIVATION, MoEActivation, MoEActivationSupport
 from ..impl_base import MoEImplBase, apply_moe_impl_construction_state
@@ -44,31 +43,6 @@ _FC2_MMA_TILE_K = 256
 
 def _use_fused_fc2_alpha(env: MoEEnvironment) -> bool:
     return env.env_flag(MoEEnvFlag.FUSED_FC2_ALPHA) == "1"
-
-
-class _DenseGemmNvfp4Method(NVFP4CuteDslFusedMoEMethod):
-    """Dense FC2 spans all experts, but the checkpoint loader writes individual slots."""
-
-    def _prepare_partial_load(self, module: torch.nn.Module) -> None:
-        super()._prepare_partial_load(module)
-        # NVFP4 keeps the staged input scales from the first bucket until finalize.
-        if not hasattr(module, "tmp_raw_input_scales"):
-            unpack_dense_gemm_fc2_(module.w2_weight, module.w2_weight_scale)
-
-    def process_weights_after_loading(self, module: torch.nn.Module) -> None:
-        if not hasattr(module, "tmp_raw_input_scales"):
-            return
-        super().process_weights_after_loading(module)
-        module.w2_weight.copy_(pack_dense_gemm_fc2_weight(module.w2_weight), non_blocking=True)
-        packed = pack_dense_gemm_fc2_scales(
-            module.w2_weight_scale,
-            module.expert_size_per_partition,
-            module.hidden_size,
-            module.intermediate_size_per_partition,
-            module.scaling_vector_size,
-        )
-        module.w2_weight_scale.copy_(packed, non_blocking=True)
-        module.fc2_alpha_max.copy_(module.fc2_alpha.max().reshape(1), non_blocking=True)
 
 
 @register_moe_impl
@@ -255,7 +229,7 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
             exclude_kv_cache=True
         ):
             if self.quant_config.layer_quant_mode.has_nvfp4():
-                return _DenseGemmNvfp4Method()
+                return NVFP4CuteDslFusedMoEMethod()
             raise ValueError(
                 f"{self.__class__.__name__} only supports NVFP4 quantization, "
                 f"got {self.quant_config.quant_mode}."
@@ -264,6 +238,20 @@ class TrtllmCutedslDenseGemmNvfp4Impl(MoEImplBase):
             f"{self.__class__.__name__} requires quantization (NVFP4), "
             f"but no quantization config was provided."
         )
+
+    def load_weights(self, weights: list[dict], allow_partial_loading: bool = False) -> None:
+        """Load expert weights and pack FC2 in the order the dense GEMM reads."""
+        super().load_weights(weights, allow_partial_loading=allow_partial_loading)
+        self.w2_weight.copy_(pack_dense_gemm_fc2_weight(self.w2_weight), non_blocking=True)
+        packed = pack_dense_gemm_fc2_scales(
+            self.w2_weight_scale,
+            self.expert_size_per_partition,
+            self.hidden_size,
+            self.intermediate_size_per_partition,
+            self.scaling_vector_size,
+        )
+        self.w2_weight_scale.copy_(packed, non_blocking=True)
+        self.fc2_alpha_max.copy_(self.fc2_alpha.max().reshape(1), non_blocking=True)
 
     quantize_input = quantize_input_nvfp4
 

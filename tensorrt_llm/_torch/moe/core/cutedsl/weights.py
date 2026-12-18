@@ -22,7 +22,6 @@ __all__ = [
     "NvFp4WeightView",
     "interleave_gate_and_linear",
     "interleave_linear_and_gate",
-    "nvfp4_fc1_projection",
     "pack_nvfp4_fc1_rows",
 ]
 
@@ -66,19 +65,8 @@ def interleave_gate_and_linear(
     return _interleave(x, group_size, dim, gate_first=True)
 
 
-def _nvfp4_fc1_layout(sm: int) -> tuple[int, bool]:
-    # Rubin reads [gate16, up16]; Blackwell reads [up64, gate64].
-    return (16, True) if sm == 107 else (64, False)
-
-
 def pack_nvfp4_fc1_rows(x: torch.Tensor, *, sm: int) -> torch.Tensor:
     """Pack one expert's concatenated up/gate rows for grouped GEMM or fused FC12."""
-    group, gate_first = _nvfp4_fc1_layout(sm)
-    return _interleave(x, group, 0, gate_first=gate_first)
-
-
-def nvfp4_fc1_projection(x: torch.Tensor, *, sm: int, gate: bool) -> torch.Tensor:
-    """Read one logical projection from interleaved weights or unswizzled block scales."""
-    group, gate_first = _nvfp4_fc1_layout(sm)
-    groups = x.unflatten(0, (-1, 2, group))
-    return groups[:, 0 if gate == gate_first else 1].flatten(0, 1)
+    if sm == 107:
+        return interleave_gate_and_linear(x, group_size=16, dim=0)
+    return interleave_linear_and_gate(x, group_size=64, dim=0)
