@@ -273,7 +273,7 @@ class PerLayerDynamicMoeLayerLoadBalancer:
             arena=arena,
             manager=self.manager,
             mapping=backend.mapping,
-            ep_process_group=backend.ep_process_group,
+            ep_process_group=getattr(backend, "ep_process_group", None),
             home_experts=self.resident_experts_per_rank,
             helper_slots=self.helper_slots_per_rank,
             topk=self.top_k,
