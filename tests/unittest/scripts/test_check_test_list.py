@@ -1031,6 +1031,21 @@ def test_verify_qa_and_waives_reject_direct_unittest_wrapper(mod, tmp_path, monk
 _WORKER_FILE_HEADER = "unittest_case_name,gpu,parallel_factor,comment\n"
 
 
+def _test_db_text(name: str, blocks) -> str:
+    """Return a test-db file with one block for each (gte, lte, entries) in blocks."""
+    text = f"version: 0.0.1\n{name[:-4]}:\n"
+    for gte, lte, entries in blocks:
+        text += (
+            "- condition:\n"
+            "    ranges:\n"
+            "      system_gpu_count:\n"
+            f"        gte: {gte}\n"
+            f"        lte: {lte}\n"
+            "  tests:\n" + "".join(f"  - {entry}\n" for entry in entries)
+        )
+    return text
+
+
 def _worker_layout(
     tmp_path, rows: list[str], b200_entries: list[str], cpu_entries=(), b200_4gpu_entries=()
 ):
@@ -1040,18 +1055,12 @@ def _worker_layout(
     """
     test_db = tmp_path / "lists" / "test-db"
     test_db.mkdir(parents=True)
-    for name, entries in (
-        ("l0_b200.yml", b200_entries),
-        ("l0_dgx_b200.yml", b200_4gpu_entries),
-        ("l0_cpu.yml", cpu_entries),
+    for name, gpus, entries in (
+        ("l0_b200.yml", 1, b200_entries),
+        ("l0_dgx_b200.yml", 4, b200_4gpu_entries),
+        ("l0_cpu.yml", 0, cpu_entries),
     ):
-        (test_db / name).write_text(
-            "version: 0.0.1\n"
-            f"{name[:-4]}:\n"
-            "- condition: {}\n"
-            "  tests:\n" + "".join(f"  - {entry}\n" for entry in entries),
-            encoding="utf-8",
-        )
+        (test_db / name).write_text(_test_db_text(name, [(gpus, gpus, entries)]), encoding="utf-8")
     base = tmp_path / "defs"
     base.mkdir()
     (base / "agg_unit_mem_df.csv").write_text(
@@ -1162,7 +1171,7 @@ def test_test_db_unittest_entries_read_quoted_items(mod, tmp_path):
         encoding="utf-8",
     )
 
-    entries = mod._test_db_unittest_entries(str(test_db))["l0_quoted.yml"]
+    entries = [entry for entry, _ in mod._test_db_unittest_entries(str(test_db))["l0_quoted.yml"]]
 
     assert entries == [
         'unittest/a.py -k "x"',
@@ -1178,25 +1187,31 @@ def test_test_db_unittest_entries_read_quoted_items(mod, tmp_path):
     ]
 
 
-def test_unittest_test_db_files_list_the_kinds_of_their_stages(mod):
-    """Each mapped test-db file lists exactly the stage kinds of its unittest/ blocks."""
-    yaml = pytest.importorskip("yaml")
-    test_db = REPO_ROOT / "tests" / "integration" / "test_lists" / "test-db"
-    for name, (_, stage_kinds) in mod._UNITTEST_TEST_DB_FILES.items():
-        kinds = set()
-        for key, blocks in yaml.safe_load((test_db / name).read_text(encoding="utf-8")).items():
-            if key == "version":
-                continue
-            for block in blocks:
-                tests = block.get("tests") or []
-                if not any(isinstance(t, str) and t.startswith("unittest/") for t in tests):
-                    continue
-                gpus = block["condition"]["ranges"]["system_gpu_count"]
-                if gpus["gte"] <= 1:
-                    kinds.add(True)
-                if gpus["lte"] >= 2:
-                    kinds.add(False)
-        assert kinds == set(stage_kinds), name
+def test_subtree_row_that_only_a_multi_gpu_block_uses_is_unused(mod, tmp_path):
+    lists_dir, base = _worker_layout(
+        tmp_path,
+        [
+            # Used only below unittest/m, by a 4-GPU block of the GB300 file.
+            "unittest/m/**,NVIDIA GB300,8,",
+            # Used below unittest/n by the block for 1 to 4 GPUs.
+            "unittest/n/**,NVIDIA GB300,8,",
+        ],
+        [],
+    )
+    (Path(lists_dir) / "test-db" / "l0_gb300.yml").write_text(
+        _test_db_text(
+            "l0_gb300.yml",
+            [(1, 4, ["unittest/n/test_z.py"]), (4, 4, ["unittest/m/test_y.py"])],
+        ),
+        encoding="utf-8",
+    )
+
+    errors = mod._validate_unittest_worker_rows(lists_dir, base)
+
+    assert [error.splitlines()[0] for error in errors] == [
+        f"UNUSED UNITTEST WORKER ROW: {base}/agg_unit_mem_df.csv:2: "
+        "'unittest/m/**' on 'NVIDIA GB300'"
+    ]
 
 
 def test_validate_test_lists_reports_unused_worker_rows(mod, tmp_path):
@@ -1215,7 +1230,7 @@ def test_validate_without_worker_file_skips_the_worker_check(mod, tmp_path):
 
 
 def test_test_db_unittest_entries_read_lines_like_yaml(mod):
-    """The line reader must see the same unittest/ entries as a YAML parser."""
+    """The line reader must see the unittest/ entries and GPU counts that YAML gives."""
     yaml = pytest.importorskip("yaml")
     test_db = REPO_ROOT / "tests" / "integration" / "test_lists" / "test-db"
 
@@ -1227,7 +1242,18 @@ def test_test_db_unittest_entries_read_lines_like_yaml(mod):
             if key == "version" or not isinstance(blocks, list):
                 continue
             for block in blocks:
+                ranges = (block.get("condition") or {}).get("ranges") or {}
+                gpus = ranges.get("system_gpu_count") or {}
+                stage_kinds = tuple(
+                    single_gpu_stage
+                    for single_gpu_stage, possible in (
+                        (True, gpus.get("gte", 0) <= 1),
+                        (False, gpus.get("lte", 2) >= 2),
+                    )
+                    if possible
+                )
                 for test in block.get("tests") or []:
                     if isinstance(test, str) and test.startswith("unittest/"):
-                        from_yaml.append(mod._TEST_DB_DIRECTIVES.sub("", test).strip())
+                        entry = mod._TEST_DB_DIRECTIVES.sub("", test).strip()
+                        from_yaml.append((entry, stage_kinds))
         assert from_lines[path.name] == from_yaml, path.name

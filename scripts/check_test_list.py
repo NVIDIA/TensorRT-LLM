@@ -70,29 +70,29 @@ _EXCLUDED_PATH_PREFIXES = ("perf/", )
 # The module that test_unittests_v2 uses to find the xdist workers of an entry.
 _UNITTEST_WORKERS_MODULE = (Path(__file__).resolve().parent.parent /
                             _DEFAULT_TEST_BASE_DIR / "unittest_workers.py")
-# Values of the single_gpu_stage argument of unittest_workers.find_row.
-_SINGLE_GPU_STAGES = (True, )
-_MULTI_GPU_STAGES = (False, )
-_ALL_STAGES = (True, False)
-# For each test-db file with unittest/ entries: the GPU name that test_unittests_v2
-# reads from NVML on its stages ("CPU" on stages without a GPU), and the kinds of
-# its stages. To add a file, copy the GPU name from the "GPU name from NVML
-# (index 0)" line in the log of one of its unittest entries.
-_UNITTEST_TEST_DB_FILES = {
-    "l0_a100.yml": ("NVIDIA A100-SXM4-80GB", _SINGLE_GPU_STAGES),
-    "l0_b200.yml": ("NVIDIA B200", _SINGLE_GPU_STAGES),
-    "l0_dgx_b200.yml": ("NVIDIA B200", _MULTI_GPU_STAGES),
-    "l0_b300.yml": ("NVIDIA B300 SXM6 AC", _SINGLE_GPU_STAGES),
-    "l0_dgx_b300.yml": ("NVIDIA B300 SXM6 AC", _MULTI_GPU_STAGES),
-    "l0_cpu.yml": ("CPU", _SINGLE_GPU_STAGES),
-    "l0_gb300.yml": ("NVIDIA GB300", _ALL_STAGES),
-    "l0_gb300_multi_gpus.yml": ("NVIDIA GB300", _MULTI_GPU_STAGES),
-    "l0_gr100.yml": ("NVIDIA Graphics Device", _SINGLE_GPU_STAGES),
-    "l0_h100.yml": ("NVIDIA H100 80GB HBM3", _SINGLE_GPU_STAGES),
-    "l0_dgx_h100.yml": ("NVIDIA H100 80GB HBM3", _MULTI_GPU_STAGES),
-    "l0_model_express.yml": ("NVIDIA H100 80GB HBM3", _MULTI_GPU_STAGES),
-    "l0_rtx_pro_6000.yml": ("NVIDIA RTX 6000D", _SINGLE_GPU_STAGES),
+# The GPU name that test_unittests_v2 reads from NVML on the stages of each
+# test-db file ("CPU" on stages without a GPU). To add a file, copy the name from
+# the "GPU name from NVML (index 0)" line in the log of one of its unittest entries.
+_UNITTEST_GPU_NAMES = {
+    "l0_a100.yml": "NVIDIA A100-SXM4-80GB",
+    "l0_b200.yml": "NVIDIA B200",
+    "l0_dgx_b200.yml": "NVIDIA B200",
+    "l0_b300.yml": "NVIDIA B300 SXM6 AC",
+    "l0_dgx_b300.yml": "NVIDIA B300 SXM6 AC",
+    "l0_cpu.yml": "CPU",
+    "l0_gb300.yml": "NVIDIA GB300",
+    "l0_gb300_multi_gpus.yml": "NVIDIA GB300",
+    "l0_gr100.yml": "NVIDIA Graphics Device",
+    "l0_h100.yml": "NVIDIA H100 80GB HBM3",
+    "l0_dgx_h100.yml": "NVIDIA H100 80GB HBM3",
+    "l0_model_express.yml": "NVIDIA H100 80GB HBM3",
+    "l0_rtx_pro_6000.yml": "NVIDIA RTX 6000D",
 }
+# A test-db block starts with "- condition:". Its system_gpu_count range gives the
+# GPU counts of its stages.
+_TEST_DB_BLOCK_START = re.compile(r"^-\s+condition:")
+_TEST_DB_GPU_COUNT = re.compile(r"^(\s+)system_gpu_count:\s*$")
+_TEST_DB_GPU_COUNT_BOUND = re.compile(r"^(\s+)(gte|lte):\s*(\d+)\s*$")
 _TEST_DB_LIST_ITEM = re.compile(r"^\s*-\s+(\S.*?)\s*$")
 _YAML_COMMENT = re.compile(r"\s+#.*$")
 # Directives after a test-db entry that are not part of it. The pattern is the
@@ -283,21 +283,45 @@ def _test_db_list_value(item: str) -> str | None:
     return _YAML_COMMENT.sub("", item)
 
 
-def _test_db_unittest_entries(test_db_dir: str) -> dict[str, list[str]]:
-    """Return the unittest/ entries of each test-db file, as test_unittests_v2 gets them.
+def _test_db_unittest_entries(
+        test_db_dir: str) -> dict[str, list[tuple[str, tuple[bool, ...]]]]:
+    """Return the unittest/ entries of each test-db file and the kinds of their stages.
 
-    The lines are read without YAML, so the check runs without PyYAML.
+    Each entry is the text that test_unittests_v2 gets. Its kinds are the values
+    of the single_gpu_stage argument of unittest_workers.find_row on the stages
+    of its block: True if the block allows one GPU or none, and False if it
+    allows several. The lines are read without YAML, so the check runs without
+    PyYAML.
     """
     entries = {}
     for path in sorted(glob.glob(os.path.join(test_db_dir, "*.yml"))):
         file_entries = []
+        bounds, bounds_indent = {}, None
         with open(path, encoding="utf-8") as f:
             for line in f:
+                if _TEST_DB_BLOCK_START.match(line):
+                    bounds, bounds_indent = {}, None
+                    continue
+                gpu_count = _TEST_DB_GPU_COUNT.match(line)
+                if gpu_count:
+                    bounds_indent = len(gpu_count.group(1))
+                    continue
+                bound = _TEST_DB_GPU_COUNT_BOUND.match(line)
+                if (bound and bounds_indent is not None
+                        and len(bound.group(1)) > bounds_indent):
+                    bounds[bound.group(2)] = int(bound.group(3))
+                    continue
                 match = _TEST_DB_LIST_ITEM.match(line)
                 value = match and _test_db_list_value(match.group(1))
                 if value and value.startswith("unittest/"):
+                    stage_kinds = tuple(single_gpu_stage
+                                        for single_gpu_stage, possible in (
+                                            (True, bounds.get("gte", 0) <= 1),
+                                            (False, bounds.get("lte", 2) >= 2))
+                                        if possible)
                     file_entries.append(
-                        _TEST_DB_DIRECTIVES.sub("", value).strip())
+                        (_TEST_DB_DIRECTIVES.sub("",
+                                                 value).strip(), stage_kinds))
         entries[os.path.basename(path)] = file_entries
     return entries
 
@@ -318,11 +342,11 @@ def _validate_unittest_worker_rows(test_lists_dir: str,
     used_rows = set()
     for file_name, entries in _test_db_unittest_entries(
             os.path.join(test_lists_dir, "test-db")).items():
-        if file_name not in _UNITTEST_TEST_DB_FILES:
+        gpu = _UNITTEST_GPU_NAMES.get(file_name)
+        if gpu is None:
             continue
-        gpu, stage_kinds = _UNITTEST_TEST_DB_FILES[file_name]
         files_by_gpu[gpu].append(file_name)
-        for entry in entries:
+        for entry, stage_kinds in entries:
             for single_gpu_stage in stage_kinds:
                 row = workers.find_row(rows, gpu, entry, single_gpu_stage)
                 if row is not None:
@@ -353,7 +377,7 @@ def _validate_unittest_worker_rows(test_lists_dir: str,
         if row.gpu not in files_by_gpu:
             errors.append(
                 f"UNKNOWN UNITTEST WORKER GPU: {where}\n"
-                "  No test-db file has this GPU name in _UNITTEST_TEST_DB_FILES "
+                "  No test-db file has this GPU name in _UNITTEST_GPU_NAMES "
                 "(scripts/check_test_list.py). Add the test-db file of the "
                 "stage, with the name from its 'GPU name from NVML' log line.")
         elif row.line not in used_rows:
