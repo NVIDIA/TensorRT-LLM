@@ -6603,7 +6603,7 @@ def create_py_executor_resources(
                                     and not mapping.enable_attention_dp),
             connector_admission=admission,
             whole_prompt_context=helix_agg_dsa_whole_prompts(
-                mapping, model_engine.model),
+                mapping, model_engine.model, is_disagg),
         )
     elif (scheduler_config is not None
           and scheduler_config.use_python_scheduler):
