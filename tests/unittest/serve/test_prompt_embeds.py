@@ -266,6 +266,9 @@ def test_completion_byte_limit_counts_whole_archive(
 )
 def test_bad_byte_limit_fails_startup(serve_env: ServeTestEnv, env: str, value: str) -> None:
     """A bad embeddings byte limit stops the server at startup."""
+    assert prompt_embeds_module.byte_limit_from_env(str(sys.maxsize), env, 1) == sys.maxsize
+    with pytest.raises(ValueError, match=env):
+        prompt_embeds_module.byte_limit_from_env(str(sys.maxsize + 1), env, 1)
     with pytest.raises(ValueError, match=env):
         _client(serve_env, env_vars=((env, value),))
     if env == PROMPT_EMBEDS_MAX_BYTES_ENV:
