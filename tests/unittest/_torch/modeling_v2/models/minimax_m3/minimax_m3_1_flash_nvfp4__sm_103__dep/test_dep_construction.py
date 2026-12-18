@@ -207,6 +207,11 @@ def construct(monkeypatch):
             raise _ConstructionFailed
 
         monkeypatch.setattr(modeling.MiniMaxM3VLForConditionalGeneration, "__init__", base_init)
+        # The stock post-construction step (quantization and weight creation) needs a real model; these tests cover
+        # only what the ModelCore's own constructor sets.
+        monkeypatch.setattr(
+            modeling.MiniMaxM3VLForConditionalGeneration, "__post_init__", lambda self: None
+        )
         monkeypatch.setattr(modeling, "moe_identity_refusals", refusals)
         if fail == "install":
             monkeypatch.setattr(worker, "install", failing_install)
