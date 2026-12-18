@@ -12,6 +12,7 @@ from types import SimpleNamespace as NS
 from unittest.mock import Mock, patch
 
 import pytest
+from pydantic import ValidationError
 
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import admit_limit
@@ -479,6 +480,18 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
             )
         self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
 
+    def test_admit_limit_config_fields_validated_together(self) -> None:
+        with self.assertRaisesRegex(ValidationError, "expected_isl and expected_osl"):
+            DecodeCudaGraphConfig(expected_isl=1024)
+        with self.assertRaisesRegex(ValidationError, "expected_isl and expected_osl"):
+            DecodeCudaGraphConfig(expected_osl=512)
+        with self.assertRaisesRegex(ValidationError, "shared_prefix_tokens"):
+            DecodeCudaGraphConfig(shared_prefix_tokens=512)
+        cfg = DecodeCudaGraphConfig(expected_isl=1024, expected_osl=512, shared_prefix_tokens=512)
+        self.assertEqual(cfg.expected_isl, 1024)
+        self.assertEqual(cfg.expected_osl, 512)
+        self.assertEqual(cfg.shared_prefix_tokens, 512)
+
     def test_ineligible_admit_limit_logs_skip_reason_on_rank_zero(self) -> None:
         class _PeerIneligibleDist:
             world_size = 2
@@ -487,9 +500,9 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
                 return 0.0
 
         for kwargs, dist, rank, expected in (
-            ({"expected_osl": None}, None, 0, "expected_isl and expected_osl are not both set"),
+            ({"max_beam_width": 2}, None, 0, "max_beam_width is above 1"),
             ({}, _PeerIneligibleDist(), 0, "another rank is ineligible"),
-            ({"expected_osl": None}, None, 1, None),
+            ({"max_beam_width": 2}, None, 1, None),
         ):
             with self.subTest(expected=expected, rank=rank):
                 cfg = _make_config(**kwargs)
@@ -1110,12 +1123,48 @@ class TestReactGraphAdmitLimit(unittest.TestCase):
         self.assertEqual(config.free_gpu_memory_fraction, 0.75)
         self.assertEqual(config.capacity_scheduler_policy, CapacitySchedulerPolicy.MAX_UTILIZATION)
 
-    def test_final_admit_limit_raises_when_zero_requests_fit(self) -> None:
+    def test_model_default_batch_sizes_remain_prunable(self) -> None:
+        args = TorchLlmArgs(
+            model="dummy-model",
+            cuda_graph_config=DecodeCudaGraphConfig(expected_isl=1024, expected_osl=512),
+        )
+        apply_model_defaults_to_llm_args(
+            args, {"cuda_graph_config": {"batch_sizes": [1, 2, 4, 8, 16]}}
+        )
+        assert args.cuda_graph_config is not None
+        self.assertEqual(args.cuda_graph_config.batch_sizes, [1, 2, 4, 8, 16])
+        self.assertFalse(admit_limit._batch_sizes_set_by_user(args.cuda_graph_config))
+        cfg = NS(
+            cuda_graph_config=args.cuda_graph_config,
+            cuda_graph_batch_sizes=list(args.cuda_graph_config.batch_sizes),
+            spec_config=None,
+            max_draft_len=0,
+            max_total_draft_tokens=0,
+            max_seq_len=4096,
+            max_beam_width=1,
+            use_mrope=False,
+            free_gpu_memory_fraction=1.0,
+            capacity_scheduler_policy=CapacitySchedulerPolicy.GUARANTEED_NO_EVICT,
+        )
+        kept = admit_limit.apply_admit_limit(
+            cfg,
+            _make_runner(cfg.cuda_graph_batch_sizes),
+            _make_rm(_FakeKV(is_estimating=False, max_requests=4)),
+            None,
+            _mapping(),
+        )
+        self.assertEqual(kept, [1, 2, 4])
+
+    def test_final_admit_limit_skips_with_warning_when_zero_requests_fit(self) -> None:
         kv = _FakeKV(is_estimating=False, max_requests=0)
         cfg = _make_config()
         runner = _make_runner(cfg.cuda_graph_batch_sizes)
-        with self.assertRaisesRegex(ValueError, "does not fit in the KV cache"):
-            admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
+        with patch.object(admit_limit, "logger") as log:
+            kept = admit_limit.apply_admit_limit(cfg, runner, _make_rm(kv), None, _mapping())
+        self.assertIsNone(kept)
+        log.warning.assert_called_once()
+        self.assertIn("does not fit in the KV cache", log.warning.call_args.args[0])
+        self.assertEqual(cfg.cuda_graph_batch_sizes, LADDER)
 
     def test_decoder_warmup_scheduled_applies_admit_limit_before_capture(self) -> None:
         @contextlib.contextmanager

@@ -721,6 +721,11 @@ def apply_model_defaults_to_llm_args(
         }
 
     base_state = llm_args.model_dump()
+    user_set_batch_sizes = (
+        getattr(llm_args.cuda_graph_config, "_user_set_batch_sizes", False)
+        if llm_args.cuda_graph_config is not None
+        else False
+    )
     # A generated ladder is rebuilt only when the model defaults change what it
     # is generated from; a default ladder yields to a user's max_batch_size,
     # and a null default ladder is ignored so it does not mark batch_sizes set.
@@ -789,6 +794,8 @@ def apply_model_defaults_to_llm_args(
     # applied, at every level, so checks of whether a deployment set a field
     # (``model_fields_set``) still hold.
     _restore_fields_set(llm_args, fields_set_before, applied)
+    if llm_args.cuda_graph_config is not None:
+        llm_args.cuda_graph_config._user_set_batch_sizes = user_set_batch_sizes
     return applied
 
 

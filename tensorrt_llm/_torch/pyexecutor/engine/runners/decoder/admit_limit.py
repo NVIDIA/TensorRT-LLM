@@ -64,6 +64,8 @@ def _all_ranks_ok(dist: Distributed | None, mapping: Mapping, ok: bool) -> bool:
 def _batch_sizes_set_by_user(cuda_graph_config: Any) -> bool:
     if not getattr(cuda_graph_config, "batch_sizes", None):
         return False
+    if hasattr(cuda_graph_config, "_user_set_batch_sizes"):
+        return bool(cuda_graph_config._user_set_batch_sizes)
     return "batch_sizes" in getattr(cuda_graph_config, "model_fields_set", ())
 
 
@@ -468,11 +470,13 @@ def apply_admit_limit(
         counts_osl=counts_osl,
     )
     if admissible <= 0:
-        raise ValueError(
-            f"ReactGraph: one request at {lengths} ({request_tokens} tokens) does not fit in "
-            "the KV cache on every rank; lower expected_isl/expected_osl or give the KV cache "
-            "more memory"
-        )
+        if mapping.rank == 0:
+            logger.warning(
+                f"ReactGraph admit-limit pruning skipped: one request at {lengths} "
+                f"({request_tokens} tokens) does not fit in the KV cache on every rank; "
+                "keeping all decode CUDA graphs"
+            )
+        return None
     enable_padding = bool(getattr(cuda_graph_config, "enable_padding", False))
     admissible_top = _cutoff_for_admissible(sizes, admissible, enable_padding=enable_padding)
     kept = (

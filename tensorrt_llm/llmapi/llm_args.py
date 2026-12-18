@@ -198,6 +198,8 @@ class BaseCudaGraphConfig(StrictBaseModel):
         "If true, batches are rounded up to the nearest cuda_graph_batch_size. This is usually a net win for performance."
     )
 
+    _user_set_batch_sizes: bool = PrivateAttr(default=False)
+
     @model_validator(mode='after')
     def validate_base_cuda_graph_config(self) -> 'BaseCudaGraphConfig':
         """Validate CUDA graph configuration.
@@ -213,6 +215,7 @@ class BaseCudaGraphConfig(StrictBaseModel):
             # Use object.__setattr__ so re-validation does not mark generated
             # batch_sizes as user-supplied in model_fields_set.
             object.__setattr__(self, "batch_sizes", sorted(self.batch_sizes))
+            self._user_set_batch_sizes = "batch_sizes" in self.model_fields_set
             derived_max = max(self.batch_sizes)
             if self.max_batch_size == 0:
                 object.__setattr__(self, "max_batch_size", derived_max)
@@ -232,6 +235,7 @@ class BaseCudaGraphConfig(StrictBaseModel):
             object.__setattr__(self, "batch_sizes", generated_sizes)
             object.__setattr__(self, "max_batch_size", max_batch_size)
             self.__pydantic_fields_set__.discard("batch_sizes")
+            self._user_set_batch_sizes = False
 
         return self
 
@@ -303,6 +307,20 @@ class DecodeCudaGraphConfig(BaseCudaGraphConfig):
             "raising the admit limit."),
         status="prototype",
     )
+
+    @model_validator(mode="after")
+    def validate_admit_limit_fields(self) -> "DecodeCudaGraphConfig":
+        if (self.expected_isl is None) != (self.expected_osl is None):
+            raise ValueError(
+                "DecodeCudaGraphConfig.expected_isl and expected_osl must be "
+                "set together."
+            )
+        if self.shared_prefix_tokens > 0 and self.expected_isl is None:
+            raise ValueError(
+                "DecodeCudaGraphConfig.shared_prefix_tokens requires "
+                "expected_isl and expected_osl to be set."
+            )
+        return self
 
     sampling_variants: Optional[List[Literal["greedy", "advanced", "temperature_only"]]] = Field(
         default=None,
