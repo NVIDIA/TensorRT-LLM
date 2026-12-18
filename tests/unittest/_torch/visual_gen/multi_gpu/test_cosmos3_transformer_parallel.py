@@ -223,13 +223,21 @@ def test_cosmos3_deco_cross_attention(require_deco_kernels):
     kt[0].fill_(float("nan"))
     vt[0].fill_(float("nan"))
     inputs = (q, k, v, kt, vt, [0, 16], None)
-    with patch.object(deco_attention, "prepare", wraps=deco_attention.prepare) as prepare:
+    with (
+        patch.object(deco_attention, "prepare", wraps=deco_attention.prepare) as prepare,
+        patch.object(
+            deco_attention, "smoothing_basis_inputs", wraps=deco_attention.smoothing_basis_inputs
+        ) as basis_inputs,
+    ):
         output = layer._forward_with_text_prefixes(*inputs)
         config.attention_metadata_state["attention_quant_ignored"] = True
         assert isinstance(layer.attn, VanillaAttention)
         ref = layer._forward_with_text_prefixes(*inputs).float()
     lengths = [(call.args[0].shape[1], call.args[1].shape[1]) for call in prepare.call_args_list]
     assert lengths == [(2048, 2048), (2048, 2064)]
+    # The keys carry their modality: the text prefix is 1 and the generated tokens are 0.
+    tags = [call.kwargs["kv_token_tags"].tolist() for call in basis_inputs.call_args_list]
+    assert tags == [[0] * 2048, [1] * 16 + [0] * 2048]
     assert (output.float() - ref).norm() < 0.5 * ref.norm()
 
 
