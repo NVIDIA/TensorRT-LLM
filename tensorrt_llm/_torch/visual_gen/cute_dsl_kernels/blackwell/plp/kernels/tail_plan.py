@@ -25,6 +25,7 @@ needs as arguments, so that it also runs on numpy scalars.
 """
 
 import enum
+from functools import cache
 from typing import NamedTuple
 
 
@@ -88,6 +89,7 @@ class TailLimits(NamedTuple):
     """Whether the kernel takes HELPERS plans."""
 
 
+@cache
 def tail_config(
     limits: TailLimits,
     sms: int,
