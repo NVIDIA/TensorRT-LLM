@@ -241,6 +241,21 @@ def test_mixed_decoded_clips_plan_each_timeline_separately() -> None:
     assert prepared["video_metadata"][1]["frames_indices"] == [0, 13, 26, 39]
 
 
+@pytest.mark.parametrize("total, fps", [(48, 30), (90, 24)])
+def test_sparse_clip_keeps_loader_selection_and_padding(total: int, fps: int) -> None:
+    component, sampler = _declared_video_rule("glm5-next")
+    select = bind_video_frame_plan(component, sampler, VideoSamplingSpec(fps=3))
+    assert select is not None
+    indices = select(total, fps, 32)
+    record = {"total_num_frames": total, "fps": fps, "frames_indices": indices}
+    clip = VideoData(np.array(indices).reshape(-1, 1, 1, 1), record)
+
+    frames, prepared = prepare_video_inputs([clip], {"fps": 3}, component, sampler)
+
+    assert frames[0] is clip.frames
+    assert prepared["video_metadata"][0]["frames_indices"] == indices
+
+
 def test_float_step_rule_keeps_its_own_frame_count() -> None:
     from transformers.models.qwen2_vl.video_processing_qwen2_vl import Qwen2VLVideoProcessor
 

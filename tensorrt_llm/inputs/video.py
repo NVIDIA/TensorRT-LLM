@@ -430,6 +430,16 @@ def _plan_decoded_frames(
         limit = spec.max_frames or getattr(video_processor, "max_frames", None)
         if spec.num_frames is None and spec.fps is None and (not limit or count <= limit):
             return list(delivered)
+        # A loader may already have applied this rule, including temporal padding.
+        # Replaying it on the shorter timeline can replace or drop those frames.
+        total = source["total_num_frames"]
+        if fps and total > count and _sampling_on(video_processor, sampler, spec):
+            original = VideoSource(total, fps, duration or total / fps)
+            if (
+                plan_video_frames(video_processor, sampler, spec, original, count)
+                == source["frames_indices"]
+            ):
+                return list(delivered)
         if duration is None and fps:
             duration = source["total_num_frames"] / fps
         if duration:
