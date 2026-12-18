@@ -412,12 +412,14 @@ async def test_managed_server_info_retries_missing_endpoint_and_caches_success()
     from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SleepConfig
 
     server = _bare_server()
-    server.generator.args.kv_cache_config = KvCacheConfig()
-    server.generator.args.max_batch_size = None
     generator = object.__new__(LLM)
-    generator.args = server.generator.args
-    generator.args.sleep_config = SleepConfig()
-    generator.args.env_overrides = {"TRTLLM_STANDBY_ROLE": "active"}
+    generator.args = SimpleNamespace(
+        **vars(server.generator.args),
+        kv_cache_config=KvCacheConfig(),
+        max_batch_size=None,
+        sleep_config=SleepConfig(),
+        env_overrides={"TRTLLM_STANDBY_ROLE": "active"},
+    )
     generator._encode_only = False
     generator._disaggregated_params = None
     generator._startup_metrics = {}
