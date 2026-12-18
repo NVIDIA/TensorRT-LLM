@@ -9420,6 +9420,14 @@ class EngramFabricConfig(StrictBaseModel):
         "Maximum wait in seconds per context table. Zero checks once.")
 
 
+class EngramRuntimeConfig(StrictBaseModel):
+    """Runtime settings for the Engram module."""
+
+    fabric_sharing: Optional[EngramFabricConfig] = Field(
+        default=None,
+        description="Share host Engram tables over MNNVL. Disabled by default.")
+
+
 class TorchCompileConfig(StrictBaseModel):
     """Configuration for torch.compile."""
     enable_fullgraph: bool = Field(
@@ -9876,9 +9884,9 @@ class TorchLlmArgs(BaseLlmArgs):
         "later.",
         status="prototype")
 
-    engram_fabric_config: Optional[EngramFabricConfig] = Field(
+    engram_config: Optional[EngramRuntimeConfig] = Field(
         default=None,
-        description="Share host Engram tables over MNNVL. Disabled by default.",
+        description="Runtime settings for DeepSeek-V4.1 Engram tables.",
         status="prototype")
 
     gen_prompt_tail_tokens: Optional[int] = Field(

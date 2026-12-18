@@ -3754,6 +3754,26 @@
       "title": "EngramFabricConfig",
       "type": "object"
     },
+    "EngramRuntimeConfig": {
+      "additionalProperties": false,
+      "description": "Runtime settings for the Engram module.",
+      "properties": {
+        "fabric_sharing": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EngramFabricConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Share host Engram tables over MNNVL. Disabled by default."
+        }
+      },
+      "title": "EngramRuntimeConfig",
+      "type": "object"
+    },
     "GenPreemptionConfig": {
       "additionalProperties": false,
       "anyOf": [
@@ -10544,17 +10564,17 @@
       "status": "prototype",
       "title": "Encoder Max Num Tokens"
     },
-    "engram_fabric_config": {
+    "engram_config": {
       "anyOf": [
         {
-          "$ref": "#/$defs/EngramFabricConfig"
+          "$ref": "#/$defs/EngramRuntimeConfig"
         },
         {
           "type": "null"
         }
       ],
       "default": null,
-      "description": "Share host Engram tables over MNNVL. Disabled by default.",
+      "description": "Runtime settings for DeepSeek-V4.1 Engram tables.",
       "status": "prototype"
     },
     "env_overrides": {
