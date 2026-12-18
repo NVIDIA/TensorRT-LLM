@@ -26,6 +26,8 @@ from tensorrt_llm.llmapi.llm_args import (
     KvCacheConnectorConfig,
     LoraConfig,
     MTPDecodingConfig,
+    MultimodalConfig,
+    MultimodalEncoderCudaGraphConfig,
     RocketSparseAttentionConfig,
     SkipSoftmaxAttentionConfig,
     TorchCompileConfig,
@@ -198,6 +200,46 @@ def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
     assert _route(cuda_graph_config=graphs, disable_overlap_scheduler=False).__name__ == _TARGET
 
 
+def test_admits_a_deployment_without_the_vision_tower() -> None:
+    assert _route(disable_mm_encoder=True).__name__ == _TARGET
+
+
+@pytest.mark.parametrize(
+    "option, value",
+    [
+        ("encoder_data_parallel_size", 2),
+        ("encoder_cuda_graph", {"image": MultimodalEncoderCudaGraphConfig(max_batch_size=1)}),
+        ("encoder_attention_backend", {"vision": "TRTLLM"}),
+        ("vision_gpu_normalize", True),
+        ("encoder_side_stream_max_ahead", 2),
+        ("video_pruning_rate", 0.5),
+    ],
+)
+def test_refuses_each_vision_encoder_option_naming_it(option: str, value: Any) -> None:
+    # TP4 as the target runs, which an encoder data-parallel size must divide.
+    message = _refusal(
+        multimodal_config=MultimodalConfig(**{option: value}), tensor_parallel_size=4
+    )
+    assert _lacks(message, "no multimodal_config option of"), message
+    assert f"(set: {option})" in message, message
+
+
+@pytest.mark.parametrize("limit", ["encoder_max_batch_size", "encoder_max_num_tokens"])
+def test_refuses_each_encoder_limit_naming_it(limit: str) -> None:
+    """The tower runs inside the step, so no scheduler holds its work to a limit."""
+    message = _refusal(**{limit: 4096})
+    assert _lacks(message, "no encoder limit"), message
+    assert f"(set: {limit})" in message, message
+
+
+def test_admits_the_encoder_options_it_does_not_read() -> None:
+    """The encoder cache and the item scheduling policy apply only to towers that implement them."""
+    multimodal_config = MultimodalConfig(
+        encoder_cache_max_bytes=0, encoder_scheduling_policy="DISABLED"
+    )
+    assert _route(multimodal_config=multimodal_config).__name__ == _TARGET
+
+
 @pytest.mark.parametrize(
     "kwargs, condition",
     [
@@ -275,6 +317,7 @@ def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
             dict(model_config=_model_config(sparse_attention_config=RocketSparseAttentionConfig())),
             "no sparse attention",
         ),
+        (dict(mm_encoder_only=True), "not a vision-encoder-only engine"),
     ],
     ids=[
         "max_seq_len_zero",
@@ -299,6 +342,7 @@ def test_admits_decode_cuda_graphs_and_the_overlap_scheduler() -> None:
         "routed_experts",
         "skip_softmax_sparse_attention",
         "rocket_sparse_attention",
+        "mm_encoder_only",
     ],
 )
 def test_refuses_each_other_deployment_naming_the_condition(kwargs: dict, condition: str) -> None:

@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: Apache-2.0
 """CPU tests of the Inkling-2-Small TP4/EP4 weight table against the checkpoint's tensor layout.
 
-`checkpoint_layout` (`_inkling2_checkpoint.py`) restates the released checkpoint's text-decoder
-tensors (names, shapes, dtypes), as its safetensors headers declare them. Every rank's transforms
-run on meta tensors of those shapes, so the table's declared shares, its sources and the
-checkpoint cannot drift apart unnoticed.
+`checkpoint_layout` and `vision_layout` (`_inkling2_checkpoint.py`) restate the released
+checkpoint's text-decoder and vision tensors (names, shapes, dtypes), as its safetensors headers
+declare them. Every rank's transforms run on meta tensors of those shapes, so the table's declared
+shares, its sources and the checkpoint cannot drift apart unnoticed.
 """
 
 import os
@@ -18,12 +18,15 @@ from _inkling2_checkpoint import (
     F8,
     F32,
     SMALL_TEXT,
+    SMALL_VISION,
     U8,
     checkpoint_layout,
     small_quant_config,
+    vision_layout,
 )
 
-from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
+from tensorrt_llm._torch.configs import Inkling2Config
+from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims, InklingVisionDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     weights as w,
 )
@@ -319,3 +322,86 @@ def test_layout_matches_the_checkpoint_headers():
         if k.startswith("model.llm.")
     }
     assert actual == {k: (tuple(v[0]), v[1]) for k, v in checkpoint_layout(_dims()).items()}
+
+
+def _vision_dims(vision_config: dict, text_hidden: int) -> InklingVisionDims:
+    return InklingVisionDims.from_config(
+        Inkling2Config(vision_config=vision_config).vision_config, text_hidden
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 2])
+def test_every_rank_loads_the_whole_vision_tower(rank, monkeypatch):
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
+    d = _small_dims()
+    v = _vision_dims(SMALL_VISION, d.hidden_size)
+    s = w.shares_of(d, _mapping(rank), v)
+    tensors = _random_checkpoint({**checkpoint_layout(d), **vision_layout(v)}, seed=rank)
+    ckpt = _RecordingCheckpoint(tensors)
+    model = _model(s, 256)
+    w.load(model, ckpt, s)
+
+    reads = dict(ckpt.reads)
+    assert set(reads) == set(checkpoint_layout(d)) | set(vision_layout(v))
+    for entry in w.vision_entries(v):
+        assert all(reads[name] == slice(None) for name in entry.sources), entry.name
+        expected = entry.transform(tuple(tensors[name] for name in entry.sources), s)
+        assert torch.equal(model.model.w[entry.name].data, expected), entry.name
+    layer = model.model.w
+    q, k, vv = (tensors[f"model.visual.backbone.layers.1.self_attn.{x}_proj.weight"] for x in "qkv")
+    assert torch.equal(layer["vis1_qkv"].data, torch.cat([q, k, vv]))
+    cls = tensors["model.visual.backbone.embeddings.class_embedding"]
+    cls_pos = tensors["model.visual.backbone.embeddings.cls_position_embedding"]
+    assert torch.equal(layer["vis_cls"].data, cls + cls_pos)
+
+
+def test_without_the_tower_no_vision_tensor_is_read(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
+    d = _small_dims()
+    v = _vision_dims(SMALL_VISION, d.hidden_size)
+    s = w.shares_of(d, _mapping(0))
+    tensors = _random_checkpoint({**checkpoint_layout(d), **vision_layout(v)}, seed=4)
+    ckpt = _RecordingCheckpoint(tensors)
+    w.load(_model(s, 256), ckpt, s)
+    assert not [name for name, _ in ckpt.reads if name.startswith("model.visual.")]
+    assert not [name for name in w.declare(s) if name.startswith("vis")]
+
+
+def test_load_refuses_a_vision_tensor_the_table_does_not_name(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *args, **kwargs: None)
+    d = _small_dims()
+    v = _vision_dims(SMALL_VISION, d.hidden_size)
+    s = w.shares_of(d, _mapping(0), v)
+    tensors = _random_checkpoint({**checkpoint_layout(d), **vision_layout(v)}, seed=5)
+    tensors["model.visual.backbone.extra.weight"] = torch.zeros(2, 2)
+    with pytest.raises(AssertionError, match="does not name"):
+        w.load(_model(s, 256), _RecordingCheckpoint(tensors), s)
+
+
+@pytest.mark.skipif(
+    not os.path.isdir(os.path.join(os.environ.get("LLM_MODELS_ROOT", ""), "Inkling-2-Small")),
+    reason="needs the Inkling-2-Small checkpoint under LLM_MODELS_ROOT",
+)
+def test_vision_layout_matches_the_checkpoint_headers():
+    import json
+    import struct
+
+    root = os.path.join(os.environ["LLM_MODELS_ROOT"], "Inkling-2-Small")
+    with open(os.path.join(root, "config.json")) as f:
+        vision_config = json.load(f)["vision_config"]
+    index = json.load(open(os.path.join(root, "model.safetensors.index.json")))["weight_map"]
+    headers = {}
+    for name in sorted({f for k, f in index.items() if k.startswith("model.visual.")}):
+        with open(os.path.join(root, name), "rb") as fh:
+            (n,) = struct.unpack("<Q", fh.read(8))
+            headers.update(json.loads(fh.read(n)))
+    actual = {
+        k: (tuple(v["shape"]), BF16 if v["dtype"] == "BF16" else v["dtype"])
+        for k, v in headers.items()
+        if k.startswith("model.visual.")
+    }
+    expected = vision_layout(_vision_dims(vision_config, _dims().hidden_size))
+    assert actual == {k: (tuple(shape), dtype) for k, (shape, dtype) in expected.items()}

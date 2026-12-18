@@ -206,3 +206,77 @@ class InklingDims:
     def num_block_states(self) -> int:
         """Completed blocks the final output mix reads: the embedding plus one per later boundary."""
         return len([i for i in range(self.num_layers) if self.is_block_boundary(i)])
+
+
+#: Base of the vision tower's 2-D rotary (transformers' default `rope_theta`; the checkpoint
+#: names none).
+VISION_ROPE_THETA = 10000.0
+
+
+@dataclass(frozen=True)
+class InklingVisionDims:
+    """Geometry of the Inkling 2 image encoder (`vision_config`) and the text width it feeds.
+
+    Reads both `tensorrt_llm._torch.configs.Inkling2VisionConfig`, which keeps the checkpoint's
+    names (`native_patch_size`, `adapter_merge_size`, `mlp_ratio`), and a native Transformers
+    `Inkling2VisionConfig` (`patch_size`, `spatial_merge_size`, `intermediate_size`).
+    """
+
+    hidden_size: int
+    num_layers: int
+    num_heads: int
+    intermediate_size: int
+    #: Side of a ViT patch, in pixels.
+    patch_size: int
+    #: Side, in patches, of the square of patch features merged into one text token.
+    merge_size: int
+    num_channels: int
+    #: Side of the learned position-embedding grid, interpolated to each image's patch grid.
+    posemb_grid_size: int
+    projection_hidden_size: int
+    projector_bias: bool
+    text_hidden_size: int
+    layer_norm_eps: float
+
+    @classmethod
+    def from_config(cls, vision_config: Any, text_hidden_size: int) -> "InklingVisionDims":
+        hidden = int(vision_config.hidden_size)
+        intermediate = _first(vision_config, "intermediate_size")
+        if intermediate is None:
+            intermediate = int(hidden * float(vision_config.mlp_ratio))
+        heads = int(vision_config.num_attention_heads)
+        if hidden % heads:
+            raise ValueError(f"vision hidden size {hidden} is not a multiple of {heads} heads")
+        return cls(
+            hidden_size=hidden,
+            num_layers=int(vision_config.num_hidden_layers),
+            num_heads=heads,
+            intermediate_size=int(intermediate),
+            patch_size=int(_first(vision_config, "native_patch_size", "patch_size")),
+            merge_size=int(_first(vision_config, "adapter_merge_size", "spatial_merge_size")),
+            num_channels=int(_first(vision_config, "num_channels", default=3)),
+            posemb_grid_size=int(vision_config.posemb_grid_size),
+            projection_hidden_size=int(vision_config.projection_hidden_dim),
+            projector_bias=bool(_first(vision_config, "projector_bias", default=False)),
+            text_hidden_size=int(text_hidden_size),
+            layer_norm_eps=float(vision_config.layer_norm_eps),
+        )
+
+    @property
+    def head_dim(self) -> int:
+        return self.hidden_size // self.num_heads
+
+    @property
+    def tile_size(self) -> int:
+        """Side, in pixels, of the image tile that becomes one text token."""
+        return self.patch_size * self.merge_size
+
+    @property
+    def patch_width(self) -> int:
+        """Values in one flattened patch: `patch x patch` pixels of all channels."""
+        return self.num_channels * self.patch_size * self.patch_size
+
+    @property
+    def merged_width(self) -> int:
+        """Width of a text token's merged patch features, the merger's input."""
+        return self.hidden_size * self.merge_size * self.merge_size

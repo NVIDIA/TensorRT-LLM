@@ -34,6 +34,10 @@ one-token context (a one-token prompt or last chunk) as a decode row, which a gr
 Any other step with context requests runs eagerly. Every step may run under the overlap scheduler.
 The target serves no KV cache block reuse (`KvCacheBlockReuse.unsupported`), and routing refuses
 speculative decoding.
+
+Images: the shell runs the vision tower (`vision.py`) on a step's images before the decoder, and
+the core writes its rows over the normalized embeddings of their placeholder tokens, before the
+first layer reads them. The tower is replicated, so no rank exchanges rows.
 """
 
 from __future__ import annotations
@@ -54,7 +58,13 @@ from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModel
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
 from tensorrt_llm.functional import AllReduceFusionOp
 
-from ..config import ExpertFormat, InklingDims, read_hf_quant_config, text_config_of
+from ..config import (
+    ExpertFormat,
+    InklingDims,
+    InklingVisionDims,
+    read_hf_quant_config,
+    text_config_of,
+)
 from ..kernels.paged_attention import block_tokens, tile_plan
 from ..ops.attention.inkling2_attention_prologue import inkling2_attention_prologue, log_scaling
 from ..ops.attention.inkling2_paged_attention import SM_SCALE, inkling2_paged_attention
@@ -68,6 +78,7 @@ from ..ops.residual.inkling2_residual_mix import (
     rmsnorm_to_bf16,
 )
 from ..routing import MAX_SEQ_LEN
+from . import vision as _vision
 from . import weights as _weights
 from .cache import Inkling2KVCacheManager
 
@@ -116,13 +127,22 @@ class Inkling2SmallCore(DecoderModel):
                 "format from that file, so load the config from the checkpoint directory"
             )
         self.dims = InklingDims.from_config(text, hf_quant_config)
-        self.shares = _weights.shares_of(self.dims, model_config.mapping)
+        vision_config = getattr(model_config.pretrained_config, "vision_config", None)
+        self.vision_dims = (
+            None
+            if vision_config is None or model_config.disable_mm_encoder
+            else InklingVisionDims.from_config(vision_config, self.dims.hidden_size)
+        )
+        self.shares = _weights.shares_of(self.dims, model_config.mapping, self.vision_dims)
         self.eps = self.dims.rms_norm_eps
         self.w = _weights.declare(self.shares)
         self._layers: Optional[list] = None
         self._allreduce: Optional[dict] = None
         self._fc2_scale: Optional[torch.Tensor] = None
         self._final_norms: Optional[torch.Tensor] = None
+        #: The step's image rows and the token rows they replace, set by the shell before the
+        #: forward and consumed by it.
+        self.pending_vision: Optional[tuple[torch.Tensor, torch.Tensor]] = None
 
     def post_load_weights(self) -> None:
         """Per-layer weight views and the TP communicator, once the weights are real. A layer's
@@ -345,6 +365,10 @@ class Inkling2SmallCore(DecoderModel):
         partial = rmsnorm_to_bf16(
             torch.nn.functional.embedding(ids, w.embed), w.embed_norm, self.eps
         )
+        vision, self.pending_vision = self.pending_vision, None
+        if vision is not None:
+            rows, mm_token_indices = vision
+            partial.index_copy_(0, mm_token_indices, rows)
         blocks = torch.empty(
             d.num_block_states, num_tokens, d.hidden_size, dtype=torch.float32, device=ids.device
         )
@@ -398,6 +422,10 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
         dims = self.model.dims
         self.logit_softcap = dims.logit_softcap
         self.unpadded_vocab_size = dims.unpadded_vocab_size
+        self._image_token_id = int(cfg.image_token_id)
+        self._mm_token_ids: Optional[torch.Tensor] = None
+        # Built once the weights are real (`post_load_weights`); None without the tower.
+        self.vision_tower: Optional[_vision.VisionTower] = None
 
     #: The engine builds the KV cache manager with the short-convolution windows.
     runtime_hooks = RuntimeHooks(kv_cache_manager_cls=Inkling2KVCacheManager)
@@ -447,8 +475,29 @@ class ModelingV2Inkling2SmallNvfp4Sm103Tep4(
     def post_load_weights(self):
         super().post_load_weights()
         self.model.post_load_weights()
+        if self.model.vision_dims is not None:
+            self.vision_tower = _vision.VisionTower(self.model.w, self.model.vision_dims)
+
+    @property
+    def multimodal_token_ids(self) -> torch.Tensor:
+        """The image placeholder, whose rows the vision tower's replace; it is in the
+        vocabulary, so the executor's out-of-vocabulary fallback would find no row."""
+        if self._mm_token_ids is None:
+            self._mm_token_ids = torch.tensor([self._image_token_id], dtype=torch.int32)
+        return self._mm_token_ids
+
+    @property
+    def multimodal_data_device_paths(self) -> list[str]:
+        """The payload tensors the executor moves to the device; see `vision.DEVICE_PATHS`."""
+        return list(_vision.DEVICE_PATHS)
+
+    def validate_request(self, request) -> None:
+        """Admission check, run by the executor on every new request (`vision.validate_request`)."""
+        _vision.validate_request(self.vision_tower, request)
 
     def forward(self, attn_metadata: AttentionMetadata, *args, **kwargs) -> torch.Tensor:
+        # The inherited forward drops `multimodal_params`; the core reads the rows from here.
+        self.model.pending_vision = _vision.multimodal_embeds(self.vision_tower, kwargs)
         logits = super().forward(attn_metadata, *args, **kwargs)
         logits = torch.tanh(logits / self.logit_softcap) * self.logit_softcap
         if logits.shape[-1] > self.unpadded_vocab_size:
