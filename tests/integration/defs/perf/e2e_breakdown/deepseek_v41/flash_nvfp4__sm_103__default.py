@@ -18,12 +18,11 @@ from torch import nn
 
 from tensorrt_llm.tools.e2e_breakdown.spec import (
     ATTN,
-    EMBED,
     ENTRY,
     EXIT,
-    FORWARD_END,
     MHC,
     MOE,
+    OTHER,
     BreakdownSpec,
     Mark,
 )
@@ -32,9 +31,6 @@ from tensorrt_llm.tools.e2e_breakdown.spec import (
 ENGRAM = "engram"
 #: The model segment of the Engram n-gram hash on the main stream.
 ENGRAM_HASH = "engram_hash"
-#: The model segment of the boundary where the decoder half of the layers starts (the bounded replay).
-REPLAY = "replay"
-FINAL_NORM = "final_norm"
 LM_HEAD = "lm_head"
 
 
@@ -78,23 +74,23 @@ def _model_marks(core: nn.Module) -> Tuple[str, List[Mark], List[str]]:
     run_layers = "model.model._run_layers"
     if hasattr(core, "_engram_launch"):  # attention TP
         launch = "model.model._engram_launch"
-        start = EMBED
+        start = OTHER
         marks = [
-            Mark(launch, EXIT, FINAL_NORM),
+            Mark(launch, EXIT, OTHER),
             Mark("model.model._engram_hash", ENTRY, ENGRAM_HASH, outside=launch),
-            Mark("model.model._engram_hash", EXIT, FINAL_NORM, outside=launch),
+            Mark("model.model._engram_hash", EXIT, OTHER, outside=launch),
         ]
-        segments = [EMBED]
+        segments = []
     else:  # attention DP: the hash runs before the embedding
         start = ENGRAM_HASH
         marks = [
-            Mark("model.model.embed_tokens", ENTRY, EMBED, within=run_layers),
-            Mark("model.model.embed_tokens", EXIT, FINAL_NORM, within=run_layers),
+            Mark("model.model.embed_tokens", ENTRY, OTHER, within=run_layers),
+            Mark("model.model.embed_tokens", EXIT, OTHER, within=run_layers),
         ]
-        segments = [ENGRAM_HASH, EMBED]
+        segments = [ENGRAM_HASH]
     marks += [
-        Mark("model.model._enter_decoder", ENTRY, REPLAY),
-        Mark("model.model._enter_decoder", EXIT, FINAL_NORM),
+        # The bounded replay runs between two layers. Its return ends it, so the next layer does not hold it.
+        Mark("model.model._enter_decoder", EXIT, OTHER),
         Mark("model.model._close", EXIT, LM_HEAD),
     ]
     segments.append(LM_HEAD)
@@ -122,30 +118,27 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
     * MOE: the shared expert and the routed NVFP4 experts. Under attention DP, it also holds their all-to-all
       dispatch and combine. The next boundary reduces its partial sums.
 
-    The first MHC of layer 0 also holds the work between the last model segment and the layer: the replay plan of the
-    step and, under attention DP, the copy of the embedding into the residual streams. In a decode step of the
+    The first MHC of layer 0 also holds the work after the last point before the layer: the replay plan of the step
+    and, under attention DP, the copy of the embedding into the residual streams. In a decode step of the
     attention-TP forward, it also holds the wait for the embedding and the Engram lookups, and the gather of the
     Engram rows.
 
     The segments of the model:
 
-    * ``embed``: the token embedding. Under attention TP, it also holds the inputs of the step. A captured decode
-      step of the attention-TP forward embeds the tokens on a side stream that starts before the forward. Then this
-      segment holds only the inputs of the step.
     * ``engram_hash``: the Engram n-gram hash on the main stream. Under attention DP, it runs first, so it also holds
       the inputs of the step. Under attention TP, only a step with too many rows for the decode path hashes on the
       main stream.
-    * ``replay``: only in a step with a bounded replay. It holds the boundary where the decoder half of the layers
-      starts and keeps a subset of the rows.
-    * ``final_norm``: the last boundary and the final norm.
     * ``lm_head``: the rows of the target tokens and the LM head.
-    * With the DSpark worker, more segments:
+    * With the DSpark worker, two more segments:
 
-      * ``accept``: the target tokens and the verification of the draft tokens.
       * ``draft_inputs``: only in a step with context requests. It holds the context windows of the drafter.
       * ``drafter``: only in a step with generation requests. It holds the drafter forward and the draft tokens.
 
-    The remaining part of the forward is :data:`FORWARD_END`.
+    The other work of the model is in :data:`OTHER`: under attention TP the inputs of the step, the token embedding,
+    the bounded replay where the decoder half of the layers starts, the last boundary and the final norm, the
+    verification of the draft tokens, and the work after the drafter. Each of these takes a small part of the forward.
+    A captured decode step of the attention-TP forward embeds the tokens on a side stream that starts before the
+    forward.
     """
     core = model.model
     layers = list(core.layers)
@@ -169,15 +162,14 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
     model_start, model_marks, model_segments = _model_marks(core)
     worker = "model.spec_worker"
     if model.spec_worker is None:
-        model_marks.append(Mark("model.logits_processor", EXIT, FORWARD_END))
+        model_marks.append(Mark("model.logits_processor", EXIT, OTHER))
     else:
         model_marks += [
-            Mark(worker, ENTRY, "accept"),
+            Mark(worker, ENTRY, OTHER),
             Mark(f"{worker}._seed_context_windows", ENTRY, "draft_inputs"),
             Mark(f"{worker}._draft_gen_block_batched", ENTRY, "drafter"),
-            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, FORWARD_END),
+            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, OTHER),
         ]
-        model_segments.append("accept")
     return BreakdownSpec(
         layers=layers,
         layer_kinds=layer_kinds(core),

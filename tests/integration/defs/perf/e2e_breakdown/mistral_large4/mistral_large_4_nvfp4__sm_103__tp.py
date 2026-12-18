@@ -25,12 +25,10 @@ from tensorrt_llm.tools.e2e_breakdown.spec import (
     COMM,
     ENTRY,
     EXIT,
-    FORWARD_END,
-    MLP,
     MOE,
+    OTHER,
     BreakdownSpec,
     Mark,
-    MarkContext,
 )
 
 #: The two targets of a step, classes of the module of the ModelCore. ``PrefillTarget`` runs a step with context
@@ -56,22 +54,15 @@ def layer_kinds(core: nn.Module) -> Dict[int, str]:
     return kinds
 
 
-def _is_moe(context: MarkContext) -> bool:
-    return context.layer.is_moe
-
-
-def _is_dense(context: MarkContext) -> bool:
-    return not context.layer.is_moe
-
-
 def breakdown_spec(model: nn.Module) -> BreakdownSpec:
     """The forward breakdown of the ModelCore ``model``.
 
     The forward of a target runs the decoder layers as the iterations of a loop. Each iteration starts with a call of
     ``_attention`` of the target, and the return of the forward of the target ends the last layer. The kinds of the
-    layers are the kinds of :func:`layer_kinds`.
+    layers are the kinds of :func:`layer_kinds`. The tool times each dense layer whole, because its modules take too
+    little time.
 
-    The segments of a layer:
+    The segments of a MoE layer:
 
     * ATTN: the query projection and its SSMax scale, the DSA indexer and its top-k selection (in a layer without
       ``_shared_index``), the latent KV and its write to the cache (in a layer without ``_shared_kv``), the sparse
@@ -80,63 +71,56 @@ def breakdown_spec(model: nn.Module) -> BreakdownSpec:
       all-reduce kernel fuses. A layer runs it two times: after the attention and after the MLP. The second norm is
       the input norm of the next layer, or the final norm after the last layer. The second COMM also holds the
       capture of the hidden state for the drafter.
-    * MOE (the shared expert, the router and the NVFP4 routed experts, a slice of the width of each expert on each
-      rank) or MLP (the dense SwiGLU MLP).
+    * MOE: the shared expert, the router and the NVFP4 routed experts, a slice of the width of each expert on each
+      rank.
 
-    The segments of the model:
+    With the DSpark worker, the model has two segments:
 
-    * ``embed``: the inputs of the step, the token embedding and the input norm of the first layer.
-    * ``lm_head``: the rows of the last token of each request and the LM head. With the DSpark worker, it also holds
-      the soft cap of the logits.
-    * With the DSpark worker, three more segments:
+    * ``draft_inputs``: the accepted state, the context of the drafter and its inputs. In a step with context
+      requests, the drafter writes the K/V of their tokens here.
+    * ``drafter``: the drafter forward, its logits and the draft tokens. Only a step with generation requests runs it.
 
-      * ``accept``: the target tokens and the verification of the draft tokens.
-      * ``draft_inputs``: the accepted state, the context of the drafter and its inputs. In a step with context
-        requests, the drafter writes the K/V of their tokens here.
-      * ``drafter``: the drafter forward, its logits and the draft tokens. Only a step with generation requests runs
-        it.
-
-    The remaining part of the forward is :data:`FORWARD_END`.
+    The other work of the model is in :data:`OTHER`: the inputs of the step, the token embedding, the input norm of
+    the first layer, the LM head, the verification of the draft tokens, and the work after the drafter. Each of these
+    takes a small part of the forward. The return of the input norm of the first layer ends the embedding, so the
+    embedding is not a part of layer 0.
     """
     core = model.model
     layers = [
         SimpleNamespace(layer_idx=index, is_moe=index >= core.dense_layers)
         for index in range(core.num_layers)
     ]
+    kinds = layer_kinds(core)
+    # Only the MoE layers run the layer marks, because the tool times the dense layers whole.
     layer_marks = [Mark("module.cute_dsl_allreduce_add_rmsnorm", ENTRY, COMM)]
     model_marks = []
     for target in TARGETS:
-        layer_marks += [
-            Mark(f"module.{target}._mlp", ENTRY, MOE, when=_is_moe),
-            Mark(f"module.{target}._mlp", ENTRY, MLP, when=_is_dense),
-        ]
+        layer_marks.append(Mark(f"module.{target}._mlp", ENTRY, MOE))
         # The input norm of the first layer is the first RMSNorm of the target outside its layers.
         model_marks.append(
-            Mark("module.flashinfer_rmsnorm", EXIT, "lm_head", within=f"module.{target}.forward")
+            Mark("module.flashinfer_rmsnorm", EXIT, OTHER, within=f"module.{target}.forward")
         )
-    model_segments = ["embed", "lm_head"]
+    model_segments = []
     worker = "model.spec_worker"
-    if model.spec_worker is None:
-        model_marks.append(Mark("model.logits_processor", EXIT, FORWARD_END))
-    else:
+    if model.spec_worker is not None:
         model_marks += [
-            Mark(worker, ENTRY, "accept"),
             Mark(f"{worker}.sample_and_accept_draft_tokens", EXIT, "draft_inputs"),
             Mark(f"{worker}._draft_block_forward", ENTRY, "drafter"),
-            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, FORWARD_END),
+            Mark(f"{worker}.write_context_onehot_draft_probs", ENTRY, OTHER),
         ]
-        model_segments += ["accept", "draft_inputs"]
+        model_segments = ["draft_inputs"]
     return BreakdownSpec(
         layers=layers,
-        layer_kinds=layer_kinds(core),
+        layer_kinds=kinds,
         layer_marks=layer_marks,
         model_marks=model_marks,
         layer_start=ATTN,
         model_segments=model_segments,
-        layer_segments=((ATTN,), (MOE, MLP)),
+        layer_segments=((ATTN,), (MOE,)),
         layer_forwards=(),
         layer_calls=tuple(f"module.{target}._attention" for target in TARGETS),
         layers_end=tuple(f"module.{target}.forward" for target in TARGETS),
+        whole_kinds=sorted({kinds[layer.layer_idx] for layer in layers if not layer.is_moe}),
     )
 
 
