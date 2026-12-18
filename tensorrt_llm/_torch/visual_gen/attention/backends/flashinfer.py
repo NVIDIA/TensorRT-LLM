@@ -177,17 +177,6 @@ class FlashInferAttention(AttentionBackend):
         key_value_length = k.shape[1]
         stream = torch.cuda.current_stream(q.device)
         stream_key = (q.device, stream.cuda_stream)
-
-        workspace_cache = self._metadata_state.setdefault("flashinfer_workspace_cache", {})
-        workspace = workspace_cache.get(stream_key)
-        if workspace is None:
-            workspace = torch.empty(
-                _WORKSPACE_BYTES,
-                dtype=torch.uint8,
-                device=q.device,
-            )
-            workspace_cache[stream_key] = workspace
-
         plan_key = (
             *stream_key,
             batch_size,
@@ -206,21 +195,8 @@ class FlashInferAttention(AttentionBackend):
             "flashinfer_captured_prefill_plan_keys", set()
         )
         plan_entry = plan_cache.get(plan_key)
-        if plan_entry is None:
-            if capturing:
-                raise ValueError(
-                    "Cannot plan FlashInfer batched prefill while the CUDA stream is "
-                    "capturing. Run a warmup forward pass before capture."
-                )
-            plan_entry = {
-                "wrapper": self._batch_prefill_cls(workspace, "NHD"),
-                "mask_signature": None,
-                "mask_reference": None,
-                "is_planned": False,
-            }
-            plan_cache[plan_key] = plan_entry
-            evict_lru_unpinned(plan_cache, _MAX_PREFILL_PLAN_ENTRIES, captured_keys)
-        else:
+        is_new_entry = plan_entry is None
+        if not is_new_entry:
             plan_cache.move_to_end(plan_key)
 
         mask_signature = None
@@ -230,20 +206,43 @@ class FlashInferAttention(AttentionBackend):
                 key_padding_mask.data_ptr(),
                 key_padding_mask._version,
             )
-        prev_mask_ref = plan_entry["mask_reference"]
-        mask_unchanged = plan_entry["mask_signature"] == mask_signature and (
-            key_padding_mask is None
-            or (
-                isinstance(prev_mask_ref, weakref.ReferenceType)
-                and prev_mask_ref() is key_padding_mask
+        prev_mask_ref = plan_entry["mask_reference"] if plan_entry is not None else None
+        mask_unchanged = (
+            plan_entry is not None
+            and plan_entry["mask_signature"] == mask_signature
+            and (
+                key_padding_mask is None
+                or (
+                    isinstance(prev_mask_ref, weakref.ReferenceType)
+                    and prev_mask_ref() is key_padding_mask
+                )
             )
         )
-        if not plan_entry["is_planned"] or not mask_unchanged:
+        if plan_entry is None or not plan_entry["is_planned"] or not mask_unchanged:
             if capturing:
                 raise ValueError(
                     "Cannot plan FlashInfer batched prefill while the CUDA stream is "
                     "capturing. Run a warmup forward pass before capture."
                 )
+            if plan_entry is None:
+                workspace_cache = self._metadata_state.setdefault("flashinfer_workspace_cache", {})
+                workspace = workspace_cache.get(stream_key)
+                if workspace is None:
+                    workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=q.device)
+                    workspace_cache[stream_key] = workspace
+                # A new plan is cached only after plan() succeeds.
+                plan_entry = {
+                    "wrapper": self._batch_prefill_cls(workspace, "NHD"),
+                    "mask_signature": None,
+                    "mask_reference": None,
+                    "is_planned": False,
+                }
+            else:
+                # plan() rebinds the wrapper's buffers before it can fail, so a cached
+                # entry counts as unplanned until plan() returns.
+                plan_entry["is_planned"] = False
+                plan_entry["mask_signature"] = None
+                plan_entry["mask_reference"] = None
 
             query_indptr = (
                 torch.arange(batch_size + 1, dtype=torch.int32, device=q.device) * query_length
@@ -280,6 +279,9 @@ class FlashInferAttention(AttentionBackend):
                 weakref.ref(key_padding_mask) if key_padding_mask is not None else None
             )
             plan_entry["is_planned"] = True
+            if is_new_entry:
+                plan_cache[plan_key] = plan_entry
+                evict_lru_unpinned(plan_cache, _MAX_PREFILL_PLAN_ENTRIES, captured_keys)
 
         if capturing:
             captured_keys.add(plan_key)
@@ -289,11 +291,11 @@ class FlashInferAttention(AttentionBackend):
             k.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             v.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             return_lse=True,
+            lse_base="ln",
         )
         output = output.view(batch_size, query_length, self.num_heads, self.head_dim)
-        lse = lse.view(batch_size, query_length, self.num_heads).transpose(1, 2)
-        # Batch prefill reports log2 LSE; VisualGen exposes natural-log LSE.
-        return output, lse * math.log(2.0)
+        # Natural-log LSE, as VisualGen exposes it.
+        return output, lse.view(batch_size, query_length, self.num_heads).transpose(1, 2)
 
     def _prefill_mask_digest(self, mask: torch.Tensor | None, *, capturing: bool) -> str | None:
         if mask is None:
@@ -412,10 +414,11 @@ class FlashInferAttention(AttentionBackend):
             k.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             v.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             return_lse=True,
+            lse_base="ln",
         )
         return (
             output.view(batch_size, query_length, self.num_heads, self.head_dim),
-            lse.view(batch_size, query_length, self.num_heads).transpose(1, 2) * math.log(2.0),
+            lse.view(batch_size, query_length, self.num_heads).transpose(1, 2),
         )
 
     @staticmethod
