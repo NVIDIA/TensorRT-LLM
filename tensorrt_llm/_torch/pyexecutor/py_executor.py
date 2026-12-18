@@ -58,12 +58,15 @@ from tensorrt_llm.bindings.internal.batch_manager import (LlmRequestType,
 from tensorrt_llm.executor.request import TruncateKVCacheRequest
 from tensorrt_llm.inputs.multimodal import (get_multimodal_item_metadata,
                                             strip_mm_data_for_generation)
+# yapf: disable
 from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
                                           DSparkDecodingConfig,
                                           ExecutorMemoryType,
                                           GenPreemptionConfig, PeftCacheConfig,
                                           PrefillCudaGraphBackend,
-                                          WaitingQueuePolicy)
+                                          WaitingQueuePolicy,
+                                          generation_prompt_readers)
+# yapf: enable
 from tensorrt_llm.llmapi.utils import \
     _reapply_current_thread_affinity_to_all_threads
 from tensorrt_llm.logger import logger
@@ -173,7 +176,8 @@ from .request_delivery import ResponseChannel, mark_shutdown
 from .request_utils import (RequestBroadcaster,
                             derive_attention_dp_per_rank_request_cap,
                             drain_queued_items, get_from_waiting_queue,
-                            get_num_child_requests, merge_requests)
+                            get_num_child_requests, merge_requests,
+                            queued_prompt_length)
 from .resource_manager import (BaseResourceManager, KVCacheManager,
                                NoFreeSlotsError, ResourceManager,
                                ResourceManagerType, is_context_only_kv_cache,
@@ -2017,34 +2021,7 @@ class PyExecutor:
         self.request_accumulated: List[RequestQueueItem] = []
         self.new_active_requests_queue_latency_ms = 0.0
         self._disable_mpi = mpi_disabled()
-        if model_hooks.request_broadcaster_cls is not None:
-            broadcaster_cls = model_hooks.request_broadcaster_cls
-            if not (isinstance(broadcaster_cls, type)
-                    and issubclass(broadcaster_cls, RequestBroadcaster)):
-                raise TypeError(
-                    "RuntimeHooks.request_broadcaster_cls must be a "
-                    f"RequestBroadcaster subclass, got {broadcaster_cls!r}")
-        else:
-            broadcaster_cls = RequestBroadcaster
-        if model_hooks.prompts_to_owners:
-            # Under attention DP a rank needs only the prompts of the requests
-            # it owns, unless routing reads every prompt's tokens.
-            self.request_broadcaster = broadcaster_cls(
-                self.dist,
-                self.hang_detector,
-                sync_clock=self._gen_admission.needs_clock
-                or self._waiting_queue_needs_clock,
-                prompts_to_owners=(self.enable_attention_dp
-                                   and not self._disable_mpi
-                                   and self.dist.tp_size > 1
-                                   and self.dist.world_size == self.dist.tp_size
-                                   and not self.adp_router.reads_prompt_tokens))
-        else:
-            self.request_broadcaster = broadcaster_cls(
-                self.dist,
-                self.hang_detector,
-                sync_clock=self._gen_admission.needs_clock
-                or self._waiting_queue_needs_clock)
+        self.request_broadcaster = self._create_request_broadcaster()
         # With attention DP, the per-iteration rank-state allgather can carry
         # rank 0's pending-request count, letting the busy-path fetch skip the
         # request-count probe broadcast (one host collective per iteration) or
@@ -2361,6 +2338,107 @@ class PyExecutor:
         """Whether the connector hands failed prefix loads back for a restart."""
         connector = getattr(self, "kv_connector_manager", None)
         return connector is not None and connector.reports_failed_loads
+
+    def _create_request_broadcaster(self) -> RequestBroadcaster:
+        """Select the prompt transport when binding the executor resources."""
+        model_hooks = runtime_hooks_of(self.model_engine.model)
+        if model_hooks.request_broadcaster_cls is not None:
+            broadcaster_cls = model_hooks.request_broadcaster_cls
+            if not (isinstance(broadcaster_cls, type)
+                    and issubclass(broadcaster_cls, RequestBroadcaster)):
+                raise TypeError(
+                    "RuntimeHooks.request_broadcaster_cls must be a "
+                    f"RequestBroadcaster subclass, got {broadcaster_cls!r}")
+        else:
+            broadcaster_cls = RequestBroadcaster
+        sync_clock = (self._gen_admission.needs_clock
+                      or self._waiting_queue_needs_clock)
+        threshold = self._gen_skip_prompt_min_bytes()
+        if threshold is not None:
+            return broadcaster_cls(self.dist,
+                                   self.hang_detector,
+                                   sync_clock=sync_clock,
+                                   gen_skip_min_bytes=threshold)
+        if model_hooks.prompts_to_owners:
+            return broadcaster_cls(
+                self.dist,
+                self.hang_detector,
+                sync_clock=sync_clock,
+                prompts_to_owners=(self.enable_attention_dp
+                                   and not self._disable_mpi
+                                   and self.dist.tp_size > 1
+                                   and self.dist.world_size == self.dist.tp_size
+                                   and not self.adp_router.reads_prompt_tokens))
+        return broadcaster_cls(self.dist,
+                               self.hang_detector,
+                               sync_clock=sync_clock)
+
+    def _gen_skip_prompt_min_bytes(self) -> Optional[int]:
+        """Return the Helix prompt threshold, or None if any consumer needs prompt IDs."""
+        switch = "TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS"
+        setting = os.environ.get(switch, "0")
+        if setting == "0":
+            return None
+        if setting != "1":
+            raise ValueError(f"{switch} must be 0 or 1, got {setting!r}")
+        name = "TLLM_DISAGG_GEN_SKIP_PROMPT_MIN_BYTES"
+        raw = os.environ.get(name, "4096")
+        try:
+            threshold = int(raw)
+        except ValueError as exc:
+            raise ValueError(
+                f"{name} must be a non-negative integer, got {raw!r}") from exc
+        if threshold < 0:
+            raise ValueError(
+                f"{name} must be a non-negative integer, got {raw!r}")
+
+        reasons = generation_prompt_readers(self.llm_args,
+                                            allow_context_parallelism=True)
+        if (self.kv_cache_transceiver is None
+                or not self.dist.mapping.has_cp_helix()):
+            reasons.append("requires disaggregated Helix generation")
+        if self.track_unique_tokens:
+            reasons.append("a cache manager or transceiver reads token IDs")
+        if self.enable_kv_cache_events:
+            reasons.append("KV cache events")
+        if self.kv_cache_manager.enable_block_reuse:
+            reasons.append("KV cache block reuse")
+        if self.kv_connector_manager is not None or getattr(
+                self.kv_cache_manager, "kv_connector_manager",
+                None) is not None:
+            reasons.append("a KV cache connector")
+        if (self.draft_kv_cache_manager is not None
+                and self.draft_kv_cache_manager.enable_block_reuse):
+            reasons.append("draft KV cache block reuse")
+        if self.llm_args.watermark_config is not None:
+            reasons.append("watermarking")
+        if self.adp_router.reads_prompt_tokens:
+            reasons.append("the router reads prompt IDs")
+        model = self.model_engine.model
+        if getattr(getattr(model, "model", None), "disagg_remote_tail_replay",
+                   False):
+            reasons.append("remote tail replay")
+        if not runtime_hooks_of(model).supports_disagg_gen_skip_prompt_tokens:
+            reasons.append("the target did not opt in")
+        if self.drafter is not None:
+            hooks = runtime_hooks_of(self.drafter)
+            if not hooks.supports_disagg_gen_skip_prompt_tokens:
+                reasons.append("the drafter did not opt in")
+        if self.draft_model_engine is not None:
+            hooks = runtime_hooks_of(self.draft_model_engine.model)
+            if not hooks.supports_disagg_gen_skip_prompt_tokens:
+                reasons.append("the draft model did not opt in")
+        if reasons:
+            if self.global_rank == 0:
+                message = f"{switch}=1 has no effect: " + ", ".join(
+                    dict.fromkeys(reasons))
+                logger.warning_once(message, key=message)
+            return None
+        if self.global_rank == 0:
+            logger.info_once(
+                f"{switch}=1 skips eligible prompt IDs at {threshold} bytes or more",
+                key=(switch, threshold))
+        return threshold
 
     def _maybe_init_kv_connector_manager(self) -> None:
         if self.kv_connector_manager is not None:
@@ -5165,9 +5243,7 @@ class PyExecutor:
                     continue
                 seen_queued_ids.add(item.id)
                 try:
-                    # input_token_ids would copy the whole prompt into a list.
-                    token_count = (item.request.num_input_tokens +
-                                   item.request.py_prompt_trimmed_prefix)
+                    token_count = queued_prompt_length(item)
                 except (AttributeError, TypeError) as e:
                     logger.warning(
                         f"Excluding queued item {item.id} from queued counters: "
