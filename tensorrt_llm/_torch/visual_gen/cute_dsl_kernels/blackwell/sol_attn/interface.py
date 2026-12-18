@@ -116,6 +116,19 @@ def _validate_cute(arch, tokens, kv_splits):
         raise ValueError("each KV split must contain at least one N64 route group")
 
 
+# Preprocessing builds Triton TensorDescriptors from the Q/K/V base pointers,
+# and those require 16-byte aligned addresses. A contiguous view that starts
+# mid-allocation, such as ``base[1:]`` in BF16, passes every other check, so
+# copy just the tensors that are misaligned; aligned inputs are not touched.
+_BASE_ALIGNMENT_BYTES = 16
+
+
+def _aligned(x):
+    if x.data_ptr() % _BASE_ALIGNMENT_BYTES == 0:
+        return x
+    return x.clone(memory_format=torch.contiguous_format)
+
+
 def _stream(device):
     import cuda.bindings.driver as cuda
 
@@ -306,6 +319,7 @@ def sol_attn(
     tau = float(tau)
 
     _validate_cute(arch, q.shape[1], kv_splits)
+    q, k, v = (_aligned(x) for x in (q, k, v))
     return _sol_attn_cute(
         q,
         k,

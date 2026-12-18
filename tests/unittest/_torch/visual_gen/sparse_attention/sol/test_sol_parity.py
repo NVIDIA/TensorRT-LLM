@@ -464,6 +464,44 @@ def test_cutedsl_sol_kernel_matches_dense_on_a_single_block(tokens, call_kwargs)
 
 
 @_REQUIRES_CUDA
+@pytest.mark.parametrize("offset_inputs", ["qkv", "k"])
+def test_cutedsl_sol_kernel_accepts_misaligned_contiguous_views(offset_inputs) -> None:
+    """A contiguous view whose base is not 16-byte aligned runs like an aligned copy.
+
+    ``base[1:]`` in BF16 is contiguous and passes every shape and dtype check,
+    but its base address is 2 bytes past a 16-byte boundary, which the Triton
+    tensor descriptors built during preprocessing reject. The output must match
+    the same values passed in aligned storage, bit for bit.
+    """
+
+    if not sol_attn_backend.sol_attn_supported(
+        torch.empty(1, 8, 8, _HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    ):
+        pytest.skip("no SOL CuTeDSL kernel for this device")
+
+    torch.manual_seed(0)
+    shape = (1, 321, 2, _HEAD_DIM)  # partial final tile, approximated blocks
+
+    def offset_view(t):
+        base = torch.empty(t.numel() + 1, device=t.device, dtype=t.dtype)
+        view = base[1:].view(t.shape)
+        view.copy_(t)
+        assert view.is_contiguous() and view.data_ptr() % 16 != 0
+        return view
+
+    aligned = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    inputs = [offset_view(t) if name in offset_inputs else t for name, t in zip("qkv", aligned)]
+
+    kwargs = dict(tau=2.0, thresh_type="diag", kv_splits=1)
+    expected = sol_attn_backend._run_sol_attn_bthd(*aligned, **kwargs)
+    before = sol_attn_backend._SOL_STATS["kernel_calls"]
+    out = sol_attn_backend._run_sol_attn_bthd(*inputs, **kwargs)
+    torch.cuda.synchronize()
+    assert sol_attn_backend._SOL_STATS["kernel_calls"] == before + 1, "kernel did not run"
+    assert torch.equal(out, expected)
+
+
+@_REQUIRES_CUDA
 def test_cutedsl_sol_kernel_matches_reference_with_approximated_blocks() -> None:
     """The kernel agrees with the fp32 reference where blocks are approximated.
 
