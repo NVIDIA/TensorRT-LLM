@@ -29,8 +29,6 @@
 """FP6 PLP attention kernel: two-stage Blackwell attention on rotated E2M3 queries and
 centered keys, 160-key tiles that clusters of CTAs share."""
 
-from dataclasses import replace
-
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
@@ -43,12 +41,30 @@ from cutlass.cute.typing import Float32, Int32, Int64
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from . import tile_scheduler
-from .tail_plan import TailPlan
+from .common import (
+    _copy_packed_kv,
+    _pack_fp8_linear_codes,
+    _partial_row,
+    _pv_sw32_with_sums,
+    _read_partial_stats,
+    _select_f32,
+    _select_i32,
+    _smem_vector,
+    _tile_max_f32x3,
+    _tmem_acquire,
+    _tmem_release,
+    _vector_view,
+    make_thread_cooperative_group,
+    offset_pipeline,
+    subgroup_sync,
+)
+from .tail_plan import TailLimits
 
 TILE = 128
 KEY_TILE = 160
 # CTAs per cluster that share one multicast K/V stream.
 MC_CLUSTER = 4
+TAIL_LIMITS = TailLimits(cluster_ctas=MC_CLUSTER, min_keys=4, max_splits=32, helpers=False)
 VALUE_ROWS = 136
 PACKED_K_BYTES = KEY_TILE * TILE
 PACKED_V_OFFSET = PACKED_K_BYTES
@@ -82,47 +98,6 @@ QK_IDESC = (
     | ((TILE >> 4) << 24)
 )
 LOAD_POLL_NS = 32
-
-
-def make_thread_cooperative_group(size: int):
-    return pipeline.CooperativeGroup(pipeline.Agent.Thread, size)
-
-
-def offset_pipeline(pipe, offset):
-    full = pipe.sync_object_full
-    empty = pipe.sync_object_empty
-    return replace(
-        pipe,
-        sync_object_full=full.__new_from_mlir_values__([full.barrier_storage + offset]),
-        sync_object_empty=empty.__new_from_mlir_values__([empty.barrier_storage + offset]),
-    )
-
-
-def subgroup_sync(barrier):
-    cute.arch.inline_ptx(f"barrier.cta.sync {barrier.barrier_id}, {barrier.num_threads};")
-
-
-def _tmem_acquire():
-    cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;")
-
-
-def _tmem_release():
-    cute.arch.inline_ptx("tcgen05.fence::before_thread_sync;")
-
-
-@cute.jit
-def _copy_packed_kv(dst, src, barrier):
-    with cute.arch.elect_one():
-        cute.arch.inline_ptx(
-            "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
-            "[{$r0}], [{$r1}], {$r2}, [{$r3}];",
-            read_only_args=[
-                Int32(dst.toint()),
-                Int64(src.toint()),
-                Int32(PACKED_KV_SLOT),
-                Int32(barrier.toint()),
-            ],
-        )
 
 
 def _follower_ready(barrier, phase):
@@ -160,32 +135,6 @@ def _multicast_packed_kv(dst, src, full_barrier, arrival, phase, lead, mask):
                 "mbarrier.arrive.release.cluster.shared::cluster.b64 _, [leader]; }",
                 read_only_args=[Int32(arrival.toint())],
             )
-
-
-def _select_f32(cond, if_value, else_value) -> Float32:
-    if isinstance(cond, bool):
-        return Float32(if_value if cond else else_value)
-    return Float32(cutlass.select_(cond, Float32(if_value), Float32(else_value)))
-
-
-def _select_i32(cond, if_value, else_value) -> Int32:
-    if isinstance(cond, bool):
-        return Int32(if_value if cond else else_value)
-    return Int32(cutlass.select_(cond, Int32(if_value), Int32(else_value)))
-
-
-def _tile_max_f32x3(values) -> Float32:
-    while len(values) > 2:
-        groups = len(values) // 3
-        values = [
-            cute.arch.inline_ptx(
-                "max.f32 {$w0}, {$r0}, {$r1}, {$r2};",
-                write_only_types=[Float32],
-                read_only_args=values[group * 3 : group * 3 + 3],
-            )
-            for group in range(groups)
-        ] + values[groups * 3 :]
-    return cute.arch.fmax(*values) if len(values) == 2 else values[0]
 
 
 def _load_scores_f16(taddr: Int32):
@@ -293,42 +242,6 @@ def _unpack_f16x2(x: Int32):
     )
 
 
-def _pack_fp8_linear_codes(low, high) -> Int32:
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .s32 a, b, c, d;\n"
-        "  .reg .b32 tail;\n"
-        "  cvt.rni.s32.f32 a, {$r0}; cvt.rni.s32.f32 b, {$r1};\n"
-        "  cvt.rni.s32.f32 c, {$r2}; cvt.rni.s32.f32 d, {$r3};\n"
-        "  cvt.pack.sat.u8.s32.b32 tail, d, c, 0;\n"
-        "  cvt.pack.sat.u8.s32.b32 {$w0}, b, a, tail;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[*low, *high],
-    )
-
-
-def _pv_sw32_with_sums(
-    o_addr: Int32, p_addr: Int32, descriptor_low: Int32, accumulate: Int32, idesc: int
-) -> None:
-    """Build the descriptor for a 32-key panel of a K-major SW32 value tile."""
-    high = (256 >> 4) | (1 << 14) | (6 << 29)
-    cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .pred acc;\n"
-        "  .reg .b32 hi, id;\n"
-        "  .reg .b64 desc;\n"
-        f"  mov.b32 hi, {high};\n"
-        "  mov.b64 desc, {{$r2}, hi};\n"
-        f"  mov.b32 id, {idesc};\n"
-        "  setp.ne.b32 acc, {$r3}, 0;\n"
-        "  tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
-        " [{$r0}], [{$r1}], desc, id, acc;\n"
-        "}",
-        read_only_args=[o_addr, p_addr, descriptor_low, accumulate],
-    )
-
-
 def _smem_desc_lo(addr: Int32) -> Int32:
     """Low word of a K-major SW32 shared-memory descriptor (start address, LBO 16 bytes)."""
     return ((addr >> 4) & Int32(16383)) | Int32(65536)
@@ -352,21 +265,6 @@ def _issue_qk_blocks(d_addr: Int32, a_lo: Int32, b_lo: Int32) -> None:
             f" @leader tcgen05.mma.cta_group::1.kind::f8f6f4 [{{$r0}}], ad, bd, id, {1 if block else 0};\n"
         )
     cute.arch.inline_ptx(body + "}", read_only_args=[d_addr, a_lo, b_lo])
-
-
-def _smem_vector(pointer, size: int) -> cute.Tensor:
-    """`size` BF16 elements at a shared-memory address that is a multiple of 16 bytes."""
-    aligned = cute.make_ptr(
-        cutlass.BFloat16, pointer.toint(), cute.AddressSpace.smem, assumed_align=16
-    )
-    return cute.make_tensor(aligned, cute.make_layout(size))
-
-
-def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
-    """`size` elements at a global-memory address that is a multiple of 16 bytes, typed so
-    that they are loaded and stored 128 bits at a time."""
-    aligned = cute.make_ptr(dtype, pointer.toint(), cute.AddressSpace.gmem, assumed_align=16)
-    return cute.make_tensor(aligned, cute.make_layout(size))
 
 
 class BlackwellRotatedFp6Attention:
@@ -832,7 +730,7 @@ class BlackwellRotatedFp6Attention:
                 destination, source, handle.barrier, peer + handle.index, phase, leader, mc_mask
             )
         else:
-            _copy_packed_kv(destination, source, handle.barrier)
+            _copy_packed_kv(destination, source, PACKED_KV_SLOT, handle.barrier)
 
     @cute.jit
     def load_tiles(
@@ -1678,45 +1576,6 @@ class BlackwellRotatedFp6Attention:
 
 PACKED_QUERY_ROWS_PER_HEAD = 32
 MERGE_WARPS = 4
-
-
-def tail_config(sms, batch, query_tiles, heads_q, heads_k, key_tiles, compact):
-    """How the last wave of work tiles is split among the CTAs of `sms` SMs (None: no split).
-    query_tiles: 256-row query tiles per head; compact: the query tail is packed."""
-    c = MC_CLUSTER
-    if query_tiles * (heads_q // heads_k) % c or key_tiles < 16:
-        return None
-    clusters = sms // c
-    output_tiles = batch * heads_q * query_tiles + (heads_k if compact else 0)
-    full_waves, tail_clusters = divmod(output_tiles // c, clusters)
-    if not full_waves or not tail_clusters or 2 * tail_clusters > clusters:
-        return None
-    single_helpers = -1
-    min_keys, split_cap = (4, 16) if compact else (4, 32)
-    splits = min(clusters // tail_clusters, key_tiles // min_keys, split_cap)
-    pieces = tail_clusters * splits
-    return TailPlan(
-        grid=c * clusters,
-        full_ctas=c * full_waves * clusters,
-        tail_ctas=c * tail_clusters,
-        splits=splits,
-        partial_tiles=c * pieces,
-        single_helpers=single_helpers,
-    )
-
-
-@cute.jit
-def _partial_row(partials, offset):
-    return partials.iterator + cute.assume(offset, divby=8)
-
-
-@cute.jit
-def _read_partial_stats(partials, offset):
-    pointer = _partial_row(partials, offset) + 128
-    stats = cute.make_tensor(cute.recast_ptr(pointer, dtype=Float32), cute.make_layout(4))
-    values = cute.make_rmem_tensor(4, Float32)
-    values.store(stats.load())
-    return values[0], values[1], values[2]
 
 
 @cute.kernel

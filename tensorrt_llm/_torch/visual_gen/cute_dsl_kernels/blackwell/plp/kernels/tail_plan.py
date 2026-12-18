@@ -75,6 +75,58 @@ class TailPlan(NamedTuple):
         return TailMode.HELPERS
 
 
+class TailLimits(NamedTuple):
+    """What a kernel takes in the split of its last wave of work tiles."""
+
+    cluster_ctas: int
+    """CTAs per cluster of the launch."""
+    min_keys: int
+    """Fewest key tiles of a slice, when the query tail is not packed."""
+    max_splits: int
+    """Most slices of an output cluster, when the query tail is not packed."""
+    helpers: bool
+    """Whether the kernel takes HELPERS plans."""
+
+
+def tail_config(
+    limits: TailLimits,
+    sms: int,
+    batch: int,
+    query_tiles: int,
+    heads_q: int,
+    heads_k: int,
+    key_tiles: int,
+    compact: bool,
+) -> TailPlan | None:
+    """How the last wave of work tiles is split among the CTAs of `sms` SMs (None: no split).
+    query_tiles: 256-row query tiles per head; compact: the query tail is packed."""
+    ctas = limits.cluster_ctas
+    if query_tiles * (heads_q // heads_k) % ctas or key_tiles < 16:
+        return None
+    clusters = sms // ctas
+    output_tiles = batch * heads_q * query_tiles + (heads_k if compact else 0)
+    full_waves, tail_clusters = divmod(output_tiles // ctas, clusters)
+    if not full_waves or not tail_clusters:
+        return None
+    single_helpers = -1
+    if 2 * tail_clusters <= clusters:
+        min_keys, max_splits = (4, 16) if compact else (limits.min_keys, limits.max_splits)
+        splits = min(clusters // tail_clusters, key_tiles // min_keys, max_splits)
+    elif limits.helpers and 3 * tail_clusters <= 2 * clusters:
+        splits = 2
+        single_helpers = 2 * clusters - 3 * tail_clusters
+    else:
+        return None
+    return TailPlan(
+        grid=ctas * clusters,
+        full_ctas=ctas * full_waves * clusters,
+        tail_ctas=ctas * tail_clusters,
+        splits=splits,
+        partial_tiles=ctas * tail_clusters * splits,
+        single_helpers=single_helpers,
+    )
+
+
 def check_cluster_ctas(plan: TailPlan, cluster_ctas: int | None) -> None:
     """Raise ValueError unless `cluster_ctas` is a power of two and the arithmetic of
     `plan.mode` holds for clusters of that many CTAs."""

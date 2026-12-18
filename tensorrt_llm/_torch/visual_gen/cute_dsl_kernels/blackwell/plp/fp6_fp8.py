@@ -45,6 +45,7 @@ if _cute_dsl_import_error is None:
     from cutlass.cute.runtime import from_dlpack
 
     from .kernels import fp6, fp6_prepare, fp8, fp8_prepare
+    from .kernels.tail_plan import tail_config
 
 
 @dataclass(frozen=True)
@@ -134,7 +135,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     main_stream = CUstream(main.cuda_stream)
     side_stream = CUstream(side.cuda_stream)
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    tail = attention.tail_config(sms, 1, q_tiles, heads, kv_heads, k_tiles, False)
+    tail = tail_config(attention.TAIL_LIMITS, sms, 1, q_tiles, heads, kv_heads, k_tiles, False)
 
     k_center = v_center = None
     if kernel.key_center:

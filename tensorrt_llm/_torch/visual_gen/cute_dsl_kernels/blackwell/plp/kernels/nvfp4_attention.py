@@ -99,7 +99,6 @@ exact keys only.
 """
 
 import math
-from dataclasses import replace
 from typing import Tuple
 
 import cuda.bindings.driver as cuda
@@ -117,7 +116,23 @@ from cutlass.cute.typing import Int32, Int64, Float32
 
 from ....helpers import fmha_helpers as fmha_utils
 from . import tile_scheduler
-from .tail_plan import TailPlan
+from .common import (
+    _copy_packed_kv,
+    _pack_fp8_linear_codes,
+    _partial_row,
+    _read_partial_stats,
+    _select_f32,
+    _select_i32,
+    _smem_vector,
+    _tile_max_f32x3,
+    _tmem_acquire,
+    _tmem_release,
+    _vector_view,
+    make_thread_cooperative_group,
+    offset_pipeline,
+    subgroup_sync,
+)
+from .tail_plan import TailLimits
 
 LOG2_E = 1.4426950408889634
 # Stored scale factor = true scale factor * 2688, so each NVFP4 product carries 2688^2.
@@ -151,6 +166,7 @@ EXP2_POLY_PAIRS_SCORE_ONLY = (1, 2, 5, 10, 12)
 SEED_WIDTH = 16
 SF_VEC = 16
 TILE = 128
+TAIL_LIMITS = TailLimits(cluster_ctas=2, min_keys=8, max_splits=8, helpers=True)
 PARTIAL_ROW_PITCH = 136
 PACKED_QUERY_ROWS_PER_HEAD = 32
 PACKED_K_BYTES = 16384
@@ -204,47 +220,6 @@ EPILOG_POLL_NS = 256
 LOAD_POLL_NS = 128
 
 
-def make_thread_cooperative_group(size: int):
-    return pipeline.CooperativeGroup(pipeline.Agent.Thread, size)
-
-
-def offset_pipeline(pipe, offset):
-    full = pipe.sync_object_full
-    empty = pipe.sync_object_empty
-    return replace(
-        pipe,
-        sync_object_full=full.__new_from_mlir_values__([full.barrier_storage + offset]),
-        sync_object_empty=empty.__new_from_mlir_values__([empty.barrier_storage + offset]),
-    )
-
-
-def subgroup_sync(barrier):
-    cute.arch.inline_ptx(f"barrier.cta.sync {barrier.barrier_id}, {barrier.num_threads};")
-
-
-def _tmem_acquire():
-    cute.arch.inline_ptx("tcgen05.fence::after_thread_sync;")
-
-
-def _tmem_release():
-    cute.arch.inline_ptx("tcgen05.fence::before_thread_sync;")
-
-
-@cute.jit
-def _copy_packed_kv(dst, src, barrier):
-    with cute.arch.elect_one():
-        cute.arch.inline_ptx(
-            "cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes "
-            "[{$r0}], [{$r1}], {$r2}, [{$r3}];",
-            read_only_args=[
-                Int32(dst.toint()),
-                Int64(src.toint()),
-                Int32(PACKED_KV_SLOT),
-                Int32(barrier.toint()),
-            ],
-        )
-
-
 def _follower_ready(barrier, phase):
     waited = cute.arch.inline_ptx(
         "{ .reg .pred ready; mbarrier.try_wait.parity.acquire.cluster.shared::cta.b64 "
@@ -290,18 +265,6 @@ def _reference_top(raw_headroom, code_mult) -> Float32:
     )[0]
 
 
-def _select_f32(cond, if_value, else_value) -> Float32:
-    if isinstance(cond, bool):
-        return Float32(if_value if cond else else_value)
-    return Float32(cutlass.select_(cond, Float32(if_value), Float32(else_value)))
-
-
-def _select_i32(cond, if_value, else_value) -> Int32:
-    if isinstance(cond, bool):
-        return Int32(if_value if cond else else_value)
-    return Int32(cutlass.select_(cond, Int32(if_value), Int32(else_value)))
-
-
 def _sum_tree(values) -> Float32:
     """Sum of FP32 values as a balanced tree."""
     if len(values) == 1:
@@ -316,20 +279,6 @@ def _max_tree(values) -> Float32:
         return values[0]
     half = len(values) // 2
     return cute.arch.fmax(_max_tree(values[:half]), _max_tree(values[half:]))
-
-
-def _tile_max_f32x3(values) -> Float32:
-    while len(values) > 2:
-        groups = len(values) // 3
-        values = [
-            cute.arch.inline_ptx(
-                "max.f32 {$w0}, {$r0}, {$r1}, {$r2};",
-                write_only_types=[Float32],
-                read_only_args=values[group * 3 : group * 3 + 3],
-            )
-            for group in range(groups)
-        ] + values[groups * 3 :]
-    return cute.arch.fmax(*values) if len(values) == 2 else values[0]
 
 
 def _e4m3_byte(x: Float32) -> Int32:
@@ -462,21 +411,6 @@ def _pack_fp8_high_bytes(first: Int32, second: Int32) -> Int32:
         "prmt.b32 {$w0}, {$r0}, {$r1}, 0x7531;",
         write_only_types=[Int32],
         read_only_args=[first, second],
-    )
-
-
-def _pack_fp8_linear_codes(low, high) -> Int32:
-    return cute.arch.inline_ptx(
-        "{\n"
-        "  .reg .s32 a, b, c, d;\n"
-        "  .reg .b32 tail;\n"
-        "  cvt.rni.s32.f32 a, {$r0}; cvt.rni.s32.f32 b, {$r1};\n"
-        "  cvt.rni.s32.f32 c, {$r2}; cvt.rni.s32.f32 d, {$r3};\n"
-        "  cvt.pack.sat.u8.s32.b32 tail, d, c, 0;\n"
-        "  cvt.pack.sat.u8.s32.b32 {$w0}, b, a, tail;\n"
-        "}",
-        write_only_types=[Int32],
-        read_only_args=[*low, *high],
     )
 
 
@@ -753,21 +687,6 @@ def _e4m3_word_of_f16(low: Int32, high: Int32) -> Int32:
         write_only_types=[Int32],
         read_only_args=[low, high],
     )
-
-
-def _smem_vector(pointer, size: int) -> cute.Tensor:
-    """`size` BF16 elements at a shared-memory address that is a multiple of 16 bytes."""
-    aligned = cute.make_ptr(
-        cutlass.BFloat16, pointer.toint(), cute.AddressSpace.smem, assumed_align=16
-    )
-    return cute.make_tensor(aligned, cute.make_layout(size))
-
-
-def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
-    """`size` elements at a global-memory address that is a multiple of 16 bytes, typed so
-    that they are loaded and stored 128 bits at a time."""
-    aligned = cute.make_ptr(dtype, pointer.toint(), cute.AddressSpace.gmem, assumed_align=16)
-    return cute.make_tensor(aligned, cute.make_layout(size))
 
 
 def _scale_byte(magnitude: Float32) -> Int32:
@@ -1369,7 +1288,7 @@ class BlackwellPlpAttentionForward:
             self.cta_tiler,
             self.is_persistent,
             tail_plan=self.tail_config,
-            cluster_ctas=2,
+            cluster_ctas=TAIL_LIMITS.cluster_ctas,
             packed_tail=packed_tail,
         )
         if cutlass.const_expr(self.kv_multicast):
@@ -3036,11 +2955,11 @@ class BlackwellPlpAttentionForward:
                 if shared_cluster:
                     _multicast_packed_kv(dest, src, handle.barrier, peer_ready + index, phase, lead)
                 else:
-                    _copy_packed_kv(dest, src, handle.barrier)
+                    _copy_packed_kv(dest, src, PACKED_KV_SLOT, handle.barrier)
             else:
                 _multicast_packed_kv(dest, src, handle.barrier, peer_ready + index, phase, lead)
         else:
-            _copy_packed_kv(dest, src, handle.barrier)
+            _copy_packed_kv(dest, src, PACKED_KV_SLOT, handle.barrier)
 
     def s2t_copy_and_partition(self, sSF: cute.Tensor, tSF: cute.Tensor):
         """Partition a scale-factor tensor for the shared-memory to tensor-memory copy."""
@@ -5709,49 +5628,6 @@ def launch_pack_query_tail(
 # ---------------------------------------------------------------------------------------------
 
 MERGE_WARPS = 4
-
-
-def tail_config(sms, batch, query_tiles, heads_q, heads_k, key_tiles, compact):
-    """How the last wave of work tiles is split among the CTAs of `sms` SMs (None: no split).
-    query_tiles: 256-row query tiles per head; compact: the query tail is packed."""
-    if query_tiles * (heads_q // heads_k) % 2 or key_tiles < 16:
-        return None
-    clusters = sms // 2
-    output_tiles = batch * heads_q * query_tiles + (heads_k if compact else 0)
-    full_waves, tail_clusters = divmod(output_tiles // 2, clusters)
-    if not full_waves or not tail_clusters or 3 * tail_clusters > 2 * clusters:
-        return None
-    single_helpers = -1
-    if 2 * tail_clusters <= clusters:
-        min_keys, split_cap = (4, 16) if compact else (8, 8)
-        splits = min(clusters // tail_clusters, key_tiles // min_keys, split_cap)
-        pieces = tail_clusters * splits
-    else:
-        splits = 2
-        single_helpers = 2 * clusters - 3 * tail_clusters
-        pieces = tail_clusters * splits
-    return TailPlan(
-        grid=2 * clusters,
-        full_ctas=2 * full_waves * clusters,
-        tail_ctas=2 * tail_clusters,
-        splits=splits,
-        partial_tiles=2 * pieces,
-        single_helpers=single_helpers,
-    )
-
-
-@cute.jit
-def _partial_row(partials, offset):
-    return partials.iterator + cute.assume(offset, divby=8)
-
-
-@cute.jit
-def _read_partial_stats(partials, offset):
-    pointer = _partial_row(partials, offset) + 128
-    stats = cute.make_tensor(cute.recast_ptr(pointer, dtype=Float32), cute.make_layout(4))
-    values = cute.make_rmem_tensor(4, Float32)
-    values.store(stats.load())
-    return values[0], values[1], values[2]
 
 
 @cute.kernel

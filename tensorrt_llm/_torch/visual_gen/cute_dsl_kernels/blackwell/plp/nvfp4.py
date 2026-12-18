@@ -56,12 +56,13 @@ if _cute_dsl_import_error is None:
         PACKED_KV_SLOT,
         PACKED_QUERY_ROWS_PER_HEAD,
         PARTIAL_ROW_PITCH,
+        TAIL_LIMITS,
         BlackwellPlpAttentionForward,
         launch_merge_tail,
         launch_pack_kv,
         launch_pack_query_tail,
-        tail_config,
     )
+    from .kernels.tail_plan import tail_config
 
     if nvfp4_prepare.PACKED_KV_SLOT != PACKED_KV_SLOT:
         raise ImportError("The PLP preparation and attention kernels disagree on the K/V slot.")
@@ -727,7 +728,14 @@ def cute_dsl_fmha_plp_fwd(
     query_tiles = full_tiles + int(extra_rows > 0 and not packed_tail)
     if o.dtype == torch.bfloat16 and is_persistent:
         tail = tail_config(
-            sms, batch, query_tiles, heads_q, heads_k, -(-num_keys // TILE), packed_tail
+            TAIL_LIMITS,
+            sms,
+            batch,
+            query_tiles,
+            heads_q,
+            heads_k,
+            -(-num_keys // TILE),
+            packed_tail,
         )
     partials = inputs.q_seed
     if tail is not None:
