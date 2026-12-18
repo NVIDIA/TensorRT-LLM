@@ -46,6 +46,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     DeepseekV4DecoderLayer,
     DeepseekV4ForCausalLM,
     DeepseekV4Gate,
+    DeepseekV4Model,
     DeepseekV4MoE,
     DeepseekV4MTP,
     DeepseekV4WeightLoader,
@@ -55,6 +56,7 @@ from tensorrt_llm._torch.models.modeling_deepseekv4 import (
     _remap_deepseek_v4_checkpoint_keys,
     _resolve_enable_fused_hc,
 )
+from tensorrt_llm._torch.modules.engram import EngramHashProvider
 from tensorrt_llm._torch.modules.linear import TensorParallelMode
 from tensorrt_llm._torch.moe.fused_moe.moe_resolution import moe_impl_request
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, SamplingConfig
@@ -143,6 +145,41 @@ def test_deepseek_v4_config_aliases():
     assert config.v_head_dim == 128
     assert config.scoring_func == "sigmoid"
     assert config.swiglu_limit == 9.0
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "attention_dp,budget,expected",
+    [
+        (True, 0, False),
+        (True, 1, True),
+        (True, 4096, True),
+        (True, 4097, False),
+        (False, 4096, False),
+    ],
+)
+def test_deepseek_v4_engram_ring_selection(attention_dp: bool, budget: int, expected: bool) -> None:
+    config = DeepseekV4Config(
+        has_engram=True,
+        engram_layer_ids=[],
+        num_hidden_layers=0,
+        hidden_size=64,
+        vocab_size=128,
+        dtype=torch.bfloat16,
+    )
+    model_config = ModelConfig(
+        pretrained_config=config,
+        mapping=Mapping(world_size=2, tp_size=2, enable_attention_dp=attention_dp),
+        max_num_tokens=budget,
+    )
+    # Keep the real class constant and bypass tokenizer initialization.
+    with (
+        patch("torch.cuda.Stream"),
+        patch.object(EngramHashProvider, "__init__", return_value=None) as init,
+    ):
+        DeepseekV4Model(model_config)
+    init.assert_called_once()
+    assert init.call_args.kwargs["use_ring_history"] is expected
 
 
 def test_deepseek_v4_fused_hc_default_enabled(monkeypatch):
