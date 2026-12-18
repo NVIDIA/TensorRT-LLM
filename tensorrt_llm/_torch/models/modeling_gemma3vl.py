@@ -18,6 +18,8 @@ from ...inputs import (BaseMultimodalDummyInputsBuilder,
                        ExtraProcessedInputs, MultimodalPlaceholderMetadata,
                        MultimodalPlaceholderPlacement, TextPrompt,
                        register_input_processor)
+from ...inputs.multimodal import (MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+                                  MultimodalItemMetadata)
 from ...logger import logger
 from ...sampling_params import SamplingParams
 from ..attention.backends import AttentionMetadata
@@ -75,6 +77,11 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def get_mm_token_ids(self) -> torch.Tensor:
+        # Gemma 3 keeps its image soft token inside the vocabulary, so the
+        # out-of-vocabulary fallback of the item search cannot find it.
+        return torch.tensor([self.config.image_token_index], dtype=torch.int32)
+
     @nvtx_range("[Vision] preprocess")
     def _preprocess(self, inputs):
         text_prompt, mm_data = inputs.get("prompt"), inputs.get(
@@ -105,13 +112,18 @@ class Gemma3InputProcessor(BaseMultimodalInputProcessor,
         input_ids, pixel_values = self._preprocess(inputs)
         multimodal_data = None
         if pixel_values is not None:
-            multimodal_data = {
-                "multimodal_data": {
-                    "image": {
-                        "pixel_values": pixel_values
-                    }
-                },
-            }
+            media = {"image": {"pixel_values": pixel_values}}
+            count = len(inputs["multi_modal_data"]["image"])
+            # Each uncropped image produces one fixed-size projector output.
+            if pixel_values.shape[0] == count:
+                media[
+                    MULTIMODAL_ENCODER_ITEM_METADATA_KEY] = MultimodalItemMetadata(
+                        [("image", i) for i in range(count)],
+                        output_embedding_lengths=[
+                            self.config.mm_tokens_per_image
+                        ] * count,
+                    )
+            multimodal_data = {"multimodal_data": media}
         return input_ids[0].to(torch.int32).tolist(), multimodal_data
 
 

@@ -115,6 +115,7 @@ from ..speculative.spec_sampler_base import SpecSampler
 from ..speculative.speculation_gate import SpeculationGate
 from ..speculative.utils import (get_num_extra_kv_tokens, get_static_draft_len,
                                  update_draft_len)
+from . import llm_request
 from .adp_iter_stats import ADPIterStatsBuffer
 from .benchmark_request_stages import (BenchmarkRequestStage,
                                        parse_benchmark_request_stages)
@@ -10834,6 +10835,9 @@ class PyExecutor:
 
         _validate_connector_admission(
             getattr(self, "kv_connector_manager", None), request)
+        if getattr(request, "multimodal_hashes", None) is not None:
+            # A Helix generation rank holds a prompt slice; runs use full-prompt positions.
+            llm_request._check_mm_identity(request, request.total_input_len_cp)
         # GUARANTEED_NO_EVICT rejects an impossible request on arrival through
         # `_validate_request_budget`; the manager checks it again at admission.
         if self._is_kv_manager_v2 and getattr(self.kv_cache_manager,

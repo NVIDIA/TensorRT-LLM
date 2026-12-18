@@ -146,7 +146,6 @@ def _make_cacheable_request(
             MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata(
                 [("image", 0)], output_embedding_lengths=[num_tokens]
             ),
-            "mm_processor_kwargs_hash": "kwargs-a",
         },
         multimodal_hashes=[item_hash],
         multimodal_positions=[0],
@@ -177,7 +176,6 @@ def _make_two_item_cacheable_request(
                 [("image", i) for i in range(len([tokens_per_item] * len(item_hashes)))],
                 output_embedding_lengths=[tokens_per_item] * len(item_hashes),
             ),
-            "mm_processor_kwargs_hash": "kwargs-a",
         },
         multimodal_hashes=item_hashes,
         multimodal_positions=list(range(0, num_tokens, tokens_per_item)),

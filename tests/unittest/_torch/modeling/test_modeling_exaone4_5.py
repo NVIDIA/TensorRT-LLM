@@ -18,7 +18,7 @@ from _torch.modeling.test_modeling_multimodal import (
     tiny_text_config,
 )
 from huggingface_hub.errors import StrictDataclassClassValidationError
-from transformers import AutoProcessor
+from transformers import AutoProcessor, AutoTokenizer, PreTrainedTokenizerBase
 from utils.llm_data import llm_models_root
 
 try:
@@ -37,8 +37,11 @@ from tensorrt_llm._torch.models.checkpoints.hf.exaone4_5_weight_mapper import (
 from tensorrt_llm._torch.models.modeling_exaone4_5 import (
     Exaone4_5_ForConditionalGeneration,
     Exaone4_5Config,
+    Exaone4_5InputProcessor,
 )
 from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm.llmapi.llm import BaseLLM
+from tensorrt_llm.sampling_params import SamplingParams
 
 # Reduced-size config for fast unit testing. Layer counts are shrunk so the
 # random-init HF model + TRT-LLM model fit on a single GPU while still
@@ -297,6 +300,59 @@ def test_exaone4_5_language_model_shares_attention_registry(monkeypatch) -> None
     assert llm_model_config.extra_attrs is model_config.extra_attrs
 
 
+@pytest.mark.cpu_only
+def test_exaone4_5_processor_rejects_media_it_cannot_read() -> None:
+    """With a tokenizer in place of the HF processor, media is an error that names the cause."""
+    processor = object.__new__(Exaone4_5InputProcessor)
+    # Before transformers 5.8, AutoProcessor returns the tokenizer.
+    processor._processor = object.__new__(PreTrainedTokenizerBase)
+    request = {
+        "prompt": "<vision><|image_pad|></vision>",
+        "multi_modal_data": {"image": [torch.zeros(3, 28, 28)]},
+    }
+
+    with pytest.raises(ValueError, match="need its HF processor .transformers >= 5.8."):
+        processor.call_with_text_prompt(request, None)
+
+
+@pytest.mark.cpu_only
+def test_exaone4_5_rejects_token_ids_with_multi_modal_data() -> None:
+    """The public dispatch serves token IDs as sent; with multi_modal_data it rejects them before any decode."""
+    if os.path.isfile(os.path.join(_EXAONE_4_5_ASSET_PATH, "tokenizer.json")):
+        tokenizer = AutoTokenizer.from_pretrained(_EXAONE_4_5_ASSET_PATH)
+    else:
+        # Without the tokenizer files, a double that merges the same pair.
+        vocab = {"a": [426], "b": [427], "ab": [890]}
+        tokenizer = SimpleNamespace(encode=lambda text, **_: vocab[text], decode=lambda ids: "ab")
+
+    def encode(text):
+        return tokenizer.encode(text, add_special_tokens=False)
+
+    # Two text pieces encoded apart. Their text encodes to other IDs.
+    ids = encode("a") + encode("b")
+    assert encode(tokenizer.decode(ids)) != ids
+
+    decoded = []
+    processor = object.__new__(Exaone4_5InputProcessor)
+    # The hashing wrapper reads the config once a processor has served a request.
+    processor._config = Exaone4_5Config(**copy.deepcopy(EXAONE_4_5_TEST_CONFIG))
+    processor._tokenizer = SimpleNamespace(decode=lambda ids: decoded.append(ids) or "ab")
+    processor._processor = lambda text, **_: {"input_ids": torch.tensor([encode(text[0])])}
+    llm = object.__new__(BaseLLM)
+    llm.shutdown = lambda: None
+    llm.args = SimpleNamespace(disable_mm_encoder=False)
+    llm.input_processor = processor
+    llm._is_encoder_decoder_model = lambda: False
+
+    for omitted in ({}, {"multi_modal_data": None}):
+        assert llm._preprocess({"prompt_token_ids": ids, **omitted}, SamplingParams())[0] == ids
+    empty = ({}, {"image": None}, {"image": []}, {"video": []}, {"image": [], "video": []})
+    for media in (*empty, {"image": [torch.zeros(3, 28, 28)]}):
+        with pytest.raises(ValueError, match="Cannot keep the prompt token IDs"):
+            llm._preprocess({"prompt_token_ids": ids, "multi_modal_data": media}, SamplingParams())
+    assert not decoded
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 @torch.inference_mode()
 def test_exaone4_5_language_model_replays_breakable_prefill_graph() -> None:
@@ -349,7 +405,8 @@ class TestExaone4_5(TestModelingMultimodal):
 
     Requires transformers >= 5.8 (where Exaone4.5 was added). On older
     releases the HF reference model is unavailable and HF-vs-TRT-LLM
-    comparison is skipped.
+    comparison is skipped; the HF processor is unavailable too, so the
+    scenarios run on a text prompt (see `get_scenarios`).
     """
 
     @property
@@ -419,29 +476,29 @@ class TestExaone4_5(TestModelingMultimodal):
             AutoProcessor.from_pretrained = original_from_pretrained
 
     def get_scenarios(self) -> List[TestExaone4_5Scenario]:
+        # On transformers < 5.8 `AutoProcessor.from_pretrained` returns the
+        # tokenizer, which reads no media, so a request with media is
+        # rejected. The scenarios then run on a text prompt: the forward
+        # this test ran there before, when the media was dropped.
+        processor = AutoProcessor.from_pretrained(_EXAONE_4_5_ASSET_PATH)
+        if isinstance(processor, PreTrainedTokenizerBase):
+            modalities = ["text"]
+        else:
+            modalities = ["image", "video", "multiple_image"]
         scenarios: List[TestExaone4_5Scenario] = [
             # ==== Modality sanity checks ====
-            TestExaone4_5Scenario(
-                modality="image",
-                use_cuda_graph=False,
-                chunked_prefill=False,
-                kv_cache_reuse=False,
-            ),
-            TestExaone4_5Scenario(
-                modality="video",
-                use_cuda_graph=False,
-                chunked_prefill=False,
-                kv_cache_reuse=False,
-            ),
-            TestExaone4_5Scenario(
-                modality="multiple_image",
-                use_cuda_graph=False,
-                chunked_prefill=False,
-                kv_cache_reuse=False,
+            *(
+                TestExaone4_5Scenario(
+                    modality=modality,
+                    use_cuda_graph=False,
+                    chunked_prefill=False,
+                    kv_cache_reuse=False,
+                )
+                for modality in modalities
             ),
             # ==== CUDA graph ====
             TestExaone4_5Scenario(
-                modality="image",
+                modality=modalities[0],
                 use_cuda_graph=True,
                 chunked_prefill=False,
                 kv_cache_reuse=False,
@@ -457,13 +514,13 @@ class TestExaone4_5(TestModelingMultimodal):
             scenarios.extend(
                 [
                     TestExaone4_5Scenario(
-                        modality="image",
+                        modality=modalities[0],
                         use_cuda_graph=False,
                         chunked_prefill=True,
                         kv_cache_reuse=False,
                     ),
                     TestExaone4_5Scenario(
-                        modality="image",
+                        modality=modalities[0],
                         use_cuda_graph=False,
                         chunked_prefill=False,
                         kv_cache_reuse=True,

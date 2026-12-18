@@ -8,7 +8,7 @@ import re
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import (TYPE_CHECKING, Any, Callable, ClassVar, Dict, FrozenSet,
-                    List, Mapping, Optional, Tuple, Union)
+                    List, Mapping, Optional, Sequence, Tuple, Union)
 
 import numpy as np
 import torch
@@ -69,7 +69,8 @@ try:
 except ImportError:
     _flash_attn_apply_rotary = None
 
-from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import (
+    Qwen2VLImageProcessor, smart_resize)
 
 from ..attention.rotary_embedding import MRotaryEmbedding, RotaryEmbedding
 from ..modules.gated_mlp import GatedMLP
@@ -96,29 +97,83 @@ if TYPE_CHECKING:
     from ..pyexecutor.llm_request import LlmRequest
 
 
-def _qwen_processor_for_media(processor, kwargs, images, videos):
-    """Set per-request rescaling while keeping HF's other options in their original scope."""
-    if "do_rescale" in kwargs:
-        return processor
+def _qwen_rescale(processor: AutoProcessor,
+                  kwargs: Mapping[str, Any],
+                  images: list | None = None,
+                  videos: list | None = None) -> dict[str, bool | list[bool]]:
+    """Return the rescaling of each given modality: one flag, or one flag per image."""
 
-    def scaled_arrays(items):
+    def scaled_arrays(items: list) -> bool:
         # A black image or clip fits in [0, 1] even in a batch of raw pixels.
         return isinstance(items[0], np.ndarray) and all(
             np.issubdtype(item.dtype, np.floating) and _is_scaled_image(item)
             for item in items if isinstance(item, np.ndarray))
 
+    def scaled_images(items: list) -> bool:
+        # Float tensors are already scaled; uint8 tensors hold raw pixels.
+        if isinstance(items[0], torch.Tensor):
+            return items[0].is_floating_point()
+        return scaled_arrays(items)
+
     rescale = {}
     if images:
-        rescale["images_kwargs"] = not (isinstance(images[0], torch.Tensor)
-                                        or scaled_arrays(images))
+        image_processor = getattr(processor, "image_processor", None)
+        if (len(images) > 1 and type(image_processor) is Qwen2VLImageProcessor
+                and "do_rescale" not in kwargs.get("images_kwargs", {})):
+            rescale["image"] = [not scaled_images([image]) for image in images]
+        else:
+            rescale["image"] = not scaled_images(images)
     if videos:
-        rescale["videos_kwargs"] = not (isinstance(videos[0][0], torch.Tensor)
-                                        or scaled_arrays(videos))
-    if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
-        kwargs["do_rescale"] = next(iter(rescale.values()), True)
+        rescale["video"] = not (isinstance(videos[0][0], torch.Tensor)
+                                or scaled_arrays(videos))
+    return rescale
+
+
+def _qwen_processor_for_media(input_processor: "Qwen2VLInputProcessorBase",
+                              kwargs: dict, images: list | None,
+                              videos: list | None) -> AutoProcessor:
+    """Set per-request rescaling while keeping HF's other options in their original scope."""
+    processor: Any = input_processor.processor  # The class comes from the checkpoint.
+    if "do_rescale" in kwargs:
         return processor
 
+    chosen = _qwen_rescale(processor, kwargs, images, videos)
+    rescale = {}
     local = processor
+    if "image" in chosen:
+        scales = chosen["image"]
+        if isinstance(scales, list):
+            rescale["images_kwargs"] = any(scales)
+            if len(set(scales)) > 1:
+                image_processor = processor.image_processor
+                preprocess_image = image_processor.preprocess
+
+                # HF takes one scale per call. Pack each image's singleton patches
+                # and grid so resizing and rescaling both match standalone processing.
+                def preprocess(images: list,
+                               **options) -> dict[str, torch.Tensor]:
+                    parts = [
+                        preprocess_image(image, **{
+                            **options, "do_rescale": scale
+                        }) for image, scale in zip(images, scales, strict=True)
+                    ]
+                    return {
+                        key: torch.cat([part[key] for part in parts])
+                        for key in ("pixel_values", "image_grid_thw")
+                    }
+
+                local = copy.copy(processor)
+                local_image_processor = copy.copy(image_processor)
+                local_image_processor.preprocess = preprocess
+                local.image_processor = local_image_processor
+        else:
+            rescale["images_kwargs"] = scales
+    if "video" in chosen:
+        rescale["videos_kwargs"] = chosen["video"]
+    if len(set(rescale.values())) < 2 and not rescale.keys() & kwargs.keys():
+        kwargs["do_rescale"] = next(iter(rescale.values()), True)
+        return local
+
     for name, value in rescale.items():
         if name in kwargs:
             kwargs[name] = {"do_rescale": value, **kwargs[name]}
@@ -126,7 +181,7 @@ def _qwen_processor_for_media(processor, kwargs, images, videos):
         # Creating a modality dictionary would hide caller options such as
         # frame sampling in Transformers 5.5. Adjust only the component default.
         attr = "image_processor" if name == "images_kwargs" else "video_processor"
-        component = getattr(processor, attr)
+        component = getattr(local, attr)
         if component.do_rescale != value:
             if local is processor:
                 local = copy.copy(processor)
@@ -493,6 +548,26 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     def dtype(self) -> torch.dtype:
         return self._dtype
 
+    def get_mm_item_hash_inputs(
+        self,
+        modality: str,
+        items: Sequence[Any],
+        inputs: Mapping[str, Any],
+    ) -> list[dict[str, Any]]:
+        settings = super().get_mm_item_hash_inputs(modality, items, inputs)
+        mm_processor_kwargs = inputs.get("mm_processor_kwargs") or {}
+        # Without a request value, the scale of an item can depend on the
+        # other items of its modality.
+        if "do_rescale" not in mm_processor_kwargs and "do_rescale" not in (
+                mm_processor_kwargs.get(f"{modality}s_kwargs") or {}):
+            media = [getattr(item, "frames", item) for item in items]
+            scale = _qwen_rescale(self.processor, mm_processor_kwargs,
+                                  **{f"{modality}s": media})[modality]
+            for i, entry in enumerate(settings):
+                entry["do_rescale"] = scale[i] if isinstance(scale,
+                                                             list) else scale
+        return settings
+
     def _build_mm_item_metadata(
         self,
         prompt_token_ids: List[int],
@@ -675,10 +750,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     # ------------------------------------------------------------------
     # Deterministic dummy-input sizing for multimodal profiling.
     #
-    # `_num_vision_tokens` / `get_size_for_max_tokens` are the encoder-
-    # side counterpart to the LLM's `max_num_tokens`: they report (and
-    # invert) the exact number of attention tokens the vision encoder will
-    # process for a given input size. The unit is **pre-merger patches** so
+    # The encoder token budget is measured in pre-merger patches so
     # that values are directly comparable with ``encoder_max_num_tokens``
     # and ``AttentionMetadata.max_num_tokens``. Callers working in
     # LLM-visible (post-merger) units multiply/divide by
@@ -718,69 +790,6 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         # HF `smart_resize` defaults.
         return 3136, 1003520
 
-    def _num_vision_tokens(
-        self,
-        *,
-        width: int,
-        height: int,
-        num_frames: int = 1,
-    ) -> int:
-        """Return the encoder attention tokens (pre-merger) that result from
-        an image/video of the given pixel dimensions.
-
-        Defers to HF Qwen-VL's ``smart_resize`` (the exact resize the processor
-        applies) so the predicted token count matches what the processor
-        actually produces, **including** the ``[min_pixels, max_pixels]``
-        clamping that this method's previous inline rounding ignored -- which
-        matters because ``get_num_tokens_per_image`` / ``..._video`` use this to
-        size real requests, not just the profiling dummy.
-        """
-        grid_t, grid_h, grid_w = self._grid_thw_for_size(width=width,
-                                                         height=height,
-                                                         num_frames=num_frames)
-        return grid_t * grid_h * grid_w
-
-    def get_num_tokens_per_image(self, *, image, **kwargs) -> int:
-        """Prompt-side image token count: the encoder tokens for the image size
-        divided by ``spatial_merge_unit`` (the post-merger placeholder count)."""
-        if isinstance(image, torch.Tensor):
-            image_h, image_w = int(image.shape[-2]), int(image.shape[-1])
-        elif isinstance(image, np.ndarray):
-            # HWC uint8 from ImageMediaIO's "np" format.
-            image_h, image_w = int(image.shape[0]), int(image.shape[1])
-        else:
-            image_h, image_w = image.height, image.width
-        encoder_tokens = self._num_vision_tokens(width=image_w,
-                                                 height=image_h,
-                                                 num_frames=1)
-        return encoder_tokens // self.spatial_merge_unit
-
-    def get_num_tokens_per_video(self,
-                                 *,
-                                 video,
-                                 video_grid_thw=None,
-                                 **kwargs) -> int:
-        """Count video placeholders from the processed grid when available."""
-        if video_grid_thw is not None:
-            merge = self.config.vision_config.spatial_merge_size
-            t, h, w = video_grid_thw.unbind(-1)
-            return int((t * (h // merge) * (w // merge)).sum().item())
-        num_frames = len(video)
-        first_frame = video[0]
-        if isinstance(first_frame, torch.Tensor):
-            frame_h = int(first_frame.shape[-2])
-            frame_w = int(first_frame.shape[-1])
-        elif isinstance(first_frame, np.ndarray):
-            # HWC uint8 from VideoMediaIO's "np" format.
-            frame_h = int(first_frame.shape[0])
-            frame_w = int(first_frame.shape[1])
-        else:
-            frame_h, frame_w = first_frame.height, first_frame.width
-        encoder_tokens = self._num_vision_tokens(width=frame_w,
-                                                 height=frame_h,
-                                                 num_frames=num_frames)
-        return encoder_tokens // self.spatial_merge_unit
-
     def _grid_thw_for_size(
         self,
         *,
@@ -790,8 +799,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
     ) -> Tuple[int, int, int]:
         """``(grid_t, grid_h, grid_w)`` patch-grid dimensions the processor would
         produce for an image/video of the given pixel size, after HF
-        ``smart_resize`` (so the ``[min_pixels, max_pixels]`` clamp is honored).
-        Shared by :meth:`_num_vision_tokens` and the profiling dummy builder."""
+        ``smart_resize`` (so the ``[min_pixels, max_pixels]`` clamp is honored)."""
         cfg = self.config.vision_config
         patch_size = cfg.patch_size
         merge_size = cfg.spatial_merge_size
@@ -818,12 +826,9 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         *,
         max_tokens: int,
     ) -> Dict[str, int]:
-        """Invert ``_num_vision_tokens``: pick the ``(width, height)`` whose
+        """Pick the ``(width, height)`` whose pre-merger
         attention-token count is the largest value ≤ ``max_tokens`` while
         keeping the aspect ratio bounded.
-
-        ``max_tokens`` is in the same unit as ``_num_vision_tokens`` /
-        ``encoder_max_num_tokens`` (pre-merger).
 
         Returns a single-image geometry (``num_frames=1``). Video profiling
         uses the video processor's separate spatial and temporal constraints
@@ -885,7 +890,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
         post_merger_budget = max_tokens // (merge_size * merge_size)
         min_post_merger = max(1, math.ceil(min_pixels / (unit * unit)))
         # A single image can't exceed the processor's ``max_pixels`` -- past
-        # that, ``smart_resize`` (in ``_num_vision_tokens``) clamps the image
+        # that, ``smart_resize`` clamps the image
         # back down, so an uncapped budget would produce a size whose real
         # token count falls short of ``max_tokens``. Cap so the chosen size
         # round-trips exactly (size the worst case by ``max_pixels``).
@@ -1469,7 +1474,7 @@ class Qwen2VLInputProcessorBase(BaseMultimodalInputProcessor,
                 raise ValueError(
                     f"Video temporal_patch_size must match the checkpoint value ({patch})"
                 )
-        processor = _qwen_processor_for_media(processor, kwargs, images, videos)
+        processor = _qwen_processor_for_media(self, kwargs, images, videos)
         return processor, frames, kwargs
 
     def _preprocess(self, text: str, mm_data: Dict[str, Any],
@@ -3220,10 +3225,6 @@ class Qwen2_5VLInputProcessorBase(Qwen2VLInputProcessorBase):
                 multimodal_hashes=mm_hashes,
                 multimodal_lengths=mm_token_length,
                 multimodal_positions=mm_token_offsets,
-                multimodal_item_run_cu_offsets=list(
-                    range(len(mm_token_length) + 1)),
-                multimodal_run_positions=mm_token_offsets,
-                multimodal_run_lengths=mm_token_length,
             )
 
 
