@@ -36,6 +36,7 @@ from typing import Callable, Optional, Protocol
 import torch
 
 from tensorrt_llm._utils import nvtx_range, prefer_pinned
+from tensorrt_llm.bindings.executor import Request
 
 from ..llm_request import LlmRequest
 from .ops.vanilla import Fusions, occurrence_penalized_logits
@@ -53,7 +54,8 @@ __all__ = [
 ]
 
 
-def has_occurrence_penalty(request: LlmRequest) -> bool:
+def has_occurrence_penalty(request: LlmRequest | Request) -> bool:
+    """Return whether sampling needs token counts for occurrence penalties."""
     sampling_config = request.sampling_config
     repetition = sampling_config.repetition_penalty
     presence = sampling_config.presence_penalty

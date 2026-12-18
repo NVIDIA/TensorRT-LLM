@@ -4,11 +4,27 @@
 import io
 import json
 
+import numpy as np
 import pytest
 
+from tensorrt_llm.bench.dataset.utils import get_list_of_delays
 from tensorrt_llm.bench.utils.data import create_dataset_from_stream
 
 pytestmark = pytest.mark.cpu_only
+
+
+def test_request_delay_distributions():
+    with pytest.raises(ValueError, match="uniform"):
+        get_list_of_delays("uniform", 0.5, 3, 42)
+    assert get_list_of_delays("constant", 0.5, 3, 42) == [0.5] * 3
+
+    state = np.random.get_state()
+    try:
+        delays = get_list_of_delays("exponential_dist", 0.5, 3, 42)
+        assert len(delays) == 3
+        assert delays == get_list_of_delays("exponential_dist", 0.5, 3, 42)
+    finally:
+        np.random.set_state(state)
 
 
 def test_dataset_request_limit_leaves_the_next_record_unread():

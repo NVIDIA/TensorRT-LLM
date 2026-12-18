@@ -26,8 +26,9 @@ from tensorrt_llm._utils import (
 )
 from tensorrt_llm.math_utils import ceil_div
 
+from ..params import mqa_logits_tile_rows
 from . import host_prep
-from .block_select import PUBLISH_BLOCK, block_select_supported
+from .block_select import PUBLISH_BLOCK, block_select_backend
 from .page_table_bounds import PageTableBounds
 from .params import (
     CSA2BackendForwardArgs,
@@ -51,22 +52,38 @@ _BATCHED_DECODE_NEXT_N = range(2, 9)
 
 # Below this many decode requests DeepGEMM's two 3-row passes cost less than one split-row pass.
 _SPLIT_ROW_MIN_REQUESTS = 4
-# Decode batches block-select from the split-row scorer's block maxima (SM100/103/107) on the candidate
-# source above this many rows, where the selection also absorbs the candidate publication,
+# CuTe block selection pays off above this many source rows, or from the FULL floor without publication.
 BLOCK_SELECT_SOURCE_MIN_ROWS = 64
-# and on other FULL layers from this many, where it beats mask + Top-K + finalize.
 BLOCK_SELECT_FULL_MIN_ROWS = 256
 
 
-def block_select_batch(rows: int, width: int, top_k: int, publish_k: int) -> bool:
-    """Whether a decode batch of ``rows`` split rows over ``width`` logits columns can select with
-    ``block_select_``; ``publish_k`` is a candidate source's published block count, else 0."""
-    return (
-        rows > BLOCK_SELECT_SOURCE_MIN_ROWS
-        and (publish_k > 0 or rows >= BLOCK_SELECT_FULL_MIN_ROWS)
-        and (is_blackwell_datacenter() or get_sm_version() == 107)
-        and block_select_supported(width, top_k, publish_k)
-    )
+def _indexer_sm_version(device: torch.device | None) -> int:
+    if device is None:
+        return get_sm_version()
+    if device.type != "cuda":
+        return -1
+    major, minor = torch.cuda.get_device_capability(device)
+    return 10 * major + minor
+
+
+def block_select_batch(
+    rows: int, width: int, top_k: int, publish_k: int, device: torch.device | None = None
+) -> bool:
+    """Whether to select from block maxima for this shape on the logit tensor's CUDA ``device``.
+
+    ``publish_k`` is a candidate source's published block count, or 0 for a non-publishing layer.
+    """
+    backend = block_select_backend(rows, width, top_k, publish_k, device)
+    if backend == "sm103":
+        return True
+    if (
+        backend is None
+        or rows <= BLOCK_SELECT_SOURCE_MIN_ROWS
+        or (publish_k == 0 and rows < BLOCK_SELECT_FULL_MIN_ROWS)
+    ):
+        return False
+    sm = _indexer_sm_version(device)
+    return is_blackwell_datacenter(sm) or sm == 107
 
 
 # DeepGEMM SM100-family paged MQA logits schedule granularity: 64-row index pages
@@ -76,20 +93,45 @@ _DEEPGEMM_SCHEDULE_SPLIT_KV = 4 * _DEEPGEMM_SCHEDULE_BLOCK_KV
 
 
 def split_row_logits_heads(
-    next_n: int, heads: int, requests: int, width: int, top_k: int, publish_k: int
+    next_n: int,
+    heads: int,
+    requests: int,
+    width: int,
+    top_k: int,
+    publish_k: int,
+    device: torch.device | None = None,
+    *,
+    native_rows: bool = False,
 ) -> int:
-    """Heads per query row when a decode batch's paged MQA logits run split rows, else 0.
+    """Heads per query row for split-row logits on the input tensor's CUDA ``device``, else 0.
 
     A 6-query x 32-head request, passed as 3 rows of 64 heads, runs the CuTe DSL kernel in one
     pass over its KV (DeepGEMM takes two 3-row passes), with DeepGEMM's bits. Four-query requests
-    run it as two rows when the batch can block-select (``block_select_batch``), whose selection
-    reads the kernel's block maxima.
+    run it as two rows for block selection. SM103 also scores two queries as one packed
+    row and three queries as three native rows, using the same request-level schedule.
+    Only the native CSA2 indexer enables two and three queries. Both need a full
+    batch of split rows. A publishing source also needs a pair of queries and a
+    table wide enough to cover the publication.
     """
-    if heads != 32 or requests < _SPLIT_ROW_MIN_REQUESTS or not is_sm_100f():
-        return 0
-    if next_n != 6 and not (
-        next_n == 4 and block_select_batch(requests * next_n, width, top_k, publish_k)
+    if (
+        heads != 32
+        or requests < _SPLIT_ROW_MIN_REQUESTS
+        or not is_sm_100f(_indexer_sm_version(device))
     ):
+        return 0
+    from .sm103_support import is_sm103_device
+
+    rows = requests * next_n
+    if next_n in (2, 3):
+        # Small publishing batches lose more in selection than they save in scoring.
+        # Three-query publication also regresses at 384 rows with short live prefixes.
+        if not native_rows or not is_sm103_device(device) or rows < BLOCK_SELECT_FULL_MIN_ROWS:
+            return 0
+        if publish_k and (next_n == 3 or width < publish_k * PUBLISH_BLOCK):
+            return 0
+    elif next_n not in (4, 6):
+        return 0
+    if next_n != 6 and not block_select_batch(rows, width, top_k, publish_k, device):
         return 0
     from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
@@ -670,6 +712,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             metadata._bind_context_tile(context_lengths)
         return metadata
 
+    @property
+    def indexer_sm(self) -> int:
+        return _indexer_sm_version(self.csa2_token_requests.device)
+
     def _prepare_indexer_plans(self, copy) -> None:
         """Packed indexer groups and prefix-gather descriptors, uploaded with the metadata.
 
@@ -681,27 +727,30 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         so replays see newly published keys. Reindex layers gather each context
         request's prefix. All descriptors ride one upload.
         """
-        from tensorrt_llm._utils import get_sm_version
-
         from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, _split_prefill_queries
 
         layout = self.kv_cache_manager.layout
         ranges = self.csa2_request_query_ranges
         contexts = self.csa2_num_context_requests
         starts = self.csa2_request_start_positions
-        sm = get_sm_version()
+        sm = self.indexer_sm
         decoded = layout.index_head_dim != 128 or sm < 100
         native_decode = 100 <= sm < 110 and 1 <= layout.index_heads <= 64 and not decoded
         requests = contexts if native_decode else len(ranges)
         chunk_size = self.indexer_max_chunk_size
         # The decoded fallback materializes per-head dot products over all keys.
-        budget = _INDEXER_MQA_LOGITS_ELEM_BUDGET
+        budget = getattr(
+            self.kv_cache_manager, "indexer_logits_budget", _INDEXER_MQA_LOGITS_ELEM_BUDGET
+        )
         if decoded:
             budget = max(1, budget // layout.index_heads)
 
-        def columns(width: int) -> int:
-            # DeepGEMM pads each compressed logits row to 256 columns
-            return -(-width // 256) * 256
+        alignment = (
+            1 if decoded else max(1, 128 // max(8, 1 << (layout.index_heads - 1).bit_length()))
+        )
+
+        def tile_rows(width: int) -> int:
+            return mqa_logits_tile_rows(ceil_div(width, 256) * 256, budget, alignment)
 
         rows, slices = [], []
         modes = [layout.layer(index) for index in layout.index_source_layer_ids]
@@ -718,7 +767,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 widest = (
                     max_positions if fixed else min(max_positions, (prefix + end - begin) // ratio)
                 )
-                step = max(1, min(chunk_size, budget // max(1, columns(widest))))
+                step = min(chunk_size, tile_rows(widest))
                 for start in range(begin, end, step):
                     stop = min(start + step, end)
                     width = (
@@ -730,10 +779,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                     phase, group = raw[-1] if raw else (None, None)
                     if not decoded and phase == is_prefill and width > 0 and group[-1][2] > 0:
                         merged = max(width, *(block[2] for block in group))
-                        if (
-                            stop - group[0][0] <= chunk_size
-                            and (stop - group[0][0]) * columns(merged) <= budget
-                        ):
+                        if stop - group[0][0] <= min(chunk_size, tile_rows(merged)):
                             group.append(piece)
                             continue
                     raw.append((is_prefill, [piece]))
@@ -2517,8 +2563,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         block = manager.tokens_per_block
         page_count = (manager.max_seq_len + block - 1) // block
         if replay is None and not external_source:
-            rows = self._steady_generation_step(snapshot)
-            if rows is not None:
+            steady = self._steady_generation_step(snapshot)
+            if steady is not None:
                 # Same generation requests, each advanced by one committed
                 # step: every geometry tensor of the previous prepare is still
                 # valid, so only the host positions, the routing state and the
@@ -2526,23 +2572,22 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 # when a request crossed a page. When requests left or joined
                 # the batch, upload all start bases again. Eligible SM103 owner tables
                 # only need rows that changed since their last copy.
-                moved = self._steady_pages_moved(snapshot, rows)
+                rows, moved = steady
                 remapped = not isinstance(rows, slice)
                 refresh = remapped or moved.any()
                 if refresh:
                     # A failed refresh must not leave the old bank eligible for reuse.
                     self._csa2_buffers.pop(_BANK_WRITER, None)
                     replay_starts_np = np.asarray(replay_starts, dtype=np.int64)
-                if remapped:
-                    uploads = _CoalescedUploads(self)
-                    starts32 = starts_np.astype(np.int32)
-                    self._csa2_query_base = uploads.copy("query_base", starts32)
-                    uploads.copy("source_base", starts32)
-                    self.csa2_replay_start_positions = uploads.copy(
-                        "replay_starts", replay_starts_np
-                    )
-                    uploads.flush()
-                if refresh:
+                    if remapped:
+                        uploads = _CoalescedUploads(self)
+                        starts32 = starts_np.astype(np.int32)
+                        self._csa2_query_base = uploads.copy("query_base", starts32)
+                        uploads.copy("source_base", starts32)
+                        self.csa2_replay_start_positions = uploads.copy(
+                            "replay_starts", replay_starts_np
+                        )
+                        uploads.flush()
                     self._refresh_steady_page_tables(
                         swa_publication,
                         request_ids,
@@ -2742,6 +2787,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         query_ranges = self.csa2_request_query_ranges
         owners = manager.layout.kv_source_layer_ids
         context_requests = self.num_contexts
+        shared_geometry = shared_cu = None
         if self.csa2_replay_mode is None:
             # Every owner reads the same source rows.
             shared_geometry = (
@@ -2755,6 +2801,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         table_live = manager.batch_table_live()
         self._csa2_main_domain_matrix = None
         numeric_counts = False
+        last_pages = None
         if context_requests:
             # Shared prefill staging only uses the leading context rows. Include
             # their published pages so upward live-end corrections fit.
@@ -2919,9 +2966,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         uploads.flush()
         self._resolve_owner_tables(prepared_ends, False)
 
-    def _steady_generation_step(self, snapshot):
-        """Each request's row in the previous prepare when ``snapshot`` continues it by one
-        committed step, or None.
+    def _steady_generation_step(
+        self, snapshot: tuple
+    ) -> tuple[slice | np.ndarray, np.ndarray] | None:
+        """Previous rows and their page-change mask for a steady step, or None.
 
         The same generation requests and cache lifetimes with the same query
         lengths, each start at most one query length after its previous start:
@@ -2942,7 +2990,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if bank.get(_BANK_WRITER) != getattr(self, "_csa2_forward_serial", None):
             return None
         rows = slice(None)
-        kept = slice(None)
         if snapshot[:2] != previous[:2]:
             # The query lengths are uniform, so a moved request keeps its length.
             # Padding rows repeat one request: any of its previous rows serves.
@@ -2954,15 +3001,32 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 dtype=np.int64,
                 count=len(snapshot[0]),
             )
-            kept = rows >= 0
+        if snapshot[0]:
+            manager = cast("CSA2CacheManager", self.kv_cache_manager)
+            native = host_prep.decode_page_changes(
+                snapshot[3:],
+                previous[3:],
+                rows,
+                manager.tokens_per_block,
+                manager.layout.window_size,
+                manager.max_seq_len,
+            )
+            if native is False:
+                return None
+            if native is not None:
+                return rows, native
+        kept = slice(None) if isinstance(rows, slice) else rows >= 0
         advance = snapshot[3][kept] - previous[3][rows][kept]
-        return rows if np.all((advance >= 0) & (advance <= snapshot[5][kept])) else None
+        if not np.all((advance >= 0) & (advance <= snapshot[5][kept])):
+            return None
+        return rows, self._steady_pages_moved(snapshot, rows)
 
     def _steady_pages_moved(self, snapshot, rows) -> np.ndarray:
         """Per request, whether a steady step's last position, SWA window start or
         allocated capacity crossed a page boundary since its previous ``rows``, or its
         page-storage version moved, so its page tables may have changed. A request that
         joined the batch (row -1) always has."""
+        # Keep this NumPy fallback in sync with decodePageChanges in csa2HostPrep.cpp.
         previous = self._csa2_steady_snapshot
         block = self.kv_cache_manager.tokens_per_block
         window = self.kv_cache_manager.layout.window_size
@@ -3679,6 +3743,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             max_positions,
             layout.index_topk,
             layout.candidate_topk_blocks if publishes else 0,
+            device=device,
+            native_rows=True,
         )
         request_context = scratch["request_context"][: count // next_n]
         # Owners of one compression ratio see identical decode context lengths,
@@ -3811,7 +3877,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from tensorrt_llm.deep_gemm import get_paged_sparse_mqa_logits_metadata
 
         owner = self.csa2_kv_sources[layer_idx]
-        inputs = self._sparse_schedule_inputs(owner)
+        inputs = self._sparse_schedule_inputs(owner, sparse_block)
         if inputs is None:
             return None
         pages, table, counts, row_requests, blocks, serial = inputs
@@ -3835,9 +3901,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             torch.cuda.current_stream().wait_event(cached[2])
         return pages, table, counts, row_requests, cached[1]
 
-    def _sparse_schedule_inputs(self, owner: int):
+    def _sparse_schedule_inputs(
+        self, owner: int, sparse_block: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple] | None:
         """``(pages, table, counts, row_requests, blocks, serial)`` of ``owner``'s sparse
         logits schedule for this forward, or None when the paged sparse path is unavailable."""
+        from tensorrt_llm.deep_gemm import get_num_sms
+
         row_requests = getattr(self, "csa2_decode_row_requests", None)
         table = getattr(self, "csa2_indexer_block_table", None)
         blocks = self.csa2_candidate_blocks.get(owner)
@@ -3857,10 +3927,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # DeepGEMM derives the active sparse slots from these lengths, not KV visibility.
         counts = counts[counts.shape[0] - count :].reshape(-1)
         blocks = blocks[blocks.shape[0] - count :]
+        with torch.cuda.device(blocks.device):
+            num_sms = get_num_sms()
         serial = (
             id(self.kv_cache_manager),
             getattr(self, "_csa2_forward_serial", 0),
             count,
+            blocks.shape[1],
+            sparse_block,
+            num_sms,
             self.is_cuda_graph,
             torch.cuda.is_current_stream_capturing(),
         )
@@ -3894,7 +3969,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         it on the model stream."""
         from tensorrt_llm.deep_gemm import get_paged_sparse_mqa_logits_metadata
 
-        inputs = self._sparse_schedule_inputs(owner)
+        inputs = self._sparse_schedule_inputs(owner, sparse_block)
         if inputs is None:
             return
         pages, table, counts, row_requests, blocks, serial = inputs

@@ -37,7 +37,6 @@ from tensorrt_llm._torch.pyexecutor.engine.multimodal import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.runner import PrefillCompiledModel
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder import EncoderRunner
-from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.mm_encoder import MultimodalEncoderRunner
 from tensorrt_llm._torch.pyexecutor.layerwise_nvtx_marker import LayerwiseNvtxMarker
 from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
@@ -535,7 +534,7 @@ def resolve_attention_backend(
 class EncoderBuild:
     """An encoder runner built from a checkpoint, with the loader that owns its weights."""
 
-    runner: ScheduledModelRunner
+    runner: EncoderRunner | MultimodalEncoderRunner
     model_loader: ModelLoader
     model_config: ModelConfig
     max_batch_size: int
