@@ -65,6 +65,7 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
         pattern = torch.tensor([1, -6, 0, 3, -2, 4, 0.5, -1.5]).repeat(2)
         v = (sf * pattern).reshape_as(k).bfloat16()
         out = torch.empty_like(q)
+        workspace = torch.empty(64 << 20, dtype=torch.uint8)
         rows = torch.zeros(67, dtype=torch.int32)
         pos = torch.arange(67, dtype=torch.int32)
         cu_kv = torch.tensor([0, 65], dtype=torch.int32)
@@ -86,6 +87,7 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
                 end - start,
                 out[start:end],
                 dim**-0.5,
+                workspace,
             )
 
         run(0, 65)
@@ -108,3 +110,44 @@ def test_paged_prefill_and_graph_decode(dim: int, heads: int) -> None:
         graph.replay()
         torch.testing.assert_close(out[65].float(), ref[66], atol=0.08, rtol=0.06)
         assert cache[1].view(torch.uint8).count_nonzero() == 0
+
+
+def test_mixed_long_decode_reuses_workspace() -> None:
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() not in (
+        (10, 0),
+        (10, 3),
+    ):
+        pytest.skip("Requires SM100 or SM103")
+
+    # B1 with an 8K page table selects a multi-CTA reduction on GB200.
+    with torch.cuda.stream(torch.cuda.Stream()), torch.device("cuda"):
+        fp8 = torch.float8_e4m3fn
+        q = torch.zeros((1, 32, 128), dtype=fp8)
+        pages = torch.zeros((256, 1, 8, 32, packed_kv_width(128)), dtype=fp8)
+        _, values, scales = split_kv_pages(pages, 128)
+        values.fill_(0x22)  # Two E2M1 ones per byte.
+        scales[:128].fill_(0.25)
+        scales[128:].fill_(0.75)
+        table = torch.arange(256, dtype=torch.int32).unsqueeze(0)
+        cu_q = torch.tensor([0, 1], dtype=torch.int32)
+        cu_kv = torch.tensor([0, 4096], dtype=torch.int32)
+        out = torch.empty_like(q, dtype=torch.bfloat16)
+        workspace = torch.empty(64 << 20, dtype=torch.uint8)
+
+        def run(buffer: torch.Tensor) -> None:
+            torch.ops.trtllm.fmha_paged_fp8_k_nvfp4_v(
+                q, pages[:, 0], table, cu_kv[1:], cu_q, cu_kv, out, 1, 128**-0.5, buffer
+            )
+
+        with pytest.raises(RuntimeError, match="workspace"):
+            run(workspace[:256])
+        run(workspace)
+        torch.testing.assert_close(out, torch.full_like(out, 0.25))
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            run(workspace)
+        for length, expected in [(8192, 0.5), (4096, 0.25)]:
+            workspace.fill_(0xFF)
+            cu_kv[1:].fill_(length)
+            graph.replay()
+            torch.testing.assert_close(out, torch.full_like(out, expected))

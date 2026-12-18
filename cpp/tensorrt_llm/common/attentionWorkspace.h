@@ -22,6 +22,7 @@
 #include <cuda_fp8.h>
 #include <vector_types.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -250,6 +251,19 @@ struct AttentionXqaWorkspaceLayout
 class AttentionWorkspaceManager
 {
 public:
+    [[nodiscard]] static constexpr size_t multiCtasKvScratchBytes(size_t headDimV, int smCount) noexcept
+    {
+        // Up to 256 rows per SM, each with two FP32 statistics and one FP16/BF16 partial output.
+        return size_t{256} * smCount * (2 * sizeof(float) + headDimV * sizeof(uint16_t));
+    }
+
+    [[nodiscard]] static constexpr int64_t multiCtasKvCounterBytes(
+        int64_t numHeads, int64_t numSequences, int smCount) noexcept
+    {
+        auto const count = std::max<int64_t>(numHeads * numSequences, smCount);
+        return ((count + 7) / 8 * 8) * sizeof(int32_t);
+    }
+
     //! Size all MHA context buffers from geometry and resolved backend choices.
     //! Unfused Q/K/V and score buffers use padded counts because padding removal can make the packed token count
     //! smaller than batch size times the maximum context query length.
