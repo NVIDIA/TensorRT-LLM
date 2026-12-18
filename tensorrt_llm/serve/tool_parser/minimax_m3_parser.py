@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 import re
 from typing import Any, Dict, List, Optional
 
@@ -23,7 +24,7 @@ _M3_NS = "]<]minimax[>["
 _M3_NS_RE = re.escape(_M3_NS)
 
 
-def _get_param_type(param_name: str, func_name: str, tools: List[Tool]) -> Optional[str]:
+def _get_param_type(param_name: str, func_name: str, tools: List[Tool], raw: str) -> Optional[str]:
     """Look up the declared JSON-schema type of a parameter, if any."""
     for tool in tools:
         if tool.function.name != func_name:
@@ -36,8 +37,17 @@ def _get_param_type(param_name: str, func_name: str, tools: List[Tool]) -> Optio
             continue
         if param_name not in properties:
             continue
-        return infer_type_from_json_schema(properties[param_name], root=parameters)
+        return infer_type_from_json_schema(
+            properties[param_name], root=parameters, raw_value=raw.strip()
+        )
     return None
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("Tool arguments require finite numbers")
+    return value
 
 
 def _coerce_value(value_str: str, param_type: Optional[str]) -> Any:
@@ -55,14 +65,14 @@ def _coerce_value(value_str: str, param_type: Optional[str]) -> Any:
         return value_str
 
     try:
-        return json.loads(value_str)
+        return json.loads(value_str, parse_float=_finite_float, parse_constant=_finite_float)
     except (json.JSONDecodeError, ValueError):
         pass
 
     if param_type in ("number", "integer"):
         try:
             if "." in value_str or "e" in value_str.lower():
-                return float(value_str)
+                return _finite_float(value_str)
             return int(value_str)
         except (ValueError, TypeError):
             pass
@@ -167,7 +177,7 @@ class MiniMaxM3ToolParser(BaseToolParser):
                 for param_name, param_value in self.param_regex.findall(params_text):
                     param_name = param_name.strip()
                     arguments[param_name] = _coerce_value(
-                        param_value, _get_param_type(param_name, func_name, tools)
+                        param_value, _get_param_type(param_name, func_name, tools, param_value)
                     )
                 calls.append(
                     ToolCallItem(

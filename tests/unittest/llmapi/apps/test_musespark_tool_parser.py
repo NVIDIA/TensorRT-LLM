@@ -24,7 +24,7 @@ from tensorrt_llm.llmapi.reasoning_parser import MuseSparkReasoningParser
 from tensorrt_llm.serve.openai_protocol import ChatCompletionToolsParam, FunctionDefinition
 from tensorrt_llm.serve.tool_parser.core_types import StreamingParseResult
 from tensorrt_llm.serve.tool_parser.musespark_parser import MuseSparkToolParser
-from tensorrt_llm.serve.tool_parser.utils import _MAX_REFS_FOLLOWED
+from tensorrt_llm.serve.tool_parser.utils import _MAX_REFS_FOLLOWED, _MAX_SCHEMA_DEPTH
 
 pytestmark = pytest.mark.cpu_only
 
@@ -268,7 +268,8 @@ def test_musespark_referenced_strings_keep_text_and_nullable_values(
     assert [(i, n, json.loads(a)) for i, n, a in streamed] == expected
 
 
-def test_musespark_preserves_inline_strings_before_later_arguments() -> None:
+@pytest.mark.parametrize("alias", ["null", "123", "true"])
+def test_musespark_preserves_inline_strings_before_later_arguments(alias: str) -> None:
     nullable = {"type": ["string", "null"]}
     parameters = {
         "type": "object",
@@ -291,7 +292,7 @@ def test_musespark_preserves_inline_strings_before_later_arguments() -> None:
     tools = [
         ChatCompletionToolsParam(function=FunctionDefinition(name="page", parameters=parameters))
     ]
-    values = {"cursor": "null", "alias": "null", "optional": "null", "mode": "strict"}
+    values = {"cursor": "null", "alias": alias, "optional": "null", "mode": "strict"}
     text = musespark_block(musespark_invoke("page", **values))
     expected = [(0, "page", {**values, "optional": None})]
     whole = MuseSparkToolParser().detect_and_parse(text, tools)
@@ -306,6 +307,10 @@ def test_musespark_unknown_reference_does_not_prove_nullability() -> None:
     definitions = {f"N{i}": {"$ref": f"#/$defs/N{i + 1}"} for i in range(_MAX_REFS_FOLLOWED)}
     definitions[f"N{_MAX_REFS_FOLLOWED}"] = {"type": "null"}
     definitions["Short"] = nullable
+    nested: dict = {"type": "string"}
+    for _ in range(_MAX_SCHEMA_DEPTH):
+        nested = {"anyOf": [nested]}
+    definitions["Nested"] = nested
     parameters = {
         "type": "object",
         "$defs": definitions,
@@ -314,6 +319,8 @@ def test_musespark_unknown_reference_does_not_prove_nullability() -> None:
             "explicit": {**nullable, "not": deep},
             "exclusive": {"oneOf": [nullable, deep]},
             "conditional": {"type": ["string", "null"], "if": deep, "then": False},
+            "nested": {"$ref": "#/$defs/Nested"},
+            "nested_not": {**nullable, "not": {"$ref": "#/$defs/Nested"}},
             "short": {"$ref": "#/$defs/Short"},
             "decided": {
                 "type": ["string", "null"],
@@ -330,8 +337,9 @@ def test_musespark_unknown_reference_does_not_prove_nullability() -> None:
         ChatCompletionToolsParam(function=FunctionDefinition(name="page", parameters=parameters))
     ]
     values = dict.fromkeys(parameters["properties"], "null")
+    values["nested"] = "1"
     text = musespark_block(musespark_invoke("page", **values))
-    expected = [(0, "page", {**values, "short": None, "decided": None})]
+    expected = [(0, "page", {**values, "short": None, "decided": None, "nested": 1})]
     whole = MuseSparkToolParser().detect_and_parse(text, tools)
     assert musespark_calls_as_dicts(whole.calls) == expected
     _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))

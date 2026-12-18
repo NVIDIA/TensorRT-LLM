@@ -25,6 +25,7 @@ from tensorrt_llm.serve.tool_parser.core_types import (
 )
 from tensorrt_llm.serve.tool_parser.utils import (
     _MAX_REFS_FOLLOWED,
+    _MAX_SCHEMA_DEPTH,
     _resolve_local_ref,
     infer_type_from_json_schema,
 )
@@ -49,9 +50,9 @@ def _declared_schema(
     return None, None
 
 
-def _declares_null(schema: Any) -> bool:
+def _declares_null(schema: Any, depth: int = 0) -> bool:
     """Check for an explicit null alternative in an inline string declaration."""
-    if not isinstance(schema, dict):
+    if depth >= _MAX_SCHEMA_DEPTH or not isinstance(schema, dict):
         return False
     declared = schema.get("type")
     if declared == "null" or (isinstance(declared, list) and "null" in declared):
@@ -60,7 +61,7 @@ def _declares_null(schema: Any) -> bool:
     if isinstance(enum, list) and None in enum:
         return True
     return any(
-        _declares_null(branch)
+        _declares_null(branch, depth + 1)
         for key in ("anyOf", "oneOf")
         if isinstance(schema.get(key), list)
         for branch in schema[key]
@@ -87,12 +88,16 @@ def _combine_nullability(keyword: str, matches: Iterator[bool | None]) -> bool |
     return keyword == "allOf" or count == 1
 
 
-def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]) -> bool | None:
+def _admits_null(
+    schema: Any, root: Optional[dict], refs_followed: Iterator[int], depth: int = 0
+) -> bool | None:
     """Return whether the schema accepts `null`, or None for an unresolved reference.
 
     A schema without constraints accepts `null`. Check each restriction,
     including local references, with the same reference limit as type inference.
     """
+    if depth >= _MAX_SCHEMA_DEPTH:
+        return None
     if not isinstance(schema, dict):
         return schema is True
     declared = schema.get("type")
@@ -107,7 +112,7 @@ def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]
         return False
 
     def admits_null(branch: Any) -> bool | None:
-        return _admits_null(branch, root, refs_followed)
+        return _admits_null(branch, root, refs_followed, depth + 1)
 
     if "$ref" in schema:
         if next(refs_followed) >= _MAX_REFS_FOLLOWED:
