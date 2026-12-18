@@ -627,6 +627,9 @@ class BaseLLM:
                 if kwargs.get("post_processor_hook"):
                     raise ValueError("post_processor_hook is not supported "
                                      "with TLLM_ENGINE_ENDPOINT.")
+                if kwargs.get("gen_prompt_tail_tokens") is not None:
+                    raise ValueError("gen_prompt_tail_tokens is not supported "
+                                     "with TLLM_ENGINE_ENDPOINT.")
             if self._is_remote_engine_frontend and kwargs.get(
                     "gpus_per_node") is None:
                 # Always set it to the whole parallel world so validation never probes

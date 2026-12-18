@@ -26,7 +26,7 @@ from tensorrt_llm.kv_hints import KvHintsInput
 from tensorrt_llm.logger import logger, set_level
 
 from ..._errors import ConfigInputError
-from ..._utils import mpi_world_size
+from ..._utils import mpi_world_size, normalize_disagg_role
 from ...conversation_params import ConversationParams
 from ...disaggregated_params import DisaggregatedParams
 from ...executor.mpi_session import (MpiSession, external_mpi_comm_available,
@@ -705,19 +705,9 @@ class GenerationExecutor(ABC):
                         f"Tokenizer source {source!r} could not be resolved to local files. "
                         "The fingerprint check compares vocab size and special token ids only."
                     )
-            raw_role = args.get("server_role")
-            if raw_role is None and llm_args is not None:
-                env_ov = getattr(llm_args, "env_overrides", None)
-                if isinstance(env_ov, dict):
-                    raw_role = env_ov.get("TRTLLM_DISAGG_ROLE")
-            if raw_role is None:
-                raw_role = os.getenv("TRTLLM_DISAGG_ROLE")
-            if raw_role is None:
-                resolved_role: str | None = None
-            elif hasattr(raw_role, "name"):
-                resolved_role = str(raw_role.name).strip().lower() or None
-            else:
-                resolved_role = str(raw_role).strip().lower() or None
+            raw_role = os.getenv("TRTLLM_DISAGG_ROLE")
+            resolved_role = normalize_disagg_role(None if raw_role is
+                                                  None else raw_role.strip())
 
             raw_fe_id = os.getenv("TLLM_EXECUTOR_FRONTEND_ID", "0")
             try:

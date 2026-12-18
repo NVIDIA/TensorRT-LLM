@@ -607,6 +607,37 @@ _DENSE_DWDP_FOR_CONTEXT_ONLY = (
     "included.")
 
 
+def _effective_remote_disagg_env(
+        server_role: str | None,
+        llm_args: dict[str, object]) -> tuple[str | None, str | None, bool]:
+    """Return ``(role, role_source, benchmark_gen_only)`` for a remote frontend.
+
+    Matches the precedence of ``--server_role``, YAML ``env_overrides``, and
+    ``envs`` before ``LLM.__init__`` applies ``env_overrides``.
+    """
+    env_overrides = llm_args.get("env_overrides")
+    overrides = env_overrides if isinstance(env_overrides, dict) else {}
+    if server_role is not None:
+        role = _serving_role(server_role.strip())
+        role_source: str | None = "--server_role"
+    elif ("TRTLLM_DISAGG_ROLE" in overrides
+          and overrides["TRTLLM_DISAGG_ROLE"] is not None):
+        role = _serving_role(str(overrides["TRTLLM_DISAGG_ROLE"]).strip())
+        role_source = "env_overrides.TRTLLM_DISAGG_ROLE"
+    else:
+        raw_env = envs.TRTLLM_DISAGG_ROLE
+        role = _serving_role(None if raw_env is None else raw_env.strip())
+        role_source = "TRTLLM_DISAGG_ROLE"
+
+    if ("TRTLLM_DISAGG_BENCHMARK_GEN_ONLY" in overrides
+            and overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"] is not None):
+        benchmark_gen_only = (str(
+            overrides["TRTLLM_DISAGG_BENCHMARK_GEN_ONLY"]) == "1")
+    else:
+        benchmark_gen_only = bool(envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY)
+    return role, role_source, benchmark_gen_only
+
+
 def _check_context_only_settings(llm_args: dict, *, warn: bool) -> None:
     """Refuse dense DWDP on a generation server; warn without the context role.
 
@@ -2202,17 +2233,17 @@ def serve(
             if llm_args.get("kv_connector_config") is not None:
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support kv_connector_config")
-            if grpc and _kv_events_enabled(llm_args.get("kv_cache_config")):
+            if _kv_events_enabled(llm_args.get("kv_cache_config")):
                 raise click.UsageError(
                     "TLLM_ENGINE_ENDPOINT does not support "
-                    "kv_cache_config.kv_events_config.enable_kv_cache_events "
-                    "in --grpc mode")
-            if (server_role is not None
-                    and server_role.strip().upper() == "GENERATION"
+                    "kv_cache_config.kv_events_config.enable_kv_cache_events")
+            effective_role, role_source, benchmark_gen_only = (
+                _effective_remote_disagg_env(server_role, llm_args))
+            if (not grpc and effective_role == "generation"
                     and internal_disagg_auth_key is None
-                    and not envs.TRTLLM_DISAGG_BENCHMARK_GEN_ONLY):
+                    and not benchmark_gen_only):
                 raise click.UsageError(
-                    "TLLM_ENGINE_ENDPOINT with --server_role GENERATION "
+                    f"TLLM_ENGINE_ENDPOINT with {role_source} GENERATION "
                     "requires internal_request_auth_key")
             if ((metadata_server_config_file is not None or disagg_cluster_uri
                  is not None or llm_args.get("disagg_cluster") is not None)

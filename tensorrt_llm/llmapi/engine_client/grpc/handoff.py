@@ -635,6 +635,7 @@ def _validate_gen_first_kv_and_mirrors(
 def build_generation_first_server_info_params(
     rendezvous_tickets: Sequence[disagg_pb2.RendezvousTicket],
     *,
+    attention_dp_size: int | None = None,
     max_handoff_bytes: int | None = None,
     expected_instance_id: str | None = None,
     expected_transfer_backend: str | None = None,
@@ -643,8 +644,11 @@ def build_generation_first_server_info_params(
 ) -> dict[str, object]:
     """Synthesize ``/server_info.disaggregated_params`` from ``Capabilities.disagg.rendezvous``.
 
-    Prefers a broadcast ticket (without ``attention_dp_rank``) when multiple tickets
-    are advertised, then wraps a template 7-field unsigned ``SignedHandoff``
+    Prefers a broadcast ticket (without ``attention_dp_rank``), which works for any
+    attention-DP topology including hosts that omit ``Capabilities.parallel``. Falls back
+    to a rank-targeted ticket only when ``attention_dp_size == 1`` and the ticket targets
+    rank 0; multi-rank attention-DP hosts (or hosts with unknown ``attention_dp_size``)
+    must advertise a broadcast ticket. Wraps a template 7-field unsigned ``SignedHandoff``
     (``disagg_request_id=0``) inside ``encoded_opaque_state`` so the orchestrator can
     relay the signed ``RendezvousTicket`` to the generation frontend without HTTP schema
     changes. Returns an empty dict when no valid matching ticket is present.
@@ -674,8 +678,15 @@ def build_generation_first_server_info_params(
         return {}
     chosen = next(
         (t for t in valid_tickets if not t.HasField("attention_dp_rank")),
-        valid_tickets[0],
+        None,
     )
+    if chosen is None and attention_dp_size == 1:
+        chosen = next(
+            (t for t in valid_tickets if int(t.attention_dp_rank) == 0),
+            None,
+        )
+    if chosen is None:
+        return {}
     try:
         template = build_generation_first_handoff(chosen, 0, max_handoff_bytes=max_handoff_bytes)
     except EngineValidationError:

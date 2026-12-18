@@ -47,6 +47,8 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
     [
         (False, "kv_connector_config", False),
         (True, "kv_connector_config", False),
+        (False, "enable_kv_cache_events", False),
+        (False, "enable_kv_cache_events", True),
         (True, "enable_kv_cache_events", False),
         (True, "enable_kv_cache_events", True),
     ],
@@ -89,11 +91,11 @@ def test_remote_frontend_rejects_local_kv_config_before_launch(
     launch.assert_not_called()
 
 
-def test_remote_http_frontend_allows_kv_events_and_disagg_cli_options(
+def test_remote_http_frontend_allows_disagg_cli_options(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """Allow HTTP remote disagg CLI options (--server_role, auth key, cluster, kv events)."""
+    """Allow HTTP remote disagg CLI options (--server_role, auth key, cluster) and gate gen role."""
     from tensorrt_llm.llmapi.disagg_utils import ServerRole
 
     captured: dict[str, object] = {}
@@ -105,19 +107,6 @@ def test_remote_http_frontend_allows_kv_events_and_disagg_cli_options(
     monkeypatch.setattr(serve_mod, "launch_server", _fake_launch)
     monkeypatch.setattr(serve_mod, "get_is_diffusion_only_model", lambda _model: False)
     runner = CliRunner()
-
-    # HTTP remote frontend allows enable_kv_cache_events (gated by remote Capabilities.kv.events).
-    kv_cfg = tmp_path / "kv_events.yaml"
-    kv_cfg.write_text(
-        "kv_cache_config:\n  kv_events_config:\n    enable_kv_cache_events: true\n",
-        encoding="utf-8",
-    )
-    res_kv = runner.invoke(
-        serve_mod.serve,
-        [str(tmp_path), "--config", str(kv_cfg)],
-        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
-    )
-    assert res_kv.exit_code == 0, res_kv.exception or res_kv.output
 
     # --server_role CONTEXT + --disagg_cluster_uri + internal_request_auth_key succeeds.
     auth_cfg = tmp_path / "auth.yaml"
@@ -158,6 +147,41 @@ def test_remote_http_frontend_allows_kv_events_and_disagg_cli_options(
     )
     assert res_gen_no_key.exit_code == 2
     assert "internal_request_auth_key" in res_gen_no_key.output
+    assert "--server_role" in res_gen_no_key.output
+
+    # Environment or YAML env_overrides generation role without key fails fast too;
+    # YAML env_overrides TRTLLM_DISAGG_BENCHMARK_GEN_ONLY=1 exempts it.
+    res_env_gen = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051", "TRTLLM_DISAGG_ROLE": "gen0"},
+    )
+    assert res_env_gen.exit_code == 2
+    assert "internal_request_auth_key" in res_env_gen.output
+    assert "TRTLLM_DISAGG_ROLE" in res_env_gen.output
+
+    ov_gen_cfg = tmp_path / "ov_gen.yaml"
+    ov_gen_cfg.write_text("env_overrides:\n  TRTLLM_DISAGG_ROLE: generation\n", encoding="utf-8")
+    res_ov_gen = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(ov_gen_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_ov_gen.exit_code == 2
+    assert "env_overrides.TRTLLM_DISAGG_ROLE" in res_ov_gen.output
+
+    ov_bench_cfg = tmp_path / "ov_bench.yaml"
+    ov_bench_cfg.write_text(
+        "env_overrides:\n  TRTLLM_DISAGG_ROLE: generation\n"
+        "  TRTLLM_DISAGG_BENCHMARK_GEN_ONLY: '1'\n",
+        encoding="utf-8",
+    )
+    res_ov_bench = runner.invoke(
+        serve_mod.serve,
+        [str(tmp_path), "--config", str(ov_bench_cfg)],
+        env={"TLLM_ENGINE_ENDPOINT": "127.0.0.1:50051"},
+    )
+    assert res_ov_bench.exit_code == 0, res_ov_bench.exception or res_ov_bench.output
 
     # --disagg_cluster_uri without --server_role fails fast.
     res_no_role = runner.invoke(
@@ -2526,14 +2550,19 @@ def test_remote_engine_rejects_disagg_cluster_config(
 
 
 @pytest.mark.parametrize(
-    "mm_encoder_only,post_processor_hook,option",
-    [(True, None, "mm_encoder_only=True"), (False, "my.mod:hook", "post_processor_hook")],
+    "mm_encoder_only,post_processor_hook,gen_prompt_tail_tokens,option",
+    [
+        (True, None, None, "mm_encoder_only=True"),
+        (False, "my.mod:hook", None, "post_processor_hook"),
+        (False, None, 4, "gen_prompt_tail_tokens"),
+    ],
 )
 def test_llm_rejects_remote_options_before_downloads_or_proxy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     mm_encoder_only: bool,
     post_processor_hook: str | None,
+    gen_prompt_tail_tokens: int | None,
     option: str,
 ) -> None:
     """Reject local-only options before fetching a tokenizer or opening a gRPC channel."""
@@ -2553,4 +2582,5 @@ def test_llm_rejects_remote_options_before_downloads_or_proxy(
             tokenizer="org/remote-tokenizer",
             mm_encoder_only=mm_encoder_only,
             post_processor_hook=post_processor_hook,
+            gen_prompt_tail_tokens=gen_prompt_tail_tokens,
         )

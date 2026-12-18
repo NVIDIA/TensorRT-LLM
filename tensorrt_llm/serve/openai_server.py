@@ -2367,7 +2367,8 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def data_transceiver_state(self) -> JSONResponse:
         """Return the serialized DataTransceiverState as base64-encoded JSON."""
-        state = self.generator.get_data_transceiver_state()
+        state = await asyncio.to_thread(
+            self.generator.get_data_transceiver_state)
         if not state:
             return JSONResponse(
                 status_code=404,
