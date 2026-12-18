@@ -387,6 +387,7 @@ def test_sleep_preserves_nixl_progress(
     assert worker._config.enable_kv_sleep is kv_enabled
     worker._new_agent()
     assert agent.call_args.kwargs["num_threads"] == expected_threads
+    assert agent.call_args.kwargs.get("enable_kv_sleep", False) is kv_enabled
 
 
 @pytest.mark.parametrize("budget,expires", [(0.15, True), (120.0, False)])

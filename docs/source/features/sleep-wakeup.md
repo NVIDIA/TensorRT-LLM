@@ -316,8 +316,11 @@ retires a writer. Silence leaves the pools mapped. At 4,096 unresolved request
 and rank pairs, new receives pause until evidence frees capacity. If a writer
 permanently loses its endpoint, stop the old writers before restarting decode.
 
-Shared progress reduces the number of connections
-opened on a descriptor change and can reduce split-transfer throughput.
+Shared progress can reduce split-transfer throughput. On a worker with
+`enable_kv_sleep=True`, NIXL uses at least two shared UCX workers. Peers connect
+to worker 0 and outgoing writes use worker 1, even when more workers are
+configured. This keeps reverse writes off connections a peer closed when it
+refreshed the remapped pools' access keys.
 With UCX over TCP, connections can stay open until the agent exits. Monitor
 open file descriptors on both context and decode workers. Before releasing
 KV memory, each rank checks `/proc/self/fd` against its soft `RLIMIT_NOFILE`.

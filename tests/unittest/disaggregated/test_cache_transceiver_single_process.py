@@ -2157,9 +2157,11 @@ def test_cache_transceiver_deferred_gen_receive(monkeypatch) -> None:
 @pytest.mark.timeout(90)
 def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPatch) -> None:
     """Transfer in both directions through a resumed agent and replay a graph over its KV VA."""
+    from tensorrt_llm._torch.disaggregation.native import transfer
     from tensorrt_llm._torch.virtual_memory import RestoreMode
 
     monkeypatch.setenv("TRTLLM_NIXL_NUM_THREADS", "0")
+    monkeypatch.setattr(transfer, "KV_TRANSFER_NUM_THREADS", 2)
     managers = [
         _create_managers_for_instance(1, 1, False, False, True, num_layers=1)[0] for _ in range(2)
     ]
@@ -2168,6 +2170,8 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
     )
     config._rank_info_auth_key = os.urandom(32)
     with ExitStack() as cleanup:
+        for manager in managers:
+            cleanup.callback(manager.shutdown)
         peers = []
         for manager in managers:
             (peer,) = create_instance_transceivers(
@@ -2190,7 +2194,9 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
         with torch.cuda.graph(graph):
             result.copy_(scalar)
 
-        for iteration, (source, target) in enumerate(((0, 1), (0, 1), (0, 1), (1, 0))):
+        # Alternate directions after wake so both sender threads write back to the resident peer.
+        for iteration, source in enumerate((0, 0, 0, 1, 0, 1)):
+            target = 1 - source
             ctx, gen = peers[source], peers[target]
             ctx_manager, gen_manager = managers[source], managers[target]
             if iteration == 1:
@@ -2244,8 +2250,10 @@ def test_kv_transfer_after_sleep_with_resident_peer(monkeypatch: pytest.MonkeyPa
                 torch.cuda.synchronize()
                 gen.request_and_receive_async(gen_req)
                 ctx.respond_and_send_async(ctx_req)
-                ctx.check_context_transfer_status(None, mark_complete=True)
-                gen.check_gen_transfer_status(None)
+                sent = ctx.check_context_transfer_status(None, mark_complete=True)
+                received = gen.check_gen_transfer_status(None)
+                assert sent.completed_request_ids == [unique_id], sent
+                assert received.completed_request_ids == [unique_id], received
                 torch.testing.assert_close(
                     _get_block_data_for_layer(gen_manager, 2, 0, True),
                     _get_block_data_for_layer(ctx_manager, 1, 0, True),

@@ -7363,6 +7363,7 @@ def _create_nixl_agent(
     num_workers: Optional[int] = None,
     enable_numa_affinity: bool = False,
     num_threads: int | None = None,
+    enable_kv_sleep: bool = False,
 ) -> NixlTransferAgent:
     backend = _nixl_backend()
     if num_threads is None:
@@ -7383,6 +7384,8 @@ def _create_nixl_agent(
         # dedicated workers so NIXL UCX's nixlUcxEngine builds the requested shared worker count.
         resolved_num_workers = num_threads + num_workers
     kwargs = {}
+    if enable_kv_sleep:
+        kwargs["enable_kv_sleep"] = True
     if "TRTLLM_NIXL_SPLIT_BATCH_SIZE" in os.environ:
         kwargs["split_batch_size"] = int(os.environ["TRTLLM_NIXL_SPLIT_BATCH_SIZE"])
     return NixlTransferAgent(
@@ -7821,6 +7824,7 @@ class TransferWorker:
             num_workers=self._config.agent_num_workers,
             enable_numa_affinity=effective_enable_numa,
             num_threads=self._config.agent_num_threads,
+            enable_kv_sleep=self._config.enable_kv_sleep,
         )
 
     def _setup_transfer_engine(self):
