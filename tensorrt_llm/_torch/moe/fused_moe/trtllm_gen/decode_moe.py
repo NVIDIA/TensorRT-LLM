@@ -387,13 +387,11 @@ def n_max_for(num_rows: int) -> int:
     """MMA N = rows per segment. Each ring stage reserves N x 128 B of activation room, so a smaller N leaves more
     stages for the weight stream; an expert with more rows than N splits into segments whose weights are read again,
     mostly from L2."""
-    from tensorrt_llm._torch.kernels.blackwell.moe_nvfp4_engine import N_MAX
-
-    if num_rows <= N_MAX[0]:  # every expert's rows fit one segment
-        return N_MAX[0]
-    if num_rows < N64_MIN_ROWS:
-        return N_MAX[1]
-    return N_MAX[2]
+    # Admission and launch share the tuned policy, independent of the set of
+    # widths that the engine can compile for other callers.
+    if num_rows <= 16:
+        return 16
+    return 32 if num_rows < N64_MIN_ROWS else 64
 
 
 def tile_k_for(n_max: int, hidden: int, inter: int) -> int:

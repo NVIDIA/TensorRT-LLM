@@ -911,6 +911,7 @@ def test_sm103_lowm_moe_fc1_fc2_frontiers_and_cuda_graph(num_tokens, monkeypatch
         assert stock_opts.sm103_lowm_moe_rows == 0
         assert not stock_opts.sm103_lowm_route_quant
         assert not stock_opts.sm103_fast_shared_fc1
+        assert not stock_opts.sm103_fast_shared_fc2
 
         # Without sm103_lowm_moe_rows, cute_fc2_rows=16 stays strictly on stock CuTe FC2.
         stock_cute_runner = FP4BlockScaleMoERunner(

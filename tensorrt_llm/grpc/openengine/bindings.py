@@ -8,9 +8,7 @@ import re
 import warnings
 from importlib.resources import files
 
-_MANIFEST = json.loads(
-    files(__package__).joinpath("proto", "manifest.json").read_text(encoding="utf-8")
-)
+_MANIFEST = json.loads((files(__package__) / "proto" / "manifest.json").read_text(encoding="utf-8"))
 _PROTOBUF_GENCODE = str(_MANIFEST["generator"]["protobuf_gencode"])
 _PROTOBUF_RUNTIME_MAJOR = int(str(_MANIFEST["runtime_floors"]["protobuf"]).split(".", 1)[0])
 

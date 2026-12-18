@@ -800,6 +800,29 @@ def _make_cohort_rule(
     return CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path)
 
 
+@pytest.mark.parametrize("indirect", [False, True], ids=["direct", "indirect"])
+def test_moe_shared_helper_selection(tmp_path: Path, indirect: bool) -> None:
+    moe = "unittest/_torch/moe"
+    root = tmp_path / "tests" / moe
+    helper = "megamoe_ugpu_test_utils.py"
+    import_helper = "from _torch.moe.megamoe_ugpu_test_utils import VALUE\n"
+    consumers = {f"{moe}/features/test_feature.py", f"{moe}/impls/test_impl.py"}
+    for consumer in consumers:
+        path = tmp_path / "tests" / consumer
+        path.parent.mkdir(parents=True)
+        path.write_text(import_helper, encoding="utf-8")
+    (root / helper).write_text("VALUE = 1\n", encoding="utf-8")
+    if indirect:
+        (root / "bridge.py").write_text(import_helper, encoding="utf-8")
+        (root / "test_gpu.py").write_text("from .bridge import VALUE\n", encoding="utf-8")
+
+    entries = {"l0_cpu": consumers, "l0_b200": {f"{moe}/test_gpu.py"}}
+    rule = _make_cohort_rule(tmp_path, entries)
+    result = rule.apply(PRInputs(changed_files=[f"tests/{moe}/{helper}"], diffs={}))
+    assert result is not None
+    assert _entries_by_stem(result) == (entries if indirect else {"l0_cpu": consumers})
+
+
 @pytest.mark.parametrize("register_shared_module", [True, False])
 def test_shared_test_module_selects_b200_tp1_importer(
     tmp_path: Path, register_shared_module: bool

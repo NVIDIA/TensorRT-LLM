@@ -46,7 +46,7 @@ from tensorrt_llm._torch.speculative.utils import get_draft_len_for_batch_size, 
 from tensorrt_llm._utils import global_mpi_rank
 from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import CpType, Mapping
+from tensorrt_llm.mapping import Mapping
 
 from .metadata import resolve_mamba_metadata_cls
 
@@ -543,7 +543,7 @@ class DecoderWarmup:
 
         if self.mapping.cp_size > 1:
             cp_type = self.mapping.cp_config.get("cp_type", None)
-            if cp_type != CpType.HELIX:
+            if not (self.mapping.has_cp_helix() or self.mapping.has_cp_ulysses()):
                 logger.info(
                     f"[ModelEngine::warmup] Skipping warmup for cp_type: {None if cp_type is None else cp_type.name}."
                 )
@@ -1668,7 +1668,7 @@ class DecoderWarmup:
                 (capture_tokens,) = self._config.prefill_cuda_graph_num_tokens
                 configs.append((capture_tokens, 0, True))
             with self._graphs.no_cuda_graph(), autotune_context, contextlib.ExitStack() as scopes:
-                if synchronize_trtllm_cache and enable_megamoe_autotune:
+                if synchronize_trtllm_cache:
                     from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
                         MEGAMOE_TUNING_OP_PREFIX,
                     )
@@ -1681,7 +1681,8 @@ class DecoderWarmup:
                     AutoTuner.get().post_tune_merge_tactics(
                         custom_op_prefix=MEGAMOE_TUNING_OP_PREFIX
                     )
-                    scopes.enter_context(tune_megamoe_adaptive_buckets())
+                    if enable_megamoe_autotune:
+                        scopes.enter_context(tune_megamoe_adaptive_buckets())
                 for num_tokens, batch_gen_requests, parent_moe_graph in configs:
                     warmup_request = self._dummy_requests.create_warmup_request(
                         resource_manager, num_tokens, batch_gen_requests
