@@ -266,7 +266,7 @@ def test_draft_tile8_boundaries() -> None:
     op = torch.ops.trtllm.dsv4_draft_moe_sm103
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        _, _, permutation = op(
+        output, _, permutation = op(
             args[2],
             args[3],
             args[4],
@@ -280,11 +280,22 @@ def test_draft_tile8_boundaries() -> None:
             4,
             None,
         )
-    for local in (True, False):
-        if not local:
-            ids.fill_(8)
-        graph.replay()
-        assert torch.equal(permutation, _stable_permutation(ids, 4, 4))
+    graph.replay()
+    assert torch.equal(permutation, _stable_permutation(ids, 4, 4))
+    runner = MxE4m3MxE2m1BlockScaleMoERunner(
+        128, 3, None, None, 640, 5120, 576, 4, 4, None, 0, 0, do_finalize=False
+    )
+    reference = runner.forward(args)
+    assert isinstance(reference, list)
+    live = permutation >= 0
+    assert torch.equal(live, reference[2] >= 0)
+    torch.testing.assert_close(
+        output[permutation[live].long()], reference[0][reference[2][live].long()]
+    )
+
+    ids.fill_(8)
+    graph.replay()
+    assert torch.equal(permutation, _stable_permutation(ids, 4, 4))
 
 
 @torch.inference_mode()

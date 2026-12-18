@@ -793,7 +793,7 @@ __global__ void __launch_bounds__(kThreads, MinBlocks) draftFc1(CUtensorMap cons
             {
                 sAmaxJ[wq] = wAmax;
             }
-            asm volatile("bar.sync 1, 128;" ::: "memory");
+            asm volatile("barrier.cta.sync 1, 128;" ::: "memory");
             float const bAmax = fmaxf(sAmaxJ[wq], sAmaxJ[wq ^ 1]);
             uint8_t const sfb = amaxToUe8m0(bAmax);
             float const invSf = ue8m0InvF32(sfb);
