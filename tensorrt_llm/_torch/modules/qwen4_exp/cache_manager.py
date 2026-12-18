@@ -507,9 +507,7 @@ class Qwen4ExpHybridCacheManager(
                 position_local_idx: [BufferConfig(role=self._side_planes_role, size=packed_size)]
             }
         result = {
-            self.layer_offsets[layer_id]: [
-                BufferConfig(role=self._index_key_role, size=index_size)
-            ]
+            self.layer_offsets[layer_id]: [BufferConfig(role=self._index_key_role, size=index_size)]
             for layer_id in local_sparse_layers
         }
         result[position_local_idx].append(BufferConfig(role=QSA_INDEX_POSITION, size=position_size))
