@@ -3171,16 +3171,17 @@ def test_proxy_shutdown_abort_transport_error_completes_teardown_and_raises(monk
 
 
 def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_teardown(monkeypatch):
-    """Persistent HWM on RemoteMpiCommSessionClient exhausts retry, cleans up locally, and raises TimeoutError."""
+    """Persistent HWM on RemoteMpiCommSessionClient keeps quit pending until writable on retry."""
     import zmq
 
     from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
     from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
 
     attempts = 0
-    closed = False
+    writable = False
+    events: list[str] = []
 
-    class _AlwaysFullQueue:
+    class _FlakyRemoteQueue:
         def put_interruptible(self, payload, should_stop):
             del should_stop
             self.put_noblock(payload)
@@ -3190,7 +3191,9 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
             nonlocal attempts
             if payload is None:
                 attempts += 1
-                raise zmq.Again("HWM full")
+                if not writable:
+                    raise zmq.Again("HWM full")
+                events.append("quit_delivered")
 
         def transfer_thread_ownership(self):
             pass
@@ -3199,8 +3202,7 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
             pass
 
         def close(self):
-            nonlocal closed
-            closed = True
+            events.append("request_queue_closed")
 
     remote_session = object.__new__(RemoteMpiCommSessionClient)
     remote_session.shutdown = lambda wait=True: None  # type: ignore[method-assign]
@@ -3214,9 +3216,10 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
     proxy.mpi_futures = []
     proxy.mpi_session = remote_session
     proxy._owns_mpi_session = True
-    proxy.request_queue = _AlwaysFullQueue()
+    proxy.request_queue = _FlakyRemoteQueue()
     proxy._request_sender = None
     proxy.result_queue = None
+    proxy.worker_init_status_queue = SimpleNamespace(close=lambda: events.append("aux_closed"))
     proxy.worker_stats_queue = None
     proxy.kv_cache_events_queue = None
     proxy.dispatch_result_thread = None
@@ -3230,9 +3233,98 @@ def test_proxy_shutdown_remote_mpi_sentinel_exhaustion_raises_timeout_after_tear
     with pytest.raises(TimeoutError, match="Remote MPI shutdown sentinel"):
         proxy.shutdown()
     assert attempts >= 2
-    assert closed is True
+    # Independent cleanup ran on the first call, while request_queue stayed open
+    # and quit remained pending for retry.
+    assert "aux_closed" in events
+    assert "request_queue_closed" not in events
+    assert proxy._shutdown_sentinel_pending is True
+    assert proxy._request_queue_closed is False
     assert proxy.workers_started is False
     assert proxy._shutdown_complete is False
+
+    # Once transport becomes writable, retry delivers quit strictly before closing request_queue.
+    writable = True
+    proxy.shutdown()
+    assert events.index("quit_delivered") < events.index("request_queue_closed")
+    assert proxy._shutdown_sentinel_pending is False
+    assert proxy._request_queue_closed is True
+    assert proxy._shutdown_complete is True
+
+
+def test_proxy_shutdown_remote_mpi_sentinel_retry_transport_error_raises(monkeypatch):
+    """Non-transient transport failure during remote sentinel retry is surfaced, not swallowed."""
+    import zmq
+
+    from tensorrt_llm.executor.mpi_session import RemoteMpiCommSessionClient
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
+
+    mode = "hwm"
+    events: list[str] = []
+
+    class _RemoteQueue:
+        def put_interruptible(self, payload, should_stop):
+            del should_stop
+            self.put_noblock(payload)
+
+        def put_noblock(self, payload, retry=0):
+            del retry
+            if payload is None:
+                if mode == "hwm":
+                    raise zmq.Again("HWM full")
+                raise zmq.ZMQError(zmq.ENOTSOCK, "transport broken on retry")
+
+        def transfer_thread_ownership(self):
+            pass
+
+        def abandon_on_del(self):
+            pass
+
+        def close(self):
+            events.append("request_queue_closed")
+
+    remote_session = object.__new__(RemoteMpiCommSessionClient)
+    remote_session.shutdown = lambda wait=True: None  # type: ignore[method-assign]
+
+    proxy = _bare_proxy()
+    proxy.workers_started = True
+    proxy._engine_dead = False
+    proxy._serve_engine_wire_mode = "off"
+    proxy._results = {}
+    proxy._worker_process_monitor = SimpleNamespace(close=lambda: None)
+    proxy.mpi_futures = []
+    proxy.mpi_session = remote_session
+    proxy._owns_mpi_session = True
+    proxy.request_queue = _RemoteQueue()
+    proxy._request_sender = None
+    proxy.result_queue = None
+    proxy.worker_stats_queue = None
+    proxy.kv_cache_events_queue = None
+    proxy.dispatch_result_thread = None
+    proxy.dispatch_stats_thread = None
+    proxy.dispatch_kv_cache_events_thread = None
+    proxy._frontend_postproc_pool = None
+    proxy._REQUEST_SHUTDOWN_TIMEOUT_S = 0.05
+    proxy._REMOTE_SENTINEL_RETRY_TIMEOUT_S = 0.08
+    monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 0.01)
+
+    with pytest.raises(TimeoutError, match="Remote MPI shutdown sentinel"):
+        proxy.shutdown()
+    assert proxy._shutdown_sentinel_pending is True
+    assert proxy._request_queue_closed is False
+    assert proxy._shutdown_complete is False
+
+    # Retry encounters a non-transient transport failure: close the request lane
+    # and surface the transport error instead of returning silently.
+    mode = "broken"
+    with pytest.raises(zmq.ZMQError, match="transport broken on retry"):
+        proxy.shutdown()
+    assert events == ["request_queue_closed"]
+    assert proxy._shutdown_sentinel_pending is False
+    assert proxy._request_queue_closed is True
+    assert proxy._shutdown_complete is True
+    # Subsequent shutdown is an idempotent no-op.
+    proxy.shutdown()
+    assert events == ["request_queue_closed"]
 
 
 @pytest.mark.parametrize("failing_attr", ["worker_init_status_queue", "_resource_governor_queue"])
@@ -3295,3 +3387,180 @@ def test_proxy_shutdown_retries_failed_aux_ipc_queue_close(monkeypatch, failing_
         else "worker_init_status_queue"
     )
     assert calls[other_attr] == 1
+
+
+@pytest.mark.parametrize("engine_dead", [False, True])
+def test_proxy_shutdown_retries_failed_owned_mpi_session_close(monkeypatch, engine_dead: bool):
+    """Owned MPI session close failure stays retriable without re-waiting workers or re-closing transports."""
+    import concurrent.futures
+
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
+
+    session_calls = {"shutdown": 0, "abandon": 0}
+    queue_closes = 0
+    worker_result_calls = 0
+
+    class _TrackedFuture(concurrent.futures.Future):
+        def result(self, timeout=None):
+            nonlocal worker_result_calls
+            worker_result_calls += 1
+            return super().result(timeout=timeout)
+
+    worker_future = _TrackedFuture()
+    worker_future.set_result(None)
+
+    class _FlakySession:
+        def shutdown(self):
+            session_calls["shutdown"] += 1
+            if session_calls["shutdown"] == 1:
+                raise RuntimeError("owned mpi shutdown failed")
+
+        def abandon(self):
+            session_calls["abandon"] += 1
+            if session_calls["abandon"] == 1:
+                raise RuntimeError("owned mpi abandon failed")
+
+    def close_queue():
+        nonlocal queue_closes
+        queue_closes += 1
+
+    proxy = _bare_proxy()
+    proxy.workers_started = True
+    proxy._engine_dead = engine_dead
+    proxy._serve_engine_wire_mode = "off"
+    proxy._results = {}
+    proxy._worker_process_monitor = SimpleNamespace(close=lambda: None)
+    proxy.mpi_futures = [worker_future]
+    proxy.mpi_session = _FlakySession()
+    proxy._owns_mpi_session = True
+    proxy.request_queue = SimpleNamespace(
+        put_noblock=lambda *_a, **_kw: None,
+        transfer_thread_ownership=lambda: None,
+        abandon_on_del=lambda: None,
+        close=close_queue,
+    )
+    proxy._request_sender = None
+    proxy.result_queue = None
+    proxy.worker_stats_queue = None
+    proxy.kv_cache_events_queue = None
+    proxy.dispatch_result_thread = None
+    proxy.dispatch_stats_thread = None
+    proxy.dispatch_kv_cache_events_thread = None
+    proxy._frontend_postproc_pool = None
+    proxy._REQUEST_SHUTDOWN_TIMEOUT_S = 0.05
+    monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 0.01)
+
+    expected_method = "abandon" if engine_dead else "shutdown"
+    with pytest.raises(RuntimeError, match=f"owned mpi {expected_method} failed"):
+        proxy.shutdown()
+    assert proxy.workers_started is False
+    assert proxy._shutdown_complete is False
+    assert proxy._mpi_session_closed is False
+    assert queue_closes == 1
+    assert session_calls[expected_method] == 1
+
+    # Retry closes only the failed owned session; local queue and worker waits are not repeated.
+    result_calls_after_first = worker_result_calls
+    proxy.shutdown()
+    assert proxy._shutdown_complete is True
+    assert proxy._mpi_session_closed is True
+    assert queue_closes == 1
+    assert worker_result_calls == result_calls_after_first
+    assert session_calls[expected_method] == 2
+
+
+@pytest.mark.parametrize("failing_service", ["pool", "admin", "control"])
+def test_attached_frontend_shutdown_continues_cleanup_when_service_close_fails(
+    monkeypatch, failing_service: str
+):
+    """Attached frontend still notifies pending results and closes remaining services/lanes if one service fails."""
+    from tensorrt_llm.llmapi.engine_client import proxy as proxy_module
+    from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorFrontendProxy
+
+    events: list[str] = []
+    calls = {"pool": 0, "admin": 0, "control": 0, "request_queue": 0, "rpc": 0, "monitor": 0}
+
+    class _Pool:
+        def shutdown(self, timeout, error):
+            del timeout, error
+            calls["pool"] += 1
+            events.append("pool")
+            if failing_service == "pool" and calls["pool"] == 1:
+                raise RuntimeError("pool close failed")
+
+        def fail(self, result, error, retire):
+            del result, error, retire
+
+    class _Client:
+        def __init__(self, name: str):
+            self.name = name
+
+        def close(self):
+            calls[self.name] += 1
+            events.append(self.name)
+            if failing_service == self.name and calls[self.name] == 1:
+                raise RuntimeError(f"{self.name} close failed")
+
+    pending_errors: list[object] = []
+    frontend = GenerationExecutorFrontendProxy.__new__(GenerationExecutorFrontendProxy)
+    frontend._init_lifecycle()
+    frontend._engine_dead = False
+    frontend._fatal_error = None
+    frontend._serve_engine_wire_mode = "off"
+    frontend._results = {
+        1: SimpleNamespace(
+            request_id=1,
+            abort=lambda: None,
+            queue=SimpleNamespace(put=lambda err: pending_errors.append(err)),
+        )
+    }
+    frontend._frontend_postproc_pool = _Pool()
+    frontend._proto_admin_client = _Client("admin")
+    frontend._proto_control_client = _Client("control")
+    frontend._request_sender = None
+    frontend.request_queue = SimpleNamespace(
+        put_noblock=lambda *_a, **_kw: None,
+        transfer_thread_ownership=lambda: None,
+        abandon_on_del=lambda: None,
+        close=lambda: (
+            calls.__setitem__("request_queue", calls["request_queue"] + 1),
+            events.append("request_queue"),
+        ),
+    )
+    frontend.rpc_client = SimpleNamespace(
+        _closed=True,
+        close=lambda: (calls.__setitem__("rpc", calls["rpc"] + 1), events.append("rpc")),
+    )
+    frontend._worker_process_monitor = SimpleNamespace(
+        close=lambda: (
+            calls.__setitem__("monitor", calls["monitor"] + 1),
+            events.append("monitor"),
+        ),
+    )
+    frontend._error_queue = None
+    frontend._REQUEST_SHUTDOWN_TIMEOUT_S = 0.05
+    monkeypatch.setattr(proxy_module, "_UNWIND_SLACK_S", 0.01)
+
+    with pytest.raises(RuntimeError, match=f"{failing_service} close failed"):
+        frontend.shutdown()
+    assert frontend._shutdown_complete is False
+    # All remaining services, pending-result notifications, request lane, RPC, and monitor ran.
+    assert len(pending_errors) == 1
+    assert calls["pool"] == 1
+    assert calls["admin"] == 1
+    assert calls["control"] == 1
+    assert calls["request_queue"] == 1
+    assert calls["rpc"] == 1
+    assert calls["monitor"] == 1
+
+    # Retry closes only the failed service without re-closing healthy ones or re-notifying results.
+    frontend.shutdown()
+    assert frontend._shutdown_complete is True
+    assert len(pending_errors) == 1
+    assert calls[failing_service] == 2
+    for svc in ("pool", "admin", "control"):
+        if svc != failing_service:
+            assert calls[svc] == 1
+    assert calls["request_queue"] == 1
+    assert calls["monitor"] == 1
+    assert calls["rpc"] == 1

@@ -605,6 +605,7 @@ class GenerationExecutorProxy(GenerationExecutor):
     _request_queue_closed: bool = False
     _worker_init_status_queue_closed: bool = False
     _resource_governor_queue_closed: bool = False
+    _mpi_session_closed: bool = False
     _shutdown_sentinel_pending: bool = False
     _shutdown_sentinel_warned: bool = False
     _profile_control_cancelled: bool = False
@@ -633,6 +634,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         self._request_queue_closed = False
         self._worker_init_status_queue_closed = False
         self._resource_governor_queue_closed = False
+        self._mpi_session_closed = False
         self._shutdown_sentinel_pending = False
         self._shutdown_sentinel_warned = False
         self._profile_control_lock = threading.Lock()
@@ -985,22 +987,37 @@ class GenerationExecutorProxy(GenerationExecutor):
     def _close_frontend_services(self,
                                  error: Optional[EngineDeadError] = None
                                  ) -> None:
+        first_err: Optional[BaseException] = None
         pool = self._frontend_postproc_pool
         if pool is not None:
             if error is None:
                 error = EngineDeadError(RuntimeError("Frontend shut down"))
-            pool.shutdown(timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
-                          error=error)
-            # Requests with no responses yet never reached the pool.
-            for result in list(getattr(self, "_results", {}).values()):
-                pool.fail(result, error, self._retire_postprocessed_result)
-            self._frontend_postproc_pool = None
+            try:
+                pool.shutdown(
+                    timeout=self._FRONTEND_POSTPROC_SHUTDOWN_TIMEOUT_S,
+                    error=error)
+                # Requests with no responses yet never reached the pool.
+                for result in list(getattr(self, "_results", {}).values()):
+                    pool.fail(result, error, self._retire_postprocessed_result)
+                self._frontend_postproc_pool = None
+            except Exception as exc:
+                first_err = exc
         if self._proto_admin_client is not None:
-            self._proto_admin_client.close()
-            self._proto_admin_client = None
+            try:
+                self._proto_admin_client.close()
+                self._proto_admin_client = None
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
         if self._proto_control_client is not None:
-            self._proto_control_client.close()
-            self._proto_control_client = None
+            try:
+                self._proto_control_client.close()
+                self._proto_control_client = None
+            except Exception as exc:
+                if first_err is None:
+                    first_err = exc
+        if first_err is not None:
+            raise first_err
 
     def _retire_postprocessed_result(self, client_id: int,
                                      result: GenerationResult) -> None:
@@ -2667,8 +2684,61 @@ class GenerationExecutorProxy(GenerationExecutor):
             lock.release()
         return True
 
+    def _remote_sentinel_retry_required(self) -> bool:
+        """Whether a remote MPI session still requires quit delivery before lane close."""
+        return bool(self._shutdown_sentinel_pending
+                    and not self._engine_unreachable()
+                    and not getattr(self, "mpi_futures", None)
+                    and isinstance(getattr(self, "mpi_session", None),
+                                   RemoteMpiCommSessionClient))
+
+    def _retry_remote_shutdown_sentinel(self) -> Optional[TimeoutError]:
+        """Retry delivering the remote MPI quit sentinel within the bounded budget."""
+        retry_deadline = (time.monotonic() +
+                          self._REMOTE_SENTINEL_RETRY_TIMEOUT_S)
+        while self._shutdown_sentinel_pending and not self._engine_unreachable(
+        ):
+            self._try_deliver_pending_shutdown_sentinel()
+            if not self._shutdown_sentinel_pending:
+                return None
+            remaining = retry_deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        if self._remote_sentinel_retry_required():
+            msg = ("Remote MPI shutdown sentinel could not be delivered "
+                   f"within {self._REMOTE_SENTINEL_RETRY_TIMEOUT_S}s; "
+                   "remote worker may still be running")
+            logger.error(msg)
+            return TimeoutError(msg)
+        return None
+
+    def _close_owned_mpi_session(self, *, dispatcher_still_alive: bool) -> bool:
+        """Close an owned MPI session once, leaving failures retriable."""
+        if getattr(self, "_mpi_session_closed", False):
+            return True
+        session = getattr(self, "mpi_session", None)
+        if not getattr(self, "_owns_mpi_session", False) or session is None:
+            self._mpi_session_closed = True
+            return True
+        if getattr(self, "_engine_dead", False):
+            # Anything joining a dead worker world blocks forever.
+            session.abandon()
+        else:
+            session.shutdown()
+            if (not dispatcher_still_alive
+                    and getattr(self, "_num_frontends", 1) <= 1
+                    and not isinstance(session, RemoteMpiCommSessionClient)):
+                self._sweep_worker_response_shm()
+        self._mpi_session_closed = True
+        return True
+
     def _close_request_lane(self) -> bool:
         """Close request admission and ``request_queue`` once no writer is alive."""
+        if self._remote_sentinel_retry_required():
+            # Keep the request lane open and quit pending until delivery
+            # succeeds or worker death is confirmed.
+            return False
         if (self._request_transport_closed
                 and not self._request_sender_still_alive()):
             # Direct sentinel delivery was already attempted after writers
@@ -2892,10 +2962,13 @@ class GenerationExecutorProxy(GenerationExecutor):
             if self._shutdown_complete:
                 return
             cleanup_err: Optional[BaseException] = None
+            if self._remote_sentinel_retry_required():
+                cleanup_err = self._retry_remote_shutdown_sentinel()
             try:
                 self._close_frontend_services()
             except Exception as exc:
-                cleanup_err = exc
+                if cleanup_err is None:
+                    cleanup_err = exc
             request_closed = False
             try:
                 request_closed = self._close_request_lane()
@@ -2926,11 +2999,24 @@ class GenerationExecutorProxy(GenerationExecutor):
                 cleanup_err = aux_err
             self._cleanup_multi_frontend_ipc_dir()
             self._reset_proxy_wire_state()
+            session_closed = False
+            try:
+                session_closed = self._close_owned_mpi_session(
+                    dispatcher_still_alive=not result_closed)
+            except Exception as exc:
+                if cleanup_err is None:
+                    cleanup_err = exc
             if (request_closed and profile_closed and rpc_closed
-                    and result_closed and cleanup_err is None):
+                    and result_closed and session_closed
+                    and not self._shutdown_sentinel_pending
+                    and cleanup_err is None):
                 self._shutdown_complete = True
             if cleanup_err is not None:
                 raise cleanup_err
+            sentinel_err = getattr(self, "_shutdown_sentinel_error", None)
+            if sentinel_err is not None:
+                self._shutdown_sentinel_error = None
+                raise sentinel_err
             return
 
         if not self.doing_shutdown:
@@ -2944,26 +3030,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             if any(not f.done() for f in self.mpi_futures):
                 self._try_deliver_pending_shutdown_sentinel()
         elif self._shutdown_sentinel_pending and not self._engine_unreachable():
-            retry_deadline = (time.monotonic() +
-                              self._REMOTE_SENTINEL_RETRY_TIMEOUT_S)
-            while (self._shutdown_sentinel_pending
-                   and not self._engine_unreachable()):
-                self._try_deliver_pending_shutdown_sentinel()
-                if not self._shutdown_sentinel_pending:
-                    break
-                remaining = retry_deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                time.sleep(min(0.05, remaining))
-            if (self._shutdown_sentinel_pending
-                    and not self._engine_unreachable()
-                    and isinstance(getattr(self, "mpi_session", None),
-                                   RemoteMpiCommSessionClient)):
-                msg = ("Remote MPI shutdown sentinel could not be delivered "
-                       f"within {self._REMOTE_SENTINEL_RETRY_TIMEOUT_S}s; "
-                       "remote worker may still be running")
-                logger.error(msg)
-                remote_sentinel_err = TimeoutError(msg)
+            remote_sentinel_err = self._retry_remote_shutdown_sentinel()
 
         logger_debug('Proxy.shutdown...\n', "yellow")
 
@@ -3083,21 +3150,17 @@ class GenerationExecutorProxy(GenerationExecutor):
             self._sweep_worker_response_shm()
 
         self.workers_started = False
+        session_closed = False
+        try:
+            session_closed = self._close_owned_mpi_session(
+                dispatcher_still_alive=dispatcher_still_alive)
+        except Exception as exc:
+            if cleanup_err is None:
+                cleanup_err = exc
         if (request_closed and profile_closed and rpc_closed and result_closed
+                and session_closed and not self._shutdown_sentinel_pending
                 and cleanup_err is None):
             self._shutdown_complete = True
-        if getattr(self, "_owns_mpi_session", False) and getattr(
-                self, "mpi_session", None) is not None:
-            if getattr(self, "_engine_dead", False):
-                # Anything joining a dead worker world blocks forever.
-                self.mpi_session.abandon()
-            else:
-                self.mpi_session.shutdown()
-                if (not dispatcher_still_alive
-                        and getattr(self, "_num_frontends", 1) <= 1
-                        and not isinstance(self.mpi_session,
-                                           RemoteMpiCommSessionClient)):
-                    self._sweep_worker_response_shm()
 
         # Process the errors in-case error during shutting down the threads
         try:
@@ -3901,7 +3964,11 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
             # Drain submitted postprocessing tasks, then fail requests whose
             # terminal reply did not arrive before the pool closed.
             error = EngineDeadError(RuntimeError("Attached frontend shut down"))
-            self._close_frontend_services(error)
+            try:
+                self._close_frontend_services(error)
+            except Exception as exc:
+                if close_err is None:
+                    close_err = exc
             if hasattr(self, "_thinking_lock"):
                 with self._thinking_lock:
                     pending = list(self._results.values())
@@ -3930,6 +3997,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         if self._worker_process_monitor is not None:
             try:
                 self._worker_process_monitor.close()
+                self._worker_process_monitor = None
             except Exception as exc:
                 if close_err is None:
                     close_err = exc

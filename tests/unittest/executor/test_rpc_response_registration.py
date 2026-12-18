@@ -493,16 +493,26 @@ def test_close_from_owned_callback_requires_external_confirmation(callback_owner
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("streaming", [False, True])
+@pytest.mark.parametrize("hold_loop_past_close", [False, True])
 async def test_external_loop_call_and_inline_close(
-    monkeypatch: pytest.MonkeyPatch, streaming: bool
+    monkeypatch: pytest.MonkeyPatch, streaming: bool, hold_loop_past_close: bool
 ) -> None:
+    from tensorrt_llm.executor.rpc import rpc_client as rpc_client_module
+
     rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
     caller_loop = asyncio.get_running_loop()
     errors: list[dict[str, object]] = []
     previous_handler = caller_loop.get_exception_handler()
     caller_loop.set_exception_handler(lambda loop, context: errors.append(context))
     sending, cleaned = threading.Event(), threading.Event()
+    loop_stalled, release_loop = threading.Event(), threading.Event()
     transport_loops: list[asyncio.AbstractEventLoop] = []
+    socket_close_threads: list[threading.Thread] = []
+    orig_socket_close = rpc_client._client_socket.close
+
+    def tracked_socket_close() -> None:
+        socket_close_threads.append(threading.current_thread())
+        orig_socket_close()
 
     async def blocked_send(request: RPCRequest) -> None:
         transport_loops.append(asyncio.get_running_loop())
@@ -513,6 +523,10 @@ async def test_external_loop_call_and_inline_close(
             cleaned.set()
 
     monkeypatch.setattr(rpc_client._client_socket, "put_async", blocked_send)
+    monkeypatch.setattr(rpc_client._client_socket, "close", tracked_socket_close)
+    if hold_loop_past_close:
+        monkeypatch.setattr(rpc_client, "_CLOSE_TIMEOUT_SECONDS", 0.05)
+        monkeypatch.setattr(rpc_client_module, "_CLOSE_CHECK_INTERVAL_SECONDS", 0.02)
     try:
         if streaming:
             stream = rpc_client.method().remote_streaming()
@@ -521,18 +535,139 @@ async def test_external_loop_call_and_inline_close(
             call_task = asyncio.create_task(rpc_client.method().remote_async())
         assert await asyncio.to_thread(sending.wait, 2)
         assert transport_loops == [rpc_client._loop]
-        rpc_client.close()
-        assert cleaned.is_set()
-        assert rpc_client._closed
-        assert rpc_client._loop.is_closed()
-        assert not rpc_client._loop_thread.is_alive()
-        with pytest.raises(RPCCancelled, match="RPC client closed"):
-            await asyncio.wait_for(call_task, timeout=2)
-        assert caller_loop.is_running()
-        assert not errors
+        if hold_loop_past_close:
+
+            def stall_owner_loop() -> None:
+                loop_stalled.set()
+                release_loop.wait(timeout=5.0)
+
+            rpc_client._loop.call_soon_threadsafe(stall_owner_loop)
+            assert await asyncio.to_thread(loop_stalled.wait, 2)
+            rpc_client.close()
+            # Loop is still stalled past close(); caller must exit before release.
+            assert not rpc_client._closed
+            assert not socket_close_threads
+            with pytest.raises(RPCCancelled, match="RPC client closed"):
+                await asyncio.wait_for(call_task, timeout=2)
+            assert caller_loop.is_running()
+            release_loop.set()
+            rpc_client.close()
+            assert cleaned.is_set()
+            assert rpc_client._closed
+            assert rpc_client._loop.is_closed()
+            assert not rpc_client._loop_thread.is_alive()
+            assert socket_close_threads == [rpc_client._loop_thread]
+            assert not errors
+        else:
+            rpc_client.close()
+            assert cleaned.is_set()
+            assert rpc_client._closed
+            assert rpc_client._loop.is_closed()
+            assert not rpc_client._loop_thread.is_alive()
+            with pytest.raises(RPCCancelled, match="RPC client closed"):
+                await asyncio.wait_for(call_task, timeout=2)
+            assert socket_close_threads == [rpc_client._loop_thread]
+            assert caller_loop.is_running()
+            assert not errors
     finally:
+        release_loop.set()
         rpc_client.close()
         caller_loop.set_exception_handler(previous_handler)
+
+
+@pytest.mark.asyncio
+async def test_streaming_send_timeout_bounds_stalled_loop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """remote_streaming(timeout=...) raises RPCTimeout and does not send after loop resumes."""
+    from tensorrt_llm.executor.rpc import rpc_client as rpc_client_module
+    from tensorrt_llm.executor.rpc.rpc_common import RPCTimeout
+
+    rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
+    loop_stalled, release_loop = threading.Event(), threading.Event()
+    sent_requests: list[RPCRequest] = []
+    monkeypatch.setattr(rpc_client_module, "_CLOSE_CHECK_INTERVAL_SECONDS", 0.02)
+
+    async def record_send(request: RPCRequest) -> None:
+        sent_requests.append(request)
+
+    monkeypatch.setattr(rpc_client._client_socket, "put_async", record_send)
+    try:
+
+        def stall_owner_loop() -> None:
+            loop_stalled.set()
+            release_loop.wait(timeout=5.0)
+
+        rpc_client._loop.call_soon_threadsafe(stall_owner_loop)
+        assert await asyncio.to_thread(loop_stalled.wait, 2)
+        stream = rpc_client.method().remote_streaming(timeout=0.05)
+        with pytest.raises(RPCTimeout, match="timed out"):
+            await asyncio.wait_for(stream.__anext__(), timeout=2)
+        assert sent_requests == []
+        assert not rpc_client._streaming_queues
+
+        # Release the stalled loop and drain queued callbacks; the expired
+        # streaming request must not be transmitted onto the wire.
+        release_loop.set()
+        drained = threading.Event()
+        rpc_client._loop.call_soon_threadsafe(drained.set)
+        assert await asyncio.to_thread(drained.wait, 2)
+        # Wait one more turn so any scheduled coroutine has run to completion.
+        drained_twice = threading.Event()
+        rpc_client._loop.call_soon_threadsafe(drained_twice.set)
+        assert await asyncio.to_thread(drained_twice.wait, 2)
+        assert sent_requests == []
+    finally:
+        release_loop.set()
+        rpc_client.close()
+
+
+@pytest.mark.asyncio
+async def test_streaming_send_task_rechecks_deadline_after_create_task_stall(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stalling the RPC loop after create_task() still prevents expired streaming put_async()."""
+    from tensorrt_llm.executor.rpc import rpc_client as rpc_client_module
+    from tensorrt_llm.executor.rpc.rpc_common import RPCTimeout
+
+    rpc_client = RPCClient(get_unique_ipc_addr(), hmac_key=b"test-key")
+    task_created, release_loop = threading.Event(), threading.Event()
+    sent_requests: list[RPCRequest] = []
+    monkeypatch.setattr(rpc_client_module, "_CLOSE_CHECK_INTERVAL_SECONDS", 0.02)
+
+    async def record_send(request: RPCRequest) -> None:
+        sent_requests.append(request)
+
+    orig_create_task = asyncio.create_task
+
+    def stall_after_create_task(coro, *args, **kwargs):
+        task = orig_create_task(coro, *args, **kwargs)
+        if getattr(coro, "__qualname__", "").endswith("_send_tracked"):
+            # Block the private loop synchronously right after the child task is
+            # queued so it cannot begin until after caller timeout + unregistration.
+            task_created.set()
+            release_loop.wait(timeout=5.0)
+        return task
+
+    monkeypatch.setattr(rpc_client._client_socket, "put_async", record_send)
+    monkeypatch.setattr(rpc_client_module.asyncio, "create_task", stall_after_create_task)
+    try:
+        stream = rpc_client.method().remote_streaming(timeout=0.05)
+        with pytest.raises(RPCTimeout, match="timed out"):
+            await asyncio.wait_for(stream.__anext__(), timeout=2)
+        assert task_created.is_set()
+        assert sent_requests == []
+        assert not rpc_client._streaming_queues
+
+        release_loop.set()
+        for _ in range(3):
+            drained = threading.Event()
+            rpc_client._loop.call_soon_threadsafe(drained.set)
+            assert await asyncio.to_thread(drained.wait, 2)
+        assert sent_requests == []
+    finally:
+        release_loop.set()
+        rpc_client.close()
 
 
 @pytest.mark.asyncio
