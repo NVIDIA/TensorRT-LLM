@@ -76,7 +76,8 @@ coverage and impact checks as `tensorrt_llm/`, including `conftest.py` and test 
 A file without attributed rows can contribute zero local runtime cases within the collection scope.
 The selector checks the current [collector configuration](../collection/coveragerc.template).
 In CI, the patch check reads the include patterns at the DB revision.
-It also compares the DB and PR trees for Git renames in its temporary repository.
+It compares the DB and PR trees with `git diff --find-renames -l0` in its temporary repository.
+This disables the candidate limit for inexact rename detection.
 It passes both results through `collection_paths` in `--coverage-db-meta`.
 A missing map, an incomplete configuration, or an excluded historical path prevents selection for files without rows.
 The CI checkout needs no additional history.
@@ -117,7 +118,11 @@ Tier 2 analyzes unclaimed package modules under `tensorrt_llm/`.
 The package sanity policy excludes test support directories, conftest files, and modules that import pytest in either image.
 A missing post-image or an unusable patch requires a full run. This includes deleted modules and missing rename sources.
 An unbounded module statement or class definition requires a full run, even with an independent runtime change.
+This includes an import that changes the module behind an alias when the selector cannot bound its consumers.
 This protects GPU stages that package sanity and CPU tests cannot exercise.
+Mixed edits can add fresh names from an existing import source, `typing`, or `collections.abc`.
+These names must occur only in supported function annotations or trusted `TYPE_CHECKING` guards.
+The previous module must neither bind nor reference these names.
 Mixed edits can add new functions to a literal export list or add private fields with constant defaults and simple annotations.
 They retain runtime hits and package sanity.
 
@@ -144,6 +149,8 @@ The selector compares every function declaration in both images, including repea
 Signature, decorator, and body changes retain runtime hits. Moving code between methods keeps tests for both methods.
 For supported bindings, the selector combines import targets, local consumers, and registered unit and integration tests.
 An unresolved production reference can add package sanity without discarding known hits.
+If another production module imports a changed constant, this reference alone selects no GPU tests for the reader.
+Without an independent hit, CBTS can skip every GPU test that exercises the reader.
 Unregistered test references, test helpers, and conftest references to a changed binding require a full run.
 
 For unresolved changes in ordinary `tests/test_common/` helpers, the selector keeps whole-file hits and follows static imports through other helpers.
@@ -153,6 +160,8 @@ This requires both source images and excludes pytest code, conftest files, and p
 Changing or removing an existing function-local class definition requires a full run.
 The same applies when the definition reads a changed binding. New local classes and docstring-only changes avoid this restriction.
 Compile-time code outside the class definition, including method bodies, can record only the first compilation.
+A cached factory can also record only the first call to a helper that its class body uses.
+Later tests that reuse the cached class can lack rows for that helper.
 
 Every coverage decision sets `sanity_required=True`.
 Jenkins keeps all eligible PackageSanityCheck jobs, including jobs outside the static stage map.
