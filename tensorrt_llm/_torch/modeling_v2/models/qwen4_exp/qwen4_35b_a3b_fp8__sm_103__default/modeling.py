@@ -113,11 +113,7 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import PrefillCudaGraph
-from tensorrt_llm._torch.modeling_v2._router_index import (
-    NoTarget,
-    disable_v2_by_default,
-    step_contract_enabled,
-)
+from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, step_contract_enabled
 from tensorrt_llm._torch.modeling_v2.catalog.attention.fused_qk_norm_rope import fused_qk_norm_rope
 from tensorrt_llm._torch.modeling_v2.catalog.attention.thop_attention import (
     QM_FP8_KV_CACHE,
@@ -270,6 +266,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
     from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
 
 from .. import ple_host_table as _ple_host
@@ -6462,14 +6459,10 @@ class _WideningLogitsProcessor(LogitsProcessor):
         )
 
 
-@disable_v2_by_default
 class ModelingV2Qwen435bA3bFp8Sm103Default(
     DecoderModelForCausalLM[Qwen435bA3bFp8Core, PretrainedConfig]
 ):
-    """Qwen4-35B-A3B FP8 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4.
-
-    Built only when ``modeling_v2`` is set explicitly (``@disable_v2_by_default``).
-    """
+    """Qwen4-35B-A3B FP8 on sm_103 at tp1, tp2, tep2, dep2, tp4, tep4 or dep4."""
 
     step_targets = (PrefillTarget, DecodeTarget)
 
@@ -6625,6 +6618,11 @@ class ModelingV2Qwen435bA3bFp8Sm103Default(
             max_positions=getattr(model, "max_positions", None),
             disable_mm_encoder=bool(getattr(model, "disable_mm_encoder", False)),
         )
+
+    def set_guided_decoder(self, guided_decoder: "CapturableGuidedDecoder") -> bool:
+        if self.spec_worker is not None:
+            return self.spec_worker.set_guided_decoder(guided_decoder)
+        return False
 
     def forward(
         self,

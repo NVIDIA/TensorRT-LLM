@@ -30,6 +30,7 @@ from tensorrt_llm._torch.mmap_utils import advise_tensor_pageout
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (TensorParallelMode,
                                                 load_weight_shard)
+from tensorrt_llm._torch.moe.core.cutedsl import weights as cutedsl_weights
 from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as trtllm_gen_nvfp4
 from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
@@ -219,39 +220,8 @@ def _slice_logical_tp_shard(module: torch.nn.Module, tensor: torch.Tensor,
     return _pad_tensor_to_shape(shard, tuple(dst_shape)).to(device)
 
 
-def interleave_linear_and_gate(x: torch.Tensor,
-                               group_size: int = 64,
-                               dim: int = -1) -> torch.Tensor:
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
-
-
-def interleave_gate_and_linear(x: torch.Tensor,
-                               group_size: int = 16,
-                               dim: int = -1) -> torch.Tensor:
-    """Interleave a ``[linear | gate]`` FC1 tensor into ``[gate, linear]`` groups.
-
-    Same input contract as ``interleave_linear_and_gate`` (the two halves of
-    ``dim`` are the linear/up and gate projections), but every group of
-    ``group_size`` rows leads with the gate half. ``group_size=16`` is the FC1
-    B / block-scale row order the Rubin (SM107) NVFP4 CuTe DSL kernels read.
-    """
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.flip(dim).transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
+interleave_linear_and_gate = cutedsl_weights.interleave_linear_and_gate
+interleave_gate_and_linear = cutedsl_weights.interleave_gate_and_linear
 
 
 class EplbSupportStatus(Enum):
@@ -4121,9 +4091,7 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         Blackwell kernels consume ``[up64, gate64]`` groups. Weights and their
         block scales go through the same permutation.
         """
-        if get_sm_version() == 107:
-            return interleave_gate_and_linear(x, group_size=16, dim=0)
-        return interleave_linear_and_gate(x, group_size=64, dim=0)
+        return cutedsl_weights.pack_nvfp4_fc1_rows(x, sm=get_sm_version())
 
     @staticmethod
     def _interleave_w3_w1_weight(dst_w3_w1_weight: torch.Tensor):

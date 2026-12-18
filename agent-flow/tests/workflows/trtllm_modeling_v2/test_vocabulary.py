@@ -61,6 +61,16 @@ def test_every_problem_is_batched():
     assert "verdict" in message and "state" in message and "mode" in message
 
 
+def test_survey_rows_require_the_same_entry_names_as_direct_refs():
+    bad = [
+        {"n": n, "mode": "onboard", "target": target}
+        for n, target in enumerate(("core", "ops/../bad", "catalog/norm/foo.py"), 1)
+    ]
+    with pytest.raises(vocab.VocabularyError) as exc:
+        vocab.parse_vocabulary(_doc(verdict=vocab.VERDICT_AFTER_ADDITIONS, queue=bad))
+    assert str(exc.value).count("must be category/name") == len(bad)
+
+
 def test_a_row_covers_each_axis_not_their_product():
     def doc(count):
         row = {

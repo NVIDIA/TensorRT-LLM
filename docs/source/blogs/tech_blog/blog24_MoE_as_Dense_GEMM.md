@@ -317,11 +317,11 @@ Notes:
   SwiGLU can fetch `(gate, up)` and compute the activation in the epilogue.
 - **FC2 mainloop fusion**: every 256 elements along K belong to one expert; before each MMA K-block
   enters the tensor cores, `alpha_scale[:, expert_id]` is multiplied in. Non-activated experts have
-  alpha = 0, equivalent to multiply-by-zero masking. This requires `intermediate_size` to be a multiple
-  of 256.
-- **Weight layout**: W2 is transposed from expert-major `(E, H, I)` to hidden-major `(H, E x I)`; the
-  weight scale undergoes a `_transform_w2_weight_scale_for_min_latency` rearrangement so that the
-  256-aligned K scales can be loaded into SMEM by TMA and fed to the mainloop alpha multiply.
+  alpha = 0, equivalent to multiply-by-zero masking. The default FC2 kernel requires each rank's
+  `intermediate_size_per_partition` to be a multiple of 256.
+- **Weight layout**: W2 is transposed from expert-major `(E, H, I)` to hidden-major `(H, E x I)`.
+  `pack_dense_gemm_fc2_scales` rearranges the block scales in the same order so TMA can load them
+  into SMEM for the mainloop alpha multiply.
 - **Optional fusion `TRTLLM_MOE_FUSED_FC2_ALPHA`**: setting this environment variable to `1`
   pre-multiplies the per-token-per-expert FC2 alpha into FC1's `alpha_post`, reducing FC2 to a regular
   NVFP4 GEMM with scalar alpha. This is disabled by default because the changed quantization point still

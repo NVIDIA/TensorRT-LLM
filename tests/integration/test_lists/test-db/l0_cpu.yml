@@ -18,6 +18,7 @@ l0_cpu:
   - accuracy/test_llm_api_pytorch.py::test_deepseekv4_pro_dspark_memory_eligibility[dp4-insufficient-memory]
   - accuracy/test_llm_api_pytorch.py::test_deepseekv4_pro_dspark_memory_eligibility[dp4-sufficient-memory]
   - accuracy/test_llm_api_pytorch.py::test_deepseekv4_pro_dspark_memory_eligibility[dp8-smaller-memory]
+  - unittest/_torch/attention/sparse/dsa/test_dsa_indexer.py::test_compressed_prefill_retries_pool_oom_on_default_allocator
   - unittest/_torch/modeling_v2/models/minimax_m3/test_collective_launcher_cleanup.py
   # MiniMax-M3.1-Flash Rubin tp2ctx target: its device-free (cpu_only) tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_107__tp2ctx
@@ -143,6 +144,7 @@ l0_cpu:
   - unittest/_torch/models/checkpoints
   - unittest/_torch/modules
   - unittest/_torch/moe
+  - unittest/_torch/modeling_v2/models/glm_moe_dsa/glm_5_2_nvfp4__sm_107__high_throughput/ops/moe/test_modeling_v2_megamoe_staging.py
   - unittest/_torch/multimodal
   - unittest/_torch/speculative
   - unittest/_torch/flashinfer/test_flashinfer_cubin_pool.py
@@ -248,7 +250,7 @@ l0_cpu:
   - unittest/llmapi/test_trtllm_serve_config_schemas.py
   - unittest/metrics
   - unittest/models/test_quant_config_utils.py
-  - unittest/others
+  - unittest/others --ignore=unittest/others/test_cache_transceiver_precheck_config.py
   - unittest/quantization/test_mode.py
   - unittest/quantization/test_nvfp4_plus_format.py
   - unittest/scaffolding
@@ -462,6 +464,7 @@ l0_cpu:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_moe/test_k3r_fc12_layout.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/test_kimi_k3_no_env_switches.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_common.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/moe/test_k3r_weight_binding.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/common/test_k3_kda_metadata.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3r_mla_decode/test_k3r_mla_helpers.py
   # MiniMax-M3 sm_107 tp2 target: its device-free (cpu_only) tests.
@@ -477,3 +480,8 @@ l0_cpu:
   - unittest/_torch/visual_gen/modeling_v2/catalog/gemm/test_gate_up_swiglu_quack.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3 --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/test_dependencies.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/h3_pipeline/test_minimax_h3_pipeline.py --ignore=unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
   - unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/fasth3/test_fasth3_pipeline.py
+  - unittest/others/test_cache_transceiver_precheck_config.py
+  - unittest/visual_gen/test_iteration_stats.py
+  - thirdparty/test_cmake_third_party.py::test_cmake_listfiles
+  - thirdparty/test_git_modules.py::test_gitmodules
+  - test_e2e.py::test_trtllm_serve_profile_example

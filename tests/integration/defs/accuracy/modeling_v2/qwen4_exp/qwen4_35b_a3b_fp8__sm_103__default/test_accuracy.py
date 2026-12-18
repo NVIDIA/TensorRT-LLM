@@ -25,10 +25,12 @@ from tensorrt_llm.conversation_params import ConversationParams
 from tensorrt_llm.llmapi import MTPDecodingConfig, SamplingParams
 from tensorrt_llm.quantization import QuantAlgo
 
-from ....accuracy_core import LlmapiAccuracyTestHarness
+from ....accuracy_core import GSM8K, LlmapiAccuracyTestHarness
 from ....test_disaggregated_serving import launch_disaggregated_llm, run_accuracy_test
 from .._qwen4_35b_a3b import (
     FP8_PATH,
+    GSM8K_EVALUATOR_KWARGS,
+    GSM8K_MAX_OUTPUT_LEN,
     MODEL_NAME,
     curated_config,
     curated_engine,
@@ -171,4 +173,11 @@ class TestModelingV2Qwen435bA3bFp8Sm103Default(LlmapiAccuracyTestHarness):
             # off the checkpoint.
             llm.args.quant_config.quant_algo = QuantAlgo.FP8_BLOCK_SCALES
             llm.args.speculative_config = MTPDecodingConfig(max_draft_len=3)
-            run_accuracy_test(llm, MODEL_NAME, ["GSM8K"], timeout=3000)
+            run_accuracy_test(
+                llm,
+                MODEL_NAME,
+                ["GSM8K"],
+                extra_evaluator_kwargs={GSM8K: GSM8K_EVALUATOR_KWARGS},
+                sampling_params=SamplingParams(max_tokens=GSM8K_MAX_OUTPUT_LEN),
+                timeout=3000,
+            )
