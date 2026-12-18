@@ -4976,6 +4976,7 @@ class ModelingV2KimiK3Nvfp4Sm107Dep16(KimiK3DefaultWeights, PreTrainedModel):
     # The optimizations this target's code is built for (a record: the code reads none of it).
     K3_CONSTANTS: ClassVar[K3Sm107Constants] = CONSTANTS
 
+    uses_catalog_megamoe = True
     _LANG_PREFIX = "language_model."
     mamba_metadata_cls = KimiK3DefaultForCausalLM.mamba_metadata_cls
 

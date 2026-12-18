@@ -343,16 +343,6 @@ def route(
         and kv_cache_quant_algo == QuantAlgo.NVFP4
         and model_config.moe_backend == "MEGAMOE_CUTEDSL"
     ):
-        if llm_args.enable_return_routed_experts:
-            raise NoTarget("GLM high-throughput does not support enable_return_routed_experts")
-        if (
-            llm_args.moe_config.load_balancer is not None
-            or model_config.moe_load_balancer is not None
-        ):
-            raise NoTarget(
-                "GLM high-throughput requires fixed expert placement; "
-                "moe_config.load_balancer (EPLB) is not supported"
-            )
         if os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1":
             raise NoTarget(
                 "MEGAMOE_TACTIC_AUTOTUNE=1 is not supported by the "
@@ -360,10 +350,6 @@ def route(
             )
         if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
             raise NoTarget("GLM high-throughput requires MEGAMOE_UGPU_LAYOUT=none")
-        if os.environ.get("ENABLE_PERFECT_ROUTER") in ("1", "expert_ids"):
-            raise NoTarget(
-                "GLM high-throughput uses the checkpoint router; ENABLE_PERFECT_ROUTER requires V1"
-            )
         groups = getattr(pretrained_config, "n_group", None)
         selected = getattr(pretrained_config, "topk_group", None)
         top_k = getattr(pretrained_config, "num_experts_per_tok", None)

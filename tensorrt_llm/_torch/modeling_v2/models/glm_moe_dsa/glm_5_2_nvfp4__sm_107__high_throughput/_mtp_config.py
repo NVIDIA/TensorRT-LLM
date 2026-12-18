@@ -8,11 +8,7 @@ import torch
 
 from tensorrt_llm._torch.model_config import ModelConfig, MoESelection
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget
-from tensorrt_llm._torch.moe.core.mega_moe.workspace import (
-    SUPPORTED_COMBINE_FORMATS,
-    SymmWorkspace,
-    token_buckets,
-)
+from tensorrt_llm._torch.moe.core.mega_moe.workspace import SUPPORTED_COMBINE_FORMATS, token_buckets
 from tensorrt_llm._torch.peft.lora.validation import has_moe_lora_targets
 from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend, TorchLlmArgs
 from tensorrt_llm.math_utils import ceil_div
@@ -175,6 +171,32 @@ def plan_external_comm_dp_chunks(
     return steps
 
 
+def _active_config(model_config: ModelConfig) -> ModelConfig:
+    """The layer benchmark moves MTP after the retained decoder layers."""
+    active = build_config(model_config.pretrained_config)
+    if active is model_config.pretrained_config:
+        return model_config
+    return model_config.copy_with(pretrained_config=active)
+
+
+def _decoder_moe_layers(model_config: ModelConfig) -> range:
+    config = model_config.pretrained_config
+    freq = config.moe_layer_freq
+    start = ceil_div(config.first_k_dense_replace, freq) * freq
+    return range(start, config.num_hidden_layers, freq)
+
+
+def uses_megamoe_workspace(model_config: ModelConfig) -> bool:
+    """A truncated decoder can have only dense layers and a BF16 CUTLASS draft."""
+    active = _active_config(model_config)
+    if _decoder_moe_layers(active):
+        return True
+    if active.spec_config is None:
+        return False
+    draft = resolve_experts_quant_config(active, active.pretrained_config.num_hidden_layers)
+    return draft.quant_algo is not None
+
+
 def check_moe_config(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
     """Check only layers the decoder and its one repeated MTP step will construct."""
     config = model_config.pretrained_config
@@ -198,28 +220,24 @@ def check_moe_config(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
     if not isinstance(freq, int) or freq <= 0:
         raise NoTarget(f"GLM high-throughput needs a positive moe_layer_freq, got {freq}")
 
-    # The benchmark matches the original checkpoint shape but moves MTP after the retained layers.
-    active = build_config(config)
-    if active is not config:
-        model_config = model_config.copy_with(pretrained_config=active)
+    model_config = _active_config(model_config)
+    active = model_config.pretrained_config
     num_layers = active.num_hidden_layers
     # Standalone compilation traces the decoder, not the MTP worker. PrefillTarget checks piecewise.
     standalone_compile = (
         llm_args.prefill_cuda_graph_backend == PrefillCudaGraphBackend.DISABLED
         and llm_args.torch_compile_config is not None
     )
-    has_megamoe = False
-    for layer_idx in range(first, num_layers):
-        if layer_idx % freq == 0:
-            resolve_experts_quant_config(model_config, layer_idx)
-            has_megamoe = True
-            # Even with graph breaks, AOTAutograd cannot trace mutations of mixed-dtype
-            # views of the same symmetric buffer.
-            if standalone_compile:
-                raise NoTarget(
-                    "GLM high-throughput MegaMoE decoder layers do not support "
-                    "standalone torch_compile_config"
-                )
+    decoder_moe = _decoder_moe_layers(model_config)
+    for layer_idx in decoder_moe:
+        resolve_experts_quant_config(model_config, layer_idx)
+        # AOTAutograd cannot trace mutations of mixed-dtype views of the same symmetric buffer.
+        if standalone_compile:
+            raise NoTarget(
+                "GLM high-throughput MegaMoE decoder layers do not support "
+                "standalone torch_compile_config"
+            )
+    has_megamoe = bool(decoder_moe)
     spec = model_config.spec_config
     if spec is not None:
         if spec.uses_external_draft_model or spec.uses_replacement_heads:
@@ -233,6 +251,4 @@ def check_moe_config(model_config: ModelConfig, llm_args: TorchLlmArgs) -> None:
         else:
             has_megamoe = True
     if has_megamoe:
-        if llm_args.sleep_config is not None:
-            raise NoTarget(f"Cannot use sleep_config: {SymmWorkspace.CHECKPOINT_BLOCKED_REASON}")
         megamoe_combine_format(min(limit, model_config.max_num_tokens))

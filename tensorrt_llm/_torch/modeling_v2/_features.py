@@ -34,6 +34,7 @@ responsibility inside ``_select_target`` via ``Feature.from_args``.
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Callable, ClassVar, Dict, List, Optional, Set, Tuple, Type
 
@@ -308,6 +309,77 @@ class MoeLoadBalancer(AdvancedFeature):
 
     def __str__(self) -> str:
         return f"{self.mode} EPLB (moe_config.load_balancer at moe_ep_size={self.moe_ep_size})"
+
+
+# The catalog op consumes routes that the model produces. Other MoE paths can
+# still use the built-in scheduler's capture and router hooks.
+def _uses_catalog_megamoe(deployment: type) -> bool:
+    return getattr(deployment, "uses_catalog_megamoe", False)
+
+
+@dataclass(frozen=True)
+class ReturnRoutedExperts(AdvancedFeature):
+    """Router Replay needs the logical expert IDs before the model packs the routes."""
+
+    @classmethod
+    def from_args(cls, model_config, llm_args) -> Optional["ReturnRoutedExperts"]:
+        return cls() if llm_args.enable_return_routed_experts else None
+
+    @classmethod
+    def from_deployment(
+        cls, deployment: type, model_config, llm_args
+    ) -> Optional["ReturnRoutedExperts"]:
+        return cls.from_args(model_config, llm_args) if _uses_catalog_megamoe(deployment) else None
+
+    def __str__(self) -> str:
+        return "enable_return_routed_experts (Router Replay)"
+
+
+@dataclass(frozen=True)
+class PerfectRouter(AdvancedFeature):
+    """Replace router logits or expert IDs on the workers."""
+
+    mode: str
+
+    @classmethod
+    def from_args(cls, model_config, llm_args) -> Optional["PerfectRouter"]:
+        name = "ENABLE_PERFECT_ROUTER"
+        overrides = llm_args.env_overrides or {}
+        value = str(overrides[name]) if name in overrides else os.environ.get(name)
+        return cls(value) if value in ("1", "expert_ids") else None
+
+    @classmethod
+    def from_deployment(cls, deployment: type, model_config, llm_args) -> Optional["PerfectRouter"]:
+        return cls.from_args(model_config, llm_args) if _uses_catalog_megamoe(deployment) else None
+
+    def __str__(self) -> str:
+        return f"ENABLE_PERFECT_ROUTER={self.mode!r}"
+
+
+@dataclass(frozen=True)
+class SleepWithMegaMoe(AdvancedFeature):
+    """Sleep and wakeup must preserve the symmetric workspace across ranks."""
+
+    @classmethod
+    def from_args(cls, model_config, llm_args) -> Optional["SleepWithMegaMoe"]:
+        return cls() if llm_args.sleep_config is not None else None
+
+    @classmethod
+    def from_deployment(
+        cls, deployment: type, model_config, llm_args
+    ) -> Optional["SleepWithMegaMoe"]:
+        if not _uses_catalog_megamoe(deployment):
+            return None
+        feature = cls.from_args(model_config, llm_args)
+        uses_workspace = getattr(deployment, "uses_megamoe_workspace", None)
+        if feature is not None and uses_workspace is not None and not uses_workspace(model_config):
+            return None
+        return feature
+
+    def __str__(self) -> str:
+        from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
+
+        return f"sleep_config: {SymmWorkspace.CHECKPOINT_BLOCKED_REASON}"
 
 
 @dataclass(frozen=True)

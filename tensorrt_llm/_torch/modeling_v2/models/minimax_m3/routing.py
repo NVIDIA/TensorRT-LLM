@@ -37,7 +37,7 @@ from tensorrt_llm._utils import normalize_disagg_role
 from tensorrt_llm.llmapi.llm_args import EagleDecodingConfig, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes
+from ..._router_index import NoTarget, engine_kv_cache_quant_algo, moe_eplb_mode, routes
 
 if TYPE_CHECKING:
     from tensorrt_llm._torch.model_config import ModelConfig
@@ -275,25 +275,19 @@ def m31_dep_combine_format() -> str:
     return combine
 
 
-def _check_m31_dep(model_config: ModelConfig, text_config: Any, llm_args: TorchLlmArgs) -> None:
+def _check_m31_dep(model_config: ModelConfig, text_config: Any) -> None:
     """Only select the fixed DEP kernels when every routed layer has the supported recipe."""
     from tensorrt_llm._torch.models.modeling_utils import moe_experts_quant_config
-    from tensorrt_llm._torch.moe.core.mega_moe.workspace import SymmWorkspace
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
     from tensorrt_llm._torch.peft.lora.validation import has_moe_lora_targets
 
     check_m31_dep_deployment(model_config.mapping, model_config.moe_backend)
-    if llm_args.sleep_config is not None:
-        raise NoTarget(f"Cannot use sleep_config: {SymmWorkspace.CHECKPOINT_BLOCKED_REASON}")
-    if (
-        llm_args.moe_config.load_balancer is not None
-        or getattr(model_config, "moe_load_balancer", None) is not None
-    ):
-        raise NoTarget("MiniMax DEP requires static expert partitions without a load balancer")
-    if getattr(llm_args, "enable_return_routed_experts", False):
-        raise NoTarget("MiniMax DEP does not implement routed expert capture")
-    if os.environ.get("ENABLE_PERFECT_ROUTER") in ("1", "expert_ids"):
-        raise NoTarget("MiniMax DEP uses the checkpoint router")
+    # The resolver checks active EPLB modes. Do not silently discard a requested
+    # placement when the engine cannot create a balancer for this architecture.
+    if model_config.moe_load_balancer is not None and moe_eplb_mode(model_config) is None:
+        raise NoTarget(
+            "MiniMax DEP cannot apply moe_config.load_balancer without an active balancer"
+        )
     if os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1":
         raise NoTarget("MiniMax DEP requires fixed MegaMoE tactics")
     if os.environ.get("MEGAMOE_UGPU_LAYOUT", "none") != "none":
@@ -749,7 +743,7 @@ def route(
 
             return ModelingV2MiniMaxM31FlashNvfp4Sm107Dep2ctx
         if not m31_refused and m31_topology == "dep":
-            _check_m31_dep(model_config, text_config, llm_args)
+            _check_m31_dep(model_config, text_config)
             from .minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
                 ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
             )

@@ -294,6 +294,7 @@ class ModelingV2MiniMaxM31FlashNvfp4Sm107Dep(MiniMaxM3VLForConditionalGeneration
     """
 
     runtime_hooks = dep_runtime_hooks()
+    uses_catalog_megamoe = True
     _moe_factory = DepMoE
 
     def __init__(self, model_config: "ModelConfig[PretrainedConfig]"):

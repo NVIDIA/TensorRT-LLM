@@ -2444,9 +2444,10 @@ def _m31_route(monkeypatch):
     from tensorrt_llm._torch.modeling_v2.models.minimax_m3 import routing
     from tensorrt_llm._torch.moe.custom_ops import cute_dsl_megamoe_custom_op as op
 
-    for directory, name in _M31_TARGETS.values():
+    for topology, (directory, name) in _M31_TARGETS.items():
         stub = types.ModuleType(f"{_M3_TARGETS}.{directory}.modeling")
-        setattr(stub, name, type(name, (), {"__module__": stub.__name__}))
+        attrs = {"__module__": stub.__name__, "uses_catalog_megamoe": topology == "dep"}
+        setattr(stub, name, type(name, (), attrs))
         monkeypatch.setitem(sys.modules, stub.__name__, stub)
     monkeypatch.setattr(routing, "_quant_algo", lambda _config: QuantAlgo.MXFP8)
     monkeypatch.setattr(op, "IS_MEGAMOE_OP_AVAILABLE", True)
@@ -2488,8 +2489,6 @@ def _m31_model_config(topology="tp2", spec_config=None, layout=None, kv_checkpoi
 @pytest.mark.parametrize(
     "name, value, reason",
     [
-        ("ENABLE_PERFECT_ROUTER", "1", "checkpoint router"),
-        ("ENABLE_PERFECT_ROUTER", "expert_ids", "checkpoint router"),
         ("MEGAMOE_TACTIC_AUTOTUNE", "1", "fixed MegaMoE tactics"),
         ("MEGAMOE_UGPU_LAYOUT", "expert_half", "UGPU_LAYOUT"),
     ],
@@ -2560,25 +2559,33 @@ def test_minimax_m3_1_dep_checks_backend_and_lm_head(
         _m31_route.route(config, _m3_llm_args("auto", "nvfp4"), (10, 7))
 
 
-def test_minimax_m3_1_dep_requires_static_experts_and_no_capture(_m31_route):
-    config = _m31_model_config("dep")
-    args = _m3_llm_args("auto", "nvfp4")
-    config.moe_load_balancer = object()
-    with pytest.raises(NoTarget, match="load balancer"):
-        _m31_route.route(config, args, (10, 7))
-    config.moe_load_balancer = None
-    with pytest.raises(NoTarget, match="routed expert capture"):
-        _m31_route.route(
-            config, _m3_llm_args("auto", "nvfp4", enable_return_routed_experts=True), (10, 7)
-        )
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+def test_minimax_m3_1_dep_does_not_ignore_a_requested_placement() -> None:
+    config = _balanced(_m31_model_config("dep"), "static", num_slots=136)
+    _declined(
+        config,
+        dict(
+            kv_cache_config=dict(dtype="nvfp4"),
+            moe_config=dict(load_balancer=config.moe_load_balancer),
+        ),
+        match="moe_config.load_balancer without an active balancer",
+    )
 
 
-def test_minimax_m3_1_sleep_declines_only_the_symmetric_workspace(_m31_route) -> None:
-    args = _m3_llm_args("auto", "nvfp4", sleep_config={})
-    with pytest.raises(NoTarget, match="sleep_config.*MegaMoE symmetric workspace"):
-        _m31_route.route(_m31_model_config("dep"), args, (10, 7))
-    other = _m31_route.route(_m31_model_config("tp4"), args, (10, 7))
-    assert other.__name__ == _M31_TARGETS["tp4"][1]
+@pytest.mark.usefixtures("_on_sm107", "_m31_route")
+@pytest.mark.parametrize(
+    "options, reason",
+    [
+        ({"enable_return_routed_experts": True}, "enable_return_routed_experts"),
+        ({"sleep_config": {}}, "sleep_config.*MegaMoE symmetric workspace"),
+        ({"env_overrides": {"ENABLE_PERFECT_ROUTER": "expert_ids"}}, "ENABLE_PERFECT_ROUTER"),
+    ],
+)
+def test_minimax_m3_1_dep_advanced_features(options: dict, reason: str) -> None:
+    kwargs = dict(kv_cache_config=dict(dtype="nvfp4"), **options)
+    _declined(_m31_model_config("dep"), kwargs, match=f"Sm107Dep does not support {reason}")
+    other = modeling_v2_resolve(_m31_model_config("tp4"), _llm_args("require", **kwargs))
+    assert other is not None and other.__name__ == _M31_TARGETS["tp4"][1]
 
 
 @pytest.mark.parametrize("changed", ["expert_format", "excluded", "lora"])

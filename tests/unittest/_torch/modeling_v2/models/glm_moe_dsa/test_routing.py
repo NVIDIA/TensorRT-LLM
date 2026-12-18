@@ -22,6 +22,7 @@ from tensorrt_llm._torch.peft.lora.config import LoraConfig
 from tensorrt_llm.llmapi.llm_args import (
     DeepSeekSparseAttentionConfig,
     KvCacheConfig,
+    MoeLoadBalancerConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     TorchLlmArgs,
@@ -216,7 +217,16 @@ def _high_throughput_target(_on_sm107, monkeypatch):
     spec = find_spec(package)
     assert spec is not None
     monkeypatch.setitem(sys.modules, package, module_from_spec(spec))
-    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
+    from tensorrt_llm._torch.modeling_v2.models.glm_moe_dsa.glm_5_2_nvfp4__sm_107__high_throughput._mtp_config import (  # noqa: E501
+        uses_megamoe_workspace,
+    )
+
+    _stub_target(
+        monkeypatch,
+        _GLM52_HIGH_THROUGHPUT_TARGET,
+        uses_catalog_megamoe=True,
+        uses_megamoe_workspace=staticmethod(uses_megamoe_workspace),
+    )
 
 
 def _high_throughput_config(spec_config=None, world_size=16, exclude=("model.layers.78*",)):
@@ -254,8 +264,13 @@ def test_glm52_high_throughput_matches(_high_throughput_target, mode, draft_len,
 @pytest.mark.parametrize(
     "options, reason",
     [
-        ({"enable_return_routed_experts": True}, "enable_return_routed_experts"),
+        ({"enable_return_routed_experts": True}, "does not support enable_return_routed_experts"),
+        ({"env_overrides": {"ENABLE_PERFECT_ROUTER": "1"}}, "ENABLE_PERFECT_ROUTER='1'"),
         ({"sleep_config": {}}, "sleep_config.*MegaMoE symmetric workspace"),
+        (
+            {"moe_config": {"load_balancer": MoeLoadBalancerConfig(num_slots=256)}},
+            "does not support static EPLB",
+        ),
     ],
 )
 def test_glm52_high_throughput_declines_unsupported_features(
@@ -263,7 +278,9 @@ def test_glm52_high_throughput_declines_unsupported_features(
 ) -> None:
     config = _high_throughput_config()
     kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"), **options)
-    assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
+    args = _llm_args("auto", **kwargs)
+    config.moe_load_balancer = args.moe_config.load_balancer
+    assert modeling_v2_resolve(config, args) is None
     with pytest.raises(ValueError, match=reason):
         modeling_v2_resolve(config, _llm_args("require", **kwargs))
 
@@ -460,6 +477,11 @@ def test_glm52_high_throughput_benchmark_prefix(
             with pytest.raises(ValueError, match="MEGAMOE_COMBINE_FORMAT=bf16"):
                 modeling_v2_resolve(config, args)
             monkeypatch.setenv("MEGAMOE_COMBINE_FORMAT", "bf16")
+            with pytest.raises(ValueError, match="sleep_config.*MegaMoE symmetric workspace"):
+                modeling_v2_resolve(
+                    config,
+                    _llm_args("require", kv_cache_config=args.kv_cache_config, sleep_config={}),
+                )
         assert _qualified(modeling_v2_resolve(config, args)) == _GLM52_HIGH_THROUGHPUT_TARGET
         assert config.pretrained_config.num_hidden_layers == layers
         if draft == "bf16":
@@ -586,21 +608,19 @@ def test_glm52_high_throughput_bf16_mtp_chunk_rows(_high_throughput_target):
     "env, value, fields, reason",
     [
         ("MEGAMOE_UGPU_LAYOUT", "expert_half", {}, "MEGAMOE_UGPU_LAYOUT"),
-        ("ENABLE_PERFECT_ROUTER", "1", {}, "ENABLE_PERFECT_ROUTER"),
-        ("ENABLE_PERFECT_ROUTER", "expert_ids", {}, "ENABLE_PERFECT_ROUTER"),
+        ("ENABLE_PERFECT_ROUTER", "expert_ids", {}, "ENABLE_PERFECT_ROUTER='expert_ids'"),
         (None, None, dict(n_group=4, topk_group=2, num_experts_per_tok=8), "n_group=4"),
         (None, None, dict(n_group=16, topk_group=4, num_experts_per_tok=8), "n_group=16"),
         (None, None, dict(n_group=8, topk_group=4, num_experts_per_tok=16), "top_k=16"),
     ],
 )
 def test_glm52_high_throughput_declines_unsupported_routing(
-    _on_sm107, monkeypatch, env, value, fields, reason
+    _high_throughput_target, monkeypatch, env, value, fields, reason
 ):
-    _stub_target(monkeypatch, _GLM52_HIGH_THROUGHPUT_TARGET)
     if env:
         monkeypatch.setenv(env, value)
-    config = _model_config(_glm52_config(**fields), **_DEP16)
-    config.moe_backend = "MEGAMOE_CUTEDSL"
+    config = _high_throughput_config()
+    config.pretrained_config.update(fields)
     kwargs = dict(kv_cache_config=KvCacheConfig(dtype="nvfp4"))
     assert modeling_v2_resolve(config, _llm_args("auto", **kwargs)) is None
     with pytest.raises(ValueError, match=reason):
@@ -1146,11 +1166,11 @@ def test_tep4_preserves_kv_cache_override(tmp_path: Path, mixed_precision: bool)
 _TP8_TARGET = "models.glm_moe_dsa.glm_5_2_nvfp4__sm_103__tp8.modeling.ModelingV2Glm52Nvfp4Sm103Tp8"
 
 
-def _stub_target(monkeypatch, qualified_name):
+def _stub_target(monkeypatch, qualified_name, **attributes):
     """Route to ``qualified_name`` on CPU without loading the target's native ops."""
     module_name, class_name = qualified_name.rsplit(".", 1)
     stub = ModuleType(f"tensorrt_llm._torch.modeling_v2.{module_name}")
-    setattr(stub, class_name, type(class_name, (), {"__module__": stub.__name__}))
+    setattr(stub, class_name, type(class_name, (), {"__module__": stub.__name__, **attributes}))
     monkeypatch.setitem(sys.modules, stub.__name__, stub)
 
 

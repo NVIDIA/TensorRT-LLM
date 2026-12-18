@@ -18,6 +18,7 @@ from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
 
 from . import weights as _weights
 from ._model import Glm52Model, setup_aliases
+from ._mtp_config import uses_megamoe_workspace
 from ._speculative import Glm52SpecDecOneEngineForCausalLM
 from .ops.gemm.low_m import install_low_m_methods
 
@@ -134,6 +135,8 @@ class ModelingV2Glm52Nvfp4Sm107HighThroughput(
     """A GLM-owned decoder and MTP stack with DEP4/DEP16 checkpoint and KV layouts."""
 
     supports_nvfp4_kv_cache = True
+    uses_catalog_megamoe = True
+    uses_megamoe_workspace = staticmethod(uses_megamoe_workspace)
     # The owner-worklist gather consumes 320-byte residual KV rows.
     prefers_nvfp4_mla_residual_layout = True
     #: The step targets ``_select_target`` hands the steps to.
