@@ -782,6 +782,15 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         return True
 
+    @property
+    def engine_dead(self) -> bool:
+        """Whether the engine is known dead (a worker died or a fatal error was recorded).
+
+        ``_mark_engine_dead`` can set the sticky flag before the fatal error
+        is recorded, so check both.
+        """
+        return self._engine_dead or self._fatal_error is not None
+
     def _set_fatal_error(self, error: BaseException) -> None:
         """Record the fatal error, then unblock every pending request.
 
@@ -1904,7 +1913,8 @@ class GenerationExecutorProxy(GenerationExecutor):
             True if the request was sent or queued for delivery, False if it was
             dropped by a closed ``_request_sender`` during shutdown.
         """
-        if self._serve_engine_wire_mode != "off":
+        wire_mode = self._serve_engine_wire_mode
+        if wire_mode != "off":
             original_request = None
             if (self._frontend_postproc_pool is not None
                     and isinstance(request, GenerationRequest)
@@ -1915,7 +1925,7 @@ class GenerationExecutorProxy(GenerationExecutor):
             from .zmq_wire import proxy_send_request
             if proxy_send_request(self.request_queue,
                                   request,
-                                  mode=self._serve_engine_wire_mode,
+                                  mode=wire_mode,
                                   frontend_id=getattr(self, "_frontend_id", 0),
                                   request_sender=self._request_sender,
                                   session_key=getattr(self, "_wire_session_key",
