@@ -944,19 +944,18 @@ def _ctx_request(request_id: int, chunk: int) -> SimpleNamespace:
 
 
 def _admission_config(max_uncharged_parks: int = 2) -> SimpleNamespace:
-    return SimpleNamespace(
-        admission_query=SimpleNamespace(
-            max_uncharged_parks=max_uncharged_parks, max_offer_deferrals=16
-        )
-    )
+    return SimpleNamespace(admission_query=SimpleNamespace(max_uncharged_parks=max_uncharged_parks))
 
 
 def _admission_executor(scheduler) -> PyExecutor:
     """An executor whose connector can be asked at admission, with `scheduler` installed."""
     executor = _executor()
     executor._kv_connector_config = _admission_config()
-    executor.kv_connector_manager.admission_query_capable = True
-    executor.kv_connector_manager.prefix_reservations_enabled = False
+    connector = executor.kv_connector_manager
+    # Instance attributes of the real manager, so not on the Mock spec.
+    connector.enable_attention_dp = False
+    connector.admission_query_capable = True
+    connector.prefix_reservations_enabled = False
     executor.scheduler = scheduler
     executor.disable_overlap_scheduler = True
     return executor
@@ -969,7 +968,7 @@ def test_an_uncharged_request_that_did_not_park_fails_stop(monkeypatch) -> None:
     failure retains DMA resources instead of taking the ordinary crash path.
     """
     executor = _prepare_batch_executor(monkeypatch, parked_ids=set())
-    executor._admission_query_scheduler = SimpleNamespace(uncharged_park_ids=frozenset({1}))
+    executor.scheduler = SimpleNamespace(uncharged_park_ids=frozenset({1}))
     batch = SimpleNamespace(context_requests=[_ctx_request(1, 8192)])
     with pytest.raises(RuntimeError, match="did not park"):
         executor._kv_connector_prepare_batch(batch)
@@ -979,7 +978,7 @@ def test_an_uncharged_request_that_did_not_park_fails_stop(monkeypatch) -> None:
 
 def test_an_uncharged_request_that_parked_passes(monkeypatch) -> None:
     executor = _prepare_batch_executor(monkeypatch, parked_ids={1})
-    executor._admission_query_scheduler = SimpleNamespace(uncharged_park_ids=frozenset({1}))
+    executor.scheduler = SimpleNamespace(uncharged_park_ids=frozenset({1}))
     batch = SimpleNamespace(context_requests=[_ctx_request(1, 8192), _ctx_request(2, 4096)])
     executor._kv_connector_prepare_batch(batch)
     assert [r.py_request_id for r in batch.context_requests] == [2]
@@ -987,17 +986,20 @@ def test_an_uncharged_request_that_parked_passes(monkeypatch) -> None:
     executor.kv_connector_manager.worker.start_load_kv.assert_called_once()
 
 
-def test_admission_query_resolves_the_v2_scheduler_through_a_wrapper() -> None:
+def test_admission_query_finds_the_v2_scheduler_through_a_wrapper() -> None:
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 
     inner = object.__new__(KVCacheV2Scheduler)
+    inner.chunking_enabled = False
     executor = _admission_executor(SimpleNamespace(scheduler=inner))
-    assert executor._resolve_admission_query_scheduler() is inner
-    # Off unless configured, including on an executor built without __init__.
+    executor._check_admission_query_config()
+    # Off unless configured, including on an executor built without __init__:
+    # nothing is checked, so a scheduler without the V2 one passes.
+    executor.scheduler = SimpleNamespace()
     executor._kv_connector_config = SimpleNamespace(admission_query=None)
-    assert executor._resolve_admission_query_scheduler() is None
+    executor._check_admission_query_config()
     del executor._kv_connector_config
-    assert executor._resolve_admission_query_scheduler() is None
+    executor._check_admission_query_config()
 
 
 @pytest.mark.parametrize("chunking", [False, True])
@@ -1010,7 +1012,7 @@ def test_admission_query_is_logged_only_when_the_scheduler_asks(monkeypatch, chu
     executor = _admission_executor(inner)
     info = Mock()
     monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.py_executor.logger.info", info)
-    assert executor._resolve_admission_query_scheduler() is inner
+    executor._check_admission_query_config()
     assert info.called is chunking
     if chunking:
         assert "admission_query is on" in info.call_args.args[0]
@@ -1025,7 +1027,7 @@ def test_admission_query_is_refused_where_unchecked(problem) -> None:
     )
     executor.disable_overlap_scheduler = problem != "overlap_scheduler"
     with pytest.raises(NotImplementedError, match="admission_query"):
-        executor._resolve_admission_query_scheduler()
+        executor._check_admission_query_config()
 
 
 @pytest.mark.parametrize(
@@ -1051,9 +1053,63 @@ def test_admission_query_without_capability_only_warns(monkeypatch, setting, rea
         connector.capacity_only = True
     warning = Mock()
     monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.py_executor.logger.warning", warning)
-    assert executor._resolve_admission_query_scheduler() is None
+    executor._check_admission_query_config()
     warning.assert_called_once()
     assert reason in warning.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "case, refused",
+    [
+        ("overlap_scheduler", True),
+        ("no_overlap_scheduler", False),
+        ("unset", False),
+        # Attention DP also reads as not capable; see test_connector_adp.py.
+        ("not_capable", False),
+        ("capacity_only", False),
+        ("reserves_prefix", False),
+    ],
+)
+def test_the_creator_refuses_admission_query_with_the_overlap_scheduler(case, refused) -> None:
+    """Startup refuses it before KV cache estimation and warmup, where the executor would raise.
+
+    Where the executor only warns, startup accepts it. A scheduler that
+    implements reserve_prefix may reserve its prefix instead, so the
+    executor's check decides that case.
+    """
+    from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
+        KvCacheConnectorScheduler,
+    )
+    from tensorrt_llm._torch.pyexecutor.py_executor_creator import (
+        _validate_connector_admission_query,
+    )
+    from tensorrt_llm.llmapi.llm_args import KvCacheConnectorAdmissionConfig
+
+    class Declaring(KvCacheConnectorScheduler):
+        supports_admission_query = True
+
+    class Reserving(Declaring):
+        def reserve_prefix(self, request, num_computed_tokens, reservation_id):
+            raise AssertionError("not called at startup")
+
+    connector = SimpleNamespace(
+        admission_query_capable=case != "not_capable",
+        capacity_only=case == "capacity_only",
+        shutdown=Mock(),
+    )
+    args = (
+        None if case == "unset" else KvCacheConnectorAdmissionConfig(max_uncharged_parks=1),
+        connector,
+        Reserving if case == "reserves_prefix" else Declaring,
+        case == "no_overlap_scheduler",
+    )
+    if refused:
+        with pytest.raises(NotImplementedError, match="disable_overlap_scheduler=True"):
+            _validate_connector_admission_query(*args)
+        connector.shutdown.assert_called_once()
+    else:
+        _validate_connector_admission_query(*args)
+        connector.shutdown.assert_not_called()
 
 
 @pytest.mark.parametrize("request_count", [0, 2])

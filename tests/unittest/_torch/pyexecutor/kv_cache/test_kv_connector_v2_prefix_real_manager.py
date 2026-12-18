@@ -44,7 +44,7 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
 )
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, KvCacheConnectorAdmissionConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     BAD_PAGE_INDEX,
@@ -436,20 +436,6 @@ def test_freeing_the_allocation_makes_the_request_askable_again(manager, connect
     run(manager, request)
 
     assert len(connector.queries) == 2
-
-
-def test_a_replay_drops_the_preemption_marker(manager, connector):
-    """The marker is for the admission that keeps pages another request gave up;
-    a recompute-paused requester replays from scratch and holds none of them."""
-    request = make_request()
-    assert schedule(manager, request)
-    run(manager, request)
-    request.py_preempted_for_pages = True
-    manager.free_resources(request)
-
-    request.reset_for_recompute(PROMPT_LEN)
-
-    assert request.py_preempted_for_pages is False
 
 
 def test_a_dropped_context_allocation_commits_nothing_and_is_asked_again(
@@ -1506,7 +1492,7 @@ def test_admission_books_a_shifting_offer_on_real_pages(
     connector.num_matched = 64
     connector.admission_query_capable = True
     request = make_request()
-    scheduler = _admission_scheduler(manager, connector_admission_query=True)
+    scheduler = _admission_scheduler(manager, connector_admission=KvCacheConnectorAdmissionConfig())
 
     output = scheduler.schedule_request([request], set())
 
@@ -1528,8 +1514,8 @@ def test_admission_books_a_shifting_offer_on_real_pages(
     assert connector.commits == [(request.py_request_id, 64, False)]
 
 
-def test_admission_deferral_releases_real_pages() -> None:
-    """A first chunk whose offer cannot be covered gives its real pages back and is asked afresh."""
+def test_admission_without_pages_for_the_window_is_admitted_in_the_same_pass() -> None:
+    """A first chunk whose shifted window does not fit keeps its real pages and runs in the same pass."""
     connector = FakeConnectorManager(num_matched=64)
     connector.admission_query_capable = True
     torch.cuda.init()
@@ -1560,25 +1546,21 @@ def test_admission_deferral_releases_real_pages() -> None:
 
         request = make_request()
         scheduler = _admission_scheduler(
-            manager, connector_admission_query=True, max_connector_offer_deferrals=1
+            manager, connector_admission=KvCacheConnectorAdmissionConfig()
         )
 
         output = scheduler.schedule_request([request], set())
 
-        assert output.context_requests == []
-        assert request.py_request_id not in manager.kv_cache_map
-        assert connector.forgotten == [request.py_request_id]
-        assert request.py_connector_offer_deferrals == 1
-        assert request.context_current_position == 0
-        assert connector.queries == [(request.py_request_id, 0)]
-
-        # At the bound the request is admitted with the pages its chunk holds.
-        output = scheduler.schedule_request([request], set())
-
+        # Admitted with the pages its chunk holds; nothing is released.
         assert [req.py_request_id for req in output.context_requests] == [request.py_request_id]
         assert request.py_request_id in manager.kv_cache_map
+        assert connector.forgotten == []
+        assert connector.queries == [(request.py_request_id, 0)]
+
         run(manager, request)
-        assert connector.queries == [(request.py_request_id, 0)] * 2
+
+        # The admission-time answer was used, not asked again.
+        assert connector.queries == [(request.py_request_id, 0)]
         # The shifted window cannot grow and the capped fallback cannot advance.
         assert connector.commits == [(request.py_request_id, 0, False)]
         assert request.context_current_position == 0
@@ -1590,23 +1572,3 @@ def test_admission_deferral_releases_real_pages() -> None:
         del manager
         gc.collect()
         torch.cuda.empty_cache()
-
-
-def test_admission_off_keeps_the_final_batch_query(
-    manager: KVCacheManagerV2, connector: FakeConnectorManager
-) -> None:
-    """Without kv_connector_config.admission_query a capable connector is asked in prepare_resources only."""
-    connector.num_matched = 64
-    connector.admission_query_capable = True
-    request = make_request()
-    scheduler = _admission_scheduler(manager)
-
-    output = scheduler.schedule_request([request], set())
-
-    assert [req.py_request_id for req in output.context_requests] == [request.py_request_id]
-    assert connector.queries == []
-
-    run(manager, request)
-
-    assert connector.queries == [(request.py_request_id, 0)]
-    assert connector.commits == [(request.py_request_id, 64, False)]

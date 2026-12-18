@@ -33,8 +33,8 @@ Includes:
       prefix match length from the KV cache radix tree
     - ConversationAwareADPRouter: explicit conversation-to-rank affinity
     - WorkAwareADPRouter: balances ranks by estimated uncached prefill on
-      servers whose KV cache connector restores prefixes from a pool shared
-      by all ranks
+      servers whose KV cache connector saves their prompts to a pool that
+      all ranks load from
 """
 
 from __future__ import annotations
@@ -45,6 +45,7 @@ import math
 import random
 from abc import ABC, abstractmethod
 from collections import OrderedDict, namedtuple
+from collections.abc import Hashable
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
@@ -248,7 +249,7 @@ def plan_kv_balanced_admission(
     return plan
 
 
-def _lru_put(table: OrderedDict, key, value, cap: int) -> None:
+def _lru_put(table: OrderedDict, key: Hashable, value: object, cap: int) -> None:
     """Insert or refresh `key` as most recent, then evict the oldest entries above `cap`."""
     table[key] = value
     table.move_to_end(key)
@@ -256,7 +257,7 @@ def _lru_put(table: OrderedDict, key, value, cap: int) -> None:
         table.popitem(last=False)
 
 
-def _attention_dp_relax(req_item) -> bool:
+def _attention_dp_relax(req_item: RequestQueueItem) -> bool:
     """Sort key that puts requests with a strict `attention_dp_rank` first."""
     scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
     if scheduling_params is None or scheduling_params.attention_dp_rank is None:
@@ -265,12 +266,12 @@ def _attention_dp_relax(req_item) -> bool:
     return True if relax is None else relax
 
 
-def _num_sequences(req_item) -> int:
+def _num_sequences(req_item: RequestQueueItem) -> int:
     """Active requests a queue item becomes: the parent and each n>1 child."""
     return 1 + len(req_item.child_req_ids or ())
 
 
-def _parked_for_connector_load(req) -> bool:
+def _parked_for_connector_load(req: LlmRequest) -> bool:
     """A context request waiting on an asynchronous KV cache connector load.
 
     The connector parks it in DISAGG_GENERATION_TRANS_IN_PROGRESS
@@ -367,10 +368,10 @@ class ADPRouter(ABC):
                 disabled; ignored by ConversationAwareADPRouter and
                 KVCacheAwareADPRouter.
             kv_connector_manager: The executor's KV cache connector manager (may
-                be None). WorkAwareADPRouter needs one whose ranks restore
-                prefixes from storage they share
-                (`KvCacheConnectorManager.shares_prefixes_across_ranks`), so a
-                conversation's earlier prompt is restorable on any rank.
+                be None). WorkAwareADPRouter needs one that saves this server's
+                prompts to storage every rank loads from
+                (`KvCacheConnectorManager.shares_prefixes_across_ranks`). A
+                conversation's earlier prompt is then restorable on any rank.
 
         Returns:
             A ConversationAwareADPRouter if kv_cache_routing_conversation_affinity
@@ -464,25 +465,22 @@ class ADPRouter(ABC):
                 account_for_in_transfer=attention_dp_config.kv_cache_routing_account_for_in_transfer,
             )
 
-        # `is True`: unvalidated (Mock) configs carry truthy auto-attributes.
-        if (
-            attention_dp_config is not None
-            and attention_dp_config.enable_work_aware_routing is True
-        ):
+        if attention_dp_config is not None and attention_dp_config.enable_work_aware_routing:
             if (
                 kv_connector_manager is not None
-                and kv_connector_manager.shares_prefixes_across_ranks is True
+                and kv_connector_manager.shares_prefixes_across_ranks
             ):
                 return WorkAwareADPRouter(dist=dist, has_seq_slot_headroom=has_seq_slot_headroom)
             # The KV-cache estimation executor is built without its connector
             # (create_py_executor); the final executor decides, so stay quiet here.
-            if getattr(kv_cache_manager, "is_estimating_kv_cache", False) is not True:
+            if not getattr(kv_cache_manager, "is_estimating_kv_cache", False):
                 logger.warning(
                     "attention_dp_config.enable_work_aware_routing requires a KV cache "
-                    "connector whose attention-DP ranks restore prefixes from a pool they "
-                    "share (KvCacheConnectorWorker.shares_prefixes_across_ranks; for "
-                    "mooncake-store, a role that loads, and no host_tier_chain on a role "
-                    "that saves); falling back to load-based attention-DP routing."
+                    "connector that saves this server's prompts to a pool every "
+                    "attention-DP rank loads from "
+                    "(KvCacheConnectorWorker.shares_prefixes_across_ranks). For "
+                    "mooncake-store, that is role 'both' without host_tier_chain, on a "
+                    "disaggregated server. Falling back to load-based attention-DP routing."
                 )
 
         router = DefaultADPRouter(
@@ -967,14 +965,7 @@ class DefaultADPRouter(ADPRouter):
             )
             return all_ranks_new_requests, expected_num_active_requests
 
-        def get_relax_value(req_item):
-            scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
-            if scheduling_params is None or scheduling_params.attention_dp_rank is None:
-                return True
-            val = scheduling_params.attention_dp_relax
-            return True if val is None else val
-
-        sorted_requests = sorted(new_requests, key=get_relax_value)
+        sorted_requests = sorted(new_requests, key=_attention_dp_relax)
 
         remaining_unscheduled = self._assign_explicit_dp_ranks(
             sorted_requests,
@@ -1283,14 +1274,7 @@ class KVCacheAwareADPRouter(ADPRouter):
         all_ranks_num_active_requests = [s.num_active_requests for s in all_rank_states]
         all_ranks_num_active_tokens = [float(s.num_active_tokens) for s in all_rank_states]
 
-        def get_relax_value(req_item):
-            scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
-            if scheduling_params is None or scheduling_params.attention_dp_rank is None:
-                return True
-            val = scheduling_params.attention_dp_relax
-            return True if val is None else val
-
-        sorted_requests = sorted(new_requests, key=get_relax_value)
+        sorted_requests = sorted(new_requests, key=_attention_dp_relax)
 
         # Strict ``attention_dp_rank`` is honoured first; relaxed requests
         # fall back to the smallest unwarmed rank until every rank has been
@@ -1539,10 +1523,7 @@ class ConversationAwareADPRouter(ADPRouter):
 
     def _record_target_rank(self, conv_id: str, rank: int) -> None:
         """Bind/refresh the rank a conversation is pinned to (LRU-touch + evict)."""
-        self._conv_to_rank[conv_id] = rank
-        self._conv_to_rank.move_to_end(conv_id)
-        while len(self._conv_to_rank) > self._max_sessions:
-            self._conv_to_rank.popitem(last=False)
+        _lru_put(self._conv_to_rank, conv_id, rank, self._max_sessions)
 
     def set_publish_uncached_estimate(self, enabled: bool) -> None:
         """Publish py_uncached_prefill_tokens while the scheduler's long-prefill demotion uses
@@ -1571,10 +1552,7 @@ class ConversationAwareADPRouter(ADPRouter):
             if previous is not None and previous[1] == rank and previous[0] <= prompt_len:
                 estimate = prompt_len - previous[0]
             if home_rank is None or rank == home_rank:
-                self._conv_last_prompt[conv_id] = (prompt_len, rank)
-                self._conv_last_prompt.move_to_end(conv_id)
-                while len(self._conv_last_prompt) > self._max_sessions:
-                    self._conv_last_prompt.popitem(last=False)
+                _lru_put(self._conv_last_prompt, conv_id, (prompt_len, rank), self._max_sessions)
         request.py_uncached_prefill_tokens = estimate
 
     def pop_requests(
@@ -1797,6 +1775,8 @@ class ConversationAwareADPRouter(ADPRouter):
             all_ranks_new_requests[rank].append(req_item)
             all_ranks_num_active_requests[rank] += 1
 
+        # Not `_attention_dp_relax`: a request with attention_dp_relax=False sorts
+        # first here even without an attention_dp_rank, and placement relies on it.
         def get_relax_value(req_item):
             scheduling_params = getattr(req_item.request, "py_scheduling_params", None)
             if scheduling_params is None:
@@ -1929,16 +1909,22 @@ class WorkAwareADPRouter(ADPRouter):
 
     The estimate for a request is how much its prompt grew over an earlier
     request of the same conversation (the earlier prompt is the reusable part).
-    Each conversation keeps the prompt lengths of its latest requests, and
-    growth is measured from the longest one the new prompt can extend, so
-    requests that share a conversation id but not a prefix (an agent's side
-    requests under one session id) do not erase its main thread; a request
-    that extends none of them counts its whole prompt.
+    The router measures growth from the longest recorded prompt length that
+    does not exceed the new prompt's length. A request with no such length
+    counts its whole prompt. Each conversation keeps its 8 latest prompt
+    lengths (`CONVERSATION_HISTORY`). A shorter side request, such as an
+    agent's side request under one session id, therefore does not reset the
+    main thread's base. The router charges a longer side request only its growth
+    over the main thread. It can then become the base for the main thread's
+    next turn, so the router undercharges that turn.
     A rank's load is the prefill its requests still in the context phase,
-    or parked for an asynchronous connector load, have left: the estimate
-    until a request starts, then its remaining context. Each new request goes,
-    largest first, to the least-loaded rank with room for it; an n>1 request
-    takes a slot, and adds the estimate, for each of its sequences.
+    or parked for an asynchronous connector load, have left. Once the
+    connector answers for a request's allocation, that is its remaining
+    context; before, it is the smaller of the estimate and the remaining
+    context.
+    Each new request goes, largest first, to the least-loaded rank with room
+    for it; an n>1 request takes a slot, and adds the estimate, for each of
+    its sequences.
 
     Every rank routes the same new requests in the same order, so the
     conversation and per-request bookkeeping stay identical across ranks.
@@ -1946,11 +1932,17 @@ class WorkAwareADPRouter(ADPRouter):
     `prompts_to_owners` only rank 0 holds the prompts and the other ranks
     route copies that carry their length instead.
 
-    Intended for context servers whose KV cache connector restores prefixes
-    from a pool shared by all attention-DP ranks: a conversation's earlier
-    prompt is restorable on whichever rank a later request lands, so the
-    estimate does not depend on the rank. `ADPRouter.create` builds it only
-    when the connector reports `shares_prefixes_across_ranks`.
+    Use it on context servers whose KV cache connector saves the prompts
+    they compute to a pool that every attention-DP rank loads from. A
+    conversation's earlier prompt is then restorable on whichever rank a later
+    request lands, so the estimate does not depend on the rank.
+    `ADPRouter.create` builds it only when the connector reports
+    `shares_prefixes_across_ranks`. Across routing calls, the estimate assumes
+    an earlier request's prompt is in the pool by the time a later one
+    prefills. The router therefore undercharges a follow-up that arrives
+    before its predecessor finishes prefilling and saving. It also
+    undercharges a follow-up whose predecessor never prefilled, for example
+    one that the client cancels after routing.
 
     Only `route_requests` changes the two tables, including their LRU order,
     and it runs on every rank with the same gathered states and broadcast
@@ -1986,7 +1978,7 @@ class WorkAwareADPRouter(ADPRouter):
         )
 
     @staticmethod
-    def _conversation_id(req_item) -> Optional[str]:
+    def _conversation_id(req_item: RequestQueueItem) -> Optional[str]:
         # The request's own conversation_id, never subagent_affinity_id: sub-agents
         # have prompts of their own (same rule as ConversationAwareADPRouter's estimate).
         params = getattr(req_item.request, "py_conversation_params", None)
@@ -2019,7 +2011,8 @@ class WorkAwareADPRouter(ADPRouter):
         conv_id = self._conversation_id(req_item)
         work = prompt_len
         if conv_id is not None:
-            # Growth over the longest earlier prompt this one can extend.
+            # Growth over the longest recorded prompt length that does not
+            # exceed this prompt's length.
             base = max(
                 (n for n in self._conv_prompt_lens.get(conv_id, ()) if n <= prompt_len),
                 default=None,
@@ -2106,12 +2099,17 @@ class WorkAwareADPRouter(ADPRouter):
         for req in active_requests:
             if not (req.is_context_init_state or _parked_for_connector_load(req)):
                 continue
-            if req.context_current_position > 0:
-                # A started prefill, chunked or past its reused prefix, has
-                # exactly its remaining context left (as `_pending_prefill_tokens`).
-                load += req.context_remaining_length
+            remaining = req.context_remaining_length
+            if req.py_connector_allocation_reported:
+                # The connector answered for this allocation and the cursor sits
+                # at the served end, before any park, so the remainder is exact.
+                load += remaining
             else:
-                load += self._estimated_work.get(req.py_request_id, req.py_orig_prompt_len)
+                # Not answered yet, for example a first chunk dropped after
+                # scheduling: its cursor sits at the local match, and the pool
+                # may serve more.
+                estimate = self._estimated_work.get(req.py_request_id, req.py_orig_prompt_len)
+                load += min(estimate, remaining)
         return RankState(
             rank=self.dist.tp_rank,
             num_active_requests=len(active_requests),

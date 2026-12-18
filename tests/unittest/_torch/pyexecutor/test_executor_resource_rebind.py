@@ -136,8 +136,6 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
 
     slots.shutdown = shutdown_slots
     ex.resource_manager.resource_managers.move_to_end(ResourceManagerType.KV_CACHE_MANAGER)
-    # Set, as the connector bring-up sets it; the class default is None.
-    ex._admission_query_scheduler = object()
     ex.release_resources()
 
     assert slots.slot_manager.slot_mapping == {}
@@ -166,8 +164,6 @@ def test_release_preserves_model_and_orders_gpu_teardown(executor):
     assert engine.attn_metadata is None
     assert ex.resource_manager is None
     assert ex.scheduler is None
-    # It holds the KV cache V2 scheduler, and with it the retired manager.
-    assert ex._admission_query_scheduler is None
     assert ex.kv_cache_transceiver is None
     assert ex.hang_detector is None  # Drops the old transceiver's status-provider reference.
     assert (

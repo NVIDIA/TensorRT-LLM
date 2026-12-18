@@ -311,15 +311,19 @@ class KvCacheConnectorWorker(ABC):
 
     @property
     def shares_prefixes_across_ranks(self) -> bool:
-        """Whether every attention-DP rank restores prefixes from storage they share.
+        """Whether the prompts this server computes load back on every attention-DP rank.
 
-        True promises that this worker loads prefixes from that storage, that a
-        prefix stays there after one rank loads it, and that a prefix this
-        worker saves goes there once it is computed, not later (for example
-        when a cache tier below GPU drops it). `WorkAwareADPRouter` relies on
-        it: it charges a request only its prompt growth over an earlier
-        request of the same conversation, wherever that request ran. Must
-        answer the same on every rank.
+        True promises that this worker saves the prompts this server computes
+        to storage that every rank shares, except for requests it skips. It
+        saves a prompt when the forward pass computes it, not when a cache tier
+        below GPU drops it. Every rank loads prefixes from that storage, and a
+        prefix stays there after one rank loads it. mooncake-store, for
+        example, skips LoRA requests and, under attention DP, requests that are
+        not context-only. `WorkAwareADPRouter` relies on this answer: it
+        charges a request only its prompt growth over an earlier request of
+        the same conversation. It therefore undercharges the follow-ups of
+        requests that the worker skips, and requests that the pool does not
+        serve. The answer must match on every rank.
         """
         return False
 
@@ -569,9 +573,10 @@ class KvCacheConnectorScheduler(ABC):
     #: final (`kv_connector_config.admission_query`). The contract:
     #: - the answer has no effect beyond itself until `update_state_after_alloc`;
     #: - asking again for the same allocation replaces the earlier answer;
-    #: - a query may be followed by `request_reset` and another query with no
-    #:   `update_state_after_alloc` in between, which is how a deferred first
-    #:   chunk gives its pages back.
+    #: - the runtime may call `request_reset` between two queries, with no
+    #:   `update_state_after_alloc` in between. It does so when the KV cache
+    #:   manager frees the allocation (`free_resources`), for example from
+    #:   `KVCacheV2Scheduler.release_context_admission`.
     #: A request asked at admission can still be dropped before
     #: `prepare_resources` (by the disaggregated benchmark gate, batch waiting
     #: for generation requests, the total-KV cap, the multimodal scheduler
@@ -615,6 +620,20 @@ class KvCacheConnectorScheduler(ABC):
         """
         Get the number of tokens that can be loaded from remote KV cache.
         This does not include the tokens already matched on device (indicated by `num_computed_tokens`).
+
+        The runtime asks at most once per KV allocation, after the batch is
+        final. With `kv_connector_config.admission_query` set, the KV cache
+        manager V2 scheduler may also ask a scheduler that declares
+        `supports_admission_query` while it admits the request. It can then
+        ask again for the same allocation, and the newest answer replaces
+        earlier ones. The runtime can also call `request_reset` between two
+        queries, with no `update_state_after_alloc` in between. Such a
+        connector's answer must therefore have no effect beyond itself, and
+        must start no transfer, before `update_state_after_alloc`. A later
+        query may replace the per-request state it keeps. A connector that
+        does not declare it keeps the legacy contract. The runtime asks it
+        once per allocation, and it may start an asynchronous transfer inside
+        the query (see `commit_new_matched_tokens`).
 
         After a reported load failure the runtime sets
         `request.py_connector_load_failed` for the rest of the request's
@@ -1030,7 +1049,7 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         enable_attention_dp: bool = False,
         context_only: bool = False,
         speculative_prefill_only: bool = False,
-        admission_query: bool = False,
+        supports_admission_query: bool = False,
     ) -> None:
         """Bind the connector halves and the modes they run in.
 
@@ -1045,10 +1064,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
                 refusing every request that is not context-only, which keeps
                 the connector's page lists append-only. Both halves must
                 declare `supports_speculative_prefill`.
-            admission_query: The connector scheduler declares
-                `KvCacheConnectorScheduler.supports_admission_query`. Decided
-                from the scheduler class, which every rank resolves, because
-                under tensor parallelism only rank 0 holds an instance.
+            supports_admission_query: The connector scheduler declares
+                `KvCacheConnectorScheduler.supports_admission_query`; only an
+                explicit True counts. Decided from the scheduler class, which
+                every rank resolves, because under tensor parallelism only
+                rank 0 holds an instance.
 
         Raises:
             ValueError: When a failure-reporting worker omits a required hook.
@@ -1077,10 +1097,11 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         #: Whether the KV cache manager may ask the connector while the
         #: scheduler admits a request; see
         #: `KvCacheConnectorScheduler.supports_admission_query`. Off under
-        #: attention DP: owners schedule independently, and the batch-start
-        #: status vote and padding in `PyExecutor._kv_connector_start_batch`
-        #: were not validated with requests admitted without a token charge.
-        self.admission_query_capable = bool(admission_query) and not enable_attention_dp
+        #: attention DP, where page booking and uncharged parks lack validation
+        #: against attention-DP balancing (`PyExecutor._balance_adp_requests`)
+        #: and the batch-start status vote and padding
+        #: (`PyExecutor._kv_connector_start_batch`).
+        self.admission_query_capable = supports_admission_query is True and not enable_attention_dp
         #: See `KvCacheConnectorWorker.reports_failed_loads`. Compared against
         #: True like `capacity_only`, and off for a role that loads nothing.
         self.reports_failed_loads = worker.reports_failed_loads is True and not self.capacity_only
@@ -1592,13 +1613,17 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
         ``load_kv_async`` passes through unmodified even on a short honour, and
         even when nothing is honoured at all -- the one pair
         ``query_num_new_matched_tokens`` rejects on the way in. A connector that
-        answered asynchronously has already started the transfer, because a
-        parked request is skipped by ``build_scheduler_output`` and so never
-        reaches ``start_load_kv``; dropping the flag would leave the request in
-        the batch and let prefill write those pages concurrently. So a connector
-        must tolerate a load whose result is discarded: the runtime parks the
-        request, waits for the load, then computes the range locally and
-        overwrites it. There is no way to say otherwise -- the ABC has no
+        answered asynchronously runs that transfer itself:
+        ``build_scheduler_output`` skips a parked request, so it never reaches
+        ``start_load_kv``. A connector that does not declare
+        ``supports_admission_query`` may start it inside the query. One that
+        declares it starts it no earlier than ``update_state_after_alloc``;
+        mooncake-store dispatches it in the next ``build_connector_meta``.
+        Dropping the flag would leave the request in the batch and let prefill
+        write those pages concurrently. So a connector must tolerate a load
+        whose result is discarded: the runtime parks the request, waits for the
+        load, then computes the range locally and overwrites it. There is no
+        way to say otherwise -- the ABC has no
         ``cancel_load``, and a parked request carries no honoured count into
         ``build_connector_meta``.
         """

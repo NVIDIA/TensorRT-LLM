@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from ..disaggregation.orchestration.cancellation import ReceiveCancellation
     from ..speculative.interface import OneModelSamplingParams
     from ..tensor_lru_cache import TensorLRUCache
+    from .kv_cache.kv_cache_manager_v2 import ConnectorAdmissionOffer
 
 
 @dataclass(slots=True)
@@ -1295,14 +1296,8 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
         # at admission (kv_connector_config.admission_query), so
         # prepare_resources uses it instead of asking again. Cleared when read
         # and when the allocation is released.
-        self.py_connector_admission_offer = None
-        # Scheduling iterations this request gave its first chunk back because
-        # the KV cache could not cover the window its admission-time connector
-        # offer moves the chunk to. Lasts for the request's lifetime.
-        self.py_connector_offer_deferrals = 0
-        # Set when the scheduler gave up a started request to free pages for
-        # this one, so its next admission keeps those pages rather than defer.
-        self.py_preempted_for_pages = False
+        self.py_connector_admission_offer: Optional[
+            "ConnectorAdmissionOffer"] = None
 
         # End of the prefix served from outside the manager (a KV cache
         # connector's load, or a staging fetch the request resumes from) retained
@@ -1479,8 +1474,6 @@ class LlmRequest(tensorrt_llm.bindings.internal.batch_manager.LlmRequest):
                                          clear_draft_tokens=True)
         # The replay prefills against the prefix cache as it is now.
         self.py_uncached_prefill_probed = False
-        # The replay holds none of the pages a preemption freed for it.
-        self.py_preempted_for_pages = False
 
     @property
     def py_admitted_max_tokens(self) -> int:

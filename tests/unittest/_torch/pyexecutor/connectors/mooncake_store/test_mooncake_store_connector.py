@@ -52,6 +52,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheRegion,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import gpudirect as gpudirect_module
+from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as worker_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.addressing import (
@@ -98,6 +99,7 @@ from tensorrt_llm.llmapi.llm_args import (
     AttentionDpConfig,
     AutoDecodingConfig,
     Eagle3DecodingConfig,
+    KvCacheConnectorAdmissionConfig,
     MTPDecodingConfig,
     NGramDecodingConfig,
     SADecodingConfig,
@@ -339,6 +341,7 @@ def make_llm_args(
     local_reuse_backoff: str = "off",
     speculative_config: SpeculativeConfig | None = None,
     disable_overlap_scheduler: bool = True,
+    admission_query: KvCacheConnectorAdmissionConfig | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         model="/models/test-model",
@@ -361,6 +364,7 @@ def make_llm_args(
                 exclusive_pool=False,
                 local_reuse_backoff=local_reuse_backoff,
             ),
+            admission_query=admission_query,
         ),
     )
 
@@ -2177,20 +2181,20 @@ def test_worker_accepts_shared_one_model_draft_and_capacity_role(
     "role, host_tier_chain, shares",
     [
         ("both", False, True),
-        ("consumer", False, True),
+        # Never saves, so this server's own prompts never reach the pool.
+        ("consumer", False, False),
         # Never loads, so another rank's prefix is recomputed here.
         ("producer", False, False),
         ("capacity", False, False),
         # Pages reach the pool only when the host tier drops them.
         ("both", True, False),
-        # The chain runs only for a role that saves.
-        ("consumer", True, True),
+        ("consumer", True, False),
     ],
 )
 def test_worker_reports_whether_ranks_share_prefixes(
     store_config, fake_store, role, host_tier_chain, shares
 ):
-    """Work-aware attention-DP routing assumes a saved prefix is restorable on every rank."""
+    """Work-aware attention-DP routing assumes this server's prompts come back on every rank."""
     set_pool_setting(store_config, role=role)
     with make_worker(fake_store) as worker:
         # Read from mooncake_store.host_tier_chain at construction.
@@ -2201,7 +2205,7 @@ def test_worker_reports_whether_ranks_share_prefixes(
 @pytest.mark.parametrize(
     "role, host_tier_chain, router",
     [
-        ("consumer", False, WorkAwareADPRouter),
+        ("consumer", False, DefaultADPRouter),
         ("both", False, WorkAwareADPRouter),
         ("producer", False, DefaultADPRouter),
         ("capacity", False, DefaultADPRouter),
@@ -4262,6 +4266,31 @@ def test_scheduler_declares_admission_queries() -> None:
     assert MooncakeStoreConnectorScheduler.supports_admission_query is True
 
 
+@pytest.mark.parametrize(
+    "max_uncharged_parks, async_load, warned",
+    [(1, False, True), (1, True, False), (0, False, False)],
+    ids=["sync_offers", "async_offers", "no_parks"],
+)
+def test_scheduler_warns_when_no_chunk_can_park(
+    store_config: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    max_uncharged_parks: int,
+    async_load: bool,
+    warned: bool,
+) -> None:
+    """Only an asynchronous offer parks, so max_uncharged_parks needs async_load."""
+    if async_load:
+        enable_async_load(store_config)
+    warnings = []
+    monkeypatch.setattr(scheduler_module.logger, "warning", warnings.append)
+    MooncakeStoreConnectorScheduler(
+        make_llm_args(
+            admission_query=KvCacheConnectorAdmissionConfig(max_uncharged_parks=max_uncharged_parks)
+        )
+    )
+    assert sum("max_uncharged_parks" in message for message in warnings) == int(warned)
+
+
 def test_scheduler_repeated_query_replaces_the_answer(store_config: Path) -> None:
     """A request asked at admission and asked again is served by the last answer only."""
     scheduler = make_scheduler(store_config, hit_blocks=2)
@@ -4271,8 +4300,6 @@ def test_scheduler_repeated_query_replaces_the_answer(store_config: Path) -> Non
     scheduler._worker.hit_blocks = 3
     assert scheduler.get_num_new_matched_tokens(request, 0) == (3 * TOKENS_PER_BLOCK, False)
     assert len(scheduler._worker.queries) == 2
-    # The chain is kept and extended idempotently, not rebuilt.
-    assert len(scheduler._requests[1].chain.hashes) == 5
 
     pages = [10, 11, 12, 13, 14]
     settle_offer(scheduler, request, 3 * TOKENS_PER_BLOCK, pages)
@@ -4302,17 +4329,20 @@ def test_scheduler_repeated_query_replaces_the_answer(store_config: Path) -> Non
 
 
 def test_scheduler_query_reset_query_is_clean(store_config: Path) -> None:
-    """A deferred first chunk gives its pages back between two queries."""
+    """The KV cache manager can free an allocation between two queries.
+
+    `free_resources` resets the request, for example from
+    `KVCacheV2Scheduler.release_context_admission`. The next query serves
+    only the new answer.
+    """
     scheduler = make_scheduler(store_config, hit_blocks=2)
     tokens = list(range(5 * TOKENS_PER_BLOCK))
     request = make_request(1, tokens)
     scheduler.get_num_new_matched_tokens(request, 0)
-    first_state = scheduler._requests[1]
 
     scheduler.request_reset(request)
     scheduler._worker.hit_blocks = 1
     assert scheduler.get_num_new_matched_tokens(request, 0) == (TOKENS_PER_BLOCK, False)
-    assert scheduler._requests[1] is not first_state
 
     pages = [20, 21, 22, 23, 24]
     settle_offer(scheduler, request, TOKENS_PER_BLOCK, pages)

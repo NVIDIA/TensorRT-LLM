@@ -4407,9 +4407,7 @@ class KVCacheManagerV2(BaseResourceManager):
         self._commit_branch_snapshots = (
             block_reuse_config.enable_branch_snapshot and self.enable_block_reuse
         )
-        has_swa_layers = self._commit_branch_snapshots and any(
-            getattr(layer, "sliding_window_size", None) for layer in self.impl.init_config.layers
-        )
+        has_swa_layers = self._commit_branch_snapshots and self._has_windowed_layer_groups
         # A paired draft pool caps the target lookup at the common reuse depth,
         # which hides the fork, so joint reuse records no SWA branch points.
         if has_swa_layers and self.enable_joint_kv_cache_reuse and not self.is_draft:
@@ -8695,13 +8693,7 @@ class KVCacheManagerV2(BaseResourceManager):
             self.enable_swa_scratch_reuse
             or self.block_reuse_policy != BlockReusePolicy.ALL_REUSABLE
         )
-        return not (
-            swa_window_only_at_chunk_end
-            and any(
-                getattr(layer, "sliding_window_size", None)
-                for layer in self.impl.init_config.layers
-            )
-        )
+        return not (swa_window_only_at_chunk_end and self._has_windowed_layer_groups)
 
     def request_prefix_snapshot(self, owner: LlmRequest, num_tokens: int) -> bool:
         """Make the first ``num_tokens`` of ``owner``'s prompt reusable once computed.
@@ -10523,7 +10515,7 @@ class KVCacheManagerV2(BaseResourceManager):
         return (
             self.kv_connector_manager is not None
             and not self.is_draft
-            and getattr(self.kv_connector_manager, "admission_query_capable", False) is True
+            and self.kv_connector_manager.admission_query_capable
             and not self.kv_connector_manager.capacity_only
             and not self._connector_reservations_enabled()
         )
@@ -10532,10 +10524,10 @@ class KVCacheManagerV2(BaseResourceManager):
         """Ask the connector while the scheduler admits `req`, and keep the answer.
 
         Called once the scheduler has sized and allocated `req`'s chunk, with
-        the guards of `_run_kv_connector_hooks`. The answer is the
-        allocation's one query: `_apply_connector_matched_prefix` uses it in
-        this pass's `prepare_resources` instead of asking again. An answer
-        left from an earlier pass is dropped first.
+        the guards of `_run_kv_connector_hooks`. `_apply_connector_matched_prefix`
+        uses the answer in this pass's `prepare_resources` instead of asking
+        again. It first drops an answer from an earlier pass, so a request that
+        the executor held or dropped gets a fresh answer.
 
         Args:
             req: The context request being admitted.
@@ -10569,11 +10561,7 @@ class KVCacheManagerV2(BaseResourceManager):
 
     @cached_property
     def _has_windowed_layer_groups(self) -> bool:
-        """Whether any layer group has a sliding window, mixed-precision tail groups included.
-
-        Read by `cover_admission_offer` on first use rather than in __init__,
-        which leaves the runtime layer list alone on its default path.
-        """
+        """Whether any layer group has a sliding window, mixed-precision tail groups included."""
         return any(
             getattr(layer, "sliding_window_size", None) for layer in self.impl.init_config.layers
         )
@@ -10596,17 +10584,18 @@ class KVCacheManagerV2(BaseResourceManager):
             req: The context request just asked by `query_connector_at_admission`.
 
         Returns:
-            False when the KV cache cannot cover the window; the scheduler then
-            gives the chunk back and asks again on a later pass. True when there
-            is nothing to grow (no answer from this pass, a miss, a trimmed
-            offer inside the chunk, a shift `_reserve_connector_prefix` would
-            refuse anyway, SWA scratch reuse, or a sliding-window layer group)
-            or the grow succeeded.
+            False when the KV cache cannot cover the window. The scheduler
+            admits the chunk anyway; `_reserve_connector_prefix` then retries
+            the grow and otherwise takes only the whole blocks its pages hold.
+            True when there is nothing to grow (no answer from this pass, a
+            miss, a trimmed offer inside the chunk, a shift
+            `_reserve_connector_prefix` would refuse anyway, SWA scratch reuse,
+            or a sliding-window layer group) or the grow succeeded.
         """
         offer = req.py_connector_admission_offer
         if offer is None or offer.epoch != self._connector_admission_epoch:
             return True
-        if getattr(self, "enable_swa_scratch_reuse", False) is True:
+        if self.enable_swa_scratch_reuse:
             # KVCacheV2Scheduler._pregrown_context_tokens reads the manager-level
             # flag and replays any capacity grown past the cursor exactly, even
             # for connector-servable caches whose per-cache scratch flag was
@@ -10700,9 +10689,10 @@ class KVCacheManagerV2(BaseResourceManager):
         end = self._connector_safe_prefix_end(req, local_end + num_tokens)
         # A connector-served prefix starves a hidden-state drafter like local
         # reuse does: leave the spec recompute tail to the forward pass.
-        # Defensive today: startup rejects a KV connector with speculative
-        # decoding on this manager (py_executor.py), so a tail never meets a
-        # connector offer until that guard is lifted.
+        # Startup allows a KV connector with speculative decoding only in
+        # speculative-prefill-only mode and for DSpark on a context_only server
+        # (py_executor.py). Of these, only DSpark sets a recompute tail
+        # (context_recompute_tail), so only it can cap an offer here today.
         limit = self.context_reuse_claim_limit(req)
         if limit is not None:
             end = min(end, max(limit, local_end))
@@ -10726,11 +10716,12 @@ class KVCacheManagerV2(BaseResourceManager):
             return False
 
         local_end = kv_cache.num_committed_tokens
-        offer = getattr(req, "py_connector_admission_offer", None)
+        offer = req.py_connector_admission_offer
         req.py_connector_admission_offer = None
         if offer is not None and offer.epoch == self._connector_admission_epoch:
-            # Asked while the scheduler admitted it, this same pass; asking
-            # again would break the one-query-per-allocation contract.
+            # The scheduler asked while it admitted `req` in this pass, and may
+            # have booked pages for that answer. Asking again could return a
+            # different offer.
             if offer.local_end != local_end:
                 raise RuntimeError(
                     f"req {req.py_request_id}: admission-time connector answer was "
@@ -12746,8 +12737,6 @@ class KVCacheManagerV2(BaseResourceManager):
         # Replay obtains fresh connector metadata for its new destination pages.
         request.py_connector_allocation_reported = False
         # An admission-time answer belongs to the allocation being released.
-        # `py_connector_offer_deferrals` is not reset: it lasts for the
-        # request's lifetime.
         request.py_connector_admission_offer = None
         # Same allocation, same lifetime. The pages the served position vouches
         # for are gone, so a replay recomputes from its own reuse match.

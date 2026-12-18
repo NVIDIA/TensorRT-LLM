@@ -192,17 +192,27 @@ def test_admission_query_is_off_under_attention_dp() -> None:
     """Owners schedule independently, so no owner is asked while it admits a request."""
     with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=1):
         manager = KvCacheConnectorManager(
-            ADPAdapterMock(), ADPAdapterMock(), enable_attention_dp=True, admission_query=True
+            ADPAdapterMock(),
+            ADPAdapterMock(),
+            enable_attention_dp=True,
+            supports_admission_query=True,
         )
     assert manager.admission_query_capable is False
 
 
 def test_admission_query_capability_under_tp() -> None:
     with patch(f"{CONNECTOR_MODULE}.mpi_rank", return_value=0):
-        capable = KvCacheConnectorManager(ADPAdapterMock(), ADPAdapterMock(), admission_query=True)
+        capable = KvCacheConnectorManager(
+            ADPAdapterMock(), ADPAdapterMock(), supports_admission_query=True
+        )
         default = KvCacheConnectorManager(ADPAdapterMock(), ADPAdapterMock())
+        # Only an explicit True counts, like the worker's declarations.
+        truthy = KvCacheConnectorManager(
+            ADPAdapterMock(), ADPAdapterMock(), supports_admission_query=MagicMock()
+        )
     assert capable.admission_query_capable is True
     assert default.admission_query_capable is False
+    assert truthy.admission_query_capable is False
 
 
 @pytest.mark.parametrize(

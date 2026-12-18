@@ -58,11 +58,11 @@ from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.scheduler import (
 from tensorrt_llm._torch.pyexecutor.connectors.page_codec import KvCachePageCodec
 from tensorrt_llm.llmapi import RequestError
 from tensorrt_llm.llmapi.llm_args import (
-    AttentionDpConfig,
     CacheTransceiverConfig,
     ColdPageQuantizationCompressionConfig,
     Eagle3DecodingConfig,
     KvCacheConfig,
+    KvCacheConnectorAdmissionConfig,
     KvCacheConnectorConfig,
     MooncakeStoreConfig,
 )
@@ -298,6 +298,48 @@ def connector_answers(monkeypatch):
 
 
 @pytest.fixture
+def admission_answers(monkeypatch):
+    """Every admission-time query's answer: whether the runtime will park the request.
+
+    Only usable when the executor runs in this process, like
+    `matched_token_counts`.
+    """
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    answers = []
+    original = KVCacheManagerV2.query_connector_at_admission
+
+    def recording(self, req):
+        parks = original(self, req)
+        answers.append(parks)
+        return parks
+
+    monkeypatch.setattr(KVCacheManagerV2, "query_connector_at_admission", recording)
+    return answers
+
+
+@pytest.fixture
+def waived_charges(monkeypatch):
+    """Every admission-time charge decision: True when the scheduler waived the chunk's charge.
+
+    Only usable when the executor runs in this process, like
+    `matched_token_counts`.
+    """
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
+
+    waived = []
+    original = KVCacheV2Scheduler._query_connector_and_waive_charge
+
+    def recording(self, req, budget, chunk_tokens):
+        uncharged = original(self, req, budget, chunk_tokens)
+        waived.append(uncharged)
+        return uncharged
+
+    monkeypatch.setattr(KVCacheV2Scheduler, "_query_connector_and_waive_charge", recording)
+    return waived
+
+
+@pytest.fixture
 def single_process_worker(monkeypatch):
     monkeypatch.setenv("TLLM_WORKER_USE_SINGLE_PROCESS", "1")
     yield
@@ -481,7 +523,7 @@ def test_mooncake_e2e_cross_engine_prefix_reuse_with_compressed_cold_pages(
 
 @pytest.mark.threadleak(enabled=False)
 def test_mooncake_e2e_async_load_matches_sync_tokens(
-    single_process_worker, mooncake_pool, connector_answers
+    single_process_worker, mooncake_pool, connector_answers, admission_answers, waived_charges
 ):
     """A prefix loaded on background threads replays like one loaded in the iteration.
 
@@ -490,6 +532,10 @@ def test_mooncake_e2e_async_load_matches_sync_tokens(
     request is parked while a load thread fills its pages through that thread's
     own staging slots, and only rejoins the batch once they landed. Pages reported before they
     landed, or scattered into the wrong slots, diverge early.
+
+    A third engine asks the pool while it admits the request
+    (`kv_connector_config.admission_query`). It parks the request without a
+    token charge, and its tokens must agree too.
     """
     sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
 
@@ -529,6 +575,45 @@ def test_mooncake_e2e_async_load_matches_sync_tokens(
         list(cold_output[0].outputs[0].token_ids),
         list(warm_output[0].outputs[0].token_ids),
         context="Prefix reuse through asynchronous loads",
+    )
+
+    assert admission_answers == [], (
+        f"An engine without admission_query was asked at admission ({admission_answers})."
+    )
+    assert True not in waived_charges, (
+        f"An engine without admission_query waived a chunk's charge ({waived_charges})."
+    )
+    admission = KvCacheConnectorConfig(
+        connector="mooncake-store",
+        mooncake_store=mooncake_pool.config,
+        admission_query=KvCacheConnectorAdmissionConfig(max_uncharged_parks=1),
+    )
+    _set_client_settings(mooncake_pool.config_path, async_load=True, async_load_workers=2)
+    try:
+        # Admission-time queries need context chunking.
+        admitting = LLM(
+            **llm_kwargs(mooncake_pool, kv_connector_config=admission, enable_chunked_prefill=True)
+        )
+        try:
+            admitting_output = admitting.generate([PROMPT], sampling_params)
+        finally:
+            admitting.shutdown()
+    finally:
+        _set_client_settings(mooncake_pool.config_path, async_load=False, async_load_workers=1)
+
+    # Membership, not equality: the scheduler may ask about other requests too.
+    assert True in admission_answers, (
+        f"No admission-time query parked the request (answers {admission_answers}), "
+        "so admission_query did not reach the scheduler or the pool missed."
+    )
+    assert True in waived_charges, (
+        f"The scheduler admitted no chunk uncharged (decisions {waived_charges}). "
+        "Either max_uncharged_parks did not reach it, or the chunk was under two blocks."
+    )
+    assert_tokens_agree(
+        list(cold_output[0].outputs[0].token_ids),
+        list(admitting_output[0].outputs[0].token_ids),
+        context="Prefix reuse through a park admitted without a token charge",
     )
 
 
@@ -694,76 +779,6 @@ def test_mooncake_e2e_prefix_reuse_on_attention_dp_consumers(
             cold_token_ids,
             list(output.outputs[0].token_ids),
             context=f"Copy {index} replayed under attention DP",
-        )
-
-
-@pytest.mark.threadleak(enabled=False)
-@pytest.mark.skip_less_device(2)
-def test_mooncake_e2e_work_aware_routing_under_attention_dp(mooncake_pool: SimpleNamespace) -> None:
-    """Serve attention-DP requests through the work-aware router.
-
-    PyExecutor hands every attention-DP fetch to the router together with the
-    ranks pop_requests planned, so this is the path that breaks when the router
-    and the executor disagree on that contract. The router is built only when the
-    connector reports shares_prefixes_across_ranks, which a mooncake_store consumer
-    does: it loads, and saving nothing, it runs no host-tier chain (the unit test
-    test_work_aware_routing_follows_the_worker_through_the_manager pins that
-    decision, which this test cannot observe). Four copies of one prompt go
-    to an engine with one request slot per owner: every copy must finish with the
-    tokens of the first, and each owner must have prefilled one, so the router
-    placed requests on both owners rather than stalling or crashing the fetch.
-    The pool starts empty and the consumer role prevents unsupported aggregated
-    ADP writes; this exercises routing and prefill, not a pool-hit speedup.
-    """
-    sampling_params = SamplingParams(max_tokens=32, ignore_eos=True)
-    records_before = _segment_record_stamps(mooncake_pool.run_dir)
-    # Workers read their role from the rendered client config that
-    # `MOONCAKE_CONFIG_PATH` names, which takes precedence over `llm_args`.
-    with open(mooncake_pool.config_path) as handle:
-        rendered_role = json.load(handle).get("role", "both")
-    _set_client_settings(mooncake_pool.config_path, role="consumer")
-    try:
-        llm = LLM(
-            **llm_kwargs(
-                mooncake_pool,
-                tensor_parallel_size=2,
-                enable_attention_dp=True,
-                kv_connector_config=KvCacheConnectorConfig(
-                    connector="mooncake-store",
-                    mooncake_store=mooncake_pool.config.model_copy(update={"role": "consumer"}),
-                ),
-                attention_dp_config=AttentionDpConfig(enable_work_aware_routing=True),
-                max_batch_size=1,
-                enable_iter_perf_stats=True,
-                # Keep every iteration rather than the most recent 1000.
-                iter_stats_max_iterations=-1,
-            )
-        )
-        try:
-            outputs = llm.generate([PROMPT] * 4, sampling_params)
-            stats = llm.get_stats(timeout=30)
-        finally:
-            llm.shutdown()
-    finally:
-        _set_client_settings(mooncake_pool.config_path, role=rendered_role)
-    joined = _records_since(mooncake_pool.run_dir, records_before)
-    assert joined == {(0, "consumer"), (1, "consumer")}, (
-        f"Expected both attention-DP ranks as consumers, got {sorted(joined)}."
-    )
-
-    token_ids = [list(output.outputs[0].token_ids) for output in outputs]
-    for index, replayed in enumerate(token_ids[1:], start=1):
-        assert_tokens_agree(
-            token_ids[0], replayed, context=f"Copy {index} routed by the work-aware router"
-        )
-    for owner in (0, 1):
-        context_tokens = sum(
-            entry.get("inflightBatchingStats", {}).get("numCtxTokens", 0)
-            for entry in _owner_rows(stats, owner)
-        )
-        assert context_tokens > 0, (
-            f"Owner {owner} prefilled nothing, so the work-aware router did not "
-            "place a copy on every owner."
         )
 
 
