@@ -147,6 +147,44 @@ def _hand_off(
         )
 
 
+@triton.jit(do_not_specialize=["tracker_stride", "slots_stride", "count"])
+def _reset_trackers(
+    trackers,
+    slots,
+    tracker_stride,
+    slots_stride,
+    count,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    in_batch = row < count
+    slot = tl.load(slots + row.to(tl.int64) * slots_stride, mask=in_batch, other=-1).to(tl.int64)
+    live = in_batch & (slot >= 0)
+    tracker = trackers + slot * tracker_stride
+    zero = tl.zeros([BLOCK], dtype=tl.int32)
+    tl.store(tracker, zero, mask=live)
+    tl.store(tracker + 1, zero, mask=live)
+    tl.store(tracker + 2, zero, mask=live)
+    tl.store(tracker + 3, zero, mask=live)
+
+
+def reset_slots(state, slots: torch.Tensor) -> None:
+    """Zero tracker rows for non-negative entries in ``slots`` without host synchronization."""
+    if slots.ndim != 1:
+        raise ValueError(f"GDP replay reset slots must be 1-D, got shape {tuple(slots.shape)}")
+    count = slots.numel()
+    if count == 0:
+        return
+    _reset_trackers[(triton.cdiv(count, _BLOCK),)](
+        state.trackers,
+        slots,
+        state.trackers.stride(0),
+        slots.stride(0),
+        count,
+        _BLOCK,
+    )
+
+
 def hand_off(state, sources, targets):
     """Start each request from the native state and conv window of its slot in ``sources``."""
     channels = state.spec.conv_channels

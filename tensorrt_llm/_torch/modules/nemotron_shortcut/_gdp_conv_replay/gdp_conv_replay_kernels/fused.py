@@ -2187,6 +2187,11 @@ class FusedConvGdpKernel(GdpStages):
                     cursor = self._next_cursor(sMailbox, cursor, mailbox_buf, slot, flush, use_clc)
 
 
+FusedConvGdpKernel.kernel.set_name_prefix(
+    FusedConvGdpKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 class FusedThenNorm:
     """The fused kernel, then the standalone gated norm (gated_norm.GatedNormKernel, the "standalone" placement) on its
     out rows, from one host function (the norm always launched as the fused kernel's PDL dependent)."""

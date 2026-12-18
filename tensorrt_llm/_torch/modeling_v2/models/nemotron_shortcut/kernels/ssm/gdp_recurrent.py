@@ -10,6 +10,8 @@ import triton.language as tl
 
 from tensorrt_llm._torch.modules.fla.op import exp
 
+from .gdp_chunked import scatter_fp32_to_state
+
 _VALUE_TILE = 2
 _KEY_DIM = 128
 
@@ -96,6 +98,8 @@ def ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds) -> t
     """Ordered Householder GDP prefill updating ``pool[slots]`` for non-negative slots."""
     tokens, heads, key_dim = q.shape
     steps, value_dim = v.shape[1], v.shape[-1]
+    if not bounds.is_contiguous():
+        bounds = bounds.contiguous()
     safe_slots = slots.clamp(min=0).long()
     valid = (slots >= 0) & resumed.bool()
     initial = torch.where(valid[:, None, None, None], pool[safe_slots], 0.0)
@@ -124,7 +128,5 @@ def ordered_prefill(q, k, v, log_decay, beta, pool, slots, resumed, bounds) -> t
             num_warps=1,
             num_stages=3,
         )
-        live = slots >= 0
-        if live.any():
-            pool[slots[live].long()] = initial[live]
+        scatter_fp32_to_state(initial, pool, slots)
     return out

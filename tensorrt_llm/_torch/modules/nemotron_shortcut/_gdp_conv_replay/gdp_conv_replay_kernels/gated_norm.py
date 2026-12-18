@@ -442,6 +442,10 @@ class GatedNormKernel:
                 gstore(out_address + c * 16, [normed[4 * c + i] for i in range(4)])
 
 
+GatedNormKernel.kernel.set_name_prefix(
+    GatedNormKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
 _NORM_KERNELS = {}  # key -> GatedNormKernel; key = ('gated_norm_standalone', T, H, eps, null_block_id, pdl,
 #                         launch_dependents and pdl, lanes, wide_rows)
 
@@ -543,3 +547,8 @@ class GatedRmsNormKernel:
         if in_range:
             for c in cutlass.range_constexpr(n // 8):
                 gstore(out_address + c * 16, [normed[4 * c + i] for i in range(4)])
+
+
+GatedRmsNormKernel.kernel.set_name_prefix(
+    GatedRmsNormKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)

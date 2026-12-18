@@ -4,12 +4,20 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 from torch.nn import functional as F
 
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
-from ...kernels.ssm.gdp_conv_prefill import fast_causal_conv1d_fwd
+from ...kernels.ssm.gdp_conv_prefill import (
+    _INT_INDEX_DTYPES,
+    _MAX_CUDA_GRID_Y,
+    _RESUMED_DTYPES,
+    _has_overlapping_conv_buffers,
+    fast_causal_conv1d_fwd,
+)
 
 
 class GdpConvPrefill(OpWrapper):
@@ -38,6 +46,7 @@ class GdpConvPrefill(OpWrapper):
         out: torch.Tensor,
         longest: int,
         conv_ring: torch.Tensor | None = None,
+        offsets_cpu: Sequence[int] | torch.Tensor | None = None,
     ) -> bool:
         return fast_causal_conv1d_fwd(
             raw,
@@ -49,6 +58,7 @@ class GdpConvPrefill(OpWrapper):
             out,
             longest,
             conv_ring=conv_ring,
+            offsets_cpu=offsets_cpu,
         )
 
     def reference(
@@ -62,8 +72,9 @@ class GdpConvPrefill(OpWrapper):
         out: torch.Tensor,
         longest: int,
         conv_ring: torch.Tensor | None = None,
+        offsets_cpu: Sequence[int] | torch.Tensor | None = None,
     ) -> bool:
-        del longest
+        del longest, offsets_cpu
         starts = offsets.tolist()
         for start, end, slot, has_state in zip(
             starts, starts[1:], slots.tolist(), resumed.tolist()
@@ -97,16 +108,47 @@ class GdpConvPrefill(OpWrapper):
         out: torch.Tensor,
         longest: int,
         conv_ring: torch.Tensor | None = None,
+        offsets_cpu: Sequence[int] | torch.Tensor | None = None,
     ) -> None:
-        del offsets, slots, resumed, longest
-        assert raw.is_cuda and raw.ndim == 2 and out.ndim == 2
-        assert out.shape == raw.shape and raw.data_ptr() != out.data_ptr()
+        assert raw.is_cuda and raw.ndim == 2 and out.is_cuda and out.ndim == 2
+        assert out.device == raw.device and weight.device == raw.device
+        assert conv_state.device == raw.device
+        assert offsets.device == raw.device and slots.device == raw.device
+        assert resumed.device == raw.device
+        assert out.shape == raw.shape
         c = raw.shape[1]
         assert raw.stride(1) == 1 and out.stride(1) == 1
         assert weight.ndim == 2 and weight.shape == (c, 4) and weight.stride(1) == 1
         assert conv_state.ndim == 3 and conv_state.shape[1:] == (c, 3)
+        assert conv_state.dtype == raw.dtype
         if conv_ring is not None:
+            assert conv_ring.is_cuda and conv_ring.device == raw.device
             assert conv_ring.ndim == 3 and conv_ring.shape[1] >= 3 and conv_ring.shape[2] == c
+            assert conv_ring.dtype == raw.dtype
+        assert not _has_overlapping_conv_buffers(raw, weight, conv_state, out, conv_ring)
+        assert offsets.ndim == 1 and offsets.is_contiguous() and offsets.dtype in _INT_INDEX_DTYPES
+        assert slots.ndim == 1 and slots.is_contiguous() and slots.dtype in _INT_INDEX_DTYPES
+        assert resumed.ndim == 1 and resumed.is_contiguous() and resumed.dtype in _RESUMED_DTYPES
+        n = slots.numel()
+        assert offsets.numel() == n + 1 and resumed.numel() == n
+        assert isinstance(longest, int) and not isinstance(longest, bool) and longest >= 0
+        starts = offsets.tolist()
+        assert starts[0] == 0 and starts[-1] <= raw.shape[0]
+        seq_lens = [int(end) - int(start) for start, end in zip(starts, starts[1:])]
+        assert all(length >= 0 for length in seq_lens)
+        max_len = max(seq_lens, default=0)
+        if offsets_cpu is not None:
+            bounds_cpu = (
+                offsets_cpu.tolist() if isinstance(offsets_cpu, torch.Tensor) else list(offsets_cpu)
+            )
+            assert bounds_cpu == starts
+            launch_longest = max_len
+        else:
+            assert longest >= max_len
+            launch_longest = longest
+        if n > 0 and c > 0 and raw.shape[0] > 0 and launch_longest > 0:
+            n_chunks = (launch_longest + 63) // 64
+            assert n * n_chunks <= _MAX_CUDA_GRID_Y
 
 
 gdp_conv_prefill = GdpConvPrefill()

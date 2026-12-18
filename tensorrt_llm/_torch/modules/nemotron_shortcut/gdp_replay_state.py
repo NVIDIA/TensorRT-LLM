@@ -19,12 +19,14 @@ in FP16 over an FP32 native state, and an FP16 native state
 from __future__ import annotations
 
 import functools
+import importlib
 import os
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import torch
 
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
     MambaLayerCache,
@@ -39,6 +41,43 @@ from . import gdp_replay_kernels
 
 if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
+
+
+class GdpReplayCopySite(device_copy.CopySiteEnum):
+    """Per-step host-to-device copy sites for GDP replay state bookkeeping."""
+
+    REPLAY_INDICES = ("gdp_replay.indices", device_copy.Direction.H2D)
+    HAND_OFF_SLOTS = ("gdp_replay.hand_off_slots", device_copy.Direction.H2D)
+
+
+@dataclass(frozen=True)
+class GdpReplayGeometry:
+    """Fixed geometry constants for the GDP replay kernel family."""
+
+    DK: int = 128
+    DV: int = 64
+    NU: int = 3
+    WIDTH: int = 4
+    C_HEAD: int = 64 * 3 + 128 * 3 + 128
+
+
+GDP_REPLAY_GEOMETRY = GdpReplayGeometry()
+
+_OPTIONAL_REPLAY_BACKENDS = ("cutlass", "cutlass.cute")
+_REQUIRED_REPLAY_SYMBOLS = (
+    "gdp_conv_replay",
+    "gdp_gated_rmsnorm",
+    "hist_slots",
+    "conv_state_rows",
+    "ring_start_modulus",
+    "workspace_bytes",
+)
+
+
+def is_missing_replay_backend(error: ModuleNotFoundError) -> bool:
+    """Return True when ``error`` reports an absent optional CUTLASS CuTe DSL dependency."""
+    return error.name in _OPTIONAL_REPLAY_BACKENDS
+
 
 CONV_RING_ROLE = DataRole("gdp_conv_ring")
 K_RING_ROLE = DataRole("gdp_k_ring")
@@ -59,17 +98,27 @@ _CHECKPOINT_DTYPES = {"fp32": torch.float32, "fp16": torch.float16}
 
 @functools.cache
 def get_gdp_replay_kernels():
-    """Return ``(gdp_conv_replay_kernels, conv_math)``, preferring installed FlashInfer."""
+    """Return ``(replay_module, GDP_REPLAY_GEOMETRY)``, preferring public FlashInfer APIs."""
+    flashinfer_pkg = None
     try:
-        from flashinfer import gdp_conv_replay_kernels as gdp_op  # type: ignore[import-not-found]
-        from flashinfer.gdp_conv_replay_kernels import conv_math  # type: ignore[import-not-found]
+        flashinfer_pkg = importlib.import_module("flashinfer")
+    except ModuleNotFoundError as error:
+        if error.name != "flashinfer":
+            raise
+    if flashinfer_pkg is not None:
+        if all(hasattr(flashinfer_pkg, sym) for sym in _REQUIRED_REPLAY_SYMBOLS):
+            return flashinfer_pkg, GDP_REPLAY_GEOMETRY
+        try:
+            gdp_op = importlib.import_module("flashinfer.gdp_conv_replay_kernels")
+        except ModuleNotFoundError as error:
+            if error.name != "flashinfer.gdp_conv_replay_kernels":
+                raise
+        else:
+            if all(hasattr(gdp_op, sym) for sym in _REQUIRED_REPLAY_SYMBOLS):
+                return gdp_op, GDP_REPLAY_GEOMETRY
+    from ._gdp_conv_replay import gdp_conv_replay_kernels as gdp_op
 
-        return gdp_op, conv_math
-    except ImportError:
-        from ._gdp_conv_replay import gdp_conv_replay_kernels as gdp_op
-        from ._gdp_conv_replay.gdp_conv_replay_kernels import conv_math
-
-        return gdp_op, conv_math
+    return gdp_op, GDP_REPLAY_GEOMETRY
 
 
 @dataclass(frozen=True)
@@ -179,9 +228,11 @@ def gdp_replay_spec(
     if torch.cuda.get_device_capability(dev) not in ((10, 0), (10, 3)):
         return off("the kernels need an sm_100 or sm_103 GPU")
     try:
-        gdp_nc, conv_math = get_gdp_replay_kernels()
-    except ImportError as error:
-        return off(f"the replay kernels cannot be imported ({error})")
+        gdp_nc, geom = get_gdp_replay_kernels()
+    except ModuleNotFoundError as error:
+        if is_missing_replay_backend(error):
+            return off(f"the replay kernels cannot be imported ({error})")
+        raise
     from tensorrt_llm._torch.pyexecutor.config_utils import mamba_effective_tp_size
 
     tp = mamba_effective_tp_size(mapping)
@@ -190,10 +241,10 @@ def gdp_replay_spec(
         rem
         or heads % 2
         or config.gdp_num_groups != config.gdp_num_heads
-        or conv_kernel != conv_math.WIDTH
-        or head_dim != conv_math.DV
-        or state_size != conv_math.DK
-        or config.gdp_num_householder != conv_math.NU
+        or conv_kernel != geom.WIDTH
+        or head_dim != geom.DV
+        or state_size != geom.DK
+        or config.gdp_num_householder != geom.NU
     ):
         return off("the per-rank GDP geometry is not one the replay kernels support")
     ring = gdp_nc.hist_slots(tokens)
@@ -201,10 +252,10 @@ def gdp_replay_spec(
     spec = GdpReplaySpec(
         tokens=tokens,
         heads=heads,
-        value_dim=conv_math.DV,
-        key_dim=conv_math.DK,
-        householder=conv_math.NU,
-        conv_channels=conv_math.C_HEAD * heads,
+        value_dim=geom.DV,
+        key_dim=geom.DK,
+        householder=geom.NU,
+        conv_channels=geom.C_HEAD * heads,
         ring_slots=ring,
         conv_rows=conv_rows,
         base_modulus=gdp_nc.ring_start_modulus(ring, conv_rows),
@@ -323,26 +374,32 @@ class GdpReplayState:
         gdp_replay_kernels.stage(self, no_rows, no_rows.view(torch.uint8), 0, 0)
         gdp_replay_kernels.advance(self, 1, no_rows)
         gdp_replay_kernels.hand_off(self, no_rows - 1, no_rows - 1)
+        gdp_replay_kernels.reset_slots(self, no_rows - 1)
+        gdp_replay_kernels.reset_slots(self, (no_rows - 1).long())
 
     def reset_slots(self, slots: torch.Tensor, host_slots: list[int]) -> None:
         """Reset trackers for contexts that restart from their prefill checkpoint."""
         del host_slots
         if self.trackers is not None and slots.numel() and not self.own_slots:
-            valid = slots[slots >= 0]
-            if valid.numel():
-                self.trackers.index_fill_(0, valid, 0)
+            gdp_replay_kernels.reset_slots(self, slots)
 
     def hand_off(self, state_slots: list[int], replay_slots: list[int]) -> None:
         """Start requests from the native state and conv window in their state slots."""
         if self.trackers is not None and state_slots:
-            slots = torch.tensor(
+            host_slots = torch.tensor(
                 [state_slots, replay_slots], dtype=torch.int32, pin_memory=prefer_pinned()
             )
-            sources, targets = slots.to(self.trackers.device, non_blocking=True)
+            dev_slots = torch.empty_like(host_slots, device=self.trackers.device)
+            device_copy.copy(GdpReplayCopySite.HAND_OFF_SLOTS, dev_slots, host_slots)
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(GdpReplayCopySite.HAND_OFF_SLOTS, dev_slots)
+            sources, targets = dev_slots
             gdp_replay_kernels.hand_off(self, sources, targets)
 
     def stage(self, slots: torch.Tensor, dummy: torch.Tensor, first: int, live_rows: int) -> None:
         if self.trackers is not None:
+            if device_copy.CHECK_MODE and self.own_slots:
+                device_copy.expect_landed(GdpReplayCopySite.REPLAY_INDICES, slots)
             gdp_replay_kernels.stage(self, slots, dummy.view(torch.uint8), first, live_rows)
             if self.stochastic:
                 self.seeds.random_()

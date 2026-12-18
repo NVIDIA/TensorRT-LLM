@@ -4,9 +4,62 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import torch
 import triton
 import triton.language as tl
+
+_MAX_CUDA_GRID_Y = 65535
+_INT_INDEX_DTYPES = (torch.int32, torch.int64)
+_RESUMED_DTYPES = (torch.bool, torch.uint8, torch.int8, torch.int32, torch.int64)
+
+
+def _byte_range(tensor: torch.Tensor) -> tuple[int, int]:
+    """Return the inclusive-exclusive byte span ``[lo, hi)`` accessed by a non-empty tensor."""
+    elem = tensor.element_size()
+    lo = 0
+    hi = 0
+    for size, stride in zip(tensor.shape, tensor.stride()):
+        if size > 1:
+            delta = (size - 1) * stride * elem
+            if delta >= 0:
+                hi += delta
+            else:
+                lo += delta
+    base = tensor.data_ptr()
+    return base + lo, base + hi + elem
+
+
+def tensors_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Return True when two non-empty tensors share a device and have intersecting byte spans."""
+    if a.numel() == 0 or b.numel() == 0 or a.device != b.device:
+        return False
+    a_lo, a_hi = _byte_range(a)
+    b_lo, b_hi = _byte_range(b)
+    return a_lo < b_hi and b_lo < a_hi
+
+
+def _has_overlapping_conv_buffers(
+    raw: torch.Tensor,
+    weight: torch.Tensor,
+    conv_state: torch.Tensor,
+    out: torch.Tensor,
+    conv_ring: torch.Tensor | None = None,
+) -> bool:
+    """Return True when any written convolution buffer overlaps another input or output buffer."""
+    written: list[torch.Tensor] = [out, conv_state]
+    if conv_ring is not None:
+        written.append(conv_ring)
+    read_only = (raw, weight)
+    for idx, dst in enumerate(written):
+        for src in read_only:
+            if tensors_overlap(dst, src):
+                return True
+        for other in written[idx + 1 :]:
+            if tensors_overlap(dst, other):
+                return True
+    return False
 
 
 @triton.jit
@@ -177,17 +230,30 @@ def fast_causal_conv1d_fwd(
     longest: int,
     *,
     conv_ring: torch.Tensor | None = None,
+    offsets_cpu: Sequence[int] | torch.Tensor | None = None,
 ) -> bool:
-    """Coalesced channel-last causal conv1d (width=4, SiLU) + fused state & conv_ring update.
+    """Run coalesced channel-last causal conv1d (width=4, SiLU) with fused state and conv_ring update.
 
-    Returns True when executed, False if shapes, strides, or aliasing fall outside the fast path.
+    Return True when the fast path runs, or False when layout, overlap, metadata, or grid bounds
+    fall outside the fast path.
     """
     if (
         not raw.is_cuda
+        or not out.is_cuda
+        or not weight.is_cuda
+        or not conv_state.is_cuda
+        or not offsets.is_cuda
+        or not slots.is_cuda
+        or not resumed.is_cuda
+        or out.device != raw.device
+        or weight.device != raw.device
+        or conv_state.device != raw.device
+        or offsets.device != raw.device
+        or slots.device != raw.device
+        or resumed.device != raw.device
         or raw.ndim != 2
         or out.ndim != 2
         or out.shape != raw.shape
-        or raw.data_ptr() == out.data_ptr()
         or weight.ndim != 2
         or weight.shape != (raw.shape[1], 4)
         or weight.stride(1) != 1
@@ -196,18 +262,55 @@ def fast_causal_conv1d_fwd(
         or conv_state.ndim != 3
         or conv_state.shape[1] != raw.shape[1]
         or conv_state.shape[2] != 3
+        or conv_state.dtype != raw.dtype
+        or offsets.ndim != 1
+        or slots.ndim != 1
+        or resumed.ndim != 1
+        or not offsets.is_contiguous()
+        or not slots.is_contiguous()
+        or not resumed.is_contiguous()
+        or offsets.dtype not in _INT_INDEX_DTYPES
+        or slots.dtype not in _INT_INDEX_DTYPES
+        or resumed.dtype not in _RESUMED_DTYPES
+        or offsets.numel() != slots.numel() + 1
+        or resumed.numel() != slots.numel()
     ):
         return False
     c = raw.shape[1]
     if conv_ring is not None and (
-        conv_ring.ndim != 3 or conv_ring.shape[1] < 3 or conv_ring.shape[2] != c
+        not conv_ring.is_cuda
+        or conv_ring.device != raw.device
+        or conv_ring.ndim != 3
+        or conv_ring.shape[1] < 3
+        or conv_ring.shape[2] != c
+        or conv_ring.dtype != raw.dtype
     ):
         return False
+    if _has_overlapping_conv_buffers(raw, weight, conv_state, out, conv_ring):
+        return False
     n = slots.numel()
-    if n == 0 or c == 0 or raw.shape[0] == 0:
+    if offsets_cpu is not None:
+        bounds_cpu = (
+            offsets_cpu.tolist() if isinstance(offsets_cpu, torch.Tensor) else list(offsets_cpu)
+        )
+        if len(bounds_cpu) != n + 1 or bounds_cpu[0] != 0 or bounds_cpu[-1] > raw.shape[0]:
+            return False
+        seq_lens = [int(end) - int(start) for start, end in zip(bounds_cpu, bounds_cpu[1:])]
+        if any(length < 0 for length in seq_lens):
+            return False
+        longest_val = max(seq_lens, default=0)
+    else:
+        if isinstance(longest, bool) or not isinstance(longest, int) or longest < 0:
+            return False
+        if n > 0 and raw.shape[0] > 0 and longest == 0:
+            return False
+        longest_val = longest
+    if n == 0 or c == 0 or raw.shape[0] == 0 or longest_val == 0:
         return True
     t_chunk = 64
-    n_chunks = max(1, triton.cdiv(max(1, int(longest)), t_chunk))
+    n_chunks = max(1, triton.cdiv(longest_val, t_chunk))
+    if n * n_chunks > _MAX_CUDA_GRID_Y:
+        return False
     block_c = 512
     grid_c = triton.cdiv(c, block_c)
     _causal_conv1d_w4_silu_kernel[(grid_c, n * n_chunks)](

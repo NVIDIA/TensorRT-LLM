@@ -8,8 +8,8 @@ from collections.abc import Mapping, Sequence
 
 import torch
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.modules.mamba.replay_region import replay_slot_count
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
     _read_guard_page_setting,
@@ -31,7 +31,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import _KVCache
 
-from .gdp_replay_state import TRACKER_BYTES, TRACKER_ROLE, GdpReplaySpec
+from .gdp_replay_state import TRACKER_BYTES, TRACKER_ROLE, GdpReplayCopySite, GdpReplaySpec
 
 GDP_REPLAY_REGION = "gdp_replay_state"
 
@@ -70,7 +70,7 @@ class GdpReplayRegion:
             f"{self.region.fixed_bytes() / 2**20:.1f} MiB"
         )
         self.group_id: int | None = None
-        self._indices: DeviceCopyBuffer | None = None
+        self._indices: device_copy.DeviceCopyBuffer | None = None
         self._host_indices: torch.Tensor | None = None
         self._request_slots: dict[int, int] = {}
 
@@ -82,8 +82,9 @@ class GdpReplayRegion:
         if len(group_ids) != 1:
             raise RuntimeError("GDP replay requires exactly one lifecycle for its region")
         self.group_id = int(group_ids[0])
-        self._indices = DeviceCopyBuffer(
+        self._indices = device_copy.DeviceCopyBuffer(
             torch.full((batch_capacity,), -1, dtype=torch.int32, device=device),
+            site=GdpReplayCopySite.REPLAY_INDICES,
             pin_memory=prefer_pinned(),
         )
         self._host_indices = torch.full(

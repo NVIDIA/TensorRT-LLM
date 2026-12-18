@@ -4,22 +4,32 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 from torch.nn import functional as F
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
-from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import get_gdp_replay_kernels
+from tensorrt_llm._torch.modules.nemotron_shortcut.gdp_replay_state import (
+    get_gdp_replay_kernels,
+    is_missing_replay_backend,
+)
 
 _ENABLE_PDL = bool(get_env_enable_pdl())
+_MAX_REPLAY_TOKENS = 8
+_MAX_CONV_RING_ROWS = 12
+_MAX_BANKED_RING_SLOTS = 16
 
 
 def _resolve_gdp_replay_op():
     try:
         gdp_op, _ = get_gdp_replay_kernels()
-        return gdp_op
-    except ImportError:
-        return None
+    except ModuleNotFoundError as error:
+        if is_missing_replay_backend(error):
+            return None
+        raise
+    return gdp_op
 
 
 _GDP_OP = _resolve_gdp_replay_op()
@@ -69,6 +79,12 @@ class GdpReplayDecode(OpWrapper):
         launch_dependents: bool = True,
     ) -> torch.Tensor:
         assert _GDP_OP is not None, "gdp_conv_replay_kernels is not available"
+        if not isinstance(flush_min, int) or isinstance(flush_min, bool):
+            raise TypeError(f"flush_min must be an int (not bool), got {type(flush_min).__name__}")
+        if not isinstance(launch_dependents, bool):
+            raise TypeError(
+                f"launch_dependents must be a bool, got {type(launch_dependents).__name__}"
+            )
         _GDP_OP.gdp_conv_replay(
             conv_in,
             ab,
@@ -85,16 +101,16 @@ class GdpReplayDecode(OpWrapper):
             hist_len,
             valid_len,
             rand_seed,
-            scale=float(scale),
-            flush_min=int(flush_min),
+            scale=scale,
+            flush_min=flush_min,
             stochastic_rounding=None,
             out=out,
             zero_inactive_out=True,
             hist_bank=ring_bank,
             enable_pdl=_ENABLE_PDL,
             workspace=workspace,
-            gated_norm=(z, norm_weight, float(eps)),
-            launch_dependents=bool(launch_dependents),
+            gated_norm=(z, norm_weight, eps),
+            launch_dependents=launch_dependents,
             lower_bound=lower_bound,
         )
         return out
@@ -207,36 +223,75 @@ class GdpReplayDecode(OpWrapper):
         out: torch.Tensor,
         launch_dependents: bool = True,
     ) -> None:
-        del (
-            conv_ring,
-            k_ring,
-            u_ring,
-            g_ring,
-            base,
-            hist_len,
-            ring_bank,
-            valid_len,
-            rand_seed,
-            scale,
-            workspace,
-            launch_dependents,
-        )
+        del rand_seed, workspace
         assert conv_in.is_cuda and out.is_cuda and out.ndim == 4
         batch, tokens, heads, dv = out.shape
+        assert 1 <= tokens <= _MAX_REPLAY_TOKENS
         assert conv_in.shape[0] == batch * tokens and ab.shape[0] == batch * tokens
         assert (
             ab.stride(0) == conv_in.stride(0)
             and ab.stride(1) == 1
             and ab.untyped_storage().data_ptr() == conv_in.untyped_storage().data_ptr()
         )
-        assert slots.numel() == batch and z.shape == (batch * tokens, heads * dv)
+        for meta in (slots, base, hist_len, ring_bank, valid_len):
+            assert (
+                meta.is_cuda
+                and meta.device == conv_in.device
+                and meta.ndim == 1
+                and meta.shape == (batch,)
+                and meta.dtype == torch.int32
+            )
+        assert z.shape == (batch * tokens, heads * dv)
         assert conv_weight.shape == (conv_in.shape[1], 4)
         assert gate_params.shape == (2, heads) and norm_weight.shape == (heads * dv,)
-        assert checkpoint.shape[1] == heads and checkpoint.shape[2] == dv
+        assert checkpoint.ndim == 4 and checkpoint.shape[1] == heads and checkpoint.shape[2] == dv
+        pool, dk = checkpoint.shape[0], checkpoint.shape[3]
+        assert ab.shape[1] % heads == 0
+        m = (ab.shape[1] // heads) - 1
+        assert m >= 1
+        assert (
+            conv_ring.is_cuda
+            and conv_ring.device == conv_in.device
+            and conv_ring.ndim == 3
+            and conv_ring.shape[0] == pool
+            and conv_ring.shape[2] == conv_in.shape[1]
+            and tokens + 2 <= conv_ring.shape[1] <= _MAX_CONV_RING_ROWS
+        )
+        assert (
+            k_ring.is_cuda
+            and u_ring.is_cuda
+            and g_ring.is_cuda
+            and k_ring.device == u_ring.device == g_ring.device == conv_in.device
+            and k_ring.ndim == 6
+            and u_ring.ndim == 6
+            and g_ring.ndim == 4
+        )
+        ring_slots = k_ring.shape[3]
+        assert 8 + tokens <= ring_slots <= _MAX_BANKED_RING_SLOTS
+        assert k_ring.shape == (pool, heads, 2, ring_slots, m, dk)
+        assert u_ring.shape == (pool, heads, 2, ring_slots, m, dv)
+        assert g_ring.shape == (pool, heads, 2, ring_slots)
         assert isinstance(flush_min, int) and not isinstance(flush_min, bool)
-        assert eps >= 0.0
+        assert 1 <= flush_min <= 9 and flush_min + tokens - 1 <= _MAX_BANKED_RING_SLOTS
+        assert isinstance(launch_dependents, bool)
+        assert (
+            not isinstance(scale, bool)
+            and isinstance(scale, (int, float))
+            and math.isfinite(float(scale))
+        )
+        assert (
+            not isinstance(eps, bool)
+            and isinstance(eps, (int, float))
+            and math.isfinite(float(eps))
+            and float(eps) >= 0.0
+        )
         if lower_bound is not None:
-            assert lower_bound < 0.0
+            assert (
+                not isinstance(lower_bound, bool)
+                and isinstance(lower_bound, (int, float))
+                and math.isfinite(float(lower_bound))
+                and float(lower_bound) < 0.0
+            )
 
 
 gdp_replay_decode_op = GdpReplayDecode()

@@ -1076,6 +1076,10 @@ class GdpReplayKernel(GdpStages):
                     )
 
 
+GdpReplayKernel.kernel.set_name_prefix(
+    GdpReplayKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
 _COMPILED = {}
 _KERNELS = {}  # compile key -> GdpReplayKernel (also built into pair.SeparatePair)
 GDP_POOL_ARGS = (4, 8, 9, 10)  # state, k_ring, u_ring, g_ring in prepare_gdp's tensors

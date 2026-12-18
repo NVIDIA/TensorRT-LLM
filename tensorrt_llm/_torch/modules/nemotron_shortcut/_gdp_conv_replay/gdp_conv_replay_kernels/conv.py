@@ -1168,6 +1168,11 @@ class RingConvKernel:
                         gstore_l2_hint(addrs[tt], words[tt], policy_evict_last)
 
 
+RingConvKernel.kernel.set_name_prefix(
+    RingConvKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 # ---------------------------------------------------------------------------------------------------- host side
 _COMPILED = {}
 _KERNELS = {}  # compile key -> RingConvKernel (also built into pair.SeparatePair)

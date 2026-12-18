@@ -737,6 +737,11 @@ class MaterializeKernel(GdpStages):
         return out
 
 
+MaterializeKernel.kernel.set_name_prefix(
+    MaterializeKernel.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+
+
 class MaterializeTables(NamedTuple):
     """Per-layer base addresses and slot strides (elements) of the pool tensors, int64 [L] each (Mamba-2's
     `*_ptrs` / `*_slot_strides`): checkpoint, K / U / g history buffers and conv state, in
