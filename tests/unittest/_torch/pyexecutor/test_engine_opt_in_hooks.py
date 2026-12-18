@@ -18,6 +18,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheM
 from tensorrt_llm._torch.pyexecutor.py_executor import (
     PyExecutor,
     _arm_runtime_opt_ins,
+    _disarm_allreduce_size_heuristic,
     _num_inflight_kv_sends,
 )
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
@@ -283,6 +284,10 @@ def test_the_allreduce_heuristic_is_armed_only_by_the_opt_in(monkeypatch):
     assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is True
     # A later executor whose model does not opt in turns it back off.
     _arm_runtime_opt_ins(RuntimeHooks())
+    assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
+    # The executor path for a model that opts into none of the armed features.
+    _arm_runtime_opt_ins(RuntimeHooks(allreduce_size_heuristic=True))
+    _disarm_allreduce_size_heuristic()
     assert distributed_ops._ALLREDUCE_SIZE_HEURISTIC is False
 
 
