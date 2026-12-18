@@ -7,7 +7,7 @@ import enum
 import queue
 import threading
 import time
-from typing import Callable, Iterable, List, Literal, Optional
+from typing import TYPE_CHECKING, Callable, Iterable, List, Literal, Optional
 
 import numpy as np
 
@@ -17,6 +17,13 @@ from tensorrt_llm.disaggregated_params import get_local_request_id
 from ..distributed import Distributed
 from .llm_request import ExecutorRequest
 from .request_utils import get_num_child_requests
+
+if TYPE_CHECKING:
+    from ray.actor import ActorHandle
+
+    from .request_delivery import ResponseChannel
+
+    _ResultWaiter = tuple[ResponseChannel, ActorHandle]
 
 SHUTDOWN_REQUEST_ID = -1
 CONTROL_REQUEST_ID = -2
@@ -372,7 +379,12 @@ class ExecutorRequestQueue:
         return ([reserve_local_id()
                  for _ in range(num_children)] if num_children > 0 else None)
 
-    def _enqueue_impl(self, requests: Iterable[ExecutorRequest]) -> List[int]:
+    def _enqueue_impl(
+        self,
+        requests: Iterable[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
             if self.admission_state is not RequestAdmissionState.RUNNING:
@@ -452,7 +464,7 @@ class ExecutorRequestQueue:
             self._next_admission_id = next_admission_id
             self._inflight_request_ids.update(staged_ids)
             self.start_times.update(staged_start_times)
-            for item in items:
+            for index, item in enumerate(items):
                 self._admission_ids[item.id] = (item.admission_id,
                                                 item.request.client_id)
                 self._remaining_request_ids[item.id] = {
@@ -460,7 +472,24 @@ class ExecutorRequestQueue:
                 }
                 for child_id in item.child_req_ids or ():
                     self._parent_request_ids[child_id] = item.id
-                self.request_queue.put(item)
+                try:
+                    if waiter is not None:
+                        channel, result_wait_queue = waiter
+                        channel.register([item.id], result_wait_queue)
+                    self.request_queue.put(item)
+                except BaseException:
+                    if waiter is not None:
+                        waiter[0].release(item.id)
+                    for unqueued in items[index:]:
+                        self._inflight_request_ids.discard(unqueued.id)
+                        self.start_times.pop(unqueued.id, None)
+                        self._admission_ids.pop(unqueued.id, None)
+                        self._remaining_request_ids.pop(unqueued.id, None)
+                        for child_id in unqueued.child_req_ids or ():
+                            self._inflight_request_ids.discard(child_id)
+                            self.start_times.pop(child_id, None)
+                            self._parent_request_ids.pop(child_id, None)
+                    raise
         return [item.id for item in items]
 
     def release_request_id(
@@ -516,17 +545,35 @@ class ExecutorRequestQueue:
             self._admission_ids.clear()
             return remaining_ids
 
-    def enqueue_requests(self, requests: List[ExecutorRequest]) -> List[int]:
-        """
-        Enqueue new requests
-        """
-        return self._enqueue_impl(requests)
+    def enqueue_requests(
+        self,
+        requests: list[ExecutorRequest],
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> list[int]:
+        """Queue requests and return their ids in order.
 
-    def enqueue_request(self, request: ExecutorRequest) -> int:
+        If an insertion fails, earlier requests stay queued and keep their registrations.
+
+        Args:
+            requests: Requests to admit.
+            waiter: Response channel and Ray result queue for each request.
         """
-        Enqueue a new request.
+        return self._enqueue_impl(requests, waiter=waiter)
+
+    def enqueue_request(
+        self,
+        request: ExecutorRequest,
+        *,
+        waiter: "_ResultWaiter | None" = None,
+    ) -> int:
+        """Queue one request and return its id.
+
+        Args:
+            request: Request to admit.
+            waiter: Response channel and Ray result queue for the request.
         """
-        return self._enqueue_impl([request])[0]
+        return self._enqueue_impl([request], waiter=waiter)[0]
 
     def matches_admission(self, request_id: int, admission_id: int) -> bool:
         with self.enqueue_lock:

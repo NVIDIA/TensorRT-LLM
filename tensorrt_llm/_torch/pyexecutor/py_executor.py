@@ -3553,10 +3553,10 @@ class PyExecutor:
         """
         for request in requests:
             self._check_benchmark_schedule_request(request)
-        req_ids = self.executor_request_queue.enqueue_requests(requests)
-        if result_wait_queue is not None:
-            self._response_channel.register(req_ids, result_wait_queue)
-        return req_ids
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_requests(requests,
+                                                            waiter=waiter)
 
     @staticmethod
     def _non_dummy_request_ids(requests: Iterable[LlmRequest]) -> List[int]:
@@ -4223,17 +4223,24 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release stream-scoped FC12 caches and process-wide MegaMoE scratch buffers."""
+        """Release rank-local process caches and process-wide MegaMoE scratch buffers."""
+        device = self.execution_stream.device
+        device_index = device.index if hasattr(device, "index") else int(device)
+        stream_handle = int(self.execution_stream.cuda_stream)
+
         shared_fc12 = sys.modules.get(
             "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
         if shared_fc12 is not None:
-            device = self.execution_stream.device
-            device_index = device.index if hasattr(device,
-                                                   "index") else int(device)
             shared_fc12.release_shared_fc12_cache(
                 device_index,
-                stream_handle=int(self.execution_stream.cuda_stream),
+                stream_handle=stream_handle,
             )
+
+        csa2_mod = sys.modules.get(
+            "tensorrt_llm._torch.attention.backends.sparse.csa2.module")
+        if csa2_mod is not None:
+            csa2_mod.release_o_a_input_workspaces(device_index=device_index)
+
         if not has_live_py_executors():
             shared_expert = sys.modules.get(
                 "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
@@ -4674,10 +4681,10 @@ class PyExecutor:
         Enqueue a new request.
         """
         self._check_benchmark_schedule_request(request)
-        req_id = self.executor_request_queue.enqueue_request(request)
-        if result_wait_queue is not None:
-            self._response_channel.register([req_id], result_wait_queue)
-        return req_id
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_request(request,
+                                                           waiter=waiter)
 
     def set_resource_governor_queue(self, queue):
         """Swap the queue used by ResourceGovernor.
