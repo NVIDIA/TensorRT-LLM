@@ -176,6 +176,7 @@ from tensorrt_llm._torch.modeling_v2.catalog.graph.eager_on_graph import eager_o
 from tensorrt_llm._torch.modeling_v2.catalog.moe.fp4_block_scale_moe_runner import (
     MAX_CERTIFIED_TOKENS as _MOE_MAX_ROWS,
 )
+from tensorrt_llm._torch.modeling_v2.catalog.moe.moe_sort import moe_sort
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp import archs
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.activation.fused_sigmoid_mul_inplace import (
@@ -369,7 +370,6 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fp8_block_scale_mo
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.fused_sigmoid_gate_mul_add import (
     fused_sigmoid_gate_mul_add,
 )
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_sort import moe_sort
 from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.moe.moe_unpermute_inplace import (
     moe_unpermute_inplace,
 )
@@ -425,6 +425,7 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.ssm.gdn_prefill_conv_p
 )
 from tensorrt_llm._torch.modeling_v2.multimodal import MultimodalEncoderSpec
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
+from tensorrt_llm._torch.modules.fla.cache_manager import GDNVerifyMode
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
 from tensorrt_llm._torch.modules.fla.flashinfer_cached_replay import (
     FLASHINFER_REPLAY_RING_SIZE,
@@ -1782,7 +1783,12 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         the tokens accepted since it). Returns the `_Bound` fields it adds."""
         _pool.require(
             cm,
-            ("is_speculative", "mamba_layer_cache", "get_replay_state_update_metadata"),
+            (
+                "is_speculative",
+                "mamba_layer_cache",
+                "get_replay_state_update_metadata",
+                "gdn_verify_mode",
+            ),
             "binds the verify step's per-step state buffers and replay metadata",
         )
         assert cm.is_speculative(), (
@@ -1813,7 +1819,7 @@ class Qwen4ExpDefaultModelingV2(DecoderModel):
         _pool.check_replay_state(
             history, width, meta.prev_num_accepted_tokens, meta.cache_buf_idx, ssm0, replay_slots
         )
-        if getattr(cm, "use_gdn_flashinfer_ring_replay", False):
+        if cm.gdn_verify_mode is GDNVerifyMode.FLASHINFER_RING_REPLAY:
             # FlashInfer's ring replay (the manager chose it at load: MTP with 3 or 7 drafts
             # over a bf16 state): a 32-row ring of history a slot and layer, folded in-kernel.
             ring = {}

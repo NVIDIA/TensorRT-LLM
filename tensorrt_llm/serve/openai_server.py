@@ -38,6 +38,7 @@ from fastapi.responses import (FileResponse, JSONResponse, Response,
 from pydantic import ValidationError
 from starlette.routing import Mount
 from transformers import AutoProcessor
+from typing_extensions import TypeIs
 
 from tensorrt_llm._startup import _StartupTimer
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
@@ -228,7 +229,20 @@ def _preprocess_in_conversation(
         return preprocess_fn()
 
 
-def _is_visual_gen_instance(obj) -> bool:
+def _prompt_token_count(promise: Any) -> int:
+    """Return prompt token count without materializing a Python int list from an int32 buffer."""
+    gen_req = getattr(promise, "_generation_request", None)
+    if gen_req is None:
+        gen_res = getattr(promise, "_generation_result", None)
+        gen_req = getattr(gen_res, "_generation_request", None)
+    if gen_req is not None:
+        num = getattr(gen_req, "num_prompt_tokens", None)
+        if isinstance(num, int):
+            return num
+    return len(promise.prompt_token_ids)
+
+
+def _is_visual_gen_instance(obj: object) -> TypeIs["VisualGen"]:
     """isinstance(obj, VisualGen) without importing the visual_gen tree.
 
     Probes the module that defines the class, not the (lazily loaded)
@@ -440,45 +454,61 @@ def _record_generator_termination(generator) -> None:
         ))
 
 
-def _build_tool_strict_guided_decoding_params(tools, tool_parser_name):
-    """Build GuidedDecodingParams with structural tags for tools with strict=True.
+def _build_tool_strict_guided_decoding_params(
+    tools: Optional[List[ChatCompletionToolsParam]],
+    tool_parser_name: Optional[str],
+    *,
+    guided_decoding_backend: Optional[str] = None,
+) -> Optional[GuidedDecodingParams]:
+    """Build GuidedDecodingParams with structural tags for strict tool calls.
 
-    When a tool has ``strict=True`` in its function definition, the server
-    should use constrained decoding to guarantee that the generated tool call
-    arguments exactly match the function's ``parameters`` JSON Schema.
+    When a tool has ``strict=True`` in its function definition, the server uses
+    constrained decoding to guarantee that the generated tool call arguments
+    match the function's ``parameters`` JSON Schema.
 
-    This function builds structural tag items from each tool parser's
-    ``structure_info()`` and the tool's ``parameters`` schema, then returns
-    a ``GuidedDecodingParams`` with the structural tag format.
-
-    Returns None if no tool has strict=True or the parser doesn't support
-    structural tags.
+    Custom parsers whose ``applies_strict_tool_default()`` returns True may
+    supply a server-side strict default for omitted ``strict`` fields when
+    ``guided_decoding_backend == "xgrammar"``. Otherwise returns None if no tool
+    has ``strict=True`` or the parser doesn't support structural tags.
     """
     if not tools or not tool_parser_name:
         return None
 
-    # Check if any tool has strict=True
-    has_strict = any(tool.function.strict for tool in tools
-                     if tool.function.strict)
-    if not has_strict:
-        return None
-
+    has_strict = any(tool.function.strict for tool in tools)
     tool_parser_cls = ToolParserFactory.parsers.get(tool_parser_name.lower())
     if tool_parser_cls is None:
-        logger.warning(
-            "Tool parser '%s' not found, cannot enforce strict mode for tools.",
-            tool_parser_name)
+        if has_strict:
+            logger.warning(
+                "Tool parser '%s' not found, cannot enforce strict mode for tools.",
+                tool_parser_name)
+        return None
+
+    uses_server_default = (not has_strict
+                           and tool_parser_cls.applies_strict_tool_default())
+    if not has_strict and not uses_server_default:
+        return None
+    if uses_server_default and guided_decoding_backend != "xgrammar":
+        logger.warning_once(
+            f"Tool parser '{tool_parser_name}' strict-tool default requires "
+            f"guided_decoding_backend='xgrammar' (got {guided_decoding_backend!r}); "
+            "skipping server-default tool grammar.",
+            key=("strict_tool_default_non_xgrammar", tool_parser_name,
+                 guided_decoding_backend),
+        )
         return None
 
     parser = tool_parser_cls()
     # Parsers whose wire format can't be expressed through structure_info
     # triples (kimi_k3 XTML) provide a complete format themselves.
-    custom_format = parser.build_strict_structural_tag_format(tools)
+    custom_format = parser.build_strict_structural_tag_format(
+        tools, allow_strict_default=(guided_decoding_backend == "xgrammar"))
     if custom_format is not None:
         resp_format = ResponseFormat(type="structural_tag",
                                      format=custom_format)
         return GuidedDecodingParams(structural_tag=resp_format.model_dump_json(
             by_alias=True, exclude_none=True))
+    if not has_strict:
+        return None
     if not parser.supports_structural_tag():
         logger.warning(
             "Tool parser '%s' does not support structural tags, "
@@ -1297,6 +1327,10 @@ class OpenAIServer(_VideoRoutesMixin):
                                  collect_perf_metrics=False,
                                  adjusted_clock=self._adjusted_steady_clock)
 
+    @property
+    def _media_processor(self) -> Any:
+        return getattr(self.generator, "input_processor", None)
+
     def _init_visual_gen(self):
         self.processor = None
         self.model_config = None
@@ -1584,7 +1618,8 @@ class OpenAIServer(_VideoRoutesMixin):
         verbatim instead of rendering the template a second time.
         """
         prompt["multi_modal_data"] = mm_data
-        if request.prompt_token_ids is None:
+        if (request.prompt_token_ids is None
+                and not getattr(request, "prompt_token_ids_b64", None)):
             prompt["chat_template_applied"] = True
         if mm_item_order:
             prompt["mm_item_order"] = mm_item_order
@@ -1756,6 +1791,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 tokenizer=self.tokenizer,
                 model_config=self.model_config,
                 processor=self.processor,
+                input_processor=self._media_processor,
                 allow_request_chat_template=self.allow_request_chat_template,
                 harmony_adapter_factory=get_harmony_adapter
                 if self.use_harmony else None,
@@ -2827,6 +2863,7 @@ class OpenAIServer(_VideoRoutesMixin):
 
     async def openai_chat(self, request: ChatCompletionRequest,
                           raw_request: Request) -> Response:
+        assert not _is_visual_gen_instance(self.generator)
 
         def get_role() -> str:
             if request.add_generation_prompt:
@@ -3050,9 +3087,9 @@ class OpenAIServer(_VideoRoutesMixin):
                 tool_parser_name=self.tool_parser,
                 has_tools=bool(request.tools) or bool(dynamic_tools))
             if self.tool_parser and all_tools:
-                # When strict=True on any tool, apply constrained decoding
-                # via structural tags (only if response_format doesn't already
-                # set guided decoding). Dynamic tools must be in the grammar
+                # Apply tool constraints via structural tags when requested by
+                # the client or parser default (unless response_format already
+                # sets guided decoding). Dynamic tools must be in the grammar
                 # too, or their calls would be masked out.
                 if sampling_params.guided_decoding is None and not required_tool_grammar:
                     if (forced_tool_name is not None
@@ -3083,12 +3120,34 @@ class OpenAIServer(_VideoRoutesMixin):
                                 err_type="BadRequestError",
                                 status_code=HTTPStatus.BAD_REQUEST)
                         sampling_params.guided_decoding = forced_guided
-                    else:
-                        # Strict-tools path: structural tags with the existing
-                        # ``triggered_tags`` semantics. Engages only when at
-                        # least one tool has ``strict=True``.
-                        strict_guided = _build_tool_strict_guided_decoding_params(
-                            all_tools, self.tool_parser)
+                    elif request.tool_choice != "none":
+                        # Strict-tools path: structural tags with triggered_tags
+                        # semantics; the parser may supply a default for omitted strict.
+                        guided_backend = self.generator.args.guided_decoding_backend
+                        parser_cls = ToolParserFactory.parsers.get(
+                            self.tool_parser.lower())
+                        if (parser_cls is not None
+                                and parser_cls.applies_strict_tool_default()
+                                and guided_backend == "xgrammar"
+                                and any(t.function.strict is None
+                                        and t.function.parameters
+                                        for t in all_tools)):
+                            # Pre-compiling server-default client schemas can
+                            # take seconds for nested schemas; keep it off the
+                            # event loop.
+                            build_strict = functools.partial(
+                                _build_tool_strict_guided_decoding_params,
+                                all_tools,
+                                self.tool_parser,
+                                guided_decoding_backend=guided_backend)
+                            strict_guided = await asyncio.get_running_loop(
+                            ).run_in_executor(self._input_proc_executor,
+                                              build_strict)
+                        else:
+                            strict_guided = _build_tool_strict_guided_decoding_params(
+                                all_tools,
+                                self.tool_parser,
+                                guided_decoding_backend=guided_backend)
                         if strict_guided is not None:
                             sampling_params.guided_decoding = strict_guided
             elif forced_tool_name is not None:
@@ -3165,6 +3224,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
                     prompt_embeds_parts=prompt_embeds_parts,
                 )
@@ -3178,6 +3239,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                     resolve_media=resolve_media,
                     prompt_embeds_parts=prompt_embeds_parts,
                 )
@@ -3196,16 +3259,18 @@ class OpenAIServer(_VideoRoutesMixin):
                     raise
 
             # Decode base64 int32 prompt_token_ids relayed by the orchestrator.
-            if request.prompt_token_ids is None and request.prompt_token_ids_b64:
+            pre_tokenized_prompt: Any = request.prompt_token_ids
+            if pre_tokenized_prompt is None and request.prompt_token_ids_b64:
                 import numpy as np
-                request.prompt_token_ids = np.frombuffer(
-                    base64.b64decode(request.prompt_token_ids_b64),
-                    dtype=np.int32).tolist()
+                pre_tokenized_prompt = np.frombuffer(base64.b64decode(
+                    request.prompt_token_ids_b64),
+                                                     dtype=np.int32).copy()
 
             rendered_prompt = None
-            mm_data = mm_embeddings = None
-            if request.prompt_token_ids is not None:
-                prompt = request.prompt_token_ids
+            mm_data: Any = None
+            mm_embeddings: Any = None
+            if pre_tokenized_prompt is not None:
+                prompt = pre_tokenized_prompt
             else:
                 # Render (and append the forced named-tool prefix, see
                 # ``_build_forced_tool_call_decoding``) while the media loads,
@@ -3238,6 +3303,7 @@ class OpenAIServer(_VideoRoutesMixin):
                         ),
                         add_special_tokens=request.add_special_tokens,
                         truncate_prompt_tokens=request.truncate_prompt_tokens,
+                        allow_i32_array=True,
                     )
                 # Captured before any forced-tool prefix (or from the decoded
                 # suffix of native token IDs) for resolve_prefilled_thinking().
@@ -3250,7 +3316,8 @@ class OpenAIServer(_VideoRoutesMixin):
                             "tool_choice with a named function is not "
                             "supported for this model, whose chat template "
                             "renders token ids.")
-                    prompt = rendered.token_ids
+                    prompt = (rendered.token_ids_i32 if rendered.token_ids_i32
+                              is not None else rendered.token_ids)
                 else:
                     prompt = rendered.text
                 if prompt_embeds_parts:
@@ -3268,10 +3335,21 @@ class OpenAIServer(_VideoRoutesMixin):
                             request.add_special_tokens,
                         ))
                     prompt_embeds_rows = None
-            prompt = prompt_inputs(prompt)
+            import numpy as _np
+            prompt = ({
+                "prompt_token_ids": prompt
+            } if isinstance(prompt, _np.ndarray) and prompt.ndim == 1 else
+                      prompt_inputs(prompt))
 
-            if request.prompt_token_ids is not None:
+            if pre_tokenized_prompt is not None:
                 mm_data, mm_embeddings = await mm_coroutines
+            if mm_data or mm_embeddings:
+                # Multimodal input processors expand placeholders into Python lists;
+                # convert a pre-tokenized int32 ndarray so list elements stay Python ints.
+                token_ids = prompt.get("prompt_token_ids") if isinstance(
+                    prompt, dict) else None
+                if isinstance(token_ids, _np.ndarray):
+                    prompt["prompt_token_ids"] = token_ids.tolist()
             if mm_data:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
@@ -3296,13 +3374,29 @@ class OpenAIServer(_VideoRoutesMixin):
                 if rendered_prompt and request.add_generation_prompt:
                     thinking = ReasoningParserFactory.resolve_prefilled_thinking(
                         postproc_args.reasoning_parser, rendered_prompt)
-                if thinking is None and request.disaggregated_params is not None:
-                    # Generation worker: it never rendered, so use the mode the
-                    # context worker resolved and relayed.
+                if (thinking is None
+                        and request.disaggregated_params is not None
+                        and request.disaggregated_params.resolved_thinking
+                        is not None):
+                    # Generation worker: consume the mode CTX already resolved
+                    # and relayed before attempting local tail decoding.
                     thinking = request.disaggregated_params.resolved_thinking
-                    if thinking is None:
-                        _warn_unresolvable_thinking_once(
-                            postproc_args.reasoning_parser)
+                elif (thinking is None and rendered_prompt is None
+                      and request.add_generation_prompt
+                      and self.tokenizer is not None):
+                    prompt_ids = prompt.get("prompt_token_ids") if isinstance(
+                        prompt, dict) else None
+                    if prompt_ids is not None and len(prompt_ids) > 0:
+                        tail_ids = prompt_ids[-16:]
+                        if hasattr(tail_ids, "tolist"):
+                            tail_ids = tail_ids.tolist()
+                        tail_text = self.tokenizer.decode(
+                            tail_ids, skip_special_tokens=False)
+                        thinking = ReasoningParserFactory.resolve_prefilled_thinking(
+                            postproc_args.reasoning_parser, tail_text)
+                if thinking is None and request.disaggregated_params is not None:
+                    _warn_unresolvable_thinking_once(
+                        postproc_args.reasoning_parser)
                 if thinking is not None:
                     # Both keys, because the parser ORs them: leaving a stale
                     # `thinking` in place would override what we resolved.
@@ -3369,8 +3463,9 @@ class OpenAIServer(_VideoRoutesMixin):
 
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
-            # LLM.preprocess does not take prompt_embeds; generate_async
-            # places their rows itself.
+            # The chat path already built a PrebuiltPromptEmbeds off the event
+            # loop; through preprocess() generate_async would copy and hash it
+            # again on the loop, so prompt_embeds go to generate_async directly.
             if preprocess_fn is not None and not prompt_embeds_parts:
                 preprocess = functools.partial(preprocess_fn, prompt,
                                                sampling_params,
@@ -3414,7 +3509,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 raw_request.state.executor_client_id = promise.request_id
             if not self.postproc_worker_enabled:
                 postproc_args.tokenizer = self.tokenizer
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _prompt_token_count(promise)
 
             if request.stream:
                 response_generator = chat_stream_generator(
@@ -3838,6 +3933,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                 )
             except ValidationError:
                 # ValidatorIterator rejects extra fields; fall back to raw JSON.
@@ -3848,6 +3945,8 @@ class OpenAIServer(_VideoRoutesMixin):
                     self.model_config,
                     self.multimodal_server_config,
                     request_media_io_kwargs=request.media_io_kwargs,
+                    processor=self._media_processor,
+                    mm_processor_kwargs=request.mm_processor_kwargs,
                 )
 
             mm_data = mm_embeddings = None
@@ -3882,6 +3981,9 @@ class OpenAIServer(_VideoRoutesMixin):
             if mm_data is not None:
                 self._attach_multimodal_data(prompt, request, mm_data,
                                              mm_item_order)
+
+            if request.mm_processor_kwargs:
+                prompt["mm_processor_kwargs"] = request.mm_processor_kwargs
 
             promise = self.generator.generate_async(inputs=prompt, )
             _record_input_processing("total", input_started)
@@ -4320,7 +4422,7 @@ class OpenAIServer(_VideoRoutesMixin):
             input_started = None
 
             if not self.postproc_worker_enabled:
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _prompt_token_count(promise)
 
             # Disconnect cancellation
             asyncio.create_task(self.await_disconnected(raw_request, promise))
@@ -4568,6 +4670,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 model_config=self.model_config
                 if not self.use_harmony else None,
                 processor=self.processor if not self.use_harmony else None,
+                media_processor=self._media_processor
+                if not self.use_harmony else None,
                 reasoning_parser=self.generator.args.reasoning_parser
                 if not self.use_harmony else "gpt_oss",
                 multimodal_server_config=self.multimodal_server_config,
@@ -4659,16 +4763,11 @@ class OpenAIServer(_VideoRoutesMixin):
             input_started = None
 
             # The reply carries the executor client id (see
-            # name_responses_reply). The input messages were stored under the
-            # request's id before it was named.
-            stored_under = request.request_id
-            if (name_responses_reply(request, promise.request_id)
-                    and self.enable_store and request.store):
-                await self.conversation_store.rename_response(
-                    stored_under, request.request_id)
+            # name_responses_reply).
+            name_responses_reply(request, promise.request_id)
             if not self.postproc_worker_enabled:
                 # Set by the executor only for postprocessing it runs itself.
-                postproc_args.num_prompt_tokens = len(promise.prompt_token_ids)
+                postproc_args.num_prompt_tokens = _prompt_token_count(promise)
                 postproc_args.tokenizer = self.tokenizer
 
             if self.postproc_worker_enabled and request.store:

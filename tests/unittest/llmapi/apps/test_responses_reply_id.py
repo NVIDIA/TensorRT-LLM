@@ -119,7 +119,7 @@ def _rendering_faked(monkeypatch):
     """
     rendered = []
 
-    def parse(messages, model_config, multimodal_server_config=None):
+    def parse(messages, model_config, multimodal_server_config=None, *, processor=None):
         rendered.append(list(messages))
 
         async def no_media():
@@ -204,7 +204,8 @@ def test_a_request_id_the_client_set_is_the_reply_id(tmp_path, monkeypatch, stre
 def test_a_follow_up_to_a_named_reply_continues_its_conversation(tmp_path, monkeypatch):
     """The stored turn, input included, is found under the reply's name.
 
-    A request's input is stored before the executor gives the request its id.
+    A request's input is prepared before the executor gives the request its id,
+    and stored under the reply's name once generation finishes.
     """
     monkeypatch.delenv("TRTLLM_RESPONSES_API_DISABLE_STORE", raising=False)
     rendered = _rendering_faked(monkeypatch)
