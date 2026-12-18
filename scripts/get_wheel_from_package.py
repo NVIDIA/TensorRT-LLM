@@ -167,7 +167,7 @@ def get_wheel_from_package(arch,
 
     third_party_sources = tmp_dir / "third-party-sources.json"
     if third_party_sources.exists():
-        shutil.copy2(third_party_sources, llm_root / "third-party-sources.json")
+        shutil.copy2(third_party_sources, llm_root / "3rdparty_sources" / "third-party-sources.json")
         print(f"Copied third-party-sources.json -> {build_dir}")
 
     shutil.rmtree(tmp_dir)
