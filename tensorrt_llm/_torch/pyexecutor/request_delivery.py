@@ -14,7 +14,7 @@ from .llm_request import LlmResponse
 if TYPE_CHECKING:
     from ray.actor import ActorHandle
 
-__all__ = ["ResponseChannel", "mark_shutdown"]
+__all__ = ["RankZeroIOGate", "ResponseChannel", "mark_shutdown"]
 
 # Bound on the ended keys kept for groups whose sequences retire on another rank.
 _MAX_ENDED_KEYS = 1 << 16
@@ -24,7 +24,8 @@ class RankZeroIOGate:
     """Defer worker I/O during a launch. A missed notification must only cost one deadline."""
 
     def __init__(self, timeout_ms: int) -> None:
-        self._timeout = timeout_ms / 1000
+        """Limit one launch window to ``timeout_ms`` milliseconds."""
+        self._timeout_s = timeout_ms / 1000
         self._condition = threading.Condition()
         self._deadline = 0.0
         self._stopped = False
@@ -33,10 +34,10 @@ class RankZeroIOGate:
         """Start one bounded launch window unless shutdown has started."""
         with self._condition:
             if not self._stopped:
-                self._deadline = time.monotonic() + self._timeout
+                self._deadline = time.monotonic() + self._timeout_s
 
     def resume(self, *, shutdown: bool = False) -> None:
-        """Wake both intake and delivery, even when the executor exits during a launch."""
+        """Wake intake and delivery. Set ``shutdown`` to prevent future waits."""
         with self._condition:
             self._stopped |= shutdown
             self._deadline = 0.0
@@ -228,6 +229,8 @@ class ResponseChannel:
         Raises:
             RuntimeError: The executor shut down before the request had a response.
         """
+        if self.ordered_postproc:
+            raise RuntimeError("Ordered postprocessing requires await_any()")
         with self.response_cv:
 
             def key_has_response() -> bool:
@@ -268,7 +271,7 @@ def mark_shutdown(executor, channel: ResponseChannel | None) -> None:
 
     Args:
         executor: The executor whose ``is_shutdown`` is set.
-        channel: Its response channel, or None.
+        channel: Its response channel, or None if initialization stopped before channel creation.
     """
     if (gate := getattr(executor, "_r0_io_gate", None)) is not None:
         gate.resume(shutdown=True)

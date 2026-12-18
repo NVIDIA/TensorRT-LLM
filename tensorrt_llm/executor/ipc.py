@@ -180,6 +180,7 @@ class ZeroMqQueue:
         self._serve_engine_wire_strict = bool(serve_engine_wire_strict)
         # Run on the receiving thread between receiving a message and parsing it.
         self.parse_gate: Optional[Callable[[], None]] = None
+        self.authenticated_parse_gate: Optional[Callable[[], None]] = None
 
         self._setup_lock = threading.Lock()
 

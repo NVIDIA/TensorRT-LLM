@@ -61,7 +61,7 @@ from .ipc import IpcQueue
 from .logprobs import (LogProbsResult, compute_prompt_logprobs,
                        prompt_logprobs_from_reduced, reduce_prompt_logprobs)
 from .packed_postproc import (PackedPostprocBucket, PackedPostprocDelivery,
-                              StreamingClients)
+                              StreamingClients, is_wire_id, postproc_lane)
 from .request import GenerationRequest, LoRARequest, PostprocParams
 from .startup_checks import no_visible_gpu_error
 from .utils import (ErrorResponse, PackedResponses, PostprocWorkerConfig,
@@ -1863,8 +1863,8 @@ class BaseWorker(GenerationExecutor):
     def _pop_result(self, client_id: int) -> Optional[GenerationResult]:
         """Retire the result and return it, or None if another path already retired it."""
         with self._results_lock:
-            clients = getattr(self, "_streaming_clients", None)
-            if clients is not None and 0 <= client_id < 1 << 64:
+            clients = self._streaming_clients
+            if clients is not None and is_wire_id(client_id):
                 clients.discard(client_id)
             result = self._results.pop(client_id, None)
             self._client_id_to_request_id.pop(client_id, None)
@@ -2442,7 +2442,7 @@ def _send_rsp_to_postproc(
                 and response.client_id is not None and result._streaming
                 and result._logprob_params is None
                 and not sampling_params.return_perf_metrics
-                and 0 <= response.client_id < 1 << 64):
+                and is_wire_id(response.client_id)):
             clients.add(response.client_id)
         inp = PostprocWorker.Input(
             response,
@@ -2459,7 +2459,8 @@ def _send_rsp_to_postproc(
     # Bucketing is used instead of random dispatching because the
     # incremental detokenization during postprocessing relies on the
     # prior CompletionOutput of a given request.
-    pid = response.client_id % worker.postproc_config.num_postprocess_workers
+    pid = postproc_lane(response.client_id,
+                        worker.postproc_config.num_postprocess_workers)
 
     if postproc_batches is None:
         worker.postproc_queues[pid].put(inp)

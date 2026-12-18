@@ -97,6 +97,7 @@ class _WorkerBaseStub:
 
 class _RpcWorkerStub(RpcWorkerMixin, _WorkerBaseStub):
     postproc_config: SimpleNamespace
+    _streaming_clients = None
     _pop_result = BaseWorker._pop_result
 
     def __init__(self, engine_responses):

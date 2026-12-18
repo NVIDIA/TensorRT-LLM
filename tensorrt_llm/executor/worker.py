@@ -643,10 +643,16 @@ def worker_main(
                     from .zmq_wire.worker_bridge import \
                         dump_wire_stats_if_configured
                     dump_wire_stats_if_configured()
+                # The publisher still owns every lane, including healthy ones.
+                skipped = (
+                    "serve_engine shutdown sentinel and wire state reset"
+                    if wire else
+                    "shutdown sentinels for all postprocessing and result queues"
+                )
                 msg = (
-                    "await_response_thread did not stop within the shutdown "
-                    "timeout; skipping serve_engine shutdown sentinel and wire "
-                    "state reset to avoid concurrent ZMQ socket access")
+                    f"await_response_thread did not stop within the shutdown timeout. "
+                    f"Skipping {skipped} to avoid concurrent ZMQ socket access."
+                )
                 if stop_err_detail:
                     msg = f"{msg} ({stop_err_detail})"
                 logger.error(msg)
@@ -820,7 +826,6 @@ def worker_main(
         llm_args, TorchLlmArgs) else None)
     if (runtime_config is not None and runtime_config.packed_postproc
             and postproc_worker_config.enabled
-            and serve_engine_wire_mode != "strict"
             and worker.engine.enable_attention_dp):
         worker.engine.peer_response_packer = partial(
             pack_postproc_responses,
@@ -907,7 +912,9 @@ def worker_main(
                         worker.engine.set_resource_governor_queue(
                             resource_governor_queue)
                     assert request_queue is not None
-                    if runtime_config is not None and runtime_config.rank0_io_gate_ms:
+                    if (runtime_config is not None
+                            and runtime_config.rank0_io_gate_ms
+                            and worker.engine._r0_io_gate is not None):
                         request_queue.authenticated_parse_gate = worker.engine.wait_for_r0_io_window
                         worker._await_response_helper.io_gate = worker.engine.wait_for_r0_io_window
                     elif (isinstance(llm_args, TorchLlmArgs)
@@ -986,6 +993,9 @@ def worker_main(
                 # Release bound methods before worker.__exit__ collects the
                 # engine. MPI workers can host another engine in this process.
                 if is_leader and request_queue is not None:
+                    if (isinstance(llm_args, TorchLlmArgs)
+                            and llm_args.enable_client_io_during_gpu_wait):
+                        request_queue.parse_gate = None
                     if runtime_config is not None and runtime_config.rank0_io_gate_ms:
                         worker._await_response_helper.io_gate = None
                         request_queue.authenticated_parse_gate = None

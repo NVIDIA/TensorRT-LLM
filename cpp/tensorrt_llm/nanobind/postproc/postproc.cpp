@@ -30,12 +30,14 @@ namespace
 class StreamingClients
 {
 public:
+    //! Register a client after the worker queues its parameters.
     void add(std::uint64_t client)
     {
         std::lock_guard lock(mMutex);
         mClients.insert(client);
     }
 
+    //! Remove a client when its stream ends.
     void discard(std::uint64_t client)
     {
         std::lock_guard lock(mMutex);
@@ -53,8 +55,9 @@ public:
         }
         // The argument owns immutable storage for the duration of this call.
         auto const* data = static_cast<unsigned char const*>(metadata.data());
-        nb::gil_scoped_release const release;
-        // Drop the lock before reacquiring the GIL. Registration holds the GIL.
+        // Metadata contains one little-endian uint64 per response (packed_postproc._ID).
+        // Free-threaded Python needs the mutex. On GIL builds, keep the GIL
+        // to avoid a thread handoff for each bucket in a response drain.
         std::lock_guard lock(mMutex);
         for (std::size_t offset = 0; offset < size; offset += kWidth)
         {

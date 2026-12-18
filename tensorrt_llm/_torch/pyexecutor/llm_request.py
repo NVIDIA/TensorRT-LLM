@@ -417,6 +417,20 @@ class PyResult:
         self._encoder_output: Optional[torch.Tensor] = None
         self.diff = PyResult.Diff()
 
+    def can_pack_stream_update(self) -> bool:
+        """Keep tensors, exported handles and log probabilities on the normal delivery path."""
+        return (self._streaming and self._context_logits is None
+                and self._generation_logits is None and self._log_probs is None
+                and self._first_gen_log_probs is None
+                and self.context_prompt_logprob_rows is None
+                and self.context_prompt_last_logprobs is None
+                and self._mm_embeddings is None
+                and self._mrope_position_ids is None
+                and self._mrope_position_deltas is None
+                and self._additional_context_outputs is None
+                and self._additional_generation_outputs is None
+                and self._encoder_output is None)
+
     def snapshot(self, *, beam_width: int) -> "PyResult":
         """Freeze output containers while sharing append-only tensor storage.
 
