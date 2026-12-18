@@ -42,6 +42,10 @@ _MIN_PRIORITIES = 1 << 16
 # Two are kept: the rows of Q and the rows of K of a call may be draws of two rates.
 _KEPT_DRAWS = 2
 _token_draws = []
+# Recent row orders, newest first. Each entry is (key, order, event).
+# Four entries hold the Q and K orders of two cross-attention calls.
+_KEPT_ORDERS = 4
+_row_orders = []
 
 
 class Compensation(NamedTuple):
@@ -357,7 +361,43 @@ _Selection = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 def _ordered_rows(
     tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
 ) -> _Selection:
-    """Pack all valid text/audio in sequence order, then valid visuals in priority order."""
+    """Pack all valid text/audio in sequence order, then valid visuals in priority order.
+
+    Outside capture, reuse a recent order if the tags and tokens tensors and versions match."""
+    tags_version, tokens_version = _version(tags), _version(tokens)
+    key = None
+    if (
+        capture_graph(device) is None
+        and tags_version is not None
+        and (tokens is None or tokens_version is not None)
+    ):
+        key = (tags, tags_version, tokens, tokens_version, device)
+        for kept, order, ordered in _row_orders:
+            if (
+                kept[0] is tags
+                and kept[2] is tokens
+                and (kept[1], kept[3], kept[4]) == (tags_version, tokens_version, device)
+            ):
+                if ordered is not None:
+                    # Wait for the order and keep the storage alive on this stream.
+                    stream = torch.cuda.current_stream(device)
+                    stream.wait_event(ordered)
+                    for tensor in order:
+                        tensor.record_stream(stream)
+                return order
+    order = _order_rows(tags, tokens, device)
+    if key is not None:
+        ordered = (
+            torch.cuda.current_stream(device).record_event() if device.type == "cuda" else None
+        )
+        _row_orders.insert(0, (key, order, ordered))
+        del _row_orders[_KEPT_ORDERS:]
+    return order
+
+
+def _order_rows(
+    tags: torch.Tensor, tokens: torch.Tensor | None, device: torch.device
+) -> _Selection:
     seq_len = tags.numel()
     tags = tags.to(device).reshape(-1)
     capacity = max(_MIN_PRIORITIES, 1 << (seq_len - 1).bit_length())
