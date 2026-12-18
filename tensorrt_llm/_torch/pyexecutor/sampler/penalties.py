@@ -317,8 +317,9 @@ class PenaltyHandler:
         presence = sampling_config.presence_penalty
         frequency = sampling_config.frequency_penalty
         prompt_ignore_length = sampling_config.prompt_ignore_length
-        # min(prompt_ignore_length, inputLen), matching the C++ kernel. The prompt as
-        # submitted: a recompute grows py_orig_prompt_len over generated tokens.
+        # Cap prompt_ignore_length at the prompt as submitted (orig_prompt_len). A
+        # recompute grows py_orig_prompt_len over the generated tokens, and the ignored
+        # prefix must not reach them.
         prompt_ignore_length = min(
             prompt_ignore_length if prompt_ignore_length is not None else 0,
             request.orig_prompt_len,
@@ -416,6 +417,8 @@ class PenaltyHandler:
         held = request.get_tokens(0)
         state.initialized = True
         base_row = slot * self._max_beam_width
+        # Under disaggregated Helix this is the CP rank's own slice of the prompt, so the
+        # ranks count different prompts and can sample different tokens.
         if prompt_len:
             self._seed_prompt(held[:prompt_len], slot, state, vocab_size)
 
@@ -426,7 +429,13 @@ class PenaltyHandler:
         rows: list[int] = []
         generated: list[int] = []
         for beam in range(num_beams):
-            for token in request.get_tokens(beam)[prompt_len:]:
+            # Copy only the tail: get_tokens marshals a beam's whole history.
+            tail = (
+                held[prompt_len:]
+                if beam == 0
+                else request.get_tokens_range(beam, prompt_len, request.get_num_tokens(beam))
+            )
+            for token in tail:
                 if 0 <= token < vocab_size:
                     rows.append(base_row + beam)
                     generated.append(token)

@@ -930,6 +930,65 @@ def test_greedy_occurrence_penalties_bypass_stable_path(penalty_name: str, penal
     assert new_tokens_host.reshape(-1)[0].item() == 2
 
 
+@pytest.mark.parametrize("history", ["received", "paused", "recomputed"])
+def test_presence_penalty_counts_tokens_held_at_admission(history: str):
+    """A real request admitted holding a generated token counts it, but not its prompt.
+
+    "received" appends the context server's token after admission, as
+    ``_import_first_gen_tokens`` does; the others replay a request that generated it.
+    """
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=16,
+            max_draft_len=0,
+            max_num_sequences=1,
+            max_beam_width=1,
+            max_total_draft_tokens=0,
+            disable_overlap_scheduler=True,
+        )
+    )
+    # Ignoring two tokens covers more than the one-token prompt.
+    sampling_params = SamplingParams(presence_penalty=2.0, prompt_ignore_length=2)
+    request = LlmRequest(
+        request_id=0,
+        max_new_tokens=4,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(sampling_params._get_sampling_config()),
+        seq_slot=0,
+        is_streaming=False,
+    )
+    if history == "paused":
+        request.add_new_token(2, 0)
+        request.pause(16)
+        assert request.get_tokens(0) == [1, 2] and request.orig_prompt_len == 1
+    elif history == "recomputed":
+        request.add_new_token(2, 0)
+        request.reset_for_recompute(16)
+        request.py_seq_slot = 0
+        assert request.py_orig_prompt_len == 2 and request.orig_prompt_len == 1
+
+    admission = ScheduledRequests()
+    admission.context_requests_last_chunk = [request]
+    sampler.setup_sampler_step(admission)
+    if history == "received":
+        request.add_new_token(2, 0)
+
+    scheduled_requests = ScheduledRequests()
+    scheduled_requests.generation_requests = [request]
+    # Token 2 wins unless its presence penalty applies. The shape matches the test above,
+    # so the compiled penalty op is reused.
+    logits = torch.tensor([[8.5, 0.0, 10.0]], device="cuda")
+    *_, new_tokens_host, _, _ = sampler._process_requests(
+        scheduled_requests,
+        {"logits": logits},
+        sampler.store.new_tokens,
+        [0],
+    )
+    torch.cuda.synchronize()
+
+    assert new_tokens_host.reshape(-1)[0].item() == 0
+
+
 @pytest.mark.parametrize(
     ("target_tokens", "finish_step", "force_num_accepted", "expected_tokens", "expected_accepted"),
     [

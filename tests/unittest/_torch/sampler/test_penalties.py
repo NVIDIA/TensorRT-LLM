@@ -498,34 +498,17 @@ def test_regular_handler_slot_reuse_does_not_leak_penalties() -> None:
 @pytest.mark.parametrize(
     "beam_tokens, prompt_len, stored_prompt_len, prompt_ignore_length",
     [
-        # Disaggregated generation: the first token came from the context server.
-        ([[3, 3, 4, 0]], 3, 3, 1),
-        # The whole prompt is ignored; the received token is still counted.
-        ([[3, 4, 15]], 2, 2, 2),
+        # Disaggregated beam search: each beam received its own tokens, a token generated
+        # twice counts twice, and ids outside the vocabulary (beam padding included) don't.
+        ([[3, 3, 4, 5, 5, -1, -1], [3, 3, 4, 0, 15, 16, 0]], 3, 3, 1),
         # A Helix rank may hold none of the prompt.
         ([[5]], 0, 0, 0),
-        # Paused and replayed: the stored prompt length stays the submitted one, and a
-        # token generated twice counts twice.
-        ([[3, 4, 5, 5]], 2, 2, 0),
-        # Held ids outside the vocabulary (beam padding included) are not counted.
-        ([[3, 4, -1, 16, 5]], 2, 2, 0),
         ([[3, 4, -1, 16]], 2, 2, 0),
         # Recomputed: the stored prompt length grows over the generated tokens, but the
         # ignored prefix stays within the prompt as submitted.
         ([[3, 4, 5, 6]], 2, 4, 3),
-        # Disaggregated beam search: each beam received its own first token.
-        ([[3, 4, 15], [3, 4, 0]], 2, 2, 0),
     ],
-    ids=[
-        "disagg-first-token",
-        "whole-prompt-ignored",
-        "empty-prompt-slice",
-        "paused",
-        "out-of-vocab",
-        "all-out-of-vocab",
-        "recomputed",
-        "disagg-beams",
-    ],
+    ids=["disagg-beams", "empty-prompt-slice", "all-out-of-vocab", "recomputed"],
 )
 def test_regular_handler_seeds_tokens_held_before_its_first_step(
     beam_tokens: list[list[int]],
@@ -546,7 +529,13 @@ def test_regular_handler_seeds_tokens_held_before_its_first_step(
         prompt_ignore_length=prompt_ignore_length,
         beam_width=num_beams,
     )
-    request.get_tokens = lambda beam: beam_tokens[beam]
+    reads: list[int] = []
+    request.get_tokens = lambda beam: reads.append(beam) or beam_tokens[beam]
+    ranges: list[tuple[int, int, int]] = []
+    request.get_tokens_range = lambda beam, begin, end: (
+        ranges.append((beam, begin, end)) or beam_tokens[beam][begin:end]
+    )
+    request.get_num_tokens = lambda beam: len(beam_tokens[beam])
     request.orig_prompt_len = prompt_len
     request.py_orig_prompt_len = stored_prompt_len
     _admit(handler, request, slot)
@@ -573,6 +562,9 @@ def test_regular_handler_seeds_tokens_held_before_its_first_step(
         )
 
     step()
+    # Only beam 0's history is copied whole; the other beams copy their tail.
+    assert reads == [0]
+    assert ranges == [(beam, prompt_len, len(beam_tokens[beam])) for beam in range(1, num_beams)]
     ignored = min(prompt_ignore_length, prompt_len)
     expected_counts = torch.zeros(num_beams, vocab, dtype=torch.int32)
     for beam, tokens in enumerate(beam_tokens):
