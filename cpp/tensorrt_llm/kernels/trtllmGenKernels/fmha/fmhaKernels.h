@@ -36,6 +36,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "tensorrt_llm/common/attentionWorkspace.h"
 #include "tensorrt_llm/common/cudaDriverWrapper.h"
 #include "tensorrt_llm/common/cudaUtils.h"
 #include "tensorrt_llm/common/envUtils.h"
@@ -706,6 +707,14 @@ public:
                 "MultiCtasKvScratchPtr/MultiCtasKvCounterPtr must be non-null when fmha kernel uses gmem-based "
                 "multi-CTA reduction. "
                 "The dispatcher must allocate and pass these buffers.");
+            if (options.mUsesSharedPagedKvIdx && fmha::isFp8KNvFp4V(options))
+            {
+                // Mixed decode borrows scratch from FlashInfer, not persistent zeroed counters.
+                // Avoid a separate memset launch when the autotuner needs no global reduction.
+                auto const bytes = tensorrt_llm::common::op::AttentionWorkspaceManager::multiCtasKvCounterBytes(
+                    params.mNumHeadsQ, params.mBatchSize, params.mMultiProcessorCount);
+                TLLM_CUDA_CHECK(cudaMemsetAsync(params.multiCtasKvCounterPtr, 0, bytes, params.stream));
+            }
         }
 
         // The number of CtasQ and CtasKv per sequence, Ctas in the Y dimension, and Ctas in the Z
