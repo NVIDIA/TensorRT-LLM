@@ -348,19 +348,17 @@ class MambaPolicy:
     def should_send(
         self, peer_overlap, peer_rank_info, *, mapper_kind: Optional[MapperKind] = None
     ) -> "bool | None":
-        """Mamba TP routing.
+        """Pair recurrent shards by head range.
 
-        Sharded state (conv/SSM): always send, each rank owns a unique shard.
-        When mamba_tp == 1 (attention_dp) the state is replicated, so return
-        None to signal fan-in election. REPLICATED side state holds identical
-        bytes on every rank regardless of mamba_tp, so it always elects.
+        Replicated views and unsharded state use one elected sender per destination.
+        The elected sender can serve all Helix CP ranks regardless of its recurrent shard.
         """
         if mapper_kind == MapperKind.REPLICATED:
             return None
         mamba_tp, _ = MambaPolicy._mamba_tp(self._ri)
         if mamba_tp == 1:
             return None  # caller should use fan-in election
-        return True
+        return self.is_paired(self._ri, peer_rank_info)
 
     def build_mapper(
         self,

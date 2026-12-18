@@ -94,7 +94,6 @@ from tensorrt_llm._torch.disaggregation.native.messenger import (
     receive_ready_replies,
 )
 from tensorrt_llm._torch.disaggregation.native.mixers.attention.peer import RingMapper
-from tensorrt_llm._torch.disaggregation.native.mixers.ssm.peer import MambaPolicy
 from tensorrt_llm._torch.disaggregation.native.ownership import (
     PhysicalOperationState as _PhysicalOperationState,  # noqa: F401 -- native diagnostic alias
 )
@@ -2978,8 +2977,6 @@ class Sender(SenderBase):
             # Extract regions: STATE = per-layer ptrs, PAGED = per-block ptrs
             if lg_info.kind == CacheKind.STATE:
                 if src_block_ids.size == 0 or dst_block_ids.size == 0:
-                    continue
-                if not MambaPolicy.is_paired(self._registrar.self_rank_info, peer_ri):
                     continue
                 src_region = extractor.extract_slot(int(src_block_ids[0]), self_lg, self_pi)
                 dst_region = peer_extractor.extract_slot(int(dst_block_ids[0]), peer_lg, peer_pi)

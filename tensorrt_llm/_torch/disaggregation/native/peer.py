@@ -284,6 +284,13 @@ class PeerRegistrar:
 
     def validate_cache_layout(self, peer_ri: RankInfo) -> None:
         """Check the cache layout at both ends of the registration handshake."""
+        # The head mappers split each larger shard into a whole number of smaller shards.
+        local_tp = self._ri.tp_size_per_dp_group
+        peer_tp = peer_ri.tp_size_per_dp_group
+        if max(local_tp, peer_tp) % min(local_tp, peer_tp):
+            raise ValueError(
+                f"Transfer TP group sizes must divide one another (local={local_tp}, peer={peer_tp})"
+            )
         self_page_table = (
             self._self_ext_cache.page_table if self._self_ext_cache is not None else None
         )
@@ -824,12 +831,10 @@ class PeerRegistrar:
         traffic spreads across local ranks instead of always landing on the
         first rank of each fan-in group.
         """
-        ratio = max(
-            1,
-            self._ri.tp_size_per_dp_group // peer_rank_info.tp_size_per_dp_group,
-        )
-        self_tp_rank = self._ri.tp_rank % self._ri.tp_size_per_dp_group
-        return self_tp_rank % ratio == peer_rank_info.dp_rank % ratio
+        local_tp = self._ri.tp_size_per_dp_group
+        peer_tp = peer_rank_info.tp_size_per_dp_group
+        count, start, _ = find_rank_overlap(peer_tp, local_tp, peer_rank_info.tp_rank % peer_tp)
+        return self._ri.tp_rank % local_tp == start + peer_rank_info.dp_rank % count
 
     def should_send_pool(
         self,

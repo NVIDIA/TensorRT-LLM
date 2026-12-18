@@ -359,6 +359,30 @@ def test_pp_ratio_peer_smaller():
     assert all(r >= 0 for r in overlap.ranks)
 
 
+def test_registration_rejects_nondivisible_transfer_groups() -> None:
+    # Ulysses TP2 x CP3 advertises six transfer ranks. Each side stores twelve heads.
+    def rank_info(name: str, size: int, rank: int) -> RankInfo:
+        heads = 12 // size
+        return make_rankinfo(
+            instance_name=name,
+            instance_rank=rank,
+            tp_size=size,
+            tp_rank=rank,
+            kv_heads_per_rank=heads,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([heads], MapperKind.INDEXED),
+        )
+
+    ctx = rank_info("ctx", 6, 5)
+    gen = rank_info("gen", 4, 3)
+    for local, peer, ranks in ((ctx, gen, [3]), (gen, ctx, [4, 5])):
+        registrar = _make_peer_registrar(local)
+        assert registrar.get_peer_overlap(peer, 0).ranks == ranks
+        with pytest.raises(ValueError, match="TP group sizes must divide"):
+            registrar.register(peer.instance_name, peer.instance_rank, peer)
+
+
 def test_tp_overlap():
     self_ri = make_rankinfo(
         "self", tp_size=2, tp_rank=1, pp_size=1, pp_rank=0, cp_size=1, cp_rank=0
