@@ -100,6 +100,7 @@ if TYPE_CHECKING:
     TRTLLM_PROMPT_EMBEDS_MAX_BYTES: Optional[str]
     TLLM_TORCH_PROFILER_DIR: Optional[str]
     TRTLLM_RELEASE_CHECKPOINT_PAGE_CACHE: Optional[str]
+    TLLM_SERVE_FRONTEND_BIN: Optional[str]
     # Launcher-internal variables.
     TRTLLM_DISAGG_CONFIG_FILE: str
     TRTLLM_DISAGG_COORDINATOR_URL: str
@@ -653,6 +654,16 @@ _DEPLOY: tuple[EnvVar, ...] = (
         also_read_by=(
             "tensorrt_llm/_torch/pyexecutor/model_loader.py",
             "tests/integration/defs/perf/test_perf_sanity.py",
+        ),
+    ),
+    EnvVar(
+        "TLLM_SERVE_FRONTEND_BIN",
+        "deploy",
+        _raw("TLLM_SERVE_FRONTEND_BIN"),
+        default="unset",
+        description=(
+            "Absolute path to the supervised Rust frontend executable used when "
+            "--frontend_backend=rust is selected without an explicit ':path' suffix."
         ),
     ),
 )
