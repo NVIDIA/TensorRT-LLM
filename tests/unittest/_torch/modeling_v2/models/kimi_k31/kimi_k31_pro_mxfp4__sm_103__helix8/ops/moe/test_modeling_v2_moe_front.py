@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """GPU test for the helix8 target's moe_front entries on one GB300 tray (four MPI ranks).
 
-Each cell (a sample of the entry's, ``sample_cells``) runs on four ranks: every rank builds the same unsharded
+Each cell of the entry (all of its ``CELLS``) runs on four ranks: every rank builds the same unsharded
 weights from the cell's seed, packs its slice (``front_weight``), calls the entry on the shared input through the TP
 group's workspace and gates the result against the entry's reference (the replicated router GEMM + latent_down +
 ``kimi_k3_noaux_tc_mxfp8_quant`` [+ the shared gate_up + SiTU]) -- in plain PyTorch. The top-16 sets must match,
@@ -32,7 +32,6 @@ from _k31_utils import (  # noqa: E402 — needs the path declared above
     on_ranks,
     pickle_by_value,
     run_per_rank,
-    sample_cells,
 )
 from _validating import validating  # noqa: E402 — needs the path declared above
 
@@ -113,7 +112,7 @@ def _rank_cell(spec: dict, seed: int) -> dict:
     )
 
 
-CELLS = sample_cells(moe_front.CELLS, size_key="rows")[:2]
+CELLS = tuple(moe_front.CELLS)
 
 
 @pytest.mark.gpu4
@@ -202,7 +201,7 @@ def _rank_sort_cell(spec: dict, seed: int) -> dict:
     )
 
 
-SORT_CELLS = sample_cells(moe_front_runner_sort.CELLS, size_key="rows")[:6]
+SORT_CELLS = tuple(moe_front_runner_sort.CELLS)
 
 
 @pytest.mark.gpu4

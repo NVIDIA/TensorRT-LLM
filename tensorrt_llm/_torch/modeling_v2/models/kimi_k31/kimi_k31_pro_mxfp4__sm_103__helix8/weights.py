@@ -257,10 +257,11 @@ def _shard_head_major_param(
         dim = 1 if name.endswith(".o_proj.weight") else 0
         return tp_shard(src, kda_tp_size, kda_tp_rank, dim, param.device)
     if name.endswith(".down_proj.weight") and (".shared_experts." in name or ".mlp." in name):
-        assert src.shape[1] % param.shape[1] == 0, (
-            f"{name}: checkpoint input dim {src.shape[1]} is not "
-            f"divisible by param input dim {param.shape[1]}"
-        )
+        if src.shape[1] % param.shape[1] != 0:
+            raise ValueError(
+                f"{name}: checkpoint input dim {src.shape[1]} is not "
+                f"divisible by param input dim {param.shape[1]}"
+            )
         tp = src.shape[1] // param.shape[1]
         return tp_shard(src, tp, model_tp_rank % tp, 1, param.device)
     return src
@@ -645,7 +646,11 @@ def _load_trunk_params(
             # (e.g. [96] -> [128]); the tail must be zeros. Under KDA
             # head-shard TP the param holds this rank's head range
             # instead of the full [num_heads].
-            assert src.numel() > param.numel(), (name, src.shape)
+            if src.numel() <= param.numel():
+                raise ValueError(
+                    f"{name}: checkpoint A_log {tuple(src.shape)} has no padded tail to drop for the "
+                    f"param's {param.numel()} elements"
+                )
             if kda_tp_size > 1:
                 lo = kda_tp_rank * param.numel()
                 src = src[lo : lo + param.numel()]
