@@ -499,6 +499,11 @@ meta-models/Muse-Spark-Open-816B-A42B-NVFP4:
     kv_cache_quant_algo: FP8
     spec_dec_algo: SA
     accuracy: 94.81
+  # DFlash2 (examples/musespark_open/spec_dflash.yaml): 94.62 in each of two runs.
+  - quant_algo: NVFP4
+    kv_cache_quant_algo: FP8
+    spec_dec_algo: DFlash
+    accuracy: 94.62
 # Nemotron Shortcut, four GB300 GPUs, dense TP4 and MoE TP2 x EP2.
 # References average both exact-match filters on all 1319 questions
 # with raw five-shot prompts and greedy decoding.
