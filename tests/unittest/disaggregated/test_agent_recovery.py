@@ -15,6 +15,9 @@ from tensorrt_llm._torch.disaggregation.nixl._agent_cpp import (
     TransferState,
 )
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestType, SamplingConfig
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm.bindings.executor import FinishReason
 
 pytestmark = pytest.mark.cpu_only
 
@@ -1336,17 +1339,33 @@ def test_prepare_sleep_retires_unused_adp_peer_publications_and_sweeps_without_s
     sweep.assert_not_called()
 
     sender._add_req_info(501, 0, info)
-    sender._add_req_info(502, 0, info)
     tx._wait_reqs = {}
     tx._send_sessions = {}
     tw.has_all_peer_req_infos_for_send = Mock(return_value=True)
-    request = SimpleNamespace(
-        py_kv_send_session_retired=False,
-        py_disaggregated_params=transfer.DisaggregatedParams(
-            disagg_request_id=502, schedule_style=transfer.DisaggScheduleStyle.GENERATION_FIRST
-        ),
-    )
-    tx.prepare_context_requests([request])
+
+    def context_request(rid: int) -> LlmRequest:
+        sender._add_req_info(rid, 0, info)
+        req = LlmRequest(
+            request_id=rid,
+            input_tokens=[1, 2],
+            max_new_tokens=1,
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            llm_request_type=LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        )
+        req.py_disaggregated_params = transfer.DisaggregatedParams(
+            disagg_request_id=rid, schedule_style=transfer.DisaggScheduleStyle.GENERATION_FIRST
+        )
+        return req
+
+    request, cancelled = context_request(502), context_request(503)
+    tx.prepare_context_requests([request, cancelled])
+    assert tx._prefilling_rids == {502, 503}
+    cancelled.context_chunk_size = 1
+    cancelled.move_to_next_context_chunk()
+    cancelled.finish_by_reason(FinishReason.CANCELLED)
+    PyExecutor._do_terminate_request(Mock(kv_cache_transceiver=tx), cancelled)
+    assert tx._prefilling_rids == {502}
     tx.check_context_transfer_status(at_least_request_num=0)
     tx.check_context_transfer_status(at_least_request_num=0)
     sweep.assert_called_once()

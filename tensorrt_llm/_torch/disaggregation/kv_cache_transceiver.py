@@ -619,6 +619,9 @@ class KvCacheTransceiver(ABC):
         """Return True when a cancelled transfer may have corrupted a shared buffer."""
         return False
 
+    def forget_context_prefill(self, req: LlmRequest) -> None:
+        """Drop prefill bookkeeping when a context request terminates."""
+
     @abstractmethod
     def prepare_context_requests(self, requests: List[LlmRequest]) -> None:
         """

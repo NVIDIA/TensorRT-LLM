@@ -3359,6 +3359,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
             else None,
         }
 
+    def forget_context_prefill(self, req: LlmRequest) -> None:
+        """Let the sender sweep peer metadata if prefill ended before a send."""
+        if self._prefilling_rids:
+            self._prefilling_rids.discard(get_unique_rid(req))
+
     def prepare_context_requests(self, requests: List[LlmRequest]) -> None:
         # Place new generation-first context requests into wait state, then
         # use allgather consensus to promote ready requests to CONTEXT_INIT.

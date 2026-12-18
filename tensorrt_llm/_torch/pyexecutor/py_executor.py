@@ -15545,9 +15545,14 @@ class PyExecutor:
         # Cancellation and request-scoped failures can terminate before the
         # normal post-prefill release point, including with a partial buffer.
         self._release_multimodal_resources(request)
-        # Finished requests can remain in the last batch. Generation no longer
-        # needs the retained MRoPE delta, including its CUDA IPC storage.
         if request.is_finished:
+            # Cancellation can end prefill before a send starts. Keep the peer
+            # metadata through nonterminal allocation release for recompute.
+            if (getattr(self, "kv_cache_transceiver", None) is not None
+                    and getattr(request, "is_context_only_request", False)):
+                self.kv_cache_transceiver.forget_context_prefill(request)
+            # Finished requests can remain in the last batch. Generation no longer
+            # needs the retained MRoPE delta, including its CUDA IPC storage.
             if getattr(request, "py_mrope_position_delta", None) is not None:
                 request.py_mrope_position_delta = None
             mm_data = getattr(request, "py_multimodal_data", None)
