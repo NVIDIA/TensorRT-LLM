@@ -1127,7 +1127,7 @@ def _follower_address(
        holds it (the chosen card, or another fabric card on its GPU's socket).
        Otherwise the entry is refused, and the rank's line says why.
     2. Its card's IPv4 address (``remote_wake.card_address``): its RoCE GID's,
-       or its IPoIB interface's.
+       or the one NIQL describes its port with (its IPoIB interface's).
     3. Only with ``allow_frontend`` (``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1``),
        the address its host routes to the leader's host from, which may be
        the front end, never where the front end is LNet's.

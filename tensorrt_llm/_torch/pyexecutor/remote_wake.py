@@ -84,31 +84,6 @@ _NOTICE_MAGIC = b"TIN1"
 _HELLO_MAGIC = b"TIH1"
 _PAD = bytes(3)
 _EPOCHS = 1 << 32
-# Linux's get-interface-address ioctl: an interface's first IPv4 address.
-_GET_IFACE_ADDR_IOCTL = 0x8915
-
-
-def _interface_addresses() -> dict[str, str]:
-    """Each interface's first IPv4 address (Linux's get-interface-address ioctl); others are left out."""
-    import fcntl
-
-    out = {}
-    try:
-        names = [name for _, name in socket.if_nameindex()]
-        # A probe socket that cannot open (EMFILE, ENFILE) leaves no address, as an unreadable
-        # interface list does: the caller's setup then reaches the group's vote with its reason.
-        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    except OSError:
-        return out
-    with probe:
-        for name in names:
-            try:
-                request = struct.pack("256s", os.fsencode(name)[:15])
-                reply = fcntl.ioctl(probe.fileno(), _GET_IFACE_ADDR_IOCTL, request)
-            except OSError:
-                continue
-            out[name] = socket.inet_ntoa(reply[20:24])
-    return out
 
 
 # NIQL's never rules (niql_remote.h: NIQL_REMOTE_CF_DEFAULT_ROUTE, _STORAGE and _LNET): the rules its
@@ -954,49 +929,44 @@ def topology(
     )
 
 
-def card_address(card: Card, addresses: dict[str, str] | None = None) -> str | None:
+def card_address(card: Card) -> str | None:
     """The IPv4 address a socket on ``card`` uses, or ``None`` if it has none.
 
     On RoCE, the address of the GID the card's endpoint uses (``card.address``:
     :func:`topology`'s ``local_ip`` when the card holds it, else its first IPv4
-    GID). On InfiniBand, whose GIDs are not IP addresses, the IPv4 address of
-    the first of its network devices by name that has one: its IPoIB interface.
+    GID). Otherwise (InfiniBand, whose GIDs are not IP addresses, or a RoCE
+    card with IPv6 GIDs only), the address NIQL describes the card's port with
+    (:func:`describe`), the one its pin verdict reads: that port's own network
+    device's, never another port's of the same function or an IPoIB child's,
+    or its bond's. NIQL takes none where two of them hold one, and a
+    description that cannot be read gives none either.
 
     Args:
         card: A card from :func:`topology`.
-        addresses: Each interface's first IPv4 address; ``None`` reads them.
     """
     if card.address is not None:
         try:
             return str(ipaddress.IPv4Address(card.address))
         except ValueError:
             pass  # an InfiniBand GID, or a RoCE card with IPv6 GIDs only
-    if addresses is None:
-        addresses = _interface_addresses()
-    return next((addresses[name] for name in sorted(card.netdevs) if name in addresses), None)
+    try:
+        return describe(None, card.device, port=card.port).address or None
+    except (OSError, ValueError):
+        # A helper without the pair verdict, or a read that failed (EMFILE, ENFILE): no address,
+        # as for a card without one, and the caller's setup reaches the group's vote.
+        return None
 
 
-def card_holding(
-    found: Topology, address: str, addresses: dict[str, str] | None = None
-) -> Card | None:
+def card_holding(found: Topology, address: str) -> Card | None:
     """The card of ``found`` (a :func:`topology`) that holds the IPv4 ``address``, or ``None``.
 
-    A RoCE card holds it when it has the address's GID: a topology read with
-    ``local_ip=address`` gives every such card that address. Any card holds it
-    when one of its network devices has it as its first IPv4 address: an
-    IPoIB interface's first address, the one NIQL describes the card with. A
-    later address of that interface is not one the card holds.
-
-    Args:
-        addresses: Each interface's first IPv4 address; ``None`` reads them.
+    A card holds the address its sockets use (:func:`card_address`). A RoCE
+    card holds it when it has the address's GID: a topology read with
+    ``local_ip=address`` gives every such card that address. Any other card
+    holds the address NIQL describes its port with: two ports of one function
+    are two cards, each with its own address.
     """
-    for card in found.cards:
-        if card.address == address:
-            return card
-    if addresses is None:
-        addresses = _interface_addresses()
-    held = {name for name, ip in addresses.items() if ip == address}
-    return next((card for card in found.cards if held.intersection(card.netdevs)), None)
+    return next((card for card in found.cards if card_address(card) == address), None)
 
 
 def gpu_pci_address(device: int) -> str | None:

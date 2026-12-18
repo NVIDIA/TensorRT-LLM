@@ -2909,7 +2909,7 @@ def test_auto_selection_uses_capabilities_without_force(monkeypatch, scenario) -
         host = _topology(_card("mlx5_0", tier=2, **roce), choice="mlx5_0")
     monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value="0002:81:00.0"))
     monkeypatch.setattr(runtime.remote_wake, "topology", Mock(return_value=host))
-    monkeypatch.setattr(runtime.remote_wake, "_interface_addresses", lambda: {})
+    _described(monkeypatch, {})
     if scenario != "unset":
         monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION", selection)
     if scenario == "bad_map":
@@ -6424,7 +6424,7 @@ def test_only_a_follower_without_rdma_needs_a_socket_address(monkeypatch, fabric
     # A loopback entry is no address it may use, and the InfiniBand card has no IPoIB address.
     monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", '{"worker": "127.0.0.1"}')
     monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value="0002:81:00.0"))
-    monkeypatch.setattr(runtime.remote_wake, "_interface_addresses", lambda: {})
+    _described(monkeypatch, {})
     card = _card("mlx5_0", tier=2 if fabric else 0, why="ok" if fabric else "other-socket")
     host = _topology(card, choice="mlx5_0" if fabric else None, why="other-socket")
     topology = Mock(return_value=host)
@@ -6548,6 +6548,25 @@ def _topology(*cards, choice=None, why="no-card"):
     )
 
 
+def _described(monkeypatch, addresses: dict) -> list:
+    """NIQL's description of each card's port as ``remote_wake.card_address`` asks for it, with no
+    ``local_ip``: ``addresses`` maps ``(device, port)`` to the address NIQL describes that port
+    with, none where absent. A channel's own descriptor, asked with its ``local_ip``, is left to the
+    ``remote_wake.describe`` in place before. Returns the ``(device, port)`` asked, in order."""
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    before, asked = remote_wake.describe, []
+
+    def describe(gpu_pci, device, *, port=None, local_ip=None, **kwargs):
+        if local_ip is not None:
+            return before(gpu_pci, device, port=port, local_ip=local_ip, **kwargs)
+        asked.append((device, port))
+        return _endpoint("host", device, "", addresses.get((device, port), ""), port=port or 1)
+
+    monkeypatch.setattr(remote_wake, "describe", describe)
+    return asked
+
+
 # A front end whose RDMA function carries the default route (and reaches the file servers).
 _FRONT_END = dict(link="roce", fabric=False, tier=0, why="default-route", address="198.51.100.5")
 
@@ -6650,7 +6669,17 @@ def _on_host(monkeypatch, shape: str, gpu: str = _GPU_NODE0) -> None:
     monkeypatch.setattr(runtime.remote_wake, "gpu_pci_address", Mock(return_value=gpu))
     monkeypatch.setattr(runtime.remote_wake, "topology", topology)
     monkeypatch.setattr(runtime.remote_wake, "topology_calls", calls, raising=False)
-    monkeypatch.setattr(runtime.remote_wake, "_interface_addresses", lambda: dict(interfaces))
+    # NIQL describes each card's port with the address of the card's one interface.
+    _described(
+        monkeypatch,
+        {
+            (card.device, card.port): next(
+                (interfaces[name] for name in card.netdevs if name in interfaces), ""
+            )
+            for found in topologies.values()
+            for card in found.cards
+        },
+    )
     monkeypatch.setattr(runtime.socket, "socket", Mock(side_effect=AssertionError("a socket")))
     monkeypatch.setattr(runtime.socket, "gethostname", Mock(return_value="worker.example"))
 
@@ -6695,74 +6724,95 @@ def _address_lines(log) -> list:
     ]
 
 
-def test_a_cards_socket_address_is_its_roce_gids_or_its_ipoib_interfaces() -> None:
+def test_a_cards_socket_address_is_its_roce_gids_or_niqls_for_its_port(monkeypatch) -> None:
+    """A RoCE card's sockets use the address of the GID its endpoint uses. Any other card's use the
+    address NIQL describes the card's port with: an InfiniBand card's IPoIB interface, that port's
+    own. A function with two ports lists both ports' interfaces for each, and their names need not
+    follow the ports: here ib1 is port 1's and ib0 port 2's. Fail-before (every card described as
+    its function's port 1, as the lookup by name was blind to the port): port 2 took port 1's."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
-    interfaces = {"ib0": "172.16.1.5", "ib0.8001": "172.16.9.5", "eth4": "10.40.1.9"}
-    # RoCE: the address of the GID its endpoint uses.
+    asked = _described(monkeypatch, {("mlx5_0", 1): "172.16.2.5", ("mlx5_0", 2): "172.16.1.5"})
+    # RoCE: the address of the GID its endpoint uses; NIQL is not asked.
     roce = _card("mlx5_4", link="roce", address="10.40.1.2", netdevs=("eth4",))
-    assert remote_wake.card_address(roce, interfaces) == "10.40.1.2"
-    # InfiniBand: its GID is no IP address, so its IPoIB interface's, the first by name.
-    ib = _card("mlx5_0", address="fe80::1", netdevs=("ib0.8001", "ib0"))
-    assert remote_wake.card_address(ib, interfaces) == "172.16.1.5"
-    # No interface of the card has an IPv4 address; a RoCE card with only IPv6 GIDs likewise.
-    assert remote_wake.card_address(_card("mlx5_1", netdevs=("ib1",)), interfaces) is None
-    assert remote_wake.card_address(_card("mlx5_5", link="roce", address="fd00::5"), {}) is None
+    assert remote_wake.card_address(roce) == "10.40.1.2"
+    assert asked == []
+    # InfiniBand: its GID is no IP address, so the address NIQL describes its port with.
+    port1 = _card("mlx5_0", netdevs=("ib0", "ib1"))
+    port2 = _card("mlx5_0", port=2, address="fe80::2", netdevs=("ib0", "ib1"))
+    assert remote_wake.card_address(port1) == "172.16.2.5"
+    assert remote_wake.card_address(port2) == "172.16.1.5"
+    assert asked == [("mlx5_0", 1), ("mlx5_0", 2)]
+    # NIQL describes the port with no address; a RoCE card with only IPv6 GIDs likewise.
+    assert remote_wake.card_address(_card("mlx5_1", netdevs=("ib1",))) is None
+    assert remote_wake.card_address(_card("mlx5_5", link="roce", address="fd00::5")) is None
 
 
-def test_the_card_that_holds_an_address_is_found_by_its_gid_or_its_interface() -> None:
+def test_the_card_holding_an_address_is_found_by_gid_or_niqls_description(monkeypatch) -> None:
+    """An address-map entry names the card that holds it: a RoCE card by its GID, any other by the
+    address NIQL describes its port with. Port 2 holds its own address and not port 1's, although
+    both ports' interfaces are in its list. Fail-before (every card described as port 1): port 2
+    held port 1's address and not its own."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
-    ib = _card("mlx5_0", netdevs=("ib0",))
+    _described(monkeypatch, {("mlx5_0", 1): "172.16.2.5", ("mlx5_0", 2): "172.16.1.5"})
+    port2 = _card("mlx5_0", port=2, netdevs=("ib0", "ib1"))
     roce = _card("mlx5_4", link="roce", address="10.40.1.2", netdevs=("eth4",))
-    found = _topology(ib, roce)
-    interfaces = {"ib0": "172.16.1.5", "eth4": "10.40.1.2"}
-    assert remote_wake.card_holding(found, "10.40.1.2", interfaces) is roce
-    assert remote_wake.card_holding(found, "172.16.1.5", interfaces) is ib
-    assert remote_wake.card_holding(found, "203.0.113.9", interfaces) is None
+    found = _topology(port2, roce)
+    assert remote_wake.card_holding(found, "10.40.1.2") is roce
+    assert remote_wake.card_holding(found, "172.16.1.5") is port2
+    # Port 1's address: port 2 does not hold it, and port 1 is not in this view.
+    assert remote_wake.card_holding(found, "172.16.2.5") is None
+    assert remote_wake.card_holding(found, "203.0.113.9") is None
 
 
-def test_a_probe_socket_that_cannot_open_leaves_no_interface_address(monkeypatch) -> None:
-    """A probe socket that cannot open (EMFILE, ENFILE) leaves no interface with an IPv4 address,
-    as an unreadable interface list does: an IPoIB card then has no socket address and holds none,
-    and the setup goes on to the group's vote. Fail-before: the OSError left card_address and
-    card_holding, so that rank's startup failed while the others waited in the vote."""
+def test_a_port_description_that_cannot_be_read_leaves_no_socket_address(monkeypatch) -> None:
+    """NIQL's description of a card's port can fail: a helper without the pair verdict, or EMFILE
+    or ENFILE while NIQL reads the host. That card then has no socket address and holds none, and
+    the setup goes on to the group's vote; an OSError that left card_address or card_holding would
+    fail that rank's startup while the others waited in the vote."""
     from tensorrt_llm._torch.pyexecutor import remote_wake
 
-    def no_socket(*args, **kwargs):
+    def no_description(*args, **kwargs):
         raise OSError(errno.EMFILE, os.strerror(errno.EMFILE))
 
-    monkeypatch.setattr(remote_wake.socket, "if_nameindex", lambda: [(3, "ib0")])
-    monkeypatch.setattr(remote_wake.socket, "socket", no_socket)
-    assert remote_wake._interface_addresses() == {}
+    monkeypatch.setattr(remote_wake, "describe", no_description)
     ib = _card("mlx5_0", netdevs=("ib0",))
     assert remote_wake.card_address(ib) is None
     assert remote_wake.card_holding(_topology(ib), "172.16.1.5") is None
 
 
-def test_an_interface_name_that_is_not_utf8_keeps_its_bytes(monkeypatch) -> None:
-    """Linux takes any bytes but "/", ":", white space and NUL in an interface name, and Python's
-    interface list decodes a name with the file-system codec. The probe asks the kernel about the
-    name's own bytes, and a card whose name from NIQL has those bytes finds the address.
-    Fail-before: the probe encoded the name as UTF-8, so a host with one interface whose name is
-    not raised UnicodeEncodeError before the group's vote."""
-    import fcntl
+def test_each_port_of_a_two_port_function_has_its_own_socket_address(monkeypatch) -> None:
+    """One InfiniBand function with two ports lists both ports' IPoIB interfaces for each: ib1 is
+    port 1's and ib0 port 2's. The rank's card is port 1, so its socket address is ib1's, as NIQL
+    describes port 1. A map entry with ib0's address names port 2, which the rule does not admit
+    for the rank: refused, and port 1's address serves. Fail-before (every card described as port
+    1): port 2 had no address of its own, so the entry was on no card."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
-    from tensorrt_llm._torch.pyexecutor import remote_wake
-
-    odd = os.fsdecode(b"ib\xff0")
-    asked = []
-
-    def ioctl(fd, request, arg):
-        asked.append(arg[:16].rstrip(b"\0"))
-        return arg[:20] + bytes([172, 16, 1, 5 + len(asked)]) + arg[24:]
-
-    monkeypatch.setattr(remote_wake.socket, "if_nameindex", lambda: [(3, "ib0"), (4, odd)])
-    monkeypatch.setattr(fcntl, "ioctl", ioctl)
-    addresses = remote_wake._interface_addresses()
-    assert addresses == {"ib0": "172.16.1.6", odd: "172.16.1.7"}
-    assert asked == [b"ib0", b"ib\xff0"]
-    assert remote_wake.card_address(_card("mlx5_0", netdevs=(odd,)), addresses) == "172.16.1.7"
+    executor, comm = _follower_world(monkeypatch)
+    _on_host(monkeypatch, "ib")
+    port1 = _card("mlx5_0", tier=2, netdevs=("ib0", "ib1"))
+    port2 = _card("mlx5_0", port=2, tier=0, why="not-fabric", netdevs=("ib0", "ib1"))
+    monkeypatch.setattr(
+        runtime.remote_wake,
+        "topology",
+        Mock(return_value=_topology(port1, port2, choice="mlx5_0")),
+    )
+    _described(monkeypatch, {("mlx5_0", 1): "172.16.2.5", ("mlx5_0", 2): "172.16.1.5"})
+    monkeypatch.setenv("TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES", json.dumps({"worker": "172.16.1.5"}))
+    log = _log_levels(monkeypatch)
+    result = runtime.prepare_idle_notification(executor)
+    assert isinstance(result, IdleNotificationRuntime)
+    assert (result._address, result._card[0]) == ("172.16.2.5", "mlx5_0")
+    assert _address_lines(log) == [
+        (
+            "info",
+            "MPI idle notification: rank 1's socket address is 172.16.2.5, from its card mlx5_0 "
+            "(tier 2); its address-map entry 172.16.1.5 is refused (on mlx5_0, not this rank's "
+            "card: not-fabric)",
+        )
+    ]
 
 
 @pytest.mark.parametrize("failing", [False, True], ids=["read", "second_gpu_unreadable"])
@@ -7104,7 +7154,7 @@ def test_a_follower_whose_card_has_no_ipv4_address_keeps_rdma_alone(monkeypatch)
 
     executor, comm = _follower_world(monkeypatch)
     _on_host(monkeypatch, "ib")
-    monkeypatch.setattr(runtime.remote_wake, "_interface_addresses", lambda: {})
+    _described(monkeypatch, {})
     info = Mock()
     monkeypatch.setattr(logger, "info", info)
     result = runtime.prepare_idle_notification(executor)
@@ -7884,7 +7934,8 @@ def test_a_front_end_map_entry_is_refused_and_tcp_takes_the_fabric_cards_address
     monkeypatch.setattr(
         runtime.remote_wake, "topology", Mock(return_value=_topology(fabric, front, choice=card))
     )
-    monkeypatch.setattr(runtime.remote_wake, "_interface_addresses", lambda: dict(addresses))
+    # NIQL describes the InfiniBand rail's port with its IPoIB interface's address.
+    _described(monkeypatch, {(fabric.device, fabric.port): addresses.get("ib0", "")})
     sockets = MagicMock()
     monkeypatch.setattr(runtime.socket, "socket", sockets)
     log = _log_levels(monkeypatch)
@@ -7947,7 +7998,7 @@ def test_a_front_end_only_host_needs_the_operators_opt_in(
     monkeypatch.setattr(
         runtime.remote_wake, "topology", Mock(return_value=_topology(front, why="default-route"))
     )
-    monkeypatch.setattr(runtime.remote_wake, "_interface_addresses", lambda: dict(addresses))
+    _described(monkeypatch, {})
     monkeypatch.setattr(runtime.socket, "socket", Mock(side_effect=AssertionError("a socket")))
     monkeypatch.setattr(runtime.socket, "gethostbyname", Mock(return_value="198.51.100.1"))
     monkeypatch.setattr(runtime, "_route_source", Mock(return_value="198.51.100.103"))
