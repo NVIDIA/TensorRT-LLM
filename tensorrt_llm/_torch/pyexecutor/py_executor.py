@@ -457,6 +457,16 @@ def _fill_stall_timeout_sec() -> float:
     return value
 
 
+# Track open PyExecutor instances so process-wide caches (e.g. MegaMoE) are
+# cleared on teardown only when no other open executor in the process remains.
+_LIVE_EXECUTORS: "weakref.WeakSet[PyExecutor]" = weakref.WeakSet()
+
+
+def has_live_py_executors() -> bool:
+    """Return whether this process has a PyExecutor that is not closed."""
+    return bool(_LIVE_EXECUTORS)
+
+
 # Environment variable to control which ranks print step logging.
 # Format: comma-separated rank IDs, e.g. "0,1,3", or "all" for all ranks.
 # Default: "0" (only rank 0 prints, matching existing behavior).
@@ -1279,23 +1289,28 @@ class PyExecutor:
         self._resources_released = False
         self._kv_cache_managers_preserved = False
         self._closed = False
+        _LIVE_EXECUTORS.add(self)
         self._gen_preemption_settings = gen_preemption
-        self._initialize_execution(
-            PyExecutorResources(
-                resource_manager=resource_manager,
-                scheduler=scheduler,
-                kv_cache_transceiver=kv_cache_transceiver,
-                peft_cache_config=peft_cache_config,
-                virtual_memory_pools=virtual_memory_pools,
-                kv_connector_manager=kv_connector_manager,
-                dwdp_manager=dwdp_manager,
-                dense_dwdp_manager=dense_dwdp_manager,
-                max_seq_len=max_seq_len,
-                max_num_sequences=max_num_sequences,
-                waiting_queue_policy=waiting_queue_policy,
-            ))
-        if start_worker:
-            self.start_worker()
+        try:
+            self._initialize_execution(
+                PyExecutorResources(
+                    resource_manager=resource_manager,
+                    scheduler=scheduler,
+                    kv_cache_transceiver=kv_cache_transceiver,
+                    peft_cache_config=peft_cache_config,
+                    virtual_memory_pools=virtual_memory_pools,
+                    kv_connector_manager=kv_connector_manager,
+                    dwdp_manager=dwdp_manager,
+                    dense_dwdp_manager=dense_dwdp_manager,
+                    max_seq_len=max_seq_len,
+                    max_num_sequences=max_num_sequences,
+                    waiting_queue_policy=waiting_queue_policy,
+                ))
+            if start_worker:
+                self.start_worker()
+        except BaseException:
+            _LIVE_EXECUTORS.discard(self)
+            raise
 
     def _initialize_execution(self, resources: PyExecutorResources) -> None:
         """Initialize a stopped execution phase and warm its bound resources."""
@@ -3816,6 +3831,7 @@ class PyExecutor:
         if self._torch_mem_fraction is not None:
             self._release_torch_mem_fraction()
         self._closed = True
+        _LIVE_EXECUTORS.discard(self)
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
         del self.model_engine
@@ -4159,18 +4175,22 @@ class PyExecutor:
             self._terminal_model_engines = ()
 
     def release_rank_local_caches(self) -> None:
-        """Release this executor stream's shared-FC12 runners, if any were built."""
+        """Release stream-scoped FC12 caches and process-wide MegaMoE scratch buffers."""
         shared_fc12 = sys.modules.get(
             "tensorrt_llm._torch.moe.kernels.megamoe_shared_fc12")
-        if shared_fc12 is None:
-            return
-
-        device = self.execution_stream.device
-        device_index = device.index if hasattr(device, "index") else int(device)
-        shared_fc12.release_shared_fc12_cache(
-            device_index,
-            stream_handle=int(self.execution_stream.cuda_stream),
-        )
+        if shared_fc12 is not None:
+            device = self.execution_stream.device
+            device_index = device.index if hasattr(device,
+                                                   "index") else int(device)
+            shared_fc12.release_shared_fc12_cache(
+                device_index,
+                stream_handle=int(self.execution_stream.cuda_stream),
+            )
+        if not has_live_py_executors():
+            shared_expert = sys.modules.get(
+                "tensorrt_llm._torch.moe.fused_moe.mega_moe.shared_expert")
+            if shared_expert is not None:
+                shared_expert.release_shared_activation_buffers()
 
     def can_enqueue_requests(self) -> bool:
         """
