@@ -448,9 +448,15 @@ def _check_ep_bootstrap(rank: int, rendezvous: str, scenario: str) -> None:
         state.mapping.enable_attention_dp = True
         factory = communication_factory.CommunicationFactory
         patch.setattr(factory, "_get_nccl_ep_unavailable_reason", lambda *args: None)
-        if scenario == "no_colocated_nvlink":
+        if scenario in ("no_colocated_nvlink", "uuid_failure"):
             patch.setattr(ep_utils, "_get_local_host_id", lambda: "node-0")
-            patch.setattr("tensorrt_llm._torch.utils.get_device_uuid", lambda _: f"GPU-{rank}")
+            if scenario == "uuid_failure" and rank == 0:
+                patch.setattr(
+                    "tensorrt_llm._torch.utils.get_device_uuid",
+                    Mock(side_effect=RuntimeError("uuid query failed")),
+                )
+            else:
+                patch.setattr("tensorrt_llm._torch.utils.get_device_uuid", lambda _: f"GPU-{rank}")
             _install_fake_pynvml(patch, set())
         else:
             patch.setattr(
@@ -473,7 +479,7 @@ def _check_ep_bootstrap(rank: int, rendezvous: str, scenario: str) -> None:
             use_low_precision_moe_combine=False,
             moe_load_balancer=None,
         )
-        if scenario == "no_colocated_nvlink":
+        if scenario in ("no_colocated_nvlink", "uuid_failure"):
             with MetaInitMode():
                 strategy = factory.create_strategy(config, 4, 4, 2, 2)
             assert isinstance(strategy, communication_factory.AllGatherReduceScatter)
@@ -546,6 +552,7 @@ def _check_ep_bootstrap(rank: int, rendezvous: str, scenario: str) -> None:
         "init_failure",
         "unknown_gin",
         "no_colocated_nvlink",
+        "uuid_failure",
     ],
 )
 def test_two_rank_ep_bootstrap(tmp_path: Path, scenario: str) -> None:
@@ -634,7 +641,7 @@ def _install_fake_pynvml(
         sys.modules,
         "pynvml",
         SimpleNamespace(
-            NVMLError_Uninitialized=RuntimeError,
+            NVMLError=RuntimeError,
             NVML_P2P_CAPS_INDEX_NVLINK=2,
             NVML_P2P_STATUS_OK=0,
             NVML_P2P_STATUS_NOT_SUPPORTED=5,
@@ -723,10 +730,19 @@ def test_colocated_nvlink_check_caching_and_edge_cases(
     assert len(queries) == 1
 
     ep_utils.destroy_all_nccl_ep_contexts()
+    monkeypatch.setattr(ep_utils, "_get_local_host_id", lambda: None)
+    runtime.mpi.allgather.side_effect = (
+        lambda v: [(None, None), ("node-a", "GPU-1")] if isinstance(v, tuple) else [v, None]
+    )
+    assert "host identity" in (
+        ep_utils.get_nccl_ep_colocated_nvlink_unavailable_reason(runtime.mapping) or ""
+    )
+
+    ep_utils.destroy_all_nccl_ep_contexts()
     runtime.mpi.allgather.side_effect = _NativeError("MPI transport failed")
     with pytest.raises(RuntimeInitError, match="colocated NVLink P2P check failed"):
         ep_utils.get_nccl_ep_colocated_nvlink_unavailable_reason(runtime.mapping)
-    assert runtime.mpi.Free.call_count == 1  # not called on failed collective
+    assert runtime.mpi.Free.call_count == 2  # not called on failed collective
 
     # ep=1 and uninstalled nccl.ep short-circuit before CUDA or MPI.
     monkeypatch.setattr(torch.cuda, "current_device", Mock(side_effect=AssertionError("CUDA init")))

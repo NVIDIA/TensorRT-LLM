@@ -22,7 +22,6 @@ the persistent FP8 scales receive buffer.
 """
 
 import json
-import socket
 import sys
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple, Optional
@@ -88,7 +87,7 @@ def _create_ep_mpi_comm(mapping: Mapping) -> "MpiComm | None":
         group.Free()
 
 
-def _get_local_host_id() -> str:
+def _get_local_host_id() -> str | None:
     """Return an identifier shared by processes running on the same physical host."""
     try:
         boot_id = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="utf-8").strip()
@@ -96,7 +95,7 @@ def _get_local_host_id() -> str:
             return boot_id
     except OSError:
         pass
-    return socket.gethostname()
+    return None
 
 
 def _ep_allgather(mapping: Mapping, ep_mpi_comm: "MpiComm | None", value: object) -> list[object]:
@@ -153,7 +152,7 @@ def _check_local_nvlink_p2p(local_uuid: str, colocated_peer_uuids: list[str]) ->
     try:
         try:
             pynvml.nvmlDeviceGetCount()
-        except pynvml.NVMLError_Uninitialized:
+        except pynvml.NVMLError:
             pynvml.nvmlInit()
 
         self_handle = pynvml.nvmlDeviceGetHandleByUUID(local_uuid)
@@ -201,13 +200,19 @@ def get_nccl_ep_colocated_nvlink_unavailable_reason(mapping: Mapping) -> str | N
         operational_errors += (MpiException,)
 
     local_host = _get_local_host_id()
-    local_uuid: str | None
+    local_uuid: str | None = None
     local_reason: str | None = None
-    try:
-        local_uuid = get_device_uuid(torch.cuda.current_device())
-    except (RuntimeError, OSError) as exc:
-        local_uuid = None
-        local_reason = f"failed to query CUDA device UUID for colocated EP NVLink P2P check: {exc}"
+    if local_host is None:
+        local_reason = (
+            "unable to determine physical host identity for colocated EP NVLink P2P check"
+        )
+    else:
+        try:
+            local_uuid = get_device_uuid(torch.cuda.current_device())
+        except (RuntimeError, OSError) as exc:
+            local_reason = (
+                f"failed to query CUDA device UUID for colocated EP NVLink P2P check: {exc}"
+            )
 
     ep_mpi_comm = None
     try:
