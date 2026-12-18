@@ -117,12 +117,19 @@ def _close_after(waiter: threading.Thread, follower: NodeWakeGroup) -> None:
 
 
 def _parked_on(pid: int, tid: int, address: int) -> bool | None:
-    """Whether task ``tid`` of ``pid`` sleeps in a futex call on ``address``; None if unreadable."""
+    """Whether task ``tid`` of ``pid`` sleeps in a futex call on ``address``.
+
+    None where its system call cannot be read: the read is refused (EACCES, EPERM), or the task
+    is gone (ENOENT, ESRCH), which the callers tell apart by whether it still runs. Any other
+    error, such as EMFILE, is the observer's own failure and is raised.
+    """
     try:
         with open(f"/proc/{pid}/task/{tid}/syscall") as syscall_file:
             fields = syscall_file.read().split()
-    except OSError:
-        return None
+    except OSError as error:
+        if error.errno in (errno.EACCES, errno.EPERM, errno.ENOENT, errno.ESRCH):
+            return None
+        raise
     return fields[:2] == [str(cpu_wake._SYS_FUTEX[platform.machine()]), hex(address)]
 
 
@@ -190,6 +197,36 @@ def test_an_unreadable_park_skips_rather_than_trusting_the_waiter_count(
         waiter.start()
         with pytest.raises(pytest.skip.Exception):
             _wait_until_parked(waiter, follower)
+    finally:
+        group.publish(1)
+        _close_after(waiter, follower)
+
+
+@needs_node_wake
+def test_an_observer_out_of_file_descriptors_fails_rather_than_skips(
+    make_group, monkeypatch
+) -> None:
+    # Only a refused read skips: an observer that cannot open the waiter's system call file for
+    # another reason, such as EMFILE, fails, so a run cannot lose the parked-waiter check without
+    # reporting it. Fail-before: _parked_on() read every OSError as unreadable, and the test skipped.
+    group = make_group("python")
+    follower = NodeWakeGroup.attach(group.name, group.nonce, impl="python")
+    waiter = threading.Thread(target=follower.wait, args=(0,), kwargs={"timeout": _WAIT_S})
+
+    def no_descriptor(path, *args, **kwargs):
+        raise OSError(errno.EMFILE, os.strerror(errno.EMFILE), path)
+
+    monkeypatch.setitem(globals(), "open", no_descriptor)
+    try:
+        waiter.start()
+        try:
+            _wait_until_parked(waiter, follower)
+        except pytest.skip.Exception as skipped:
+            pytest.fail(f"skipped, not failed: {skipped}")
+        except OSError as error:
+            assert error.errno == errno.EMFILE
+        else:
+            pytest.fail("the observer saw a park it could not read")
     finally:
         group.publish(1)
         _close_after(waiter, follower)
@@ -848,7 +885,7 @@ def test_a_full_dev_shm_fails_create_and_leaves_no_name(monkeypatch, full_at) ->
 @pytest.mark.parametrize("fallocate", ["supported", "unsupported", "unsupported_short_writes"])
 def test_create_allocates_the_page_before_it_maps_the_segment(monkeypatch, fallocate) -> None:
     """Where the file system has no fallocate, create writes the page's zeros instead, each write
-    from where the last one stopped."""
+    from where the last one stopped, and the group starts unpublished either way."""
     unsupported = OSError(errno.EOPNOTSUPP, "Operation not supported")
     half = cpu_wake._SIZE // 2
     calls = _record_backing(
@@ -865,7 +902,15 @@ def test_create_allocates_the_page_before_it_maps_the_segment(monkeypatch, fallo
             backing += [("pwrite", 0, cpu_wake._SIZE), ("pwrite", half, half)]
         assert calls == backing + [("mmap",)]
         follower = NodeWakeGroup.attach(group.name, group.nonce, impl="python")
-        follower.close()
+        try:
+            # The page holds no value yet, however its zeros were written: nothing was published,
+            # and no one waits. Fail-before: a fallback that wrote nonzero bytes at the same offsets
+            # passed the call list.
+            with pytest.raises(TimeoutError):
+                follower.wait(0, timeout=0)
+            assert group._waiters.value == 0
+        finally:
+            follower.close()
     finally:
         group.close()
 

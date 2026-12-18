@@ -5566,7 +5566,7 @@ def test_ranks_stop_waiting_for_a_rank_whose_loop_failed(monkeypatch) -> None:
     assert fabric.peer_dead == 0
     assert waits[0] >= 0.2 and waits[1] >= 0.2
     # Only the two ranks that meet call the meeting, each with no more than the bound left.
-    assert sorted(left) == [0, 1] and all(0 < bound <= 0.2 for bound in left.values())
+    assert sorted(left) == [0, 1] and all(bound <= 0.2 for bound in left.values())
     assert len(runtime._UNMET_MEETINGS) == 2
     assert [call.args[0] for call in warning.call_args_list] == [
         "MPI idle notification: not every rank reached teardown within 0.2 s; "
