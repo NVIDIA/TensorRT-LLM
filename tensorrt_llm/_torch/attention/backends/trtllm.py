@@ -576,6 +576,13 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         return self.cuda_graph_workspace if self.is_cuda_graph else self.workspace
 
     @property
+    def spec_decoding_position_offsets_for_cpp(self) -> Optional[torch.Tensor]:
+        """``spec_decoding_position_offsets`` reshaped to the 2D layout C++ kernels expect."""
+        from .fmha.phased import get_spec_decoding_position_offsets
+
+        return get_spec_decoding_position_offsets(self)
+
+    @property
     def max_context_length(self) -> int:
         """
         Upper bound for a single context window.
@@ -1894,11 +1901,15 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             attn_row_start:attn_row_end] = kv_correction
         self.refresh_token_major_block_table()
 
-    def token_major_gen_view(self) -> Optional[TokenMajorGenView]:
+    def token_major_gen_view(self,
+                             token_sparse: bool = False
+                             ) -> Optional[TokenMajorGenView]:
         """The token-major generation presentation, or None.
 
-        None unless this step verifies a ragged batch.
+        None unless this step verifies a ragged batch (or DSA overrides it for
+        a token-sparse Helix generation call).
         """
+        del token_sparse
         num_rows = self._attn_num_rows
         if not self.is_ragged_verify or num_rows <= 0:
             return None
@@ -2701,9 +2712,12 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         self._steady_block_table_keys = tuple(keys)
 
     def prepare_steady_decode_step(
-            self,
-            kv_lens: List[int],
-            prompt_lens: Optional[List[int]] = None) -> None:
+        self,
+        kv_lens: List[int],
+        prompt_lens: Optional[List[int]] = None,
+        *,
+        precomputed_block_table_keys: Tuple[object, object] = (None, None)
+    ) -> None:
         """prepare() of a generation-only step that runs the batch of the previous prepare() one step later.
 
         Requires supports_steady_decode_step, the same request types and beam width as that prepare() and, without
@@ -2712,6 +2726,8 @@ class TrtllmAttentionMetadata(AttentionMetadata):
         the block offsets of a KV cache manager only when its batch_block_table_key changed. Speculative decoding
         copies the full table width (max_blocks None), as prepare() does. With ``prompt_lens``, other requests
         took the rows: prompt_lens_cuda[:num_seqs] already holds their prompt lengths too.
+        Supply the target and draft keys for this step in ``precomputed_block_table_keys``.
+        A None entry asks the corresponding manager to compute its key.
         """
         AttentionMetadata.prepare(self)
         self._invalidate_mla_scheduler_buffers()
@@ -2734,13 +2750,16 @@ class TrtllmAttentionMetadata(AttentionMetadata):
             f"exceeds the KV cache manager's maximum supported length "
             f"({self.kv_cache_manager.max_seq_len}).")
         keys = []
-        for manager, block_offsets, last_key in zip(
-            (self.kv_cache_manager, self.draft_kv_cache_manager),
-            (self.kv_cache_block_offsets, self.draft_kv_cache_block_offsets),
-                self._steady_block_table_keys):
+        for idx, (manager, block_offsets, last_key) in enumerate(
+                zip((self.kv_cache_manager, self.draft_kv_cache_manager),
+                    (self.kv_cache_block_offsets,
+                     self.draft_kv_cache_block_offsets),
+                    self._steady_block_table_keys)):
             key = None
             if manager is not None:
-                key = manager.batch_block_table_key(self.request_ids)
+                key = precomputed_block_table_keys[idx]
+                if key is None:
+                    key = manager.batch_block_table_key(self.request_ids)
                 if key is None or key != last_key:
                     manager.copy_batch_block_offsets(block_offsets,
                                                      self.request_ids,
@@ -3888,12 +3907,19 @@ def _locality_domain_metadata(metadata, ld_slice, locality_domain_id):
             # max_total_draft_tokens + 1, into a buffer whose allocation width
             # may be larger; slice the compact view so later domains start at
             # the right row.
-            offsets = metadata.spec_decoding_position_offsets_cpp
-            if offsets is None or offsets.dim() != 2:
+            raw_offsets = metadata.spec_decoding_position_offsets
+            query_len = getattr(metadata, "spec_decoding_query_len", 0)
+            if (raw_offsets.dim() == 1
+                    and getattr(metadata, "is_spec_dec_dynamic_tree", False)
+                    and query_len > 0):
+                num_gens = metadata.num_generations
+                offsets = raw_offsets[:num_gens * query_len].view(
+                    num_gens, query_len)
+            else:
                 offsets = metadata.spec_decoding_position_offsets_for_cpp
-            offsets = offsets[gen_start:gen_end]
-            overrides["spec_decoding_position_offsets"] = offsets
-            overrides["spec_decoding_position_offsets_cpp"] = offsets
+            if offsets is not None:
+                overrides["spec_decoding_position_offsets"] = offsets[
+                    gen_start:gen_end]
         # prepareCustomMask writes the trtllm-gen tree mask from offset 0 on
         # every call, so concurrent domains cannot share one mask buffer.
         masks = metadata.locality_domain_spec_decoding_bl_tree_masks

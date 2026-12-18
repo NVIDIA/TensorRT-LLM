@@ -15,6 +15,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _augment_tokens_with_prompt_embeds,
 )
 from tensorrt_llm.inputs.prompt_embeds import (
+    PLACEHOLDER_TOKEN_ID,
     PROMPT_EMBEDS_IDENTITY_VERSION,
     PromptEmbeds,
     build_prompt_embeds,
@@ -247,12 +248,19 @@ def test_remap_through_placeholder_expansion() -> None:
 
 
 def test_positions_stay_on_cpu_under_default_device() -> None:
+    from tensorrt_llm.llmapi.llm import PreprocessedInputs
+
     original, expanded = [1, 50, 51, 52, 2, 3], [1, 50, 51, 51, 51, 52, 2, 3]
     rows = _rows(2)
     with torch.device("meta"):
         _, pe = build_prompt_embeds(original, rows, [True, False, False, False, False, True])
         moved = remap_prompt_embeds(pe, original, expanded, [(2, 5)])
+        # generate_async snapshots a prepared request's rows again.
+        submitted = _submitted_prompt_embeds(
+            _preprocessing_llm(original), PreprocessedInputs(original, prompt_embeds=pe)
+        )
     assert pe.positions.device.type == moved.positions.device.type == "cpu"
+    assert submitted.positions.device.type == "cpu"
 
 
 # Video notation: 50/52 = vision start/end, 53 = video placeholder rows,
@@ -379,8 +387,9 @@ def _split_prompt_embeds(inputs: Dict[str, Any], **overrides: Any) -> Any:
         {"_is_encoder_decoder_model": lambda: True},
         {"args": SimpleNamespace(backend="pytorch", mm_encoder_only=True)},
         {"_encode_only": True},
+        {"args": SimpleNamespace(backend="tensorrt", mm_encoder_only=False)},
     ],
-    ids=["decoder_only", "encoder_decoder", "mm_encoder_only", "encode_only"],
+    ids=["decoder_only", "encoder_decoder", "mm_encoder_only", "encode_only", "tensorrt_backend"],
 )
 def test_prompt_embeds_needs_a_decoder_only_generation_model(overrides: Dict[str, Any]) -> None:
     """Only a decoder-only generation model takes prompt_embeds."""
@@ -392,7 +401,9 @@ def test_prompt_embeds_needs_a_decoder_only_generation_model(overrides: Dict[str
     if not overrides:
         _split_prompt_embeds(inputs)
         return
-    with pytest.raises(ValueError, match="decoder-only generation model"):
+    backend = getattr(overrides.get("args"), "backend", "pytorch")
+    match = "decoder-only generation model" if backend == "pytorch" else "with the tensorrt backend"
+    with pytest.raises(ValueError, match=match):
         _split_prompt_embeds(inputs, **overrides)
 
 
@@ -434,14 +445,219 @@ def test_generation_only_rows_must_match_the_context_identity(gen_rows: str) -> 
 
 
 @pytest.mark.parametrize("field", ["prompt_embeds", "prompt_embeds_mask"])
-def test_preprocess_rejects_prompt_embeds(field: str) -> None:
-    """preprocess() refuses rows or a mask before tokenizing, since its output would drop them."""
+def test_tokenization_rejects_unsplit_prompt_embeds(field: str) -> None:
+    """_preprocess refuses rows or a mask that were not split off, since its output would drop them."""
     from tensorrt_llm.llmapi.llm import BaseLLM
 
     llm = SimpleNamespace(_copy_prompt_inputs=BaseLLM._copy_prompt_inputs)
     value = _rows(2) if field == "prompt_embeds" else [True, False]
-    with pytest.raises(ValueError, match="cannot be preprocessed separately"):
+    with pytest.raises(ValueError, match="must be split off"):
         BaseLLM._preprocess(llm, {"prompt_token_ids": [1, 2], field: value}, SimpleNamespace())
+
+
+def _preprocessing_llm(ids: list, multimodal_params: Any = None) -> Any:
+    """A BaseLLM stand-in whose tokenization returns ``ids`` and whose executor is mocked."""
+    from unittest.mock import MagicMock
+
+    from tensorrt_llm.sampling_params import SamplingParams
+
+    llm = MagicMock(_encode_only=False)
+    llm.args.backend, llm.args.mm_encoder_only = "pytorch", False
+    llm._is_encoder_decoder_model.return_value = False
+    llm._executor.is_shutdown.return_value = False
+    llm._prepare_sampling_params.return_value = SamplingParams(max_tokens=4)
+    llm._split_prompt_embeds.side_effect = _split_prompt_embeds
+    llm._preprocess.return_value = (ids, None, multimodal_params, None)
+    llm.args.return_perf_metrics = False
+    return llm
+
+
+def _submitted_prompt_embeds(llm: Any, prepared: Any) -> Any:
+    """Run generate_async on ``prepared`` and return the prompt_embeds it submits."""
+    from unittest.mock import patch
+
+    from tensorrt_llm.llmapi.llm import BaseLLM, RequestOutput
+
+    with patch.object(RequestOutput, "_from_generation_result"):
+        BaseLLM.generate_async(llm, prepared)
+    return llm._executor.generate_async.call_args.kwargs["prompt_embeds"]
+
+
+IDS, MASK = [5, 0, 0, 6], [False, True, True, False]
+
+
+@pytest.mark.parametrize("request_kind", ["embeds_only", "masked"], ids=["embeds_only", "masked"])
+def test_preprocessed_submission_equals_direct_submission(request_kind: str) -> None:
+    """generate_async(preprocess(raw)) hands the executor what generate_async(raw) does.
+
+    preprocess() splits the rows off before tokenizing, and its result survives the
+    serialization round trip PreprocessedInputs allows without being tokenized again.
+    """
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    if request_kind == "embeds_only":
+        raw, ids = {"prompt_embeds": _rows(4)}, [PLACEHOLDER_TOKEN_ID] * 4
+    else:
+        raw, ids = (
+            {"prompt_token_ids": IDS, "prompt_embeds": _rows(2), "prompt_embeds_mask": MASK},
+            IDS,
+        )
+    direct_llm, prepared_llm = _preprocessing_llm(ids), _preprocessing_llm(ids)
+    direct = _submitted_prompt_embeds(direct_llm, dict(raw))
+    preprocessed = pickle.loads(pickle.dumps(BaseLLM.preprocess(prepared_llm, dict(raw))))
+    tokenized = prepared_llm._preprocess.call_args.args[0]
+    assert "prompt_embeds" not in tokenized and "prompt_embeds_mask" not in tokenized
+    prepared_llm._preprocess.reset_mock()
+    prepared = _submitted_prompt_embeds(prepared_llm, preprocessed)
+    prepared_llm._preprocess.assert_not_called()
+    assert prepared_llm._executor.generate_async.call_args.args[0] == ids
+    assert direct_llm._executor.generate_async.call_args.args[0] == ids
+    assert prepared.digest == direct.digest and prepared.row_digests == direct.row_digests
+    assert torch.equal(prepared.embeds, direct.embeds)
+    assert torch.equal(prepared.positions, direct.positions)
+
+
+@pytest.mark.parametrize("change", ["rows_written", "digest_forged"])
+def test_generate_async_takes_the_identity_from_the_rows(change: str) -> None:
+    """Rows written after preprocess() or a replaced digest cannot carry another identity."""
+    from tensorrt_llm.llmapi.llm import BaseLLM
+
+    llm = _preprocessing_llm(IDS)
+    prepared = BaseLLM.preprocess(
+        llm, {"prompt_token_ids": IDS, "prompt_embeds": _rows(2), "prompt_embeds_mask": MASK}
+    )
+    other = _rows(2) * 2
+    if change == "rows_written":
+        prepared.prompt_embeds.embeds.copy_(other)
+    else:
+        _, forged = build_prompt_embeds(IDS, other, MASK)
+        prepared.prompt_embeds = dataclasses.replace(
+            prepared.prompt_embeds, digest=forged.digest, row_digests=forged.row_digests
+        )
+    _, honest = build_prompt_embeds(IDS, prepared.prompt_embeds.embeds, MASK)
+    submitted = _submitted_prompt_embeds(llm, prepared)
+    assert submitted.digest == honest.digest
+    assert submitted.row_digests == honest.row_digests
+    # The submitted copy no longer follows the caller's tensor.
+    prepared.prompt_embeds.embeds.zero_()
+    assert torch.equal(submitted.embeds, honest.embeds)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "not_a_snapshot",
+        "identity_only",
+        "non_finite_rows",
+        "past_the_prompt",
+        "empty",
+        "two_dim",
+        "negative",
+        "unordered",
+        "int32",
+        "mm_encoder_only",
+    ],
+)
+def test_generate_async_refuses_a_prompt_embeds_that_does_not_fit(defect: str) -> None:
+    """A prepared prompt_embeds must be a snapshot whose positions fit its ids."""
+    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
+
+    _, snapshot = build_prompt_embeds(IDS, _rows(2), MASK)
+    llm = _preprocessing_llm(IDS)
+    error, ids, match = ValueError, IDS, "PreprocessedInputs.prompt_embeds"
+    positions = {
+        "negative": [-1, 2],
+        "unordered": [2, 1],
+        "int32": torch.tensor([1, 2], dtype=torch.int32),
+    }.get(defect)
+    if positions is not None:
+        snapshot = dataclasses.replace(snapshot, positions=torch.as_tensor(positions))
+    elif defect == "not_a_snapshot":
+        snapshot, error = _rows(2), TypeError
+    elif defect == "identity_only":
+        snapshot, error = snapshot.identity_only(), TypeError
+    elif defect == "non_finite_rows":
+        # Rows written after preprocess() are validated again.
+        snapshot.embeds[0, 0] = float("nan")
+        match = "non-finite"
+    elif defect == "past_the_prompt":
+        ids = IDS[:2]
+    elif defect == "mm_encoder_only":
+        llm.args.mm_encoder_only = True
+        match = "decoder-only generation model"
+    elif defect == "empty":
+        snapshot = dataclasses.replace(snapshot, positions=snapshot.positions[:0])
+    else:
+        snapshot = dataclasses.replace(snapshot, positions=snapshot.positions.view(1, 2))
+    with pytest.raises(error, match=match):
+        BaseLLM.generate_async(
+            llm,
+            PreprocessedInputs(ids, prompt_embeds=snapshot),
+        )
+    llm._executor.generate_async.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "position, layout, accepted",
+    [
+        (6, "video", True),
+        (8, "video", False),
+        (8, "no_layout", True),
+    ],
+    ids=["timestamp_between_frames", "on_a_frame", "no_multimodal_input"],
+)
+def test_prepared_prompt_embeds_positions_against_video_frames(
+    position: int, layout: str, accepted: bool
+) -> None:
+    """Prepared positions may take text between video frames, not a frame.
+
+    Multimodal params without a layout exclude nothing.
+    """
+    from tensorrt_llm.llmapi.llm import BaseLLM, PreprocessedInputs
+
+    # One video item over [3, 10) whose frames are the runs [3, 5) and [8, 10).
+    video = [1, 60, 50, 53, 53, 52, 61, 50, 53, 53, 52, 2]
+    multimodal_input = (
+        SimpleNamespace(
+            multimodal_item_run_cu_offsets=[0, 2],
+            multimodal_run_positions=[3, 8],
+            multimodal_run_lengths=[2, 2],
+        )
+        if layout == "video"
+        else None
+    )
+    prepared = PreprocessedInputs(
+        video,
+        multimodal_params=SimpleNamespace(multimodal_input=multimodal_input),
+        prompt_embeds=build_prompt_embeds(
+            video, _rows(1), [p == position for p in range(len(video))]
+        )[1],
+    )
+    llm = _preprocessing_llm(video)
+    if accepted:
+        assert _submitted_prompt_embeds(llm, prepared).positions.tolist() == [position]
+    else:
+        with pytest.raises(ValueError, match="multimodal placeholder"):
+            BaseLLM.generate_async(llm, prepared)
+        llm._executor.generate_async.assert_not_called()
+
+
+def test_preprocess_releases_exports_when_rows_do_not_fit() -> None:
+    """A rejected placement releases the multimodal exports preprocess() just made."""
+    from unittest.mock import patch
+
+    import tensorrt_llm.llmapi.llm as llm_module
+
+    multimodal_params = object()
+    llm = _preprocessing_llm(IDS, multimodal_params)
+    request = {"prompt_token_ids": IDS, "prompt_embeds": _rows(2), "prompt_embeds_mask": MASK}
+    with (
+        patch.object(llm_module, "_place_prompt_embeds", side_effect=ValueError("placeholder")),
+        patch.object(llm_module, "_release_unsubmitted_exports") as release,
+        pytest.raises(ValueError, match="placeholder"),
+    ):
+        llm_module.BaseLLM.preprocess(llm, request)
+    release.assert_called_once_with(multimodal_params, None)
 
 
 def test_llm_takes_prebuilt_snapshot() -> None:
