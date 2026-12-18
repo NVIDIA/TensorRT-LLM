@@ -31,6 +31,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm import LLM, DisaggregatedParams, SamplingParams
 from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
@@ -38,6 +39,7 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
     SchedulerOutput)
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import \
     KVCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
 from tensorrt_llm.bindings.executor import KvCacheTransferMode
 from tensorrt_llm.executor.mpi_session import split_mpi_env
@@ -1782,6 +1784,28 @@ def test_connector_reservations_hold_source_without_transmission(
     assert not leader._reserved_ranges
 
 
+def _record_resource_release(monkeypatch: pytest.MonkeyPatch,
+                             control: SimpleNamespace, completed: Event,
+                             failure_message: str) -> None:
+    original_free = KVCacheManagerV2.free_resources
+
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:"
+        "KVCacheManagerV2.free_resources", )
+    def record_free(self: KVCacheManagerV2,
+                    request: LlmRequest,
+                    pin_on_release: bool = False) -> None:
+        target = request.request_id == control.request_id
+        if target:
+            assert completed.is_set(), failure_message
+        result = original_free(self, request, pin_on_release=pin_on_release)
+        if target:
+            control.freed.set()
+        return result
+
+    monkeypatch.setattr(KVCacheManagerV2, "free_resources", record_free)
+
+
 @pytest.fixture
 def controlled_prefix_connector(enforce_single_worker, monkeypatch, tmp_path):
     """Keep real disk-to-device writes pending until the test releases them."""
@@ -1860,22 +1884,16 @@ def controlled_prefix_connector(enforce_single_worker, monkeypatch, tmp_path):
             return finished
 
     original_defer = KvCacheConnectorManager.defer_load_termination
-    original_free = KVCacheManagerV2.free_resources
 
-    def record_defer(manager, request):
-        deferred = original_defer(manager, request)
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector:"
+        "KvCacheConnectorManager.defer_load_termination", )
+    def record_defer(self: KvCacheConnectorManager,
+                     request: LlmRequest) -> bool:
+        deferred = original_defer(self, request)
         if deferred and request.request_id == control.request_id:
             control.cancellation_seen.set()
         return deferred
-
-    def record_free(manager, request):
-        target = request.request_id == control.request_id
-        if target:
-            assert control.copied.is_set(), "Destination freed before copy"
-        result = original_free(manager, request)
-        if target:
-            control.freed.set()
-        return result
 
     monkeypatch.setattr(persistent,
                         "ControlledLeader",
@@ -1887,7 +1905,8 @@ def controlled_prefix_connector(enforce_single_worker, monkeypatch, tmp_path):
                         raising=False)
     monkeypatch.setattr(KvCacheConnectorManager, "defer_load_termination",
                         record_defer)
-    monkeypatch.setattr(KVCacheManagerV2, "free_resources", record_free)
+    _record_resource_release(monkeypatch, control, control.copied,
+                             "Destination freed before copy")
     yield persistent, control
     control.allow_copy.set()
 
@@ -2045,21 +2064,11 @@ def controlled_save_connector(enforce_single_worker, monkeypatch, tmp_path):
             control.transmitted.set()
             return [control.request_id], []
 
-    original_free = KVCacheManagerV2.free_resources
-
-    def record_free(manager, request):
-        target = request.request_id == control.request_id
-        if target:
-            assert control.transmitted.is_set(), (
-                "Source pages were freed before the save read them")
-        result = original_free(manager, request)
-        if target:
-            control.freed.set()
-        return result
-
     monkeypatch.setattr(persistent, "SavingLeader", SavingLeader, raising=False)
     monkeypatch.setattr(persistent, "SavingWorker", SavingWorker, raising=False)
-    monkeypatch.setattr(KVCacheManagerV2, "free_resources", record_free)
+    _record_resource_release(
+        monkeypatch, control, control.transmitted,
+        "Source pages were freed before the save read them")
     yield persistent, control
     control.allow_save.set()
 

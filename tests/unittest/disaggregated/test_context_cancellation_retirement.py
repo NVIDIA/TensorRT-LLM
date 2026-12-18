@@ -4,13 +4,14 @@
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import DEFAULT, Mock
 
 import pytest
 
 __extra_import_path__ = ["../_torch/disaggregation"]
 
 from fake_dist import FakeDistGroup, FakeDistRank
+from test_common.interface_checks import mock_target
 from test_context_first_ownership import _KV_RESULT_REPORT_TOKEN, _native_pair, _request, _worker
 from test_transfer_ownership_regressions import _sole_piece
 
@@ -311,6 +312,8 @@ def _assert_transfer_only_progress(
     executor.kv_cache_transceiver = harness.transceiver
     executor.async_transfer_manager = harness.transfers
     executor.kv_connector_manager = None
+    executor._kv_connector_has_pending = False
+    executor.enable_attention_dp = False
     executor.active_requests = harness.active
     executor.canceled_req_ids = []
     executor.waiting_queue = FCFSWaitingQueue()
@@ -319,7 +322,6 @@ def _assert_transfer_only_progress(
     assert not executor.should_stop_processing
 
     executor.is_shutdown = False
-    executor.enable_attention_dp = False
     executor.control_requests = []
     executor.request_accumulated = []
     executor._disable_mpi = False
@@ -337,6 +339,10 @@ def _assert_transfer_only_progress(
     monkeypatch.setattr(request_queue, "get", nonblocking_get)
     executor.request_broadcaster = Mock()
     executor.request_broadcaster.broadcast.return_value = []
+    executor.request_broadcaster.broadcast.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.request_utils:RequestBroadcaster.broadcast",
+        bound=True,
+    )(lambda new_requests, *, known_nonempty=False, prefer_cpu=False: DEFAULT)
     executor._fetch_and_enqueue_requests(executor.waiting_queue, len(harness.active))
     executor.request_broadcaster.broadcast.assert_called_once_with([], prefer_cpu=False)
     return executor

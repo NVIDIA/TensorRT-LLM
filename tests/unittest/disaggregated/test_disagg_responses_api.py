@@ -30,6 +30,7 @@ import pytest
 from fastapi import HTTPException
 from openai.types.responses import ResponseCreatedEvent
 from pydantic import ValidationError
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm.serve.openai_disagg_server import OpenAIDisaggServer
 from tensorrt_llm.serve.openai_disagg_service import (
@@ -48,6 +49,7 @@ from tensorrt_llm.serve.openai_protocol import (
     ResponsesResponse,
     UsageInfo,
 )
+from tensorrt_llm.serve.openai_server import OpenAIServer
 from tensorrt_llm.serve.responses_utils import (
     create_response_non_store,
     finish_reason_mapping,
@@ -299,7 +301,6 @@ def test_a_context_only_response_carries_the_handoff(use_harmony):
 def test_a_context_worker_with_postprocessing_workers_returns_the_prompt(monkeypatch, as_b64):
     """A postprocessing worker's result has no prompt ids; the handoff still does."""
     import tensorrt_llm.serve.openai_server as server_module
-    from tensorrt_llm.serve.openai_server import OpenAIServer
 
     request = ResponsesRequest(
         model="m",
@@ -326,6 +327,14 @@ def test_a_context_worker_with_postprocessing_workers_returns_the_prompt(monkeyp
     async def nothing(*args, **kwargs):
         return None
 
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer.await_disconnected", bound=True)
+    async def await_disconnected(raw_request: object, promise: object) -> None:
+        pass
+
+    @mock_target("tensorrt_llm.serve.openai_server:OpenAIServer._extract_metrics", bound=True)
+    async def extract_metrics(res: object, raw_request: object) -> None:
+        pass
+
     promise = SimpleNamespace(
         outputs=[SimpleNamespace(_postprocess_result=postprocessed)],
         prompt_token_ids=[5, 6, 7],
@@ -348,9 +357,12 @@ def test_a_context_worker_with_postprocessing_workers_returns_the_prompt(monkeyp
         args=SimpleNamespace(reasoning_parser=None, num_postprocess_workers=1),
         generate_async=lambda **kwargs: promise,
     )
-    server._validate_internal_disagg_request = lambda *args: None
-    server.await_disconnected = nothing
-    server._extract_metrics = nothing
+    server._validate_internal_disagg_request = mock_target(
+        "tensorrt_llm.serve.openai_server:OpenAIServer._validate_internal_disagg_request",
+        bound=True,
+    )(lambda request, raw_request: None)
+    server.await_disconnected = await_disconnected
+    server._extract_metrics = extract_metrics
 
     async def preprocess(**kwargs):
         return [5, 6, 7], kwargs["request"].to_sampling_params()

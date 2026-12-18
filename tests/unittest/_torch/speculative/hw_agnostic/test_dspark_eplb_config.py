@@ -23,9 +23,10 @@ Covers the three P0 guarantees:
 """
 
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import DEFAULT, Mock, patch
 
 import pytest
+from test_common.interface_checks import mock_target
 
 from tensorrt_llm._torch.model_config import ModelConfig, MoESelection
 from tensorrt_llm._torch.models import modeling_dspark
@@ -173,7 +174,12 @@ def test_dspark_draft_backend_auto_resolves_on_isolated_copy():
     )
 
     with patch.object(
-        modeling_dspark.ModelConfig, "resolve_moe_backend", return_value="TRTLLM"
+        modeling_dspark.ModelConfig,
+        "resolve_moe_backend",
+        side_effect=mock_target(
+            "tensorrt_llm._torch.models.modeling_dspark:ModelConfig.resolve_moe_backend"
+        )(staticmethod(lambda moe_backend, architecture, quant_config=None: DEFAULT)),
+        return_value="TRTLLM",
     ) as resolve_backend:
         draft_config = modeling_dspark.DSv4DSparkDraftModel._derive_draft_model_config(
             model_config, NUM_HIDDEN_LAYERS, NUM_STAGES, MoESelection(backend="AUTO")

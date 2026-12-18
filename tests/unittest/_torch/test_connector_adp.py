@@ -10,12 +10,12 @@ from contextlib import ExitStack, nullcontext
 from functools import partial
 from threading import Barrier, Event
 from types import SimpleNamespace
-from typing import TYPE_CHECKING
-from unittest.mock import MagicMock, patch
+from unittest.mock import DEFAULT, MagicMock, patch
 
 import numpy as np
 import pytest
 from pydantic import ValidationError
+from test_common.interface_checks import mock_target
 from utils.kv_connector import ConnectorAdapterMock as ADPAdapterMock
 from utils.kv_connector import connector_mpi
 from utils.kv_connector import connector_request as _request
@@ -32,11 +32,9 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache_load import KvLoadTracker
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState
+from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
-
-if TYPE_CHECKING:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
 pytestmark = pytest.mark.cpu_only
 CONNECTOR_MODULE = "tensorrt_llm._torch.pyexecutor.connectors.kv_cache_connector"
@@ -84,6 +82,14 @@ def _failed_load_manager(
     assert stack is not None, "a tensor-parallel manager needs MPI patches for the whole test"
     stack.enter_context(connector_mpi(world_size=world_size))
     return KvCacheConnectorManager(worker, scheduler)
+
+
+def _release_transfer_mock() -> MagicMock:
+    return MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._release_transfer", bound=True
+        )(lambda request: DEFAULT)
+    )
 
 
 def _configure_recovery_controls(executor: "PyExecutor") -> None:
@@ -381,12 +387,22 @@ def test_async_padding_preserves_connector_plan() -> None:
     executor.kv_connector_manager = manager
     executor.enable_attention_dp = True
     cache = MagicMock(spec=KVCacheManagerV2, tokens_per_block=4)
-    cache.report_batch_to_connector.side_effect = lambda batch: (
-        manager.set_scheduler_output(SchedulerOutput())
+    cache.report_batch_to_connector.side_effect = mock_target(
+        "tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2:KVCacheManagerV2."
+        "report_batch_to_connector",
+        bound=True,
+    )(
+        lambda scheduled_batch, *, finalize_prefix_reservations=True: (
+            manager.set_scheduler_output(SchedulerOutput())
+        )
     )
     executor.resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: cache})
     dummy = _request(999, dummy=True)
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_empty_attention_dp_batch",
+        bound=True,
+    )
     def pad_batch(scheduled_batch: ScheduledRequests) -> None:
         assert scheduled_batch.batch_size == 0
         scheduled_batch.generation_requests.append(dummy)
@@ -402,12 +418,11 @@ def test_async_padding_preserves_connector_plan() -> None:
 
 
 def test_cancel_waits_for_connector_dma(forbid_connector_collectives: None) -> None:
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     manager = _manager()
     req = _request(8)
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = manager
+    executor.kv_cache_manager = None
     executor.kv_cache_transceiver = None
     executor.enable_attention_dp = True
     manager.get_num_new_matched_tokens(req, 0)
@@ -449,9 +464,27 @@ def test_async_without_dummy_keeps_prepared_batch(
     executor.active_requests = [ready, pending]
     executor.expected_num_active_requests = 2
     executor.max_num_active_requests = 2 if padding_failure == "slot_cap" else 3
-    executor._count_schedulable_active_requests = MagicMock(return_value=0)
-    executor._should_skip_dummy_for_benchmark_disagg = MagicMock(return_value=False)
-    executor._has_adp_dummy_kv_capacity = MagicMock(return_value=False)
+    executor._count_schedulable_active_requests = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._count_schedulable_active_requests",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=0,
+    )
+    executor._should_skip_dummy_for_benchmark_disagg = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._should_skip_dummy_for_benchmark_disagg",
+            bound=True,
+        )(lambda num_schedulable_requests: DEFAULT),
+        return_value=False,
+    )
+    executor._has_adp_dummy_kv_capacity = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._has_adp_dummy_kv_capacity",
+            bound=True,
+        )(lambda token_nums, draft_reserve=None: DEFAULT),
+        return_value=False,
+    )
     executor.resource_manager = MagicMock()
     executor.resource_manager.prepare_resources.side_effect = AssertionError("double allocation")
     manager.worker.get_finished.side_effect = [([], []), ([], [10])]
@@ -583,12 +616,17 @@ def test_adp_recovery_failure_reaches_ready_peer_without_reallocation(
         executor.kv_connector_manager = manager
         executor.kv_cache_manager = cache
         executor.enable_attention_dp = True
-        executor._pad_empty_attention_dp_batch = MagicMock()
+        executor._pad_empty_attention_dp_batch = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_empty_attention_dp_batch",
+                bound=True,
+            )(lambda scheduled_batch: DEFAULT)
+        )
         executor.resource_manager = MagicMock()
         executor.resource_manager.prepare_resources.side_effect = AssertionError(
             "double allocation"
         )
-        executor._release_transfer = MagicMock()
+        executor._release_transfer = _release_transfer_mock()
         executors.append(executor)
         batches.append(batch)
 
@@ -730,14 +768,34 @@ def test_shutdown_drains_save_before_loop_exit(
         executor._profiler = lambda: nullcontext(MagicMock())
         executor.hang_detector = MagicMock()
         executor.hang_detector.detected.return_value = False
-        executor._poll_encoder_steps = MagicMock()
-        executor._wait_for_model_engine_input_copy = MagicMock()
-        executor._flush_pending_transfer_responses = MagicMock()
-        executor._release_transfer = MagicMock()
+        executor._poll_encoder_steps = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._poll_encoder_steps",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
+        executor._wait_for_model_engine_input_copy = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._wait_for_model_engine_input_copy",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
+        executor._flush_pending_transfer_responses = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._flush_pending_transfer_responses",
+                bound=True,
+            )(lambda merge=False: DEFAULT)
+        )
+        executor._release_transfer = _release_transfer_mock()
         executor.shutdown_event = Event()
         executor.worker_thread = MagicMock()
         executor._profile_manager = MagicMock()
-        executor._shutdown_sleep_wakeup_listeners = MagicMock()
+        executor._shutdown_sleep_wakeup_listeners = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._shutdown_sleep_wakeup_listeners",
+                bound=True,
+            )(lambda: DEFAULT)
+        )
         executor.model_engine = MagicMock()
         executor.draft_model_engine = None
         executor.virtual_memory_pools = {}
@@ -773,6 +831,11 @@ def test_shutdown_drains_save_before_loop_exit(
         # exit and both loop bodies. No compute or waiting requests remain.
         executor.executor_request_queue.enqueue_shutdown_request()
 
+        @mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor."
+            "_fetch_and_activate_new_requests",
+            bound=True,
+        )
         def fetch() -> list[MagicMock]:
             item = executor.executor_request_queue.request_queue.get_nowait()
             return executor._handle_special_queue_items([item])
@@ -851,7 +914,11 @@ def test_cancellation_completes_normally_within_control_grace(
     executor.active_requests = [request]
     executor.canceled_req_ids = [8]
     executor._kv_connector_config.control_grace_sec = 1.0
-    executor._terminate_request = MagicMock()
+    executor._terminate_request = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request", bound=True
+        )(lambda request: DEFAULT)
+    )
     request.is_finished = False
     executor.kv_cache_transceiver = None
     executor.kv_connector_manager.get_num_new_matched_tokens(request, 0)
@@ -912,13 +979,14 @@ def test_dummy_v2_callbacks_do_not_publish_transfer_state(
 
 def test_adp_rejects_a_resolved_v1_manager() -> None:
     """Automatic manager selection must not silently enable ADP on V1."""
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     executor = object.__new__(PyExecutor)
     executor.kv_connector_manager = _manager()
     executor.kv_cache_transceiver = None
     executor.dist = SimpleNamespace(pp_size=1, cp_size=1)
     executor.max_beam_width = 1
+    executor.max_draft_len = 0
+    executor.llm_args = SimpleNamespace(scheduler_config=None, kv_cache_config=None)
+    executor.model_engine = SimpleNamespace(model=None)
     executor.enable_attention_dp = True
     executor.kv_cache_manager = object()
 
@@ -928,12 +996,11 @@ def test_adp_rejects_a_resolved_v1_manager() -> None:
 
 def test_non_adp_cancellation_keeps_existing_behavior() -> None:
     """The new DMA cancellation gate applies only to the V2 ADP path."""
-    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
-
     executor = object.__new__(PyExecutor)
     executor.enable_attention_dp = False
     executor.kv_connector_manager = MagicMock()
     executor.kv_connector_manager.defer_load_termination.return_value = False
+    executor.kv_cache_manager = None
     executor.kv_cache_transceiver = None
 
     assert executor._try_cancel_request(_request(7))
@@ -986,9 +1053,14 @@ def test_pending_transfer_deadline_across_iterations(
         executor.dist.tp_allgather.side_effect = partial(collective.gather, rank)
         executor.dist.tp_allgather_int64.side_effect = partial(collective.gather_int64, rank)
         executor.resource_manager = MagicMock()
-        executor._release_transfer = MagicMock()
-        executor._pad_empty_attention_dp_batch = (
-            lambda scheduled: scheduled.generation_requests.append(_request(999, dummy=True))
+        executor._release_transfer = _release_transfer_mock()
+        executor._pad_empty_attention_dp_batch = mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_empty_attention_dp_batch",
+            bound=True,
+        )(
+            lambda scheduled_batch: scheduled_batch.generation_requests.append(
+                _request(999, dummy=True)
+            )
         )
         executors.append(executor)
         batches.append(batch)
@@ -1065,7 +1137,7 @@ def test_async_save_has_a_deadline_and_completion_clears_it(
     _configure_recovery_controls(executor)
     manager = _manager()
     executor.kv_connector_manager = manager
-    executor._release_transfer = MagicMock()
+    executor._release_transfer = _release_transfer_mock()
     request = _request(42)
     manager.request_finished(request, [3])
     executor._kv_connector_terminate_requests()
@@ -1086,28 +1158,63 @@ def test_forward_connector_failure_retains_pending_dma(failure_source: str) -> N
     manager.commit_new_matched_tokens(_request(7), 4, True)
     executor.kv_connector_manager = manager
     executor.iter_counter = 0
-    executor._compute_adp_dummy_tokens = MagicMock(return_value=(0, 0))
+    executor._compute_adp_dummy_tokens = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._compute_adp_dummy_tokens"
+        )(staticmethod(lambda scheduled_requests: DEFAULT)),
+        return_value=(0, 0),
+    )
     executor._iter_adp_dummy_ctx_tokens = executor._iter_adp_dummy_gen_tokens = 0
     executor.model_engine = MagicMock()
     executor.model_engine.route_capture = None
     executor.sampler = MagicMock()
     executor.execution_stream = MagicMock()
     executor.resource_manager = MagicMock()
-    executor._attach_encoder_output_to_execution_stream = MagicMock()
-    executor._mark_cross_kv_projection_consumed = MagicMock()
-    executor._handle_errors = MagicMock()
+    executor._attach_encoder_output_to_execution_stream = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._attach_encoder_output_to_execution_stream",
+            bound=True,
+        )(lambda scheduled_requests: DEFAULT)
+    )
+    executor._mark_cross_kv_projection_consumed = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._mark_cross_kv_projection_consumed",
+            bound=True,
+        )(lambda scheduled_requests: DEFAULT)
+    )
+    executor._handle_errors = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_errors", bound=True
+        )(
+            lambda error_msg=None,
+            *,
+            requests=None,
+            charge_budget=True,
+            fatal_is_collective_aligned=False: DEFAULT
+        )
+    )
+    executor._stream_ordering_events = [MagicMock(), MagicMock()]
+    executor.enable_spec_decode = False
+    executor.runtime_draft_len = 0
+    executor._finish_inforward_snapshots = False
+    failure = OSError("store save failed" if failure_source == "save" else "layer hook failed")
     if failure_source == "save":
-        manager.worker.wait_for_save.side_effect = OSError("store save failed")
+        assert isinstance(manager.worker, ADPAdapterMock)
+        manager.worker.wait_for_save.side_effect = failure
     else:
-        executor.model_engine.forward.side_effect = OSError("layer hook failed")
+        executor.model_engine.forward.side_effect = failure
     batch = ScheduledRequests()
     batch.generation_requests = [_request(8)]
     with (
         patch("torch.cuda.current_stream"),
-        patch("torch.cuda.stream", side_effect=lambda stream: nullcontext()),
-        pytest.raises(RuntimeError, match="KV connector failed"),
+        patch("tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream"),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.CudaStreamScope", return_value=nullcontext()
+        ),
+        pytest.raises(RuntimeError, match="KV connector failed") as raised,
     ):
         executor._forward_step(batch)
+    assert raised.value.__context__ is failure
     assert executor._kv_connector_failed
     assert manager.has_pending_transfers(7)
     executor._handle_errors.assert_not_called()
@@ -1151,6 +1258,10 @@ def test_callback_failure_marks_retention_before_loop_cleanup(with_connector: bo
     executor._event_loop_error_delivered = MagicMock()
     executor.event_loop = MagicMock(side_effect=OSError("metadata callback failed"))
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._executor_loop_cleanup",
+        bound=True,
+    )
     def cleanup() -> None:
         assert executor._kv_connector_failed is with_connector
 
@@ -1313,15 +1424,27 @@ def test_idle_fleet_polls_saves_without_new_traffic(outcome: str) -> None:
         executor.waiting_queue.__len__.return_value = 0
         executor.request_broadcaster = MagicMock()
         executor.request_broadcaster.broadcast.return_value = []
-        executor._pop_from_waiting_queue = MagicMock(return_value=([], None))
+        executor._pop_from_waiting_queue = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pop_from_waiting_queue",
+                bound=True,
+            )(lambda waiting_queue, total_num_active_requests, all_rank_states=None: DEFAULT),
+            return_value=([], None),
+        )
         executor.executor_request_queue.get_from_request_queue = MagicMock(return_value=[])
         executor._enable_non_overlap_adp_forward_intent = True
         executor.disable_overlap_scheduler = False
         executor.previous_batch = None
-        executor._should_exclude_last_generation_logits = MagicMock(return_value=False)
+        executor._should_exclude_last_generation_logits = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._should_exclude_last_generation_logits",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=False,
+        )
         executor.num_fetch_requests = executor.num_fetch_requests_cur_rank = 0
         executor.max_num_active_requests = 2
-        executor._release_transfer = MagicMock()
+        executor._release_transfer = _release_transfer_mock()
         executor._kv_connector_config.transfer_timeout_sec = 0.05
         executor._num_embeddings = 1234
         executors.append(executor)
@@ -1388,7 +1511,7 @@ def test_ready_owner_polls_save_during_peer_recovery() -> None:
     saved = _request(42)
     executor.kv_connector_manager.request_finished(saved, [3])
     executor.kv_connector_manager.worker.get_finished.side_effect = [([], []), ([42], []), ([], [])]
-    executor._release_transfer = MagicMock()
+    executor._release_transfer = _release_transfer_mock()
     executor._kv_connector_config.transfer_timeout_sec = 600
     executor._kv_connector_sync_status = MagicMock(
         side_effect=[(True, False), (True, False), (False, True)]
@@ -1462,15 +1585,32 @@ def test_control_drain_keeps_owner_collectives_aligned(loading_rank: int) -> Non
         executor.waiting_queue = MagicMock()
         executor.waiting_queue.__len__.return_value = 0
         executor.enable_iter_perf_stats = False
-        executor._pop_from_waiting_queue = MagicMock(return_value=([], None))
+        executor._pop_from_waiting_queue = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pop_from_waiting_queue",
+                bound=True,
+            )(lambda waiting_queue, total_num_active_requests, all_rank_states=None: DEFAULT),
+            return_value=([], None),
+        )
         executor._enable_non_overlap_adp_forward_intent = True
         executor.disable_overlap_scheduler = False
         executor.previous_batch = None
-        executor._should_exclude_last_generation_logits = MagicMock(return_value=False)
+        executor._should_exclude_last_generation_logits = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._should_exclude_last_generation_logits",
+                bound=True,
+            )(lambda: DEFAULT),
+            return_value=False,
+        )
         executor.num_fetch_requests = executor.num_fetch_requests_cur_rank = 0
         executor.max_num_active_requests = 2
-        executor._release_transfer = MagicMock()
-        executor._terminate_request = MagicMock()
+        executor._release_transfer = _release_transfer_mock()
+        executor._terminate_request = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request",
+                bound=True,
+            )(lambda request: DEFAULT)
+        )
         executor._num_embeddings = 1234
         executors.append(executor)
 
@@ -1549,8 +1689,12 @@ def test_prefix_load_recovery_lifetime(
     executor.kv_cache_manager.get_page_indices_by_layer_group.return_value = [[2, 3]]
     executor.resource_manager = MagicMock()
     executor.resource_manager.get_resource_manager.return_value = None
-    executor._terminate_request = MagicMock()
-    executor._release_transfer = MagicMock()
+    executor._terminate_request = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._terminate_request", bound=True
+        )(lambda request: DEFAULT)
+    )
+    executor._release_transfer = _release_transfer_mock()
     executor._kv_connector_config.transfer_timeout_sec = 1.0
     executor._kv_connector_config.control_grace_sec = 0.02
     manager.reserve_prefix(request, 0)
@@ -1574,9 +1718,25 @@ def test_prefix_load_recovery_lifetime(
     executor.expected_num_active_requests = len(executor.active_requests)
     executor.max_num_active_requests = len(executor.active_requests)
     executor.max_total_draft_tokens = 0
-    executor._should_skip_dummy_for_benchmark_disagg = MagicMock(return_value=False)
-    executor._count_schedulable_active_requests = MagicMock(return_value=0)
+    executor._should_skip_dummy_for_benchmark_disagg = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._should_skip_dummy_for_benchmark_disagg",
+            bound=True,
+        )(lambda num_schedulable_requests: DEFAULT),
+        return_value=False,
+    )
+    executor._count_schedulable_active_requests = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._count_schedulable_active_requests",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=0,
+    )
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._has_adp_dummy_kv_capacity",
+        bound=True,
+    )
     def has_dummy_capacity(token_nums: list[int] | None, draft_reserve: int | None = None) -> bool:
         return executor._terminate_request.called
 
@@ -1588,12 +1748,17 @@ def test_prefix_load_recovery_lifetime(
 
     queue_checks = 0
 
-    def can_queue(scheduled: ScheduledRequests) -> tuple[bool, bool]:
+    @mock_target("tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_queue", bound=True)
+    def can_queue(scheduled_batch) -> tuple[bool, bool]:
         nonlocal queue_checks
         queue_checks += 1
         assert queue_checks == 1
         return True, True
 
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._finalize_adp_dummy_allocation",
+        bound=True,
+    )
     def finalize(can_queue: bool) -> None:
         assert can_queue
         assert batch.batch_size == (2 if mixed_batch else 1)
@@ -1607,16 +1772,53 @@ def test_prefix_load_recovery_lifetime(
     executor._is_kv_manager_v2 = False
     executor._mm_encoder_item_scheduling_enabled = False
     executor.enable_iter_perf_stats = False
-    executor._can_pause_for_rebalance = MagicMock(return_value=False)
-    executor._wait_for_model_engine_input_copy = MagicMock()
-    executor._prepare_and_schedule_batch = MagicMock(return_value=(batch, None))
+    executor._can_pause_for_rebalance = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_pause_for_rebalance",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=False,
+    )
+    executor._wait_for_model_engine_input_copy = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._wait_for_model_engine_input_copy",
+            bound=True,
+        )(lambda: DEFAULT)
+    )
+    executor._prepare_and_schedule_batch = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._prepare_and_schedule_batch",
+            bound=True,
+        )(lambda defer_gen_receives=False: DEFAULT),
+        return_value=(batch, None),
+    )
     executor.is_benchmark_disagg = False
-    executor._check_benchmark_disagg_gate = MagicMock(return_value=(True, False))
-    executor._pause_requests = MagicMock()
+    executor._check_benchmark_disagg_gate = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._check_benchmark_disagg_gate",
+            bound=True,
+        )(lambda scheduled_batch, can_forward: DEFAULT),
+        return_value=(True, False),
+    )
+    executor._pause_requests = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pause_requests", bound=True
+        )(lambda requests_to_pause: DEFAULT)
+    )
     executor._can_queue = can_queue
     executor._finalize_adp_dummy_allocation = finalize
-    executor._prepare_disagg_gen_transmission_complete = MagicMock()
-    executor._handle_dynamic_draft_len = MagicMock()
+    executor._prepare_disagg_gen_transmission_complete = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._prepare_disagg_gen_transmission_complete",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
+    executor._handle_dynamic_draft_len = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._handle_dynamic_draft_len",
+            bound=True,
+        )(lambda scheduled_batch: DEFAULT)
+    )
     executor.kv_cache_transceiver = None
     executor.drafter = None
     executor.previous_batch = None
@@ -1711,7 +1913,13 @@ def test_phase_idle_connector_owner_joins_ready_peer(
             batch.is_attention_dp_phase_idle = True
         # The owner is restoring a request excluded from this iteration's phase.
         # It must not wait for the restore before joining a ready peer's forward.
-        executor._kv_connector_prepare_batch = MagicMock(return_value=[_request(20 + rank)])
+        executor._kv_connector_prepare_batch = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._kv_connector_prepare_batch",
+                bound=True,
+            )(lambda scheduled_batch: DEFAULT),
+            return_value=[_request(20 + rank)],
+        )
         executors.append(executor)
         batches.append(batch)
 
@@ -1755,10 +1963,18 @@ def test_failed_sync_load_restarts_the_request_and_pads_the_batch(
     executor.resource_manager = MagicMock()
     executor.resource_manager.get_resource_manager.return_value = None
     padded = []
-    executor._pad_empty_attention_dp_batch = lambda scheduled: padded.append(scheduled.batch_size)
+    executor._pad_empty_attention_dp_batch = mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_empty_attention_dp_batch",
+        bound=True,
+    )(lambda scheduled_batch: padded.append(scheduled_batch.batch_size))
     if not adp:
         executor.enable_attention_dp = False
-        executor._can_queue = MagicMock(return_value=(False, False))
+        executor._can_queue = MagicMock(
+            side_effect=mock_target(
+                "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._can_queue", bound=True
+            )(lambda scheduled_batch: DEFAULT),
+            return_value=(False, False),
+        )
 
     with patch("torch.cuda.current_stream"):
         assert executor._kv_connector_start_batch(batch) == (False, False)
@@ -1839,9 +2055,27 @@ def test_failed_async_load_in_adp_recovery_loop_is_not_resumed(
     executor.expected_num_active_requests = 2
     # No sequence slot is left for a padding dummy.
     executor.max_num_active_requests = 2
-    executor._count_schedulable_active_requests = MagicMock(return_value=0)
-    executor._should_skip_dummy_for_benchmark_disagg = MagicMock(return_value=False)
-    executor._has_adp_dummy_kv_capacity = MagicMock(return_value=False)
+    executor._count_schedulable_active_requests = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._count_schedulable_active_requests",
+            bound=True,
+        )(lambda: DEFAULT),
+        return_value=0,
+    )
+    executor._should_skip_dummy_for_benchmark_disagg = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._should_skip_dummy_for_benchmark_disagg",
+            bound=True,
+        )(lambda num_schedulable_requests: DEFAULT),
+        return_value=False,
+    )
+    executor._has_adp_dummy_kv_capacity = MagicMock(
+        side_effect=mock_target(
+            "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._has_adp_dummy_kv_capacity",
+            bound=True,
+        )(lambda token_nums, draft_reserve=None: DEFAULT),
+        return_value=False,
+    )
     executor.resource_manager = MagicMock()
     executor.resource_manager.get_resource_manager.return_value = None
     executor.resource_manager.prepare_resources.side_effect = AssertionError("double allocation")
@@ -1894,13 +2128,17 @@ def test_restart_of_the_only_parked_request_ends_the_wait(
     dummy = _request(999, dummy=True)
     pad_calls = 0
 
-    def pad(scheduled: ScheduledRequests) -> None:
+    @mock_target(
+        "tensorrt_llm._torch.pyexecutor.py_executor:PyExecutor._pad_empty_attention_dp_batch",
+        bound=True,
+    )
+    def pad(scheduled_batch: ScheduledRequests) -> None:
         # Padding fails while the parked request holds its pages.
         nonlocal pad_calls
         pad_calls += 1
-        assert scheduled.batch_size == 0
+        assert scheduled_batch.batch_size == 0
         if pad_calls > 1 and pad_ok:
-            scheduled.generation_requests.append(dummy)
+            scheduled_batch.generation_requests.append(dummy)
 
     executor._pad_empty_attention_dp_batch = pad
     manager.worker.get_finished.return_value = ([], [10])

@@ -2251,6 +2251,7 @@ def test_prims_ts_recipe_requires_prims_ts_library(monkeypatch: pytest.MonkeyPat
 def test_prims_ts_rejects_vc_attention_with_kv_cache() -> None:
     """The VC recipe is prepared on the cache-free path only, so paged requests must not claim it."""
     from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
+    from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs
 
     fmha = object.__new__(PrimsTSFmha)
     q = torch.empty(4, 128, device="cuda", dtype=torch.bfloat16)
@@ -2260,7 +2261,7 @@ def test_prims_ts_rejects_vc_attention_with_kv_cache() -> None:
         None,
         SimpleNamespace(is_mla_enable=False),
         SimpleNamespace(kv_cache_manager=object()),
-        SimpleNamespace(is_fused_qkv=True, vc_attention=True, sparse_runtime_params=None),
+        AttentionForwardArgs(is_fused_qkv=True, vc_attention=True),
     )
 
     assert not supported

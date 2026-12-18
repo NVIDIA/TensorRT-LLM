@@ -43,7 +43,11 @@ from utils.util import skip_blackwell_geforce, skip_pre_blackwell
 import tensorrt_llm._torch.models.modeling_minimaxm3 as modeling_minimaxm3
 from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha
 from tensorrt_llm._torch.attention.backends.fmha.msa_prefill import _aligned_nvfp4_dequant_scales
-from tensorrt_llm._torch.attention.backends.interface import AttentionForwardArgs, AttentionMetadata
+from tensorrt_llm._torch.attention.backends.interface import (
+    AttentionForwardArgs,
+    AttentionMask,
+    AttentionMetadata,
+)
 from tensorrt_llm._torch.attention.backends.sparse.minimax_m3 import (
     MiniMaxM3MsaSparseAttention,
     MiniMaxM3SparseRuntimeBackend,
@@ -3712,7 +3716,8 @@ def test_minimax_m3_dense_backend_library_order(
     monkeypatch.setattr(modeling_minimaxm3, "TrtllmAttention", construct)
 
     @mock_target(
-        "tensorrt_llm._torch.models.modeling_minimaxm3:FlashInferTrtllmGenFmha.is_environment_available"
+        "tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen:"
+        "FlashInferTrtllmGenFmha.is_environment_available",
     )
     @classmethod
     def is_environment_available(cls) -> bool:
@@ -3785,6 +3790,10 @@ def test_minimax_m3_dense_backend_library_order(
     backend = TrtllmAttention.__new__(TrtllmAttention)
     backend.sparse_params = None
     backend.is_mla_enable = False
+    backend.kv_lora_rank = None
+    backend.qk_nope_head_dim = None
+    backend.qk_rope_head_dim = None
+    backend.rope_append = None
     backend.num_heads = layer.num_heads
     backend.num_kv_heads = layer.num_key_value_heads
     backend.head_dim = layer.head_dim
@@ -3793,12 +3802,31 @@ def test_minimax_m3_dense_backend_library_order(
     backend.kv_scale_orig_quant = None
     backend.kv_scale_quant_orig = None
     backend.print_skip_softmax_stat = False
+    backend.skip_softmax_stat = torch.zeros(2, dtype=torch.uint32)
     backend._ensure_rope_table_size = mock_target(
         "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention._ensure_rope_table_size",
         bound=True,
     )(lambda required_max_positions: None)
 
+    @mock_target(
+        "tensorrt_llm._torch.attention.backends.trtllm:TrtllmAttention.create_output",
+        bound=True,
+    )
+    def create_output(
+        q: torch.Tensor,
+        *,
+        is_quantize_output: bool,
+        metadata: TrtllmAttentionMetadata,
+        attention_mask: AttentionMask,
+        is_gen_only: bool,
+        **kwargs: object,
+    ) -> list[torch.Tensor]:
+        raise RuntimeError("Dense attention must use the output buffer supplied by this test")
+
+    backend.create_output = create_output
     attn_metadata = object.__new__(TrtllmAttentionMetadata)
+    attn_metadata.max_num_requests = 1
+    attn_metadata.max_num_tokens = 2
     lengths = torch.tensor([2], dtype=torch.int32)
     attn_metadata._seq_lens = attn_metadata._seq_lens_kv = lengths
     attn_metadata.kv_lens_runtime = attn_metadata.kv_lens_cuda_runtime = lengths

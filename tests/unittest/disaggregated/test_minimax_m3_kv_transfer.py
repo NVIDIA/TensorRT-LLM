@@ -78,6 +78,10 @@ class _ShortFakeKVCache:
 def test_minimax_cache_indices_support_block_count_limit() -> None:
     manager = object.__new__(MiniMaxM3KVCacheManagerV2)
     manager.layer_specs = None
+    manager.layer_offsets = {}
+    manager.layer_to_pool_mapping_dict = {}
+    manager._legacy_draft_layer_ids = set()
+    manager.impl = None
     manager.kv_factor = 2
     manager.kv_cache_map = {7: _FakeKVCache(), 8: _ShortFakeKVCache()}
 
