@@ -351,14 +351,15 @@ class MambaPolicy:
         """Pair recurrent shards by head range.
 
         Replicated views and unsharded state use one elected sender per destination.
-        The elected sender can serve all Helix CP ranks regardless of its recurrent shard.
+        Only CP rank zero participates in the TP election for these views.
         """
-        if mapper_kind == MapperKind.REPLICATED:
-            return None
-        mamba_tp, _ = MambaPolicy._mamba_tp(self._ri)
-        if mamba_tp == 1:
-            return None  # caller should use fan-in election
-        return self.is_paired(self._ri, peer_rank_info)
+        if mapper_kind != MapperKind.REPLICATED:
+            mamba_tp, _ = self._mamba_tp(self._ri)
+            if mamba_tp > 1:
+                return self.is_paired(self._ri, peer_rank_info)
+
+        # A Helix sender requires a CP1 receiver, so all its CP ranks share a destination.
+        return None if self._ri.cp_rank == 0 else False
 
     def build_mapper(
         self,
