@@ -262,6 +262,27 @@ def test_direct_eager_honors_disable_grad_and_validate_mode(
                 block_max32_out=torch.empty((1, 8), dtype=torch.float32),
             )
 
+        from types import SimpleNamespace
+
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import CSA2Indexer
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import (
+            _omit_fp4_emission_buffers,
+        )
+        from tensorrt_llm._torch.utils import torch_compiling
+
+        plain = torch.empty((1, 4), dtype=torch.uint8)
+        assert not _omit_fp4_emission_buffers(plain)
+        assert _omit_fp4_emission_buffers(torch.empty((1, 4), device="meta"))
+        with FakeTensorMode():
+            assert _omit_fp4_emission_buffers(torch.empty((1, 4), dtype=torch.uint8))
+        with torch_compiling(True):
+            assert _omit_fp4_emission_buffers(plain)
+            dummy_csa2 = SimpleNamespace(n_heads=32)
+            dummy_meta = SimpleNamespace(csa2_indexer_split_heads=32)
+            assert not CSA2Indexer._block_select_applies(
+                dummy_csa2, dummy_meta, 64, None, None, None
+            )
+
 
 def test_validate_mode_restores_the_alias_check(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TLLM_VALIDATE_CUSTOM_OPS", "1")

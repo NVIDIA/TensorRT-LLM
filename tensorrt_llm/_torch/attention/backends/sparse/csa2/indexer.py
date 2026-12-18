@@ -18,6 +18,7 @@ from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 from tensorrt_llm._torch.memory_buffer_utils import get_memory_buffers
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
+from tensorrt_llm._torch.utils import is_torch_compiling
 from tensorrt_llm._utils import get_sm_version, is_blackwell_datacenter, maybe_pin_memory
 
 try:
@@ -33,7 +34,12 @@ try:
 except ImportError:  # The bundled DeepGEMM predates the sparse indexer kernels
     _HAS_SPARSE_MQA_LOGITS = False
 
-from ..dsa.indexer import _INDEXER_MQA_LOGITS_ELEM_BUDGET, Indexer, _split_prefill_queries
+from ..dsa.indexer import (
+    _INDEXER_MQA_LOGITS_ELEM_BUDGET,
+    Indexer,
+    _omit_fp4_emission_buffers,
+    _split_prefill_queries,
+)
 from ..dsa.params import DSAParams
 from ..params import use_self_sampling_gvr
 from .block_select import PUBLISH_BLOCK, block_select_
@@ -1826,7 +1832,8 @@ class CSA2Indexer(Indexer):
     def _block_select_applies(self, metadata, decode_count, prior, publish, publication) -> bool:
         """Whether the split-row scorer writes block maxima for ``block_select_``."""
         return (
-            getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
+            not (torch.compiler.is_compiling() or is_torch_compiling())
+            and getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
             and block_select_batch(
                 decode_count,
                 metadata.csa2_indexer_max_seq_len,
@@ -1864,8 +1871,11 @@ class CSA2Indexer(Indexer):
             .view(torch.int32)
             .reshape(decode_count, 1, self.n_heads)
         )
+        omit_emission = _omit_fp4_emission_buffers(q_data)
         block_max = None
-        if self._block_select_applies(metadata, decode_count, prior, publish, publication):
+        if not omit_emission and self._block_select_applies(
+            metadata, decode_count, prior, publish, publication
+        ):
             aligned = -(-metadata.csa2_indexer_max_seq_len // 256) * 256
             block_max = get_memory_buffers().get_buffer(
                 [decode_count, aligned // 32],
@@ -1874,7 +1884,7 @@ class CSA2Indexer(Indexer):
                 torch.cuda.is_current_stream_capturing(),
             )
         emission_kwargs = {}
-        if self.options.use_gvr_emission and prior is not None:
+        if self.options.use_gvr_emission and prior is not None and not omit_emission:
             emission_kwargs = self.top_k.prepare_gvr_emission(
                 decode_count,
                 metadata.csa2_indexer_max_seq_len,

@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._subclasses.fake_tensor import FakeTensor
 
 import tensorrt_llm
 import tensorrt_llm.bindings
@@ -32,7 +33,7 @@ from tensorrt_llm._torch.modules.multi_stream_utils import (
     maybe_execute_in_parallel,
 )
 from tensorrt_llm._torch.modules.top_k import TopK, TopKImplementation
-from tensorrt_llm._torch.utils import Fp4QuantizedTensor, maybe_compile
+from tensorrt_llm._torch.utils import Fp4QuantizedTensor, is_torch_compiling, maybe_compile
 from tensorrt_llm._utils import (
     get_sm_version,
     is_sm_100f,
@@ -712,6 +713,15 @@ class IndexerPrefillChunkMetadata:
     kv_prefix_len: Optional[int] = None
     # Device prefixes for the fused throwaway Top-K, built on first use and reused per layer.
     throwaway_plans: PlanCache = field(default_factory=dict)
+
+
+def _omit_fp4_emission_buffers(tensor: torch.Tensor) -> bool:
+    """Return whether compiled/fake tracing must omit undeclared FP4 emission buffers."""
+    return (
+        torch.compiler.is_compiling()
+        or is_torch_compiling()
+        or (isinstance(tensor, torch.Tensor) and (tensor.is_meta or isinstance(tensor, FakeTensor)))
+    )
 
 
 def _split_prefill_queries(
@@ -2378,6 +2388,7 @@ class Indexer(nn.Module):
                     # ext tiers are single-CTA/sort-path only; row reordering
                     # routes the Top-K through order_row, which excludes them
                     and metadata.kv_lens_row_reorder is None
+                    and not _omit_fp4_emission_buffers(q_decode)
                 ):
                     gvr_emit_kwargs = self.top_k.prepare_gvr_emission(
                         num_generations,
