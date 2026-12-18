@@ -12579,7 +12579,9 @@ class PyExecutor:
                     num_pending_new_requests=num_pending_new_requests,
                     include_kv_cache_load=self._kv_load_tracker.enabled,
                     iter_stats_enabled=self.enable_iter_perf_stats,
-                    num_inflight_kv_sends=_num_inflight_kv_sends(self))
+                    **({
+                        "num_inflight_kv_sends": _num_inflight_kv_sends(self)
+                    } if self._kv_send_reap else {}))
                 if remote_tail_adp:
                     self._select_remote_tail_phase(all_rank_states, context_ids,
                                                    generation_ids)
