@@ -32,6 +32,7 @@ from tensorrt_llm.llmapi.disagg_utils import (
     ServerRole,
     extract_disagg_cfg,
 )
+from tensorrt_llm.serve import seat_pool
 from tensorrt_llm.serve.coordinator_auth import CoordinatorRequestSigner
 from tensorrt_llm.serve.coordinator_server import CoordinatorServer
 from tensorrt_llm.serve.disagg_coordinator import (
@@ -280,6 +281,16 @@ def test_pool_shortest_previous_turn_ages_and_sizes_on_success_only():
     assert pool.pick(["s"])[0].rid == 2
 
 
+def test_pool_shortest_previous_turn_forgets_the_least_recently_sized(monkeypatch):
+    monkeypatch.setattr(seat_pool, "MAX_SIZED_CONVERSATIONS", 2)
+    clock = _Clock()
+    pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
+    for rid, (conv, seconds) in enumerate([("a", 1.0), ("b", 2.0), ("a", 3.0), ("c", 4.0)]):
+        _seat_turn(pool, clock, 100 + rid, conv, seconds)
+    assert pool._sizes == {"a": 3.0, "c": 4.0}
+    assert pool.add(1, None, None, None, conversation_id="b").size_s is None
+
+
 def test_pool_shortest_previous_turn_respects_excluded_servers():
     clock = _Clock()
     pool = SeatPool(1, clock=clock, order="shortest_previous_turn")
@@ -406,9 +417,44 @@ async def test_freed_seat_goes_to_the_shortest_previous_turn():
     await router.finish_request_by_id(0)
     await _settle()
     assert waits[2].done() and not waits[1].done()
+    clock.now += 50.0
     await router.finish_request_by_id(2, success=False)
     await _settle()
     assert waits[1].done()
+    assert router._pool._sizes == {"long": 8.0, "short": 2.0}
+
+
+@pytest.mark.asyncio
+async def test_freed_seat_goes_to_the_shortest_previous_turn_by_request():
+    """By request object: a failed finish frees the seat and keeps the conversation's size."""
+    clock = _Clock()
+    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router._pool._clock = clock
+
+    def request(conv):
+        return CompletionRequest(
+            model="m", prompt="x", conversation_params=ConversationParams(conversation_id=conv)
+        )
+
+    for conv, seconds in [("long", 8.0), ("short", 2.0)]:
+        done = request(conv)
+        await router.get_next_server(done)
+        clock.now += seconds
+        await router.finish_request(done)
+    first = CompletionRequest(model="m", prompt="x")
+    assert (await router.get_next_server(first))[0] == "s0"
+    long, short = request("long"), request("short")
+    long_wait = asyncio.create_task(router.get_next_server(long))
+    short_wait = asyncio.create_task(router.get_next_server(short))
+    await _settle()
+    await router.finish_request(first)
+    await _settle()
+    assert short_wait.done() and not long_wait.done()
+    clock.now += 50.0
+    await router.finish_request(short, success=False)
+    await _settle()
+    assert long_wait.done()
+    assert router._pool._sizes == {"long": 8.0, "short": 2.0}
 
 
 def test_routing_key_carries_priority():
