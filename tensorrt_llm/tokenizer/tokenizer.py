@@ -405,9 +405,10 @@ class TransformersTokenizer(TokenizerBase):
         # AutoTokenizer prefers tekken.json when mistral-common is installed.
         # Check config.json and tokenizer.json so HF checkpoints keep precedence
         # without fetching tekken.json. Tekken-only checkpoints and explicit
-        # mistral_format overrides keep their upstream behavior.
+        # mistral_format or tokenizer_type overrides keep their upstream behavior.
         auto_kwargs = dict(kwargs)
         if (auto_kwargs.get('mistral_format') is None
+                and auto_kwargs.get('tokenizer_type') is None
                 and _has_hf_tokenizer_files(pretrained_model_dir, auto_kwargs)):
             auto_kwargs['mistral_format'] = False
         try:

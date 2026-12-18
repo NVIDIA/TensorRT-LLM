@@ -118,6 +118,12 @@ def test_hf_checkpoint_directory_keeps_the_transformers_path(tokenizer_json_dir,
         assert type(nested_tok) is TransformersTokenizer
         assert nested_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
 
+    single_file_tok = tokenizer_factory(
+        str(tokenizer_json_dir / "tokenizer.json"), tokenizer_type="bert"
+    )
+    assert type(single_file_tok) is TransformersTokenizer
+    assert single_file_tok.encode(HF_TOKENIZER_TEXT, add_special_tokens=False) == HF_TOKENIZER_IDS
+
 
 def test_tokenizer_json_without_a_config_reads_through_mistral_common(
     tokenizer_json_dir, mistral_common_ids
