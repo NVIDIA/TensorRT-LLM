@@ -361,14 +361,15 @@ protected:
         }
     }
 
-    //! Copy `pieces` with an agent using `method`; the receiver checks every byte of its pool.
+    //! Copy `pieces` with an agent using `method` and, if set, the SM kernel `kernelKind`; the receiver checks every
+    //! byte of its pool.
     void copyAndCheck(Receiver& receiver, DirectPeerCopyMethod method, std::vector<Piece> const& pieces,
-        std::uint64_t seed, bool expectKernel)
+        std::uint64_t seed, bool expectKernel, std::optional<CopyKernelKind> kernelKind = std::nullopt)
     {
         DirectPeerCopyConfig config;
         config.enable = true;
         config.copyMethod = method;
-        auto ctx = DirectPeerCopy::create(config, "gpu-test-ctx", 0);
+        auto ctx = DirectPeerCopy::create(config, "gpu-test-ctx", 0, kernelKind);
         ASSERT_NE(ctx, nullptr);
         ctx->onRegisterMemory(
             RegisterDescs(MemoryType::kVRAM, {MemoryDesc(reinterpret_cast<std::uintptr_t>(mSource), kSourceBytes, 0)}));
@@ -428,26 +429,39 @@ protected:
         {
             slices.push_back(Piece{i * (8 << 10), i * (24 << 10) + 4096, 8 << 10});
         }
-        copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, slices, 1, /*expectKernel=*/true);
         // Whole blocks: 1 MiB segments at scattered destinations. Auto picks the copy engine.
         std::vector<Piece> blocks;
         for (std::uint64_t i = 0; i < 24; ++i)
         {
             blocks.push_back(Piece{i << 20, ((i * 37) % 120) << 20, 1 << 20});
         }
-        copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, blocks, 2, /*expectKernel=*/false);
-        // Forced methods, each on the other's pattern.
-        copyAndCheck(receiver, DirectPeerCopyMethod::kCOPY_ENGINE, slices, 3, /*expectKernel=*/false);
-        copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, blocks, 4, /*expectKernel=*/true);
-        // One request mixes both kernel paths. Even pieces are 16-byte aligned, from 16 bytes to more than one unit,
-        // and most of them end in a part-full slot. Odd pieces are not aligned and take the byte path.
+        // One request mixes both paths of a kernel. Even pieces are 16-byte aligned, from 16 bytes to more than one
+        // unit, and most of them end in a part-full slot of the TMA-load ring. Odd pieces are not aligned and take
+        // the byte path.
         std::vector<Piece> mixed;
         for (std::uint64_t i = 0; i < 300; ++i)
         {
             mixed.push_back(i % 2 == 0 ? Piece{i * 40000, i * 40000, 16 * (1 + (i * 37) % 2100)}
                                        : Piece{i * 40000 + 1, i * 40000 + 7, 1000 + i});
         }
-        copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, mixed, 5, /*expectKernel=*/true);
+        std::uint64_t seed = 1;
+        copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, blocks, seed++, /*expectKernel=*/false);
+        copyAndCheck(receiver, DirectPeerCopyMethod::kCOPY_ENGINE, slices, seed++, /*expectKernel=*/false);
+        // Every SM kernel that the device can run: the register kernel runs on every device.
+        int major = 0;
+        ASSERT_EQ(cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, 0), CUDA_SUCCESS);
+        std::vector<CopyKernelKind> kinds{CopyKernelKind::kRegister};
+        if (copyKernelKindFor(major) == CopyKernelKind::kTmaRing)
+        {
+            kinds.push_back(CopyKernelKind::kTmaRing);
+        }
+        for (CopyKernelKind const kind : kinds)
+        {
+            SCOPED_TRACE(kind == CopyKernelKind::kTmaRing ? "TMA-load ring kernel" : "register kernel");
+            copyAndCheck(receiver, DirectPeerCopyMethod::kAUTO, slices, seed++, /*expectKernel=*/true, kind);
+            copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, blocks, seed++, /*expectKernel=*/true, kind);
+            copyAndCheck(receiver, DirectPeerCopyMethod::kSM_KERNEL, mixed, seed++, /*expectKernel=*/true, kind);
+        }
     }
 
     static constexpr std::size_t kSourceBytes = 64ULL << 20;

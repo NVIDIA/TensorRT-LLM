@@ -223,7 +223,7 @@ Security notes:
 
 `direct_peer_copy` (prototype) lets the C++ NIXL agent copy KV cache directly into the KV pool of a peer GPU. The writing rank maps the peer's KV pool into its own address space. Then it writes each request with one SM kernel launch or a few copy-engine batch calls. Standard NIXL issues one copy for each KV fragment. Thus direct peer copy is much faster when the fragments are small, for example when context and generation split attention heads differently.
 
-Direct peer copy needs Hopper or newer GPUs (compute capability 9.0 or newer). It applies only when the two GPUs can map each other's memory:
+Direct peer copy applies only when the two GPUs can map each other's memory:
 
 | Platform | Condition | Handle type |
 |---|---|---|
@@ -246,7 +246,7 @@ cache_transceiver_config:
 - `enable` (default `null`): `true` turns on direct peer copy, `false` turns it off, and `null` uses the default of the model (`RuntimeHooks.kv_direct_peer_copy`). Most models leave it off. Set it on both the context and the generation servers. Each side exports its KV pool, and the writing side maps the pools of its peers.
 - `copy_method` (default `auto`): `auto` selects the copy method for each request. A request whose average descriptor size, after adjacent descriptors are merged, is at least `copy_engine_min_bytes` uses the copy engine. A smaller request uses the SM kernel. `copy_engine` and `sm_kernel` use only that method.
 - `copy_engine_min_bytes` (default `128KiB`): the copy-method threshold of `auto`. It accepts an integer or a string with a binary unit, such as `64KiB` or `1MiB`. `KB` and `KiB` both mean 1024 bytes. The other copy methods ignore it.
-- `sm_kernel_max_ctas` (default `8`): the maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA runs on one SM, and at most two CTAs share an SM. On GB300, 8 CTAs write about 410 GB/s alone. Beside a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 to 3%. Set a larger value for more bandwidth at a larger cost to compute. `copy_method: copy_engine` ignores it.
+- `sm_kernel_max_ctas` (default `8`): the maximum number of CTAs that the SM kernel of a transfer agent uses at a time. Each rank has one transfer agent. Each CTA runs on one SM, and at most two CTAs share an SM. The SM kernel uses TMA loads on compute capability 9.0 and newer and a register copy loop on older GPUs. On GB300, 8 CTAs write about 410 GB/s alone. Beside a large GEMM, they write 163-208 GB/s and slow the GEMM by about 2 to 3%. Set a larger value for more bandwidth at a larger cost to compute. `copy_method: copy_engine` ignores it.
 - `idle_unmap_timeout_s` (default `300`, at most one year): the writing side unmaps a peer's KV pool when no copy used it for this many seconds. This releases the GPU memory of a peer that stopped without notice. The next copy to that peer maps it again.
 
 Direct peer copy requires the Python transceiver with the C++ NIXL agent. The C++ transceiver ignores it. The pure-Python NIXL agent ignores it with a warning. When a generation rank shuts down, the context ranks release their mappings of its KV pool after their last write to it (see above).

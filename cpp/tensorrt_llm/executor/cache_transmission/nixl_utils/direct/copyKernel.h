@@ -23,6 +23,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -33,14 +34,9 @@ namespace tensorrt_llm::executor::kv_cache::direct
 
 //! Largest copy that a merge makes.
 constexpr std::uint64_t kMaxCoalescedBytes = 16ULL << 20;
-//! Threads per CTA of the copy kernel: 8 warps. Each warp copies one plan unit at a time.
-constexpr std::uint32_t kCopyKernelThreads = 256;
-constexpr std::uint32_t kCopyKernelUnitsPerCta = kCopyKernelThreads / 32;
 //! At most this many CTAs of the copy kernel share an SM. Reserved shared memory sets the cap, so the cap holds
 //! whatever the register count of the kernel is.
 constexpr std::uint32_t kCopyKernelMaxCtasPerSm = 2;
-//! The copy kernel uses bulk loads and mbarriers, which need compute capability 9.0 or newer.
-constexpr int kCopyKernelMinComputeMajor = 9;
 //! Largest plan unit. Small units keep the warps evenly loaded when segment sizes differ.
 constexpr std::uint32_t kCopyKernelMaxUnitBytes = 32U << 10;
 
@@ -94,22 +90,38 @@ using KernelPlan = std::vector<CopyUnit>;
 //! Split every copy into units of at most kCopyKernelMaxUnitBytes.
 [[nodiscard]] KernelPlan buildKernelPlan(CopySegments const& segments);
 
-//! CTAs for `units` plan units: one per kCopyKernelUnitsPerCta units, at most `maxCtas`, at least 1.
-[[nodiscard]] std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t maxCtas) noexcept;
+//! CTAs for `units` plan units: one per `unitsPerCta` units, at most `maxCtas`, at least 1.
+[[nodiscard]] std::uint32_t kernelCtas(std::uint32_t units, std::uint32_t unitsPerCta, std::uint32_t maxCtas) noexcept;
 
-//! The copy kernel as a driver function, with the dynamic shared memory of each launch.
+//! The SM copy kernels. Both copy a plan with one warp per unit. The TMA-load ring keeps the loads in flight in shared
+//! memory, so it keeps its rate while compute kernels make loads slow, but its bulk loads need compute capability 9.0.
+//! Older GPUs use the register kernel.
+enum class CopyKernelKind
+{
+    kTmaRing,
+    kRegister,
+};
+
+//! The kernel for a device of compute capability `major`.
+[[nodiscard]] CopyKernelKind copyKernelKindFor(int major) noexcept;
+
+//! A copy kernel as a driver function, with its launch shape.
 struct CopyKernel
 {
+    CopyKernelKind kind{CopyKernelKind::kRegister};
     CUfunction function{nullptr};
-    //! Dynamic shared memory of each launch: the ring of the kernel, or more if needed to cap the CTAs on an SM at
-    //! kCopyKernelMaxCtasPerSm. A freed SM takes as many waiting CTAs as fit. Thus the cap spreads the CTAs over more
-    //! SMs while compute kernels hold most of them.
+    //! Threads per CTA. Each warp copies one plan unit at a time.
+    std::uint32_t threads{0};
+    //! Dynamic shared memory of each launch: the ring of the TMA-load kernel, or more if needed to cap the CTAs on an
+    //! SM at kCopyKernelMaxCtasPerSm. A freed SM takes as many waiting CTAs as fit. Thus the cap spreads the CTAs over
+    //! more SMs while compute kernels hold most of them.
     std::uint32_t sharedBytes{0};
 };
 
-//! Get the copy kernel for `device`. Returns an empty string, or what failed. Get it once, with the context current:
-//! the lookup can load the module, which a CUDA graph capture on another thread refuses.
-[[nodiscard]] std::string getCopyKernel(CUdevice device, CopyKernel* kernel);
+//! Get the copy kernel for `device`: `kind`, or else the kernel for the compute capability of the device. Returns an
+//! empty string, or what failed. Get it once, with the context current: the lookup can load the module, which a CUDA
+//! graph capture on another thread refuses.
+[[nodiscard]] std::string getCopyKernel(CUdevice device, std::optional<CopyKernelKind> kind, CopyKernel* kernel);
 
 //! A memory pool on `device` for the plan buffers of the copy kernel (see enqueueCopyKernel). It is not the default
 //! pool of the device, because its attributes would apply to every user of that pool. On failure, `*pool` can hold a
@@ -127,8 +139,8 @@ struct KernelLaunch
 //! Copy `plan`, which has at least one unit, with one launch of `kernel` on `stream`. The plan goes to a buffer from
 //! `pool` on `uploadStream`, and the kernel waits for it with an event. An upload from pageable memory above 64 KiB
 //! can block the caller until the earlier work on its stream is done. `uploadStream` runs only uploads, so the caller
-//! does not wait for the earlier copies on `stream`. A unit whose source, destination and size are 16-byte aligned goes
-//! through shared memory, with bulk loads and 16-byte stores; any other unit is copied byte by byte.
+//! does not wait for the earlier copies on `stream`. Both kernels copy a unit whose source, destination and size are
+//! 16-byte aligned in 16-byte vectors, and any other unit byte by byte.
 [[nodiscard]] KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
     std::uint32_t maxCtas, CUstream uploadStream, CUstream stream) noexcept;
 
