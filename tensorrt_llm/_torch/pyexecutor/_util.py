@@ -1624,6 +1624,8 @@ class KvCacheCreator:
             raise ValueError(
                 "Layer-wise KV cache requires full-context attention.")
 
+        from ..attention.backends.fmha import TrtllmGenFmha
+
         specs = {}
         for layer_ref in model_config.extra_attrs.get("attn_layers",
                                                       {}).values():
@@ -1648,13 +1650,17 @@ class KvCacheCreator:
                     raise ValueError(
                         f"Layer {layer.layer_idx} has no NVFP4 KV scales. "
                         "Use a QKV projection that supports NVFP4 KV cache.")
-                if (not layer._use_quantize_output()
-                        and (model_config.torch_dtype != torch.bfloat16
-                             or self._tokens_per_block != 32)):
-                    raise ValueError(
-                        f"Layer {layer.layer_idx} needs BF16 output and 32 tokens "
-                        "per block for NVFP4 KV decode without output quantization."
-                    )
+                if not layer._use_quantize_output():
+                    if (model_config.torch_dtype != torch.bfloat16
+                            or self._tokens_per_block != 32):
+                        raise ValueError(
+                            f"Layer {layer.layer_idx} needs BF16 output and 32 tokens "
+                            "per block for NVFP4 KV decode without output quantization."
+                        )
+                    if not layer.attn._has_fmha_lib(TrtllmGenFmha):
+                        raise ValueError(
+                            f"Layer {layer.layer_idx} needs trtllm_gen for NVFP4 "
+                            "KV decode with BF16 output. Check TLLM_FMHA_LIBS.")
                 dtype = tensorrt_llm.bindings.DataType.NVFP4
             elif quant_mode.has_fp8_kv_cache():
                 dtype = tensorrt_llm.bindings.DataType.FP8

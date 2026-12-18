@@ -12,9 +12,9 @@ from transformers.models.qwen3_moe.configuration_qwen3_moe import Qwen3MoeConfig
 
 from tensorrt_llm._errors import UnsupportedError
 from tensorrt_llm._torch.attention.attention import Attention
-from tensorrt_llm._torch.attention.backends.fmha.flashinfer_trtllm_gen import (
-    FlashInferTrtllmGenFmha,
-)
+from tensorrt_llm._torch.attention.backends.fmha import FlashInferTrtllmGenFmha, TrtllmGenFmha
+from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import apply_layerwise_kv_cache_quant_config
 from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
@@ -24,7 +24,7 @@ from tensorrt_llm._torch.pyexecutor.model_loader import (
     validate_and_set_kv_cache_quant,
 )
 from tensorrt_llm.bindings import DataType
-from tensorrt_llm.llmapi.llm_args import KvCacheConfig
+from tensorrt_llm.llmapi.llm_args import KvCacheConfig, NGramDecodingConfig
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.utils.fp4_utils import nvfp4_scaling_vector_size
 
@@ -50,17 +50,37 @@ def test_explicit_dtype_overrides_recipe():
     assert config.quant_config.kv_cache_quant_algo is None
 
 
-def _recipe_args(**cache_options) -> SimpleNamespace:
+def _recipe_args(*, speculative_config=None, **cache_options) -> SimpleNamespace:
     return SimpleNamespace(
         kv_cache_config=KvCacheConfig(dtype="auto", use_kv_cache_manager_v2=True, **cache_options),
         max_beam_width=1,
-        speculative_config=None,
+        speculative_config=speculative_config,
         sleep_config=None,
         kv_connector_config=None,
         kv_cache_compression_config=None,
         cache_transceiver_config=None,
         enable_locality_domains=False,
     )
+
+
+@pytest.mark.parametrize(
+    "options, sm, error",
+    [
+        ({"tokens_per_block": 16}, 100, "32 or 64 tokens"),
+        ({"host_cache_size": 8 << 20}, 100, "offload"),
+        ({"speculative_config": NGramDecodingConfig(max_draft_len=1)}, 100, "speculation"),
+        ({}, 90, "SM100 or SM103"),
+    ],
+)
+def test_recipe_rejects_unsupported_configuration(options, sm, error, monkeypatch):
+    config = ModelConfig(
+        pretrained_config=LlamaConfig(num_hidden_layers=1),
+        attn_backend="TRTLLM",
+        layerwise_kv_cache_quant_algos={"model.layers.0.self_attn": "NVFP4"},
+    )
+    monkeypatch.setattr("tensorrt_llm._torch.pyexecutor.model_loader.get_sm_version", lambda: sm)
+    with pytest.raises(UnsupportedError, match=error):
+        _resolve_layerwise_kv_cache(config, _recipe_args(**options))
 
 
 def test_recipe_rejects_active_sliding_window():
@@ -123,7 +143,8 @@ def test_layerwise_kv_data_and_scales(config_cls, kv_heads, sizes, monkeypatch):
         assert layer.quant_config.quant_algo == shared.quant_algo
         assert layer.quant_config.mamba_ssm_cache_dtype == torch.bfloat16
         assert nvfp4_scaling_vector_size(layer.qkv_proj.quant_config) == 16
-        layer.attn = SimpleNamespace(quant_mode=layer.quant_config.layer_quant_mode)
+        layer.attn = TrtllmAttention.__new__(TrtllmAttention)
+        layer.attn.quant_mode = layer.quant_config.layer_quant_mode
     assert shared.kv_cache_quant_algo is None
     config = ModelConfig(
         pretrained_config=config_cls(
@@ -147,6 +168,14 @@ def test_layerwise_kv_data_and_scales(config_cls, kv_heads, sizes, monkeypatch):
     with pytest.raises(ValueError, match="BF16 output and 32 tokens"):
         creator._build_layerwise_kv_cache_specs()
     creator._tokens_per_block = 32
+    attn = layers["model.layers.1.self_attn"].attn
+    assert isinstance(attn, TrtllmAttention)
+    fmha_manager = FmhaManager.__new__(FmhaManager)
+    fmha_manager.fmha_libs = [FlashInferTrtllmGenFmha.__new__(FlashInferTrtllmGenFmha)]
+    attn._fmha_manager = fmha_manager
+    with pytest.raises(ValueError, match="Layer 1 needs trtllm_gen"):
+        creator._build_layerwise_kv_cache_specs()
+    fmha_manager.fmha_libs.append(TrtllmGenFmha.__new__(TrtllmGenFmha))
     specs = creator._build_layerwise_kv_cache_specs()
     assert specs is not None
     assert [s.dtype for s in specs] == [DataType.FP8, DataType.NVFP4, DataType.BF16]
