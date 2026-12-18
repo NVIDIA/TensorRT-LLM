@@ -77,6 +77,8 @@ from tensorrt_llm._torch.speculative.interface import (
     _FORCE_ACCEPT_RNG_POOL_SIZE,
     _FORCE_ACCEPT_RNG_SLOT_STRIDE,
     _RNG_SLOT_SPAN,
+    _force_accept_params,
+    _real_draft_rows,
     should_use_separate_draft_kv_cache,
 )
 from tensorrt_llm.logger import logger
@@ -845,14 +847,14 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             num_accepted_tokens, num_contexts, runtime_draft_len, spec_metadata=spec_metadata
         )
 
-    def _vbk_force_args(self, runtime_draft_len: int, device):
-        """The one-launch bookkeeping's forced-acceptance arguments, drawn as `_apply_force_accepted_tokens` draws."""
-        int_part = int(self.force_num_accepted_tokens)
-        frac_part = self.force_num_accepted_tokens - int_part
-        max_total = runtime_draft_len + 1
-        base_total = min(int_part + 1, max_total)
-        if frac_part > 0.0 and base_total < max_total:
-            self._ensure_force_accept_rng_state(device)
+    def _vbk_force_args(self, runtime_draft_len: int, spec_metadata, device):
+        """The one-launch bookkeeping's forced-acceptance arguments, drawn as `_apply_force_accepted_tokens` draws, or
+        None where that method leaves the counts unchanged."""
+        params = _force_accept_params(self, runtime_draft_len, spec_metadata, device)
+        if params is None:
+            return None
+        base_total, max_total, frac_part = params
+        if frac_part > 0.0:
             return (
                 _vbk.FORCE_FRAC,
                 self._force_accept_rng_pool,
@@ -880,6 +882,7 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
         kv_lens = getattr(attn_metadata, "kv_lens_cuda", None)
         buf = self._n3a_kv_buf
         n = batch_size - num_contexts
+        real = _real_draft_rows(force[2], n) if force is not None else None
         if (
             self._vbk_ready
             and kv_lens is not None
@@ -889,16 +892,16 @@ class M3DSparkWorker(S4WorkerMixin, DSparkWorker):
             and num_contexts == 0
             and n > 0
             and torch.cuda.is_current_stream_capturing()
-            and _vbk.supports(num_accepted_tokens, kv_lens, buf, 0, n)
+            and _vbk.supports(num_accepted_tokens, kv_lens, buf, 0, n, real_rows=real)
             and self._aligned16(num_accepted_tokens, kv_lens, buf)
         ):
             fargs = (
-                self._vbk_force_args(force[1], num_accepted_tokens.device)
+                self._vbk_force_args(force[1], force[2], num_accepted_tokens.device)
                 if force is not None
                 else None
             )
             self._kv_rewind_amount = _vbk.verify_bookkeep(
-                num_accepted_tokens, kv_lens, buf, 0, n, force=fargs
+                num_accepted_tokens, kv_lens, buf, 0, n, force=fargs, real_rows=real
             )
             self._kv_rewind_nc = 0
             self._kv_rewind_bs = batch_size
