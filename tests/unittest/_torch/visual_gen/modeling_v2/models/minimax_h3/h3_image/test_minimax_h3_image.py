@@ -9,6 +9,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig, DiffusionPipelineConfig
+from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.components.attention_adapters import (
+    H3AttentionRuntime,
+    H3CudnnCache,
+)
 from tensorrt_llm._torch.visual_gen.modeling_v2.models.minimax_h3.h3_image import (
     MiniMaxH3ImagePipeline,
 )
@@ -29,7 +33,7 @@ from tensorrt_llm._torch.visual_gen.quantization.transformer_quant_dispatcher im
 )
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization.mode import QuantAlgo
-from tensorrt_llm.visual_gen.args import AttentionConfig
+from tensorrt_llm.visual_gen.args import AttentionConfig, LinearQuantConfig
 from tensorrt_llm.visual_gen.params import VisualGenParams
 
 
@@ -399,9 +403,11 @@ def test_image_pipeline_selects_converted_config(tmp_path, monkeypatch, converte
     pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
     torch.nn.Module.__init__(pipeline)
     pipeline.pipeline_config = config
+    pipeline.attention_runtime = H3AttentionRuntime()
     constructor = Mock(return_value=torch.nn.Identity())
     monkeypatch.setattr(impl, "MiniMaxH3ImageTransformer2DModel", constructor)
     pipeline._init_transformer()
+    assert constructor.call_args.kwargs["attention_runtime"] is pipeline.attention_runtime
     actual = constructor.call_args.args[0].pretrained_config
     assert actual.hidden_size == 123
     assert actual._class_name == cfg["_class_name"]
@@ -446,6 +452,7 @@ def test_image_pipeline_attention_architecture_gate(monkeypatch, backend, capabi
 
     pipeline = MiniMaxH3ImagePipeline.__new__(MiniMaxH3ImagePipeline)
     torch.nn.Module.__init__(pipeline)
+    pipeline.attention_runtime = H3AttentionRuntime()
     pipeline.pipeline_config = DiffusionPipelineConfig(
         attention=AttentionConfig(backend=backend),
         model_configs={
@@ -466,6 +473,62 @@ def test_image_pipeline_attention_architecture_gate(monkeypatch, backend, capabi
             pipeline._init_transformer()
         constructor.assert_not_called()
     assert query.call_count == (1 if backend == "TRTLLM" else 0)
+
+
+@pytest.mark.cpu_only
+def test_image_pipeline_shares_attention_runtime_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quant = LinearQuantConfig(quant_algo=QuantAlgo.FP8, ignore_steps=[0])
+    model = _image_config(_class_name="MiniMaxH3ImageTransformer2DModel", num_layers=2)
+    model = model.model_copy(
+        update={
+            "attention": AttentionConfig(backend="CUDNN"),
+            "quant_config": quant,
+            "dynamic_weight_quant": True,
+            "skip_create_weights_in_init": True,
+        }
+    )
+    pipeline = MiniMaxH3ImagePipeline(
+        DiffusionPipelineConfig(
+            model_configs={"transformer": model},
+            attention=model.attention,
+            quant_config=quant,
+            dynamic_weight_quant=True,
+            device="cpu",
+            skip_create_weights_in_init=True,
+        )
+    )
+    runtime = pipeline.attention_runtime
+    variants = [variant for _, variant in pipeline.transformer_quant_models()]
+    assert len(variants) == 2
+    for variant in variants:
+        assert variant.attention_runtime is runtime
+        blocks = [*variant.token_refiner.refiner_blocks, *variant.transformer_blocks]
+        assert all(block.attn.attn.runtime is runtime for block in blocks)
+    cache = runtime.find_resource(H3CudnnCache)
+    assert cache is not None
+    cache.graphs[("test",)] = object()
+    events: list[str] = []
+    cleanup = runtime.cleanup
+
+    def release() -> None:
+        events.append("attention")
+        cleanup()
+
+    runtime.cleanup = release
+    pipeline._profiler = SimpleNamespace(close_window=lambda: events.append("profiler"))
+    pipeline.offloader = SimpleNamespace(cleanup=lambda: events.append("offloader"))
+    pipeline._cuda_graph_runners = {
+        "transformer": SimpleNamespace(
+            _get_pool=lambda: None, clear=lambda: events.append("graphs")
+        )
+    }
+    pipeline._device = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: events.append("synchronize"))
+    pipeline.cleanup()
+    assert events == ["profiler", "offloader", "graphs", "synchronize", "attention"]
+    assert not cache.graphs
 
 
 @pytest.mark.cpu_only

@@ -11,6 +11,7 @@ from tensorrt_llm._torch.visual_gen.config import DiffusionModelConfig
 from tensorrt_llm._torch.visual_gen.models.modeling import BaseDiffusionModel
 from tensorrt_llm.quantization.mode import QuantAlgo
 
+from ..components.attention_adapters import H3AttentionRuntime
 from ..components.linear import Linear
 from ..components.transformer import (
     MiniMaxH3AdaLayerNormOut,
@@ -31,10 +32,18 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
     image readouts are stored in the converted transformer checkpoint itself.
     """
 
-    def __init__(self, model_config: DiffusionModelConfig) -> None:
+    def __init__(
+        self,
+        model_config: DiffusionModelConfig,
+        *,
+        attention_runtime: H3AttentionRuntime | None = None,
+    ) -> None:
         # The AV constructor allocates extra projections which are absent from
         # the image checkpoint. Only the common H3 blocks are constructed here.
         BaseDiffusionModel.__init__(self, model_config)
+        self.attention_runtime = (
+            attention_runtime if attention_runtime is not None else H3AttentionRuntime()
+        )
         cfg = self.config = model_config.pretrained_config
         if cfg.num_pdd_heads != NUM_PDD_STEPS or tuple(cfg.patch_size) != (1, 2, 2):
             raise ValueError("Expected the six-head MiniMax-H3 image checkpoint with 1x2x2 patches")
@@ -75,6 +84,7 @@ class MiniMaxH3ImageTransformer2DModel(MiniMaxH3Transformer3DModel):
             model_config=model_config,
             # Keep the unfused BF16 arithmetic used by the image parity baseline.
             fuse_bf16_gate_up_swiglu=False,
+            attention_runtime=self.attention_runtime,
         )
         self.token_refiner = MiniMaxH3TokenRefiner(
             num_layers=cfg.num_refiner_layers, final_norm_eps=cfg.final_norm_eps, **shared

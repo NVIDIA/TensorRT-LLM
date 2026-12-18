@@ -14,10 +14,12 @@ from PIL import Image
 from transformers import Qwen2Tokenizer
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
+from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import BasePipeline, ExtraParamSchema
 from tensorrt_llm._torch.visual_gen.utils import classify_worker_error
 
+from ..components.attention_adapters import H3AttentionRuntime
 from ..packing import (
     MINIMAX_H3_CANVAS_MULTIPLE,
     MINIMAX_H3_PIXEL_MEAN,
@@ -33,6 +35,17 @@ from .transformer import MiniMaxH3ImageTransformer2DModel
 
 
 class MiniMaxH3ImagePipeline(BasePipeline):
+    def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
+        self.attention_runtime = H3AttentionRuntime()
+        super().__init__(pipeline_config)
+
+    def cleanup(self) -> None:
+        """Drain GPU work before releasing shared attention resources."""
+        super().cleanup()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        self.attention_runtime.cleanup()
+
     @property
     def default_generation_params(self) -> dict[str, Any]:
         return dict(
@@ -87,7 +100,9 @@ class MiniMaxH3ImagePipeline(BasePipeline):
             if cfg._class_name != "MiniMaxH3ImageTransformer2DModel":
                 raise ValueError(f"Unsupported converted transformer config: {path}")
             model = model.model_copy(update={"pretrained_config": cfg})
-        self.transformer = MiniMaxH3ImageTransformer2DModel(model)
+        self.transformer = MiniMaxH3ImageTransformer2DModel(
+            model, attention_runtime=self.attention_runtime
+        )
 
     def load_transformer_weights(self, checkpoint_dir: str) -> dict[str, torch.Tensor]:
         return WeightLoader(components="transformer_diffusers").load_weights(
