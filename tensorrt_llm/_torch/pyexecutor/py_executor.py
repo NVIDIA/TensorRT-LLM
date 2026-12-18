@@ -4564,7 +4564,7 @@ class PyExecutor:
                                "get_primary_block_counts", None)
         if callable(block_counts):
             _, max_num_blocks = block_counts(kv_cache_manager)
-            tokens_per_block = kv_cache_manager.tokens_per_block
+            tokens_per_block = kv_cache_manager.capacity_tokens_per_block
         else:
             kv_stats = kv_cache_manager.get_kv_cache_stats()
             max_num_blocks = getattr(kv_stats, "max_num_blocks", 0)
