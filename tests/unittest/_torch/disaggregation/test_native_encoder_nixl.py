@@ -36,14 +36,13 @@ from tensorrt_llm._torch.disaggregation.encoder_output import (
     EncoderTransferRejected,
     EncoderUnavailableError,
 )
+from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
 
 pytestmark = pytest.mark.cpu_only
 
 
 def _consume_worker_exports(pipe):
-    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
-
     handles = pipe.recv()
     tensors = [SharedTensorContainer.from_dict(h).get_local_view() for h in handles]
     pipe.send((os.getpid(), [tensor.tolist() for tensor in tensors]))
@@ -85,10 +84,16 @@ def test_nixl_handoff_rejects_malformed_hashes_before_import(pair, monkeypatch, 
     _check_malformed_handoff_hashes(producer, consumer, hashes, monkeypatch)
 
 
-def test_nixl_roundtrip_retains_tensors_metadata_and_mrope(pair):
+@pytest.mark.parametrize("portable", [False, True])
+def test_nixl_roundtrip_retains_tensors_metadata_and_mrope(pair, portable):
     producer, consumer = pair
     llm, seen = model()
     output, expected = native_result()
+    if portable:
+        params = output.disaggregated_params
+        for name in ("mrope_position_ids_handle", "mrope_position_deltas_handle"):
+            tensor = SharedTensorContainer.from_dict(getattr(params, name)).get_local_view()
+            setattr(params, name, SharedTensorContainer.from_tensor_bytes(tensor).dump_to_dict())
     ref = producer.publish(output, request(), llm)
     state = json.loads(ref.opaque_state)
     assert state["format"] == transport.BACKEND
@@ -98,6 +103,7 @@ def test_nixl_roundtrip_retains_tensors_metadata_and_mrope(pair):
     _, params = consumer.prepare(ref, request(), llm, None)
     assert params.request_type == "context_and_generation"
     assert seen["metadata"] == {"image_grid_thw": [1, 2, 2]}
+    assert len(seen["tensors"]) == len(expected)
     assert all(torch.equal(a, b) for a, b in zip(seen["tensors"], expected))
     assert _writes(producer) == 1
     assert producer._used == consumer._used == 0

@@ -18,7 +18,7 @@ from tensorrt_llm.contracts.engine.v1.wire_codec import DTYPE_INFO
 from tensorrt_llm.logger import logger
 
 # SharedTensorContainer.dump_to_dict() uses the fixed rebuild registry keys.
-_CUDA, _CPU, _LOCAL = 1, 2, 3
+_CUDA, _CPU, _LOCAL, _BYTES = 1, 2, 3, 4
 _MAX_IPC_HANDLE_BYTES = 4096
 # PyTorch CudaIPCTypes.h defines the number of int64 counters per mapping.
 _CUDA_IPC_REF_COUNTER_FILE_SIZE = 10000
@@ -56,6 +56,7 @@ _CPU_FIELDS = frozenset(
     }
 )
 _LOCAL_FIELDS = frozenset({"method_key", "local_token", "producer_pid"})
+_BYTES_FIELDS = frozenset({"method_key", "tensor_size", "dtype", "data"})
 _NIXL_FIELDS = frozenset(
     {
         "transport",
@@ -73,7 +74,7 @@ _BLOB_FIELDS = frozenset({"transport", "dtype", "shape", "strides", "byte_size",
 
 
 class VerifiedTensorHandle(dict):
-    """Dictionary-compatible descriptor restored from a typed wire handle."""
+    """A locally exported descriptor or one restored from a typed wire handle."""
 
     __slots__ = ()
 
@@ -483,6 +484,25 @@ def decode_external_tensor_handle(
     return result
 
 
+def share_tensor_bytes(value: object) -> VerifiedTensorHandle | None:
+    """Give a portable tensor one PyTorch shared-memory export for the local wire hop."""
+    if not isinstance(value, dict) or _uint(value.get("method_key", 0), "method_key") != _BYTES:
+        return None
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    _check_fields(value, _BYTES_FIELDS, "expires_at_unix_ms")
+    _dimensions(value["tensor_size"], "tensor_size")
+    try:
+        tensor = SharedTensorContainer.from_dict(value).get_local_view()
+        shared = SharedTensorContainer.from_tensor(tensor).dump_to_dict()
+    except RuntimeError as exc:
+        raise ValueError(f"Cannot share portable tensor: {exc}") from exc
+    for key in ("expires_at_unix_ms", "metadata"):
+        if key in value:
+            shared[key] = value[key]
+    return VerifiedTensorHandle(shared, host_id=socket.gethostname())
+
+
 def is_external_tensor_handle(value: object) -> bool:
     return isinstance(value, pb.common_pb2.ExternalTensorHandle) or (
         isinstance(value, Mapping)
@@ -490,6 +510,11 @@ def is_external_tensor_handle(value: object) -> bool:
             (
                 "method_key" in value
                 and ("storage_handle" in value or "local_token" in value or "producer_pid" in value)
+            )
+            or (
+                type(value.get("method_key")) is int
+                and value["method_key"] == _BYTES
+                and _BYTES_FIELDS.issubset(value)
             )
             or (value.get("transport") == "nixl" and _NIXL_FIELDS.issubset(value))
             or (value.get("transport") == "shm_or_blob" and _BLOB_FIELDS.issubset(value))
@@ -581,6 +606,8 @@ def _validate_native_release_descriptor(value: object) -> VerifiedTensorHandle |
     else:
         host_id = socket.gethostname()
 
+    if method == _BYTES:
+        return None
     if method == _CUDA:
         _check_fields(value, _CUDA_FIELDS, "expires_at_unix_ms", "host_id", "device_uuid")
         storage_handle = _from_base64(value["storage_handle"], "storage_handle")

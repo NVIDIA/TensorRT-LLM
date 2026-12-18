@@ -395,6 +395,40 @@ def test_cancellation_beats_late_transfer_readiness(executor: PyExecutor) -> Non
     _assert_released_once(executor, request)
 
 
+def test_cancelled_completed_receive_cannot_enter_a_mixed_batch(executor: PyExecutor) -> None:
+    """A cancelled GEN has no decode position when its prompt fills the rotary table."""
+    cancelled = make_llm_request(1, RequestType.REQUEST_TYPE_GENERATION_ONLY, max_tokens=1)
+    cancelled.py_multimodal_data = {
+        "mrope_config": {"mrope_position_deltas": torch.tensor([[16 - cancelled.prompt_len]])}
+    }
+    cancelled.state = LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS
+    executor.disagg._started_gen_receives[cancelled.py_request_id] = cancelled
+    healthy = _request(2)
+    healthy.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor.active_requests = [cancelled, healthy]
+    executor.kv_cache_transceiver = executor.disagg._transceiver = object.__new__(
+        BindKvCacheTransceiver
+    )
+    executor.kv_cache_manager = None
+    executor.inflight_req_ids = set()
+    executor.scheduler = Mock()
+    executor.scheduler.schedule_request.side_effect = _ReachedScheduler
+    _abort(executor, cancelled)
+    executor._cancel_waiting_disagg_requests([])
+
+    # The C++ poll signals a completed receive by changing the request state.
+    cancelled.state = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+    executor._finish_gen_requests_ended_by_first_token()
+    with pytest.raises(_ReachedScheduler):
+        executor._schedule()
+    executor.scheduler.schedule_request.assert_called_once_with([healthy], set())
+
+    # An idle executor must also retire the request without another forward.
+    executor._cancel_waiting_disagg_requests([])
+    _assert_released_once(executor, cancelled)
+    assert not executor.disagg._started_gen_receives
+
+
 def test_existing_transfer_error_is_not_rewritten_as_cancellation(executor: PyExecutor) -> None:
     """Cancellation unblocks error cleanup without replacing its outcome."""
     request = _request(1)

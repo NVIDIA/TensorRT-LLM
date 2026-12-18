@@ -270,6 +270,16 @@ def use_mrope(model: nn.Module) -> bool:
     return use_mrope
 
 
+def mrope_decode_capacity(
+    table_size: int, decode_start: int, lookahead: int, overlap_drafts: int
+) -> int:
+    """Count output tokens that fit after prefill supplies the first token."""
+    # The last sampled token needs no forward. Only a third token can require
+    # the next overlapping draft, so reserve it only after one verification fits.
+    fitting = table_size + 1 - decode_start - lookahead
+    return max(2, fitting - overlap_drafts) if fitting > 2 else fitting
+
+
 def validate_mrope_positions(
     request: LlmRequest,
     mrope_config: Mapping[str, torch.Tensor],
@@ -277,15 +287,15 @@ def validate_mrope_positions(
     decode_lookahead: int,
     *,
     can_finish_disagg_on_first_token: bool,
+    overlap_drafts: int = 0,
 ) -> None:
     """Check all prompt axes and stop decoding at the end of the rotary table."""
     # Helix decode uses global prompt positions even when this rank owns only a slice.
     prompt_length = request.total_input_len_cp
     positions = mrope_config.get("mrope_position_ids")
     delta = mrope_config.get("mrope_position_deltas")
-    # LLM API P/D generation and E/PD prefill workers get these on the device. Skip the check
-    # there: a host read on the executor thread would wait for the in-flight forward. gRPC
-    # prepared decode restores host tensors, so its decode is capped here.
+    # Check host tensors from prepared decode and portable handoffs. Reading a device
+    # tensor on the executor thread would wait for the in-flight forward.
     if any(value is not None and value.device.type != "cpu" for value in (positions, delta)):
         return
     if positions is None or positions.numel() == 0:
@@ -303,9 +313,7 @@ def validate_mrope_positions(
     )
     if request.max_new_tokens > 1 or needs_disagg_decode_check:
         decode_start = prompt_length + (int(delta.item()) if delta is not None else 0)
-        # Prefill produces the first token, and the final sampled token is never forwarded.
-        # Decode forwards decode_start + max_new_tokens - 2 at most, plus the lookahead tokens.
-        fitting = table_size + 1 - decode_start - decode_lookahead
+        fitting = mrope_decode_capacity(table_size, decode_start, decode_lookahead, overlap_drafts)
         if request.is_generation_only_request and decode_start <= table_size:
             # The first token came from the context worker: end there when no decode step fits.
             fitting = max(fitting, 1)

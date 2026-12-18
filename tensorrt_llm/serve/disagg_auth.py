@@ -38,6 +38,7 @@ from tensorrt_llm.serve.openai_protocol import (
     UCompletionRequest,
     decode_opaque_state,
 )
+from tensorrt_llm.serve.openai_protocol.common import _MULTIMODAL_HANDOFF_FIELDS
 
 INTERNAL_DISAGG_AUTH_HEADER = "x-trtllm-disagg-auth"
 SUBAGENT_AFFINITY_AUTH_HEADER = "x-trtllm-subagent-affinity-auth"
@@ -272,7 +273,7 @@ def redact_response_opaque_state(
 
 
 def get_internal_disagg_auth_fields() -> tuple[str, ...]:
-    return _INTERNAL_DISAGG_AUTH_FIELDS
+    return _INTERNAL_DISAGG_AUTH_FIELDS + _MULTIMODAL_HANDOFF_FIELDS
 
 
 def _handle_missing_auth_key(request: UCompletionRequest, *, require_key: bool) -> None:
@@ -299,13 +300,25 @@ def _canonical_ctx_info_endpoint(endpoint: object) -> object:
 
 def _auth_payload(request: UCompletionRequest) -> bytes:
     disaggregated_params = request.disaggregated_params
+    assert disaggregated_params is not None
     payload = {
         field_name: _canonical_ctx_info_endpoint(value)
         if field_name == "ctx_info_endpoint"
         else value
-        for field_name in get_internal_disagg_auth_fields()
+        for field_name in _INTERNAL_DISAGG_AUTH_FIELDS
         for value in [getattr(disaggregated_params, field_name)]
     }
+    # The multimodal handoff is signed only when present, so other requests
+    # keep the signature that older routers and workers compute.
+    if disaggregated_params.multimodal_input is not None:
+        payload.update(disaggregated_params.model_dump(mode="json", include={"multimodal_input"}))
+    for name in ("mrope_position_ids_handle", "mrope_position_deltas_handle"):
+        handle = getattr(disaggregated_params, name)
+        if handle is not None:
+            payload[name] = handle.model_dump(exclude={"data"})
+            payload[name]["data_sha256"] = hashlib.sha256(
+                handle.data.encode("utf-8", "surrogatepass")
+            ).hexdigest()
     return json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 

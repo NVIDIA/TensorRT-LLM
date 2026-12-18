@@ -50,13 +50,14 @@ def create_kv_cache_manager(mapping,
                             max_tokens=256,
                             max_seq_len=256,
                             max_batch_size=1,
-                            attention_type=AttentionTypeCpp.DEFAULT):
+                            attention_type=AttentionTypeCpp.DEFAULT,
+                            enable_block_reuse=False):
     # MLA blocks hold one latent plane, as the production allocator lays them
     # out; other attention types hold a K and a V plane.
     cache_type = (CacheTypeCpp.SELFKONLY if attention_type
                   == AttentionTypeCpp.MLA else CacheTypeCpp.SELF)
-    kv_cache_config = trtllm.KvCacheConfig(max_tokens=max_tokens,
-                                           enable_block_reuse=False)
+    kv_cache_config = trtllm.KvCacheConfig(
+        max_tokens=max_tokens, enable_block_reuse=enable_block_reuse)
     return KVCacheManager(kv_cache_config,
                           cache_type,
                           num_layers=1,
@@ -494,6 +495,137 @@ def test_cpp_nixl_sync_transfer_stress():
             f"code {process.exitcode}")
     finally:
         process.close()
+
+
+@pytest.mark.timeout(120)
+def test_reuse_tree_transfer_honors_cache_salt():
+    """A reuse-tree transfer on the C++ transceiver matches the cache salt.
+
+    KV cache manager V1 with block and partial reuse on the source: the
+    sender finds the blocks in the reuse tree, where the cache salt is part
+    of the key. A generation request that names a context request gets that
+    request's blocks, whatever its own salt is. One that names no request
+    gets stored blocks only with their salt.
+    """
+    mapping = Mapping(world_size=1, rank=0)
+    dist = Distributed.get(mapping)
+    kv_cache_manager_ctx = create_kv_cache_manager(mapping,
+                                                   DataType.HALF,
+                                                   max_batch_size=2,
+                                                   enable_block_reuse=True)
+    assert kv_cache_manager_ctx.enable_partial_reuse
+    # Reuse is off on the generation worker, as for media without an identity.
+    kv_cache_manager_gen = create_kv_cache_manager(mapping,
+                                                   DataType.HALF,
+                                                   max_batch_size=4)
+    config = CacheTransceiverConfig(backend="DEFAULT",
+                                    transceiver_runtime="CPP",
+                                    max_tokens_in_buffer=512)
+    transceiver_ctx = create_kv_cache_transceiver(mapping, dist,
+                                                  kv_cache_manager_ctx,
+                                                  AttentionTypeCpp.DEFAULT,
+                                                  config)
+    transceiver_gen = create_kv_cache_transceiver(mapping, dist,
+                                                  kv_cache_manager_gen,
+                                                  AttentionTypeCpp.DEFAULT,
+                                                  config)
+    sampling_config = tensorrt_llm.bindings.SamplingConfig(
+        SamplingParams()._get_sampling_config())
+    received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE
+
+    def add_request(manager,
+                    request_id,
+                    request_type,
+                    cache_salt,
+                    context_phase_params=None):
+        request = LlmRequest(
+            request_id=request_id,
+            max_new_tokens=1,
+            # Every request has the same tokens: two full blocks and a
+            # partial one.
+            input_tokens=list(range(20)),
+            sampling_config=sampling_config,
+            is_streaming=False,
+            llm_request_type=request_type,
+            context_phase_params=context_phase_params,
+            cache_salt=cache_salt)
+        manager.impl.add_sequence_batch(
+            [(request.py_request_id, request.prompt_len, 1)], [request])
+        return request
+
+    def blocks(manager, request):
+        return manager.get_unique_primary_pool()[manager.get_cache_indices(
+            request)]
+
+    try:
+        fill_kv_cache_buffer(kv_cache_manager_ctx)
+        ctx_requests = []
+        for request_id, salt in enumerate(("private-0", "caller-1")):
+            ctx_request = add_request(
+                kv_cache_manager_ctx, request_id,
+                LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, salt)
+            # As after prefill: with the first generated token appended, the
+            # executor stores and pins the whole prompt before it sends.
+            ctx_request.context_current_position = ctx_request.prompt_len
+            ctx_request.add_new_token(0, 0)
+            kv_cache_manager_ctx.store_blocks_for_reuse(ctx_request, True)
+            transceiver_ctx.respond_and_send_async(ctx_request)
+            ctx_requests.append(ctx_request)
+
+        # Request 0: each worker gave the request its own private salt.
+        # Request 1: the caller sent one salt to both workers.
+        gen_requests = [
+            add_request(kv_cache_manager_gen, ctx_request.py_request_id,
+                        LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, salt,
+                        ctx_request.context_phase_params)
+            for ctx_request, salt in zip(ctx_requests, ("private-gen",
+                                                        "caller-1"))
+        ]
+        for gen_request in gen_requests:
+            transceiver_gen.request_and_receive_async(gen_request)
+
+        completed_ctx_ids = set()
+
+        def poll_transfers():
+            completed, failed = transceiver_ctx.check_context_transfer_status(1)
+            assert failed == [], f"context transfers failed: {failed}"
+            completed_ctx_ids.update(completed)
+            transceiver_gen.check_gen_transfer_status(1)
+
+        wait_for_transfer_completion(
+            poll_transfers,
+            lambda: len(completed_ctx_ids) == len(ctx_requests) and all(
+                gen_request.state == received for gen_request in gen_requests))
+
+        # Same tokens under two salts: each transfer delivers the blocks of
+        # the context request it names.
+        for ctx_request, gen_request, other in zip(ctx_requests, gen_requests,
+                                                   reversed(ctx_requests)):
+            got = blocks(kv_cache_manager_gen, gen_request)
+            assert torch.equal(got, blocks(kv_cache_manager_ctx, ctx_request))
+            assert not torch.equal(got, blocks(kv_cache_manager_ctx, other))
+
+        # Without a context request the sender reads the reuse tree by the
+        # requested key: only the salt of the stored blocks finds them.
+        state = transceiver_ctx.get_data_transceiver_state()
+        for request_id, (salt, found) in enumerate(
+            (("private-0", True), (None, False)), start=len(ctx_requests)):
+            gen_request = add_request(
+                kv_cache_manager_gen, request_id,
+                LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, salt,
+                trtllm.ContextPhaseParams([], request_id, state, None, None,
+                                          None))
+            transceiver_gen.request_and_receive_async(gen_request)
+            wait_for_transfer_completion(
+                lambda: transceiver_gen.check_gen_transfer_status(1),
+                lambda: gen_request.state in
+                (received, LlmRequestState.DISAGG_TRANS_ERROR))
+            assert (gen_request.state == received) == found, salt
+            assert torch.equal(blocks(kv_cache_manager_gen, gen_request),
+                               blocks(kv_cache_manager_ctx,
+                                      ctx_requests[0])) == found, salt
+    finally:
+        shutdown_transceivers(transceiver_gen, transceiver_ctx)
 
 
 @pytest.mark.timeout(120)

@@ -16,7 +16,7 @@ import pytest
 import torch
 from PIL import Image
 
-from tensorrt_llm._torch.pyexecutor.llm_request import release_undelivered_response
+from tensorrt_llm._torch.pyexecutor.llm_request import PyResult, release_undelivered_response
 from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
 from tensorrt_llm.contracts.engine.v1 import bindings as pb
 from tensorrt_llm.disaggregated_params import DisaggregatedParams
@@ -25,6 +25,7 @@ from tensorrt_llm.executor.utils import ErrorResponse
 from tensorrt_llm.executor.zmq_wire import (
     ChannelTag,
     StrictProtoWireError,
+    ZmqContextPhaseParams,
     decode_step_frame,
     encode_generation_requests,
     encode_step_responses,
@@ -57,6 +58,7 @@ from tensorrt_llm.inputs.multimodal import (
     MultimodalParams,
     MultimodalRuntimeData,
 )
+from tensorrt_llm.llmapi.engine_client.result import GenerationResult
 from tensorrt_llm.llmapi.engine_client.zmq_wire import proxy_decode_raw_frame, proxy_send_request
 from tensorrt_llm.sampling_params import SamplingParams
 
@@ -351,6 +353,83 @@ def _publishing_worker(queue: _Queue, clients: set[int]) -> SimpleNamespace:
         _has_background_error=lambda: False,
         _pop_result=lambda _: None,
         _wire_external_tensor_result_clients=clients,
+    )
+
+
+def test_strict_mrope_result_and_decode_request_keep_image_identity() -> None:
+    ids = torch.arange(6).expand(3, 1, 6)
+    delta = torch.tensor([[-1]], dtype=torch.int32)
+    py_result = PyResult(prompt_len=6, max_new_tokens=1)
+    py_result.set_mrope_position(ids, delta)
+    identity = MultimodalInput.from_components(
+        [[-1, 2, 3, 4, 5, 6, 7, 8]], [1], [2], ["image-id"], [0, 2], [1, 3], [1, 1]
+    )
+    dp = DisaggregatedParams(request_type="context_only", disagg_request_id=89)
+    request = _request(MultimodalParams(multimodal_input=identity), dp)
+    pending = GenerationResult(request, disaggregated_params=dp)
+    ctx, wire = _round_trip(request)
+    assert wire.accepts_external_tensor_results and ctx._accepts_external_tensor_results
+    assert ctx.multimodal_params.multimodal_input == identity
+
+    queue = _Queue()
+    worker = _publishing_worker(queue, {ctx.id})
+    result = ZmqStepResult(
+        is_final=True,
+        is_request_done=True,
+        output_token_ids=[[42]],
+        finish_reasons=[0],
+        context_phase_params=ZmqContextPhaseParams(
+            first_gen_tokens=[42], req_id=89, opaque_state=b"x"
+        ),
+        mrope_position_ids_handle=py_result.mrope_position_ids_handle,
+        mrope_position_deltas_handle=py_result.mrope_position_deltas_handle,
+    )
+    assert worker_publish_responses(worker, [ZmqStepResponse(89, 89, result=result)], mode="strict")
+    (response,) = proxy_decode_raw_frame(queue.sent[0], queue.hmac_key)
+    assert isinstance(response, ZmqStepResponse)
+    pending._handle_response(response)
+    assert response.result.mrope_position_ids_handle is None
+    assert response.result.mrope_position_deltas_handle is None
+    handoff = pending.disaggregated_params
+    assert handoff.multimodal_input == identity
+    assert handoff.mrope_position_ids_handle == py_result.mrope_position_ids_handle
+    assert handoff.mrope_position_deltas_handle == py_result.mrope_position_deltas_handle
+    config = {
+        "mrope_position_ids": handoff.mrope_position_ids_handle,
+        "mrope_position_deltas": handoff.mrope_position_deltas_handle,
+    }
+    mm = MultimodalParams(
+        multimodal_input=handoff.multimodal_input, multimodal_data={"mrope_config": config}
+    )
+    gen = DisaggregatedParams(
+        request_type="generation_only",
+        disagg_request_id=89,
+        first_gen_tokens=[42],
+        opaque_state=b"x",
+    )
+    decoded, wire = _round_trip(_request(mm, gen))
+    assert len(wire.mm.items) == 1 and not wire.mm.multimodal_hashes
+    assert len(wire.mm.model_inputs) == 2
+    assert all(m.external_tensor.shm_or_blob.HasField("torch_shm") for m in wire.mm.model_inputs)
+    assert decoded.multimodal_params.multimodal_input == identity
+    decoded.multimodal_params.to_tensor("multimodal_data")
+    actual = decoded.multimodal_params.multimodal_data["mrope_config"]
+    torch.testing.assert_close(actual["mrope_position_ids"], ids)
+    torch.testing.assert_close(actual["mrope_position_deltas"], delta)
+
+
+def test_mrope_request_releases_temporary_export_on_encode_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    released = _record_releases(monkeypatch)
+    ids = SharedTensorContainer.from_tensor_bytes(torch.arange(6)).dump_to_dict()
+    cfg = {"mrope_position_ids": ids, "mrope_position_deltas": {**ids, "data": "!"}}
+    mm = MultimodalParams(multimodal_data={"mrope_config": cfg})
+    with pytest.raises(StrictProtoWireError):
+        proxy_send_request(_Queue(), _request(mm), mode="strict")
+    assert len(released) == 1 and "storage_handle" in released[0]
+    torch.testing.assert_close(
+        SharedTensorContainer.from_dict(ids).get_local_view(), torch.arange(6)
     )
 
 

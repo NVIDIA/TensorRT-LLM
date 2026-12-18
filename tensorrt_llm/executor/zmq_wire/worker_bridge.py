@@ -67,6 +67,7 @@ from .tensor_handles import (
     is_external_tensor_handle,
     iter_verified_tensor_handles,
     release_external_tensor_handle,
+    share_tensor_bytes,
 )
 from .transport import (
     ChannelTag,
@@ -1563,7 +1564,7 @@ def _decode_and_reconstruct_or_error(
 
 
 def _unsupported_response_reason(worker: object, response: object) -> Optional[str]:
-    """Return a descriptor validation error for a result that will be published.
+    """Prepare local exports and return any validation error before publishing.
 
     Responses that are never published as results are skipped: errors, responses of refused
     clients (dropped), and every response while the worker has a background error (replaced by
@@ -1586,8 +1587,17 @@ def _unsupported_response_reason(worker: object, response: object) -> Optional[s
         getattr(res, "mm_embedding_handles", None) is not None
         or getattr(res, "mrope_position_ids_handle", None) is not None
         or getattr(res, "mrope_position_deltas_handle", None) is not None
-    ) and cid not in getattr(worker, "_wire_external_tensor_result_clients", ()):
-        return "the frontend did not opt in to protocol v1.3 external tensor results"
+    ):
+        if cid not in getattr(worker, "_wire_external_tensor_result_clients", ()):
+            return "the frontend did not opt in to protocol v1.3 external tensor results"
+        # The result owns each export through retries, pickle fallback and release.
+        for field in ("mrope_position_ids_handle", "mrope_position_deltas_handle"):
+            try:
+                shared = share_tensor_bytes(getattr(res, field, None))
+            except (KeyError, TypeError, ValueError, RuntimeError, OSError) as exc:
+                return f"its {field} cannot use shared memory: {exc}"
+            if shared is not None:
+                setattr(res, field, shared)
     res_dict = getattr(res, "__dict__", None)
     is_ser_cpp = isinstance(res_dict, dict) and isinstance(res_dict.get("_result"), bytes)
     if is_ser_cpp:

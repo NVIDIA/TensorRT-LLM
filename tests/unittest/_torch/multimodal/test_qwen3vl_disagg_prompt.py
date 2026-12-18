@@ -3,7 +3,7 @@
 
 import json
 import pickle
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -26,6 +26,7 @@ from tensorrt_llm.inputs.multimodal import (
 )
 from tensorrt_llm.inputs.registry import (
     BaseMultimodalInputProcessor,
+    DefaultInputProcessor,
     create_input_processor_with_hash,
 )
 from tensorrt_llm.llmapi.llm import LLM, BaseLLM, PreprocessedInputs
@@ -247,7 +248,13 @@ def test_disagg_preprocess_keeps_processor_params_and_mrope(monkeypatch, deepsta
 def test_disagg_decode_rebuilds_only_mrope_params():
     llm = object.__new__(BaseLLM)
     llm._hf_model_config = SimpleNamespace(is_encoder_decoder=False)
-    mrope_ids, mrope_deltas = {"position_ids": "handle"}, {"position_deltas": "handle"}
+    llm.input_processor = DefaultInputProcessor(model_path=None, config=None, tokenizer=None)
+    from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+    mrope_ids = SharedTensorContainer.from_tensor_bytes(
+        torch.arange(2).expand(3, 1, 2)
+    ).dump_to_dict()
+    mrope_deltas = SharedTensorContainer.from_tensor_bytes(torch.tensor([[0]])).dump_to_dict()
     disagg = DisaggregatedParams(
         request_type="generation_only",
         mrope_position_ids_handle=mrope_ids,
@@ -1088,13 +1095,13 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
     assert len(queued) == 1
     assert scalar_ctx.mrope_position_ids_handle is None
     assert scalar_ctx.mrope_position_deltas_handle is None
-    # Request B's rejection must not release Request A's queued mRoPE handles, and
-    # Request A's submitted disaggregated_params carries the propagated mRoPE handles.
+    # Request B's rejection must not release Request A's queued mRoPE handles. The
+    # frontend attaches none to Request A's disaggregated_params: the worker exports
+    # the host positions on the final context chunk.
     assert release_counts == {id(h): 0 for h in exported_handles}
     queued_disagg = queued[0]["disaggregated_params"]
-    assert queued_disagg is not scalar_ctx
-    assert queued_disagg.mrope_position_ids_handle is exported_handles[0]
-    assert queued_disagg.mrope_position_deltas_handle is exported_handles[1]
+    assert queued_disagg.mrope_position_ids_handle is None
+    assert queued_disagg.mrope_position_deltas_handle is None
     queued_params = queued[0]["multimodal_params"]
     assert (
         queued_params.multimodal_data["mrope_config"]["mrope_position_ids"] is exported_handles[0]
@@ -1130,13 +1137,14 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
         assert len(queued) == 1
         assert shared_ctx.mrope_position_ids_handle is None
         assert shared_ctx.mrope_position_deltas_handle is None
-        assert queued[0]["disaggregated_params"].mrope_position_ids_handle is seq_handles[0]
-        assert queued[0]["disaggregated_params"].mrope_position_deltas_handle is seq_handles[1]
+        assert queued[0]["disaggregated_params"].mrope_position_ids_handle is None
+        assert queued[0]["disaggregated_params"].mrope_position_deltas_handle is None
         assert [release_counts[id(h)] for h in seq_handles] == [0, 0]
         queued[0]["multimodal_params"].release_handles()
         assert [release_counts[id(h)] for h in seq_handles] == [1, 1]
 
     # Aligned tuple dispatches each DisaggregatedParams to its matching prompt in order.
+    # A context-only text prompt is submitted on a copy that says it holds no media.
     queued.clear()
     distinct_a = DisaggregatedParams(request_type="context_only", disagg_request_id=11)
     distinct_b = DisaggregatedParams(request_type="context_only", disagg_request_id=22)
@@ -1149,10 +1157,14 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
             disaggregated_params=(distinct_a, distinct_b),
             use_tqdm=False,
         )
-    assert [entry["disaggregated_params"] for entry in queued] == [distinct_a, distinct_b]
+    assert [entry["disaggregated_params"] for entry in queued] == [
+        replace(params, multimodal_positions=[], multimodal_lengths=[])
+        for params in (distinct_a, distinct_b)
+    ]
+    assert distinct_a.multimodal_positions is None and distinct_b.multimodal_positions is None
 
     # Public preprocess() followed by generate_async() keeps the caller's empty
-    # context params unchanged and propagates the prepared mRoPE handles on a copy.
+    # context params unchanged and attaches no mRoPE handle to the submitted ones.
     queued.clear()
     prep_handles = [
         export([3, 1, len(token_ids)], "prep_ids"),
@@ -1172,9 +1184,11 @@ def test_batched_generate_isolates_scalar_disaggregated_params_and_rejects_share
     assert prep_ctx.mrope_position_ids_handle is None
     assert prep_ctx.mrope_position_deltas_handle is None
     submitted_prep = queued[0]["disaggregated_params"]
-    assert submitted_prep is not prep_ctx
-    assert submitted_prep.mrope_position_ids_handle is prep_handles[0]
-    assert submitted_prep.mrope_position_deltas_handle is prep_handles[1]
+    assert submitted_prep.mrope_position_ids_handle is None
+    assert submitted_prep.mrope_position_deltas_handle is None
+    prepared_mrope = queued[0]["multimodal_params"].multimodal_data["mrope_config"]
+    assert prepared_mrope["mrope_position_ids"] is prep_handles[0]
+    assert prepared_mrope["mrope_position_deltas"] is prep_handles[1]
 
     # Broadcasting a scalar carrying IPC handles or passing a mismatched sequence length
     # is rejected before submitting any prompt.

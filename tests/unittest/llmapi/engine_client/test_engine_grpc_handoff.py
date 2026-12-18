@@ -24,6 +24,7 @@ from tensorrt_llm.contracts.engine.v1.bindings import (
     request_pb2,
 )
 from tensorrt_llm.disaggregated_params import DisaggregatedParams, DisaggScheduleStyle
+from tensorrt_llm.inputs.multimodal import MultimodalInput
 from tensorrt_llm.llmapi.engine_client.grpc import handoff as h
 from tensorrt_llm.llmapi.engine_client.grpc.errors import EngineProtocolError, EngineValidationError
 from tensorrt_llm.serve.openai_protocol import PromptTokensDetails, UsageInfo
@@ -163,7 +164,9 @@ def test_context_request_validation_edges() -> None:
     req_n2 = _req()
     req_n2.sampling.num_sequences = 2
     mm_dp = dataclasses.replace(c_only, multimodal_embedding_handles=[{"a": 1}])
-    for bad_r, bad_dp in ((req_n2, c_only), (_req(), mm_dp)):
+    identity = MultimodalInput.from_components([[0] * 8], [0], [1])
+    identity_dp = dataclasses.replace(c_only, multimodal_input=identity)
+    for bad_r, bad_dp in ((req_n2, c_only), (_req(), mm_dp), (_req(), identity_dp)):
         with pytest.raises(EngineValidationError) as exc:
             h.apply_context_request_disagg(bad_r, bad_dp)
         assert exc.value.code == common_pb2.ERROR_CODE_UNSUPPORTED_IN_DISAGG

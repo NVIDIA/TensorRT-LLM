@@ -63,7 +63,7 @@ from tensorrt_llm.llmapi.llm_args import (CapacitySchedulerPolicy,
                                           ExecutorMemoryType,
                                           GenPreemptionConfig, PeftCacheConfig,
                                           PrefillCudaGraphBackend,
-                                          WaitingQueuePolicy)
+                                          SADecodingConfig, WaitingQueuePolicy)
 from tensorrt_llm.llmapi.utils import \
     _reapply_current_thread_affinity_to_all_threads
 from tensorrt_llm.logger import logger
@@ -5834,6 +5834,9 @@ class PyExecutor:
 
                 self.disagg.prepare_context_schedulable(new_requests)
                 self.disagg.poll_gen_transfers()
+                if getattr(self, "canceled_req_ids", None):
+                    new_requests = self._cancel_waiting_disagg_requests(
+                        new_requests)
                 self._activate_completed_remote_tails()
                 self._sweep_transfer_held_failures()
                 self._finish_gen_requests_ended_by_first_token()
@@ -10981,15 +10984,17 @@ class PyExecutor:
                 table_size = getattr(text_config, "max_position_embeddings",
                                      None)
                 if table_size is not None:
-                    # As the KV cache is sized: the draft tokens of a step and
-                    # of the overlap scheduler's next step, plus extra tokens of
-                    # a one-engine drafter.
                     spec_config = self.model_engine.spec_config
                     draft_tokens = self.model_engine.original_max_total_draft_tokens
-                    decode_lookahead = (
-                        draft_tokens *
-                        (1 if self.disable_overlap_scheduler else 2) +
-                        get_num_extra_kv_tokens(spec_config))
+                    overlap_drafts = 0 if self.disable_overlap_scheduler else draft_tokens
+                    decode_lookahead = draft_tokens
+                    if not (request.is_generation_only_request
+                            and isinstance(spec_config, SADecodingConfig)):
+                        decode_lookahead += get_num_extra_kv_tokens(spec_config)
+                    if not request.is_generation_only_request:
+                        # Prefill reserves both windows before the first token.
+                        decode_lookahead += overlap_drafts
+                        overlap_drafts = 0
                     # Once the acceptance-rate cutoff turns speculation off it
                     # stays off: each later step of a linear decoder clears its
                     # drafts, context's included, and forwards none. The full
@@ -11004,12 +11009,13 @@ class PyExecutor:
                             and not (self.enable_attention_dp
                                      and self.dist.tp_size > 1)
                             and not self.dist.has_pp):
-                        decode_lookahead = 0
+                        decode_lookahead = overlap_drafts = 0
                     validate_mrope_positions(
                         request,
                         mrope_config,
                         table_size,
                         decode_lookahead,
+                        overlap_drafts=overlap_drafts,
                         can_finish_disagg_on_first_token=(
                             self._can_finish_disagg_on_first_token),
                     )
@@ -15605,7 +15611,7 @@ class PyExecutor:
             Executor request IDs excluded from further model scheduling.
         """
         if (not getattr(self, "canceled_req_ids", None)
-                or self.kv_cache_transceiver is None or self.dist.pp_size != 1):
+                or self.kv_cache_transceiver is None):
             return set()
         replicated_gen_cancel = self.disagg.requires_gen_cancellation_consensus
         if self._kv_connector_moves_kv and not replicated_gen_cancel:
@@ -15619,7 +15625,14 @@ class PyExecutor:
             cancel_id = (request.parent_request_id
                          if request.is_child else request.py_request_id)
             replicated_gen = replicated_gen_cancel and request.is_generation_only_request
-            if (cancel_id not in cancel_ids or
+            if cancel_id not in cancel_ids:
+                continue
+            # The receive can finish after the cancellation pass. The first
+            # token check skips cancelled requests, so they cannot decode.
+            if request.is_disagg_generation_transmission_complete:
+                model_ids.add(request.py_request_id)
+                continue
+            if (self.dist.pp_size != 1 or
                 ((restricted_model or request.py_multimodal_params is not None)
                  and not replicated_gen)
                     or not (request.is_context_only_request
@@ -15635,10 +15648,7 @@ class PyExecutor:
                          supports_no_context_gen_cancellation(request) is True)
                         and self.kv_cache_transceiver.
                         supports_idle_request_cancellation(request) is True
-                        and request.state in (
-                            LlmRequestState.DISAGG_GENERATION_INIT,
-                            LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
-                        )):
+                        and request.is_disagg_generation_init_state):
                     continue
             if (self.kv_cache_transceiver.supports_idle_request_cancellation(
                     request) is True or replicated_gen):
@@ -15674,7 +15684,8 @@ class PyExecutor:
             return new_requests
 
         supports_idle_cancel = self.kv_cache_transceiver.supports_idle_request_cancellation
-        cancel_queued = supports_idle_cancel() is True
+        cancel_queued = self.dist.pp_size == 1 and supports_idle_cancel(
+        ) is True
         cancelled_ids = set(self.canceled_req_ids)
         if cancel_queued:
             self.waiting_queue.remove_by_ids(cancelled_ids)
@@ -15712,8 +15723,15 @@ class PyExecutor:
             if legacy_gen_waiting and request.py_request_id in previous_ids:
                 continue
             if (not (context_waiting or generation_waiting or model_cancelled)
-                    or (supports_idle_cancel(request) is not True
-                        and not legacy_gen_waiting)):
+                    or (self.dist.pp_size != 1 and not model_cancelled)):
+                continue
+            if (supports_idle_cancel(request) is not True
+                    and not legacy_gen_waiting):
+                # A completed receive has no pending transfer to cancel.
+                if (model_cancelled
+                        and id(request) not in self._held_transfer_failures()
+                        and self._try_cancel_request(request)):
+                    ready_to_cancel.append(request)
                 continue
             if model_cancelled and not self._try_cancel_request(request):
                 continue

@@ -102,7 +102,7 @@ def test_mm_encoder_runner_forward_skips_metadata_only_and_missing_length_reques
     torch.testing.assert_close(result["mm_embeddings"][0], torch.arange(4).reshape(2, 2))
 
 
-def test_mm_encoder_runner_splits_embeddings_and_returns_mrope_metadata() -> None:
+def test_mm_encoder_runner_splits_embeddings_and_returns_mrope_metadata(monkeypatch) -> None:
     """The runner also marks its inputs staged once the towers have run."""
     requests = [
         SimpleNamespace(
@@ -112,8 +112,8 @@ def test_mm_encoder_runner_splits_embeddings_and_returns_mrope_metadata() -> Non
                     [("image", 0)], output_embedding_lengths=[1]
                 ),
                 "mrope_config": {
-                    "mrope_position_ids": "first-ids",
-                    "mrope_position_deltas": "first-deltas",
+                    "mrope_position_ids": torch.full((3, 1, 1), 0),
+                    "mrope_position_deltas": torch.tensor([[0]]),
                 },
             },
             multimodal_lengths=[1],
@@ -125,8 +125,8 @@ def test_mm_encoder_runner_splits_embeddings_and_returns_mrope_metadata() -> Non
                     [("image", 0)], output_embedding_lengths=[2]
                 ),
                 "mrope_config": {
-                    "mrope_position_ids": "second-ids",
-                    "mrope_position_deltas": "second-deltas",
+                    "mrope_position_ids": torch.full((3, 1, 2), 1),
+                    "mrope_position_deltas": torch.tensor([[1]]),
                 },
             },
             multimodal_lengths=[2],
@@ -141,6 +141,12 @@ def test_mm_encoder_runner_splits_embeddings_and_returns_mrope_metadata() -> Non
     for index, request in enumerate(requests):
         request.py_multimodal_params = MultimodalParams(multimodal_data=request.py_multimodal_data)
         request.get_num_tokens = Mock(return_value=index + 1)
+    to_device = MultimodalParams.to_device
+    monkeypatch.setattr(
+        MultimodalParams,
+        "to_device",
+        lambda self, field, device, **kwargs: to_device(self, field, "meta", **kwargs),
+    )
     result = runner.forward(
         ScheduledInputs(
             batch=SimpleNamespace(context_requests=requests), inputs_staged=calls.inputs_staged
@@ -155,8 +161,10 @@ def test_mm_encoder_runner_splits_embeddings_and_returns_mrope_metadata() -> Non
     assert result["mm_embedding_lengths"] == [[1], [2]]
     torch.testing.assert_close(result["mm_embeddings"][0], embeddings[:1])
     torch.testing.assert_close(result["mm_embeddings"][1], embeddings[1:])
-    assert result["mrope_position_ids"] == ["first-ids", "second-ids"]
-    assert result["mrope_position_deltas"] == ["first-deltas", "second-deltas"]
+    for index, request in enumerate(requests):
+        for name in ("mrope_position_ids", "mrope_position_deltas"):
+            assert params[index].multimodal_data["mrope_config"][name].device.type == "meta"
+            assert result[name][index] is request.py_multimodal_data["mrope_config"][name]
 
 
 def test_mm_encoder_handoff_preserves_per_item_metadata_in_sparse_batch() -> None:
