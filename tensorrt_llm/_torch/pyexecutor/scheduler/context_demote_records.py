@@ -37,20 +37,8 @@ import numpy as np
 
 from tensorrt_llm.logger import logger
 
+from ..conversation_activity import request_conversation_key
 from ..llm_request import LlmRequest
-
-
-def _conversation_key(req: LlmRequest) -> Optional[Hashable]:
-    """The conversation and reuse scope a record is kept under, or None."""
-    if req.is_dummy_request:
-        return None
-    params = req.py_conversation_params
-    if params is None:
-        return None
-    conversation_id = params.conversation_id.strip()
-    if not conversation_id:
-        return None
-    return (conversation_id, req.lora_task_id, req.cache_salt)
 
 
 class _Record:
@@ -79,7 +67,7 @@ class ConversationPromptRecords:
     #: A record older than this is not trusted, and is dropped as others are written: the
     #: cache tiers drop idle conversations first.
     MAX_AGE_S = 300.0
-    #: Spare tokens in a record's buffer, so the next turns append in place.
+    #: Maximum spare tokens for appending subsequent turns in place.
     HEADROOM = 49152
     #: Requests proved and not scheduled yet that are remembered.
     MAX_PROOFS = 4096
@@ -111,7 +99,7 @@ class ConversationPromptRecords:
                 + " ".join(f"{name}={value}" for name, value in sorted(stats.items()))
                 + f" conversations={len(self._records)}"
             )
-        key = _conversation_key(req)
+        key = request_conversation_key(req)
         slots = self._records.get(key) if key is not None else None
         if not slots:
             stats["no_record"] += 1
@@ -142,7 +130,7 @@ class ConversationPromptRecords:
         """Remember the first ``depth`` tokens of a request whose prefill finished."""
         rid = req.py_request_id
         proof = self._proofs.pop(rid, None)
-        key = _conversation_key(req)
+        key = request_conversation_key(req)
         if key is None or depth <= 0:
             return
         slots = self._records.get(key)
@@ -161,7 +149,7 @@ class ConversationPromptRecords:
         start = record.depth if extend else 0
         prompt = np.asarray(tokens, dtype=np.int32)
         if record.tokens is None or record.tokens.size < depth:
-            buffer = np.empty(depth + self.HEADROOM, dtype=np.int32)
+            buffer = np.empty(depth + min(depth // 4, self.HEADROOM), dtype=np.int32)
             if start:
                 buffer[:start] = record.tokens[:start]
             record.tokens = buffer

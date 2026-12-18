@@ -564,6 +564,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # just-arrived generation-only requests (first token not yet emitted)
         # ahead of older in-flight decodes to reduce TTFT under budget
         # pressure. See _schedule_loop.
+        self._defer_new_gen_init = False
         self._prioritize_first_token_gen = (
             os.environ.get("TLLM_DISAGG_GEN_PRIORITIZE_FIRST_TOKEN", "0") == "1"
         )
@@ -577,6 +578,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # land out of order, and one received earlier would otherwise take a
         # decoding request's place and leave it out of the forward.
         self._gen_handoff_seat = False
+        self._handoff_last_attempt: dict[int, int] = {}
         if gen_handoff_seat:
             if self.max_num_requests < 2:
                 logger.warning(
@@ -1061,12 +1063,14 @@ class KVCacheV2Scheduler(RequestScheduler):
             recompute_paused,
             disagg_candidates,
             has_chunking,
+            kv_blocked_ids,
         ) = self._schedule_loop(
             active_requests,
             inflight_request_ids,
             transfer_held_requests=held_requests,
             pause_gen_init=pause_gen_init,
         )
+        self._defer_new_gen_init = bool(kv_blocked_ids)
         # One that failed in this pass, e.g. in an eviction WRITE that the C++ retried past it, before the batch runs.
         self._raise_if_lockstep_remote_level_failed()
         if self._ctx_only_preempt:
@@ -1089,6 +1093,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             paused_requests=evicted,
             recompute_paused_requests=recompute_paused,
             failed_requests=self._failed_requests,
+            kv_blocked_ids=kv_blocked_ids,
             fitting_disagg_gen_init_requests=disagg_candidates,
             num_fitting_requests=(len(scheduled_encoder) + len(scheduled_ctx) + len(scheduled_gen)),
         )
@@ -1207,6 +1212,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         evicted: RequestList = []
         recompute_paused: RequestList = []
         disagg_candidates: RequestList = []
+        kv_blocked_ids: set[int] = set()
         scheduled_beam_width = 0
         has_chunking = False
 
@@ -1248,9 +1254,32 @@ class KVCacheV2Scheduler(RequestScheduler):
                 )
             )
 
+            if self._defer_new_gen_init:
+                # Keep first-token priority for received requests, but let a
+                # blocked decode try the next free page before new transfers.
+                requests_list.sort(
+                    key=lambda req: req.state_value == self._disagg_gen_init_state_value
+                )
+
+        stall_order = requests_list
         if self._gen_handoff_seat:
-            generation_in_progress = LlmRequestState.GENERATION_IN_PROGRESS.value
-            requests_list.sort(key=lambda req: req.state_value != generation_in_progress)
+            decoding = LlmRequestState.GENERATION_IN_PROGRESS.value
+            if self._handoff_last_attempt:
+                # With both tiers full, a failed grow can suspend every later
+                # candidate. Try untested requests first, then the least recently
+                # tried, even when every candidate is in the same state.
+                received = LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE.value
+                # Leave the stall detector's newest-first victim order intact.
+                requests_list = sorted(
+                    requests_list,
+                    key=lambda req: (
+                        req.state_value not in (decoding, received),
+                        self._handoff_last_attempt.get(req.py_request_id, 0),
+                        req.state_value != received,
+                    ),
+                )
+            else:
+                requests_list.sort(key=lambda req: req.state_value != decoding)
 
         # Resume deadlines take precedence over the first-token preference.
         if self._gen_resumed_ids:
@@ -1275,8 +1304,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Index of each pending context request in requests_list.
         pending_ctx_index: dict[int, int] = {}
 
-        # Pre-claim PEFT pages for terminal requests and, with GEN preemption,
-        # every live decode, including requests omitted from this batch.
+        # Pre-claim PEFT pages for terminal requests and resident decodes
+        # that can sit out this batch under preemption or KV pressure.
         # In the overlap executor these requests are no longer scheduled
         # (state outside schedulable range) but their adapters haven't
         # been released yet (mark_request_done runs after prepare_resources
@@ -1299,8 +1328,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                     # Paused and displaced decode requests still hold their adapters.
                     budget.pre_claim_peft(req)
                 elif (
-                    req.request_id in inflight_request_ids
-                    and req.lora_task_id is not None
+                    req.lora_task_id is not None
+                    and (
+                        req.request_id in inflight_request_ids
+                        or (
+                            not self.enable_recompute_pause
+                            and req.state_value == LlmRequestState.GENERATION_IN_PROGRESS.value
+                        )
+                    )
+                    # A KV-blocked decode still pins its resident adapter.
                     and self.peft_cache_manager.is_task_cached_device(req.lora_task_id)
                 ):
                     budget.pre_claim_peft(req)
@@ -1309,6 +1345,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         # Membership costs two binding calls per request; the set is usually empty.
         has_inflight = len(inflight_request_ids) > 0
         forward_stopped = False
+        stalled_gen_id = None
         if (
             req_it_end > 2
             and self._schedule_generation_prefix is not None
@@ -1413,7 +1450,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
-                    break
+                    if self.enable_recompute_pause:
+                        break
+                    # A later resident decode may own the adapter pages we need.
+                    req_it += 1
+                    continue
 
                 if disagg_gate is not None and disagg_gate.closed:
                     # The KV-transfer budget of this pass is exhausted: the executor's FCFS admission
@@ -1484,7 +1525,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     continue
                 peft_pages = budget.peft_pages_needed(req)
                 if peft_pages is None:
-                    break
+                    if self.enable_recompute_pause:
+                        break
+                    # A later resident decode may own the adapter pages we need.
+                    req_it += 1
+                    continue
                 action, tokens, scheduled_beam_width, req_it_end = self._try_schedule_generation(
                     req,
                     budget,
@@ -1497,12 +1542,11 @@ class KVCacheV2Scheduler(RequestScheduler):
                     inflight_request_ids,
                     scheduled_beam_width,
                 )
-                if action in (ScheduleAction.STOP, ScheduleAction.INSUFFICIENT_TOKENS):
-                    if (
-                        action is ScheduleAction.INSUFFICIENT_TOKENS
-                        and self._gen_handoff_seat
-                        and not evicted
-                    ):
+                if action is ScheduleAction.STOP:
+                    stalled_gen_id = req.py_request_id
+                    break
+                if action is ScheduleAction.INSUFFICIENT_TOKENS:
+                    if self._gen_handoff_seat and not evicted:
                         # Forward token budget could not fit the next decode request, but a
                         # later receive-only INIT can still occupy the reserved handoff seat.
                         forward_stopped = True
@@ -1510,6 +1554,7 @@ class KVCacheV2Scheduler(RequestScheduler):
                         continue
                     break
                 if action is ScheduleAction.KV_BLOCKED:
+                    kv_blocked_ids.add(req.py_request_id)
                     pause_gen_init = True
                     req_it += 1
                     continue
@@ -1878,7 +1923,8 @@ class KVCacheV2Scheduler(RequestScheduler):
             or scheduled_ctx
             or scheduled_encoder
             or disagg_candidates
-            or evicted
+            # A full lower tier can let the same decode resume and suspend forever.
+            or (evicted and not self._gen_handoff_seat)
             or recompute_paused
             or deferred_behind_contributor
             # A decoder-batching hold defers a request by one pass on purpose.
@@ -1918,9 +1964,21 @@ class KVCacheV2Scheduler(RequestScheduler):
             if self._ctx_prompt_records is not None:
                 self._ctx_prompt_records.prune_proofs(live_ids)
 
+        if self._gen_handoff_seat:
+            if made_progress or stalled_gen_id is None:
+                self._handoff_last_attempt.clear()
+            else:
+                # Track the request that actually failed, never its untried victims.
+                self._handoff_last_attempt[stalled_gen_id] = self._sched_iter
+                if len(self._handoff_last_attempt) > len(requests_list):
+                    live = {req.py_request_id for req in requests_list}
+                    self._handoff_last_attempt = {
+                        rid: step for rid, step in self._handoff_last_attempt.items() if rid in live
+                    }
+
         # Phase and frozen-membership deferrals are not KV capacity stalls.
         self._detect_deadlock(
-            requests_list,
+            stall_order,
             inflight_request_ids,
             pending_ctx + starved_ctx,
             preempted_ids,
@@ -1932,6 +1990,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"{disagg_gate.num_skipped} generation-init requests"
             )
 
+        if kv_blocked_ids:
+            # A later preemption or stall failure supersedes a temporary KV block.
+            for group in (evicted, recompute_paused, self._failed_requests):
+                kv_blocked_ids.difference_update(req.py_request_id for req in group)
         return (
             scheduled_encoder,
             scheduled_ctx,
@@ -1940,6 +2002,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             recompute_paused,
             disagg_candidates,
             has_chunking,
+            frozenset(kv_blocked_ids),
         )
 
     # ---- Long-prefill demotion ----
@@ -2071,6 +2134,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         waste prefetch budget on demoted long prefills."""
         self._prefetch_hold_seen: set[int] = set()
         self._prefetch_hold_now: frozenset[int] = frozenset()
+        self._prefetch_finish_only: set[int] = set()
         self._prefetch_hold_iter = -1
         self._prefetch_hold_armed = False
         self._prefetch_hold_counters: Counter = Counter()
@@ -2130,6 +2194,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         demoted pass: from the next pass that request takes every budget until its prefill ends,
         and a held request would wait for all of it."""
         manager = self.kv_cache_manager
+        if self._prefetch_finish_only:
+            # A yielded request may start another partial prefill once the
+            # competing prefill no longer pins pages.
+            if any(not req.is_first_context_chunk for req in pending_ctx):
+                self._prefetch_finish_only.intersection_update(
+                    req.py_request_id for req in pending_ctx if req.is_first_context_chunk
+                )
+            else:
+                self._prefetch_finish_only.clear()
         if not manager.context_prefetch_block_limit:
             self._prefetch_hold_armed = False
             self._prefetch_hold_now = frozenset()
@@ -2200,7 +2273,16 @@ class KVCacheV2Scheduler(RequestScheduler):
             counters["off_room"] += 1
             return pending_ctx
         hold = pending_ctx[fit_start:end]
+        # Do not put a long prefill ahead of a request that already needs
+        # multiple chunks even with a fresh budget.
+        limit = self._context_chunk_limit()
+        estimates = [self._prefetch_estimate(req) for req in hold]
+        if (limit is not None and max(estimates) > limit) or (
+            self.max_num_tokens is not None and sum(estimates) > self.max_num_tokens
+        ):
+            return pending_ctx
         self._prefetch_hold_now = frozenset(req.py_request_id for req in hold)
+        self._prefetch_finish_only.update(self._prefetch_hold_now)
         counters["held"] += len(hold)
         return pending_ctx[:fit_start] + pending_ctx[end:] + hold
 
@@ -2378,8 +2460,14 @@ class KVCacheV2Scheduler(RequestScheduler):
                 if tail_start == 0:
                     return
                 prefilled = min(prefilled, tail_start)
+        manager = self.kv_cache_manager
+        cache = manager.kv_cache_map.get(req.py_request_id)
+        if cache is None or not cache.is_active:
+            return
         tokens = req.get_tokens_view(0)
-        depth = min(self.kv_cache_manager.committed_prompt_depth(prefilled), len(tokens))
+        depth = manager.committed_prompt_depth(
+            min(prefilled, cache.num_committed_tokens, len(tokens))
+        )
         if depth > 0:
             self._ctx_prompt_records.record(req, tokens, depth)
 
@@ -3369,6 +3457,15 @@ class KVCacheV2Scheduler(RequestScheduler):
                 # Held whole for one pass: it keeps its prepared KV and its place in the queue,
                 # as on an exhausted budget.
                 return ScheduleAction.SKIP, 0, False
+        if (
+            self._prefetch_finish_only
+            and chunk_size < context_remaining
+            and req.py_request_id in self._prefetch_finish_only
+        ):
+            # Reuse may have fallen or another request consumed part of this
+            # pass. Release the first-chunk claim rather than pinning a second
+            # incomplete prefill. A full chunk still has to pass KV allocation.
+            return ScheduleAction.SKIP, 0, False
         budget_chunk_size = chunk_size
         # Decoder queries are a subset of these physical Encoder rows, including
         # recovery rows, so they fit the same iteration's input-token budget.
@@ -3959,7 +4056,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         ):
             # Suspension cannot free held pages in a GPU-only pool. Keep scanning so a
             # request that fits its existing pages can finish and release them.
-            self._clear_request_runtime_state(req)
+            # An ADP peer can veto this forward. Keep the device sample index
+            # until the executor actually harvests the previous batch.
             return ScheduleAction.KV_BLOCKED, 0, scheduled_beam_width, req_it_end
 
         if not success:

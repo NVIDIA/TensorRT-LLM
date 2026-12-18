@@ -6352,11 +6352,12 @@ def create_py_executor_resources(
     gen_handoff_seat = (scheduler_config is not None
                         and scheduler_config.gen_handoff_seat)
     if gen_handoff_seat and not (isinstance(kv_cache_manager, KVCacheManagerV2)
-                                 and is_disagg and not mapping.has_pp()
+                                 and is_disagg and _disagg_role(llm_args)
+                                 == "generation" and not mapping.has_pp()
                                  and not mapping.enable_attention_dp):
         logger.warning(
             "scheduler_config.gen_handoff_seat is ignored: it needs a "
-            "disaggregated server, the KV cache manager V2 scheduler, no "
+            "disaggregated generation server, the KV cache manager V2 scheduler, no "
             "pipeline parallelism and no attention DP")
         gen_handoff_seat = False
     gen_init_pause_after_release = (

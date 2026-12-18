@@ -41,6 +41,7 @@ def request(rid, **overrides):
         prompt_len=1000,
         py_max_new_tokens=4096,
         is_dummy_request=False,
+        py_request_termination_requested=False,
         generated=100,
         py_batch_idx=rid,
     )
@@ -508,6 +509,71 @@ def executor_for_preemption(p, reqs, scheduler):
         PyExecutor._fit_encoder_requests_to_encoder_step, executor
     )
     return executor
+
+
+@pytest.mark.parametrize("preemption", [False, True])
+def test_kv_block_keeps_draft_state_without_charging_a_policy_pause(preemption):
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    p = policy() if preemption else None
+    reqs = [request(1), request(2)]
+    if p is not None:
+        p.observe(reqs, 100.0)
+        p._pause(reqs[1])
+        p.step(reqs, 108.0, 1, 2, queue())
+        assert p.forced_resumed_ids == {2}
+    scheduler = Mock()
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], reqs[1:], [], [], 1, kv_blocked_ids=frozenset({1})
+    )
+    ex = executor_for_preemption(p, reqs, scheduler)
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert scheduled.paused_in_place_ids == {1}
+    assert reqs[0].py_batch_idx == 1
+    assert p is None or not p.paused_ids
+
+    # The receiver now fills the only forward seat before the blocked
+    # request is examined. There is no new KV_BLOCKED result this pass.
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[1:], [], [], 1)
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert scheduled.paused_in_place_ids == {1}
+    assert p is None or not p.paused_ids
+
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[:1], [], [], 1)
+    scheduled, _, _ = PyExecutor._schedule(ex)
+    assert 1 not in scheduled.paused_in_place_ids
+
+    # An ADP veto skips the forward. Only an executed retry ends protection.
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[1:], [], [], 1)
+    assert PyExecutor._schedule(ex)[0].paused_in_place_ids == {1}
+    ex._kv_host_helper = None
+    ex._forward_step_impl = Mock()
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], reqs[:1], [], [], 1)
+    PyExecutor._forward_step(ex, PyExecutor._schedule(ex)[0])
+    scheduler.schedule_request.return_value = SchedulerOutput([], [], [], [], [], 0)
+    assert not PyExecutor._schedule(ex)[0].paused_in_place_ids
+
+
+def test_kv_block_drops_draft_protection_when_ownership_ends():
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+    from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import SchedulerOutput
+
+    reqs = [request(i) for i in range(1, 9)]
+    scheduler = Mock()
+    ex = executor_for_preemption(None, reqs, scheduler)
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], [], [], [], 0, kv_blocked_ids=frozenset(range(1, 9))
+    )
+    PyExecutor._schedule(ex)
+    ex.active_requests = reqs[:-1]  # 8 completed and left the active list.
+    ex.canceled_req_ids = [7]
+    reqs[5].py_request_termination_requested = True
+    reqs[4].state = LlmRequestState.GENERATION_COMPLETE
+    scheduler.schedule_request.return_value = SchedulerOutput(
+        [], [], [], [reqs[3]], [], 0, recompute_paused_requests=[reqs[2]], failed_requests=[reqs[1]]
+    )
+    assert PyExecutor._schedule(ex)[0].paused_in_place_ids == {1}
 
 
 @pytest.mark.parametrize("kind", ["dflash", "dspark"])

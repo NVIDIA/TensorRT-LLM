@@ -712,6 +712,8 @@ class ConversationManager:
             # Plan the new turn before dropping older ones: pages the turns
             # share keep a planned drop and stay reusable.
             if self._drop_extended_turns:
+                # Draft cache subclasses override the original retention hook.
+                # The text fast path must not bypass their bookkeeping.
                 if (
                     type(self)._retain_and_drop_extended
                     is ConversationManager._retain_and_drop_extended
@@ -767,6 +769,7 @@ class ConversationManager:
             and not getattr(request, "multimodal_positions", None)
             and not getattr(request, "multimodal_lengths", None)
             and getattr(request, "py_prompt_embeds", None) is None
+            and getattr(request, "prompt_embedding_table", None) is None
         )
         full_prefix_key: Optional[bytes] = (
             None if not is_text_only else (b"" if prefix_length == 0 else prefix_hash)
@@ -837,19 +840,12 @@ class ConversationManager:
             elif turn.full_prefix_key is not None:
                 t_full = (turn.num_committed_tokens // tpb) * tpb
                 cur_key = b"" if t_full == 0 else kv_cache._get_committed_prefix_key(t_full)
-                if cur_key is not None:
-                    if (
-                        cur_key == turn.full_prefix_key
-                        and words[
-                            t_full * _TOKEN_WORD_BYTES : turn.num_committed_tokens
-                            * _TOKEN_WORD_BYTES
-                        ]
-                        == turn.tail_words
-                    ):
-                        extended.add(id(turn))
-                elif turn.num_committed_tokens == 0 or (
-                    t_full == 0
-                    and words[: turn.num_committed_tokens * _TOKEN_WORD_BYTES] == turn.tail_words
+                if (
+                    cur_key == turn.full_prefix_key
+                    and words[
+                        t_full * _TOKEN_WORD_BYTES : turn.num_committed_tokens * _TOKEN_WORD_BYTES
+                    ]
+                    == turn.tail_words
                 ):
                     extended.add(id(turn))
         if extended:
@@ -12264,7 +12260,7 @@ class KVCacheManagerV2(BaseResourceManager):
         later prompt that extends it, as a lower bound: complete dense full-attention blocks
         with zero backoff. Returns 0 when reuse endpoints depend on backoff, lookahead,
         sliding windows, sparse layers, or recurrent snapshots."""
-        if not self.enable_block_reuse:
+        if not self.enable_block_reuse or not self._can_publish_block_reuse:
             return 0
         if (
             getattr(self, "reuse_match_backoff", 0) > 0
@@ -14324,9 +14320,9 @@ class KVCacheManagerV2(BaseResourceManager):
                 key=("kv_sleep_host_shortfall", weakref.ref(self), gpu_quota, host_quota),
             )
 
-    def _drain_host_helper_work(self) -> None:
+    def drain_host_helper_work(self) -> None:
         """Flush helper-deferred closes and drain queued or running prefetches before native bulk
-        state transitions (reuse clear, sleep preflight, memory release)."""
+        state transitions (rebalance, reuse clear, sleep preflight, memory release)."""
         self.flush_deferred_closes()
         helper = self._host_helper
         if helper is not None:
@@ -14355,7 +14351,7 @@ class KVCacheManagerV2(BaseResourceManager):
             RuntimeError: Native ownership or transition state is invalid.
         """
         self.validate_sleep_config(mode)
-        self._drain_host_helper_work()
+        self.drain_host_helper_work()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         retiring = []
         if not discard and retiring_padding_ids is not None:
@@ -14393,7 +14389,7 @@ class KVCacheManagerV2(BaseResourceManager):
                 raise ValueError("KV cache is already asleep with a different restore mode")
             return
         self.validate_sleep_config(mode)
-        self._drain_host_helper_work()
+        self.drain_host_helper_work()
         discard = mode in (RestoreMode.NONE, RestoreMode.MEMSET)
         if discard and any(
             not self.impl.is_stats_excluded(req_id) or cache.num_committed_tokens != 0
@@ -14495,7 +14491,7 @@ class KVCacheManagerV2(BaseResourceManager):
         # A deferred close commits its pages for reuse, which must not outlive the clear, and a
         # parked claim ahead holds an open cache, which the native clear refuses. Its request is
         # not given up and may be claimed again.
-        self._drain_host_helper_work()
+        self.drain_host_helper_work()
         try:
             self.impl.clear_reusable_blocks()
             self._clear_reuse_metadata(on_cleared)

@@ -239,6 +239,7 @@ def _manager(request_ids=(), is_draft=False, cls=KVCacheManagerV2):
     manager.kv_connector_manager = None
     manager.conversation_manager = None
     manager.enable_block_reuse = True
+    manager._can_publish_block_reuse = not is_draft
     manager.tokens_per_block = 4
     manager._has_cp_helix = False
     manager._early_freed_index_requests = set()
@@ -443,6 +444,9 @@ def _context_request(request_id, num_tokens=16):
 def test_committed_prompt_depth() -> None:
     manager, _ = _manager()  # tokens_per_block 4
     assert manager.committed_prompt_depth(10) == 8
+    manager._can_publish_block_reuse = False
+    assert manager.committed_prompt_depth(10) == 0
+    manager._can_publish_block_reuse = True
     manager.reuse_match_backoff = 1
     assert manager.committed_prompt_depth(10) == 0
     manager.reuse_match_backoff = 0
@@ -759,7 +763,7 @@ def test_validate_and_release_memory_drain_deferred_closes_and_prefetches() -> N
 
 
 def test_drain_host_helper_work_waits_for_running_prefetch_without_release_thread() -> None:
-    """When context_prefetch_blocks > 0 without deferred_release_thread, _drain_host_helper_work
+    """When context_prefetch_blocks > 0 without deferred_release_thread, drain_host_helper_work
     still waits for an in-flight prefetch item to finish before returning."""
     import threading
 
@@ -779,7 +783,7 @@ def test_drain_host_helper_work_waits_for_running_prefetch_without_release_threa
     manager.impl._prefetch_reuse_to_gpu.side_effect = slow_prefetch
     worker = threading.Thread(target=helper.run_one)
     try:
-        manager.offer_context_prefetch([_context_request(5, num_tokens=16)])
+        assert manager.offer_context_prefetch([_context_request(5), _context_request(6)]) == 2
         helper.begin_forward(may_capture=False)
         worker.start()
         assert started.wait(timeout=5.0)
@@ -790,7 +794,7 @@ def test_drain_host_helper_work_waits_for_running_prefetch_without_release_threa
 
         def run_drain() -> None:
             try:
-                manager._drain_host_helper_work()
+                manager.drain_host_helper_work()
             except BaseException as err:  # noqa: BLE001
                 drain_error.append(err)
             finally:

@@ -798,6 +798,7 @@ public:
             mMaxWriters = maxWriters == 0 ? std::numeric_limits<size_t>::max() : maxWriters;
         }
         mCv.notify_all();
+        mInlineWriterCv.notify_all();
         return previous;
     }
 
@@ -904,7 +905,15 @@ public:
             {
                 auto piece = nextPiece();
                 piece.direct = transfer->staged;
+                if (!transfer->isRead)
+                {
+                    acquireInlineWriter();
+                }
                 runOne(std::move(piece));
+                if (!transfer->isRead)
+                {
+                    writerDone();
+                }
             }
         }
     }
@@ -1185,12 +1194,22 @@ private:
         pieceDone();
     }
 
+    // The queue ran out of memory. Inline writes still share the cap with workers.
+    // Neither the submitting thread nor a staging worker owns a writer slot here.
+    void acquireInlineWriter()
+    {
+        std::unique_lock<std::mutex> lock(mMutex);
+        mInlineWriterCv.wait(lock, [this] { return canStartWrite(); });
+        mPeakWriters = std::max(mPeakWriters, ++mWritersRunning);
+    }
+
     void writerDone()
     {
         {
             std::lock_guard<std::mutex> lock(mMutex);
             --mWritersRunning;
         }
+        mInlineWriterCv.notify_one();
         mCv.notify_one(); // a write held back by mMaxWriters may start now
     }
 
@@ -1248,7 +1267,10 @@ private:
         catch (std::exception const&)
         {
         }
-        if (!writeStagedPageDirectly(transfer, task))
+        acquireInlineWriter();
+        bool const written = writeStagedPageDirectly(transfer, task);
+        writerDone();
+        if (!written)
         {
             transfer.ok.store(false);
         }
@@ -1326,6 +1348,7 @@ private:
     std::mutex mMutex;
     std::condition_variable mCv;
     std::condition_variable mIdleCv;
+    std::condition_variable mInlineWriterCv;
     std::condition_variable mHoldCv;                         // testing only: holdDiskWritePiecesForTesting
     size_t mInFlight = 0;                                    // pieces queued or running
     bool mServedAgedPiece = false;                           // the last piece jumped the queue while reads were waiting

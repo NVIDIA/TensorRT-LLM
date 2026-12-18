@@ -156,7 +156,7 @@ def test_cached_forks_keep_older_plans_within_the_limit(native_cache: SimpleName
 
 
 @pytest.mark.cpu_only
-@pytest.mark.parametrize("media_kind", ["multimodal_hashes", "prompt_embeds"])
+@pytest.mark.parametrize("media_kind", ["multimodal_hashes", "prompt_embeds", "embedding_table"])
 def test_drop_extended_turns_text_fast_path_then_media_and_tail_replace(media_kind: str) -> None:
     """Fast-path text turn extended by media or edited in its tail.
 
@@ -186,6 +186,9 @@ def test_drop_extended_turns_text_fast_path_then_media_and_tail_replace(media_ki
             multimodal_positions=None,
             multimodal_lengths=None,
             py_prompt_embeds=(object() if (with_media and media_kind == "prompt_embeds") else None),
+            prompt_embedding_table=object()
+            if with_media and media_kind == "embedding_table"
+            else None,
             get_tokens_view=lambda beam=0: list(tokens),
         )
 
