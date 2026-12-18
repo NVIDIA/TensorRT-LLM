@@ -31,6 +31,7 @@ import torch
 from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.typing import Int32, Int64
 
+from ...constants import Lens
 from ...runtime import Layout, compiled, current_stream, gmem_ptr, num_sms
 from .epilogue import PART_N, merge_partial_kernel
 from .kernel import attn_kernel
@@ -122,8 +123,8 @@ def attn_launch(
         ),
         (128, 8, 2),
     )
-    # lens_ptr: None, or the valid prefix lengths, which the kernels read in place; rescale_threshold: that of the
-    # softmax
+    # lens_ptr: None, or the valid lengths (constants.Lens), which the kernels read in place; rescale_threshold: that
+    # of the softmax
     attn_kernel(
         q_ptr,
         qsf_ptr,
@@ -150,7 +151,8 @@ def attn_launch(
     ).launch(
         grid=[n_full + n_tail * parts, 1, 1],
         block=[NTHR, 1, 1],
-        smem=SMEM_BYTES + (LEN_BYTES if lens_ptr is not None else 0),
+        smem=SMEM_BYTES
+        + (LEN_BYTES if lens_ptr is not None and lens_ptr.queries is not None else 0),
         stream=stream,
     )
 
@@ -186,12 +188,12 @@ def run(
     buffers: dict[str, torch.Tensor],
     o: torch.Tensor,
     SK: int,
-    lens: torch.Tensor | None,
+    lens: Lens | None,
     rescale_threshold: float,
 ) -> None:
     """Write BF16 o [B, SQ, H, 128] = (P V' + S M) * v8_scale / l from the buffers of the call, on the current stream.
-    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the int32
-    valid prefix lengths [B] of the preparation, read in place by the kernel variants with lengths; the launch plan
+    Nothing here reads a device value or allocates. SK: the sequence length of k and v. lens: None, or the valid
+    lengths of the preparation, read in place by the kernel variants with lengths; the launch plan
     follows the padded sequence. rescale_threshold: one of constants.RESCALE_THRESHOLDS["fp8"]."""
     q4 = buffers["q4"]
     B, SQ, H, _ = q4.shape
@@ -208,11 +210,11 @@ def run(
         (cutlass.Uint8, buffers["v_mean"]),
         (cutlass.BFloat16, o),
     )
-    lens_ptr = gmem_ptr(cutlass.Int32, lens, 4) if lens is not None else None
+    lens_ptr = None if lens is None else lens.map(lambda t: gmem_ptr(cutlass.Int32, t, 4))
     ptrs = [gmem_ptr(dt, x, 16) for dt, x in ops]
 
     def launch(fn: Callable, ptrs: list, sizes: tuple[int, ...], *consts: float) -> None:
-        key = (dev.index, fn, lens is not None, *consts)
+        key = (dev.index, fn, lens and lens.map(lambda t: True), *consts)
 
         def make() -> tuple:
             return fn, *ptrs, lens_ptr, *(Int32(n) for n in sizes), stream, *consts
