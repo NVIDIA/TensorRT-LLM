@@ -232,7 +232,7 @@ endforeach()
 
 # gRPC links TRT-LLM's abseil-cpp and protobuf targets instead of its
 # submodules. Force revalidation when any of these pinned tags changes.
-set(GRPC_VALIDATED_TAG "v1.80.0")
+set(GRPC_VALIDATED_TAG "v1.84.5")
 set(GRPC_VALIDATED_ABSEIL_TAG "20250512.1")
 set(GRPC_VALIDATED_PROTOBUF_TAG "v33.6")
 if(NOT TRTLLM_GRPC_TAG STREQUAL GRPC_VALIDATED_TAG

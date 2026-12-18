@@ -3473,6 +3473,7 @@ Copyright 2024 gRPC authors.
 Copyright 2025 The gRPC Authors
 Copyright 2025 The gRPC Authors.
 Copyright 2025 gRPC authors.
+Copyright 2026 The gRPC Authors
 Copyright 2026 gRPC authors.
 ```
 
@@ -14818,6 +14819,8 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Copyright 2023-2024 Google LLC. All rights reserved.
 Copyright 2023 Google LLC.  All rights reserved.
 Copyright 2024 Google LLC.  All rights reserved.
+Copyright 2025 Google LLC.  All rights reserved.
+Copyright 2026 Google LLC.  All rights reserved.
 ```
 
 ### License Text

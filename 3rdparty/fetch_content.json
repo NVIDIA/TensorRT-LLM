@@ -104,9 +104,10 @@
     {
       "name": "grpc",
       "git_repository": "${github_base_url}/grpc/grpc",
-      "git_tag": "v1.80.0",
+      "git_tag": "v1.84.5",
       "use_url": true,
       "source_subdir": "dont-add-this-project-with-add-subdirectory",
+      "patch_file": "patches/grpc_skip_proto_codegen_when_off.patch",
       "_comment": "Built against TRT-LLM's abseil-cpp (20250512.1) and protobuf (v33.6) targets instead of gRPC's submodules. Enforced by 3rdparty/CMakeLists.txt."
     },
     {
