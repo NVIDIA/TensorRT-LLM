@@ -4,6 +4,7 @@
 
 import asyncio
 import math
+import re
 import subprocess
 from contextlib import ExitStack
 from dataclasses import fields, is_dataclass
@@ -352,23 +353,35 @@ def test_save_video_kwarg_overrides_rate(tmp_path):
 @pytest.mark.parametrize("real_ffmpeg", [False, True], ids=["mocked-ffmpeg", "real-ffmpeg"])
 @pytest.mark.parametrize("batch_size", [None, 1, 2], ids=["single", "list", "batch-list"])
 @pytest.mark.parametrize(
-    "audio_samples, frame_rate",
-    [(96480, 24.0), (98000, 24.0), (100000, 24.0), (77000, 30000 / 1001)],
-    ids=["short-audio", "equal-audio", "long-audio", "fractional-fps"],
+    "num_frames, sample_rate, audio_samples, frame_rate",
+    [
+        (49, 48000, 96480, 24.0),
+        (49, 48000, 98000, 24.0),
+        (49, 48000, 100000, 24.0),
+        (49, 48000, 77000, 30000 / 1001),
+        # 124 frames at 24 fps and 32 kHz: the clip needs 161.46 AAC frames of audio.
+        (124, 32000, 165334, 24.0),
+    ],
+    ids=["short-audio", "equal-audio", "long-audio", "fractional-fps", "partial-aac-frame"],
 )
 def test_save_video_preserves_frames_and_raw_audio(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     batch_size: int | None,
+    num_frames: int,
+    sample_rate: int,
     audio_samples: int,
     frame_rate: float,
     real_ffmpeg: bool,
 ) -> None:
-    """Public single/list saves retain every frame without padding the scoring waveform."""
+    """Public single/list saves keep every frame and the clip's full audio.
+
+    The MP4 has every audio sample of the clip's length and ends with the video, and the
+    scoring waveform is unchanged.
+    """
     if real_ffmpeg and not encoding._check_ffmpeg_available():
         pytest.skip("ffmpeg is required for the real audio/video round-trip")
-    num_frames, height, width = 49, 16, 16
-    sample_rate = 48000
+    height, width = 16, 16
     video = torch.arange(num_frames, dtype=torch.uint8)[:, None, None, None]
     video = video.expand(num_frames, height, width, 3).contiguous()
     audio = torch.linspace(-0.25, 0.25, audio_samples).repeat(2, 1)
@@ -393,24 +406,39 @@ def test_save_video_preserves_frames_and_raw_audio(
         write_wav = stack.enter_context(
             patch.object(encoder, "_write_wav", wraps=encoder._write_wav)
         )
-        if not real_ffmpeg:
+        if real_ffmpeg:
+            # Watch the real ffmpeg commands.
+            popen_kwargs = {"wraps": encoding.subprocess.Popen}
+        else:
             # Exercise the encoder and real WAV writing without an external binary. The mocked
             # process takes the clip in the serial path's single communicate() call.
             monkeypatch.setenv(encoding._PIPE_MODE_ENV, "serial")
             stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
-            stack.enter_context(patch.object(encoding.subprocess, "Popen", return_value=process))
+            popen_kwargs = {"return_value": process}
+        popen = stack.enter_context(patch.object(encoding.subprocess, "Popen", **popen_kwargs))
         saved = output.save(paths)
+    assert popen.call_count == (batch_size or 1)
+    for call in popen.call_args_list:
+        assert "-shortest" not in call.args[0]
     required_samples = math.ceil(num_frames * sample_rate / frame_rate)
     assert write_wav.call_count == (batch_size or 1)
     for i, call in enumerate(write_wav.call_args_list):
         saved_audio = torch.from_numpy(call.args[1])
-        assert saved_audio.shape == (max(audio_samples, required_samples), 2)
+        # Short audio is padded with silence and long audio is trimmed to the video's length.
+        assert saved_audio.shape == (required_samples, 2)
         audio_i = raw_audio if batch_size is None else raw_audio[i]
-        expected_audio = (audio_i.T * 32767).to(torch.int16)
-        torch.testing.assert_close(saved_audio[:audio_samples], expected_audio, rtol=0, atol=0)
-        assert torch.count_nonzero(saved_audio[audio_samples:]) == 0
+        expected_audio = (audio_i.T * 32767).to(torch.int16)[:required_samples]
+        kept = expected_audio.shape[0]
+        torch.testing.assert_close(saved_audio[:kept], expected_audio, rtol=0, atol=0)
+        assert torch.count_nonzero(saved_audio[kept:]) == 0
     if real_ffmpeg:
         for path in saved if isinstance(saved, list) else [saved]:
+            decoded_samples, duration = _decoded_audio_samples_and_duration(path, sample_rate)
+            # Every sample of the clip's length is kept; AAC adds less than one frame (1024
+            # samples) of padding at the end.
+            assert required_samples <= decoded_samples < required_samples + 1024
+            # The container ends with the video; the duration is printed in centiseconds.
+            assert duration <= num_frames / frame_rate + 1024 / sample_rate + 0.01
             decoded = subprocess.run(
                 [
                     encoding._get_ffmpeg_path(),
@@ -440,6 +468,34 @@ def test_save_video_preserves_frames_and_raw_audio(
     assert output.video is video
     torch.testing.assert_close(output.audio, raw_audio, rtol=0, atol=0)
     torch.testing.assert_close(output.video, raw_video, rtol=0, atol=0)
+
+
+def _decoded_audio_samples_and_duration(path: Path, sample_rate: int) -> tuple[int, float]:
+    """The audio samples ffmpeg decodes from ``path`` and the container duration it reports."""
+    decoded = subprocess.run(
+        [
+            encoding._get_ffmpeg_path(),
+            "-i",
+            str(path),
+            "-map",
+            "0:a:0",
+            "-f",
+            "s16le",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-",
+        ],
+        capture_output=True,
+        check=True,
+        timeout=30,
+    )
+    hours, minutes, seconds = re.search(
+        rb"Duration: (\d+):(\d+):(\d+\.\d+)", decoded.stderr
+    ).groups()
+    duration = int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    return len(decoded.stdout) // 2, duration
 
 
 def test_ffmpeg_encoder_pipes_noncontiguous_video_without_numpy_copy(
@@ -1030,3 +1086,234 @@ def test_batch_failure_never_raises_regardless_of_error_class(error_type):
         assert all(o.error is not None for o in outs)
     finally:
         fx.stop()
+
+
+_PRESET_ENV = "TRTLLM_VIDEO_ENCODING_X264_PRESET"
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [(None, ("medium", "23")), (" UltraFast", ("ultrafast", "23"))],
+    ids=["unset", "set"],
+)
+def test_an_mp4_save_defaults_to_the_preset_variable_and_crf_23(
+    tmp_path, monkeypatch, env, expected
+):
+    if env is None:
+        monkeypatch.delenv(_PRESET_ENV, raising=False)
+    else:
+        monkeypatch.setenv(_PRESET_ENV, env)
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    assert _saved_x264(output, tmp_path / "out.mp4") == expected
+    # The settings apply to that save only.
+    assert encoding._x264_settings.get() is None
+
+
+def _saved_x264(output, path, **save_kwargs):
+    """The libx264 preset and CRF of the ffmpeg command one ``save`` runs."""
+    (settings,) = _saved_x264_per_file(output, path, **save_kwargs)
+    return settings
+
+
+def _saved_x264_per_file(output, path, **save_kwargs):
+    """The libx264 preset and CRF of each ffmpeg command one ``save`` runs, in file order."""
+    commands = []
+    process = MagicMock(returncode=0)
+    process.communicate.return_value = (b"", b"")
+
+    def popen(cmd, **_kwargs):
+        commands.append(cmd)
+        return process
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch.object(encoding, "_get_video_encoder", return_value=encoding._FfmpegCliEncoder())
+        )
+        stack.enter_context(patch.object(encoding, "_get_ffmpeg_path", return_value="ffmpeg"))
+        stack.enter_context(patch.object(encoding.subprocess, "Popen", side_effect=popen))
+        stack.enter_context(patch.dict("os.environ", {encoding._PIPE_MODE_ENV: "serial"}))
+        output.save(path, **save_kwargs)
+    return [(cmd[cmd.index("-preset") + 1], cmd[cmd.index("-crf") + 1]) for cmd in commands]
+
+
+@pytest.mark.parametrize(
+    ("names", "save_kwargs", "expected"),
+    [
+        ("out.avi", {"format": "avi", "x264_crf": 18}, [("ultrafast", "23")]),
+        ("out.avi", {"format": "mp4"}, [("ultrafast", "23")]),
+        ("out.avi", {"x264_crf": 18}, [("ultrafast", "23")]),
+        (
+            ["a.avi", "b.mp4"],
+            {"x264_preset": "veryslow", "x264_crf": 18},
+            [("ultrafast", "23"), ("veryslow", "18")],
+        ),
+    ],
+    ids=["explicit-avi", "mp4-format-avi-path", "inferred-avi", "mixed-batch"],
+)
+def test_mp4_settings_leave_avi_on_the_server_preset_and_crf_23(
+    tmp_path, monkeypatch, names, save_kwargs, expected
+):
+    monkeypatch.setenv(_PRESET_ENV, "ultrafast")
+    batch = len(names) if isinstance(names, list) else 1
+    output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    path = [tmp_path / n for n in names] if isinstance(names, list) else tmp_path / names
+    assert _saved_x264_per_file(output, path, **save_kwargs) == expected
+    assert encoding._x264_settings.get() is None
+
+
+@pytest.mark.parametrize(
+    ("env", "save_kwargs", "expected"),
+    [
+        ("ultrafast", {}, ("ultrafast", "23")),
+        ("ultrafast", {"x264_preset": "veryslow"}, ("veryslow", "23")),
+        ("ultrafast", {"x264_crf": 30}, ("ultrafast", "30")),
+        ("ultrafast", {"x264_preset": "fast", "x264_crf": 0}, ("fast", "0")),
+        ("turbo", {"x264_preset": "fast"}, ("fast", "23")),
+    ],
+    ids=["server", "preset", "crf", "both", "preset-replaces-a-bad-variable"],
+)
+def test_save_keywords_override_the_mp4_settings_of_that_save(
+    tmp_path, monkeypatch, env, save_kwargs, expected
+):
+    monkeypatch.setenv(_PRESET_ENV, env)
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    assert _saved_x264(output, tmp_path / "out.mp4", **save_kwargs) == expected
+    assert encoding._x264_settings.get() is None
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["single", "batch"])
+def test_a_failed_encode_restores_the_caller_x264_settings(tmp_path, batch):
+    sentinel = encoding.X264Settings(preset="veryslow", crf=7)
+    seen = []
+
+    def failing_encode(*_args, **_kwargs):
+        seen.append(encoding._x264_settings.get())
+        raise RuntimeError("encoder failed")
+
+    output = VisualGenOutput(
+        video=torch.zeros(2 if batch else 1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24
+    )
+    path = [tmp_path / "a.mp4", tmp_path / "b.mp4"] if batch else tmp_path / "out.mp4"
+    token = encoding._x264_settings.set(sentinel)
+    try:
+        with (
+            patch.object(encoding, "save_videos" if batch else "save_video", failing_encode),
+            pytest.raises(RuntimeError, match="encoder failed"),
+        ):
+            output.save(path, x264_preset="fast", x264_crf=18)
+        assert seen == [encoding.X264Settings(preset="fast", crf=18)]
+        assert encoding._x264_settings.get() is sentinel
+    finally:
+        encoding._x264_settings.reset(token)
+
+
+def test_a_bad_preset_variable_is_refused_before_an_mp4_is_written(tmp_path, monkeypatch):
+    monkeypatch.setenv(_PRESET_ENV, "turbo")
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match="not a libx264 preset"),
+    ):
+        output.save(tmp_path / "out.mp4")
+    get_encoder.assert_not_called()
+
+
+def test_an_upstream_error_comes_before_the_mp4_settings(tmp_path):
+    output = VisualGenOutput(
+        video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24, error="boom"
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        output.save(tmp_path / "out.mp4", x264_crf=99)
+
+
+@pytest.mark.parametrize("name", ["out.png", "out.pt"], ids=["image", "tensor"])
+def test_saves_that_write_no_mp4_ignore_the_mp4_settings(tmp_path, name):
+    if name.endswith(".png"):
+        output = VisualGenOutput(image=torch.zeros(1, 8, 8, 3, dtype=torch.uint8))
+    else:
+        output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    saved = output.save(tmp_path / name, x264_preset="turbo", x264_crf=99)
+    assert Path(saved).exists()
+
+
+def test_an_avi_save_refuses_an_invalid_mp4_setting(tmp_path):
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match="x264_crf=99"),
+    ):
+        output.save(tmp_path / "out.avi", x264_crf=99)
+    get_encoder.assert_not_called()
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_an_avi_save_ignores_valid_mp4_settings(tmp_path, monkeypatch):
+    monkeypatch.delenv(_PRESET_ENV, raising=False)
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    saved = _saved_x264_per_file(output, tmp_path / "out.avi", x264_preset="veryslow", x264_crf=18)
+    assert saved == [("medium", "23")]
+
+
+@pytest.mark.parametrize(
+    ("names", "save_kwargs"),
+    [
+        ("out.avi", {"format": "mp4", "x264_preset": "fast"}),
+        (["a.mp4", "b.avi"], {"format": "MP4", "x264_crf": 0}),
+        ("out", {"format": "mp4", "x264_crf": 23}),
+    ],
+    ids=["avi-path", "uppercase-format-mixed-batch", "extensionless-single"],
+)
+def test_explicit_mp4_with_x264_options_requires_mp4_destinations(tmp_path, names, save_kwargs):
+    batch = len(names) if isinstance(names, list) else 1
+    output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    path = [tmp_path / name for name in names] if isinstance(names, list) else tmp_path / names
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match=r"requires an \.mp4 destination"),
+    ):
+        output.save(path, **save_kwargs)
+    get_encoder.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize(
+    "names",
+    [["a.avi", "b.mp4"], ["a.avi", "b"], "out.webm"],
+    ids=["mixed_batch", "batch_path_without_suffix", "unsupported_suffix_saved_as_mp4"],
+)
+def test_bad_mp4_settings_are_refused_before_any_file_is_written(tmp_path, names):
+    batch = len(names) if isinstance(names, list) else 1
+    output = VisualGenOutput(video=torch.zeros(batch, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    path = [tmp_path / n for n in names] if isinstance(names, list) else tmp_path / names
+    with (
+        patch.object(encoding, "_get_video_encoder") as get_encoder,
+        pytest.raises(ValueError, match="x264_crf=99"),
+    ):
+        output.save(path, x264_crf=99)
+    get_encoder.assert_not_called()
+
+
+def test_bad_mp4_settings_are_refused_on_a_host_without_ffmpeg(tmp_path):
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    with (
+        patch.object(encoding, "_get_video_encoder", return_value=encoding._PurePythonEncoder()),
+        pytest.raises(ValueError, match="x264_preset='turbo'"),
+    ):
+        output.save(tmp_path / "out.mp4", x264_preset="turbo")
+
+
+@pytest.mark.parametrize(
+    "save_kwargs",
+    [
+        {"x264_preset": "turbo"},
+        {"x264_crf": 52},
+        {"x264_crf": -1},
+        {"x264_crf": True},
+        {"x264_crf": "18"},
+    ],
+    ids=["preset", "crf-high", "crf-low", "crf-bool", "crf-str"],
+)
+def test_save_rejects_invalid_mp4_settings(tmp_path, save_kwargs):
+    output = VisualGenOutput(video=torch.zeros(1, 4, 8, 8, 3, dtype=torch.uint8), frame_rate=24)
+    with pytest.raises(ValueError, match="x264_"):
+        output.save(tmp_path / "out.mp4", **save_kwargs)

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton kernels for finish reasons, compact stop words, and selected logprobs."""
+"""Triton kernels for finish reasons, compact stop words, embedding bias, and selected logprobs."""
 
 import functools
 
@@ -13,6 +13,7 @@ __all__ = [
     "fused_write_finish_reasons",
     "compact_stop_words",
     "reorder_compact_stop_word_history",
+    "sparse_embedding_bias_add",
     "selected_raw_logprobs",
     "store_selected_logprobs",
 ]
@@ -274,6 +275,7 @@ def compact_stop_words(
     result = torch.empty(tokens.shape, device=tokens.device, dtype=torch.bool)
     if requests == 0:
         return result
+    step_stride, request_stride, beam_stride = tokens.stride()
     if not single_token_only:
         _compact_stop_history_kernel[(requests, beams)](
             metadata,
@@ -281,7 +283,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),
@@ -293,7 +297,9 @@ def compact_stop_words(
         slots,
         tokens,
         result,
-        *tokens.stride(),
+        step_stride,
+        request_stride,
+        beam_stride,
         requests,
         steps,
         beams,
@@ -306,7 +312,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),
@@ -860,4 +868,76 @@ def store_selected_logprobs(
         processed_rows,
         top_k,
         triton.next_power_of_2(max(32, top_k)),
+    )
+
+
+@triton.jit
+def _sparse_embedding_bias_add_kernel(
+    output_ptr,
+    output_rows_ptr,
+    entry_addrs_ptr,
+    entry_counts_ptr,
+    stride_output_row,
+    BLOCK: tl.constexpr,
+):
+    pair = tl.program_id(0)
+    tile = tl.program_id(1)
+    count = tl.load(entry_counts_ptr + pair).to(tl.int64)
+    tile_start = tile * BLOCK
+    if tile_start < count:
+        dst_row = tl.load(output_rows_ptr + pair).to(tl.int64)
+        offset = tile_start + tl.arange(0, BLOCK)
+        mask = offset < count
+        base_addr = tl.load(entry_addrs_ptr + pair)
+        token_ids_ptr = base_addr.to(tl.pointer_type(tl.int32))
+        # Values immediately follow token IDs in the packed 4-byte-aligned buffer.
+        values_ptr = (base_addr + count * 4).to(tl.pointer_type(tl.float32))
+        tok = tl.load(token_ids_ptr + offset, mask=mask, other=0).to(tl.int64)
+        bias = tl.load(values_ptr + offset, mask=mask, other=0.0)
+        out_ptrs = output_ptr + dst_row * stride_output_row + tok
+        val = tl.load(out_ptrs, mask=mask, other=0.0)
+        tl.store(out_ptrs, (val.to(tl.float32) + bias).to(val.dtype), mask=mask)
+
+
+def sparse_embedding_bias_add(
+    *,
+    output_cuda: torch.Tensor,
+    output_rows_cuda: torch.Tensor,
+    entry_addrs_cuda: torch.Tensor,
+    entry_counts_cuda: torch.Tensor,
+    max_entries: int,
+) -> None:
+    """Add per-row packed sparse biases into ``output_cuda`` in place.
+
+    Each entry in ``entry_addrs_cuda`` points to a device allocation holding
+    ``count`` int32 token IDs immediately followed by ``count`` float32 bias
+    values. The caller must keep those allocations alive and record their use
+    on the current CUDA stream.
+
+    Args:
+        output_cuda: Target logits ``[total_rows, vocab]`` with unit last stride, modified in place.
+        output_rows_cuda: Contiguous 1-D int32/int64 destination row indices ``[num_rows]``,
+            all distinct.
+        entry_addrs_cuda: Contiguous 1-D int64 device pointers ``[num_rows]``.
+        entry_counts_cuda: Contiguous 1-D int32/int64 entry counts ``[num_rows]``.
+        max_entries: Host upper bound on ``entry_counts_cuda`` for grid sizing.
+    """
+    num_rows = output_rows_cuda.numel()
+    if num_rows == 0 or max_entries <= 0:
+        return
+    assert output_cuda.stride(1) == 1, "output_cuda must have unit last stride"
+    assert output_rows_cuda.is_contiguous()
+    assert entry_addrs_cuda.is_contiguous()
+    assert entry_counts_cuda.is_contiguous()
+    assert entry_addrs_cuda.numel() == num_rows
+    assert entry_counts_cuda.numel() == num_rows
+    block = 1024 if max_entries >= 1024 else max(32, triton.next_power_of_2(max_entries))
+    tiles = triton.cdiv(max_entries, block)
+    _sparse_embedding_bias_add_kernel[(num_rows, tiles)](
+        output_cuda,
+        output_rows_cuda,
+        entry_addrs_cuda,
+        entry_counts_cuda,
+        output_cuda.stride(0),
+        BLOCK=block,
     )
