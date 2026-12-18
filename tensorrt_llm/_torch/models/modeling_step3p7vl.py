@@ -59,7 +59,6 @@ from ..peft.lora.ownership import DecoderLoraOwner
 from ..speculative import SpecMetadata
 from .modeling_multimodal_encoder import MultimodalEncoderMixin
 from .modeling_multimodal_utils import (
-    _is_mm_disagg,
     find_input_mm_embeds,
     fuse_input_embeds,
     get_multimodal_embeddings,
@@ -616,6 +615,7 @@ class Step3p7VisionEncoder(nn.Module, MultimodalEncoderMixin):
         if self.posemb_grid_size == grid_h and self.posemb_grid_size == grid_w:
             return self.positional_embedding[None, ...]
         pos_embed = self.positional_embedding
+        cls_token_embed = None
         if self.use_cls_token:
             cls_token_embed, pos_embed = pos_embed[:1], pos_embed[1:]
         pos_embed = (
@@ -730,7 +730,9 @@ class Step3p7VisionTower(nn.Module):
         vision_model_config = ModelConfig(
             pretrained_config=vision_config,
             mapping=Mapping(world_size=1, tp_size=1, rank=0),
-            attn_backend=getattr(model_config, "attn_backend", "TRTLLM"),
+            attn_backend=model_config.get_encoder_attention_backend(
+                "vision", model_config.attn_backend
+            ),
             skip_create_weights_in_init=False,
         )
         self.vision_model = Step3p7VisionEncoder(
@@ -1218,6 +1220,10 @@ class Step3p7VLForConditionalGeneration(nn.Module):
     benchmarks continue to use the original Step3p7 text path.
     """
 
+    supported_encoder_attention_backends = {
+        "vision": frozenset({"VANILLA", "TRTLLM", "FLASHINFER"})
+    }
+
     lora_owner = DecoderLoraOwner(module_path="language_model")
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs):
@@ -1238,7 +1244,7 @@ class Step3p7VLForConditionalGeneration(nn.Module):
         # so its PerceptionEncoder / HF submodules allocate real tensors instead
         # of meta tensors. This keeps the large text LLM on the fast meta-init
         # path while avoiding leftover meta tensors that would crash at runtime.
-        # Stays None in the disaggregated decode worker.
+        # Stays None with disable_mm_encoder.
         self.mm_encoder = None
 
     # ----- engine-facing surface (delegate to the inner causal LM) -------
@@ -1301,7 +1307,11 @@ class Step3p7VLForConditionalGeneration(nn.Module):
         allow_partial_loading: bool = False,
     ):
         """Split vision/text weights and delegate to the inner LM loader."""
-        if self.mm_encoder is None and not _is_mm_disagg() and hasattr(weights, "items"):
+        if (
+            self.mm_encoder is None
+            and not self.model_config.disable_mm_encoder
+            and hasattr(weights, "items")
+        ):
             # Construct the vision tower here, outside MetaInitMode, so its
             # PerceptionEncoder / HF submodules allocate real tensors. Move it
             # straight to CUDA (model_loader already ran model.to("cuda") for

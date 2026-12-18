@@ -19,7 +19,7 @@ import os
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields, make_dataclass
-from typing import Any, List, NamedTuple, Optional, Tuple, Union
+from typing import Any, List, NamedTuple, Optional, Tuple, TypeAlias, Union
 
 import torch
 from pydantic import BaseModel
@@ -40,6 +40,21 @@ _GENERATION_CONFIG_SAMPLING_FIELDS = frozenset(
         "temperature",
         "top_k",
         "top_p",
+    }
+)
+# The request-supplied fields recorded on SamplingParams: those the generation
+# config can fill in, plus fields an external serving engine request carries.
+_RECORDED_REQUEST_FIELDS = _GENERATION_CONFIG_SAMPLING_FIELDS | frozenset(
+    {
+        "beam_search_diversity_rate",
+        "frequency_penalty",
+        "logprobs_mode",
+        "presence_penalty",
+        "prompt_ignore_length",
+        "seed",
+        "top_p_decay",
+        "top_p_min",
+        "top_p_reset_ids",
     }
 )
 
@@ -107,6 +122,10 @@ class LogprobMode(StrEnum):
     RAW = "raw"
     """
     Return the raw log probabilities, i.e., the log probabilities calculated directly from the model output logits.
+    For single-beam requests, they exclude the embedding bias, the repetition, presence and frequency penalties, the
+    token bans (bad words, no-repeat n-grams and min_length), temperature, and top-k/top-p. Guided decoding and
+    logits processors still apply. Requests with a beam width above 1 return the log probabilities recorded in
+    their beam search history, so these exclusions do not apply to them.
     """
     PROCESSED = "processed"
     """
@@ -182,6 +201,27 @@ class BatchedLogitsProcessor(ABC):
         pass  # noqa
 
 
+EmbeddingBias: TypeAlias = tuple[tuple[int, float], ...]
+
+
+def _declares_eos(generation_config) -> bool:
+    """Whether generation_config.json names EOS token ids, which then take the model config's place.
+
+    Hugging Face derives a generation config from the model config only when the checkpoint ships
+    none.
+    """
+    return generation_config is not None and generation_config.eos_token_id is not None
+
+
+class _ModelEos(NamedTuple):
+    """Defaults materialized by the last setup, including the list that received extra EOS."""
+
+    end_id: int | None
+    pad_id: int | None
+    stop_token_ids: list[int] | None
+    added: frozenset[int]
+
+
 @dataclass(slots=True, kw_only=True)
 class SamplingParams:
     """Sampling parameters for text generation.
@@ -204,7 +244,10 @@ class SamplingParams:
         stop (str, List[str], optional): A string or a list of strings that stop the generation when they are generated. The returned output will not contain the stop strings unless include_stop_str_in_output is True. Defaults to None.
         stop_token_ids (List[int], optional): A list of token ids that stop the generation when they are generated. Defaults to None.
         include_stop_str_in_output (bool): Whether to include the stop strings in output text. Defaults to False.
-        embedding_bias (torch.Tensor, optional): The embedding bias tensor. Expected type is kFP32 and shape is [vocab_size]. Defaults to None.
+        embedding_bias (EmbeddingBias, torch.Tensor, List[float], optional): The embedding bias tensor in dense or sparse representation.
+            Dense representations can be torch.Tensor (float32 dtype, shape (vocab_size,)) or list of length vocab_size.
+            Sparse representation is a tuple of (vocabulary index, bias value) pairs. The behavior for repeated indices is undefined.
+            Defaults to None.
         logits_processor (tensorrt_llm.sampling_params.LogitsProcessor, List[tensorrt_llm.sampling_params.LogitsProcessor], optional): The logits postprocessor callback(s). Defaults to None.
             If a list, each processor is applied in order during generation (supported in PyTorch backend only).
         apply_batched_logits_processor (bool): Whether to apply batched logits postprocessor callback. Defaults to False.
@@ -262,6 +305,7 @@ class SamplingParams:
 
         guided_decoding (tensorrt_llm.sampling_params.GuidedDecodingParams, optional): Guided decoding params. Defaults to None.
         thinking_token_budget (int, optional): Experimental. Maximum number of tokens allowed inside a reasoning block. Set to -1 or None for unlimited. Defaults to None.
+        watermarking (bool, optional): Whether to watermark the generated text. Takes effect only when the engine is configured with `watermark_config`. None or True requests a watermark; False opts this request out (unless the engine sets `allow_request_opt_out=False`). Greedy and beam-search requests cannot carry a watermark and are generated normally. Defaults to None.
 
         ignore_eos (bool): Whether to ignore the EOS token and continue generating tokens after the EOS token is generated. Defaults to False.
         detokenize (bool): Whether to detokenize the output. Defaults to True.
@@ -291,7 +335,7 @@ class SamplingParams:
     include_stop_str_in_output: bool = False
     _stop_word_ids: Optional[List[List[int]]] = field(default=None, init=False, repr=False)
 
-    embedding_bias: Optional[torch.Tensor] = None
+    embedding_bias: Optional[Union[EmbeddingBias, torch.Tensor, List[float]]] = None
     logits_processor: Optional[Union[LogitsProcessor, List[LogitsProcessor]]] = None
     apply_batched_logits_processor: bool = False
 
@@ -348,6 +392,8 @@ class SamplingParams:
     guided_decoding: Optional[GuidedDecodingParams] = None
     thinking_token_budget: Optional[int] = None
 
+    watermarking: Optional[bool] = None
+
     # Tokenizer-related configs
     ignore_eos: bool = False
     detokenize: bool = True
@@ -355,6 +401,8 @@ class SamplingParams:
     truncate_prompt_tokens: Optional[int] = None
     skip_special_tokens: bool = True
     spaces_between_special_tokens: bool = True
+    # Some chat protocols need raw delimiters but omit a terminal tokenizer EOS from text.
+    _omit_chat_eos: bool = field(default=False, init=False, repr=False)
     # Currently, _stream_interval is only used to pass llm.args.stream_interval to tokenizer.
     # TODO: make this a per-request parameter.
     _stream_interval: Optional[int] = field(default=None, init=False, repr=False)
@@ -362,18 +410,16 @@ class SamplingParams:
     # request-provided. Serving adapters set this to preserve which fields were
     # explicitly present before they materialize their protocol defaults.
     _request_provided_fields: Optional[frozenset[str]] = field(default=None, init=False, repr=False)
+    _model_eos: _ModelEos | None = field(default=None, init=False, repr=False)
+    # Whether return_perf_metrics was enabled only by LLM.args.return_perf_metrics
+    # (rather than requested explicitly on this SamplingParams instance).
+    _return_perf_metrics_from_llm_args: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self):
         if self.pad_id is None:
             self.pad_id = self.end_id
 
         self.best_of = self.best_of or self.n
-
-        if self.embedding_bias is not None:
-            if isinstance(self.embedding_bias, torch.Tensor):
-                self.embedding_bias = self.embedding_bias.detach().clone()
-            else:
-                self.embedding_bias = torch.tensor(self.embedding_bias, dtype=torch.float32)
 
         self._validate()
 
@@ -436,6 +482,14 @@ class SamplingParams:
                 f"under the greedy decoding."
             )
 
+        # An empty stop string tokenizes to no tokens, and the sampler rejects a
+        # stop word without tokens while setting up the request, which fails
+        # every request in flight with it instead of just this one.
+        if self.stop is not None:
+            stop_strings = [self.stop] if isinstance(self.stop, str) else self.stop
+            if any(stop_string == "" for stop_string in stop_strings):
+                raise ValueError("stop must not contain an empty string")
+
         self.logprobs_mode = LogprobMode(self.logprobs_mode)
 
         if self.truncate_prompt_tokens is not None and self.truncate_prompt_tokens < 1:
@@ -468,8 +522,8 @@ class SamplingParams:
             raise ValueError("logprobs_simple_format is not supported with beam search")
 
     def _set_request_provided_fields(self, field_names: Iterable[str]) -> None:
-        """Record sampler fields explicitly supplied by a serving request."""
-        self._request_provided_fields = frozenset(field_names) & _GENERATION_CONFIG_SAMPLING_FIELDS
+        """Record which sampler fields a serving request explicitly supplied."""
+        self._request_provided_fields = frozenset(field_names) & _RECORDED_REQUEST_FIELDS
 
     def _apply_generation_config_defaults(self, generation_config: Mapping[str, Any]) -> None:
         """Apply compatible model defaults without overriding request values."""
@@ -579,17 +633,111 @@ class SamplingParams:
             top_p_decay=self.top_p_decay,
         )
 
+    @property
+    def _uses_model_eos(self) -> bool:
+        return self.end_id is None or (
+            self._model_eos is not None and self.end_id == self._model_eos.end_id
+        )
+
+    @property
+    def _model_eos_stop_token_ids(self) -> frozenset[int]:
+        # Replacing the list makes even previously injected ids explicit user stops.
+        if self._model_eos is not None and self.stop_token_ids is self._model_eos.stop_token_ids:
+            return self._model_eos.added
+        return frozenset()
+
+    def _reset_model_eos(self) -> None:
+        """Remove only the defaults owned by a previous model before reusing this request."""
+        if self._model_eos is None:
+            return
+        if self.end_id == self._model_eos.end_id:
+            self.end_id = None
+        if self._model_eos.pad_id is not None and self.pad_id == self._model_eos.pad_id:
+            self.pad_id = self.end_id
+        added = self._model_eos_stop_token_ids
+        if added and self.stop_token_ids:
+            self.stop_token_ids = [tid for tid in self.stop_token_ids if tid not in added] or None
+        self._model_eos = None
+
     def _setup(
-        self, tokenizer, hf_model_config, generation_config, add_special_tokens: bool = False
+        self,
+        tokenizer,
+        config_eos_token_id: Optional[Union[int, list[int]]],
+        generation_config,
+        add_special_tokens: bool = False,
     ) -> "SamplingParams":
+        """Fill in the end-of-generation defaults and tokenize the stop and bad strings.
+
+        `config_eos_token_id` is the EOS token id or ids the checkpoint's config.json names. It
+        applies only when neither the tokenizer nor `generation_config` declares an EOS.
+        """
+        self._reset_model_eos()
         if self.end_id is None:
             self.end_id = tokenizer.eos_token_id
-            self.pad_id = tokenizer.pad_token_id
+            added: frozenset[int] = frozenset()
+            if _declares_eos(generation_config):
+                eos = generation_config.eos_token_id
+                added = self._add_stop_token_ids([eos] if isinstance(eos, int) else eos)
+            elif self.end_id is None:
+                added = self._set_end_id_from_config(config_eos_token_id)
 
+            default_pad: int | None = None
             if self.pad_id is None:
-                self.pad_id = self.end_id
+                default_pad = tokenizer.pad_token_id
+                if default_pad is None:
+                    default_pad = self.end_id
+                self.pad_id = default_pad
+            self._model_eos = _ModelEos(self.end_id, default_pad, self.stop_token_ids, added)
 
-        def _encode(tokenizer, text, add_special_tokens):
+        self._setup_word_ids(tokenizer, add_special_tokens)
+
+        if self.end_id is None and not self.stop_token_ids and not self.ignore_eos:
+            # Not fatal: max_tokens or a stop condition of the request still ends it.
+            logger.warning_once(
+                "Could not resolve an end-of-generation token: neither the tokenizer, the model "
+                "config nor generation_config.json declares an EOS token id, so requests stop only "
+                "at max_tokens or a stop condition they set. Declare the EOS token in the "
+                "checkpoint, or set end_id in the LLM API's SamplingParams.",
+                key="sampling_params_no_eos",
+            )
+
+        return self
+
+    def _set_end_id_from_config(self, eos_token_id: int | list[int] | None) -> frozenset[int]:
+        """Take end_id from the EOS token id or ids the checkpoint's config.json names.
+
+        Checkpoints with multi-part chat formats may have no single terminator: their tokenizer
+        lists its control tokens as additional special tokens and declares no EOS token, and they
+        may ship no generation_config.json, while their config.json still names the EOS token id.
+        A list's first entry becomes end_id and the others stop tokens.
+        """
+        if isinstance(eos_token_id, list):
+            if eos_token_id:
+                self.end_id = eos_token_id[0]
+                return self._add_stop_token_ids(eos_token_id[1:])
+        elif eos_token_id is not None:
+            self.end_id = eos_token_id
+        return frozenset()
+
+    def _add_stop_token_ids(self, token_ids: Iterable[int]) -> frozenset[int]:
+        """Append the ids that are neither end_id nor stop tokens yet, to a copy of the list."""
+        stop_token_ids = list(self.stop_token_ids or [])
+        added_model_eos: list[int] = []
+        for token_id in token_ids:
+            if token_id != self.end_id and token_id not in stop_token_ids:
+                stop_token_ids.append(token_id)
+                added_model_eos.append(int(token_id))
+        self.stop_token_ids = stop_token_ids or None
+        return frozenset(added_model_eos)
+
+    def _setup_word_ids(self, tokenizer, add_special_tokens: bool = False) -> None:
+        """Tokenize the ``stop`` and ``bad`` strings into the token sequences the engine matches.
+
+        This only depends on the tokenizer, so it is needed whether or not ``end_id`` was
+        given explicitly.
+        """
+
+        def _encode(text):
             try:
                 return tokenizer.encode(text, add_special_tokens=add_special_tokens)
             except TypeError:
@@ -598,28 +746,11 @@ class SamplingParams:
 
         if self.bad is not None:
             strs = [self.bad] if isinstance(self.bad, str) else self.bad
-            self._bad_word_ids = [_encode(tokenizer, s, add_special_tokens) for s in strs]
+            self._bad_word_ids = [_encode(s) for s in strs]
 
         if self.stop is not None:
             strs = [self.stop] if isinstance(self.stop, str) else self.stop
-            self._stop_word_ids = [_encode(tokenizer, s, add_special_tokens) for s in strs]
-
-        # Add eos_token_id in generation_config to stop_token_ids
-        # The eos_token_id in generation_config are really mean to stop the text generation.
-        if generation_config is not None and generation_config.eos_token_id is not None:
-            if isinstance(generation_config.eos_token_id, int):
-                generation_config.eos_token_id = [generation_config.eos_token_id]
-            # else is always List[int]
-
-            if not self.stop_token_ids:
-                self.stop_token_ids = []
-            for stop_token in generation_config.eos_token_id:
-                if stop_token != self.end_id and stop_token not in self.stop_token_ids:
-                    self.stop_token_ids.append(stop_token)
-            if not self.stop_token_ids:
-                self.stop_token_ids = None
-
-        return self
+            self._stop_word_ids = [_encode(s) for s in strs]
 
     def _get_bad_words(self) -> List[List[int]]:
         words = []
@@ -702,18 +833,18 @@ class SamplingParams:
 
         config_kwargs["return_log_probs"] = self.logprobs is not None
         if self.prompt_logprobs is not None and not self.return_context_logits:
-            logger.info(
+            # Once per process: the serve route sets prompt_logprobs on every
+            # echoed completion request with logprobs (lm-eval sends tens of
+            # thousands).
+            logger.info_once(
                 "Since prompt_logprobs is requested but return_context_logits is False, "
                 "internally enabling context logits for prompt logprobs computation. "
-                "context logits will be dropped after computation as the user didn't explicitly request them."
+                "context logits will be dropped after computation as the user didn't explicitly request them.",
+                key="prompt_logprobs_internal_context_logits",
             )
-            # TODO: Find a more elegant way to do this.
-            # NOTE: This is an internal hack, so we can entirely avoid introducing
-            # `prompt_logprobs` into the executor bindings and further into
-            # model engine / sampler.
-            # This is because, prompt_logprobs is a derived quantity from
-            # context logits, and the capability to post-compute it
-            # already exists in the worker. (see _get_logprobs in base_worker.py)
+            # The context-output flag requests per-position predictions.
+            # Python workers carry prompt-logprob options separately to
+            # distinguish compact probability results from full logits.
             config_kwargs["return_context_logits"] = True
 
         if config_kwargs.get("additional_model_outputs") is not None:
@@ -767,6 +898,14 @@ _set_sampling_params_state = make_dataclass(
 def _restore_sampling_params(state: tuple) -> "SamplingParams":
     sampling_params = object.__new__(SamplingParams)
     _set_sampling_params_state(sampling_params, *state)
+    # Older positional pickles stored only the appended EOS ids in this slot.
+    added = sampling_params._model_eos
+    if isinstance(added, frozenset):
+        sampling_params._model_eos = (
+            _ModelEos(sampling_params.end_id, None, sampling_params.stop_token_ids, added)
+            if added
+            else None
+        )
     return sampling_params
 
 

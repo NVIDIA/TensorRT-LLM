@@ -405,12 +405,49 @@ TEST_F(LoraCacheTest, evictionPreservesCacheOnFailure)
     EXPECT_EQ(cache.determineNumPages(1), 2);
     EXPECT_EQ(cache.determineNumPages(2), 1);
 
+    // One page remains available: a 1-page task fits exactly, a 2-page task does not.
+    std::vector<int32_t> onePageConfig{mModelConfig->getLoraModules().at(0).value(), 0, 1};
+    TensorPtr onePageKeys = ITensor::wrap(onePageConfig, ITensor::makeShape({1, 3}));
+    std::vector<int32_t> twoPageConfig{
+        mModelConfig->getLoraModules().at(0).value(), 0, 1, mModelConfig->getLoraModules().at(1).value(), 0, 1};
+    TensorPtr twoPageKeys = ITensor::wrap(twoPageConfig, ITensor::makeShape({2, 3}));
+    EXPECT_TRUE(cache.fits(onePageKeys));
+    EXPECT_FALSE(cache.fits(twoPageKeys));
+
     // Retry the same task ID: the last candidate now supplies exactly enough pages.
     putSyntheticTask(cache, 3, 2);
     EXPECT_TRUE(cache.isLoaded(3));
     EXPECT_EQ(cache.determineNumPages(3), 2);
     EXPECT_TRUE(cache.isLoaded(1));
     EXPECT_FALSE(cache.has(2));
+    EXPECT_FALSE(cache.fits(onePageKeys));
+
+    // Failing copyTask into an undersized device cache restores host task loaded=true and removes
+    // the incomplete device entry (concurrency/TSan coverage is verified out-of-tree).
+    LoraCachePageManagerConfig smallDevConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 1, 1, 1, 64, 1);
+    LoraCache smallDevCache(smallDevConfig, *mModelConfig, *mWorldConfig, *mManager);
+    EXPECT_THAT([&] { cache.copyTask(1, smallDevCache, /*markDone=*/false); },
+        testing::Throws<std::runtime_error>(
+            testing::Property(&std::runtime_error::what, testing::HasSubstr("Couldn't claim pages during copyTask"))));
+    EXPECT_TRUE(cache.isLoaded(1));
+    EXPECT_FALSE(smallDevCache.has(1));
+
+    // copyTask with markDone=true transitions the device task to done via moveTaskToDoneLocked,
+    // and markAllDone() moves every remaining loaded in-progress host task to done.
+    LoraCachePageManagerConfig devConfig(MemoryType::kGPU, tensorrt_llm::DataType::kFLOAT, 2, 2, 1, 64, 1);
+    LoraCache devCache(devConfig, *mModelConfig, *mWorldConfig, *mManager);
+    cache.copyTask(1, devCache, /*markDone=*/true);
+    EXPECT_TRUE(devCache.isLoaded(1));
+    EXPECT_TRUE(devCache.isDone(1));
+
+    cache.markAllDone();
+    EXPECT_TRUE(cache.isDone(1));
+    EXPECT_TRUE(cache.isDone(3));
+    // Both tasks in the 4-page host cache are now evictable, so a 4-page task can reclaim them.
+    putSyntheticTask(cache, 4, 4);
+    EXPECT_TRUE(cache.isLoaded(4));
+    EXPECT_FALSE(cache.has(1));
+    EXPECT_FALSE(cache.has(3));
 }
 
 TEST_F(LoraCacheTest, splitTransposeCpu)

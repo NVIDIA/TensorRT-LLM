@@ -60,14 +60,20 @@ _CPU_STAGE_NAMES = set(
 )
 
 
-def _docs_rule() -> DocsRule:
+def _docs_rule(
+    cpu_tests: tuple[str, ...] = (
+        "unittest/tools",
+        "unittest/usage -k telemetry",
+        "unittest/_torch/memory",
+    ),
+) -> DocsRule:
     yaml_index = YAMLIndex()
     yaml_index.blocks = [
         Block(
             yaml_stem=CPU_TEST_YAML_STEM,
             block_index=0,
             condition={},
-            tests=["unittest/tools", "unittest/usage -k telemetry", "unittest/_torch/memory"],
+            tests=list(cpu_tests),
         ),
         Block(
             yaml_stem="l0_h100",
@@ -170,6 +176,15 @@ def test_docs_rule_preserves_registered_consumers_without_unrelated_cpu_tests() 
     )
 
 
+def test_docs_rule_skips_a_directory_entry_that_ignores_the_consumer() -> None:
+    schema_test = "unittest/llmapi/test_trtllm_serve_config_schemas.py"
+    rule = _docs_rule((f"unittest/llmapi --ignore={schema_test}", schema_test))
+    result = rule.apply(PRInputs(changed_files=["docs/source/conf.py"], diffs={}))
+
+    assert result is not None and result.scope == "docsonly"
+    assert result.block_filters == {(CPU_TEST_YAML_STEM, 0): {schema_test: {schema_test}}}
+
+
 def test_docs_rule_routes_non_docs_markdown_to_docs_build_only() -> None:
     result = DocsRule(YAMLIndex(), {}).apply(
         PRInputs(changed_files=["README.md", "examples/eagle/guide.rst"], diffs={})
@@ -195,7 +210,7 @@ def test_codeowners_is_exact_path_noop() -> None:
 
 def test_documentation_does_not_trigger_backend_rules() -> None:
     assert not _is_agent_flow_claim("agent-flow/guide.rst")
-    assert not _is_mv2_claim("tensorrt_llm/_torch/_experimental/modeling_v2/guide.rst")
+    assert not _is_mv2_claim("tensorrt_llm/_torch/modeling_v2/guide.rst")
     assert not _is_openengine_claim("tensorrt_llm/grpc/openengine/guide.rst")
     assert not _is_spec_claim("examples/eagle/guide.rst")
     assert not _is_vg_claim("examples/visual_gen/guide.rst")
@@ -274,6 +289,7 @@ def _docstring_pr(tmp_path: Path, before: str, source: str, path: str) -> PRInpu
         ".github/ISSUE_TEMPLATE/guide.md",
         ".codex/skills/new/README.rst",
         ".claude/skills/new/README.md",
+        "skills/new/SKILL.md",
     ),
 )
 def test_noop_metadata_documentation_adds_no_docs_contribution(path: str) -> None:
@@ -549,10 +565,25 @@ def test_out_of_scope_rule_removes_ruff_config_preflight_blockers(tmp_path: Path
             "[tool.autoflake]\nremove_unused_variables = false\n",
             "[tool.autoflake]\nremove_unused_variables = true\n",
         ),
-        ('[tool.mypy]\nfiles = ["old"]\n', '[tool.mypy]\nfiles = ["new"]\n'),
         (
-            '[[tool.mypy.overrides]]\nmodule = "old"\n',
-            '[[tool.mypy.overrides]]\nmodule = "new"\n',
+            '[tool.pyrefly]\nproject-includes = ["old"]\n',
+            '[tool.pyrefly]\nproject-includes = ["new"]\n',
+        ),
+        (
+            '[[tool.pyrefly.sub-config]]\nmatches = "old"\n',
+            '[[tool.pyrefly.sub-config]]\nmatches = "new"\n',
+        ),
+        (
+            '[tool.pyrefly-tests]\nsearch-path = ["old"]\n',
+            '[tool.pyrefly-tests]\nsearch-path = ["new"]\n',
+        ),
+        (
+            '[tool.pyrefly-tests.errors]\nmissing-argument = "error"\n',
+            '[tool.pyrefly-tests.errors]\nmissing-argument = "ignore"\n',
+        ),
+        (
+            '[tool.pyrefly-exclusions]\nsymbols = ["old"]\n',
+            '[tool.pyrefly-exclusions]\nsymbols = ["new"]\n',
         ),
     ),
 )
@@ -582,6 +613,14 @@ def test_out_of_scope_rule_claims_static_check_tables_as_noop(
         (
             "[build-system]\nrequires = []\n[tool.ruff]\nfix = false\n",
             '[build-system]\nrequires = ["new"]\n[tool.ruff]\nfix = true\n',
+        ),
+        (
+            '[project]\ndependencies = ["old"]\n[tool.pyrefly-tests]\nsearch-path = ["old"]\n',
+            '[project]\ndependencies = ["new"]\n[tool.pyrefly-tests]\nsearch-path = ["new"]\n',
+        ),
+        (
+            '[tool.pyrefly-tests-extra]\nvalue = "old"\n',
+            '[tool.pyrefly-tests-extra]\nvalue = "new"\n',
         ),
         ('description = """old\n[tool.ruff]\n"""\n', 'description = """new\n[tool.ruff]\n"""\n'),
         ('["tool".ruff]\nfix = false\n', '["tool".ruff]\nfix = true\n'),
@@ -632,6 +671,12 @@ def test_out_of_scope_rule_preserves_non_lint_and_ambiguous_toml_impact(
         ".claude/skills/trtllm-test-specialist/references/test_config_template.yaml",
         ".claude/new-config.yaml",
         ".claude/scripts/new-helper.py",
+        ".agents/skills/trtllm-invalid-case-cleanup/evals/evals.json",
+        "skills/trtllm-serve-config-guide/SKILL.md",
+        "skills/trtllm-serve-config-guide/BENCHMARK.md",
+        "skills/trtllm-serve-config-guide/skill.oms.sig",
+        "skills/trtllm-serve-config-guide/evals/evals.json",
+        "skills/new/scripts/new-helper.py",
         "LICENSE",
         ".pre-commit-config.yaml",
         "agent-flow/.pre-commit-config.yaml",
@@ -848,6 +893,9 @@ def test_noop_directory_filename_policy_handles_clang_configs(path: str) -> None
         ".codex-extra/new-config.toml",
         "nested/.claude/new-config.yaml",
         "nested/.codex/new-config.toml",
+        "skills-extra/new/SKILL.md",
+        "nested/skills/new/SKILL.md",
+        "tensorrt_llm/skills/new-config.yaml",
         ".devcontainer/new-config.json",
         ".devcontainer/make_env.py",
         "jenkins/current_image_tags.properties",
@@ -989,7 +1037,7 @@ def test_gpu_test_entrypoint_does_not_add_cpu_stages(tmp_path: Path) -> None:
     test_db = tmp_path / "tests/integration/test_lists/test-db"
     test_db.mkdir(parents=True)
     (test_db / "l0_cpu.yml").write_text("l0_cpu:\n- tests: [unittest/other]\n")
-    (test_db / "l0_a10.yml").write_text("l0_a10:\n- tests: [test_gpu.py]\n")
+    (test_db / "l0_a100.yml").write_text("l0_a100:\n- tests: [test_gpu.py]\n")
     input_path = tmp_path / "input.json"
     input_path.write_text(
         json.dumps({"changed_files": ["tests/integration/defs/test_gpu.py"], "diffs": {}})

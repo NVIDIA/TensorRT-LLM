@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import textwrap
+import weakref
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -56,9 +57,10 @@ from tensorrt_llm._torch.models.modeling_deepseekv41 import (
     DeepseekV41Attention,
     DeepseekV41ForCausalLM,
     DeepseekV41Model,
+    _EngramKvPair,
 )
 from tensorrt_llm._torch.modules.mhc.hyper_connection import HCState
-from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig
+from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, DSparkDecodingConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantAlgo
 
@@ -66,6 +68,103 @@ __extra_import_path__ = ["~/tests/integration"]
 from defs.deepseek_v41_serving import model_kwargs as serving_model_kwargs
 
 # Configuration and checkpoint topology
+
+
+@pytest.mark.parametrize(
+    "capability,tp_size,attention_dp,pair_on_consumer,schedule",
+    [
+        ((10, 7), 8, False, True, {0: (1, 14)}),
+        ((10, 7), 4, False, False, {0: (1,), 2: (14,)}),
+        ((10, 3), 8, False, False, {0: (1, 14)}),
+        ((10, 7), 8, True, True, {}),
+    ],
+    ids=["sm107-tp8", "sm107-tp4", "sm103-tp8", "sm107-attention-dp"],
+)
+def test_engram_projection_schedule_follows_topology(
+    capability: tuple[int, int],
+    tp_size: int,
+    attention_dp: bool,
+    pair_on_consumer: bool,
+    schedule: dict[int, tuple[int, ...]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def init_base(model: DeepseekV41Model, model_config: ModelConfig) -> None:
+        nn.Module.__init__(model)
+        model.engram_layer_ids = [1, 14]
+        model.use_engram = True
+
+    monkeypatch.setattr(v4.DeepseekV4Model, "__init__", init_base)
+    monkeypatch.setattr(DeepseekV41Model, "_resolve_replay_policy", lambda self, config: (None, 0))
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: capability)
+    monkeypatch.setattr(v41, "get_sm_version", lambda: capability[0] * 10 + capability[1])
+    monkeypatch.setattr(v41, "is_blackwell_datacenter", lambda: capability == (10, 3))
+    monkeypatch.setattr(v41, "decode_stream_priority", lambda _: 0)
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    model_config = SimpleNamespace(
+        mapping=Mapping(world_size=tp_size, tp_size=tp_size, enable_attention_dp=attention_dp),
+        pretrained_config=SimpleNamespace(hidden_size=5120),
+        extra_attrs={},
+        max_num_tokens=2048,
+        use_cuda_graph=capability == (10, 3),
+        cuda_graph_batch_sizes=(128, 384),
+        spec_config=DSparkDecodingConfig(max_draft_len=3),
+    )
+    model = DeepseekV41Model(model_config)
+    assert model._mhc_graph_rows == (1536 if capability == (10, 3) else 0)
+    assert model._engram_pair_on_consumer is pair_on_consumer
+    assert model._engram_projection_schedule == schedule
+
+
+def test_engram_consumer_pair_schedule_at_row_limit() -> None:
+    gather = Mock()
+    gather.supports_pair.return_value = True
+    layer = SimpleNamespace(engram=SimpleNamespace(_ll_allgather=gather))
+    model = SimpleNamespace(
+        _engram_projection_schedule={0: (1, 14)},
+        _engram_pair_on_consumer=True,
+        _engram_precompute_eligible=lambda target, embedding: True,
+        layers={1: layer, 14: layer},
+    )
+    lookup = DeepseekV41Model._engram_lookup_pair
+    at_limit = {i: torch.empty(8, 16) for i in (1, 14)}
+    above_limit = {i: torch.empty(9, 16) for i in (1, 14)}
+    assert lookup(model, 0, at_limit) == ([1, 14], gather)
+    assert lookup(model, 0, above_limit) == ([1], None)
+    assert lookup(model, 2, above_limit) == ([14], None)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires two CUDA streams")
+def test_engram_wkv_pair_joins_projection_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    consumer, producer = torch.cuda.current_stream(), torch.cuda.Stream()
+    published = torch.arange(16, device="cuda", dtype=torch.float32).reshape(2, 8)
+    producer.wait_stream(consumer)
+    with torch.cuda.stream(producer):
+        first = published.clone()
+        second = -published
+        ready = producer.record_event()
+
+    waits = []
+    wait_event = torch.cuda.Stream.wait_event
+
+    def record_wait(stream, event):
+        waits.append((stream, event))
+        wait_event(stream, event)
+
+    def gather_pair(*shards):
+        assert torch.cuda.current_stream() == consumer
+        assert waits == [(consumer, ready)]
+        return tuple(torch.cat((shard, shard + 100), dim=1) for shard in shards)
+
+    gather = SimpleNamespace(gather_pair=Mock(side_effect=gather_pair))
+    monkeypatch.setattr(torch.cuda.Stream, "wait_event", record_wait)
+    pair = _EngramKvPair.on_first_use(gather, (first, second), ready)
+    gather.gather_pair.assert_not_called()
+    for index, expected in enumerate((published, -published)):
+        torch.testing.assert_close(pair.take(index), torch.cat((expected, expected + 100), dim=1))
+    gather.gather_pair.assert_called_once()
+    assert waits == [(consumer, ready)]
+
 
 # The released DeepSeek-V4.1-Flash topology: 40 decoder layers + 3 DSpark stages.
 # [0, 0] + [2] * 18 + [1] * 20 + [0, 0, 0]
@@ -712,6 +811,7 @@ def test_composite_config_refuses_to_drop_the_quantization_policy(monkeypatch):
         text_config={"quantization_config": explicit},
         quantization_config=RELEASE_QUANT_CONFIG,
     )
+    assert isinstance(cfg.text_config, DeepseekV41TextConfig)
     assert cfg.text_config.quantization_config == explicit
 
     # An unquantized checkpoint stays unquantized on both levels.
@@ -922,6 +1022,7 @@ def test_release_config_exposes_every_text_field_off_the_composite():
     # tower is `deepseek_v41_text`. Forwarding must not shadow the composite's own,
     # so its value is checked separately rather than against the sub-config.
     assert config.model_type == raw["model_type"] == "deepseek_v41"
+    assert isinstance(config.text_config, DeepseekV41TextConfig)
     assert config.text_config.model_type == raw["text_config"]["model_type"]
 
     for key, value in raw["text_config"].items():
@@ -1171,6 +1272,15 @@ def _build_release_model(*, bounded_replay_on_generation=False):
     # Construct on the host: a ``torch.device("cuda")`` default-device context
     # breaks YaRN RoPE table creation, which calls ``.numpy()``.
     torch.cuda.set_device(0)
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
+        candidate_consumer_requirement,
+    )
+
+    missing = candidate_consumer_requirement(
+        text.index_n_heads, text.index_head_dim, text.candidate_block_size
+    )
+    if missing is not None:
+        pytest.skip(f"The release checkpoint's candidate-consumer layers need {missing}")
     return v41.DeepseekV41ForCausalLM(model_config)
 
 
@@ -1902,6 +2012,13 @@ def test_csa2_subtrees_load_once_before_shared_walk(monkeypatch, case):
 
 
 class _ReplayMetadata(_FakeMetadata):
+    begin_model_forward: Mock
+    csa2_decoder_capture_lens: tuple[int, ...] | None
+    csa2_remote_tail_mode: str | None
+    csa2_remote_tail_starts: list[int]
+    decoder_context_ends: tuple[int, ...] | None
+    num_generations: int
+
     _get_csa2_buffer = CSA2TrtllmMetadata._get_csa2_buffer
     _copy_host = CSA2TrtllmMetadata._copy_host
     _copy_csa2_tensor = CSA2TrtllmMetadata._copy_csa2_tensor
@@ -1949,6 +2066,7 @@ def _make_policy_case() -> tuple[DeepseekV41Model, SimpleNamespace]:
     model.num_hidden_layers = num_layers
     model.layers = layers
     model.engram_layer_ids = []
+    model._engram_context_overlap = False
     layout = SimpleNamespace(kv_source_layer_ids=[last_source], window_size=window)
     config = SimpleNamespace(
         sparse_attention_config=SimpleNamespace(
@@ -1989,7 +2107,7 @@ def test_attention_dp_replay_policy_requires_uniform_layer_schedule(
     config.mapping.enable_attention_dp = attention_dp
     config.extra_attrs["bounded_replay_on_generation"] = remote_tail
 
-    expected = (20, 128) if not attention_dp or not remote_tail or allowed else (None, 0)
+    expected = (20, 140) if not attention_dp or not remote_tail or allowed else (None, 0)
     assert model._resolve_replay_policy(config) == expected
     assert model.ced_kv_precompute is (expected[0] == 20)
 
@@ -2022,7 +2140,7 @@ def test_remote_tail_attention_dp_policy_keeps_unsupported_paths_disabled(
     elif unsupported == "speculative":
         config.spec_config = SimpleNamespace(
             spec_dec_mode=SimpleNamespace(is_dspark=lambda: True),
-            draft_is_embedded_in_target=True,
+            draft_is_embedded_in_target=False,
             target_layer_ids=[10, 20],
         )
     elif unsupported == "late-engram":
@@ -2073,14 +2191,15 @@ def test_replay_uses_pool_policy_independently_of_requests(
     model._decoder_replay_reuse_warning_emitted = False
     metadata = _ReplayMetadata([257, 6], num_contexts=1)
     metadata.kv_cache_manager.enable_block_reuse = True
+    metadata.kv_cache_manager.enable_swa_scratch_reuse = True
     metadata.kv_cache_manager.has_private_swa_suffix = Mock(return_value=private_decoder)
     requests = [SimpleNamespace(py_ced_replay=None)] if pass_requests else None
     split, plan = model._plan_bounded_replay(metadata, all_rows, requests)
     metadata.kv_cache_manager.has_private_swa_suffix.assert_called_once_with(20)
     if private_decoder:
         assert split == 20
-        assert plan.replay_seq_lens.tolist() == ([257, 6] if all_rows else [128, 6])
-        assert plan.swa_floors == ([0, 0] if all_rows else [129, 0])
+        assert plan.replay_seq_lens.tolist() == ([257, 6] if all_rows else [140, 6])
+        assert plan.swa_floors == ([0, 0] if all_rows else [117, 0])
     else:
         assert split is None and plan is None
 
@@ -2114,6 +2233,7 @@ def test_adp_replay_counts_follow_final_execution(monkeypatch, mode, speculative
     model._decoder_replay_reuse_warning_emitted = False
     metadata = _ReplayMetadata([257], num_contexts=1)
     metadata.mapping = Mapping(world_size=2, tp_size=2, rank=0, enable_attention_dp=True)
+    metadata.kv_cache_manager.enable_swa_scratch_reuse = True
     metadata.kv_cache_manager.has_private_swa_suffix = Mock(return_value=True)
     if mode in ("final_window", "all_empty"):
         metadata.decoder_context_ends = (1024,)
@@ -2134,6 +2254,22 @@ def test_adp_replay_counts_follow_final_execution(monkeypatch, mode, speculative
         else local_rows
     )
     peer_rows = 0 if mode == "all_empty" else 513 if mode in ("unprepared", "decode_graph") else 128
+    # Plans that rewrite local metadata (here: row compaction) must run whatever the peers'
+    # counts are.
+    required = int(
+        mode
+        in (
+            "compact",
+            "final_window",
+            "all_empty",
+            "late_full_states",
+            "late_padding",
+            "prefill_graph",
+        )
+    )
+    plan = metadata.decoder_replay_plan
+    assert int(plan is not None and plan.updates_local_metadata) == required
+    peer_required = int(mode not in ("unprepared", "decode_graph"))
     if speculative:
         from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
             DecoderInputPreparer,
@@ -2141,29 +2277,39 @@ def test_adp_replay_counts_follow_final_execution(monkeypatch, mode, speculative
 
         gather = Mock(
             return_value=torch.tensor(
-                [[local_rows, decoder_rows, 6, 1, 1], [513, peer_rows, 9, 2, 2]]
+                [
+                    [local_rows, decoder_rows, required, 6, 1, 1, 3],
+                    [513, peer_rows, peer_required, 9, 2, 2, 0],
+                ]
             )
         )
         inputs = SimpleNamespace(
             _config=SimpleNamespace(enable_attention_dp=True),
             mapping=metadata.mapping,
             dist=SimpleNamespace(tp_cp_allgather_int64=gather),
+            cuda_graph_runner=None,
         )
-        spec = SimpleNamespace(dp_num_tokens=lambda: 6, seq_lens=[6], num_generations=1)
+        spec = SimpleNamespace(
+            dp_num_tokens=lambda: 6, seq_lens=[6], num_generations=1, runtime_draft_len=3
+        )
         metadata.all_rank_num_tokens, spec_counts = (
             DecoderInputPreparer._get_all_rank_num_tokens_and_spec_counts(inputs, metadata, spec)
         )
-        assert spec_counts == [[6, 9], [1, 2], [1, 2]]
-        gather.assert_called_once_with([local_rows, decoder_rows, 6, 1, 1])
+        assert spec_counts == [[6, 9], [1, 2], [1, 2], [3, 0]]
+        gather.assert_called_once_with([local_rows, decoder_rows, required, 6, 1, 1, 3])
     else:
-        gather = Mock(return_value=torch.tensor([[local_rows, decoder_rows], [513, peer_rows]]))
+        gather = Mock(
+            return_value=torch.tensor(
+                [[local_rows, decoder_rows, required], [513, peer_rows, peer_required]]
+            )
+        )
         metadata.all_rank_num_tokens = get_all_rank_num_tokens(
             metadata,
             enable_attention_dp=True,
             mapping=metadata.mapping,
             dist=SimpleNamespace(tp_allgather_int64=gather),
         )
-        gather.assert_called_once_with([local_rows, decoder_rows])
+        gather.assert_called_once_with([local_rows, decoder_rows, required])
     if mode == "late_full_states":
         with pytest.raises(ValueError, match="Full token states must be requested"):
             model._plan_bounded_replay(metadata, True)
@@ -2342,6 +2488,7 @@ def test_empty_decoder_moe_runs_expert_communication_without_local_gemms():
     module.shared_experts = Mock(side_effect=AssertionError("empty shared expert GEMM"))
     module.event_dict = {EventType.Main: None, EventType.MoeShared: None}
     module.aux_stream = None
+    module.eager_overlap_min_tokens = None
     with patch(
         "torch.ops.trtllm.dsv3_router_gemm_op", side_effect=AssertionError("empty router GEMM")
     ):
@@ -2384,12 +2531,12 @@ def test_model_boundary_preserves_full_cache_and_compacts_query_rows(
 ) -> None:
     monkeypatch.delenv("TRTLLM_V41_DECODER_BOUNDED_REPLAY", raising=False)
     torch.manual_seed(4120)
-    lengths = [129, 7, 6]
+    lengths = [141, 7, 6]
     layer, state = _make_boundary(sum(lengths))
     metadata = _ReplayMetadata(lengths, num_contexts=2)
     model, config = _make_policy_case()
     policy = DeepseekV41Model._resolve_replay_policy(model, config)
-    assert policy == (20, 128)
+    assert policy == (20, 140)
     assert model.ced_kv_precompute
     model.decoder_replay_split, model.decoder_replay_window = policy
     model._decoder_replay_observed = False
@@ -2421,7 +2568,7 @@ def test_model_boundary_preserves_full_cache_and_compacts_query_rows(
     torch.testing.assert_close(new_ids, ids[plan.rows])
     torch.testing.assert_close(new_state.residual, state.residual[plan.rows])
     torch.testing.assert_close(new_state.pre_mix, state.pre_mix[plan.rows])
-    assert metadata.seq_lens.tolist() == [128, 7, 6]
+    assert metadata.seq_lens.tolist() == [140, 7, 6]
     assert metadata.kv_cache_params.num_cached_tokens_per_seq == [1, 0, 0]
     # A later request must not see the cache-only marker from this forward.
     restored = model._exit_bounded_replay(plan, metadata, new_state.residual)
@@ -2459,6 +2606,7 @@ def test_remote_tail_source_reuses_boundary_collapse(
         mapping=Mapping(world_size=4, tp_size=4, enable_attention_dp=attention_dp)
     )
     model.use_engram = False
+    model._engram_context_overlap = False
     model.hc_mult = 4
     model.num_hidden_layers = 2
     model.decoder_replay_split = 1
@@ -2681,11 +2829,43 @@ def test_context_only_logits_do_not_call_omitted_output_head():
         head(hidden_states)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "tuning,multi_stream,capturing",
+    [(True, False, False), (False, False, False), (True, True, False), (True, False, True)],
+)
+def test_mhc_grid_tuning_in_model_forward(
+    monkeypatch: pytest.MonkeyPatch, tuning: bool, multi_stream: bool, capturing: bool
+) -> None:
+    model = DeepseekV41Model.__new__(DeepseekV41Model)
+    nn.Module.__init__(model)
+    model.disagg_context_only = False
+    model._mhc_graph_rows = 1536
+    model.layers = [
+        Mock(spec=v41.DeepseekV41DecoderLayer, _mhc_coeff_stream=stream, hc_ffn=Mock())
+        for stream in (None, object(), object())
+    ]
+    monkeypatch.setattr(v41.AutoTuner, "_instance", SimpleNamespace(is_tuning_mode=tuning))
+    monkeypatch.setattr(v41, "do_multi_stream", lambda: multi_stream)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capturing)
+    monkeypatch.setattr(v4.DeepseekV4Model, "forward", Mock())
+
+    model.forward(SimpleNamespace(begin_model_forward=Mock()))
+    first, local, other = (layer.hc_ffn.tune_split_coefficients for layer in model.layers)
+    first.assert_not_called()
+    other.assert_not_called()
+    if tuning and not multi_stream and not capturing:
+        local.assert_called_once_with(1536)
+    else:
+        local.assert_not_called()
+
+
 @pytest.mark.parametrize("mode", [None, "source", "destination"])
 def test_context_only_forward_routes_warmup_to_source_and_refuses_destination(monkeypatch, mode):
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     nn.Module.__init__(model)
     model.disagg_context_only = True
+    model._engram_context_overlap = False
     metadata = SimpleNamespace(
         csa2_remote_tail_mode=mode, begin_model_forward=Mock(), all_rank_num_tokens=None
     )
@@ -2832,6 +3012,7 @@ def test_context_only_model_keeps_exact_prefix_and_boundary_parameter_inventory(
         for name, parameter in full_model.named_parameters()
     }
     split = full_model.model.decoder_replay_split
+    num_embeddings = full_model.lm_head.num_embeddings
     assert split == 5
     assert not full_model.model.disagg_context_only
     assert "csa2_context_swa_layer_limit" not in full_model.model_config.extra_attrs
@@ -2840,6 +3021,7 @@ def test_context_only_model_keeps_exact_prefix_and_boundary_parameter_inventory(
     monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
     model = _build_context_only_inventory_model()
     assert model.model.disagg_context_only
+    assert model.lm_head.num_embeddings == num_embeddings
     assert model.model_config.extra_attrs["csa2_context_swa_layer_limit"] == split
     assert model.model.ced_kv_precompute
     assert len(model.model.layers) == model.config.num_hidden_layers == len(V41_TINY_RATIOS)
@@ -3014,6 +3196,8 @@ def test_model_boundary_resets_routing_and_preserves_layer_guard(monkeypatch):
     model = DeepseekV41Model.__new__(DeepseekV41Model)
     torch.nn.Module.__init__(model)
     model.disagg_context_only = False
+    model.use_engram = False
+    model._engram_context_overlap = False
     argument = object()
     outputs = []
 
@@ -3305,6 +3489,8 @@ class _MHC(nn.Module):
         pre: torch.Tensor,
         norm_weight: torch.Tensor | None = None,
         norm_eps: float = 0.0,
+        nvfp4_scale: torch.Tensor | None = None,
+        fp8_1x128: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         updated = self.post_mapping(x=x, residual=residual, post_layer_mix=post, comb_res_mix=comb)
         pre_own, post_own, comb_own = self.hc_coeffs(updated)
@@ -3564,3 +3750,811 @@ def test_hf_draft_loader_without_target_body_keeps_existing_weight_path(monkeypa
     loader._load_weights_impl(weights)
     forwarded.assert_called_once_with(weights, skip_modules=[])
     assert loader.census is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "path,mode_name,num_ctx_tokens,extra_kw,breakable_cg,expected_skip",
+    [
+        ("split", "SWA", 0, {}, False, True),
+        ("deferred", "REUSE", 0, {}, False, True),
+        ("split", "SWA", 16, {}, False, False),
+        ("deferred", "REUSE", 16, {}, False, False),
+        ("split", "SWA", 0, {"row_split": object()}, False, False),
+        ("split", "SWA", 0, {"live_rows": object()}, False, False),
+        ("split", "SWA", 0, {}, True, False),
+        ("split", "FULL", 0, {}, False, False),
+        ("deferred", "REINDEX", 0, {}, False, False),
+    ],
+)
+def test_decoder_skip_bf16_gated_to_decode_only_swa_reuse(
+    monkeypatch: pytest.MonkeyPatch,
+    path: str,
+    mode_name: str,
+    num_ctx_tokens: int,
+    extra_kw: dict[str, object],
+    breakable_cg: bool,
+    expected_skip: bool,
+) -> None:
+    """skip_bf16 omits BF16 layer_input only on decode-only SWA/REUSE attention without row splits."""
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode
+
+    mode = getattr(CSA2Mode, mode_name)
+    layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
+    layer.self_attn.layer = SimpleNamespace(mode=mode)
+    layer.self_attn.takes_mxfp8_input_for = lambda rows: True
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: breakable_cg)
+    monkeypatch.setattr(
+        layer, "_mhc_split", lambda rows, post_update=True, ffn=False: path == "split" and not ffn
+    )
+
+    seen_skip: list[bool] = []
+    residual = torch.ones((4, 4, 8), dtype=torch.bfloat16)
+    pre = torch.full((4, 4, 1), 0.25)
+    post = torch.ones((4, 4, 1))
+    comb = torch.eye(4).expand(4, -1, -1).clone()
+    x_prev = torch.ones((4, 8), dtype=torch.bfloat16)
+    dummy_mxfp8 = (torch.zeros((4, 8), dtype=torch.uint8), torch.zeros((128,), dtype=torch.uint8))
+
+    def fake_split(*args, **kwargs):
+        seen_skip.append(bool(kwargs["skip_bf16"]))
+        return residual, pre, post, comb, x_prev, None, dummy_mxfp8
+
+    def fake_fused(*args, **kwargs):
+        seen_skip.append(bool(kwargs["skip_bf16"]))
+        return residual, pre, post, comb, x_prev, dummy_mxfp8
+
+    monkeypatch.setattr(layer.hc_attn, "split_hc_lagged", fake_split, raising=False)
+    monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", fake_fused, raising=False)
+
+    state = HCState.deferred(residual, pre_mix=pre, x_prev=x_prev, post_mix=post, comb_mix=comb)
+    metadata = SimpleNamespace(num_ctx_tokens=num_ctx_tokens, all_rank_num_tokens=[4])
+    layer(torch.arange(4), state, metadata, **extra_kw)
+    assert seen_skip == [expected_skip]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "case", ["pair", "fallback", "mixed", "row_split", "live_rows", "breakable"]
+)
+def test_decoder_prefill_mxfp8_boundary(monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    """Forward a swizzled pair only for pure context and always retain the BF16 input."""
+    layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
+    rows = 4
+    context_rows = rows - 1 if case == "mixed" else rows
+    extra = {case: object()} if case in ("row_split", "live_rows") else {}
+    has_pair = case == "pair"
+    residual = torch.ones(rows, 4, 8, dtype=torch.bfloat16)
+    pre = torch.full((rows, 4, 1), 0.25)
+    post = torch.ones_like(pre)
+    comb = torch.eye(4).expand(rows, -1, -1)
+    x = torch.ones(rows, 8, dtype=torch.bfloat16)
+    refs = []
+    calls = []
+    layer.self_attn.takes_mxfp8_input_for = lambda _: False
+    layer.self_attn.takes_mxfp8_prefill_input = lambda _: True
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: case == "breakable")
+    monkeypatch.setattr(layer, "_mhc_split", lambda *args, **kwargs: False)
+
+    def boundary(*args, **kwargs):
+        assert kwargs["mxfp8"] == (case in ("pair", "fallback"))
+        assert not kwargs["skip_bf16"]
+        pair = None
+        if has_pair:
+            pair = (
+                torch.empty_like(x, dtype=torch.float8_e4m3fn),
+                torch.zeros(rows, dtype=torch.uint8),
+            )
+            refs.extend(weakref.ref(tensor) for tensor in pair)
+        return residual, pre, post, comb, x, pair
+
+    forward = layer.self_attn.forward
+
+    def attention(**kwargs):
+        assert kwargs["hidden_states"] is x
+        supplied = kwargs["hidden_states_mxfp8"]
+        if has_pair:
+            assert isinstance(supplied, v41.MhcPrefillInput) and supplied.pair is not None
+            assert supplied.pair[0] is refs[0]() and supplied.pair[1] is refs[1]()
+        else:
+            assert supplied is None
+        calls.append("attention")
+        return forward(**kwargs)
+
+    def after_attention():
+        assert all(ref() is None for ref in refs)
+        calls.append("released")
+
+    monkeypatch.setattr(layer.hc_attn, "fused_hc_lagged", boundary, raising=False)
+    monkeypatch.setattr(layer.self_attn, "forward", attention)
+    state = HCState.deferred(residual, pre_mix=pre, x_prev=x, post_mix=post, comb_mix=comb)
+    layer(
+        torch.arange(rows),
+        state,
+        SimpleNamespace(num_ctx_tokens=context_rows, all_rank_num_tokens=[rows]),
+        after_attention_callback=after_attention,
+        **extra,
+    )
+    assert calls == ["attention", "released"]
+
+
+@pytest.mark.cpu_only
+def test_deepseek_v41_partial_loading_skips_missing_modules_and_keeps_unexpected_audit(
+    monkeypatch,
+):
+    """allow_partial_loading=True handles partial buckets, split pairs/subtrees, and in-place caches."""
+    from tensorrt_llm._torch.models import modeling_deepseekv4 as v4
+    from tensorrt_llm._torch.models.checkpoints import model_hooks
+    from tensorrt_llm._torch.models.modeling_deepseekv41_multimodal import (
+        DeepseekV41ForConditionalGeneration,
+    )
+    from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
+    from tensorrt_llm.mapping import Mapping
+
+    class _FakeNorm(nn.Module):
+        def __init__(self, init_val: float):
+            super().__init__()
+            self.weight = nn.Parameter(torch.full((4,), init_val, dtype=torch.bfloat16))
+
+    class _FakeEngram(v41.DeepseekV41Engram):
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.query_norm_weight = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            self.key_norm_weight = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+            self._gate_norm_product = torch.ones(4, dtype=torch.float32)
+
+    class _FakeCompressor(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.state_dim = 2
+            self.wkv_gate = nn.Module()
+            self.wkv_gate.weight = nn.Parameter(torch.zeros(4, 4, dtype=torch.bfloat16))
+            self.ape = nn.Parameter(torch.zeros(2, 2, dtype=torch.float32))
+
+    class _FakeFusedA(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.has_nvfp4 = False
+            self._weights_transformed = True
+            self._output_slice_cache = ("stale",)
+            self.weight = nn.Parameter(torch.zeros(256, 4, dtype=torch.bfloat16))
+            self.weight_scale = nn.Parameter(torch.zeros(2, 1, dtype=torch.float32))
+
+    class _FakeSelfAttn(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attn_sink = nn.Parameter(torch.zeros(4, dtype=torch.float32), requires_grad=False)
+            self.mqa = SimpleNamespace(attn_sink=self.attn_sink)
+            self.kv_a_proj_with_mqa = _FakeFusedA()
+            self.compressor = _FakeCompressor()
+
+    class _FakeModel(v41.DeepseekV41ForCausalLM):
+        def __post_init__(self):
+            pass
+
+        def __pp_init__(self):
+            pass
+
+        def __init__(self):
+            nn.Module.__init__(self)
+            self.spec_config = None
+            self.draft_model = None
+            self.spec_worker = None
+            cfg = SimpleNamespace(
+                num_hidden_layers=2,
+                kv_lora_rank=128,
+                q_lora_rank=128,
+                num_nextn_predict_layers=0,
+                num_attention_heads=16,
+                qk_nope_head_dim=128,
+                v_head_dim=128,
+            )
+            self.model_config = SimpleNamespace(
+                pretrained_config=cfg,
+                mapping=Mapping(),
+                quant_config=None,
+                quant_config_dict={},
+                extra_attrs={},
+            )
+            self.model = nn.Module()
+            self.model.disagg_context_only = False
+            self.model.norm = _FakeNorm(0.0)
+            self.model.untouched = _FakeNorm(1.0)
+            self.model.engram = _FakeEngram()
+            self.model.engram2 = _FakeEngram()
+            layer0 = nn.Module()
+            layer0.self_attn = _FakeSelfAttn()
+            layer0.mlp = nn.Module()
+            layer0.mlp.gate = v4.DeepseekV4Gate(
+                hidden_size=4,
+                num_experts=2,
+                top_k=1,
+                n_group=1,
+                topk_group=1,
+                routed_scaling_factor=1.0,
+                is_hashed=False,
+                dtype=torch.bfloat16,
+            )
+            self.model.layers = nn.ModuleList([layer0, nn.Module()])
+            self.lm_head = _FakeNorm(0.0)
+
+    model = _FakeModel()
+
+    # 1. Partial HF-key update leaves untouched modules and Engram caches intact.
+    engram_ptr = model.model.engram._gate_norm_product.data_ptr()
+    engram2_ptr = model.model.engram2._gate_norm_product.data_ptr()
+    weights = {"model.norm.weight": torch.full((4,), 2.5, dtype=torch.bfloat16)}
+    model_hooks.call_load_weights(model.load_weights, weights, None, allow_partial_loading=True)
+    assert torch.equal(model.model.norm.weight.data, torch.full((4,), 2.5, dtype=torch.bfloat16))
+    assert torch.equal(
+        model.model.untouched.weight.data, torch.full((4,), 1.0, dtype=torch.bfloat16)
+    )
+
+    # 2. Engram norm update + post_load_weights refreshes _gate_norm_product in place (same data_ptr).
+    engram_weights = {"model.engram.query_norm_weight": torch.full((4,), 3.0, dtype=torch.bfloat16)}
+    model_hooks.call_load_weights(
+        model.load_weights, engram_weights, None, allow_partial_loading=True
+    )
+    model.model.engram.post_load_weights()
+    model.model.engram2.post_load_weights()
+    assert model.model.engram._gate_norm_product.data_ptr() == engram_ptr
+    assert model.model.engram2._gate_norm_product.data_ptr() == engram2_ptr
+    assert torch.equal(model.model.engram._gate_norm_product, torch.full((4,), 3.0))
+    assert torch.equal(model.model.engram2._gate_norm_product, torch.ones(4))
+
+    # 3. Single-key raw buckets (head, norm, MTP-only MXFP4) remap accurately.
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"head.weight": torch.full((4,), 4.0, dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
+    )
+    assert torch.equal(model.lm_head.weight.data, torch.full((4,), 4.0, dtype=torch.bfloat16))
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"norm.weight": torch.full((4,), 5.0, dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
+    )
+    assert torch.equal(model.model.norm.weight.data, torch.full((4,), 5.0, dtype=torch.bfloat16))
+    mtp_remapped = v4._remap_deepseek_v4_checkpoint_keys(
+        {
+            "mtp.0.ffn.experts.0.w1.weight": torch.ones((4, 4), dtype=torch.int8),
+            "mtp.0.ffn.experts.0.w1.scale": torch.ones((4, 1), dtype=torch.uint8),
+        },
+        num_hidden_layers=2,
+    )
+    assert "model.layers.2.mlp.experts.0.w1.weight_scale" in mtp_remapped
+    assert mtp_remapped["model.layers.2.mlp.experts.0.w1.weight"].dtype == torch.uint8
+
+    # 4. In-place attn_sink copy, split fused_a weight/scale + _weights_transformed clear,
+    #    lone compressor wkv/wgate halves, and partial DeepseekV4Gate update.
+    attn = model.model.layers[0].self_attn
+    sink_ptr = attn.mqa.attn_sink.data_ptr()
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.attn_sink": torch.full((4,), 1.5, dtype=torch.float32)},
+        None,
+        allow_partial_loading=True,
+    )
+    assert attn.mqa.attn_sink.data_ptr() == sink_ptr
+    assert torch.equal(attn.mqa.attn_sink.data, torch.full((4,), 1.5))
+
+    q_w = torch.full((128, 4), 2.0, dtype=torch.bfloat16)
+    kv_s = torch.full((1, 1), 3.0, dtype=torch.float32)
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.q_a_proj.weight": q_w},
+        None,
+        allow_partial_loading=True,
+    )
+    assert not attn.kv_a_proj_with_mqa._weights_transformed
+    assert attn.kv_a_proj_with_mqa._output_slice_cache is None
+    assert torch.equal(attn.kv_a_proj_with_mqa.weight.data[:128], q_w)
+    attn.kv_a_proj_with_mqa._weights_transformed = True
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.kv_a_proj_with_mqa.weight_scale_inv": kv_s},
+        None,
+        allow_partial_loading=True,
+    )
+    assert not attn.kv_a_proj_with_mqa._weights_transformed
+    assert torch.equal(attn.kv_a_proj_with_mqa.weight_scale.data[1:2], kv_s)
+
+    wkv_half = torch.full((2, 4), 6.0, dtype=torch.bfloat16)
+    wgate_half = torch.full((2, 4), 7.0, dtype=torch.bfloat16)
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.compressor.wkv.weight": wkv_half},
+        None,
+        allow_partial_loading=True,
+    )
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.self_attn.compressor.wgate.weight": wgate_half},
+        None,
+        allow_partial_loading=True,
+    )
+    assert torch.equal(attn.compressor.wkv_gate.weight.data, torch.cat([wkv_half, wgate_half]))
+
+    gate = model.model.layers[0].mlp.gate
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"model.layers.0.mlp.gate.weight": torch.full((2, 4), 9.0, dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
+    )
+    assert torch.equal(gate.weight.data, torch.full((2, 4), 9.0, dtype=torch.bfloat16))
+
+    # 5. V4.1 split requant stem staging rejects incomplete leftovers at post_load_weights
+    #    and clears staged CPU tensors before raising so failed updates do not pin host memory.
+    model.pre_reload_weights()
+    model_hooks.call_load_weights(
+        model.load_weights,
+        {"layers.0.ffn.shared_experts.w1.weight": torch.zeros((4, 4), dtype=torch.bfloat16)},
+        None,
+        allow_partial_loading=True,
+    )
+    with pytest.raises(ValueError, match="incomplete staged weights"):
+        model.post_load_weights()
+    assert not model.__dict__.get("_v41_partial_raw_staging")
+
+    # 6. Real _v41_load_coverage audit permits unfed params under partial raw loading
+    #    while rejecting unknown raw keys without stubbing _v41_load_coverage.
+    v41.DeepseekV41WeightLoader(model).load_weights(
+        {"norm.weight": torch.full((4,), 7.0, dtype=torch.bfloat16)},
+        allow_partial_loading=True,
+    )
+    assert torch.equal(model.model.norm.weight.data, torch.full((4,), 7.0, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="no module would load"):
+        v41.DeepseekV41WeightLoader(model).load_weights(
+            {"layers.0.nonexistent.weight": torch.ones(4, dtype=torch.bfloat16)},
+            allow_partial_loading=True,
+        )
+
+    # 7. V4.1 multimodal wrapper copies partial vision & separator tensors in place (same data_ptr).
+    vlm = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
+    nn.Module.__init__(vlm)
+    vlm.config = SimpleNamespace(hidden_size=4)
+    vlm.vision = _FakeNorm(1.0)
+    vlm.aligner = _FakeNorm(1.0)
+    vlm.image_start = nn.Parameter(torch.zeros(4, dtype=torch.bfloat16))
+    vlm.image_end = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+    vlm.image_newline = nn.Parameter(torch.ones(4, dtype=torch.bfloat16))
+    vlm.llm = SimpleNamespace(
+        load_weights=Mock(),
+        model=SimpleNamespace(
+            embed_tokens=SimpleNamespace(weight=torch.zeros(4, 4, dtype=torch.bfloat16))
+        ),
+    )
+    vis_ptr = vlm.vision.weight.data_ptr()
+    sep_ptr = vlm.image_start.data_ptr()
+    partial_vis = {
+        "vision.weight": torch.full((4,), 8.0, dtype=torch.bfloat16),
+        "image_start": torch.full((4,), 9.0, dtype=torch.bfloat16),
+    }
+    model_hooks.call_load_weights(vlm.load_weights, partial_vis, None, allow_partial_loading=True)
+    assert vlm.vision.weight.data_ptr() == vis_ptr
+    assert vlm.image_start.data_ptr() == sep_ptr
+    assert torch.equal(vlm.vision.weight.data, torch.full((4,), 8.0, dtype=torch.bfloat16))
+    assert torch.equal(vlm.aligner.weight.data, torch.ones(4, dtype=torch.bfloat16))
+    assert torch.equal(vlm.image_start.data, torch.full((4,), 9.0, dtype=torch.bfloat16))
+    assert torch.equal(vlm.image_end.data, torch.ones(4, dtype=torch.bfloat16))
+    vlm.llm.load_weights.assert_called_once_with(partial_vis, allow_partial_loading=True)
+    with pytest.raises(ValueError, match="Unknown DeepSeek-V4.1 vision checkpoint keys"):
+        model_hooks.call_load_weights(
+            vlm.load_weights,
+            {"vision.unknown_param": torch.zeros(4, dtype=torch.bfloat16)},
+            None,
+            allow_partial_loading=True,
+        )
+
+    # 8. Split raw CSA2 subtree (including ratio-2 compressor wkv/wgate halves) passes the real
+    #    assert_load_complete audit, fuses wkv_gate once complete, and rejects wgate on ratio-1.
+    class _MiniCSA2(v41.DeepseekV41Attention):
+        def __init__(self, *, ratio1: bool = False):
+            nn.Module.__init__(self)
+            self.projection_quantization = "bf16"
+            self.q_norm = _FakeNorm(0.0)
+            self.kv_norm = _FakeNorm(0.0)
+            self.compressor = nn.Module()
+            if ratio1:
+                self.compressor.wkv = nn.Module()
+                self.compressor.wkv.weight = nn.Parameter(torch.zeros(2, 4, dtype=torch.bfloat16))
+            else:
+                self.compressor.wkv_gate = nn.Module()
+                self.compressor.wkv_gate.weight = nn.Parameter(
+                    torch.zeros(4, 4, dtype=torch.bfloat16)
+                )
+            self.loaded_calls: list[dict[str, torch.Tensor]] = []
+
+        def load_hf_weights(self, renamed: dict[str, torch.Tensor], prefix: str = "") -> None:
+            self.loaded_calls.append(renamed)
+            if "compressor.wkv_gate.weight" in renamed:
+                self.compressor.wkv_gate.weight.data.copy_(renamed["compressor.wkv_gate.weight"])
+
+    csa2_model = _FakeModel()
+    csa2_attn = _MiniCSA2(ratio1=False)
+    csa2_model.model.layers[0].self_attn = csa2_attn
+    csa2_model.pre_reload_weights()
+    raw_wkv = torch.full((2, 4), 2.0, dtype=torch.bfloat16)
+    raw_wgate = torch.full((2, 4), 5.0, dtype=torch.bfloat16)
+    v41.DeepseekV41WeightLoader(csa2_model).load_weights(
+        {"layers.0.attn.compressor.wkv.weight": raw_wkv}, allow_partial_loading=True
+    )
+    assert csa2_attn.loaded_calls == []
+    v41.DeepseekV41WeightLoader(csa2_model).load_weights(
+        {
+            "layers.0.attn.compressor.wgate.weight": raw_wgate,
+            "layers.0.attn.q_norm.weight": torch.full((4,), 2.0, dtype=torch.bfloat16),
+            "layers.0.attn.kv_norm.weight": torch.full((4,), 3.0, dtype=torch.bfloat16),
+        },
+        allow_partial_loading=True,
+    )
+    assert len(csa2_attn.loaded_calls) == 1
+    assert torch.equal(csa2_attn.compressor.wkv_gate.weight.data, torch.cat((raw_wkv, raw_wgate)))
+
+    ratio1_model = _FakeModel()
+    ratio1_model.model.layers[0].self_attn = _MiniCSA2(ratio1=True)
+    with pytest.raises(ValueError, match="no module would load"):
+        v41.DeepseekV41WeightLoader(ratio1_model).load_weights(
+            {"layers.0.attn.compressor.wgate.weight": raw_wgate}, allow_partial_loading=True
+        )
+
+    # 9. Engram table refuses weight-only write before touching rows; MegaMoE DeepGEMM and
+    #    node-shared Engram tables are rejected through both ModelLoader entrypoints.
+    emb = ShardedFp8MultiHeadEmbedding.__new__(ShardedFp8MultiHeadEmbedding)
+    with pytest.raises(KeyError, match="scale"):
+        emb._load_rows({"weight": torch.zeros(2, 2)})
+    from tensorrt_llm._torch.moe.fused_moe.quantization import W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
+    from tensorrt_llm._torch.pyexecutor.model_loader import ModelLoader
+
+    mega_holder = nn.Module()
+    mega_holder.quant_method = W4A8MXFP4MXFP8MegaMoEDeepGemmMethod.__new__(
+        W4A8MXFP4MXFP8MegaMoEDeepGemmMethod
+    )
+    ml = ModelLoader.__new__(ModelLoader)
+    ml.weight_mapper = SimpleNamespace(model=mega_holder, begin_update_weights=Mock())
+    with pytest.raises(RuntimeError, match="W4A8MXFP4MXFP8MegaMoEDeepGemmMethod"):
+        ml.begin_update_weights()
+    ml.weight_mapper.begin_update_weights.assert_not_called()
+    with pytest.raises(RuntimeError, match="W4A8MXFP4MXFP8MegaMoEDeepGemmMethod"):
+        ml.reload(mega_holder, {}, allow_partial_loading=True)
+
+    shared_emb = ShardedFp8MultiHeadEmbedding.__new__(ShardedFp8MultiHeadEmbedding)
+    nn.Module.__init__(shared_emb)
+    shared_emb._share_name = "trtllm-engram-test-share"
+    engram_holder = nn.Module()
+    engram_holder.table = shared_emb
+    ml_engram = ModelLoader.__new__(ModelLoader)
+    ml_engram.weight_mapper = SimpleNamespace(model=engram_holder, begin_update_weights=Mock())
+    with pytest.raises(RuntimeError, match="TRTLLM_ENGRAM_DISABLE_NODE_SHARE"):
+        ml_engram.begin_update_weights()
+    ml_engram.weight_mapper.begin_update_weights.assert_not_called()
+    with pytest.raises(RuntimeError, match="TRTLLM_ENGRAM_DISABLE_NODE_SHARE"):
+        ml_engram.reload(engram_holder, {}, allow_partial_loading=True)
+
+    # 10. Split MXFP4 MoE buckets discard non-local experts, clone local experts off caller
+    #     buffers across buckets, load whole-layer once complete, and reject leftovers.
+    from tensorrt_llm._torch.moe.fused_moe.quantization import W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod
+
+    class _FakeMXFP4Experts(nn.Module):
+        def __init__(self, local_ids: list[int]):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(1))
+            self.initial_local_expert_ids = local_ids
+            self.quant_method = W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod.__new__(
+                W4A8MXFP4MXFP8TRTLLMGenFusedMoEMethod
+            )
+            self.loaded_calls: list[dict[str, torch.Tensor]] = []
+
+        def load_weights(self, weights: list[dict[str, torch.Tensor]]) -> None:
+            self.loaded_calls.append(weights[0])
+
+    moe_model = _FakeModel()
+    moe_experts = _FakeMXFP4Experts([0, 2])
+    moe_model.model.layers[0].mlp.experts = moe_experts
+    moe_model.pre_reload_weights()
+
+    w0_1 = torch.full((4, 16), 1, dtype=torch.int8)
+    s0_1 = torch.full((4, 1), 120, dtype=torch.uint8)
+    w0_2 = torch.full((4, 16), 2, dtype=torch.int8)
+    s0_2 = torch.full((4, 1), 121, dtype=torch.uint8)
+    w0_3 = torch.full((4, 16), 3, dtype=torch.int8)
+    s0_3 = torch.full((4, 1), 122, dtype=torch.uint8)
+    w2 = torch.full((4, 16), 4, dtype=torch.int8)
+    s2 = torch.full((4, 1), 123, dtype=torch.uint8)
+
+    # Non-local expert 1 alone is ignored and creates no staging entry.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {
+            "layers.0.ffn.experts.1.w1.weight": w2,
+            "layers.0.ffn.experts.1.w1.scale": s2,
+        },
+        allow_partial_loading=True,
+    )
+    assert moe_experts.loaded_calls == []
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
+    # Bucket 1 delivers expert 0 (with w3.scale deferred to bucket 2) plus non-local expert 1.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {
+            "layers.0.ffn.experts.0.w1.weight": w0_1,
+            "layers.0.ffn.experts.0.w1.scale": s0_1,
+            "layers.0.ffn.experts.0.w2.weight": w0_2,
+            "layers.0.ffn.experts.0.w2.scale": s0_2,
+            "layers.0.ffn.experts.0.w3.weight": w0_3,
+            "layers.0.ffn.experts.1.w2.weight": w2,
+        },
+        allow_partial_loading=True,
+    )
+    assert moe_experts.loaded_calls == []
+    # Mutate caller buffers in place to verify staging detached/cloned them.
+    w0_1.fill_(99)
+    s0_1.fill_(99)
+
+    # Bucket 2 completes expert 0's w3.scale and expert 2 -> single full-layer load.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {
+            "layers.0.ffn.experts.0.w3.scale": s0_3,
+            "layers.0.ffn.experts.2.w1.weight": w2,
+            "layers.0.ffn.experts.2.w1.scale": s2,
+            "layers.0.ffn.experts.2.w2.weight": w2,
+            "layers.0.ffn.experts.2.w2.scale": s2,
+            "layers.0.ffn.experts.2.w3.weight": w2,
+            "layers.0.ffn.experts.2.w3.scale": s2,
+        },
+        allow_partial_loading=True,
+    )
+    assert len(moe_experts.loaded_calls) == 1
+    loaded_moe = moe_experts.loaded_calls[0]
+    assert not any(k.startswith("1.") for k in loaded_moe)
+    assert not any(k.endswith(".weight_scale_inv") for k in loaded_moe)
+    assert torch.equal(loaded_moe["0.w1.weight"], torch.full((4, 16), 1, dtype=torch.uint8))
+    assert torch.equal(loaded_moe["0.w1.weight_scale"], torch.full((4, 1), 120, dtype=torch.uint8))
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
+    # Truncated refit fails loudly at post_load_weights (and clears staging before raising);
+    # mid-session abort_update_weights also frees staged CPU tensors via submodule walk.
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {"layers.0.ffn.experts.0.w1.weight": w0_2}, allow_partial_loading=True
+    )
+    with pytest.raises(ValueError, match="moe:model.layers.0.mlp.experts"):
+        moe_model.post_load_weights()
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
+    v41.DeepseekV41WeightLoader(moe_model).load_weights(
+        {"layers.0.ffn.experts.0.w1.weight": w0_2}, allow_partial_loading=True
+    )
+    assert moe_model.__dict__.get("_v4_partial_moe_staging")
+    vlm_abort = DeepseekV41ForConditionalGeneration.__new__(DeepseekV41ForConditionalGeneration)
+    nn.Module.__init__(vlm_abort)
+    vlm_abort.llm = moe_model
+    ml_abort = ModelLoader.__new__(ModelLoader)
+    ml_abort.weight_mapper = SimpleNamespace(model=vlm_abort, abort_update_weights=Mock())
+    ml_abort.abort_update_weights()
+    ml_abort.weight_mapper.abort_update_weights.assert_called_once()
+    assert not moe_model.__dict__.get("_v4_partial_moe_staging")
+
+    # 11. W4A8MXFP4FP8 stages all-expert input_scale across EP ranks; DeepseekV4MoE.post_load_weights
+    #     refreshes _full_tp_shared_weights in place after shared_experts.transform_weights().
+    from tensorrt_llm._torch.models.modeling_deepseekv4 import (
+        DeepseekV4MoE,
+        full_tp_shared_expert_weights,
+    )
+    from tensorrt_llm._torch.moe.fused_moe.quantization import W4A8MXFP4FP8TRTLLMGenFusedMoEMethod
+
+    class _FakeW4A8FP8Experts(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.zeros(1))
+            self.num_experts = 2
+            self.initial_local_expert_ids = [0]
+            self.quant_method = W4A8MXFP4FP8TRTLLMGenFusedMoEMethod.__new__(
+                W4A8MXFP4FP8TRTLLMGenFusedMoEMethod
+            )
+            self.loaded_calls: list[dict[str, torch.Tensor]] = []
+
+        def load_weights(self, weights: list[dict[str, torch.Tensor]]) -> None:
+            self.loaded_calls.append(weights[0])
+
+    fp8_moe_model = _FakeModel()
+    fp8_experts = _FakeW4A8FP8Experts()
+    fp8_moe_model.model.layers[0].mlp.experts = fp8_experts
+    fp8_moe_model.pre_reload_weights()
+    inp_s = torch.tensor(0.5, dtype=torch.float32)
+    # Local expert 0 complete except non-local expert 1's input_scale -> stays staged.
+    v41.DeepseekV41WeightLoader(fp8_moe_model).load_weights(
+        {
+            "model.layers.0.mlp.experts.0.w1.weight": w0_1.view(torch.uint8),
+            "model.layers.0.mlp.experts.0.w1.weight_scale": s0_1,
+            "model.layers.0.mlp.experts.0.w1.input_scale": inp_s,
+            "model.layers.0.mlp.experts.0.w2.weight": w0_2.view(torch.uint8),
+            "model.layers.0.mlp.experts.0.w2.weight_scale": s0_2,
+            "model.layers.0.mlp.experts.0.w2.input_scale": inp_s,
+            "model.layers.0.mlp.experts.0.w3.weight": w0_3.view(torch.uint8),
+            "model.layers.0.mlp.experts.0.w3.weight_scale": s0_3,
+            "model.layers.0.mlp.experts.0.w3.input_scale": inp_s,
+            "model.layers.0.mlp.experts.1.w1.input_scale": inp_s,
+            "model.layers.0.mlp.experts.1.w2.input_scale": inp_s,
+        },
+        allow_partial_loading=True,
+    )
+    assert fp8_experts.loaded_calls == []
+    # Arriving non-local expert 1 w3.input_scale completes staging with all input_scales intact.
+    v41.DeepseekV41WeightLoader(fp8_moe_model).load_weights(
+        {"model.layers.0.mlp.experts.1.w3.input_scale": inp_s},
+        allow_partial_loading=True,
+    )
+    assert len(fp8_experts.loaded_calls) == 1
+    assert "1.w3.input_scale" in fp8_experts.loaded_calls[0]
+    assert "1.w1.weight" not in fp8_experts.loaded_calls[0]
+
+    # DeepseekV4MoE.post_load_weights() runs transform_weights() on shared_experts and copies
+    # refreshed _full_tp_shared_weights in place (same data_ptr()).
+    class _FakeSharedProj(nn.Module):
+        def __init__(self, shape: tuple[int, int], fill: float):
+            super().__init__()
+            self.weight = nn.Parameter(
+                torch.full(shape, fill, dtype=torch.float32).to(torch.float8_e4m3fn),
+                requires_grad=False,
+            )
+            self.weight_scale_block128 = torch.ones((shape[0] // 128, shape[1] // 128))
+            self.pending_scale = 1.0
+            self.transformed = 0
+
+        def transform_weights(self) -> None:
+            self.transformed += 1
+            self.weight_scale_block128.fill_(self.pending_scale)
+
+    moe_cache = DeepseekV4MoE.__new__(DeepseekV4MoE)
+    nn.Module.__init__(moe_cache)
+    moe_cache.shared_experts = SimpleNamespace(
+        gate_up_proj=_FakeSharedProj((256, 128), 1.0),
+        down_proj=_FakeSharedProj((128, 128), 1.0),
+    )
+    moe_cache._full_tp_shared_piece = (0, 2)
+    moe_cache._full_tp_shared_weights = full_tp_shared_expert_weights(
+        moe_cache.shared_experts, *moe_cache._full_tp_shared_piece
+    )
+    assert moe_cache._full_tp_shared_weights is not None
+    shared_ptrs = tuple(t.data_ptr() for t in moe_cache._full_tp_shared_weights)
+    moe_cache.shared_experts.gate_up_proj.weight.data.copy_(
+        torch.full((256, 128), 2.0, dtype=torch.float32).to(torch.float8_e4m3fn)
+    )
+    moe_cache.shared_experts.gate_up_proj.pending_scale = 2.0
+    moe_cache.shared_experts.down_proj.pending_scale = 4.0
+    moe_cache.post_load_weights()
+    assert moe_cache.shared_experts.gate_up_proj.transformed == 1
+    assert moe_cache.shared_experts.down_proj.transformed == 1
+    assert tuple(t.data_ptr() for t in moe_cache._full_tp_shared_weights) == shared_ptrs
+    expected_shared = full_tp_shared_expert_weights(
+        moe_cache.shared_experts, *moe_cache._full_tp_shared_piece
+    )
+    for actual, exp in zip(moe_cache._full_tp_shared_weights, expected_shared):
+        assert torch.equal(actual, exp)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
+    """Private Engram tables (via TRTLLM_ENGRAM_DISABLE_NODE_SHARE=1) refit in place across
+    both single-bucket and split raw weight/scale buckets with unchanged storage() pointers."""
+    from tensorrt_llm._torch.modules.engram.engram import ShardedFp8MultiHeadEmbedding
+    from tensorrt_llm.mapping import Mapping
+
+    monkeypatch.setenv("TRTLLM_ENGRAM_DISABLE_NODE_SHARE", "1")
+    buckets = [17, 19, 23, 29]
+    rows = sum(buckets)
+    with torch.device("cuda"):
+        table = ShardedFp8MultiHeadEmbedding(
+            list_of_N=buckets,
+            D=128,
+            block_size=32,
+            dtype=torch.bfloat16,
+            tp_size=1,
+            tp_rank=0,
+            share_key="ignored-when-disabled",
+        )
+    assert table._share_name is None
+
+    class _MiniEngramModel(v41.DeepseekV41ForCausalLM):
+        def __post_init__(self):
+            pass
+
+        def __pp_init__(self):
+            pass
+
+        def __init__(self, tbl):
+            nn.Module.__init__(self)
+            self.spec_config = None
+            self.draft_model = None
+            self.spec_worker = None
+            cfg = SimpleNamespace(
+                num_hidden_layers=1,
+                kv_lora_rank=128,
+                q_lora_rank=128,
+                num_nextn_predict_layers=0,
+                num_attention_heads=16,
+                qk_nope_head_dim=128,
+                v_head_dim=128,
+            )
+            self.model_config = SimpleNamespace(
+                pretrained_config=cfg,
+                mapping=Mapping(),
+                quant_config=None,
+                quant_config_dict={},
+                extra_attrs={},
+            )
+            layer0 = nn.Module()
+            layer0.engram = nn.Module()
+            layer0.engram.multi_head_embedding = tbl
+            self.model = nn.Module()
+            self.model.disagg_context_only = False
+            self.model.layers = nn.ModuleList([layer0])
+
+    def _raw_table(seed: int) -> dict[str, torch.Tensor]:
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        w = torch.randn(rows, 128, generator=gen).to(torch.float8_e4m3fn)
+        s = torch.randint(120, 134, (rows, 4), generator=gen, dtype=torch.uint8).view(
+            torch.float8_e8m0fnu
+        )
+        return {"layers.0.engram.embed.weight": w, "layers.0.engram.embed.scale": s}
+
+    model = _MiniEngramModel(table)
+    indices = torch.stack(
+        [
+            torch.randint(0, n, (32,), generator=torch.Generator().manual_seed(i))
+            for i, n in enumerate(buckets)
+        ],
+        dim=1,
+    ).cuda()
+
+    # Initial load -> capture UVA storage pointers.
+    v41.DeepseekV41WeightLoader(model).load_weights(_raw_table(1), allow_partial_loading=True)
+    ptrs = tuple(t.data_ptr() for t in table.storage())
+
+    # 1. Single-bucket raw refit preserves storage() pointers and matches a fresh load.
+    raw2 = _raw_table(2)
+    v41.DeepseekV41WeightLoader(model).load_weights(raw2, allow_partial_loading=True)
+    assert tuple(t.data_ptr() for t in table.storage()) == ptrs
+    with torch.device("cuda"):
+        ref2 = ShardedFp8MultiHeadEmbedding(
+            list_of_N=buckets, D=128, block_size=32, dtype=torch.bfloat16, tp_size=1, tp_rank=0
+        )
+    ref2.load_weights(
+        [
+            {
+                "weight": raw2["layers.0.engram.embed.weight"],
+                "scale": raw2["layers.0.engram.embed.scale"],
+            }
+        ]
+    )
+    with torch.no_grad():
+        assert torch.equal(table(indices), ref2(indices))
+
+    # 2. Split two-bucket raw refit (weight bucket then scale bucket) preserves storage() pointers.
+    raw3 = _raw_table(3)
+    model.pre_reload_weights()
+    v41.DeepseekV41WeightLoader(model).load_weights(
+        {"layers.0.engram.embed.weight": raw3["layers.0.engram.embed.weight"]},
+        allow_partial_loading=True,
+    )
+    v41.DeepseekV41WeightLoader(model).load_weights(
+        {"layers.0.engram.embed.scale": raw3["layers.0.engram.embed.scale"]},
+        allow_partial_loading=True,
+    )
+    assert tuple(t.data_ptr() for t in table.storage()) == ptrs
+    with torch.device("cuda"):
+        ref3 = ShardedFp8MultiHeadEmbedding(
+            list_of_N=buckets, D=128, block_size=32, dtype=torch.bfloat16, tp_size=1, tp_rank=0
+        )
+    ref3.load_weights(
+        [
+            {
+                "weight": raw3["layers.0.engram.embed.weight"],
+                "scale": raw3["layers.0.engram.embed.scale"],
+            }
+        ]
+    )
+    with torch.no_grad():
+        assert torch.equal(table(indices), ref3(indices))

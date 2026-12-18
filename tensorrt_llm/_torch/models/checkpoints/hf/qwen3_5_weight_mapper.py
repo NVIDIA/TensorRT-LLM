@@ -72,7 +72,10 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
        requantized onto one shared scale and kept FP8
        (_requantize_linear_attn_fp8_qkvz), falling back to bf16 dequant
        (_dequantize_linear_attn_fp8_per_tensor) when the fused module has no
-       FP8 quant entry.
+       FP8 quant entry.  For NVFP4 in_proj projections, block weight_scale
+       tensors are packed alongside the rows while input_scale and
+       weight_scale_2 must match across the split projections and are kept
+       once under the fused key.
 
     3. MoE expert tensors (handled in handle_special_instance_module):
        Qwen3.5 BF16 checkpoints store fused gate_up_proj/down_proj per expert
@@ -426,6 +429,15 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
             updated_weights.pop(scale_name, None)
         return updated_weights
 
+    def _qkvz_uses_quant_algo(self, prefix: str, quant_algo: QuantAlgo) -> bool:
+        name = f"{prefix}.in_proj_qkvz"
+        qc = self.config.quant_config
+        if qc.quant_algo == quant_algo and not qc.is_module_excluded_from_quantization(name):
+            return True
+        qcd = getattr(self.config, "quant_config_dict", None) or {}
+        fused_cfg = qcd.get(name)
+        return fused_cfg is not None and fused_cfg.quant_algo == quant_algo
+
     def _requantize_linear_attn_fp8_qkvz(self, weights: dict) -> dict:
         """Requantize split per-tensor FP8 in_proj projections onto one scale.
 
@@ -443,7 +455,6 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         (_dequantize_linear_attn_fp8_per_tensor) skips them.  Prefixes without
         a fused FP8 quant entry are left untouched for that fallback.
         """
-        qcd = getattr(self.config, "quant_config_dict", None) or {}
         proj_pattern = re.compile(r"^(.*\.linear_attn)\.in_proj_(qkv|q|k|v|z)\.weight$")
         grouped_names = defaultdict(dict)
         for name in weights:
@@ -454,16 +465,7 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         updated_weights = dict(weights)
         drop_keys = set()
         for prefix, projs in grouped_names.items():
-            fused_cfg = qcd.get(f"{prefix}.in_proj_qkvz")
-            globally_quantized = (
-                self.config.quant_config.quant_algo == QuantAlgo.FP8
-                and not self.config.quant_config.is_module_excluded_from_quantization(
-                    f"{prefix}.in_proj_qkvz"
-                )
-            )
-            if not globally_quantized and (
-                fused_cfg is None or fused_cfg.quant_algo != QuantAlgo.FP8
-            ):
+            if not self._qkvz_uses_quant_algo(prefix, QuantAlgo.FP8):
                 continue
             weight_scales = {}
             input_scales = []
@@ -543,12 +545,21 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         if target_dtype is None:
             target_dtype = torch.bfloat16
 
-        proj_pattern = re.compile(r"^(.*\.linear_attn\.in_proj_(?:qkv|q|k|v|z|b|a))\.weight$")
+        qcd = getattr(self.config, "quant_config_dict", None) or {}
+        proj_pattern = re.compile(r"^((.*\.linear_attn)\.in_proj_(?:qkv|q|k|v|z|b|a))\.weight$")
         drop_keys = set()
         dequantized = {}
         for name, value in weights.items():
             match = proj_pattern.match(name)
             if match is None:
+                continue
+            # Per-channel FP8 qkv/z stay FP8; _pack_split_projections packs weights and scales.
+            fused_cfg = qcd.get(f"{match.group(2)}.in_proj_qkvz")
+            if (
+                fused_cfg is not None
+                and fused_cfg.quant_algo == QuantAlgo.FP8_PER_CHANNEL_PER_TOKEN
+                and not match.group(1).endswith(("_b", "_a"))
+            ):
                 continue
             scale_name = match.group(1) + ".weight_scale"
             scale = weights.get(scale_name)
@@ -558,6 +569,9 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
             if weight.dtype != torch.float8_e4m3fn:
                 continue
             scale = scale[...] if not isinstance(scale, torch.Tensor) else scale
+            # Per-row scales broadcast across columns.
+            if scale.dim() == 1:
+                scale = scale[:, None]
             dequantized[name] = (
                 (weight.to(torch.float32) * scale.to(torch.float32)).to(target_dtype).contiguous()
             )
@@ -605,8 +619,13 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         expected_ba = config.linear_num_value_heads
 
         for (prefix, suffix), tensors in grouped_weights.items():
-            if dense_layout and suffix == "pre_quant_scale":
-                # Input scales are shared by fused projections, not concatenated by output row.
+            # NVFP4 block scales follow weight rows, but the fused Linear has
+            # only one input scale and one global weight scale.
+            nvfp4_scalar = suffix in (
+                "input_scale",
+                "weight_scale_2",
+            ) and self._qkvz_uses_quant_algo(prefix, QuantAlgo.NVFP4)
+            if nvfp4_scalar or (dense_layout and suffix == "pre_quant_scale"):
                 for projection, keys in (
                     ("qkvz", ("qkv", "z") if "qkv" in tensors else ("q", "k", "v", "z")),
                     ("ba", ("b", "a")),
@@ -615,7 +634,7 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
                         continue
                     if missing := set(keys) - tensors.keys():
                         raise ValueError(
-                            f"Cannot fuse {prefix}.in_proj_{projection}.pre_quant_scale: "
+                            f"Cannot fuse {prefix}.in_proj_{projection}.{suffix}: "
                             f"missing scales for {sorted(missing)}"
                         )
                     scales = [
@@ -624,14 +643,20 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
                         else tensors[key][...]
                         for key in keys
                     ]
-                    if any(scale.shape != (config.hidden_size,) for scale in scales):
+                    if nvfp4_scalar:
+                        if projection != "qkvz" or any(scale.numel() != 1 for scale in scales):
+                            raise ValueError(
+                                f"Invalid NVFP4 {suffix} for {prefix}.in_proj_{projection}"
+                            )
+                        scales = [scale.reshape(()) for scale in scales]
+                    elif any(scale.shape != (config.hidden_size,) for scale in scales):
                         raise ValueError(
                             f"Expected pre_quant_scale shape ({config.hidden_size},) for {prefix}"
                         )
                     if not all(torch.equal(scales[0], scale) for scale in scales[1:]):
                         raise ValueError(
-                            f"Cannot fuse {prefix}.in_proj_{projection}: pre_quant_scale vectors "
-                            "must be identical; export with shared input scales"
+                            f"Cannot fuse {prefix}.in_proj_{projection}: {suffix} values "
+                            "must be identical; export with shared scales"
                         )
                     packed_name = f"{prefix}.in_proj_{projection}.{suffix}"
                     if packed_name in packed_weights:
@@ -778,18 +803,26 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         lut = torch.tensor(self._E2M1_VALUES, dtype=torch.float32)
         out_features, packed_in = weight.shape
         in_features = packed_in * 2
-        vals = torch.empty((out_features, in_features), dtype=torch.float32)
-        vals[:, 0::2] = lut[(weight & 0x0F).long()]
-        vals[:, 1::2] = lut[((weight >> 4) & 0x0F).long()]
         # Per-group scale = block_scale (fp8) * global_scale (fp32); the block
         # width (16, or 32 for weight-only exports) follows from the scale shape.
         num_groups = block_scale.shape[-1]
         assert in_features % num_groups == 0, (
             f"lm_head weight_scale has {num_groups} groups for {in_features} inputs"
         )
-        scale = (block_scale * global_scale).unsqueeze(-1)
-        vals = vals.view(out_features, num_groups, in_features // num_groups) * scale
-        dequantized = vals.view(out_features, in_features).to(target_dtype).contiguous()
+        scale = (block_scale * global_scale).reshape(-1, num_groups, 1).expand(out_features, -1, -1)
+        # Decode both nibbles with one lookup. Limit temporary FP32 values and
+        # integer indices to a row chunk of the vocabulary-sized output head.
+        packed_bytes = torch.arange(256)
+        pairs = torch.stack((lut[packed_bytes & 0x0F], lut[packed_bytes >> 4]), dim=-1)
+        dequantized = torch.empty((out_features, in_features), dtype=target_dtype)
+        rows_per_chunk = 1024
+        for start in range(0, out_features, rows_per_chunk):
+            rows = slice(start, start + rows_per_chunk)
+            packed_rows = weight[rows]
+            indices = packed_rows.reshape(-1).to(torch.int32)
+            values = pairs.index_select(0, indices).view(len(packed_rows), num_groups, -1)
+            values.mul_(scale[rows])
+            dequantized[rows].copy_(values.flatten(1))
 
         drop = {"lm_head.weight_scale", "lm_head.weight_scale_2", "lm_head.input_scale"}
         result = {k: v for k, v in weights.items() if k not in drop}
@@ -861,3 +894,23 @@ class Qwen3_5MoeHfWeightMapper(Qwen3NextHfWeightMapper):
         if is_consumable and not isinstance(processed_weights, ConsumableWeightsDict):
             return ConsumableWeightsDict(processed_weights)
         return processed_weights
+
+
+@register_mapper("HF", "PplxDeciderForDecision")
+class PplxDeciderHfWeightMapper(Qwen3_5MoeHfWeightMapper):
+    """Map the native pplx-decider backbone and readout namespaces."""
+
+    def _normalize_weight_names(self, weights: dict) -> dict:
+        normalized_weights = {}
+        for key, tensor in weights.items():
+            if key == "weight":
+                key = "readout.weight"
+            elif key.startswith("language_model."):
+                key = "model." + key[len("language_model.") :]
+            elif key.startswith("visual."):
+                # The composite checkpoint carries a bare-prefixed vision tower;
+                # it is not part of the text-only decision model. The superclass
+                # drops the "model.visual." form, so skip this one here.
+                continue
+            normalized_weights[key] = tensor
+        return super()._normalize_weight_names(normalized_weights)

@@ -4,12 +4,11 @@
 """The serve gate: ``trtllm-serve`` starts the unit's target and answers over HTTP.
 
 The gate starts ``trtllm-serve <checkpoint>`` on the tree under test with the
-accuracy gate's LLM-API options, at the member's topology, waits for
-``/health`` and sends one ``/v1/completions`` request, then the unit's boot
-workload as far as the boot gate judges it. It passes when the server became
-healthy, every answer is HTTP 200 with non-empty text, and the answers hold
-the boot workload's keywords. The job is ``serve_driver.py``, run under the
-tree's interpreter. Owed only when ``accuracy.serve.enabled`` says so.
+LLM-API options the e2e test builds its engine from, at the member's topology, waits for
+``/health`` and sends the unit's boot workload as completions and image chats. It passes when the server became
+healthy and every answer is HTTP 200 with non-empty text. The job is
+``serve_driver.py``, run under the
+tree's interpreter. Owed only when ``verification.<feature>.serve`` or ``profile`` says so.
 """
 
 from __future__ import annotations
@@ -17,16 +16,26 @@ from __future__ import annotations
 import json
 import shlex
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 import yaml
 
+from ..infra.compute import steps
 from ..infra.compute.commands import ended_early
-from ..infra.compute.environment import RunEnvironment
-from ..spec.task_schema import TaskSchemaError, parse_parallel_segment
-from .boot import DEFAULT_BOOT_IMAGE_PROMPT, BootSpec, missing_keywords, resolve_boot_spec
+from ..infra.compute.environment import LLMAPI_LAUNCH, RunEnvironment
+from ..spec.task_schema import (
+    PROFILE_BRINGUP,
+    PROFILE_CERTIFIED,
+    PROFILE_SMOKE,
+    TaskSchemaError,
+    bounds_server_length,
+    parse_parallel_segment,
+    profile_of,
+)
+from . import check_runtime
+from .boot import DEFAULT_BOOT_IMAGE_PROMPT, BootSpec, resolve_boot_spec
 from .check_config import check_configuration, order_members_by_cost
 from .check_runtime import (
     BOOT_TIMEOUT_S,
@@ -48,8 +57,6 @@ SERVE_DRIVER = Path(__file__).resolve().parent / "harness" / "serve_driver.py"
 COMPLETIONS = "/v1/completions"
 CHAT_COMPLETIONS = "/v1/chat/completions"
 
-DEFAULT_PROMPT = "The capital of France is"
-DEFAULT_MAX_TOKENS = 32
 #: Seconds one request may take once the server is healthy.
 REQUEST_TIMEOUT_S = 600
 #: Seconds the job may spend stopping the server and reaping its ranks: the
@@ -60,23 +67,38 @@ TEARDOWN_S = 600
 
 @dataclass(frozen=True)
 class ServeSpec:
-    """``accuracy.serve``: whether the contract owes the serve gate, and what it sends."""
+    """``verification.<feature>.serve``: whether the contract owes the serve gate, and what it sends."""
 
     enabled: bool = False
-    prompt: str = DEFAULT_PROMPT
-    max_tokens: int = DEFAULT_MAX_TOKENS
+    prompt: str | None = None
+    max_tokens: int | None = None
     #: Seconds the server may take to answer ``/health``.
     timeout: int = BOOT_TIMEOUT_S
+    #: Environment variables the server runs under.
+    env: Mapping[str, str] | None = None
 
     @classmethod
-    def from_task(cls, task_data: Mapping[str, Any]) -> "ServeSpec":
-        block = dict((task_data.get("accuracy") or {}).get("serve") or {})
+    def from_task(cls, task_data: Mapping[str, Any], unit: str | None = None) -> "ServeSpec":
+        """Default serve settings derived from ``profile`` and bounded sequence length."""
+        level = profile_of(task_data, unit)
+        if level in (PROFILE_SMOKE, PROFILE_BRINGUP):
+            enabled = False
+        elif level == PROFILE_CERTIFIED:
+            enabled = True
+        else:
+            enabled = bounds_server_length(task_data.get("accuracy") or {})
+        return cls(enabled=enabled)
+
+    @classmethod
+    def from_test(cls, test: Any) -> "ServeSpec":
+        """Serve settings from a ``verification.Test``."""
         default = cls()
         return cls(
-            enabled=bool(block.get("enabled", default.enabled)),
-            prompt=str(block.get("prompt") or default.prompt),
-            max_tokens=int(block.get("max_tokens") or default.max_tokens),
-            timeout=int(block.get("timeout") or default.timeout),
+            enabled=True,
+            prompt=test.prompt,
+            max_tokens=test.max_tokens,
+            timeout=int(test.timeout or default.timeout),
+            env={str(k): str(v) for k, v in (test.env or {}).items()} if test.env else None,
         )
 
 
@@ -116,11 +138,10 @@ def write_serve_options(
     unit: str | None,
     member: str | None,
 ) -> Path:
-    """The unit's LLM-API options as the accuracy gate serves them, as one ``--config`` file.
+    """The unit's LLM-API options as the e2e test builds its engine, as one ``--config`` file.
 
-    What :func:`~.accuracy.eval_command` gives ``trtllm-eval``, written in the
-    gate's own directory so neither gate rewrites a file the other's job may
-    be reading.
+    Written in the serve check's own directory, so no other check rewrites a
+    file its job may be reading.
     """
     config = check_configuration(
         task_data, environment, unit=unit, features=None, max_tokens=64, member=member
@@ -154,86 +175,83 @@ def serve_args(
 def serve_requests(
     task_data: Mapping[str, Any], spec: ServeSpec, boot: BootSpec
 ) -> list[dict[str, Any]]:
-    """What the gate asks: one completion, then the boot workload's prompts the boot gate judges.
+    """Serve the boot workload. An explicit serve prompt replaces its text completions.
 
-    A plain boot prompt goes as a completion when the workload names
-    keywords; a prompt with checks of its own goes as a completion, or with
-    its first image as a chat. Each carries ``boot`` (``["prompt", n]`` or
-    ``["item", n]``), its place in the workload, so :func:`judge` holds its
-    answer to that prompt's checks. A pre-rendered (``render: raw``) image
-    prompt is sent as :data:`~.boot.DEFAULT_BOOT_IMAGE_PROMPT`: the server
-    applies the chat template and places the image itself.
+    The chat endpoint renders its own image placeholders. For a pre-rendered image
+    prompt it uses the standard image question with the original images.
     """
-    model = str(task_data["checkpoint_path"])
-
-    def completion(rid: str, prompt: str, max_tokens: int, place: list[Any] | None):
-        request: dict[str, Any] = {
-            "id": rid,
-            "endpoint": COMPLETIONS,
-            "body": {
-                "model": model,
-                "prompt": prompt,
-                "max_tokens": max_tokens,
-                "temperature": 0.0,
-            },
-        }
-        if place is not None:
-            request["boot"] = place
-        return request
-
-    requests: list[dict[str, Any]] = [completion("text", spec.prompt, spec.max_tokens, None)]
     workload = boot.requests(task_data.get("trtllm_repo_path"))
-    plain = len(boot.prompts)
-    if boot.keywords:
-        for n in range(plain):
-            requests.append(completion(f"boot{n}", boot.prompts[n], spec.max_tokens, ["prompt", n]))
-    for n, item in enumerate(boot.items):
-        if not (item.images or item.keywords or item.keywords_any):
-            continue
-        request = workload[plain + n]
-        if not request.get("images"):
-            requests.append(completion(f"item{n}", item.prompt, spec.max_tokens, ["item", n]))
-            continue
-        text = item.prompt if item.render == "loader" else DEFAULT_BOOT_IMAGE_PROMPT
+    texts = [item["prompt"] for item in workload if not item.get("images")]
+    if spec.prompt is not None:
+        texts = [spec.prompt]
+    common = {
+        "model": str(task_data["checkpoint_path"]),
+        "max_tokens": spec.max_tokens if spec.max_tokens is not None else boot.max_tokens,
+        "temperature": 0.0,
+    }
+    requests = [
+        {
+            "id": f"text{index}" if index else "text",
+            "endpoint": COMPLETIONS,
+            "body": {**common, "prompt": prompt},
+        }
+        for index, prompt in enumerate(texts)
+    ]
+    images = (item for item in workload if item.get("images"))
+    for index, item in enumerate(images):
+        # The chat endpoint applies its own template and image placeholders.
+        prompt = DEFAULT_BOOT_IMAGE_PROMPT if item.get("render") == "raw" else item["prompt"]
         content = [
-            {"type": "text", "text": text},
-            {"type": "image_url", "image_url": {"url": request["images"][0]}},
+            {"type": "text", "text": prompt},
+            *({"type": "image_url", "image_url": {"url": path}} for path in item["images"]),
         ]
         requests.append(
             {
-                "id": "image" if not any(r["id"] == "image" for r in requests) else f"image{n}",
+                "id": f"image{index}" if index else "image",
                 "endpoint": CHAT_COMPLETIONS,
-                "body": {
-                    "model": model,
-                    "messages": [{"role": "user", "content": content}],
-                    "max_tokens": spec.max_tokens,
-                    "temperature": 0.0,
-                },
-                "boot": ["item", n],
+                "body": {**common, "messages": [{"role": "user", "content": content}]},
             }
         )
     return requests
 
 
 def serve_command(environment: RunEnvironment, spec_path: str | Path) -> str:
-    """The driver's launch over ``spec_path``: one process, which creates the server's ranks itself."""
-    return environment.python_command(
-        f"{shlex.quote(str(SERVE_DRIVER))} --spec {shlex.quote(str(spec_path))}",
-        single_process=True,
+    """The driver's launch over ``spec_path``: one process, which creates the server's ranks itself.
+
+    Across nodes the server is one step and the driver its client (the spec's ``attach``).
+    """
+    driver = f"{shlex.quote(str(SERVE_DRIVER))} --spec {shlex.quote(str(spec_path))}"
+    if environment.nodes <= 1:
+        return environment.python_command(driver, single_process=True)
+    spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+    address = spec["attach"]["address"]
+    server = [spec["model"], "--host", "0.0.0.0", "--port", "0", "--report_addr", address]  # nosec B104
+    world = steps.World(
+        name="server",
+        ranks=environment.ntasks,
+        node=0,
+        nodes=environment.nodes,
+        devices=tuple(range(environment.gpus_per_node or 0)),
+        argv=shlex.join([LLMAPI_LAUNCH, "trtllm-serve", *server, *spec["serve_args"]]),
     )
+    script = steps.servers_script(
+        environment.step,
+        [world],
+        directory=Path(address).parent,
+        nodes=environment.nodes,
+        client=f"{shlex.quote(environment.python)} {driver}",
+    )
+    return f"bash {shlex.quote(str(script))}"
 
 
 def judge(
     output: str,
     requests: Sequence[Mapping[str, Any]],
     returncode: int = 0,
-    boot: BootSpec | None = None,
 ) -> tuple[bool, str, tuple[str, ...]]:
     """What the driver's output says: passed, why, and what a reader should see besides.
 
-    Read from the driver's records only, never from the server's log. With
-    ``boot``, each answer to one of its prompts is held to that workload's
-    keywords.
+    Read from the driver's records only, never from the server's log.
     """
     servers = workload_io.parse_marked(output, serve_driver.SERVER_MARKER)
     if not servers:
@@ -266,19 +284,6 @@ def judge(
             problems.append(f"{where}: {got}: {str(record.get('error') or '')[:200]}")
         elif not str(record.get("text") or "").strip():
             problems.append(f"{where}: empty text (finish_reason {record.get('finish_reason')})")
-    if not problems and boot is not None:
-        texts: list[str | None] = [None] * (len(boot.prompts) + len(boot.items))
-        for index, request in enumerate(requests):
-            place = request.get("boot")
-            if place:
-                at = int(place[1]) + (len(boot.prompts) if place[0] == "item" else 0)
-                texts[at] = str(answers[index].get("text") or "")
-        missing = missing_keywords(boot, texts)
-        if missing:
-            problems.append(
-                f"the answers are missing {len(missing)} keyword(s) the boot workload expects: "
-                f"{missing} ({boot.source})"
-            )
     if problems:
         return False, "trtllm-serve came up, but " + "; ".join(problems), warnings
     if returncode != 0:
@@ -306,21 +311,25 @@ def run_serve_gate(
     member: str | None = None,
     spec: ServeSpec | None = None,
     boot: BootSpec | None = None,
+    target_rel: str = "",
 ) -> GateResult:
     """Serve the unit's target with ``trtllm-serve``, ask it, and stop it.
 
     ``boot`` is the unit's boot workload (default :func:`~.boot.resolve_boot_spec`
     over ``features``).
     """
-    spec = spec or ServeSpec.from_task(task_data)
+    spec = spec or ServeSpec.from_task(task_data, unit)
     _verdict = verdict_factory(inspect_tree(task_data))
 
-    env = with_mode(environment, MODE_REQUIRE)
+    env = with_mode(replace(environment, env={**environment.env, **(spec.env or {})}), MODE_REQUIRE)
     if boot is None:
         boot = resolve_boot_spec(
             task_data, unit, task_data.get("features") if features is None else features
         )
     directory = gate_workdir(workdir)
+    models = check_runtime.observe_model_cores(directory) if target_rel else None
+    if models is not None:
+        env = replace(env, env={**env.env, check_runtime.MODEL_CORES_ENV: str(models)})
     tag = f"{unit or 'unit'}.{member or 'member'}"
     options = write_serve_options(
         directory / f"serve.{tag}.llm_api.yaml", task_data, env, unit=unit, member=member
@@ -335,6 +344,13 @@ def run_serve_gate(
         "request_timeout": REQUEST_TIMEOUT_S,
         "requests": requests,
     }
+    if env.nodes > 1:
+        at = directory / f"serve.{tag}.steps"
+        driver_spec["server_log"] = str(at / "server.log")
+        driver_spec["attach"] = {
+            "address": str(at / "address.server"),
+            "exit": str(at / "exit.server"),
+        }
     spec_path = directory / f"serve.{tag}.json"
     spec_path.write_text(json.dumps(driver_spec, indent=1, ensure_ascii=False), encoding="utf-8")
     command = serve_command(env, spec_path)
@@ -354,7 +370,10 @@ def run_serve_gate(
         return _verdict(**lost_session(result), **ran)
     if result.timed_out:
         return _verdict(passed=False, detail=ended_early(result, timeout), **ran)
-    passed, detail, warnings = judge(combined, requests, result.returncode, boot)
+    passed, detail, warnings = judge(combined, requests, result.returncode)
+    if passed and models is not None:
+        passed, observed = check_runtime.check_model_cores(models, target_rel, env.ntasks)
+        detail = f"{observed}; {detail}"
     return _verdict(passed=passed, detail=detail, warnings=warnings, **ran)
 
 

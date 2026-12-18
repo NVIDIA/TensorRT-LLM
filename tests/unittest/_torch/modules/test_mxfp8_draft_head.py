@@ -210,6 +210,7 @@ def test_pdl_waits_for_a_delayed_producer():
         mod.mxfp8_head_gemv(xs, values, scales, keys.view(torch.int32).view(1, 2), argmax=True)
 
     def copy_no_wait():
+        # pyrefly: ignore [unexpected-keyword]
         _copy_no_wait[(K // 1024,)](xs, snap, K, BLOCK=1024, launch_pdl=True)
 
     def run(consumer, observe):
@@ -236,3 +237,206 @@ def test_pdl_waits_for_a_delayed_producer():
     stale = run(copy_no_wait, lambda: torch.equal(snap, x_old))
     assert any(stale), "the delayed producer did not overlap a PDL dependent: the test is not valid"
     assert run(head, lambda: int(_keys_to_ids(keys)[0])) == [ref_new] * 5
+
+
+def test_persistent_gemm_path_handles_large_batches_and_graph_replay():
+    """Rows above MAX_ROWS route through the fused MXFP8 persistent GEMM argmax epilogue."""
+    from tensorrt_llm._torch.modules.embedding import LMHead
+
+    mod = _mod()
+    rows, vocab, hidden = 32, 4096, 1024
+    head_mod = LMHead(vocab, hidden, dtype=torch.bfloat16).cuda()
+    head_mod.weight.data.copy_(_weights(vocab, k=hidden, seed=31))
+    draft_head = mod.build_mxfp8_draft_head(head_mod, mapping=None)
+    assert draft_head is not None
+    assert draft_head.supports(rows)
+
+    x = _acts(rows, k=hidden, seed=32)
+    got = draft_head.sample(x)
+    torch.cuda.synchronize()
+    ref = _ref_logits(x, draft_head.values, draft_head.scales)
+    picked = ref.gather(1, got.long()[:, None]).squeeze(1)
+    assert torch.all(ref.max(1).values - picked <= 0.1 * ref.max(1).values.abs() + 0.1)
+    assert torch.all(draft_head._gemm_u64_keys[:rows] == 0)
+
+    # CUDA graph capture and replay re-arms the u64 scratch and updates tokens for new inputs.
+    import gc
+    import weakref
+    from unittest.mock import patch
+
+    assert draft_head._gemm_u64_keys is not None and draft_head._gemm_signed_keys is not None
+    u64_ref = weakref.ref(draft_head._gemm_u64_keys)
+    signed_ref = weakref.ref(draft_head._gemm_signed_keys)
+    initial_cap = draft_head._gemm_u64_keys.numel()
+    stream = torch.cuda.Stream()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        with torch.cuda.graph(graph, stream=stream):
+            graph_tokens = draft_head.sample(x)
+    # Failed growth of the second buffer must leave both existing buffer identities untouched.
+    x_big = _acts(initial_cap + 1, k=hidden, seed=34)
+    with patch("torch.full", side_effect=torch.OutOfMemoryError("injected")):
+        with pytest.raises(torch.OutOfMemoryError):
+            draft_head.sample(x_big)
+    assert draft_head._gemm_u64_keys is u64_ref()
+    assert draft_head._gemm_signed_keys is signed_ref()
+    # Restored growth succeeds and production retains retired buffers for the captured graph.
+    big_tokens = draft_head.sample(x_big)
+    torch.cuda.synchronize()
+    assert draft_head._gemm_u64_keys is not None
+    assert draft_head._gemm_u64_keys.numel() >= initial_cap * 2
+    assert big_tokens.shape == (initial_cap + 1,)
+    gc.collect()
+    assert u64_ref() is not None and signed_ref() is not None
+
+    x_new = _acts(rows, k=hidden, seed=33)
+    x.copy_(x_new)
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_new = _ref_logits(x_new, draft_head.values, draft_head.scales)
+    picked_new = ref_new.gather(1, graph_tokens.long()[:, None]).squeeze(1)
+    assert torch.all(ref_new.max(1).values - picked_new <= 0.1 * ref_new.max(1).values.abs() + 0.1)
+    retired_u64 = u64_ref()
+    assert retired_u64 is not None
+    assert torch.all(retired_u64[:rows] == 0)
+
+    # Prewarm reserves key buffers for max_rows even when representative bucket < max_rows,
+    # allowing immediate CUDA graph capture at 513 rows without an intervening eager call.
+    h_pw = LMHead(shard_vocab := 2049, hidden, dtype=torch.bfloat16).cuda()
+    dh_pw = mod.build_mxfp8_draft_head(h_pw, mapping=None)
+    assert dh_pw is not None
+    dh_pw.prewarm_fused_gemm(513)
+    assert dh_pw._gemm_u64_keys is not None and dh_pw._gemm_u64_keys.numel() >= 513
+    x_513 = _acts(513, k=hidden, seed=35)
+    g_513 = torch.cuda.CUDAGraph()
+    s_513 = torch.cuda.Stream()
+    with torch.cuda.stream(s_513):
+        with torch.cuda.graph(g_513, stream=s_513):
+            out_513 = dh_pw.sample(x_513)
+    g_513.replay()
+    torch.cuda.synchronize()
+    assert out_513.shape == (513,)
+
+    # Signed key ordering across shards + partial-tile scale padding (2049 % 128 != 0):
+    # last valid row (2048) wins on shard 1 over negative winner (11) on shard 0.
+    shard_rows = mod.MAX_ROWS + 4
+    x_s = torch.zeros((shard_rows, hidden), dtype=torch.bfloat16, device="cuda")
+    x_s[:, 0] = 2.0
+    h0 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
+    h0.weight.data.zero_()
+    h0.weight.data[:, 0] = -2.0
+    h0.weight.data[11, 0] = -1.0  # best logit on shard 0 is -2.0 (negative)
+    dh0 = mod.build_mxfp8_draft_head(h0, mapping=None)
+    assert dh0 is not None
+    h1 = LMHead(shard_vocab, hidden, dtype=torch.bfloat16).cuda()
+    h1.weight.data.zero_()
+    h1.weight.data[:, 0] = -2.0
+    h1.weight.data[29, 0] = 0.5  # smaller positive logit in first tile
+    h1.weight.data[shard_vocab - 1, 0] = 1.0  # best logit at last valid row (2048)
+    dh1 = mod.build_mxfp8_draft_head(h1, mapping=None)
+    assert dh1 is not None
+    dh1.vocab_offset = shard_vocab
+    k0 = dh0.local_keys(x_s).clone()
+    k1 = dh1.local_keys(x_s).clone()
+    scratch = torch.empty((shard_rows,), dtype=torch.int64, device="cuda")
+    # Decoding shard 0 alone must still pick token 11 when every logit is negative.
+    only0 = mod.decode_keys(k0.clone(), 1, scratch)
+    merged = mod.decode_keys(torch.cat([k0, k1]), 2, scratch)
+    torch.cuda.synchronize()
+    assert torch.all(only0 == 11)
+    assert torch.all(merged == shard_vocab + (shard_vocab - 1))
+
+    # Rank-uniform GEMM eligibility under TP is config-derived by construction (no collective
+    # needed): an empty final shard disables supports(MAX_ROWS + 1), while an all-eligible TP
+    # sharding keeps it enabled.
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.modules.linear import TensorParallelMode
+
+    tp2 = SimpleNamespace(tp_size=2, tp_rank=0, enable_attention_dp=False)
+
+    class _ShardedLMHeadStub:
+        def __init__(self, w: torch.Tensor, global_vocab: int):
+            self.weight = torch.nn.Parameter(w)
+            self.out_features = w.shape[0]
+            self.num_embeddings = global_vocab
+            self.tp_size = 2
+            self.tp_rank = 0
+            self.tp_mode = TensorParallelMode.COLUMN
+
+    # Empty final shard: global vocab == local_vocab leaves rank 1 with 0 valid rows.
+    empty_tail_head = _ShardedLMHeadStub(
+        torch.randn((128, hidden), dtype=torch.bfloat16, device="cuda"), global_vocab=128
+    )
+    dh_empty_tail = mod.build_mxfp8_draft_head(empty_tail_head, mapping=tp2)
+    assert dh_empty_tail is not None
+    assert not dh_empty_tail.supports(mod.MAX_ROWS + 1)
+
+    # All TP ranks hold valid rows (global vocab=256, local_vocab=128, tp_size=2).
+    sharded_head = _ShardedLMHeadStub(
+        torch.randn((128, hidden), dtype=torch.bfloat16, device="cuda"), global_vocab=256
+    )
+    dh_eligible = mod.build_mxfp8_draft_head(sharded_head, mapping=tp2)
+    assert dh_eligible is not None
+    assert dh_eligible.supports(mod.MAX_ROWS + 1)
+
+
+def test_cache_derived_state_mxfp8_shared_head_exclusion():
+    """SpecDecOneEngineForCausalLM.cache_derived_state skips MXFP8DraftHead when any MTP layer's
+    shared_head requires preprocessing (non-plain), and builds it when all layers are plain."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from tensorrt_llm._torch.models.modeling_speculative import SpecDecOneEngineForCausalLM
+    from tensorrt_llm._torch.modules.bf16_draft_head import is_plain_mtp_shared_head
+
+    class _PlainSharedHead(torch.nn.Module):
+        plain_lm_head_projection = True
+
+    class _PreprocSharedHead(torch.nn.Module):
+        plain_lm_head_projection = False
+
+    plain_shared_head = _PlainSharedHead()
+    preproc_shared_head = _PreprocSharedHead()
+    assert is_plain_mtp_shared_head(plain_shared_head)
+    assert not is_plain_mtp_shared_head(preproc_shared_head)
+
+    def _make_fake_model(shared_heads):
+        m = SpecDecOneEngineForCausalLM.__new__(SpecDecOneEngineForCausalLM)
+        m.spec_config = SimpleNamespace(
+            spec_dec_mode=SimpleNamespace(is_mtp_eagle_one_model=lambda: True),
+            draft_lm_head_dtype="mxfp8",
+        )
+        m.spec_worker = SimpleNamespace(
+            draft_head="stale",
+            key_exchange="kx",
+            build_fused_draft_head=lambda _dm: None,
+        )
+        m.draft_model = SimpleNamespace(
+            mtp_layers=[SimpleNamespace(shared_head=sh) for sh in shared_heads],
+            lm_head="draft_lm",
+        )
+        m.lm_head = "target_lm"
+        m.model_config = SimpleNamespace(mapping="map")
+        return m
+
+    # Bypass DecoderModelForCausalLM.cache_derived_state super() call on this lightweight stub.
+    sentinel_head = object()
+    with (
+        patch(
+            "tensorrt_llm._torch.models.modeling_utils.DecoderModelForCausalLM.cache_derived_state"
+        ),
+        patch(
+            "tensorrt_llm._torch.modules.mxfp8_draft_head.build_mxfp8_draft_head",
+            return_value=sentinel_head,
+        ) as mock_build,
+    ):
+        mixed = _make_fake_model([plain_shared_head, preproc_shared_head])
+        mixed.cache_derived_state()
+        assert mixed.spec_worker.draft_head is None
+        assert mock_build.call_count == 0
+
+        all_plain = _make_fake_model([plain_shared_head, plain_shared_head])
+        all_plain.cache_derived_state()
+        assert all_plain.spec_worker.draft_head is sentinel_head
+        assert mock_build.call_count == 1

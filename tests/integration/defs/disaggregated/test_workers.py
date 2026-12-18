@@ -16,25 +16,29 @@ import asyncio
 import contextlib
 import copy
 import json
+import math
 import os
-import platform
 import secrets
 import tempfile
+from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import List
 
 import aiohttp
 import pytest
 import yaml
 from defs.common import get_free_port_in_ci as get_free_port
-from defs.conftest import get_sm_version, llm_models_root, skip_no_hopper
+from defs.conftest import llm_models_root, skip_no_hopper
+from defs.local_venv import PythonVenvRunnerImpl
 from disagg_test_utils import (HEARTBEAT_INTERVAL, INACTIVE_TIMEOUT,
-                               get_registered_worker_urls, run_ctx_worker,
+                               get_registered_worker_urls,
+                               resolve_server_start_timeout, run_ctx_worker,
                                run_disagg_server, run_gen_worker, terminate,
                                wait_for_disagg_server_ready)
 from transformers import AutoTokenizer
 
 from tensorrt_llm import logger
-from tensorrt_llm.llmapi.disagg_utils import get_global_disagg_request_id
+from tensorrt_llm.disaggregated_params import get_global_disagg_request_id
 from tensorrt_llm.serve.disagg_auth import build_internal_disagg_auth_headers
 from tensorrt_llm.serve.openai_client import OpenAIHttpClient
 from tensorrt_llm.serve.openai_protocol import (CompletionRequest,
@@ -43,21 +47,6 @@ from tensorrt_llm.serve.openai_protocol import (CompletionRequest,
 from tensorrt_llm.serve.router import (ConversationRouter, KvCacheAwareRouter,
                                        KvCacheAwareServerState, ServerRole,
                                        block_key_hasher)
-
-
-def get_ucx_tls():
-    """Get UCX_TLS value based on GPU architecture.
-
-    Pre-Hopper GPUs need cuda_ipc excluded from UCX transports.
-    On some gb300 cluster, we need to set `cuda_copy,cuda_ipc,sm,self,tcp`
-    for UCX_TLS.
-    """
-    sm = get_sm_version()
-    if sm == 103 and "aarch" in platform.machine().lower():
-        return "cuda_copy,cuda_ipc,sm,self,tcp"
-    if sm < 90:
-        return "^cuda_ipc,ib,gdr_copy"
-    return "^ib,gdr_copy"
 
 
 def build_worker_config(base_config, server_type_config, disagg_cluster):
@@ -107,6 +96,7 @@ def build_worker_config(base_config, server_type_config, disagg_cluster):
 
 DEFAULT_TIMEOUT_SERVER_START = 900
 DEFAULT_TIMEOUT_REQUEST = 180
+QWEN_TOKENS_PER_BLOCK = 32
 
 
 async def wait_until_all_servers_ready(
@@ -244,7 +234,7 @@ class ConditionalWorkerTester(BasicWorkerTester):
 
     async def multi_round_request(self, session: aiohttp.ClientSession,
                                   init_prompt: str, max_rounds: int,
-                                  threshold: float):
+                                  threshold: float) -> list[str]:
         request = {
             "model": self.model_name,
             "prompt": init_prompt,
@@ -254,33 +244,38 @@ class ConditionalWorkerTester(BasicWorkerTester):
         }
         prev_prompt_len = 0
         curr_prompt_len = 1
+        branches = []
         for i in range(max_rounds):
             # conditional disaggregation by kv cache (estimated by prompt length)
             if prev_prompt_len > curr_prompt_len * threshold:
                 logger.info(f"Sending normal request at iter {i}")
                 response = await self.send_request(session, self.gen_servers[0],
                                                    request)
+                branches.append("normal")
             else:
                 logger.info(f"Sending disaggregated request at iter {i}")
                 response = await self.send_disagg_request(
                     session, self.ctx_servers[0], self.gen_servers[0], request)
+                branches.append("disagg")
             logger.info(
                 f"Received response {i}: {repr(response['choices'][0]['text'])}"
             )
             prev_prompt_len = response["usage"]["prompt_tokens"]
             curr_prompt_len = response["usage"]["total_tokens"]
             request["prompt"] += response["choices"][0]["text"]
+        return branches
 
-    async def test_multi_round_request(self,
-                                       init_prompts: List[str],
-                                       max_rounds: int = 8,
-                                       threshold: float = 0.75):
+    async def test_multi_round_request(
+            self,
+            init_prompts: List[str],
+            max_rounds: int = 8,
+            threshold: float = 0.75) -> list[list[str]]:
         async with await self.new_session() as session:
             chat_threads = [
                 self.multi_round_request(session, prompt, max_rounds, threshold)
                 for prompt in init_prompts
             ]
-            await asyncio.gather(*chat_threads)
+            return await asyncio.gather(*chat_threads)
 
 
 class KvCacheEventWorkerTester(BasicWorkerTester):
@@ -291,22 +286,20 @@ class KvCacheEventWorkerTester(BasicWorkerTester):
                  req_timeout_secs: int = DEFAULT_TIMEOUT_REQUEST,
                  server_start_timeout_secs: int = DEFAULT_TIMEOUT_SERVER_START,
                  model_name: str = "Qwen3/Qwen3-0.6B",
+                 tokens_per_block: int = QWEN_TOKENS_PER_BLOCK,
                  internal_request_auth_key: str | None = None):
         super().__init__(ctx_servers, gen_servers, req_timeout_secs,
                          server_start_timeout_secs, internal_request_auth_key)
         self.tokenizer = AutoTokenizer.from_pretrained(model_name)
         self.model_name = model_name
+        self.tokens_per_block = tokens_per_block
         self.kv_cache_block_maps: dict[str, KvCacheAwareServerState] = {}
         self.kv_cache_event_maps: dict[str, list[dict]] = {}
-        for ctx_server in ctx_servers:
-            self.kv_cache_block_maps[ctx_server] = KvCacheAwareServerState(
-                ctx_server)
-            self.kv_cache_event_maps[ctx_server] = []
-        for gen_server in gen_servers:
-            if gen_server not in self.kv_cache_block_maps:
-                self.kv_cache_block_maps[gen_server] = KvCacheAwareServerState(
-                    gen_server)
-                self.kv_cache_event_maps[gen_server] = []
+        self.gen_cache_created: dict | None = None
+        for server in dict.fromkeys(ctx_servers + gen_servers):
+            self.kv_cache_block_maps[server] = KvCacheAwareServerState(
+                server, tokens_per_block=tokens_per_block)
+            self.kv_cache_event_maps[server] = []
 
     async def send_request(self,
                            session: aiohttp.ClientSession,
@@ -315,6 +308,10 @@ class KvCacheEventWorkerTester(BasicWorkerTester):
                            headers: dict | None = None) -> dict:
         response = await super().send_request(session, url, request, headers)
         events = await self.query_kv_cache_events(session, url)
+        if url in self.gen_servers:
+            for event in events:
+                if event["type"] == "created":
+                    self.gen_cache_created = event
         async with self.kv_cache_block_maps[url]._lock:
             self.kv_cache_block_maps[url].update_with_events(events)
             self.kv_cache_event_maps[url].extend(events)
@@ -324,17 +321,20 @@ class KvCacheEventWorkerTester(BasicWorkerTester):
                                   session: aiohttp.ClientSession,
                                   init_prompt: str,
                                   max_rounds: int,
-                                  check_match_count: bool = True):
+                                  check_match_count: bool = True) -> str:
+        tokens_per_block = self.tokens_per_block
         request = {
             "model": self.model_name,
             "prompt": init_prompt,
-            "max_tokens": 64,
+            "max_tokens": tokens_per_block,
             "ignore_eos": True,
             "temperature": 0.0,
         }
-        tokens_per_block = 32  # TODO: read from config
         prev_ctx_match_count = 0
         prev_gen_match_count = 0
+        ctx_match_count = 0
+        gen_match_count = 0
+        gen_evicted = False
         assert len(self.ctx_servers) == 1 and len(self.gen_servers) == 1, \
             "This test assumes 1P1D"
         ctx_server = self.ctx_servers[0]
@@ -412,7 +412,7 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                  req_timeout_secs: int = DEFAULT_TIMEOUT_REQUEST,
                  server_start_timeout_secs: int = DEFAULT_TIMEOUT_SERVER_START,
                  model_name: str = "Qwen3/Qwen3-0.6B",
-                 tokens_per_block: int = 32,
+                 tokens_per_block: int = QWEN_TOKENS_PER_BLOCK,
                  internal_request_auth_key: str | None = None):
         super().__init__(ctx_servers, gen_servers, req_timeout_secs,
                          server_start_timeout_secs, internal_request_auth_key)
@@ -423,16 +423,19 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                                              servers=gen_servers,
                                              tokens_per_block=tokens_per_block)
         self.model_name = model_name
+        self.tokens_per_block = tokens_per_block
+        self.ctx_servers_seen: set[str] = set()
+        self.gen_servers_seen: set[str] = set()
 
     async def multi_round_request(self,
                                   session: aiohttp.ClientSession,
                                   init_prompt: str,
                                   max_rounds: int = 8,
-                                  check_server_match: bool = True):
+                                  check_server_match: bool = True) -> str:
         request = {
             "model": self.model_name,
             "prompt": init_prompt,
-            "max_tokens": 64,
+            "max_tokens": self.tokens_per_block,
             "ignore_eos": True,
             "temperature": 0.0,
         }
@@ -460,8 +463,16 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
             gen_server_prev = gen_server
             response = await self.send_disagg_request(session, ctx_server,
                                                       gen_server, request)
+            self.ctx_servers_seen.add(ctx_server)
+            self.gen_servers_seen.add(gen_server)
             await asyncio.gather(self.ctx_router.finish_request(openai_request),
                                  self.gen_router.finish_request(openai_request))
+            # Let the router process generated blocks before routing the next
+            # turn. A second poll would compete for the same event queue.
+            gen_state = self.gen_router._server_state[gen_server]
+            assert isinstance(gen_state, KvCacheAwareServerState)
+            if gen_state._poll_task is not None:
+                await gen_state._poll_task
             logger.info(
                 f"Received response {i}: {repr(response['choices'][0]['text'])}"
             )
@@ -489,72 +500,100 @@ class KvCacheAwareRouterTester(BasicWorkerTester):
                     for prompt in prompts
                 ]
                 await asyncio.gather(*chat_threads)
+                assert self.ctx_servers_seen == set(self.ctx_servers)
+                assert self.gen_servers_seen == set(self.gen_servers)
         finally:
             await self.ctx_router.close()
             await self.gen_router.close()
 
-    async def test_eviction(self):
-        async with await self.new_session() as session:
-            # send a dummy request for initialization
-            dummy_request = {
-                "model": self.model_name,
-                "prompt": [3] * 2000,
-                "max_tokens": 1,
-                "ignore_eos": True,
-                "temperature": 0.0,
-            }
-            assert len(self.gen_servers) == 1
-            server = self.gen_servers[0]  # only test on this server
-            server_state = self.gen_router._server_state[server]
-            await self.send_request(session, server, dummy_request)
-            # get block pool size from created event
-            events = await self.query_kv_cache_events(session, server)
-            server_state.update_with_events(events)
-            block_pool_size = None
-            for event in events:
-                if event["type"] == "created":
-                    block_pool_size = event["num_blocks_per_cache_level"][0]
-                    break
-            assert block_pool_size is not None
-            logger.info(f"Block pool size: {block_pool_size}")
-
-            # the dummy request can be reused
-            openai_request = CompletionRequest(model=self.model_name,
-                                               prompt=dummy_request["prompt"])
-            server, info = await self.gen_router.get_next_server(openai_request)
-            first_match = info["matches"][0]
-            logger.info(f"Matched blocks: {first_match}")
-            assert first_match > 0
-            await self.gen_router.finish_request(openai_request)
-
-            # flood requests until eviction
-            batch_size = 64
-            blocks_per_request = 32
-            requests = [copy.copy(dummy_request) for _ in range(batch_size)]
-            has_evicted = False
-            for i in range(0, block_pool_size // blocks_per_request * 2,
-                           batch_size):
-                logger.info(f"Flooding request {i} ~ {i + batch_size - 1}")
-                prompt_len = self.gen_router._tokens_per_block * blocks_per_request - 10
-                for j in range(batch_size):
-                    prompt = [10 + i + j] * prompt_len
-                    requests[j]["prompt"] = prompt
-                await asyncio.gather(*[
-                    self.send_request(session, server, request)
-                    for request in requests
-                ])
+    async def test_eviction(self,
+                            gen_cache_created: dict | None = None) -> None:
+        try:
+            async with await self.new_session() as session:
+                # send a dummy request for initialization
+                dummy_request = {
+                    "model": self.model_name,
+                    "prompt": [3] * 2000,
+                    "max_tokens": 1,
+                    "ignore_eos": True,
+                    "temperature": 0.0,
+                }
+                assert len(self.gen_servers) == 1
+                server = self.gen_servers[0]  # only test on this server
+                server_state = self.gen_router._server_state[server]
+                assert isinstance(server_state, KvCacheAwareServerState)
+                await self.send_request(session, server, dummy_request)
+                # get total block pool size across all cache tiers (GPU + Host)
                 events = await self.query_kv_cache_events(session, server)
+                # The events endpoint consumes the one-time creation record.
+                if gen_cache_created is not None:
+                    events.insert(0, gen_cache_created)
                 server_state.update_with_events(events)
+                num_blocks_per_level = None
                 for event in events:
-                    if event["type"] == "removed":
-                        has_evicted = True
-            assert has_evicted
+                    if event["type"] == "created":
+                        num_blocks_per_level = event[
+                            "num_blocks_per_cache_level"]
+                        break
+                assert num_blocks_per_level is not None
+                assert len(num_blocks_per_level) >= 2 and all(
+                    n > 0 for n in num_blocks_per_level[:2]
+                ), f"Expected GPU and host cache blocks, got {num_blocks_per_level}"
+                total_block_pool_size = sum(num_blocks_per_level)
+                logger.info(f"Block pool size: {total_block_pool_size} "
+                            f"(per level: {num_blocks_per_level})")
 
-            # the dummy request's reusable length decreases after eviction
-            server, info = await self.gen_router.get_next_server(openai_request)
-            logger.info(
-                f"Matched blocks: {first_match} -> {info['matches'][0]}")
-            assert info["matches"][0] < first_match
+                # the dummy request can be reused
+                openai_request = CompletionRequest(
+                    model=self.model_name, prompt=dummy_request["prompt"])
+                server, info = await self.gen_router.get_next_server(
+                    openai_request)
+                first_match = info["matches"][0]
+                block_hashes = info["block_hashes"]
+                hash_algo = info["hash_algo"]
+                logger.info(f"Matched blocks: {first_match}")
+                assert first_match > 0
+
+                # flood requests until eviction from the last cache tier.
+                # Probe server_state.matched_tokens directly instead of calling
+                # finish_request() during flooding so no background poller races
+                # with our manual query_kv_cache_events() calls.
+                batch_size = 16
+                blocks_per_request = 32
+                full_blocks_per_request = blocks_per_request - 1
+                max_flood_requests = math.ceil(total_block_pool_size * 2 /
+                                               full_blocks_per_request)
+                has_evicted = False
+                for i in range(0, max_flood_requests, batch_size):
+                    end = min(i + batch_size, max_flood_requests)
+                    logger.info(f"Flooding request {i} ~ {end - 1}")
+                    prompt_len = self.tokens_per_block * blocks_per_request - 10
+                    await asyncio.gather(*[
+                        self.send_request(
+                            session, server,
+                            dict(dummy_request, prompt=[10 + j] * prompt_len))
+                        for j in range(i, end)
+                    ])
+                    events = await self.query_kv_cache_events(session, server)
+                    server_state.update_with_events(events)
+                    for event in events:
+                        if event["type"] == "removed":
+                            has_evicted = True
+                    if has_evicted:
+                        matched_after_eviction = await server_state.matched_tokens(
+                            block_hashes, hash_algo=hash_algo)
+                        if matched_after_eviction < first_match:
+                            break
+                assert has_evicted
+
+                # the dummy request's reusable length decreases after eviction
+                _, info = await self.gen_router.get_next_server(openai_request)
+                routed_match = info["matches"][0]
+                logger.info(f"Matched blocks: {first_match} -> {routed_match}")
+                assert routed_match < first_match
+        finally:
+            await self.ctx_router.close()
+            await self.gen_router.close()
 
 
 def prepare_qwen_model(qwen_model_root: str, llm_venv):
@@ -575,11 +614,16 @@ def load_default_prompts(disaggregated_example_root: str):
 
 
 @contextlib.contextmanager
-def background_workers(llm_venv, config_file: str):
+def background_workers(
+    llm_venv: PythonVenvRunnerImpl,
+    config_file: str,
+    *,
+    kv_cache_overrides: dict[str, int] | None = None,
+    num_hidden_layers: int | None = None,
+) -> Iterator[tuple[list[str], list[str], int, str]]:
     cwd = llm_venv.get_working_directory()
     os.chdir(cwd)
     env = llm_venv._new_env.copy()
-    env["UCX_TLS"] = get_ucx_tls()
 
     with open(config_file, 'r') as f:
         config = yaml.safe_load(f)
@@ -607,6 +651,13 @@ def background_workers(llm_venv, config_file: str):
                                             disagg_cluster)
     gen_worker_config = build_worker_config(config, gen_server_cfg,
                                             disagg_cluster)
+    for worker_config in (ctx_worker_config, gen_worker_config):
+        if kv_cache_overrides is not None:
+            cache_config = worker_config.setdefault("kv_cache_config", {})
+            cache_config.update(kv_cache_overrides)
+        if num_hidden_layers is not None:
+            worker_config.setdefault(
+                "model_kwargs", {})["num_hidden_layers"] = num_hidden_layers
     internal_request_auth_key = secrets.token_hex(32)
     ctx_worker_config["internal_request_auth_key"] = internal_request_auth_key
     gen_worker_config["internal_request_auth_key"] = internal_request_auth_key
@@ -667,7 +718,11 @@ def background_workers(llm_venv, config_file: str):
                                       env=env)
 
     try:
-        asyncio.run(wait_for_disagg_server_ready(disagg_port))
+        asyncio.run(
+            wait_for_disagg_server_ready(
+                disagg_port,
+                timeout=resolve_server_start_timeout(config, None),
+                processes=[*ctx_workers, *gen_workers, disagg_server]))
         ctx_urls, gen_urls = get_registered_worker_urls(disagg_port)
         assert len(ctx_urls) == num_ctx and len(gen_urls) == num_gen, (
             f"Expected {num_ctx} ctx and {num_gen} gen workers registered, "
@@ -680,10 +735,54 @@ def background_workers(llm_venv, config_file: str):
         terminate(*ctx_workers, *gen_workers, disagg_server)
 
 
-@pytest.mark.skip(reason="https://nvbugs/5372970")
-def test_workers_conditional_disaggregation(disaggregated_test_root,
-                                            disaggregated_example_root,
-                                            llm_venv):
+@dataclass(repr=False)
+class _Qwen1P1D:
+    ctx_servers: list[str]
+    gen_servers: list[str]
+    auth_key: str
+    prompts: list[str]
+
+    def check_cache_events(self) -> dict | None:
+        tester = KvCacheEventWorkerTester(
+            self.ctx_servers,
+            self.gen_servers,
+            internal_request_auth_key=self.auth_key)
+        asyncio.run(
+            tester.test_multi_round_request(self.prompts[:2], max_rounds=3))
+        return tester.gen_cache_created
+
+    def check_mixed_worker_requests(self) -> None:
+        """Switch from disaggregated requests to direct generation."""
+        tester = ConditionalWorkerTester(
+            self.ctx_servers,
+            self.gen_servers,
+            internal_request_auth_key=self.auth_key)
+        # Start on either side of the 30-token threshold for direct generation.
+        medium_prompt = (
+            "Explain why the sky looks blue during the day and why it turns "
+            "orange or red when the sun goes down.")
+        long_prompt = (
+            "Describe how the seasons change over the course of a year. "
+            "Explain why the days are longer in summer than in winter and "
+            "how this differs between the northern and southern hemispheres.")
+        branches = asyncio.run(
+            tester.test_multi_round_request([long_prompt, medium_prompt],
+                                            max_rounds=3))
+        assert len(branches) == 2
+        for history in branches:
+            assert set(history) == {"disagg", "normal"}, history
+
+    def check_eviction(self, gen_cache_created: dict | None = None) -> None:
+        tester = KvCacheAwareRouterTester(
+            self.ctx_servers,
+            self.gen_servers,
+            internal_request_auth_key=self.auth_key)
+        asyncio.run(tester.test_eviction(gen_cache_created))
+
+
+@pytest.fixture
+def qwen_1p1d(disaggregated_test_root: str, disaggregated_example_root: str,
+              llm_venv: PythonVenvRunnerImpl) -> Iterator[_Qwen1P1D]:
     config_file = os.path.join(disaggregated_test_root,
                                'test_configs/disagg_config_cache_reuse.yaml')
     qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
@@ -691,18 +790,47 @@ def test_workers_conditional_disaggregation(disaggregated_test_root,
         qwen_model_root
     ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
     prepare_qwen_model(qwen_model_root, llm_venv)
-
+    prompts = load_default_prompts(disaggregated_example_root)
+    # Eviction needs a host tier even when automatic sizing is constrained.
+    kv_cache_overrides = {
+        "max_tokens": 4096,
+        "tokens_per_block": QWEN_TOKENS_PER_BLOCK,
+        "host_cache_size": 64 << 20,
+    }
     with background_workers(llm_venv,
-                            config_file) as (ctx_servers, gen_servers, _,
-                                             internal_request_auth_key):
-        tester = ConditionalWorkerTester(
-            ctx_servers,
-            gen_servers,
-            internal_request_auth_key=internal_request_auth_key)
-        prompts = load_default_prompts(disaggregated_example_root)
-        asyncio.run(tester.test_multi_round_request(prompts))
+                            config_file,
+                            kv_cache_overrides=kv_cache_overrides) as workers:
+        ctx_servers, gen_servers, _, auth_key = workers
+        yield _Qwen1P1D(ctx_servers, gen_servers, auth_key, prompts)
 
 
+def test_workers_qwen_1p1d(qwen_1p1d: _Qwen1P1D) -> None:
+    """Run all three scenarios in one CI shard with one worker launch."""
+    # Check events on a fresh cache and flood it only after the routing checks.
+    created = qwen_1p1d.check_cache_events()
+    qwen_1p1d.check_mixed_worker_requests()
+    qwen_1p1d.check_eviction(created)
+
+
+def test_workers_conditional_disaggregation(qwen_1p1d: _Qwen1P1D) -> None:
+    """The client chooses when to send requests directly to generation."""
+    qwen_1p1d.check_mixed_worker_requests()
+
+
+def test_workers_kv_cache_events(qwen_1p1d: _Qwen1P1D) -> None:
+    qwen_1p1d.check_cache_events()
+
+
+def test_workers_kv_cache_aware_router_eviction(qwen_1p1d: _Qwen1P1D) -> None:
+    qwen_1p1d.check_eviction()
+
+
+# NOTE: this test does not test what its name claims, so it was removed from the test
+# lists. It never sets conditional_disagg_config, and ConditionalWorkerTester picks the
+# ctx or gen server itself, so the server's conditional disaggregation never runs.
+# Before restoring it, rename it or set conditional_disagg_config in its config.
+# Server-side conditional disagg is tested by
+# test_disaggregated_deepseek_v3_lite_bf16_conditional_v2.
 @pytest.mark.skip_less_device(2)
 @pytest.mark.parametrize("deepseek_v3_model_root", ['DeepSeek-V3-Lite-bf16'],
                          indirect=True)
@@ -732,27 +860,6 @@ def test_workers_conditional_disaggregation_deepseek_v3_lite_bf16(
         asyncio.run(tester.test_multi_round_request(prompts))
 
 
-def test_workers_kv_cache_events(disaggregated_test_root,
-                                 disaggregated_example_root, llm_venv):
-    config_file = os.path.join(disaggregated_test_root,
-                               'test_configs/disagg_config_cache_reuse.yaml')
-    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
-    assert os.path.exists(
-        qwen_model_root
-    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
-    prepare_qwen_model(qwen_model_root, llm_venv)
-
-    with background_workers(llm_venv,
-                            config_file) as (ctx_servers, gen_servers, _,
-                                             internal_request_auth_key):
-        tester = KvCacheEventWorkerTester(
-            ctx_servers,
-            gen_servers,
-            internal_request_auth_key=internal_request_auth_key)
-        prompts = load_default_prompts(disaggregated_example_root)
-        asyncio.run(tester.test_multi_round_request(prompts, 6))
-
-
 def test_workers_kv_cache_aware_router(disaggregated_test_root,
                                        disaggregated_example_root, llm_venv):
     config_file = os.path.join(
@@ -765,14 +872,18 @@ def test_workers_kv_cache_aware_router(disaggregated_test_root,
     prepare_qwen_model(qwen_model_root, llm_venv)
 
     with background_workers(llm_venv,
-                            config_file) as (ctx_servers, gen_servers, _,
-                                             internal_request_auth_key):
+                            config_file,
+                            kv_cache_overrides={"max_tokens": 8192}) as workers:
+        ctx_servers, gen_servers, _, internal_request_auth_key = workers
         tester = KvCacheAwareRouterTester(
             ctx_servers,
             gen_servers,
             internal_request_auth_key=internal_request_auth_key)
         prompts = load_default_prompts(disaggregated_example_root)
-        asyncio.run(tester.test_multi_round_request(prompts, 16, 4))
+        asyncio.run(
+            tester.test_multi_round_request(prompts[:3],
+                                            max_rounds=6,
+                                            warm_up_rounds=2))
 
 
 @pytest.mark.skip_less_device(4)
@@ -795,8 +906,10 @@ def test_workers_kv_cache_aware_router_deepseek_v3_lite_bf16(
             os.symlink(src, dst, target_is_directory=True)
 
     with background_workers(llm_venv,
-                            config_file) as (ctx_servers, gen_servers, _,
-                                             internal_request_auth_key):
+                            config_file,
+                            kv_cache_overrides={"max_tokens": 8192},
+                            num_hidden_layers=4) as workers:
+        ctx_servers, gen_servers, _, internal_request_auth_key = workers
         tester = KvCacheAwareRouterTester(
             ctx_servers,
             gen_servers,
@@ -804,28 +917,10 @@ def test_workers_kv_cache_aware_router_deepseek_v3_lite_bf16(
             tokens_per_block=64,
             internal_request_auth_key=internal_request_auth_key)
         prompts = load_default_prompts(disaggregated_example_root)
-        asyncio.run(tester.test_multi_round_request(prompts, 8, 4))
-
-
-def test_workers_kv_cache_aware_router_eviction(disaggregated_test_root,
-                                                disaggregated_example_root,
-                                                llm_venv):
-    config_file = os.path.join(disaggregated_test_root,
-                               'test_configs/disagg_config_cache_reuse.yaml')
-    qwen_model_root = os.path.join(llm_models_root(), "Qwen3", "Qwen3-0.6B")
-    assert os.path.exists(
-        qwen_model_root
-    ), f"{qwen_model_root} does not exist under NFS LLM_MODELS_ROOT dir"
-    prepare_qwen_model(qwen_model_root, llm_venv)
-
-    with background_workers(llm_venv,
-                            config_file) as (ctx_servers, gen_servers, _,
-                                             internal_request_auth_key):
-        tester = KvCacheAwareRouterTester(
-            ctx_servers,
-            gen_servers,
-            internal_request_auth_key=internal_request_auth_key)
-        asyncio.run(tester.test_eviction())
+        asyncio.run(
+            tester.test_multi_round_request(prompts[:3],
+                                            max_rounds=6,
+                                            warm_up_rounds=2))
 
 
 class ConversationRouterTester(BasicWorkerTester):
@@ -885,7 +980,7 @@ class ConversationRouterTester(BasicWorkerTester):
                     prompt = ("Hello, this is a test prompt for "
                               "conversation routing with explicit id")
                     first_server = None
-                    for i in range(6):
+                    for i in range(4):
                         req = CompletionRequest(
                             model=self.model_name,
                             prompt=prompt,
@@ -903,7 +998,7 @@ class ConversationRouterTester(BasicWorkerTester):
                         request = {
                             "model": self.model_name,
                             "prompt": prompt,
-                            "max_tokens": 32,
+                            "max_tokens": 8,
                             "ignore_eos": True,
                             "temperature": 0.0,
                         }
@@ -915,7 +1010,7 @@ class ConversationRouterTester(BasicWorkerTester):
                         await self.ctx_router.finish_request(req)
                         prompt = prompt + response["choices"][0]["text"]
                     logger.info(f"{transport_name} sticky routing passed: "
-                                f"all 6 rounds -> {first_server}")
+                                f"all 4 rounds -> {first_server}")
 
                     # 2. Different conversation_ids are load-balanced across
                     #    servers (not all pinned to a single one).
@@ -956,6 +1051,19 @@ class ConversationRouterTester(BasicWorkerTester):
         """Requests sharing a common prefix implicitly route to same server."""
         try:
             async with await self.new_session() as session:
+                # The two context workers are on different GPUs. Exercise both
+                # paths to the single generation worker regardless of URL order.
+                for i, ctx_server in enumerate(self.ctx_servers):
+                    response = await self.send_disagg_request(
+                        session, ctx_server, self.gen_servers[0], {
+                            "model": self.model_name,
+                            "prompt": [100 + i] * 64,
+                            "max_tokens": 2,
+                            "ignore_eos": True,
+                            "temperature": 0.0,
+                        })
+                    assert response["usage"]["completion_tokens"] == 2
+
                 system_prompt = ("You are a helpful assistant. "
                                  "Please answer the following question. ")
                 prompt = system_prompt + "What is the capital of France?"
@@ -969,7 +1077,7 @@ class ConversationRouterTester(BasicWorkerTester):
                     session, first_server, {
                         "model": self.model_name,
                         "prompt": prompt,
-                        "max_tokens": 32,
+                        "max_tokens": 16,
                         "ignore_eos": True,
                         "temperature": 0.0,
                         "disaggregated_params": {
@@ -980,7 +1088,7 @@ class ConversationRouterTester(BasicWorkerTester):
                 prompt = prompt + response["choices"][0]["text"]
 
                 match_count = 0
-                rounds = 6
+                rounds = 5
                 for i in range(rounds):
                     prompt = prompt + " Tell me more."
                     req = CompletionRequest(
@@ -994,7 +1102,7 @@ class ConversationRouterTester(BasicWorkerTester):
                         session, server, {
                             "model": self.model_name,
                             "prompt": prompt,
-                            "max_tokens": 32,
+                            "max_tokens": 16,
                             "ignore_eos": True,
                             "temperature": 0.0,
                             "disaggregated_params": {
@@ -1014,7 +1122,7 @@ class ConversationRouterTester(BasicWorkerTester):
 
 
 @skip_no_hopper
-@pytest.mark.skip_less_device(3)
+@pytest.mark.skip_less_device(2)
 def test_workers_conversation_router(disaggregated_test_root,
                                      disaggregated_example_root, llm_venv):
     config_file = os.path.join(

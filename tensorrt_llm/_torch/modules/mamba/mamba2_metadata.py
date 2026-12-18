@@ -14,7 +14,6 @@
 # limitations under the License.
 
 import contextlib
-import itertools
 import math
 from typing import NamedTuple, Optional, Tuple
 
@@ -22,131 +21,17 @@ import torch
 import triton
 import triton.language as tl
 
-from tensorrt_llm._device_copy import DeviceCopyBuffer
 from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import \
     CUDA_GRAPH_DUMMY_REQUEST_ID
+from tensorrt_llm._torch.pyexecutor.device_copy import (CopySite,
+                                                        DeviceCopyBuffer)
 from tensorrt_llm._utils import prefer_pinned
 
-REPLAY_WORK_POSITION_IN_DECODE_BATCH = 0
-REPLAY_WORK_CACHE_SLOT = 1
-REPLAY_WORK_PNAT = 2
-REPLAY_WORK_CACHE_BUF_IDX = 3
-REPLAY_WORK_ITEM_WIDTH = 4
-_FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE = 256
 
-
-# Neither the decode count nor the alignment of the decode slice (it starts
-# after the step's context requests) is specialized: a mixed step would
-# otherwise reach a new variant, and compile it, while serving.
-@triton.jit(do_not_specialize=["num_decodes"],
-            do_not_specialize_on_alignment=["state_indices"])
-def _prepare_gdn_replay_work_items_kernel(
-    state_indices,
-    prev_num_accepted_tokens,
-    cache_buf_idx,
-    work_items,
-    n_writes_output,
-    num_decodes,
-    replay_step_width: tl.constexpr,
-    replay_history_size: tl.constexpr,
-    work_item_width: tl.constexpr,
-    position_field: tl.constexpr,
-    cache_slot_field: tl.constexpr,
-    pnat_field: tl.constexpr,
-    cache_buf_idx_field: tl.constexpr,
-    BLOCK_SIZE: tl.constexpr,
-):
-    """Build the write-first GDN replay partition in one launch."""
-    offsets = tl.arange(0, BLOCK_SIZE)
-    active = offsets < num_decodes
-    slots = tl.load(state_indices + offsets, mask=active, other=0)
-    pnat = tl.load(prev_num_accepted_tokens + slots, mask=active, other=0)
-    active_buffer = tl.load(cache_buf_idx + slots, mask=active, other=0)
-    writes = active & (pnat + replay_step_width > replay_history_size)
-    writes_i32 = writes.to(tl.int32)
-    inclusive_write_offsets = tl.cumsum(writes_i32, axis=0)
-    write_offsets = inclusive_write_offsets - writes_i32
-    n_writes = tl.sum(writes_i32, axis=0)
-    no_write_offsets = offsets - write_offsets
-    output_offsets = tl.where(writes, write_offsets,
-                              n_writes + no_write_offsets)
-    output_base = work_items + output_offsets * work_item_width
-    tl.store(output_base + position_field, offsets, mask=active)
-    tl.store(output_base + cache_slot_field, slots, mask=active)
-    tl.store(output_base + pnat_field, pnat, mask=active)
-    tl.store(output_base + cache_buf_idx_field, active_buffer, mask=active)
-    tl.store(n_writes_output, n_writes)
-
-
-def _build_replay_work_items_triton(state_indices, prev_num_accepted_tokens,
-                                    cache_buf_idx, work_items, n_writes,
-                                    replay_step_width, replay_history_size):
-    """Single-launch build of the write-first replay partition.
-
-    Interchangeable with :func:`_build_replay_work_items_torch` for up to
-    ``_FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE`` decodes; the caller picks
-    between them. Kept to one CTA because the write-first offsets come from an
-    in-block ``tl.cumsum``. The block always spans the largest batch and the
-    kernel specializes neither on the decode count nor on the alignment of
-    ``state_indices``, so one compiled kernel serves every batch and offset.
-    """
-    num_decodes = state_indices.shape[0]
-    assert num_decodes <= _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE
-    _prepare_gdn_replay_work_items_kernel[(1, )](
-        state_indices,
-        prev_num_accepted_tokens,
-        cache_buf_idx,
-        work_items,
-        n_writes,
-        num_decodes,
-        replay_step_width=replay_step_width,
-        replay_history_size=replay_history_size,
-        work_item_width=REPLAY_WORK_ITEM_WIDTH,
-        position_field=REPLAY_WORK_POSITION_IN_DECODE_BATCH,
-        cache_slot_field=REPLAY_WORK_CACHE_SLOT,
-        pnat_field=REPLAY_WORK_PNAT,
-        cache_buf_idx_field=REPLAY_WORK_CACHE_BUF_IDX,
-        BLOCK_SIZE=_FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE,
-        num_warps=4,
-    )
-
-
-@torch.compile(dynamic=True, fullgraph=True)
-def _build_replay_work_items_torch(state_indices, prev_num_accepted_tokens,
-                                   cache_buf_idx, work_items, n_writes,
-                                   replay_step_width, replay_history_size):
-    """Same partition as :func:`_build_replay_work_items_triton`, in ATen ops."""
-    num_decodes = state_indices.shape[0]
-    position_in_decode_batch = torch.arange(num_decodes,
-                                            dtype=torch.int32,
-                                            device=state_indices.device)
-    cache_slot_idx = state_indices.to(torch.long)
-    pnat = prev_num_accepted_tokens[cache_slot_idx].to(torch.int32)
-    active_cache_buf_idx = cache_buf_idx[cache_slot_idx].to(torch.int32)
-
-    writes = (pnat + replay_step_width > replay_history_size)
-    writes_i32 = writes.to(torch.int32)
-    write_offsets = torch.cumsum(writes_i32, dim=0) - writes_i32
-    batch_n_writes = torch.sum(writes_i32, dim=0, keepdim=True).to(torch.int32)
-    no_write_offsets = position_in_decode_batch - write_offsets
-    output_offsets = torch.where(writes, write_offsets,
-                                 batch_n_writes + no_write_offsets)
-    output_offsets = output_offsets.to(torch.long)
-
-    decode_work_items = work_items[:num_decodes]
-    decode_work_items[:, REPLAY_WORK_POSITION_IN_DECODE_BATCH].scatter_(
-        0, output_offsets, position_in_decode_batch)
-    decode_work_items[:,
-                      REPLAY_WORK_CACHE_SLOT].scatter_(0, output_offsets,
-                                                       state_indices)
-    decode_work_items[:, REPLAY_WORK_PNAT].scatter_(0, output_offsets, pnat)
-    decode_work_items[:, REPLAY_WORK_CACHE_BUF_IDX].scatter_(
-        0, output_offsets, active_cache_buf_idx)
-    n_writes.copy_(batch_n_writes)
-
-
-@triton.jit
+# num_seqs and N follow the batch; specializing them (on == 1 or % 16) would
+# compile kernel variants mid-serving.
+@triton.jit(do_not_specialize=["num_seqs", "N"])
 def _cu_seqlens_triton_kernel(
     cu_seqlens_ptr,  # [num_seqs + 1]
     chunk_indices_ptr,  # [N] output
@@ -326,33 +211,22 @@ def cu_seqlens_to_chunk_indices_offsets(
     return chunk_indices, chunk_offsets
 
 
-class InforwardSnapshotSplit(NamedTuple):
-    """Index tensors of one step's in-forward Mamba snapshot split.
+class MambaWarmupShape(NamedTuple):
+    """An extra prefill shape and whether every rank must check its budget."""
 
-    See ``Mamba2Metadata._prepare_inforward_split``. ``k`` requests are split;
-    ``num_tail_tokens`` tokens lie in their tails.
-    """
-    k: int
-    num_tail_tokens: int
-    cu: torch.Tensor
-    gather: torch.Tensor
-    live: torch.Tensor
-    main_rows: torch.Tensor
-    split_rows: torch.Tensor
-    stage_rows: torch.Tensor
-    tail_tok: torch.Tensor
-    cu_tail: torch.Tensor
-    tail_slots: torch.Tensor
-    conv_win: torch.Tensor
-
-
-# Fields of InforwardSnapshotSplit, in upload order.
-_INFORWARD_SPLIT_FIELDS = ("cu", "gather", "live", "main_rows", "split_rows",
-                           "stage_rows", "tail_tok", "cu_tail", "tail_slots",
-                           "conv_win")
+    num_tokens: int
+    num_gen_requests: int
+    check_budget: bool = False
 
 
 class Mamba2Metadata:
+    """Per-iteration metadata of the recurrent layers: the requests' state
+    slots and the chunked-scan layout of the context requests.
+
+    Model families extend it with metadata of their own state (replay slots,
+    per-layer caches); a model or its cache manager names the class to build
+    (``mamba_metadata_cls``).
+    """
 
     # Warmup-only knob: when set via ``force_initial_states_for_warmup``,
     # ``prepare()`` forces ``has_initial_states_cpu[:num_contexts]`` to True so
@@ -361,15 +235,25 @@ class Mamba2Metadata:
     # inference from a stray shell export or a forked worker.
     _warmup_force_initial_states: bool = False
 
-    # Warmup-only knob, set via ``inforward_split_for_warmup``: ``prepare()``
-    # plans an in-forward snapshot split for the context requests, so warmup
-    # captures the CUDA graphs of the split GDN prefill core.
-    _warmup_inforward_split: bool = False
-
     # Set by a subclass whose prefill kernel compiles a separate variant
     # depending on whether every context length is a multiple of this value.
     # Warmup reads it to cover both variants.
     prefill_chunk_alignment: Optional[int] = None
+
+    @classmethod
+    def extra_warmup_shapes(
+            cls, num_tokens: int,
+            max_total_draft_tokens: int) -> list[MambaWarmupShape]:
+        """Return extra prefill shapes for warmup.
+
+        Args:
+            num_tokens: Capped token budget on this rank.
+            max_total_draft_tokens: Draft token limit per generation request.
+
+        Nonempty lists must have the same length, order and ``check_budget``
+        positions across ranks so budget votes stay aligned.
+        """
+        return []
 
     @classmethod
     @contextlib.contextmanager
@@ -380,16 +264,6 @@ class Mamba2Metadata:
             yield
         finally:
             cls._warmup_force_initial_states = prev
-
-    @classmethod
-    @contextlib.contextmanager
-    def inforward_split_for_warmup(cls):
-        prev = cls._warmup_inforward_split
-        cls._warmup_inforward_split = True
-        try:
-            yield
-        finally:
-            cls._warmup_inforward_split = prev
 
     def __init__(
         self,
@@ -416,6 +290,10 @@ class Mamba2Metadata:
         self.has_initial_states = torch.zeros(max_batch_size,
                                               dtype=torch.bool,
                                               device="cuda")
+        self._initial_states_buffer = DeviceCopyBuffer(
+            self.has_initial_states,
+            site=CopySite.RECURRENT_HAS_INITIAL_STATES,
+            pin_memory=prefer_pinned())
         self.use_initial_states = False
         self.chunk_indices: torch.Tensor = None
         self.chunk_offsets: torch.Tensor = None
@@ -427,188 +305,43 @@ class Mamba2Metadata:
                                          dtype=torch.int32,
                                          device="cuda")
         self._state_indices_buffer = DeviceCopyBuffer(
-            self.state_indices, pin_memory=prefer_pinned())
+            self.state_indices,
+            site=CopySite.RECURRENT_METADATA_INDICES,
+            pin_memory=prefer_pinned())
         # Stable data_ptr() of the CUDA tensor we alias (if any) — used to
         # detect cache-manager buffer reallocation that would silently break
         # CUDA graph replays.
         self._state_indices_aliased_ptr = None
-
-        self.replay_work_items = torch.zeros(max_batch_size,
-                                             REPLAY_WORK_ITEM_WIDTH,
-                                             dtype=torch.int32,
-                                             device="cuda")
-        self.replay_n_writes = torch.zeros(1, dtype=torch.int32, device="cuda")
-        self.replay_num_decodes = 0
 
         # Pre-allocated buffers.
         self._arange_buffer = torch.arange(max_batch_size + 1,
                                            dtype=torch.int,
                                            device="cuda")
         self._arange_buffer_long = self._arange_buffer.to(torch.long)
-
-        # In-forward Mamba snapshot split of this step (None: no split), and
-        # the buffer its index tensors live in at fixed field offsets, so they
-        # keep their addresses across steps (sized on the first split from the
-        # cache manager's staging capacity).
-        self.inforward_split: Optional[InforwardSnapshotSplit] = None
-        self._inforward_split_buf: Optional[torch.Tensor] = None
-        self._inforward_split_offsets: list[int] = []
+        # int64 copy of the cu_seqlens prefix (query_start_loc_long).
         self._cu_seqlens_long = torch.zeros(max_batch_size + 1,
                                             dtype=torch.long,
                                             device="cuda")
 
-    def _prepare_replay_work_items(self, kv_cache_manager, batch_size: int,
-                                   num_contexts: int):
-        self.replay_num_decodes = 0
-        get_replay_metadata = getattr(kv_cache_manager,
-                                      'get_replay_state_update_metadata', None)
-        replay_metadata = get_replay_metadata(
-        ) if get_replay_metadata is not None else None
-        if replay_metadata is None:
-            return
-        num_decodes = batch_size - num_contexts
-        self.replay_num_decodes = num_decodes
-        if num_decodes == 0:
-            return
-        # FlashInfer ring replay folds in-kernel and never reads work items.
-        if getattr(kv_cache_manager, "use_gdn_flashinfer_ring_replay", False):
-            return
-        use_gdn_all_layer_commit = getattr(
-            kv_cache_manager, "use_gdn_cached_replay_all_layer_commit", False)
-        # The fused small-batch GDN kernel commits its checkpoint in-layer
-        # and indexes cache metadata directly. Work items are only consumed
-        # by the partitioned replay + all-layer commit path.
-        if (use_gdn_all_layer_commit
-                and not kv_cache_manager.gdn_replay_partitioned(num_decodes)):
-            return
+    def arange_long(self, n: int) -> torch.Tensor:
+        """``[0, 1, ..., n]`` as int64 on the device: the cu_seqlens of ``n`` one-token sequences."""
+        return self._arange_buffer_long[:n + 1]
 
-        prev_num_accepted_tokens = replay_metadata.prev_num_accepted_tokens
-        cache_buf_idx = replay_metadata.cache_buf_idx
-        replay_step_width = replay_metadata.replay_step_width
-        replay_history_size = replay_metadata.replay_history_size
+    def prepare_steady_gen_step(self, attn_metadata: AttentionMetadata):
+        """``prepare()`` for a decode-only batch whose request layout (ids,
+        order, state slots, padding rows) is unchanged since the last
+        ``prepare()``: the state indices and the dummy-request mask are still
+        in place, so their host walk and H2D copies are skipped; only the
+        per-step bookkeeping is refreshed."""
+        batch_size = attn_metadata.seq_lens.shape[0]
+        kv_cache_manager = attn_metadata.kv_cache_manager
 
-        if (num_decodes <= _FUSED_GDN_REPLAY_WORK_ITEMS_MAX_BATCH_SIZE
-                and prev_num_accepted_tokens.is_contiguous()
-                and cache_buf_idx.is_contiguous()):
-            build_work_items = _build_replay_work_items_triton
-        else:
-            build_work_items = _build_replay_work_items_torch
-        build_work_items(
-            self.state_indices[num_contexts:batch_size],
-            prev_num_accepted_tokens,
-            cache_buf_idx,
-            self.replay_work_items,
-            self.replay_n_writes,
-            replay_step_width,
-            replay_history_size,
-        )
+        self.query_start_loc = None
+        self.query_start_loc_long = self._arange_buffer_long[:batch_size + 1]
 
-    def _prepare_inforward_split(self, attn_metadata: AttentionMetadata,
-                                 kv_cache_manager, plan, num_contexts: int,
-                                 batch_size: int) -> None:
-        """Index tensors of the in-forward Mamba snapshot split.
-
-        A planned request's chunk [start, start + len) becomes two chunked
-        prefill sequences, [start, start + before) and the tail [start + before,
-        start + len); both gather the request's live state. The GDN layer
-        writes the first one's final state (the state at P) to the live slot,
-        recomputes the tail from it with the outputs written back at
-        ``tail_tok``, and stages the tail's final state (the state at the
-        prompt end) in the request's row. ``conv_win`` holds the token
-        positions of the convolution window that ends at P.
-        """
-        request_ids = attn_metadata.request_ids[:num_contexts]
-        entries = [plan.get(rid) for rid in request_ids]
-        k = sum(entry is not None for entry in entries)
-        if k == 0:
-            return
-        if batch_size != num_contexts:
-            raise RuntimeError("In-forward Mamba snapshot planned for a batch "
-                               "with generation requests")
-        width = kv_cache_manager.conv_state_shape[-1]
-        rows_cap = kv_cache_manager.inforward_snapshot_rows
-        tail_cap = rows_cap * kv_cache_manager.inforward_snapshot_max_tail
-        lens = attn_metadata.seq_lens[:num_contexts].tolist()
-        vals = {name: [] for name in _INFORWARD_SPLIT_FIELDS}
-        vals["cu"].append(0)
-        vals["cu_tail"].append(0)
-        start = 0
-        for rid, length, entry in zip(request_ids, lens, entries):
-            slot = kv_cache_manager.state_index(rid)
-            vals["live"].append(slot)
-            vals["main_rows"].append(len(vals["gather"]))
-            vals["gather"].append(slot)
-            if entry is None:
-                vals["cu"].append(start + length)
-            else:
-                before, after = entry.num_before, entry.num_after
-                if before + after != length or before < width:
-                    raise RuntimeError(
-                        f"In-forward Mamba snapshot: request {rid} chunk of "
-                        f"{length} tokens does not match the plan ({before} + "
-                        f"{after}, window {width})")
-                vals["split_rows"].append(len(vals["gather"]) - 1)
-                vals["stage_rows"].append(entry.row)
-                vals["cu"].append(start + before)
-                # The tail as a sequence of its own: its outputs are recomputed
-                # from the state at P, its final state is dropped.
-                vals["gather"].append(slot)
-                vals["cu"].append(start + length)
-                vals["tail_tok"].extend(range(start + before, start + length))
-                vals["cu_tail"].append(vals["cu_tail"][-1] + after)
-                vals["tail_slots"].append(slot)
-                vals["conv_win"].extend(
-                    range(start + before - width, start + before))
-            start += length
-        num_tail_tokens = len(vals["tail_tok"])
-        if k > rows_cap or num_tail_tokens > tail_cap:
-            raise RuntimeError(
-                f"In-forward Mamba snapshot: {k} requests / {num_tail_tokens} "
-                "tail tokens exceed the staging capacity")
-        if self._inforward_split_buf is None:
-            batch_cap = self.max_batch_size
-            capacity = (batch_cap + rows_cap + 1, batch_cap + rows_cap,
-                        batch_cap, batch_cap, rows_cap, rows_cap, tail_cap,
-                        rows_cap + 1, rows_cap, width * rows_cap)
-            self._inforward_split_offsets = [0, *itertools.accumulate(capacity)]
-            self._inforward_split_buf = torch.zeros(
-                self._inforward_split_offsets[-1],
-                dtype=torch.long,
-                device="cuda")
-        offsets = self._inforward_split_offsets
-        flat = [0] * offsets[-1]
-        for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets):
-            flat[start:start + len(vals[name])] = vals[name]
-        # One upload through a fresh pinned tensor: no later host write can
-        # race the copy.
-        self._inforward_split_buf.copy_(torch.tensor(
-            flat, dtype=torch.long, pin_memory=prefer_pinned()),
-                                        non_blocking=True)
-        views = {
-            name: self._inforward_split_buf[start:start + len(vals[name])]
-            for name, start in zip(_INFORWARD_SPLIT_FIELDS, offsets)
-        }
-        self.inforward_split = InforwardSnapshotSplit(
-            k=k, num_tail_tokens=num_tail_tokens, **views)
-
-    @staticmethod
-    def _warmup_inforward_split_plan(attn_metadata: AttentionMetadata,
-                                     kv_cache_manager,
-                                     num_contexts: int) -> dict:
-        """Split each context request with room for the longest tail, up to the
-        staging rows (``inforward_split_for_warmup``)."""
-        from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import \
-            InforwardSnapshotEntry
-        tail = kv_cache_manager.inforward_snapshot_max_tail
-        plan = {}
-        for rid, length in zip(attn_metadata.request_ids[:num_contexts],
-                               attn_metadata.seq_lens[:num_contexts].tolist()):
-            if (len(plan) < kv_cache_manager.inforward_snapshot_rows
-                    and length - tail
-                    >= kv_cache_manager.inforward_snapshot_min_main):
-                plan[rid] = InforwardSnapshotEntry(len(plan), length - tail,
-                                                   length - tail, tail)
-        return plan
+        flush = getattr(kv_cache_manager, "flush_state_transfers", None)
+        if flush is not None:
+            flush()
 
     def prepare(self, attn_metadata: AttentionMetadata):
         batch_size = attn_metadata.seq_lens.shape[0]
@@ -660,20 +393,12 @@ class Mamba2Metadata:
                 self._state_indices_buffer.update(
                     self.state_indices_cpu[:batch_size])
             else:
-                # indices is a Python sequence (e.g. List[int]); data
-                # already lives on host, CPU staging is fine. One bulk
-                # conversion instead of a per-element tensor write.
                 assert len(indices) == batch_size, (
                     f"get_state_indices() returned {len(indices)} entries for "
                     f"a batch of {batch_size} requests.")
-                self.state_indices_cpu[:batch_size].copy_(
-                    torch.as_tensor(indices,
-                                    dtype=self.state_indices_cpu.dtype))
+                self.state_indices_cpu.numpy()[:batch_size] = indices
                 self._state_indices_buffer.update(
                     self.state_indices_cpu[:batch_size])
-
-        self._prepare_replay_work_items(kv_cache_manager, batch_size,
-                                        num_contexts)
 
         if num_contexts > 0:
             torch.cumsum(context_lens,
@@ -693,24 +418,16 @@ class Mamba2Metadata:
                 repeats=context_lens,
                 output_size=num_ctx_tokens).unsqueeze(0)
 
-            # Build "has initial state" flags on CPU first, then issue a
-            # single async H2D copy from the pinned staging buffer.
             num_cached_tokens_per_seq = attn_metadata.kv_cache_params.num_cached_tokens_per_seq
+            flags = self.has_initial_states_cpu[:num_contexts]
             if isinstance(num_cached_tokens_per_seq, torch.Tensor):
-                # Keep this as a CPU bool view/tensor to avoid introducing an
-                # implicit sync point while reading per-sequence cache status.
-                initial_states_cpu = num_cached_tokens_per_seq[:num_contexts].to(
-                    dtype=torch.bool, device='cpu')
+                flags.copy_(num_cached_tokens_per_seq[:num_contexts])
             else:
-                # Fallback when cache metadata is provided as a Python sequence.
-                initial_states_cpu = torch.tensor([
+                flags.numpy()[:] = [
                     num_cached_tokens_per_seq[i] > 0
                     for i in range(num_contexts)
-                ],
-                                                  dtype=torch.bool,
-                                                  device='cpu')
+                ]
 
-            self.has_initial_states_cpu[:num_contexts].copy_(initial_states_cpu)
             # Warmup-only override: force HAS_INITSTATES=True path so the
             # HAS_INITSTATES=True variants of _state_passing_fwd_kernel,
             # _chunk_scan_fwd_kernel, and _chunk_state_varlen_kernel compile
@@ -719,13 +436,10 @@ class Mamba2Metadata:
             # context manager (see ``force_initial_states_for_warmup``) so it
             # cannot silently affect real inference.
             if Mamba2Metadata._warmup_force_initial_states:
-                self.has_initial_states_cpu[:num_contexts].fill_(True)
-            # Mirror CPU staging flags to the CUDA-side buffer asynchronously.
-            self.has_initial_states[:num_contexts].copy_(
-                self.has_initial_states_cpu[:num_contexts], non_blocking=True)
+                flags.fill_(True)
+            self._initial_states_buffer.update(flags)
             # Keep a host boolean gate for chunk metadata construction.
-            self.use_initial_states = bool(
-                self.has_initial_states_cpu[:num_contexts].any())
+            self.use_initial_states = bool(flags.any())
 
             if self.use_initial_states:
                 _extra = compute_extra_chunks_cpu(attn_metadata.seq_lens,
@@ -743,18 +457,6 @@ class Mamba2Metadata:
             self.query_start_loc = None
             self.query_start_loc_long = self._arange_buffer_long[:batch_size +
                                                                  1]
-
-        self.inforward_split = None
-        plan = getattr(kv_cache_manager, "inforward_snapshot_plan", None)
-        if (Mamba2Metadata._warmup_inforward_split and num_contexts > 0
-                and request_ids is not None):
-            plan = self._warmup_inforward_split_plan(attn_metadata,
-                                                     kv_cache_manager,
-                                                     num_contexts)
-        if (isinstance(plan, dict) and plan and num_contexts > 0
-                and request_ids is not None):
-            self._prepare_inforward_split(attn_metadata, kv_cache_manager, plan,
-                                          num_contexts, batch_size)
 
         # Complete any deferred recurrent-state block onboards scheduled by
         # CppMambaHybridCacheManager.prepare_resources(). prepare_resources

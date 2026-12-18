@@ -17,11 +17,13 @@
 
 #pragma once
 
+#include "kv_cache_manager_v2/cudaVirtMem.h"
 #include "kv_cache_manager_v2/stagingBuffer.h"
 #include "kv_cache_manager_v2/storage/config.h"
 #include "kv_cache_manager_v2/utils/typedIndex.h"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -42,10 +44,109 @@ namespace tensorrt_llm::batch_manager::kv_cache_manager_v2
 //
 // The metadata is laid out [selection][entry]. It is per SELECTION, not per buffer or even
 // per layer: everything selecting the same units resolves to the same residency, so one
-// resident set and one recency order serve them all, and the entry index the resolve
-// produces addresses each buffer's own cell. A layer selecting for itself is the singleton
-// case of that; layers sharing a selection_id share the row.
+// resident set serves them all, and the entry index the resolve produces addresses each
+// buffer's own cell. A layer selecting for itself is the singleton case of that; layers
+// sharing a selection_id share the row.
 // ---------------------------------------------------------------------------
+
+//! One cache entry's whole persistent state, packed into a single word:
+//!
+//!     bits 31..25   timestamp, the step clock value at the entry's last use
+//!     bit  24       history, set when that use found the entry already resident
+//!     bits 23..0    ordinal, the unit held; kFreeOrdinal means the entry is free
+//!
+//! The top byte is addressed together as the "age byte", `(timestamp << 1) | history`.
+//!
+//! The history flag says the entry was already resident at its last use, so eviction by
+//! highest `staleness()` -- which is `2 * age - history` -- orders by age first and, within
+//! one age, gives away what was fetched before what was hit.
+//!
+//! The step clock wraps, so a timestamp more than `kMaxAge + kRebaseStep` behind it would
+//! read as a recent one. `rebase()` is what keeps it from getting that far: it snaps a
+//! timestamp forward to `kMaxAge` and is idempotent, so the kernels that stream a row may
+//! each apply it without having to agree on which of them does.
+struct SparseEntry
+{
+    static constexpr uint32_t kOrdinalBits = 24;
+    static constexpr uint32_t kOrdinalMask = (1U << kOrdinalBits) - 1U;
+    //! The ordinal field of an entry holding no unit.
+    static constexpr uint32_t kFreeOrdinal = kOrdinalMask;
+    //! An entry holding no unit, which is the state initialiseLease() leaves a lease in.
+    static constexpr uint32_t kFreeWord = kFreeOrdinal;
+
+    //! Values the timestamp field holds, and the mask that wraps a step count into it.
+    static constexpr uint32_t kTimestampValues = 128;
+    static constexpr uint32_t kTimestampMask = kTimestampValues - 1;
+
+    //! Steps between rebases, and the age a rebase leaves an older entry at. Their sum is
+    //! the oldest age still distinguishable from a recent one, so it must not exceed the
+    //! timestamp's own range.
+    static constexpr uint32_t kRebaseStep = 32;
+    static constexpr uint32_t kMaxAge = kTimestampValues - 1 - kRebaseStep;
+
+    //! Whether the resolves of `stepAge` rebase the timestamps they pass. Derived from the
+    //! clock rather than published beside it, so the two cannot disagree.
+    [[nodiscard]] static constexpr bool rebaseDue(uint32_t stepAge) noexcept
+    {
+        return stepAge % kRebaseStep == 0;
+    }
+
+    //! `ordinal`'s high bits are dropped, so a word may be passed where one is wanted.
+    [[nodiscard]] static constexpr uint32_t pack(uint32_t ageByte, uint32_t ordinal) noexcept
+    {
+        return (ageByte << kOrdinalBits) | (ordinal & kOrdinalMask);
+    }
+
+    [[nodiscard]] static constexpr uint32_t ageByte(uint32_t word) noexcept
+    {
+        return word >> kOrdinalBits;
+    }
+
+    //! The unit held, or -1 -- kBadBlockOrdinal's value -- when the entry is free.
+    [[nodiscard]] static constexpr int32_t ordinal(uint32_t word) noexcept
+    {
+        return (word & kOrdinalMask) == kFreeOrdinal ? -1 : static_cast<int32_t>(word & kOrdinalMask);
+    }
+
+    //! Steps since the entry's last use. Exact while that is at most kTimestampMask, which
+    //! is what the rebase maintains.
+    [[nodiscard]] static constexpr uint32_t age(uint32_t word, uint32_t stepAge) noexcept
+    {
+        return (stepAge - (ageByte(word) >> 1)) & kTimestampMask;
+    }
+
+    [[nodiscard]] static constexpr bool wasHit(uint32_t word) noexcept
+    {
+        return (ageByte(word) & 1U) != 0U;
+    }
+
+    //! Eviction key, highest first. Stays below the free entry's own key for every age the
+    //! rebase leaves representable, so a free entry is always given away first.
+    [[nodiscard]] static constexpr uint32_t staleness(uint32_t word, uint32_t stepAge) noexcept
+    {
+        return static_cast<uint8_t>((stepAge << 1) - ageByte(word));
+    }
+
+    //! The age byte of an entry used at `stepAge`. `hit` is set when the entry already held
+    //! the unit and clear when the unit was fetched into it.
+    [[nodiscard]] static constexpr uint32_t usedByte(uint32_t stepAge, bool hit) noexcept
+    {
+        return ((stepAge & kTimestampMask) << 1) | (hit ? 1U : 0U);
+    }
+
+    //! The word with its age pulled up to kMaxAge if it had fallen further behind. Applying
+    //! this twice at one `stepAge` changes nothing the second time.
+    [[nodiscard]] static constexpr uint32_t rebase(uint32_t word, uint32_t stepAge) noexcept
+    {
+        return age(word, stepAge) <= kMaxAge
+            ? word
+            : pack((((stepAge - kMaxAge) & kTimestampMask) << 1) | (ageByte(word) & 1U), word);
+    }
+};
+
+static_assert(SparseEntry::kMaxAge + SparseEntry::kRebaseStep < SparseEntry::kTimestampValues,
+    "A timestamp must stay distinguishable for a whole rebase period past the oldest age the rebase leaves");
+
 //! The arena slot a row's member holds, or kNoSparseLease when the row carries none.
 //!
 //! This is the whole of a row's published cache state: everything else a kernel needs is
@@ -60,15 +161,24 @@ inline constexpr SparseLeaseIndex kNoSparseLease{};
 //! launch takes it by value and no row carries a copy.
 struct SparseArenaView
 {
-    //! Lease i's metadata begins at `metadataBase + i * leaseStride`: first its resident
-    //! unit ordinal per entry, kBadBlockOrdinal where the entry is free, then at
-    //! `lruOffset` its entry indices in recency order, most-recently-used first.
+    //! Lease i's metadata begins at `metadataBase + i * leaseStride`: one SparseEntry word
+    //! per entry, holding the unit resident there and when it was last used, followed at
+    //! `validOffset` by one validity byte per entry.
     //!
-    //! The ordinals are dense rather than keyed: a fetch builds a hash over them in shared
-    //! memory to answer "is this ordinal resident, and where".
+    //! The words are dense rather than keyed: a fetch builds a hash over their ordinals in
+    //! shared memory to answer "is this ordinal resident, and where".
+    //!
+    //! A validity byte has one bit per chunk of the unit -- per KV head for a head-major
+    //! page -- and says which chunks of the entry's cell hold the resident unit's data. A
+    //! cell may be resident with only some of its chunks filled, because a fetch copies only
+    //! the chunks a selection names. Bits beyond `unitChunks` are always clear.
     std::byte* metadataBase;
     uint64_t leaseStride;
-    int32_t lruOffset;
+    //! Byte offset of a lease's validity bytes within its metadata block.
+    uint64_t validOffset = 0;
+    //! Chunks per unit, shared by every sparse buffer of the life cycle: 1 for a layout with
+    //! one latent row per token, the local KV head count for a head-major page. At most 8.
+    int32_t unitChunks = 1;
 
     //! [numBuffers] each buffer's index among those sharing its pool: where its cells sit
     //! inside that pool's arena region.
@@ -96,7 +206,16 @@ struct SparseArenaView
     {
         return numSelections * entriesPerSelection;
     }
+
+    //! Validity of every chunk: what a unit needs when all of its chunks are read.
+    [[nodiscard]] constexpr uint32_t fullChunkMask() const noexcept
+    {
+        return (1U << static_cast<uint32_t>(unitChunks)) - 1U;
+    }
 };
+
+//! Most chunks a unit may have, since a validity byte holds one bit per chunk.
+inline constexpr int32_t kMaxSparseUnitChunks = 8;
 
 // ---------------------------------------------------------------------------
 // SparseCacheInit — everything a request's cache state is built from, all of it
@@ -112,6 +231,8 @@ struct SparseCacheInit
     //! Cells one buffer gets, i.e. entriesPerSelection / unitsPerPage. A lease is this many
     //! cells per buffer, laid out buffer-major.
     int32_t cellsPerBuffer;
+    //! Chunks per unit, the same for every buffer: see SparseArenaView::unitChunks.
+    int32_t unitChunks = 1;
     //! [numBuffers] the layer each buffer belongs to, non-decreasing.
     std::vector<int32_t> bufferLayer;
     //! [numLayers] the metadata row each layer resolves within, every row named by at
@@ -132,9 +253,9 @@ class SparseCellArena;
 // be host memory without the cache following it there. Every request of a life cycle needs
 // the same number of cells, so this is a fixed-size-block free list.
 //
-// One block holds the cells of every lease followed by their metadata. Cells come first so
-// that a cell index is relative to the arena's base, which is what the fetch reports and
-// what get_sparse_cache_base_address returns for a sparse buffer.
+// One block holds each pool's cells and a zeroed over-read tail, followed by shared mappings
+// and lease metadata. Cell indices are relative to their pool's base, which is what the
+// fetch reports and what get_sparse_cache_base_address returns for a sparse buffer.
 // ---------------------------------------------------------------------------
 class SparseCellArena
 {
@@ -177,23 +298,36 @@ public:
         return mShape.pools.at(static_cast<size_t>(pool.value())).second * mShape.cellsPerBuffer;
     }
 
-    //! Device bytes this arena holds: every pool's cell region, the state its leases share,
-    //! and one metadata block per lease -- the whole allocation.
+    //! Bytes of VMM backing required when awake, including this arena's final partial chunk.
     [[nodiscard]] size_t numBytes() const noexcept
     {
-        return mNumBytes;
+        return empty() ? 0 : mMemory->mapping.virtualBytes();
     }
 
-    //! Clear `slot`'s metadata on `stream`, which is what taking it means here: every
-    //! ordinal becomes kBadBlockOrdinal and the recency order the identity permutation.
-    //! The slot is the Batch row's own, and one row's slot serves every life cycle.
+    //! Clear `slot`'s metadata on `stream`, which is what taking it means here: every entry
+    //! becomes free. The slot is the Batch row's own, and one row's slot serves every life
+    //! cycle.
     void initialiseLease(SparseLeaseIndex slot, CUstream stream);
+
+    //! Release physical cells at their stable virtual address. Preserving sleep retains
+    //! the bounded working set, including units not yet written to the host pages.
+    void releaseMemory(bool discard);
+
+    //! Save the working set while the original backing remains intact.
+    void prepareMemoryRelease(bool discard);
+    void cancelMemoryRelease() noexcept;
+    //! Remap cells and restore their contents, or reset discarded residency metadata.
+    void materializeMemory(bool zero);
 
     //! Copy a slot's resident ordinals back to the host, for debugging and introspection
     //! only. Not on any serving path: it synchronises the device to pick up whatever a
     //! resolve left on the Batch's stream, which no stream of the caller's orders it
     //! against, and so reports a moment rather than a state the caller can act on.
     [[nodiscard]] std::vector<int32_t> peekResidentOrdinals(SparseLeaseIndex slot) const;
+
+    //! The validity bits of every entry of a slot, in the order of peekResidentOrdinals().
+    //! Debugging and introspection only, with the same caveats.
+    [[nodiscard]] std::vector<int32_t> peekValidChunks(SparseLeaseIndex slot) const;
 
     //! How a kernel addresses this arena's leases. Constant once constructed, so a launch
     //! carries one of these rather than one descriptor per row.
@@ -205,12 +339,25 @@ public:
     }
 
 private:
-    CudaUniqPtr<> mMemory;
+    void _initializeMetadata();
+
+    // Keep the allocator and its borrowing mapping together across moves.
+    struct ArenaMemory
+    {
+        explicit ArenaMemory(size_t bytes);
+        PooledPhysMemAllocator allocator;
+        VirtMem mapping;
+    };
+
+    std::unique_ptr<ArenaMemory> mMemory;
+    std::vector<std::byte> mSleepContents;
+    bool mSleeping = false;
     SparseCacheInit mShape;
     //! Slots this arena was sized for, which every lease index must fall inside.
     int mMaxLeases = 0;
     size_t mMetadataBytes = 0;
-    size_t mNumBytes = 0;
+    //! Bytes containing cells, tails and metadata; VMM padding is not part of the sleep copy.
+    size_t mLayoutBytes = 0;
     TypedVec<PoolIndex, CUdeviceptr> mPoolBase;
     std::byte* mMetadataBase = nullptr;
 
@@ -218,7 +365,6 @@ private:
     int32_t* mSharedLayer = nullptr;
     int32_t* mSharedSlotInPool = nullptr;
     int32_t* mSharedLayerSelection = nullptr;
-    int32_t* mIdentity = nullptr;
 };
 
 } // namespace tensorrt_llm::batch_manager::kv_cache_manager_v2

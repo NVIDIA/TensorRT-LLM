@@ -66,8 +66,15 @@ class PeerRegistrar:
         CacheKind.STATE: MambaPolicy,
     }
 
-    def __init__(self, self_rank_info: RankInfo, self_extractor: KVRegionExtractorV1):
+    def __init__(
+        self,
+        self_rank_info: RankInfo,
+        self_extractor: KVRegionExtractorV1,
+        *,
+        requires_embedded_dspark_kv_match: bool = False,
+    ) -> None:
         self._ri = self_rank_info
+        self._requires_embedded_dspark_kv_match = requires_embedded_dspark_kv_match
         self._policies: Dict[CacheKind, Union[AttentionPolicy, MambaPolicy]] = {}
         self._peer_ri_cache: Dict[str, RankInfo] = {}
         self._kv_map_cache: Dict[
@@ -175,11 +182,84 @@ class PeerRegistrar:
                 f"peer={peer_ri.bounded_replay_on_generation})."
             )
 
+    def validate_swa_scale_compatible(self, peer_ri: RankInfo) -> None:
+        """Require the same storage scale for CSA2 swa_fp8 SWA rows on both peers.
+
+        Those rows hold E4M3(x / 2**e) at one process-wide exponent (``TRTLLM_CSA2_SWA_FP8_AMAX``)
+        and carry no scale, so rows sent at another exponent have the right size but decode to
+        wrong values. A peer with scaled SWA records instead (another ``kv_cache_config.dtype``)
+        has rows of another size, which ``validate_replicated_region_sizes`` rejects.
+        """
+        local, peer = self._ri.swa_fp8_scale_exponent, peer_ri.swa_fp8_scale_exponent
+        if local is None or peer is None or local == peer:
+            return
+        raise ValueError(
+            "PeerRegistrar: CSA2 swa_fp8 SWA rows use storage-scale exponent "
+            f"local={local}, peer={peer}; set TRTLLM_CSA2_SWA_FP8_AMAX identically on every worker"
+        )
+
+    def validate_draft_layers_compatible(self, peer_ri: RankInfo) -> None:
+        """Raise ValueError when the peers' shared draft KV layouts disagree.
+
+        Both sides run it: the sender when it registers a receiver, and the
+        receiver before it registers with a sender, so a mismatch fails the
+        receiver's requests instead of leaving them waiting for KV.
+        """
+        if self._ri.num_draft_layers != peer_ri.num_draft_layers:
+            # The layer-count tolerance in _check_peer_compatible would transfer
+            # only the target layers and leave the drafter's prompt KV unset on
+            # the receiver.
+            mismatch = (
+                "PeerRegistrar: unified draft KV layer count differs "
+                f"(local={self._ri.num_draft_layers}, peer={peer_ri.num_draft_layers}). "
+            )
+            if self._requires_embedded_dspark_kv_match:
+                raise ValueError(
+                    mismatch
+                    + "DeepSeek-V4.1 keeps embedded DSpark KV in the target's KV cache manager. "
+                    "Enable the same DSpark configuration on both workers or disable it on both. "
+                    "Run the same TensorRT-LLM release on every worker."
+                )
+            raise ValueError(
+                mismatch + "Both peers must use the same speculative decoding KV cache layout: "
+                "give both workers the same speculative_config and set "
+                "TRTLLM_DISAGG_SHARED_DRAFT_KV identically on both "
+                "(TRTLLM_DISAGG_SHARED_DRAFT_KV=0 on every worker keeps a separate draft "
+                "KV cache); if the 'auto' setting resolved differently on the two "
+                "workers, check the shared-draft-KV decision logged at startup."
+            )
+        if self._ri.num_draft_layers and self._ri.draft_kv_dtype != peer_ri.draft_kv_dtype:
+            # The drafter declares its pool dtype (draft_kv_dtype); bytes of
+            # one dtype read as another are garbage, not a transfer error.
+            raise ValueError(
+                "PeerRegistrar: unified draft KV dtype differs "
+                f"(local={self._ri.draft_kv_dtype}, peer={peer_ri.draft_kv_dtype}); "
+                "both peers must load the same drafter."
+            )
+        # Appended draft layers carry the target's KV heads per rank, so they
+        # move with the target's head mapping only when both sides shard heads
+        # alike. A K-only (MLA) cache keeps the whole latent on every rank, and
+        # a manager hosting draft layers reshards them by their own views.
+        if (
+            self._ri.num_draft_layers
+            and not (self._ri.attention.is_mla and peer_ri.attention.is_mla)
+            and not (
+                self._ri.draft_layers_reshard_across_tp and peer_ri.draft_layers_reshard_across_tp
+            )
+            and self._ri.tp_size_per_dp_group != peer_ri.tp_size_per_dp_group
+        ):
+            raise ValueError(
+                "PeerRegistrar: a shared draft KV cache needs the same attention TP size "
+                f"(local={self._ri.tp_size_per_dp_group}, peer={peer_ri.tp_size_per_dp_group}); "
+                "unset TRTLLM_DISAGG_SHARED_DRAFT_KV or shard attention alike on both workers."
+            )
+
     def _check_peer_compatible(self, peer_ri: RankInfo) -> bool:
         # Wire-format gate first: a peer on another protocol version cannot be
         # trusted on any other field. Raises ValueError naming both versions.
         validate_protocol_version(peer_ri)
         self.validate_bounded_replay_compatible(peer_ri)
+        self.validate_swa_scale_compatible(peer_ri)
         if not self._get_policy(CacheKind.PAGED).check_peer_compatible(peer_ri):
             return False
 
@@ -196,30 +276,9 @@ class PeerRegistrar:
             peer_ri.page_table,
         )
         AttentionPolicy.validate_peer_compatible(self_page_table, peer_ri.page_table)
-        if self._ri.num_draft_layers != peer_ri.num_draft_layers:
-            # The layer-count tolerance below would transfer only the target
-            # layers and leave the drafter's prompt KV unset on the receiver.
-            raise ValueError(
-                "PeerRegistrar: unified draft KV layer count differs "
-                f"(local={self._ri.num_draft_layers}, peer={peer_ri.num_draft_layers}); "
-                "both peers must use the same speculative decoding KV cache layout; "
-                "set TRTLLM_DISAGG_SHARED_DRAFT_KV identically on both workers."
-            )
-        if self._ri.num_draft_layers:
-            if self._ri.tp_size != peer_ri.tp_size:
-                raise ValueError(
-                    "PeerRegistrar: a shared draft KV cache needs equal tp_size "
-                    f"(local={self._ri.tp_size}, peer={peer_ri.tp_size}); "
-                    "unset TRTLLM_DISAGG_SHARED_DRAFT_KV or use the same TP on both workers."
-                )
-            if self._ri.attention.enable_attention_dp != peer_ri.attention.enable_attention_dp:
-                raise ValueError(
-                    "PeerRegistrar: a shared draft KV cache needs the same attention DP "
-                    f"setting (local={self._ri.attention.enable_attention_dp}, "
-                    f"peer={peer_ri.attention.enable_attention_dp}); unset "
-                    "TRTLLM_DISAGG_SHARED_DRAFT_KV or match it on both workers."
-                )
+        self.validate_draft_layers_compatible(peer_ri)
         self.validate_view_head_geometry(peer_ri)
+        self.validate_replicated_region_sizes(peer_ri)
 
         self_layers = sum(self._ri.layer_num_per_pp)
         peer_layers = sum(peer_ri.layer_num_per_pp)
@@ -234,6 +293,37 @@ class PeerRegistrar:
             )
 
         return True
+
+    def validate_replicated_region_sizes(self, peer_ri: RankInfo) -> None:
+        """Require each replicated paged view to hold the same layer regions on both sides.
+
+        A ring view may size its ring differently but not its slots; any other replicated
+        view is copied region for region (``ReplicatedMapper``), so a peer whose regions
+        differ, such as one with another KV cache dtype, could never transfer them and is
+        rejected here instead of on its first transfer.
+        """
+        self_page_table = self._self_ext_cache.page_table
+        peer_page_table = peer_ri.page_table
+        for (self_lg, self_pi), (peer_lg, peer_pi) in self.get_pool_mapping(peer_ri).items():
+            layer_group = self_page_table.layer_groups[self_lg]
+            self_pv = layer_group.pool_views[self_pi]
+            if layer_group.kind != CacheKind.PAGED or self_pv.mapper_kind != MapperKind.REPLICATED:
+                continue
+            peer_pv = peer_page_table.layer_groups[peer_lg].pool_views[peer_pi]
+            self_ring = getattr(self_pv, "ring_slot_bytes", None)
+            peer_ring = getattr(peer_pv, "ring_slot_bytes", None)
+            if self_ring or peer_ring:
+                what, local, peer = "ring slot bytes", self_ring, peer_ring
+            else:
+                what = "bytes per layer"
+                local = get_layer_byte_ranges(self_pv)[1]
+                peer = get_layer_byte_ranges(peer_pv)[1]
+            if local != peer:
+                raise ValueError(
+                    f"PeerRegistrar: replicated view {sorted(self_pv.pool_role)} holds {local} "
+                    f"{what} locally and {peer} on the peer; both workers need the same cache "
+                    "layout (for example the same kv_cache_config.dtype)"
+                )
 
     def validate_view_head_geometry(self, peer_ri: RankInfo) -> None:
         """Require matching per-view head geometry before registering the peer."""
@@ -391,7 +481,7 @@ class PeerRegistrar:
                         for peer_pv in peer_lg.pool_views
                         if self_layer_set & set(get_pool_view_global_layer_ids(peer_pv, peer_lg))
                     ]
-                    if unmatched and self_lg.kind == CacheKind.PAGED:
+                    if unmatched:
                         raise ValueError(
                             "PeerRegistrar.get_pool_mapping: pool view "
                             f"(lg={self_lg_idx}, pool={self_pi}, role={sorted(self_pv.pool_role)}) "

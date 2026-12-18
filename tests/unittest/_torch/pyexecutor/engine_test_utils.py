@@ -106,14 +106,12 @@ def _create_request(num_tokens: int, req_id: int) -> LlmRequest:
         ),
         "is_streaming": False,
     }
-    result = LlmRequest(**kwargs)
-    result.paged_kv_block_ids = []
-    return result
+    return LlmRequest(**kwargs)
 
 
 def _create_request_with_tokens(tokens: list[int], req_id: int) -> LlmRequest:
     sampling_params = SamplingParams()
-    request = LlmRequest(
+    return LlmRequest(
         request_id=req_id,
         max_new_tokens=1,
         input_tokens=tokens,
@@ -122,8 +120,6 @@ def _create_request_with_tokens(tokens: list[int], req_id: int) -> LlmRequest:
         ),
         is_streaming=False,
     )
-    request.paged_kv_block_ids = []
-    return request
 
 
 def _make_request_stub(req_id: int, prompt_len: int = 4) -> SimpleNamespace:
@@ -141,6 +137,7 @@ def _make_request_stub(req_id: int, prompt_len: int = 4) -> SimpleNamespace:
         py_multimodal_data=None,
         py_mm_encoder_event=None,
         py_mrope_position_delta=None,
+        py_prompt_embeds=None,
         py_return_context_logits=False,
         py_batch_idx=None,
         lora_task_id=None,
@@ -297,6 +294,7 @@ def _model_engine_with_runner(
 ) -> tuple[ModelEngine, Mock]:
     engine = object.__new__(ModelEngine)
     engine._cleanup_done = True
+    engine.llm_args = SimpleNamespace(enable_autotuner=False)
     engine._model_caller = Mock()
     engine.model = SimpleNamespace(extra_attrs={})
     if runner is None:

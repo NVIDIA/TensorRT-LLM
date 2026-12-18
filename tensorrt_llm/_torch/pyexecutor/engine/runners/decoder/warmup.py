@@ -10,19 +10,24 @@ import gc
 import os
 import time
 from collections.abc import Callable
+from enum import Enum, auto
+from functools import partial
 from typing import TYPE_CHECKING, Any
 
 import torch
 
-from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.backends.fmha.prims_ts_mla_warmup import PrimsTSDenseMlaWarmup
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention, TrtllmAttentionMetadata
 from tensorrt_llm._torch.autotuner import AutoTuner, autotune
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.distributed.ops import warmup_named_allreduce_topologies
+from tensorrt_llm._torch.kernel_builder import KernelBuilder
 from tensorrt_llm._torch.memory_buffer_utils import clear_memory_buffers
 from tensorrt_llm._torch.models.modeling_utils import timing_metric
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.nccl_window_tensor_scope import discard_nccl_window_tensor_outputs
-from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
+from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph.context import enable_parent_moe_graph
+from tensorrt_llm._torch.pyexecutor.config_utils import is_decode_only
 from tensorrt_llm._torch.pyexecutor.resource_manager import (
     ResourceManager,
     ResourceManagerType,
@@ -37,15 +42,16 @@ from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.pyexecutor.trace_log_utils import log_mem_snapshot
 from tensorrt_llm._torch.pyexecutor.workspace import EagerWorkspaceReclaimer
 from tensorrt_llm._torch.speculative import get_draft_kv_cache_manager
-from tensorrt_llm._torch.speculative.utils import get_static_draft_len
+from tensorrt_llm._torch.speculative.utils import get_draft_len_for_batch_size, get_static_draft_len
 from tensorrt_llm._utils import global_mpi_rank
 from tensorrt_llm.llmapi.llm_args import MiniMaxM3SparseAttentionConfig
 from tensorrt_llm.logger import logger
-from tensorrt_llm.mapping import CpType, Mapping
+from tensorrt_llm.mapping import Mapping
 
 from .metadata import resolve_mamba_metadata_cls
 
 if TYPE_CHECKING:
+    from tensorrt_llm._torch.modules.embedding import LMHead
     from tensorrt_llm._torch.pyexecutor.guided_decoder import CapturableGuidedDecoder
     from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
@@ -57,6 +63,31 @@ if TYPE_CHECKING:
     from .graphs import DecoderCudaGraphs, ForwardWarmup
     from .inputs import DecoderInputPreparer
     from .metadata import DecoderMetadata
+
+
+class AutotunerWarmupMode(Enum):
+    """Batches the autotuner warmup tunes on."""
+
+    # A context batch, then a single generation request.
+    CONTEXT_AND_SINGLE_GENERATION = auto()
+    # A context batch, then a max_batch_size generation batch: aggregated
+    # helix ranks both prefill and decode full batches.
+    CONTEXT_AND_FULL_GENERATION = auto()
+    # Only a max_batch_size generation batch: helix ranks on a disaggregated
+    # generation server never prefill.
+    GENERATION_ONLY = auto()
+
+
+def _gather_prewarm_errors(
+    dist: Distributed | None, mapping: Mapping, error: str | None = None
+) -> list[str | None]:
+    """Align the tensor and context parallel peers after local kernel preparation."""
+    if dist is not None:
+        if mapping.cp_size > 1:
+            return dist.tp_cp_allgather(error)
+        if mapping.tp_size > 1:
+            return dist.tp_allgather(error)
+    return [error]
 
 
 class WarmupAgreement:
@@ -203,6 +234,28 @@ class WarmupAgreement:
             f"--kv_cache_free_gpu_mem_fraction."
         )
 
+    def agree_capture_batch(
+        self, batch: ScheduledRequests | None, label: str, batch_size: int, draft_len: int
+    ) -> bool:
+        """Whether every rank of the forward group captures this generation graph: free KV
+        differs per rank under attention DP, so a graph any rank cannot fit is skipped on all."""
+        allgather = self.allgather()
+        flags = [int(batch is not None)]
+        if allgather is not None:
+            flags = list(allgather(flags[0]))
+        if all(flags):
+            return True
+        # During KV cache estimation a skip makes the profiling peak unrepresentative (the
+        # final executor still captures this graph), so it is never silent.
+        where = ""
+        if len(flags) > 1:
+            where = f" on rank(s) {[rank for rank, flag in enumerate(flags) if not flag]}"
+        logger.warning(
+            f"Skipping CUDA graph warmup ({label}) for batch size={batch_size}, "
+            f"draft_len={draft_len}: not enough KV cache space{where}."
+        )
+        return False
+
     def assert_all_tp_ranks_have_warmup_batch(self, batch, num_tokens: int) -> None:
         """Assert every TP rank has a valid warmup batch, or raise with diagnostics.
 
@@ -232,6 +285,61 @@ class WarmupAgreement:
             )
 
 
+def _eager_gemm_max_rows(config: DecoderRunnerConfig, mapping: Mapping) -> int | None:
+    """Most rows an eager GEMM runs, or None where a drafter may run any number.
+
+    Without a drafter that computes, no GEMM has more rows than a step's tokens, which attention
+    DP gathers over the TP group; NGram drafts are prefix lookups. Any other drafter, a
+    user-provided one included, can run more rows than its target verifies.
+    """
+    spec_config = config.spec_config
+    if spec_config is not None and not spec_config.spec_dec_mode.is_ngram():
+        return None
+    max_rows = config.max_num_tokens
+    if mapping.enable_attention_dp:
+        max_rows *= mapping.tp_size
+    return max_rows
+
+
+def _generation_draft_lens(config: DecoderRunnerConfig) -> list[int]:
+    """Draft lengths a generation step can run with, the static one first.
+
+    A step's draft length sets its query width. In the modes that support a dynamic draft length,
+    ``draft_len_schedule`` picks it by batch size, dropping to 0 past the schedule's largest batch
+    size (``max_concurrency`` becomes such a schedule). A drafter pads its drafts back to the static
+    length and stops drafting where its schedule gives 0 (including below its smallest batch size)
+    or above its ``max_concurrency``. The acceptance-rate gate drops the draft length to 0 in every
+    mode.
+    """
+    spec_config = config.spec_config
+    static_draft_len = get_static_draft_len(spec_config)
+    if spec_config is None or static_draft_len == 0:
+        return [static_draft_len]
+    draft_lens = set()
+    schedule = spec_config.draft_len_schedule
+    if schedule is not None:
+        if spec_config.spec_dec_mode.support_dynamic_draft_len():
+            draft_lens.update(
+                get_draft_len_for_batch_size(schedule, batch_size, spec_config.max_draft_len)
+                for batch_size in range(1, config.max_batch_size + 1)
+            )
+        elif min(schedule) > 1 or any(
+            draft_len == 0
+            for batch_size, draft_len in schedule.items()
+            if batch_size <= config.max_batch_size
+        ):
+            draft_lens.add(0)
+    if spec_config.max_concurrency is not None and not spec_config.spec_dec_mode.use_one_engine():
+        draft_lens.add(0)
+    if (
+        spec_config.acceptance_rate_window_size
+        and spec_config.acceptance_rate_threshold is not None
+    ):
+        draft_lens.add(0)
+    draft_lens.discard(static_draft_len)
+    return [static_draft_len, *sorted(draft_lens, reverse=True)]
+
+
 class DecoderWarmup:
     """Warms up decoder execution before serving.
 
@@ -259,6 +367,7 @@ class DecoderWarmup:
         context_warmups_supported: bool,
         eager_workspace_reclaimable: bool,
         warmup_inputs: torch.Tensor | None = None,
+        context_logits_heads: tuple[LMHead, ...] = (),
     ) -> None:
         self._config = config
         self.mapping = mapping
@@ -278,8 +387,12 @@ class DecoderWarmup:
         # Warmups that synthesize context batches.
         self._context_warmups_supported = context_warmups_supported
         self._eager_workspace_reclaimable = eager_workspace_reclaimable
+        # Heads that project context logits eagerly; their workspaces are
+        # reserved during warmup.
+        self._context_logits_heads = context_logits_heads
         # Token shape of the last autotuner warmup that ran a forward pass.
         self._completed_autotuner_warmup_num_tokens: int | None = None
+        self._prims_ts_dense_mla_warmup = PrimsTSDenseMlaWarmup()
 
     @property
     def guided_decoder(self) -> CapturableGuidedDecoder | None:
@@ -287,14 +400,39 @@ class DecoderWarmup:
 
     def run(self, resource_manager: ResourceManager) -> EagerWorkspaceReclaimer | None:
         """Warm up and capture graphs; return the eager workspace reclaimer to serve with."""
+        from tensorrt_llm._torch.modules.low_m_gemm import release_mma_staging_buffers
+
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
         # Warm here, not in AllReduce.__init__, to scope it to the LLM executor's graph capture.
         warmup_named_allreduce_topologies(self.model)
-        # Retain a partial summary when a phase raises.
-        with self._warmup_timer:
-            return self._warmup_scheduled(resource_manager, kv_cache_manager)
+        from tensorrt_llm._torch.attention.backends.fmha.prims_ts_precompile import warmup_workers
+
+        # A model's sparse attention warmup scope (RuntimeHooks.sparse_attention.warmup_scope) closes after the timed
+        # warmup: what it runs on exit is not one of the warmup timer's phases.
+        sparse_classes = runtime_hooks_of(self.model).sparse_attention
+        if sparse_classes is not None and sparse_classes.warmup_scope is not None:
+            scope = sparse_classes.warmup_scope(self)
+        else:
+            scope = contextlib.nullcontext()
+        # Retain a partial summary when a phase raises. The memory-profiling warmup is
+        # KernelBuilder's build mode: as calls reach new shapes, ops build their kernels on
+        # worker processes before they go on, and the workers stop when the pass ends. First
+        # plans of PrimTS kernels during warmup compile the kernels they lack in the shared
+        # worker pool.
+        try:
+            with (
+                scope,
+                self._warmup_timer,
+                KernelBuilder.get().warmup_pass(self._warmup_timer.purpose),
+                warmup_workers(),
+            ):
+                return self._warmup_scheduled(resource_manager, kv_cache_manager)
+        finally:
+            # Serving runs on the executor's worker thread, whose padded low-M GEMM launches stage
+            # their rows in buffers of its own: free the ones the warmup forwards left on this thread.
+            release_mma_staging_buffers()
 
     def _get_max_shape_warmup_requests(
         self, resource_manager: ResourceManager
@@ -356,6 +494,25 @@ class DecoderWarmup:
         # Deduplicate the warmup_configs while keeping the order.
         return list(dict.fromkeys(warmup_configs))
 
+    def _generation_warmup_shapes(
+        self, warmup_requests_configs: list[tuple[int, int]]
+    ) -> list[tuple[int, int]]:
+        """Keeps the warmup shapes that build no context request.
+
+        Each shape is ``(num_tokens, num_gen_requests)``. A generation request
+        takes ``1 + max_total_draft_tokens`` tokens and only the tokens beyond
+        those become context requests, so a shape with generation requests and
+        no more tokens than they take is a pure-generation batch. Kept shapes
+        are restated as their generation tokens and deduplicated, in order.
+        """
+        tokens_per_gen_request = 1 + self._config.max_total_draft_tokens
+        shapes = [
+            (num_gen_requests * tokens_per_gen_request, num_gen_requests)
+            for num_tokens, num_gen_requests in warmup_requests_configs
+            if num_gen_requests > 0 and num_tokens <= num_gen_requests * tokens_per_gen_request
+        ]
+        return list(dict.fromkeys(shapes))
+
     def _warmup_scheduled(
         self, resource_manager: ResourceManager, kv_cache_manager
     ) -> EagerWorkspaceReclaimer | None:
@@ -370,6 +527,8 @@ class DecoderWarmup:
             warmup_sampling_module()
             if self._config.max_beam_width > 1:
                 warmup_topk_module()
+            for head in self._context_logits_heads:
+                head.prepare_context_logits_workspace()
             self._prewarm_engram_kernels(kv_cache_manager)
             self._prewarm_csa2_sparse_indexer(kv_cache_manager)
             self._prewarm_minimax_m3_msa_indexer(kv_cache_manager)
@@ -384,7 +543,7 @@ class DecoderWarmup:
 
         if self.mapping.cp_size > 1:
             cp_type = self.mapping.cp_config.get("cp_type", None)
-            if cp_type != CpType.HELIX:
+            if not (self.mapping.has_cp_helix() or self.mapping.has_cp_ulysses()):
                 logger.info(
                     f"[ModelEngine::warmup] Skipping warmup for cp_type: {None if cp_type is None else cp_type.name}."
                 )
@@ -402,20 +561,45 @@ class DecoderWarmup:
             self._context_warmups_supported
             and not self.mapping.has_cp_helix()
             and self.guided_decoder is None
-            and not isinstance(kv_cache_manager, MambaHybridCacheManager)
+            and not kv_cache_manager.keeps_recurrent_state
+        )
+        # Helix ranks on a disaggregated generation server and decode-only
+        # workers never run a context batch, so every phase below warms up
+        # pure-generation shapes only. Aggregated Helix ranks prefill too. All
+        # follow from the configuration, so every rank takes the same branch.
+        disagg_helix = self.mapping.has_cp_helix() and self._config.is_disagg
+        generation_only = disagg_helix or is_decode_only(self.sparse_attention_config)
+        # A capturable guided decoder rules out the general warmup's generation
+        # requests only: the autotuner below runs its context step with the
+        # decoder installed. Run the context requests anyway, so that the
+        # autotuner's max-token step is not the engine's first forward (with
+        # the buffers it allocates lazily) and runs after the release below,
+        # as it does without guided decoding.
+        can_run_context_warmup = can_run_general_warmup or self._agreement.agree_flag(
+            self._context_warmups_supported
+            and not generation_only
+            # Aggregated Helix warms prefill in the autotuner warmup instead.
+            and not self.mapping.has_cp_helix()
+            and not kv_cache_manager.keeps_recurrent_state
         )
 
         log_mem_snapshot("warmup/before_warmup")
+        with self._warmup_timer.phase("fmha_module_prewarm"):
+            self._prewarm_fmha_libraries(kv_cache_manager)
         # Compile the DSv4 indexer-Q CuTe DSL kernels before the first
         # collective-bearing forward, so their JIT cost is not charged against the
         # MoE all-to-all completion-flag deadline.
         with self._warmup_timer.phase("cute_dsl_indexer_q"):
             self._prewarm_cute_dsl_indexer_q()
         log_mem_snapshot("warmup/after_cute_dsl_indexer_q")
+        with self._warmup_timer.phase("throwaway_topk"):
+            self._prewarm_throwaway_topk(kv_cache_manager)
         # Same for the decode kernels a model JIT-compiles on first use and no warmup forward
         # reaches with every variant (e.g. Kimi-K3's attention-residual kernels).
         with self._warmup_timer.phase("model_decode_kernels"):
             self._prewarm_model_decode_kernels(kv_cache_manager)
+        with self._warmup_timer.phase("prims_ts_sparse_mla"):
+            self._prewarm_prims_ts_sparse_mla(resource_manager, kv_cache_manager)
         if self._context_warmups_supported:
             with (
                 self._warmup_timer.phase(
@@ -423,16 +607,29 @@ class DecoderWarmup:
                 ),
                 self._torch_compile_bypass(),
             ):
-                self._run_attention_warmup(resource_manager, can_run_general_warmup)
+                self._run_attention_warmup(
+                    resource_manager,
+                    can_run_general_warmup and not generation_only,
+                    can_run_context_warmup and not generation_only,
+                )
 
-        if can_run_general_warmup:
+        if can_run_context_warmup:
             # Specialize torch.compile graphs across the key input shapes before CUDA graph capture.
             with self._warmup_timer.phase(
                 "general", metrics=self._metrics, metric_name="general_warmup_seconds"
             ):
-                warmup_requests_configs = self._agreement.agree_shapes(
-                    self._get_full_general_warmup_requests(resource_manager)
-                )
+                warmup_requests_configs = self._get_full_general_warmup_requests(resource_manager)
+                if generation_only:
+                    warmup_requests_configs = self._generation_warmup_shapes(
+                        warmup_requests_configs
+                    )
+                elif not can_run_general_warmup:
+                    warmup_requests_configs = [
+                        (num_tokens, num_gen_tokens)
+                        for num_tokens, num_gen_tokens in warmup_requests_configs
+                        if num_gen_tokens == 0
+                    ]
+                warmup_requests_configs = self._agreement.agree_shapes(warmup_requests_configs)
                 # Currently graph has not been captured, disable cuda graph for this warmup.
                 with self._graphs.no_cuda_graph():
                     self._general_warmup(resource_manager, warmup_requests_configs)
@@ -446,49 +643,66 @@ class DecoderWarmup:
                     gc.collect()
                     torch.cuda.empty_cache()
 
-        # Helix CP is decode-only, so it tunes on generation requests.
-        if self._context_warmups_supported and self.mapping.has_cp_helix():
+        if self._context_warmups_supported:
             with (
                 self._warmup_timer.phase(
                     "autotuner", metrics=self._metrics, metric_name="autotuner_warmup_seconds"
                 ),
                 self._torch_compile_bypass(),
             ):
-                self._run_autotuner_warmup(resource_manager, generation_only=True)
-            log_mem_snapshot("warmup/after_autotuner")
-            gc.collect()
-            torch.cuda.empty_cache()
-        elif self._context_warmups_supported:
-            with (
-                self._warmup_timer.phase(
-                    "autotuner", metrics=self._metrics, metric_name="autotuner_warmup_seconds"
-                ),
-                self._torch_compile_bypass(),
-            ):
-                self._run_autotuner_warmup(resource_manager)
+                if generation_only:
+                    mode = AutotunerWarmupMode.GENERATION_ONLY
+                elif self.mapping.has_cp_helix():
+                    mode = AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION
+                else:
+                    mode = AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION
+                self._run_autotuner_warmup(resource_manager, mode=mode)
             log_mem_snapshot("warmup/after_autotuner")
             # Pre-JIT Mamba SSD multi-seq + HAS_INITSTATES=True Triton kernels
             # for Mamba hybrid models. Runs regardless of enable_autotuner,
-            # since MambaHybridCacheManager skips _general_warmup and the
-            # default autotuner shape is single-seq / no-initstates. Safe
-            # no-op for non-Mamba models.
-            with (
-                self._warmup_timer.phase(
-                    "mamba_hybrid", metrics=self._metrics, metric_name="mamba_hybrid_warmup_seconds"
-                ),
-                self._torch_compile_bypass(),
-            ):
-                self._run_mamba_hybrid_warmup(resource_manager)
-            log_mem_snapshot("warmup/after_mamba_hybrid")
+            # since a cache that keeps recurrent state skips _general_warmup
+            # and the default autotuner shape is single-seq / no-initstates.
+            # Safe no-op for non-Mamba models. It runs context requests, which
+            # a generation-only worker never serves.
+            if not generation_only:
+                with (
+                    self._warmup_timer.phase(
+                        "mamba_hybrid",
+                        metrics=self._metrics,
+                        metric_name="mamba_hybrid_warmup_seconds",
+                    ),
+                    self._torch_compile_bypass(),
+                ):
+                    self._run_mamba_hybrid_warmup(resource_manager)
+                log_mem_snapshot("warmup/after_mamba_hybrid")
             # Release the autotuner's exploration-mode intermediates. The
             # exploration leftovers are pure waste that hide tens of GiB from
             # non-torch allocators (cuBLAS handle workspace, UCX/NIXL,
             # NVSHMEM).
             gc.collect()
             torch.cuda.empty_cache()
+        with self._warmup_timer.phase("lowm_mma_row_buckets"):
+            self._prewarm_lowm_mma_row_buckets()
+        with self._warmup_timer.phase("fp8_low_m_gemms"):
+            self._prewarm_fp8_low_m_gemms()
         with self._warmup_timer.phase("cuda_graph_capture"):
-            self._graphs.warmup_and_capture(resource_manager)
+            # KV-cache estimation always uses both passes, so the KV-cache size ignores the
+            # single-pass switch. TLLM_CUDA_GRAPH_SKIP_CAPTURE_PASS_EAGER_FWD=1 drops the eager
+            # forward each shape runs right before its capture, in this executor and the other.
+            self._graphs.warmup_and_capture(
+                resource_manager,
+                allow_single_pass=not getattr(kv_cache_manager, "is_estimating_kv_cache", False),
+                warm_up_before_capture=not self._graphs.skip_capture_warmup_requested,
+            )
         log_mem_snapshot("warmup/after_cuda_graph_capture")
+        with self._warmup_timer.phase("prims_ts_dense_mla_prewarm"):
+            self._prims_ts_dense_mla_warmup.run(
+                self.model,
+                self._metadata.attn_metadata,
+                max_batch_size=self._config.max_batch_size,
+                max_num_tokens=self._config.max_num_tokens,
+                max_seq_len=self._config.max_seq_len,
+            )
         # Pre-compile DeepGEMM paged_mqa_logits_metadata for every 32-aligned
         # batch bucket the runtime can produce (max_batch_size scaled by the
         # MTP / DSL expansion factor when applicable). CUDA-graph warmup only
@@ -522,6 +736,10 @@ class DecoderWarmup:
                 self._torch_compile_bypass(),
             ):
                 warmup_requests_configs = self._get_max_shape_warmup_requests(resource_manager)
+                if generation_only:
+                    warmup_requests_configs = self._generation_warmup_shapes(
+                        warmup_requests_configs
+                    )
                 self._general_warmup(resource_manager, warmup_requests_configs)
             log_mem_snapshot("warmup/after_memory_pool_prepop")
 
@@ -673,6 +891,50 @@ class DecoderWarmup:
                 )
         torch.cuda.synchronize()
 
+    def _prewarm_fmha_libraries(self, kv_cache_manager: KVCacheManager | KVCacheManagerV2) -> None:
+        """Build eligible FMHA modules before the first warmup forward.
+
+        flashinfer builds the module on first use, and MPI workers keep a
+        flashinfer workspace per process by default, so every rank builds its
+        own copy. Under pipeline parallelism the first warmup forward reaches
+        the ranks one after another, so builds left to that forward run in turn
+        and startup grows with the pipeline depth. Building here lets the ranks
+        build at the same time. Without pipeline parallelism there is nothing
+        to overlap. Library-specific hooks decide static layer eligibility.
+        """
+        if self.mapping.pp_size == 1:
+            return
+        from tensorrt_llm._torch.attention.backends.fmha.interface import Fmha, FmhaPrewarmConfig
+
+        config = FmhaPrewarmConfig(
+            dtype=self._config.dtype,
+            kv_cache_dtype=kv_cache_manager.dtype,
+            tokens_per_block=kv_cache_manager.tokens_per_block,
+            extra_tokens_per_block=frozenset(
+                getattr(kv_cache_manager, "trtllm_gen_extra_tokens_per_block", ())
+            ),
+            context=not self.mapping.has_cp_helix()
+            and not is_decode_only(self.sparse_attention_config),
+            generation=not is_context_only_kv_cache(kv_cache_manager),
+            helix=self.mapping.has_cp_helix(),
+        )
+        attempted: set[type[Fmha]] = set()
+        for module in self.model.modules():
+            # Locality follows retained projection weights, including models
+            # that do not set _weights_removed. Attention backends are plain
+            # attributes, so inspect them without assuming a wrapper or name
+            # (Attention.attn, MLA.mqa/mha, cross or custom attention).
+            if not any(True for _ in module.parameters()):
+                continue
+            for backend in vars(module).values():
+                if isinstance(backend, TrtllmAttention):
+                    backend.prewarm_fmha(config, attempted)
+
+        # Eligibility and build success may differ across TP peers. Every peer
+        # meets here before a forward can start a collective's timeout clock.
+        if self.mapping.tp_size > 1 and self.dist is not None:
+            self.dist.tp_allgather(1)
+
     def _prewarm_cute_dsl_indexer_q(self) -> None:
         """Pre-compile the DSv4 indexer-Q CuTe DSL kernels, then barrier.
 
@@ -750,6 +1012,123 @@ class DecoderWarmup:
         if compiled:
             logger.info(f"indexer-Q CuTe DSL prewarm complete ({compiled}/3 token counts)")
 
+    def _prewarm_throwaway_topk(self, kv_cache_manager) -> None:
+        """Build the opt-in fused DSA indexer + Top-K runner (``TRTLLM_THROWAWAY_TOPK=1``), then
+        barrier.
+
+        The runner JIT-compiles its kernels and allocates its workspace on first use, and no
+        warmup forward has the context to reach the min-context gate that routes a prefill chunk
+        to it, so the first long request would compile inline -- under attention TP on each rank
+        at a different chunk, since every rank gates on its own query rows. Whether a rank enters
+        the barrier depends only on the environment, so the whole group enters together.
+        """
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.throwaway_topk import (
+            throwaway_topk_requested,
+        )
+
+        if not throwaway_topk_requested():
+            return
+        from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer
+
+        # Under pipeline parallelism the layers of other stages keep their modules but not their
+        # parameters; build runners only for the indexers this rank runs.
+        indexers = [
+            m
+            for m in self.model.modules()
+            if isinstance(m, Indexer)
+            and m._use_throwaway_topk
+            and getattr(getattr(m, "wq_b", None), "weight", None) is not None
+        ]
+        device = torch.device("cuda", torch.cuda.current_device())
+        ready = False
+        start = time.perf_counter()
+        with torch.inference_mode():
+            for indexer in indexers:
+                try:
+                    ready = (
+                        indexer.prewarm_throwaway_topk(kv_cache_manager.max_seq_len, device)
+                        or ready
+                    )
+                except Exception as e:
+                    # A prewarm miss only defers the compile to the first chunk that needs it,
+                    # so it must not fail startup.
+                    logger.warning(f"Throwaway Top-K prewarm skipped. {type(e).__name__}: {e}")
+                    break
+        torch.cuda.synchronize()
+        _gather_prewarm_errors(self.dist, self.mapping)
+        if ready:
+            logger.info(f"Throwaway Top-K prewarm complete ({time.perf_counter() - start:.1f} s)")
+
+    def _prewarm_lowm_mma_row_buckets(self) -> None:
+        """Compile the row buckets of the low-M MMA GEMMs the warmup forwards ran eagerly, then
+        barrier.
+
+        Eager forwards run these GEMMs on their row count rounded up to a bucket
+        (``low_m_gemm._MMA_ROW_BUCKETS``), and the warmup forwards reach only the buckets of their
+        own row counts. Runs before CUDA graph capture, so that a capture outside the decode graphs
+        finds its buckets compiled. The buckets stop at the one that holds
+        ``_eager_gemm_max_rows`` (all of them without a bound). The TP group is held until its
+        slowest rank has finished: the GEMMs a rank ran eagerly, and so its compiles, can differ
+        between ranks.
+        """
+        from tensorrt_llm._torch.modules.low_m_gemm import prewarm_mma_row_buckets
+
+        start = time.perf_counter()
+        compiled = gemms = 0
+        try:
+            compiled, gemms = prewarm_mma_row_buckets(
+                _eager_gemm_max_rows(self._config, self.mapping)
+            )
+        except Exception as e:
+            # A prewarm miss only defers a compile to the first call that needs it, so it must not
+            # fail startup; the rank still meets its peers below.
+            logger.warning(f"Low-M MMA GEMM row-bucket prewarm stopped. {type(e).__name__}: {e}")
+        if self.dist is not None:
+            if self.mapping.cp_size > 1:
+                self.dist.tp_cp_allgather(1)
+            elif self.mapping.tp_size > 1:
+                self.dist.tp_allgather(1)
+        if compiled:
+            logger.info(
+                f"Low-M MMA GEMM row-bucket prewarm complete ({compiled} kernels for {gemms} GEMMs, "
+                f"{time.perf_counter() - start:.1f} s)"
+            )
+
+    def _prewarm_fp8_low_m_gemms(self) -> None:
+        """Compile the FP8 block-scale low/mid-M GEMM kernels eager forwards of the model's
+        linears run, then barrier.
+
+        ``trtllm::fp8_block_scale_low_m_gemm`` compiles a kernel per tactic, which it picks by the
+        row count, on the first call that needs it, and the warmup forwards reach few row counts.
+        Rows stop at ``_eager_gemm_max_rows``. Runs after the autotuner: rows a linear's tuned
+        small-M race takes never reach this GEMM unless torch.compile traces the forward. The TP
+        group is held until its slowest rank has finished.
+        """
+        from tensorrt_llm._torch.modules.linear import prewarm_fp8_low_m_gemms
+
+        start = time.perf_counter()
+        compiled = shapes = 0
+        try:
+            compiled, shapes = prewarm_fp8_low_m_gemms(
+                self.model,
+                _eager_gemm_max_rows(self._config, self.mapping),
+                small_m_race=not self._config.torch_compile_enabled,
+            )
+        except Exception as e:
+            # A prewarm miss only defers a compile to the first call that needs it, so it must not
+            # fail startup; the rank still meets its peers below.
+            logger.warning(f"FP8 low-M GEMM prewarm stopped. {type(e).__name__}: {e}")
+        if self.dist is not None:
+            if self.mapping.cp_size > 1:
+                self.dist.tp_cp_allgather(1)
+            elif self.mapping.tp_size > 1:
+                self.dist.tp_allgather(1)
+        if compiled:
+            logger.info(
+                f"FP8 low-M GEMM prewarm complete ({compiled} kernels for {shapes} weight shapes, "
+                f"{time.perf_counter() - start:.1f} s)"
+            )
+
     def _prewarm_model_decode_kernels(self, kv_cache_manager) -> None:
         """Call ``prewarm_decode_kernels`` on every module of the model that defines it, then
         barrier.
@@ -786,16 +1165,47 @@ class DecoderWarmup:
         torch.cuda.synchronize()
         # Hold the TP (x CP) group, as the indexer-Q prewarm does, so these compiles add no skew
         # between the peers of the first collective.
-        if self.dist is not None:
-            if self.mapping.cp_size > 1:
-                self.dist.tp_cp_allgather(1)
-            elif self.mapping.tp_size > 1:
-                self.dist.tp_allgather(1)
+        _gather_prewarm_errors(self.dist, self.mapping)
         if compiled:
             logger.info(
                 f"Decode kernel prewarm complete ({compiled} kernels, "
                 f"{time.perf_counter() - start:.1f} s)"
             )
+
+    def _prewarm_prims_ts_sparse_mla(
+        self, resource_manager: ResourceManager, kv_cache_manager: KVCacheManager | KVCacheManagerV2
+    ) -> None:
+        """Prepare sparse MLA before forward using the target KV cache manager and
+        any one-engine draft cache provided by the resource manager.
+        """
+        from tensorrt_llm._torch.attention.backends.fmha.prims_ts_sparse_mla import (
+            warmup_prims_ts_sparse_mla,
+        )
+        from tensorrt_llm._torch.attention.backends.sparse.deepseek_v4.metadata import (
+            DeepseekV4TrtllmAttentionMetadata,
+        )
+
+        if not issubclass(
+            self._config.attention_backend.Metadata, DeepseekV4TrtllmAttentionMetadata
+        ):
+            return
+        try:
+            with torch.inference_mode():
+                metadata = self._metadata.setup_attention(
+                    kv_cache_manager,
+                    get_draft_kv_cache_manager(self._config.spec_config, resource_manager),
+                )
+                warmup_prims_ts_sparse_mla(self.model, metadata)
+            torch.cuda.synchronize()
+        except Exception as exc:
+            # A CUDA error can also break the communicator. Preserve the original
+            # failure for the executor's distributed warmup guard in that case.
+            with contextlib.suppress(Exception):
+                _gather_prewarm_errors(self.dist, self.mapping, f"{type(exc).__name__}: {exc}")
+            raise
+        for peer_error in _gather_prewarm_errors(self.dist, self.mapping):
+            if peer_error is not None:
+                raise RuntimeError(f"PrimTS sparse MLA warmup failed on a peer: {peer_error}")
 
     def _ensure_dsa_attn_metadata_for_warmup(self, resource_manager: ResourceManager) -> None:
         """Build the DSA attention metadata if no warmup forward created it, so
@@ -861,7 +1271,8 @@ class DecoderWarmup:
         self, resource_manager: ResourceManager, warmup_requests_configs: list[tuple[int, int]]
     ) -> None:
         for num_tokens, num_gen_tokens in warmup_requests_configs:
-            # Helix CP does not support warmup with context requests.
+            # General warmup builds no Helix context dummies; aggregated Helix
+            # warms prefill in the autotuner warmup instead.
             if self.mapping.has_cp_helix() and num_tokens != num_gen_tokens:
                 continue
             try:
@@ -900,6 +1311,10 @@ class DecoderWarmup:
                     # Peers are inside the same forward's collectives and
                     # cannot follow a rank-local skip.
                     raise
+                if self.guided_decoder is not None:
+                    # Input preparation enqueues the batch before model forward.
+                    # An OOM may leave it unconsumed, or leave callbacks pending.
+                    self.guided_decoder.reset_warmup_state()
                 logger.warning(
                     f"OOM during general warmup with {num_tokens} tokens, "
                     f"{num_gen_tokens} generation tokens. Skipping."
@@ -935,49 +1350,84 @@ class DecoderWarmup:
                         )
 
     def _run_attention_warmup(
-        self, resource_manager: ResourceManager, can_run_general_warmup: bool = True
+        self,
+        resource_manager: ResourceManager,
+        can_run_general_warmup: bool = True,
+        can_run_context_warmup: bool | None = None,
     ) -> None:
+        """Compile the attention kernels each enabled batch shape takes on its first forward.
+
+        A forward compiles the generation kernels of its own query width only, so one generation
+        request runs at each draft length a step can take (``_generation_draft_lens``). A capturable
+        guided decoder rules out the mixed shape only: the generation-only dummies carry no guided
+        decoding params, so the decoder stays inactive in these eager forwards. The context shape
+        follows ``can_run_context_warmup`` (default: ``can_run_general_warmup``).
+        """
         if not issubclass(self._config.attention_backend.Metadata, TrtllmAttentionMetadata):
             return
+        if can_run_context_warmup is None:
+            can_run_context_warmup = can_run_general_warmup
 
         logger.info("Running TRTLLM-Gen FMHA JIT warmup")
 
-        warmup_requests_configs = []
+        spec_config = self._config.spec_config
+        static_draft_len = get_static_draft_len(spec_config)
+
+        def enables_spec_decode(draft_len: int) -> bool:
+            # As the generation graphs are captured: a step without drafts runs without speculation,
+            # except in one-engine modes.
+            if draft_len == static_draft_len:
+                return self._config.is_spec_decode
+            return draft_len > 0 or spec_config.spec_dec_mode.use_one_engine()
+
+        # (num_tokens, num_gen_requests, draft_len) of each shape.
+        warmup_requests_configs: list[tuple[int, int, int]] = []
         # A context-only cache cannot hold generation rows. The property is the same on every
         # rank of a role, so its shapes are left out here rather than skipped by agreement.
         supports_generation = not is_context_only_kv_cache(
             resource_manager.get_resource_manager(ResourceManagerType.KV_CACHE_MANAGER)
         )
-        if self.guided_decoder is None and supports_generation:
-            # doesn't support guided decoding or a context-only cache
-            warmup_requests_configs.append(
-                (1 + self._config.max_total_draft_tokens, 1)
-            )  # one generation request
+        if supports_generation:
+            # One generation request per draft length.
+            for draft_len in _generation_draft_lens(self._config):
+                warmup_requests_configs.append(
+                    (1 + self._config.max_total_draft_tokens, 1, draft_len)
+                )
         else:
             logger.debug("Skipped TRTLLM-Gen FMHA JIT warmup for Gen kernels")
 
-        if can_run_general_warmup:
-            warmup_requests_configs.append((1, 0))  # one context token
+        if can_run_context_warmup:
+            warmup_requests_configs.append((1, 0, static_draft_len))  # one context token
         else:
             logger.debug("Skipped TRTLLM-Gen FMHA JIT warmup for Ctx kernels")
 
-        # Kimi K3 / Kimi Linear are warmed by ``_run_mamba_hybrid_warmup``, not
-        # here: they always run on a ``MambaHybridCacheManager``, so
-        # ``can_run_general_warmup`` is False and the configs above never run.
+        # A cache that keeps recurrent state has neither warmup flag set, so
+        # only the generation shape above runs here and the context and mixed
+        # configs are skipped; ``_run_mamba_hybrid_warmup`` compiles the prefill
+        # kernels of Kimi K3 / Kimi Linear.
 
         if self.guided_decoder is None and supports_generation and can_run_general_warmup:
             # The cute_dsl_mla FMHA lib now only support the generation-only batch, we need to
             # warmup the TRTLLM-Gen FMHA lib for the mixed context+generation batch.
             # One MIXED context+generation batch (1 ctx token + 1 gen request).
-            warmup_requests_configs.append((1 + self._config.max_total_draft_tokens + 1, 1))
+            warmup_requests_configs.append(
+                (1 + self._config.max_total_draft_tokens + 1, 1, static_draft_len)
+            )
         else:
             logger.debug(
                 "Skipped TRTLLM-Gen flashinfer_trtllm_gen FMHA lib JIT warmup When enable cute_dsl_mla FMHA lib"
             )
 
-        for num_tokens, num_gen_requests in warmup_requests_configs:
+        for num_tokens, num_gen_requests, draft_len in warmup_requests_configs:
             warmup_request = self._dummy_requests.create_warmup_request(
-                resource_manager, num_tokens=num_tokens, num_gen_requests=num_gen_requests
+                resource_manager,
+                num_tokens=num_tokens,
+                num_gen_requests=num_gen_requests,
+                draft_len=draft_len,
+            )
+            shape = (
+                f"num_tokens={num_tokens}, num_gen_requests={num_gen_requests}, "
+                f"draft_len={draft_len}"
             )
 
             with (
@@ -987,9 +1437,7 @@ class DecoderWarmup:
                 ) as batch,
             ):
                 if not self._agreement.should_run_warmup_batch(
-                    batch,
-                    num_tokens,
-                    f"attention, num_tokens={num_tokens}, num_gen_requests={num_gen_requests}",
+                    batch, num_tokens, f"attention, {shape}"
                 ):
                     continue
                 # The first forward of the process lands here, so this shape
@@ -997,7 +1445,7 @@ class DecoderWarmup:
                 # NVRTC grid, ...). Time it per shape so a slow startup can be
                 # attributed without a debugger.
                 with self._warmup_timer.phase(
-                    f"attention shape num_tokens={num_tokens}, num_gen_requests={num_gen_requests}",
+                    f"attention shape {shape}",
                     record=False,
                     log_start=True,
                 ):
@@ -1005,8 +1453,8 @@ class DecoderWarmup:
                         self._forward_warmup(
                             batch,
                             resource_manager,
-                            enable_spec_decode=self._config.is_spec_decode,
-                            runtime_draft_len=get_static_draft_len(self._config.spec_config),
+                            enable_spec_decode=enables_spec_decode(draft_len),
+                            runtime_draft_len=draft_len,
                             trtllm_gen_jit_warmup=True,
                         )
                     torch.cuda.synchronize()
@@ -1023,12 +1471,13 @@ class DecoderWarmup:
             release_megamoe_scratch()
 
     def _run_autotuner_warmup(
-        self, resource_manager: ResourceManager, generation_only: bool = False
+        self,
+        resource_manager: ResourceManager,
+        mode: AutotunerWarmupMode = AutotunerWarmupMode.CONTEXT_AND_SINGLE_GENERATION,
     ) -> None:
         """Runs forward passes to populate the autotuner cache.
 
-        ``generation_only`` tunes on one batch of ``max_batch_size`` generation
-        requests instead of a context batch, for Helix CP generation workers.
+        ``mode`` selects the batches to tune on; see ``AutotunerWarmupMode``.
         """
         from tensorrt_llm._torch.custom_ops.torch_custom_ops import (
             IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE,
@@ -1040,9 +1489,24 @@ class DecoderWarmup:
             mxfp8_gemm_backend_override,
         )
 
+        enable_megamoe_autotune = os.environ.get("MEGAMOE_TACTIC_AUTOTUNE", "0") == "1"
         enable_trtllm_autotuner = self._config.enable_autotuner
+        # The runner whose breakable prefill graph captures the MegaMoE launch, if MegaMoE tunes.
+        parent_runner = None
+        if enable_megamoe_autotune:
+            runner = self._graphs.breakable_cuda_graph_runner
+            if runner is not None and runner.uses_parent_moe_graph:
+                parent_runner = runner
         if not enable_trtllm_autotuner:
+            if parent_runner is not None:
+                from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+                    MEGAMOE_ALLOW_UNTUNED_PARENT_GRAPH_ATTR,
+                )
+
+                self.model.extra_attrs[MEGAMOE_ALLOW_UNTUNED_PARENT_GRAPH_ATTR] = True
             return
+
+        graph_runner = None if mode is AutotunerWarmupMode.GENERATION_ONLY else parent_runner
 
         mxfp8_methods = []
         for module in self.model.modules():
@@ -1077,15 +1541,18 @@ class DecoderWarmup:
             )
         )
         if use_mxfp8_flashinfer_graph_default:
-            # CuTeDSL is the alternative backend; PP has no graph-pass handoff.
-            tune_with_cute_dsl = (
-                IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE and not self.mapping.has_pp()
-            )
             for quant_method in mxfp8_methods:
                 quant_method.enable_flashinfer_auto()
-                quant_method.tune_decode_graph_backends = (
-                    tune_with_cute_dsl and quant_method.uses_flashinfer
-                )
+        # PP has no handoff for the per-operator cache in the FlashInfer pass.
+        tune_mxfp8_backends = (
+            not compile_all_batches
+            and not self.mapping.has_pp()
+            and IS_FLASHINFER_MXFP8_CUTE_DSL_AVAILABLE
+        )
+        for quant_method in mxfp8_methods:
+            quant_method.tune_mxfp8_backends = (
+                tune_mxfp8_backends and quant_method.backend == "auto"
+            )
         # An explicit auto setting stays intact, but compiled auto dispatch
         # uses native GEMM. Do not run or mark an unused FlashInfer tuning pass.
         flashinfer_mxfp8_methods = [
@@ -1129,13 +1596,14 @@ class DecoderWarmup:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        if generation_only:
-            tokens_per_gen_request = 1 + self._config.max_total_draft_tokens
-            num_gen_requests = min(
-                self._config.max_batch_size,
-                self._config.max_num_tokens // tokens_per_gen_request,
-            )
-            curr_max_num_tokens = num_gen_requests * tokens_per_gen_request
+        tokens_per_gen_request = 1 + self._config.max_total_draft_tokens
+        num_gen_requests = min(
+            self._config.max_batch_size,
+            self._config.max_num_tokens // tokens_per_gen_request,
+        )
+        max_gen_batch_tokens = num_gen_requests * tokens_per_gen_request
+        if mode is AutotunerWarmupMode.GENERATION_ONLY:
+            curr_max_num_tokens = max_gen_batch_tokens
         else:
             token_num_upper_bound = min(
                 self._config.max_num_tokens,
@@ -1174,7 +1642,7 @@ class DecoderWarmup:
             f"FlashInfer MXFP8={enable_flashinfer_mxfp8_autotuner})..."
         )
 
-        if generation_only:
+        if mode is AutotunerWarmupMode.GENERATION_ONLY:
             warmup_configs = [(curr_max_num_tokens, num_gen_requests)]
         else:
             warmup_configs = [(curr_max_num_tokens, 0)]
@@ -1183,16 +1651,40 @@ class DecoderWarmup:
                 and not self.mapping.has_pp()
                 and not is_context_only_kv_cache(kv_cache_manager)
             ):
-                # Add generation request to warmup the autotuner cache.
-                warmup_configs.append((1 + self._config.max_total_draft_tokens, 1))
+                # Add generation requests to warmup the autotuner cache.
+                if mode is AutotunerWarmupMode.CONTEXT_AND_FULL_GENERATION:
+                    warmup_configs.append((max_gen_batch_tokens, num_gen_requests))
+                else:
+                    warmup_configs.append((tokens_per_gen_request, 1))
+
+        parent_moe_warmup_complete = graph_runner is None
 
         def run_autotuner_pass(autotune_context: Any, synchronize_trtllm_cache: bool) -> bool:
             """Run one isolated tuning pass with fresh synthetic batches."""
+            nonlocal parent_moe_warmup_complete
             ran_forward = False
-            with self._graphs.no_cuda_graph(), autotune_context:
-                for num_tokens, num_gen_requests in warmup_configs:
+            configs = [(tokens, requests, False) for tokens, requests in warmup_configs]
+            if synchronize_trtllm_cache and graph_runner is not None:
+                (capture_tokens,) = self._config.prefill_cuda_graph_num_tokens
+                configs.append((capture_tokens, 0, True))
+            with self._graphs.no_cuda_graph(), autotune_context, contextlib.ExitStack() as scopes:
+                if synchronize_trtllm_cache and enable_megamoe_autotune:
+                    from tensorrt_llm._torch.moe.custom_ops.cute_dsl_megamoe_custom_op import (
+                        MEGAMOE_TUNING_OP_PREFIX,
+                    )
+                    from tensorrt_llm._torch.moe.fused_moe.mega_moe.mega_moe_cute_dsl import (
+                        tune_megamoe_adaptive_buckets,
+                    )
+
+                    # A partial cache would make only the ranks with misses
+                    # run the collective-bearing routed expert profiling.
+                    AutoTuner.get().post_tune_merge_tactics(
+                        custom_op_prefix=MEGAMOE_TUNING_OP_PREFIX
+                    )
+                    scopes.enter_context(tune_megamoe_adaptive_buckets())
+                for num_tokens, batch_gen_requests, parent_moe_graph in configs:
                     warmup_request = self._dummy_requests.create_warmup_request(
-                        resource_manager, num_tokens, num_gen_requests
+                        resource_manager, num_tokens, batch_gen_requests
                     )
                     with self._dummy_requests.release_batch_context(
                         warmup_request, resource_manager
@@ -1201,39 +1693,47 @@ class DecoderWarmup:
                             batch,
                             num_tokens,
                             f"autotuner, num_tokens={num_tokens}, "
-                            f"num_gen_requests={num_gen_requests}",
+                            f"num_gen_requests={batch_gen_requests}",
                         ):
                             continue
                         with self._warmup_timer.phase(
                             f"autotuner shape num_tokens={num_tokens}, "
-                            f"num_gen_requests={num_gen_requests}",
+                            f"num_gen_requests={batch_gen_requests}",
                             record=False,
                             log_start=True,
                         ):
-                            with discard_nccl_window_tensor_outputs(
-                                (getattr(self, "_warmup_inputs", None), batch)
-                            ):
-                                self._forward_warmup(
-                                    batch,
-                                    resource_manager,
-                                    enable_spec_decode=self._config.is_spec_decode,
-                                    runtime_draft_len=get_static_draft_len(
-                                        self._config.spec_config
-                                    ),
-                                )
+                            forward = partial(
+                                self._forward_warmup,
+                                batch,
+                                resource_manager,
+                                enable_spec_decode=self._config.is_spec_decode,
+                                runtime_draft_len=get_static_draft_len(self._config.spec_config),
+                            )
+                            scope_inputs = (getattr(self, "_warmup_inputs", None), batch)
+                            if parent_moe_graph:
+                                assert graph_runner is not None
+                                with enable_parent_moe_graph():
+                                    graph_runner.warmup(forward, scope_inputs, steps=1)
+                                parent_moe_warmup_complete = True
+                            else:
+                                with discard_nccl_window_tensor_outputs(scope_inputs):
+                                    forward()
                             ran_forward = True
+                            if synchronize_trtllm_cache:
+                                # pp_recv in AutoTuner choose_one will never be called if there
+                                # is no tuning op during the forward pass.
+                                # So we need to make an extra call to consume the previous rank's
+                                # pp_send to guarantee that the previous rank's pp_send is released.
+                                AutoTuner.get().cache_pp_recv()
+                                # Send the cache to the next PP rank before waiting for this
+                                # forward's GPU work: that work ends with the activation send to
+                                # the next rank, which may run a tuning op (such as the all-reduce
+                                # of a tied embedding) before its activation receive, and that op
+                                # waits for this cache.
+                                AutoTuner.get().cache_pp_send()
+                                # Clean the pp flag to avoid deadlock with synchronous send/recv
+                                AutoTuner.get().clean_pp_flag()
                             torch.cuda.synchronize()
-
-                if ran_forward and synchronize_trtllm_cache:
-                    # pp_recv in AutoTuner choose_one will never be called if there is no tuning op
-                    # during the forward pass.
-                    # So we need to make an extra call to consume the previous rank's pp_send to
-                    # guarantee that the previous rank's pp_send is released.
-                    AutoTuner.get().cache_pp_recv()
-                    # Send the cache after the tuning process to the next PP rank
-                    AutoTuner.get().cache_pp_send()
-                    # Clean the pp flag to avoid deadlock with synchronous send/recv
-                    AutoTuner.get().clean_pp_flag()
             return ran_forward
 
         cache_path = os.environ.get("TLLM_AUTOTUNER_CACHE_PATH", None)
@@ -1286,6 +1786,13 @@ class DecoderWarmup:
                     "using the default native GEMM tactic."
                 )
 
+        if (
+            cache_path
+            and ran_flashinfer_forward
+            and any(method.tune_mxfp8_backends for method in flashinfer_mxfp8_methods)
+        ):
+            AutoTuner.get().profiling_cache.save_cache(cache_path, self.mapping.rank)
+
         logger.info(
             f"[Autotuner] Cache size after warmup is {len(AutoTuner.get().profiling_cache)}"
         )
@@ -1300,7 +1807,7 @@ class DecoderWarmup:
         # profiler, reducing memory available for activations during inference.
         clear_memory_buffers()
         torch.cuda.empty_cache()
-        if ran_native_forward:
+        if ran_native_forward and parent_moe_warmup_complete:
             self._completed_autotuner_warmup_num_tokens = curr_max_num_tokens
 
     def _run_mamba_hybrid_warmup(self, resource_manager: ResourceManager) -> None:
@@ -1308,7 +1815,7 @@ class DecoderWarmup:
 
         Mamba hybrid models (e.g. Nemotron 3 Super 120B, Nemotron-Nano-12B-v2)
         skip ``_general_warmup`` because ``can_run_general_warmup`` is False
-        when the KV cache manager is a ``MambaHybridCacheManager``. The default
+        when the KV cache manager keeps recurrent state. The default
         ``_run_autotuner_warmup`` then issues a single ``least_requests=True``
         prefill = 1 sequence with ``num_cached_tokens_per_seq = 0``, which only
         compiles the ``num_seqs == 1`` / ``HAS_INITSTATES=False`` variants of
@@ -1330,6 +1837,8 @@ class DecoderWarmup:
            ``_state_passing_fwd_kernel``, ``_chunk_scan_fwd_kernel``, and
            ``_chunk_state_varlen_kernel``.
 
+        The model's metadata class may request additional prefill shapes.
+
         Runs regardless of ``enable_autotuner``. Wraps in ``autotune()`` when
         the autotuner is enabled so op-level (M,N,K) caches also get primed
         for these shapes. Set ``TLLM_MAMBA_MULTISEQ_WARMUP=0`` to disable.
@@ -1339,7 +1848,7 @@ class DecoderWarmup:
         kv_cache_manager = resource_manager.get_resource_manager(
             ResourceManagerType.KV_CACHE_MANAGER
         )
-        if kv_cache_manager is None or not isinstance(kv_cache_manager, MambaHybridCacheManager):
+        if kv_cache_manager is None or not kv_cache_manager.keeps_recurrent_state:
             return
 
         token_num_upper_bound = min(
@@ -1382,7 +1891,7 @@ class DecoderWarmup:
         # variants, for free since alignment is independent of HAS_INITSTATES.
         # Resolved the same way the runtime does, so warmup can't prime the
         # alignment variant of a class the runtime never instantiates.
-        metadata_cls = resolve_mamba_metadata_cls(self.model)
+        metadata_cls = resolve_mamba_metadata_cls(self.model, kv_cache_manager)
         chunk_alignment = metadata_cls.prefill_chunk_alignment
 
         # (num_tokens, num_gen_requests, least_requests, force_initstates,
@@ -1391,6 +1900,20 @@ class DecoderWarmup:
             (capped_num_tokens, 0, False, False, False),
             (capped_num_tokens, 0, False, True, True),
         ]
+
+        # A model can share a cache manager without using the same prefill kernels.
+        extra_shapes = resolve_mamba_metadata_cls(self.model).extra_warmup_shapes(
+            capped_num_tokens, self._config.max_total_draft_tokens
+        )
+        if self._agreement.agree_flag(bool(extra_shapes)):
+            for candidate in extra_shapes:
+                if candidate.check_budget and not self._agreement.agree_flag(
+                    candidate.num_tokens <= capped_num_tokens
+                ):
+                    continue
+                mamba_warmup_shapes.append(
+                    (candidate.num_tokens, candidate.num_gen_requests, False, False, False)
+                )
 
         autotuner_enabled = self._config.enable_autotuner
         cache_path = os.environ.get("TLLM_AUTOTUNER_CACHE_PATH", None)
@@ -1543,14 +2066,18 @@ class DecoderWarmup:
             return
 
         from tensorrt_llm._torch.attention.backends.sparse.csa2.indexer import (
+            CSA2Indexer,
+            prewarm_prefill_topk,
             prewarm_sparse_candidate_kernels,
         )
+        from tensorrt_llm._torch.attention.backends.sparse.csa2.params import CSA2Mode, CSA2Params
 
         config = self.model.model_config.pretrained_config
+        layout = kv_cache_manager.layout
         with torch.inference_mode():
             try:
                 compiled = prewarm_sparse_candidate_kernels(
-                    kv_cache_manager.layout,
+                    layout,
                     config.index_n_heads,
                     config.index_head_dim,
                     torch.device("cuda"),
@@ -1558,6 +2085,32 @@ class DecoderWarmup:
             except RuntimeError as e:
                 logger.warning(f"CSA2 sparse indexer prewarm skipped. {type(e).__name__}: {e}")
                 compiled = False
+            # The backends build their indexers at their first forward: build the same Top-K
+            # configuration to compile every prefill engine a context pass can request.
+            options = next(
+                (
+                    module.backend.sparse_params
+                    for module in self.model.modules()
+                    if isinstance(
+                        getattr(getattr(module, "backend", None), "sparse_params", None),
+                        CSA2Params,
+                    )
+                ),
+                None,
+            )
+            try:
+                widths = prewarm_prefill_topk(
+                    CSA2Indexer(
+                        layout, index, config.index_n_heads, config.index_head_dim, options=options
+                    ).top_k
+                    for index in range(len(layout.compress_ratios))
+                    if layout.layer(index).mode in (CSA2Mode.FULL, CSA2Mode.REINDEX)
+                )
+            except (RuntimeError, torch.cuda.OutOfMemoryError) as e:
+                logger.warning(f"CSA2 prefill Top-K prewarm skipped. {type(e).__name__}: {e}")
+                widths = []
+            if widths:
+                logger.info(f"CSA2 prefill Top-K prewarm compiled widths {widths}")
         torch.cuda.synchronize()
         if self.mapping.tp_size > 1 and self.dist is not None:
             self.dist.tp_allgather(1)
@@ -1568,6 +2121,11 @@ class DecoderWarmup:
         self, kv_cache_manager: KVCacheManager | KVCacheManagerV2 | None
     ) -> None:
         """Compile the MSA indexer's KV-split proxy variants, which no warmup forward plans."""
+        sparse_classes = runtime_hooks_of(self.model).sparse_attention
+        if sparse_classes is not None and sparse_classes.indexer_prewarm is not None:
+            # The model's own sparse attention classes prewarm their own kernels.
+            sparse_classes.indexer_prewarm(self, kv_cache_manager)
+            return
         from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
             MiniMaxM3KVCacheManagerV2,
         )

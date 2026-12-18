@@ -67,6 +67,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      guided_decoding_rank_split:
+        annotation: bool
+        default: False
+        status: prototype
       num_postprocess_workers:
         annotation: int
         default: 0
@@ -116,7 +120,7 @@ methods:
         status: deprecated
       modeling_v2:
         annotation: Literal['off', 'auto', 'require']
-        default: 'off'
+        default: auto
         status: prototype
       cuda_graph_config:
         annotation: Union[tensorrt_llm.llmapi.llm_args.DecodeCudaGraphConfig, tensorrt_llm.llmapi.llm_args.EncodeCudaGraphConfig, NoneType]
@@ -190,6 +194,10 @@ methods:
         annotation: bool
         default: False
         status: beta
+      watermark_config:
+        annotation: Optional[WatermarkConfig]
+        default: null
+        status: prototype
       lm_head_output_dtype:
         annotation: Literal['auto', 'float32']
         default: auto
@@ -242,6 +250,10 @@ methods:
         annotation: bool
         default: False
         status: prototype
+      prompt_token_cache_config:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.PromptTokenCacheConfig]
+        default: null
+        status: prototype
       enable_iter_req_stats:
         annotation: bool
         default: False
@@ -266,6 +278,14 @@ methods:
         annotation: bool
         default: False
         status: beta
+      enable_client_io_during_gpu_wait:
+        annotation: bool
+        default: False
+        status: prototype
+      gen_prompt_tail_tokens:
+        annotation: Optional[int]
+        default: null
+        status: prototype
       perf_metrics_max_requests:
         annotation: int
         default: 0
@@ -297,6 +317,10 @@ methods:
       enable_autotuner:
         annotation: bool
         default: True
+        status: prototype
+      autotuner_nvmmh_config:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.AutoTunerNvMMHConfig]
+        default: null
         status: prototype
       use_fine_grained_sync:
         annotation: bool
@@ -334,6 +358,10 @@ methods:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.KvCacheConnectorConfig]
         default: null
         status: prototype
+      store_host_donor:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.StoreHostDonorConfig]
+        default: null
+        status: prototype
       enable_lm_head_tp_in_adp:
         annotation: bool
         default: False
@@ -368,6 +396,10 @@ methods:
         status: prototype
       sleep_config:
         annotation: Optional[tensorrt_llm.llmapi.llm_args.SleepConfig]
+        default: null
+        status: prototype
+      memory_monitor_config:
+        annotation: Optional[tensorrt_llm.llmapi.llm_args.MemoryMonitorConfig]
         default: null
         status: prototype
       reorder_policy_config:
@@ -524,7 +556,7 @@ methods:
       timeout:
         annotation: Optional[float]
         default: 2
-    return_annotation: tensorrt_llm.executor.result.IterationResult
+    return_annotation: tensorrt_llm.llmapi.engine_client.result.IterationResult
     status: beta
   get_stats:
     parameters:
@@ -538,11 +570,15 @@ methods:
       timeout:
         annotation: Optional[float]
         default: 2
-    return_annotation: tensorrt_llm.executor.result.IterationResult
+    return_annotation: tensorrt_llm.llmapi.engine_client.result.IterationResult
     status: beta
   get_data_transceiver_state:
     parameters: {}
     return_annotation: bytes
+    status: prototype
+  get_memory_report:
+    parameters: {}
+    return_annotation: list[dict]
     status: prototype
   get_memory_status:
     parameters: {}
@@ -579,6 +615,18 @@ methods:
         default: 0
       activities:
         annotation: Optional[List[str]]
+        default: null
+      with_stack:
+        annotation: bool
+        default: false
+      record_shapes:
+        annotation: bool
+        default: true
+      profile_memory:
+        annotation: bool
+        default: false
+      profile_prefix:
+        annotation: Optional[str]
         default: null
     return_annotation: None
     status: prototype

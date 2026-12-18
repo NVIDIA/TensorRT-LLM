@@ -31,65 +31,11 @@ LLM_ROOT = "llm"
 ARTIFACT_PATH = env.artifactPath ? env.artifactPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
 UPLOAD_PATH = env.uploadPath ? env.uploadPath : "sw-tensorrt-generic/llm-artifacts/${JOB_NAME}/${BUILD_NUMBER}"
 
-// Build artifacts (build_info.txt, packaged builds, waive_list/) are published to the
-// primary location and read from it first; LLM_ARTIFACTS_PRIMARY ("aws", the default, or "urm")
-// selects it. Reads fall back to the other location only when a file is absent.
-// localRepo is the local repository that the copy API works on, and credential is the identity
-// that publishes to the location.
-LLM_ARTIFACTS_LOCATIONS = [
-    aws: [root: "https://artifactory.nvidia.com/artifactory", repo: "sw-tensorrt-llm-generic-local",
-          localRepo: "sw-tensorrt-llm-generic-local", credential: "aws-artifactory-credentials"],
-    urm: [root: "https://urm.nvidia.com/artifactory", repo: "sw-tensorrt-generic",
-          localRepo: "sw-tensorrt-generic-local", credential: "urm-artifactory-creds"],
-]
-
-// The primary location a parent pipeline passed in globalVars, which this job uses instead of its
-// own controller's LLM_ARTIFACTS_PRIMARY. Empty when the job was started on its own.
-LLM_ARTIFACTS_PRIMARY_FROM_PARENT = ""
-
-def llmArtifactsPrimary()
-{
-    def primary = LLM_ARTIFACTS_PRIMARY_FROM_PARENT ?: env.LLM_ARTIFACTS_PRIMARY ?: "aws"
-    if (!(primary in ["aws", "urm"])) {
-        error("LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '${primary}'")
-    }
-    return primary
-}
-
-def llmArtifactsSecondary(String primary)
-{
-    return primary == "aws" ? "urm" : "aws"
-}
-
-def llmArtifactsLayoutPath(String legacyPath)
-{
-    def layoutPath = legacyPath.replaceFirst(/^sw-tensorrt-generic(-local)?\//, "")
-    if (!layoutPath.startsWith("llm-artifacts/")) {
-        error("Not an llm-artifacts path: ${legacyPath}")
-    }
-    return layoutPath
-}
-
-def llmArtifactsRepoPath(String location, String legacyPath)
-{
-    return "${LLM_ARTIFACTS_LOCATIONS[location].repo}/${llmArtifactsLayoutPath(legacyPath)}"
-}
-
-def llmArtifactsUrl(String location, String legacyPath)
-{
-    return "${LLM_ARTIFACTS_LOCATIONS[location].root}/${llmArtifactsRepoPath(location, legacyPath)}"
-}
-
-def llmArtifactsLocalRepoPath(String location, String legacyPath)
-{
-    return "${LLM_ARTIFACTS_LOCATIONS[location].localRepo}/${llmArtifactsLayoutPath(legacyPath)}"
-}
-
-// The host name of a location, as a netrc machine entry and curl name it.
-def llmArtifactsHost(String location)
-{
-    return LLM_ARTIFACTS_LOCATIONS[location].root.replaceFirst(/^[a-z]+:\/\//, "").replaceFirst(/[:\/].*$/, "")
-}
+// Build artifacts (build_info.txt, packaged builds, waive_list/) are published to and read from
+// artifactory.nvidia.com alone, the location that the shared library names "aws".
+// The shared library holds the locations' settings: localRepo is the local repository that the
+// copy API works on, and credential is the identity that publishes to the location.
+LLM_ARTIFACTS_LOCATIONS = trtllm_utils.llmArtifactsLocations()
 
 X86_64_TRIPLE = "x86_64-linux-gnu"
 AARCH64_TRIPLE = "aarch64-linux-gnu"
@@ -148,6 +94,21 @@ BOLT_PINNED_BRANCH = ""
 // stated rather than inferred; see applyLatestBolt. Empty means unrestricted,
 // which is the behaviour for a job run directly instead of from the pipeline.
 BOLT_CONSUME_TRIPLES = ""
+// Whether the wheel is packed without compression, hoisted from globalVars in
+// launchStages the same way BOLT_CONSUME_ENABLED is. Only the parent pipeline
+// turns it on, for builds whose wheel reaches the tests only inside the tarball.
+STORED_WHEEL_ENABLED = false
+
+// In the CUDA base image, /bin/sh is the image's sh-wrap: it execs dash when
+// _CUDA_COMPAT_STATUS is set, and otherwise bash with the start-up scripts in BASH_ENV
+// (/etc/bash.bashrc, which sources docker/common/sh_env_wrapper.sh). On build pods,
+// which have no GPU, those scripts leave the variable unset, so each of the thousands
+// of commands ninja runs through /bin/sh would repeat them. A build command that starts
+// with this runs in a shell that has been through the scripts once; its child shells
+// start as dash and inherit the environment they prepared. This can go once the
+// image's shell init exports the variable on hosts without a GPU as well.
+@Field
+def SKIP_CHILD_SHELL_INIT = "export _CUDA_COMPAT_STATUS='skipped on build pods'"
 
 // Literals for easier access.
 @Field
@@ -157,10 +118,16 @@ def WHEEL_EXTRA_ARGS = "extraArgs"
 def TARNAME = "tarName"
 
 @Field
-def WHEEL_ARCHS = "wheelArchs"
+def BUILD_JOBS_FOR_CONFIG = "buildJobsForConfig"
 
 @Field
-def BUILD_JOBS_FOR_CONFIG = "buildJobsForConfig"
+def CPP_TEST_BUNDLE = "cppTestBundle"
+
+@Field
+def X86_64_WHEEL_ARCHS = "80;86;89;90;100;103;107;120"
+
+@Field
+def AARCH64_WHEEL_ARCHS = "90;100;103;107;120;121"
 
 @Field
 def CONFIG_LINUX_X86_64_VANILLA = "linux_x86_64_Vanilla"
@@ -177,37 +144,74 @@ def CONFIG_LINUX_AARCH64 = "linux_aarch64"
 @Field
 def CONFIG_LINUX_AARCH64_LLVM = "linux_aarch64_LLVM"
 
+@Field
+def CONFIG_LINUX_X86_64_WHEEL_PY312 = "linux_x86_64_WheelPy312"
+
+@Field
+def CONFIG_LINUX_X86_64_WHEEL_PY314 = "linux_x86_64_WheelPy314"
+
+@Field
+def CONFIG_LINUX_AARCH64_WHEEL_PY312 = "linux_aarch64_WheelPy312"
+
 
 @Field
 def BUILD_CONFIGS = [
   // Vanilla TARNAME is used for packaging in runLLMPackage
   // cmake-vars cannot be empty, so passing (default) multi-device configuration.
   (CONFIG_LINUX_X86_64_VANILLA) : [
-    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=1 --extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars NIXL_ROOT=/opt/nvidia/nvda_nixl --extra-cmake-vars MOONCAKE_ROOT=/usr/local/Mooncake --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON --micro_benchmarks",
+    (CPP_TEST_BUNDLE): true,
+    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=1 --nixl_root /opt/nvidia/nvda_nixl --mooncake_root /usr/local/Mooncake --micro_benchmarks",
     (TARNAME) : "TensorRT-LLM.tar.gz",
-    (WHEEL_ARCHS): "80;86;89;90;100;103;107;120",
+    pythonTag: "cp312",
+    platformTag: "manylinux_2_39_x86_64",
+    wheelDirectory: "dlfw/",
+    typeCheck: true,
   ],
   (CONFIG_LINUX_X86_64_SINGLE_DEVICE) : [
-    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=0 --extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars ENABLE_UCX=0 --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON --micro_benchmarks",
+    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=0 --extra-cmake-vars ENABLE_UCX=0 --micro_benchmarks",
     (TARNAME) : "single-device-TensorRT-LLM.tar.gz",
-    (WHEEL_ARCHS): "80;86;89;90;100;103;107;120",
   ],
   (CONFIG_LINUX_X86_64_LLVM) : [
-    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=1 --extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON --micro_benchmarks -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CUDA_HOST_COMPILER=clang -DCMAKE_LINKER_TYPE=LLD",
+    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars ENABLE_MULTI_DEVICE=1 --micro_benchmarks -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CUDA_HOST_COMPILER=clang -DCMAKE_LINKER_TYPE=LLD",
     (TARNAME) : "llvm-TensorRT-LLM.tar.gz",
-    (WHEEL_ARCHS): "80;86;89;90;100;103;107;120",
   ],
   (CONFIG_LINUX_AARCH64): [
-    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars NIXL_ROOT=/opt/nvidia/nvda_nixl --extra-cmake-vars MOONCAKE_ROOT=/usr/local/Mooncake --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON",
+    (WHEEL_EXTRA_ARGS) : "--nixl_root /opt/nvidia/nvda_nixl --mooncake_root /usr/local/Mooncake",
     (TARNAME) : "TensorRT-LLM-GH200.tar.gz",
-    (WHEEL_ARCHS): "90;100;103;107;120;121",
     (BUILD_JOBS_FOR_CONFIG): "8", // TODO: Remove after fix the build OOM issue on SBSA
+    pythonTag: "cp312",
+    platformTag: "manylinux_2_39_aarch64",
+    wheelDirectory: "dlfw/",
   ],
   (CONFIG_LINUX_AARCH64_LLVM) : [
-    (WHEEL_EXTRA_ARGS) : "--extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CUDA_HOST_COMPILER=clang -DCMAKE_LINKER_TYPE=LLD",
+    (WHEEL_EXTRA_ARGS) : "-DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_CUDA_HOST_COMPILER=clang -DCMAKE_LINKER_TYPE=LLD",
     (TARNAME) : "llvm-TensorRT-LLM-GH200.tar.gz",
-    (WHEEL_ARCHS): "90;100;103;107;120;121",
     (BUILD_JOBS_FOR_CONFIG): "8", // TODO: Remove after fix the build OOM issue on SBSA
+  ],
+  (CONFIG_LINUX_X86_64_WHEEL_PY312): [
+    (WHEEL_EXTRA_ARGS): "--nixl_root /opt/nvidia/nvda_nixl",
+    pythonTag: "cp312",
+    platformTag: "manylinux_2_28_x86_64",
+    reinstallDependencies: true,
+    wheelDirectory: "",
+    imageKey: "LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE",
+    imageParameter: "wheelDockerImagePy312",
+  ],
+  (CONFIG_LINUX_X86_64_WHEEL_PY314): [
+    (WHEEL_EXTRA_ARGS): "--nixl_root /opt/nvidia/nvda_nixl",
+    pythonTag: "cp314",
+    platformTag: "manylinux_2_28_x86_64",
+    reinstallDependencies: true,
+    wheelDirectory: "",
+    imageKey: "LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE",
+  ],
+  (CONFIG_LINUX_AARCH64_WHEEL_PY312): [
+    (WHEEL_EXTRA_ARGS): "--nixl_root /opt/nvidia/nvda_nixl",
+    pythonTag: "cp312",
+    platformTag: "manylinux_2_39_aarch64",
+    wheelDirectory: "",
+    imageKey: "LLM_SBSA_WHEEL_DOCKER_IMAGE",
+    imageParameter: "wheelDockerImage",
   ],
 ]
 
@@ -230,7 +234,7 @@ def BOLT_PROFILE_BRANCH = "bolt_profile_branch"
 @Field
 def BOLT_CONSUME_TRIPLES_KEY = "bolt_consume_triples"
 @Field
-def LLM_ARTIFACTS_PRIMARY_KEY = "llm_artifacts_primary"
+def STORED_WHEEL_BUILD = "stored_wheel_build"
 def globalVars = [
     (GITHUB_PR_API_URL): null,
     (CACHED_CHANGED_FILE_LIST): null,
@@ -248,9 +252,11 @@ def globalVars = [
     (BOLT_PUBLISH_VARIANT_KEY): false,
     (BOLT_PROFILE_BRANCH): "",
     (BOLT_CONSUME_TRIPLES_KEY): "",
-    // Pre-declared so updateMapWithJson() populates it from the parent (see
-    // LLM_ARTIFACTS_PRIMARY_FROM_PARENT).
-    (LLM_ARTIFACTS_PRIMARY_KEY): "",
+    // Pre-declared so updateMapWithJson() populates it from the parent.
+    (STORED_WHEEL_BUILD): false,
+    LLM_ROCKYLINUX8_PY312_DOCKER_IMAGE: null,
+    LLM_ROCKYLINUX8_PY314_DOCKER_IMAGE: null,
+    LLM_SBSA_WHEEL_DOCKER_IMAGE: null,
 ]
 
 // TODO: Move common variables to an unified location
@@ -270,10 +276,12 @@ BUILD_RETRY_MIN_JOBS = 2
 TESTER_CORES = "12"
 TESTER_MEMORY = "96Gi"
 
-CCACHE_DIR="/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache"
+CCACHE_DIR = params.targetArch == AARCH64_TRIPLE ?
+    "/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache_aarch64" :
+    "/mnt/sw-tensorrt-pvc/scratch.trt_ccache/llm_ccache"
 
 
-def createKubernetesPodConfig(image, type, arch = "amd64")
+def createKubernetesPodConfig(image, type, arch = "amd64", stageName = null)
 {
     def targetCould = "kubernetes-cpu"
     def selectors = """
@@ -283,8 +291,10 @@ def createKubernetesPodConfig(image, type, arch = "amd64")
     def containerConfig = ""
     def nodeLabelPrefix = ""
 
-    def archSuffix = arch == "arm64" ? "arm" : "amd"
-    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/custom_jnlp_images_${archSuffix}_linux:jdk17"
+    def jnlpImageName = arch == "arm64" ?
+        "custom_jnlp_images_arm_linux:jdk17" :
+        "custom_jnlp_images_amd_linux:jdk17-java4shell-fix"
+    def jnlpImage = "artifactory.pdx.nvidia.com/sw-ipp-blossom-sre-docker-local/lambda/${jnlpImageName}"
 
     switch(type)
     {
@@ -335,15 +345,6 @@ def createKubernetesPodConfig(image, type, arch = "amd64")
                   persistentVolumeClaim:
                     claimName: sw-tensorrt-pvc
     """
-    if (arch == "arm64") {
-        // PVC mount isn't supported on aarch64 platform. Use NFS as a WAR.
-        pvcVolume = """
-                - name: sw-tensorrt-pvc
-                  nfs:
-                    server: 10.117.145.13
-                    path: /vol/scratch1/scratch.svc_tensorrt_blossom
-        """
-    }
     def podConfig = [
         cloud: targetCould,
         namespace: "sw-tensorrt",
@@ -393,7 +394,7 @@ def createKubernetesPodConfig(image, type, arch = "amd64")
         """.stripIndent(),
     ]
 
-    return podConfig
+    return ciNodePolicy.apply(podConfig, [pipeline: "Build", stage: stageName])
 }
 
 def echoNodeAndGpuInfo(pipeline, stageName)
@@ -403,26 +404,9 @@ def echoNodeAndGpuInfo(pipeline, stageName)
     pipeline.echo "HOST_NODE_NAME = ${hostNodeName} ; GPU_UUIDS = ${gpuUuids} ; STAGE_NAME = ${stageName}"
 }
 
-// Adds the publishing credential of a location to the netrc file at netrcPath, which only its
-// owner can read. The shell expands the secret, so it never appears in a Groovy string or a
-// command line.
-def writeArtifactoryNetrc(String netrcPath, String location)
-{
-    withCredentials([usernamePassword(credentialsId: LLM_ARTIFACTS_LOCATIONS[location].credential,
-            usernameVariable: 'ARTIFACTORY_USER', passwordVariable: 'ARTIFACTORY_PASSWORD')]) {
-        withEnv(["ARTIFACTORY_NETRC=${netrcPath}", "ARTIFACTORY_HOST=${llmArtifactsHost(location)}"]) {
-            sh(label: "Write Artifactory netrc", script: '''
-                set +x
-                umask 077
-                printf 'machine %s login %s password %s\\n' "$ARTIFACTORY_HOST" "$ARTIFACTORY_USER" "$ARTIFACTORY_PASSWORD" >> "$ARTIFACTORY_NETRC"
-            ''')
-        }
-    }
-}
-
 // Sends a HEAD or POST request and returns its HTTP status, or "000" when no response arrived.
-// curl takes the credentials for the request's host from netrcPath when one is given, and sends
-// none otherwise. HEAD asks Artifactory to answer itself rather than redirect to a CDN.
+// curl takes the credentials for the request's host from netrcPath. HEAD asks Artifactory to
+// answer itself rather than redirect to a CDN.
 def artifactoryRequestStatus(String method, String url, String netrcPath)
 {
     def status = ""
@@ -433,10 +417,7 @@ def artifactoryRequestStatus(String method, String url, String netrcPath)
     ]) {
         status = sh(label: "Artifactory ${method}", returnStdout: true, script: '''
             set +x
-            set -- -sS -o /dev/null -w '%{http_code}' --max-time 300
-            if [ -n "$ARTIFACTORY_REQUEST_NETRC" ]; then
-                set -- "$@" --netrc-file "$ARTIFACTORY_REQUEST_NETRC"
-            fi
+            set -- -sS -o /dev/null -w '%{http_code}' --max-time 300 --netrc-file "$ARTIFACTORY_REQUEST_NETRC"
             if [ "$ARTIFACTORY_REQUEST_METHOD" = HEAD ]; then
                 set -- "$@" --head -H 'X-JFrog-Download-Redirect-To: None'
             else
@@ -449,15 +430,12 @@ def artifactoryRequestStatus(String method, String url, String netrcPath)
 }
 
 // Describes a failed Artifactory request. status is the HTTP status, or "000" when no response
-// arrived. A 401 or 403 names the credential that was sent, if any, and the permission that the
-// request needs ("read" or "deploy").
-def artifactoryFailureMessage(String location, String path, String status, boolean sentCredentials, String permission)
+// arrived. A 401 or 403 names the credential that was sent and the permission that the request
+// needs ("read" or "deploy").
+def artifactoryFailureMessage(String location, String path, String status, String permission)
 {
-    def host = llmArtifactsHost(location)
+    def host = trtllm_utils.llmArtifactsHost(location)
     if (status in ["401", "403"]) {
-        if (!sentCredentials) {
-            return "${host} rejected the anonymous request for ${path} (HTTP ${status})."
-        }
         def credential = LLM_ARTIFACTS_LOCATIONS[location].credential
         def localRepo = LLM_ARTIFACTS_LOCATIONS[location].localRepo
         return "${host} rejected the credentials for ${path} (HTTP ${status}): the Artifactory " +
@@ -469,14 +447,13 @@ def artifactoryFailureMessage(String location, String path, String status, boole
     return "${host} answered HTTP status ${status} for ${path}."
 }
 
-// Whether a file of an earlier build is on a location: true on HTTP 200, false on 404. Any other
-// answer raises an error. aws is read with the publishing credential in netrcPath, and urm
-// anonymously, as every other reader of urm does.
-def cachedArtifactExists(String location, String legacyPath, String netrcPath)
+// Whether a file of an earlier build is on artifactory.nvidia.com: true on HTTP 200, false on
+// 404. Any other answer raises an error. The request carries the publishing credential in
+// netrcPath.
+def cachedArtifactExists(String legacyPath, String netrcPath)
 {
-    def sendCredentials = (location == "aws")
-    def url = llmArtifactsUrl(location, legacyPath)
-    def status = artifactoryRequestStatus("HEAD", url, sendCredentials ? netrcPath : "")
+    def url = trtllm_utils.llmArtifactsUrl("aws", legacyPath).replace("+", "%2B")
+    def status = artifactoryRequestStatus("HEAD", url, netrcPath)
     echo "Cached artifact ${url}: HTTP status ${status}"
     if (status == "200") {
         return true
@@ -484,76 +461,101 @@ def cachedArtifactExists(String location, String legacyPath, String netrcPath)
     if (status == "404") {
         return false
     }
-    error(artifactoryFailureMessage(location, llmArtifactsRepoPath(location, legacyPath), status, sendCredentials, "read"))
+    error(artifactoryFailureMessage("aws", trtllm_utils.llmArtifactsRepoPath("aws", legacyPath), status, "read"))
 }
 
-// Copies an earlier build's packaged builds into this run's directory on the primary location,
-// with the copy API of that instance. When the primary lacks them and the secondary holds them,
-// the run rebuilds instead, because a copy cannot cross instances.
+// Whether a cached wheel on artifactory.nvidia.com carries the BOLT metadata required by this run.
+// Returns false on HTTP 404 (no properties on the artifact) or mismatched bolt.applied / bolt.ref.
+def cachedWheelHasRequiredBolt(String sourcePath, String netrcPath)
+{
+    def url = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/storage/${sourcePath.replace('+', '%2B')}?properties"
+    def propsFile = "${pwd(tmp: true)}/cached-wheel-props-${UUID.randomUUID().toString()}.json"
+    try {
+        def status = ""
+        withEnv([
+            "ARTIFACTORY_REQUEST_URL=${url}",
+            "ARTIFACTORY_REQUEST_NETRC=${netrcPath}",
+            "ARTIFACTORY_PROPS_OUT=${propsFile}",
+        ]) {
+            status = sh(label: "Artifactory GET properties", returnStdout: true, script: '''
+                set +x
+                curl -sS -o "$ARTIFACTORY_PROPS_OUT" -w '%{http_code}' --max-time 300 \
+                    --netrc-file "$ARTIFACTORY_REQUEST_NETRC" "$ARTIFACTORY_REQUEST_URL" || true
+            ''').trim()
+        }
+        echo "Cached artifact properties ${url}: HTTP status ${status}"
+        if (status == "404") {
+            return false
+        }
+        if (status != "200") {
+            error(artifactoryFailureMessage("aws", sourcePath, status, "read"))
+        }
+        def props = readJSON(file: propsFile, returnPojo: true).properties
+        return (props?.get('bolt.applied')?.contains('true') ?: false) &&
+            (!BOLT_PINNED_REF || (props?.get('bolt.ref')?.contains(BOLT_PINNED_REF) ?: false))
+    } finally {
+        sh(label: "Remove Artifactory properties file", script: "rm -f '${propsFile}'")
+    }
+}
+
+// Copies an earlier build's packaged builds into this run's directory on artifactory.nvidia.com,
+// with the copy API of that instance. When one of them is absent there, the run rebuilds.
 def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
 {
     def reused = false
     stage(stageName) {
-        def primary = llmArtifactsPrimary()
-        def secondary = llmArtifactsSecondary(primary)
         def sourceRoot = reuseArtifactPath
-        def sourceOnSecondary = false
         def netrcPath = ""
         try {
             catchError(
                 buildResult: 'SUCCESS',
                 stageResult: 'UNSTABLE',
                 catchInterruptions: false) {
-                sourceRoot = llmArtifactsLocalRepoPath(primary, reuseArtifactPath)
-                def targetRoot = llmArtifactsLocalRepoPath(primary, UPLOAD_PATH)
-                // The primary's credential copies.
+                sourceRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", reuseArtifactPath)
+                def targetRoot = trtllm_utils.llmArtifactsLocalRepoPath("aws", UPLOAD_PATH)
+                // The publishing credential copies.
                 netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID().toString()}"
-                writeArtifactoryNetrc(netrcPath, primary)
-                def missing = []
-                for (artifact in artifacts) {
-                    def legacyPath = "${reuseArtifactPath}/${artifact.key}"
-                    if (!cachedArtifactExists(primary, legacyPath, netrcPath)) {
-                        missing.add(legacyPath)
+                trtllm_utils.writeArtifactoryNetrc(netrcPath)
+                def absent = []
+                def artifactKeys = artifacts.keySet().toList()
+                for (artifactKey in artifactKeys) {
+                    def legacyPath = "${reuseArtifactPath}/${artifactKey}"
+                    if (!cachedArtifactExists(legacyPath, netrcPath)) {
+                        absent.add(legacyPath)
+                        continue
                     }
-                }
-                if (missing) {
-                    // Reading aws as the secondary needs its credential too.
-                    if (secondary == "aws") {
-                        writeArtifactoryNetrc(netrcPath, "aws")
-                    }
-                    def absent = []
-                    for (legacyPath in missing) {
-                        if (!cachedArtifactExists(secondary, legacyPath, netrcPath)) {
-                            absent.add(legacyPath)
+                    def spec = artifacts[artifactKey]
+                    if (spec instanceof Map && spec.requireBolt) {
+                        def sourcePath = "${sourceRoot}/${artifactKey}"
+                        if (!cachedWheelHasRequiredBolt(sourcePath, netrcPath)) {
+                            absent.add("${legacyPath} (missing required BOLT metadata)")
                         }
                     }
-                    if (absent) {
-                        error("Cached artifacts are on neither ${primary} nor ${secondary}: ${absent.join(', ')}")
-                    }
-                    sourceOnSecondary = true
-                } else {
-                    def copyApi = "${LLM_ARTIFACTS_LOCATIONS[primary].root}/api/copy"
-                    for (artifact in artifacts) {
-                        def sourcePath = "${sourceRoot}/${artifact.key}"
-                        def targetPath = "${targetRoot}/${artifact.key}"
-                        echo "Copying cached artifact ${sourcePath} to ${targetPath}"
-                        def status = artifactoryRequestStatus(
-                            "POST", "${copyApi}/${sourcePath}?to=/${targetPath}", netrcPath)
-                        if (!(status ==~ /2\d\d/)) {
-                            error(artifactoryFailureMessage(primary, targetPath, status, true, "deploy"))
-                        }
-                    }
-                    reused = true
                 }
+                if (absent) {
+                    error("Cached artifacts are not reusable on aws: ${absent.join(', ')}")
+                }
+                def copyApi = "${LLM_ARTIFACTS_LOCATIONS.aws.root}/api/copy"
+                for (artifactKey in artifactKeys) {
+                    def sourcePath = "${sourceRoot}/${artifactKey}"
+                    def targetPath = "${targetRoot}/${artifactKey}"
+                    echo "Copying cached artifact ${sourcePath} to ${targetPath}"
+                    def status = artifactoryRequestStatus(
+                        "POST",
+                        "${copyApi}/${sourcePath.replace('+', '%2B')}?to=/${targetPath.replace('+', '%2B')}",
+                        netrcPath)
+                    if (!(status ==~ /2\d\d/)) {
+                        error(artifactoryFailureMessage("aws", targetPath, status, "deploy"))
+                    }
+                }
+                reused = true
             }
         } finally {
             if (netrcPath) {
                 sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
             }
         }
-        if (sourceOnSecondary) {
-            echo "reuse source is on ${secondary}; rebuilding"
-        } else if (!reused) {
+        if (!reused) {
             echo "Failed to copy cached artifacts from ${sourceRoot}; need rebuild."
         }
     }
@@ -564,18 +566,19 @@ def copyCachedArtifacts(stageName, reuseArtifactPath, artifacts)
 // [path: <local path>, props: <"k=v;k=v" or null>] when the object needs
 // Artifactory properties attached. Properties are set in the same request as the
 // upload, so metadata and bytes cannot disagree.
-def uploadArtifacts(artifacts, prefix = UPLOAD_PATH, retryTimes = 2, serverId = 'Artifactory')
+def uploadArtifacts(artifacts, prefix, retryTimes, serverId)
 {
     for (it in artifacts) {
         def uploadpath = it.key
         def filepath = it.value instanceof Map ? it.value.path : it.value
         def props = it.value instanceof Map ? it.value.props : null
         def propsField = props ? ",\n                        \"props\": \"${props}\"" : ""
+        def flatField = it.value instanceof Map && it.value.flat ? ",\n                        \"flat\": \"true\"" : ""
         def spec = """{
                     "files": [
                         {
                         "pattern": "${filepath}",
-                        "target": "${prefix}/${uploadpath}"${propsField}
+                        "target": "${prefix}/${uploadpath}"${propsField}${flatField}
                         }
                     ]
                 }"""
@@ -589,18 +592,12 @@ def uploadArtifacts(artifacts, prefix = UPLOAD_PATH, retryTimes = 2, serverId = 
     }
 }
 
-// Publishes the packaged builds to the primary location: UPLOAD_PATH through server
-// 'Artifactory' on urm, or the same layout path in sw-tensorrt-llm-generic-local through
-// 'ArtifactoryAws' on aws. Both servers must be defined first.
-def uploadToPrimary(artifacts)
+// Publishes the packaged builds to artifactory.nvidia.com: the layout path of UPLOAD_PATH in
+// sw-tensorrt-llm-generic-local, through server 'ArtifactoryAws', which must be defined first.
+def uploadPackagedBuilds(artifacts)
 {
-    def primary = llmArtifactsPrimary()
-    if (primary == "urm") {
-        uploadArtifacts(artifacts)
-        return
-    }
     try {
-        uploadArtifacts(artifacts, llmArtifactsRepoPath("aws", UPLOAD_PATH), 2, 'ArtifactoryAws')
+        uploadArtifacts(artifacts, trtllm_utils.llmArtifactsRepoPath("aws", UPLOAD_PATH), 2, 'ArtifactoryAws')
     } catch (InterruptedException e) {
         throw e
     } catch (Exception e) {
@@ -612,18 +609,18 @@ def uploadToPrimary(artifacts)
 
 def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, runner)
 {
-    if (reuseArtifactPath) {
+    if (reuseArtifactPath && artifacts) {
         stage(key) {
             if (!copyCachedArtifacts("[${key}] Reuse", reuseArtifactPath, artifacts)) {
                 reuseArtifactPath = null
             }
         }
-    }
-    if (reuseArtifactPath) {
-        return
+        if (reuseArtifactPath) {
+            return
+        }
     }
 
-    trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(image, "build", k8s_cpu), "trt-llm", {
+    trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(image, "build", k8s_cpu, key), "trt-llm", {
         stage(key) {
             stage("[${key}] Run") {
                 echoNodeAndGpuInfo(pipeline, key)
@@ -631,45 +628,56 @@ def buildOrCache(pipeline, key, reuseArtifactPath, artifacts, image, k8s_cpu, ru
             }
             stage("Upload") {
                 rtServer (
-                    id: 'Artifactory',
-                    url: 'https://urm.nvidia.com/artifactory',
-                    credentialsId: 'urm-artifactory-creds',
+                    id: 'ArtifactoryAws',
+                    url: 'https://artifactory.nvidia.com/artifactory',
+                    credentialsId: 'aws-artifactory-credentials',
                     // If Jenkins is configured to use an http proxy, you can bypass the proxy when using this Artifactory server:
                     bypassProxy: true,
                     // Configure the connection timeout (in seconds).
                     // The default value (if not configured) is 300 seconds:
                     timeout: 300
                 )
-                rtServer (
-                    id: 'ArtifactoryAws',
-                    url: 'https://artifactory.nvidia.com/artifactory',
-                    credentialsId: 'aws-artifactory-credentials',
-                    bypassProxy: true,
-                    timeout: 300
-                )
-                uploadToPrimary(artifacts)
+                uploadPackagedBuilds(artifacts)
             }
         }
     })
 }
 
-def prepareLLMBuild(pipeline, config, versionOverride)
+def requiresBoltedWheelForArch(cpuArch)
+{
+    def triples = BOLT_CONSUME_TRIPLES.split(",").collect { it.trim() }.findAll { it }
+    return BOLT_CONSUME_ENABLED && (cpuArch in triples || (!triples && (BOLT_PINNED_REF || cpuArch != X86_64_TRIPLE)))
+}
+
+def prepareLLMBuild(pipeline, config, versionOverride, wheelVersion = null)
 {
     def buildFlags = BUILD_CONFIGS[config]
     def tarName = buildFlags[TARNAME]
-
-    def is_linux_x86_64 = config.contains("linux_x86_64")
-    // Type checking is a platform-independent static analysis, so run it once,
-    // on the x86_64 vanilla build only, rather than in every build config.
-    def typeCheck = (config == CONFIG_LINUX_X86_64_VANILLA)
-    def artifacts = ["${tarName}": tarName]
+    def cpuArch = config.contains("linux_x86_64") ? X86_64_TRIPLE : AARCH64_TRIPLE
+    def requiresBoltedArtifact = requiresBoltedWheelForArch(cpuArch)
+    def artifacts = [:]
+    if (tarName) {
+        artifacts[tarName] = tarName
+        if (!BOLT_PUBLISH_VARIANT && requiresBoltedArtifact) {
+            artifacts["unbolted-${tarName}"] = "unbolted-${tarName}"
+        }
+        if (buildFlags[CPP_TEST_BUNDLE]) {
+            artifacts["cpp-tests-${tarName}"] = "cpp-tests-${tarName}"
+        }
+    }
+    if (buildFlags.containsKey("wheelDirectory") && wheelVersion) {
+        def wheelName = "tensorrt_llm-${wheelVersion}-${buildFlags.pythonTag}-${buildFlags.pythonTag}-${buildFlags.platformTag}.whl"
+        artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = requiresBoltedArtifact ? [requireBolt: true] : null
+    }
     def runner = {
-        runLLMBuild(
-            pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck, artifacts)
+        artifacts.clear()
+        def wheelEnv = !tarName ? ["CMAKE_POLICY_VERSION_MINIMUM=3.5"] : []
+        withEnv(wheelEnv) {
+            runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
+        }
     }
 
     return [artifacts, runner]
-
 }
 
 // Returns the id of the BUILD_RETRY_QUERY_IDS signature the failed build attempt
@@ -683,19 +691,47 @@ def matchRetryableBuildFailure(pipeline, Throwable e)
     return classified instanceof InfraFailure ? evidence?.matchedQueryId : null
 }
 
-def runLLMBuild(
-    pipeline, buildFlags, tarName, is_linux_x86_64, versionOverride, typeCheck=false, artifacts=null)
+// Checks LLM_REPO out at env.gitlabCommit into LLM_ROOT, LFS content included. The
+// LFS objects are about ten thousand small files, mostly cubin archives, so the
+// pull is bound by per-request latency rather than bandwidth and gains from more
+// transfers in flight than git-lfs's default 8. GitSCM runs git-lfs in the jnlp
+// container, so the setting goes there.
+def checkoutSourceWithLfs()
 {
+    container("jnlp") {
+        sh "git config --global lfs.concurrenttransfers 32"
+    }
+    trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+}
+
+def runLLMBuild(pipeline, buildFlags, cpuArch, versionOverride, artifacts)
+{
+    def tarName = buildFlags[TARNAME]
+    def is_linux_x86_64 = cpuArch == X86_64_TRIPLE
+    def publishWheel = buildFlags.containsKey("wheelDirectory")
+    // Published-wheel jobs use the build image's BASH_ENV for toolchain paths.
+    def shellHeader = publishWheel ? "#!/bin/bash\n" : ""
     // Step 1: cloning tekit source code
     sh "pwd && ls -alh"
     sh "env | sort"
     sh "ccache -sv"
     sh "rm -rf **/*.xml *.tar.gz"
 
-    trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+    checkoutSourceWithLfs()
+    // Set the version before copying the source, so the packaged source gets every version record.
+    if (versionOverride) {
+        withEnv(["TRTLLM_VERSION_OVERRIDE=${versionOverride}"]) {
+            sh "${shellHeader}cd ${LLM_ROOT} && python3 scripts/bump_version.py \"\${TRTLLM_VERSION_OVERRIDE}\""
+        }
+    }
 
-    sh "mkdir TensorRT-LLM"
-    sh "cp -r ${LLM_ROOT}/ TensorRT-LLM/src/"
+    if (tarName) {
+        sh "mkdir TensorRT-LLM"
+        sh "cp -r ${LLM_ROOT}/ TensorRT-LLM/src/"
+        // The LFS object store repeats content the working tree already holds, and
+        // nothing that unpacks the tarball runs git-lfs, so leave it out.
+        sh "rm -rf TensorRT-LLM/src/.git/lfs"
+    }
 
     // Step 2: building wheels in container
     // Random sleep to avoid resource contention
@@ -711,27 +747,32 @@ def runLLMBuild(
     sh "whoami || true"
     echo "Building TensorRT-LLM Python package ..."
     sh "git config --global --add safe.directory \"*\""
-    def pipArgs = "--no-cache-dir"
-    if (is_linux_x86_64) {
-        pipArgs = ""
+    def pipArgs = is_linux_x86_64 ? "" : "--no-cache-dir"
+    if (buildFlags.reinstallDependencies) {
+        sh "${shellHeader}pip3 uninstall -y torch"
+        sh "${shellHeader}yum remove -y libcudnn*"
     }
 
     // install python package
-    trtllm_utils.llmExecStepWithRetry(pipeline, script: "cd ${LLM_ROOT} && pip3 install -r requirements-dev.txt ${pipArgs}")
+    trtllm_utils.llmExecStepWithRetry(pipeline, script: "${shellHeader}cd ${LLM_ROOT} && pip3 install -r requirements-dev.txt ${pipArgs}")
 
     int buildJobs = (buildFlags[BUILD_JOBS_FOR_CONFIG] ?: BUILD_JOBS) as int
+    def cppTestArgs = buildFlags[CPP_TEST_BUNDLE] ? "--extra-cmake-vars TRTLLM_BUILD_CPP_TEST_BUNDLE=ON --extra-make-targets google-tests" : ""
+    def wheelArchs = is_linux_x86_64 ? X86_64_WHEEL_ARCHS : AARCH64_WHEEL_ARCHS
+    def platformArgs = publishWheel ? " --plat-name ${buildFlags.platformTag}" : ""
 
-    withEnv([
-        "TRTLLM_BUILD_SOURCE_COMMIT=${env.gitlabCommit}",
-        "TRTLLM_VERSION_OVERRIDE=${versionOverride}",
-    ]) {
+    def wheelBuildEnv = ["TRTLLM_BUILD_SOURCE_COMMIT=${env.gitlabCommit}"]
+    if (STORED_WHEEL_ENABLED && !publishWheel) {
+        wheelBuildEnv += "EXTRA_WHEEL_BUILD_ARGS=--config-setting=--build-option=--compression=stored"
+    }
+    withEnv(wheelBuildEnv) {
         int buildRetries = 0
         while (true) {
             try {
                 // cmake will download third-party sources, so we add retry.
                 trtllm_utils.llmExecStepWithRetry(
                     pipeline,
-                    script: "cd ${LLM_ROOT} && python3 scripts/build_wheel.py --version-override \"\${TRTLLM_VERSION_OVERRIDE}\" --clean --use_ccache -G Ninja -j ${buildJobs} -a '${buildFlags[WHEEL_ARCHS]}' ${buildFlags[WHEEL_EXTRA_ARGS]}"
+                    script: "${shellHeader}${SKIP_CHILD_SHELL_INIT} && cd ${LLM_ROOT} && python3 scripts/build_wheel.py --clean --use_ccache -G Ninja -j ${buildJobs} -a '${wheelArchs}' --extra-cmake-vars WARNING_IS_ERROR=ON --extra-cmake-vars ENABLE_BOLT_COMPATIBLE=ON ${buildFlags[WHEEL_EXTRA_ARGS]}${platformArgs} ${cppTestArgs}"
                 )
                 break
             } catch (InterruptedException e) {
@@ -752,53 +793,58 @@ def runLLMBuild(
         }
     }
 
-    // Type-check with the compiled bindings that build_wheel.py just produced in
-    // place. Runs mypy directly (not via pre-commit) so this step does not clone
-    // anything from github: the pre-commit orchestrator clones every remote hook
-    // repo up front, which flakes on nodes without github access. mypy and its
-    // config come from requirements-dev.txt (installed above) via the internal
-    // PyPI mirror. MYPY_REQUIRE_BINDINGS=1 makes run_mypy.sh hard-fail if the
-    // bindings can't be imported, rather than silently degrading to the
-    // lightweight (no-bindings) check.
-    //
-    // The step still talks to the network: [tool.mypy] sets install_types, so
-    // mypy pip-installs the missing stub packages from the internal PyPI mirror
-    // before checking.
-    if (typeCheck) {
-        echo "-- Running mypy type check with compiled bindings..."
-        withEnv(["MYPY_REQUIRE_BINDINGS=1"]) {
-            trtllm_utils.llmExecStepWithRetry(
-                pipeline,
-                script: "cd ${LLM_ROOT} && bash scripts/run_mypy.sh",
-                shortCommondRunTimeMax: 240  // always retry on failure if the cmd runs less than 240s
-            )
-        }
+    // Check configured product and test sources, applying exclusions and shared diagnostics.
+    // The advisory check does not fail the build.
+    // Running directly avoids pre-commit hook downloads.
+    if (buildFlags.typeCheck) {
+        echo "-- Running advisory Pyrefly full-project type check with exclusions..."
+        trtllm_utils.llmExecStepWithRetry(
+            pipeline,
+            script: "cd ${LLM_ROOT} && bash scripts/run_pyrefly.sh --full-project",
+            shortCommondRunTimeMax: 240  // always retry on failure if the cmd runs less than 240s
+        )
     }
 
-    sh "cp ${LLM_ROOT}/tensorrt_llm/version.py TensorRT-LLM/src/tensorrt_llm/version.py"
-    // Step 3: packaging wheels into tarfile
-    sh "cp ${LLM_ROOT}/build/tensorrt_llm-*.whl TensorRT-LLM/"
+    def wheelName = null
+    def wheelPath = null
+    if (publishWheel) {
+        def wheelNames = findFiles(glob: "${LLM_ROOT}/build/tensorrt_llm-*.whl").collect { it.name }
+        if (wheelNames.size() != 1) {
+            error("Expected one built wheel in ${LLM_ROOT}/build, found ${wheelNames}.")
+        }
+        wheelName = wheelNames[0]
+        wheelPath = "${LLM_ROOT}/build/${wheelName}"
+    }
 
-    // Step 4: packaging attribution files into tarfile when they exist
-    sh "mkdir -p TensorRT-LLM/attribution"
-    sh "cp ${LLM_ROOT}/cpp/build/attribution/missing_files.json TensorRT-LLM/attribution/ || true"
-    sh "cp ${LLM_ROOT}/cpp/build/attribution/import_payload.json TensorRT-LLM/attribution/ || true"
-    sh "cp ${LLM_ROOT}/cpp/build/attribution/file_mappings.json TensorRT-LLM/attribution/ || true"
+    if (tarName) {
+        // Step 3: packaging wheels into tarfile
+        sh "cp ${LLM_ROOT}/build/tensorrt_llm-*.whl TensorRT-LLM/"
 
-    sh "mkdir -p TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-    sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda_ptx TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-    sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cutlass TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-    sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/trtllm TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-    sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-    sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParams.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
-    sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParamsDecl.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        if (buildFlags[CPP_TEST_BUNDLE]) {
+            def cppTestTarName = "cpp-tests-${tarName}"
+            sh "cmake --install ${LLM_ROOT}/cpp/build --component cpp_test_bundle --prefix '${pwd()}/cpp-test-bundle/cpp/build'"
+            sh "tar --use-compress-program='pigz -k' -cf '${cppTestTarName}' -C cpp-test-bundle cpp"
+            artifacts[cppTestTarName] = cppTestTarName
+        }
 
-    if (is_linux_x86_64) {
+        // Step 4: packaging attribution files into tarfile when they exist
+        sh "mkdir -p TensorRT-LLM/attribution"
+        sh "cp ${LLM_ROOT}/cpp/build/attribution/missing_files.json TensorRT-LLM/attribution/ || true"
+        sh "cp ${LLM_ROOT}/cpp/build/attribution/import_payload.json TensorRT-LLM/attribution/ || true"
+        sh "cp ${LLM_ROOT}/cpp/build/attribution/file_mappings.json TensorRT-LLM/attribution/ || true"
+
+        sh "mkdir -p TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda_ptx TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cutlass TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/trtllm TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp -r ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/cuda TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParams.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+        sh "cp ${LLM_ROOT}/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/KernelParamsDecl.h TensorRT-LLM/cpp/build/tensorrt_llm/kernels/trtllmGenKernels/fmha/"
+
         sh "rm -rf ${tarName}"
         sh "pigz --version || true"
         sh "bash -c 'tar --use-compress-program=\"pigz -k\" -cf ${tarName} TensorRT-LLM/'"
-    } else {
-        sh "tar -czvf ${tarName} TensorRT-LLM/"
+        artifacts[tarName] = tarName
     }
 
     // BOLT consume (premerge): opt-in via BOLT_CONSUME_ENABLED. Pull the branch's
@@ -811,135 +857,123 @@ def runLLMBuild(
     // silently shipping an un-BOLTed tarball that tests would wrongly bless. The
     // parent restricts who may opt in (premerge only, main only); see
     // resolveBoltConsume in L0_MergeRequest.groovy.
+    def optimizedWheel = tarName && publishWheel ? "${LLM_ROOT}/build/dlfw/${wheelName}" : null
+    def boltApplied = false
     if (BOLT_CONSUME_ENABLED) {
-        applyLatestBolt(pipeline, tarName, is_linux_x86_64, artifacts)
+        boltApplied = applyLatestBolt(pipeline, tarName ?: wheelPath, is_linux_x86_64, artifacts, optimizedWheel)
+    }
+    if (publishWheel && (boltApplied || !requiresBoltedWheelForArch(cpuArch))) {
+        def publishedWheel = boltApplied && optimizedWheel ? optimizedWheel : wheelPath
+        artifacts["${cpuArch}/${buildFlags.wheelDirectory}${wheelName}"] = [
+            path: publishedWheel,
+            flat: true,
+            props: "bolt.applied=${boltApplied}" +
+                (boltApplied && BOLT_PINNED_REF ? ";bolt.ref=${BOLT_PINNED_REF}" : ""),
+        ]
+        def wheelBase = wheelName.replace('.whl', '')
+        for (f in ["missing_files.json", "import_payload.json", "file_mappings.json"]) {
+            def attrFile = "${LLM_ROOT}/cpp/build/attribution/${f}"
+            if (fileExists(attrFile)) {
+                artifacts["${cpuArch}/${buildFlags.wheelDirectory}attribution/${wheelBase}/${f}"] = [path: attrFile, flat: true]
+            }
+        }
+    } else if (publishWheel) {
+        echo "[bolt-consume] withholding unoptimized release wheel ${wheelName}; BOLT profiles are unavailable"
     }
 }
 
-// Premerge consumption helper: stage llvm-bolt if needed, then run the OSS
-// engine's apply_latest.sh (pull-latest + apply_bolt) to replace <tarName> with
-// its bolted equivalent. Runs inside the build pod after packing.
-def applyLatestBolt(pipeline, tarName, is_linux_x86_64, artifacts=null)
+// Optimize an artifact before publication. Tarballs retain their canonical and
+// variant naming policy; standalone wheels replace their input after success.
+def applyLatestBolt(pipeline, artifact, is_linux_x86_64, artifacts=null, String outputWheel=null)
 {
-    // Resolved here rather than passed down, so it must agree with the branch the
-    // parent vetted before setting boltConsume. It does today: getCommonParameters
-    // forwards neither of these, so a build launched by L0_MergeRequest.groovy lands
-    // on "main" -- the only branch with a promoted bundle. Revisit together with the
-    // parent's main-only gate if either name starts being forwarded.
-    // The pinned branch wins when there is one: the pin names an object under
-    // exactly that branch's promote directory, and the expression below is not
-    // the one the pin was resolved with, so re-deriving could look in the wrong
-    // place and find nothing.
-    def branch = BOLT_PINNED_BRANCH ?: (env.gitlabTargetBranch ?: env.branch_name ?: "main")
-    def triple = is_linux_x86_64 ? "x86_64-linux-gnu" : "aarch64-linux-gnu"
-    // An architecture outside the parent's consume scope has nothing to apply, so
-    // stop before staging llvm-bolt and discovering that over a retried 404. Only
-    // aarch64 has a profile producer today, and this job runs for both.
-    //
-    // The scope is its own fact, not something read off the pin: an unresolvable
-    // pin is deliberately non-fatal, so deciding the architecture from the pin
-    // meant x86_64 skipped cheaply when the pin resolved and did minutes of
-    // pointless work when it did not. Same outcome either way -- there is no
-    // x86_64 bundle to apply -- but the cost and the log differed for a reason
-    // that has nothing to do with architecture.
-    //
-    // Empty means unrestricted, so a job run directly keeps today's behaviour of
-    // attempting and skipping gracefully.
+    def isWheel = artifact.endsWith(".whl")
+    def triple = is_linux_x86_64 ? X86_64_TRIPLE : AARCH64_TRIPLE
     def scopedTriples = BOLT_CONSUME_TRIPLES.split(",").collect { it.trim() }.findAll { it }
     if (scopedTriples && !(triple in scopedTriples)) {
         echo "[bolt-consume] consume is scoped to ${scopedTriples.join(', ')}; " +
              "skipping ${triple} (build stays un-BOLTed)"
-        return
+        return false
     }
-    // The bundle this pipeline pinned, or "" to take whatever `latest` is now.
-    // Exported to apply_latest.sh, which passes it to artifactory.sh; also stamped
-    // onto the published artifact so a consumer can verify what it received.
+
     def boltRef = BOLT_PINNED_REF
-    def llvmArch = is_linux_x86_64 ? "X64" : "ARM64"
-    stage("BOLT consume") {
-        // apply_latest.sh exit codes: 3 = no promoted bundle for branch/triple,
-        // 2 = apply error, 0 = applied. Capture the code so a MISSING bundle (e.g.
-        // x86_64 before an x86 bundle is promoted) is a graceful SKIP rather than a
-        // hard build failure, while a real apply error still fails loudly.
-        def rc = sh(returnStatus: true, script: """
-            set -e
-            export PATH="\$PWD/.bolt-llvm/bin:\$PATH"
-            if ! command -v llvm-bolt >/dev/null 2>&1; then
-                . ${LLM_ROOT}/scripts/bolt/internal/llvm_bolt_version.sh
-                echo "[bolt-consume] staging llvm-bolt \${LLVM_BOLT_VERSION}"
-                tb=LLVM-\${LLVM_BOLT_VERSION}-Linux-${llvmArch}.tar.xz
-                mkdir -p .bolt-llvm
-                curl -fSL --retry 10 --retry-all-errors --retry-delay 15 --connect-timeout 60 \
-                     -o /tmp/\$tb "https://github.com/llvm/llvm-project/releases/download/llvmorg-\${LLVM_BOLT_VERSION}/\$tb"
-                tar -xJf /tmp/\$tb -C .bolt-llvm --strip-components=1
-                rm -f /tmp/\$tb
-            fi
-            export BOLT_PROFILE_REF='${boltRef}'
-            bash ${LLM_ROOT}/scripts/bolt/internal/apply_latest.sh \
-                 ${branch} ${triple} ${tarName} bolted-${tarName}
-        """)
-        if (rc == 3 && boltRef) {
-            // rc=3 means apply_latest.sh could not pull a bundle. Unpinned that
-            // legitimately means "this branch has nothing promoted" -- true for
-            // x86_64 today -- and skipping is right. Pinned it cannot mean that:
-            // the pipeline read this exact ref minutes ago, so absence is a real
-            // failure. Skipping would leave bolted-${tarName} unpublished, and
-            // the test stages fetch it by name, so an Artifactory blip here would
-            // surface as a pile of unexplained 404s in a different job.
-            error("[bolt-consume] pinned BOLT bundle ${boltRef} not found under ${branch}/${triple}. " +
-                  "The pipeline pinned a bundle this build cannot fetch; refusing to silently produce " +
-                  "an un-BOLTed build that downstream stages expect to be optimized.")
-        }
-        if (rc == 3) {
-            echo "[bolt-consume] no promoted bundle for ${branch}/${triple}; skipping (build stays un-BOLTed)"
-            return
-        }
-        if (rc != 0) {
-            error("[bolt-consume] apply_latest.sh failed (rc=${rc}) for ${branch}/${triple}")
-        }
-        // Applied. Which name the BOLTed build takes depends on who consumes this
-        // build, and the two cases are opposites:
-        //
-        //   pre-merge  -- BOLTed becomes canonical, original kept as unbolted-.
-        //                 Every downstream consumer should exercise the optimized
-        //                 build, and canonical is what they all fetch.
-        //   post-merge -- canonical stays UN-BOLTed and the optimized build is
-        //                 published beside it as bolted-<tarName>. Canonical is
-        //                 BoltProfileGen's input; replacing it would generate the
-        //                 next bundle from already-optimized binaries.
-        //
-        // Both register the second variant through the caller's artifacts map, so
-        // it is pushed by buildOrCache OUTSIDE the build container -- rtUpload here
-        // fails with "Couldn't find JFrog Instance ID: Artifactory", the server not
-        // being resolvable in the container context. Added only on a successful
-        // apply, so a skipped arch never references a nonexistent file.
-        if (BOLT_PUBLISH_VARIANT) {
-            sh """
-                set -e
-                echo '[bolt-consume] ${tarName} left un-BOLTed (BoltProfileGen input); optimized build published as bolted-${tarName}'
-            """
-            if (artifacts != null) {
-                // bolt.ref records WHICH bundle produced it, so a consumer can
-                // assert it matches the pin rather than trusting the filename, and
-                // an A/B job can tell the two sides apart by property rather than
-                // by a name that means the opposite thing pre-merge.
-                artifacts["bolted-${tarName}"] = [
-                    path: "bolted-${tarName}",
-                    props: boltRef ? "bolt.ref=${boltRef}" : null,
-                ]
+    def branches = (boltRef && BOLT_PINNED_BRANCH) ?
+        [BOLT_PINNED_BRANCH] :
+        [BOLT_PINNED_BRANCH, env.gitlabTargetBranch, env.branch_name, "main"]
+            .collect { it?.toString()?.trim() }.findAll { it }.unique()
+    def optimizedArtifact = isWheel ? "${artifact}.bolted" : "bolted-${artifact}"
+    def outputWheelArg = outputWheel ? ' "$BOLT_OUTPUT_WHEEL"' : ""
+    def requiresBoltedWheel = (isWheel || outputWheel) && requiresBoltedWheelForArch(triple)
+    def applied = false
+    stage(isWheel ? "BOLT release wheel" : "BOLT consume") {
+        def rc = 3
+        def appliedBranch = null
+        def netrcPath = "${pwd(tmp: true)}/artifactory-netrc-${UUID.randomUUID()}"
+        try {
+            trtllm_utils.writeArtifactoryNetrc(netrcPath)
+            for (branch in branches) {
+                withEnv([
+                    "ARTIFACTORY_NETRC=${netrcPath}",
+                    "ARTIFACTORY_NETRC_REMOVE_AFTER_READ=1",
+                    "ARTIFACTORY_CREDENTIAL_ID=${LLM_ARTIFACTS_LOCATIONS.aws.credential}",
+                    "BOLT_PROFILE_REF=${boltRef}",
+                    "BOLT_BRANCH=${branch}",
+                    "BOLT_TRIPLE=${triple}",
+                    "BOLT_INPUT_ARTIFACT=${artifact}",
+                    "BOLT_OUTPUT_ARTIFACT=${optimizedArtifact}",
+                    "BOLT_OUTPUT_WHEEL=${outputWheel ?: ''}",
+                ]) {
+                    rc = sh(returnStatus: true, script: """
+                        bash ${LLM_ROOT}/scripts/bolt/internal/apply_latest.sh \
+                             "\$BOLT_BRANCH" "\$BOLT_TRIPLE" "\$BOLT_INPUT_ARTIFACT" "\$BOLT_OUTPUT_ARTIFACT"${outputWheelArg}
+                    """)
+                }
+                if (rc != 3) {
+                    appliedBranch = branch
+                    break
+                }
+                echo "[bolt-consume] no promoted bundle for ${branch}/${triple}"
             }
+        } finally {
+            sh(label: "Remove Artifactory netrc", script: "rm -f '${netrcPath}'")
+        }
+        if (rc in [3, 4] && !boltRef && (!requiresBoltedWheel || BOLT_PUBLISH_VARIANT)) {
+            def reason = rc == 3 ? "no promoted bundle" : "profile store unreadable"
+            echo "[bolt-consume] ${reason} for ${branches.join(', ')}/${triple}; keeping ${artifact} unoptimized"
         } else {
-            sh """
-                set -e
-                cp -f ${tarName} unbolted-${tarName}
-                mv -f bolted-${tarName} ${tarName}
-                echo '[bolt-consume] ${tarName} is now BOLTed; original preserved as unbolted-${tarName}'
-            """
-            if (artifacts != null) {
-                artifacts["unbolted-${tarName}"] = "unbolted-${tarName}"
+            if (rc == 4) {
+                error("[bolt-consume] cannot read the BOLT profile store for ${appliedBranch}/${triple}")
             }
+            if (rc == 3) {
+                error("[bolt-consume] BOLT bundle ${boltRef ?: 'latest'} not found under " +
+                      "${branches.join(', ')}/${triple}; refusing to upload an un-BOLTed artifact")
+            }
+            if (rc != 0) {
+                error("[bolt-consume] apply_latest.sh failed (rc=${rc}) for ${appliedBranch}/${triple}")
+            }
+            if (isWheel) {
+                sh "mv -f '${optimizedArtifact}' '${artifact}'"
+            } else if (BOLT_PUBLISH_VARIANT) {
+                // Canonical remains unoptimized as BoltProfileGen's input.
+                if (artifacts != null) {
+                    artifacts[optimizedArtifact] = [
+                        path: optimizedArtifact,
+                        props: boltRef ? "bolt.ref=${boltRef}" : null,
+                    ]
+                }
+            } else {
+                sh """
+                    set -e
+                    cp -f '${artifact}' 'unbolted-${artifact}'
+                    mv -f '${optimizedArtifact}' '${artifact}'
+                """
+                if (artifacts != null) {
+                    artifacts["unbolted-${artifact}"] = "unbolted-${artifact}"
+                }
+            }
+            applied = true
         }
     }
+    return applied
 }
 
 def buildWheelInContainer(pipeline, libraries=[], triple=X86_64_TRIPLE, clean=false, pre_cxx11abi=false, extra_args="", reconfigure=false)
@@ -952,16 +986,12 @@ def buildWheelInContainer(pipeline, libraries=[], triple=X86_64_TRIPLE, clean=fa
     sh "cat ${CCACHE_DIR}/ccache.conf"
 
     // Step 1: cloning tekit source code
-    trtllm_utils.checkoutSource(LLM_REPO, env.gitlabCommit, LLM_ROOT, true, true)
+    checkoutSourceWithLfs()
     // Step 2: building libs in container
     sh "bash -c 'pip3 show tensorrt || true'"
 
     if (extra_args == "") {
-        if (triple == AARCH64_TRIPLE) {
-            extra_args = "-a '90;100;103;107;120;121'"
-        } else {
-            extra_args = "-a '80;86;89;90;100;103;107;120'"
-        }
+        extra_args = "-a '${triple == AARCH64_TRIPLE ? AARCH64_WHEEL_ARCHS : X86_64_WHEEL_ARCHS}'"
     }
     if (pre_cxx11abi) {
         extra_args = extra_args + " -l -D 'USE_CXX11_ABI=0'"
@@ -975,7 +1005,7 @@ def buildWheelInContainer(pipeline, libraries=[], triple=X86_64_TRIPLE, clean=fa
     }
     sh "bash -c 'git config --global --add safe.directory \"*\"'"
     // Because different architectures involve different macros, a comprehensive test is conducted here.
-    def buildCommand = "cd ${LLM_ROOT} && python3 scripts/build_wheel.py --use_ccache -G Ninja -j ${BUILD_JOBS} -D 'WARNING_IS_ERROR=ON' ${extra_args}"
+    def buildCommand = "${SKIP_CHILD_SHELL_INIT} && cd ${LLM_ROOT} && python3 scripts/build_wheel.py --use_ccache -G Ninja -j ${BUILD_JOBS} -D 'WARNING_IS_ERROR=ON' ${extra_args}"
     trtllm_utils.llmExecStepWithRetry(pipeline, script: "bash -c \"${buildCommand}\"")
     if (reconfigure) {
         // Verify that reconfiguration works.
@@ -998,10 +1028,6 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         globalVars = trtllm_utils.updateMapWithJson(pipeline, globalVars, env.globalVars, "globalVars")
         globalVars = trtllm_utils.initializeCiBudget(pipeline, globalVars, 24, 'HOURS', "Build-${cpu_arch}")
         globalVars[ACTION_INFO] = trtllm_utils.setupPipelineDescription(pipeline, globalVars[ACTION_INFO])
-        if (globalVars[LLM_ARTIFACTS_PRIMARY_KEY]) {
-            LLM_ARTIFACTS_PRIMARY_FROM_PARENT = globalVars[LLM_ARTIFACTS_PRIMARY_KEY].toString()
-            echo "Build artifacts: primary location ${llmArtifactsPrimary()}, passed by the parent pipeline"
-        }
         // BOLT consume flag: source it from globalVars (set by L0_MergeRequest as
         // bolt_consume_build), which is reliably propagated. The standalone
         // boltConsume job parameter is NOT registered on the remote build jobs, so
@@ -1022,6 +1048,10 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
             BOLT_CONSUME_TRIPLES = globalVars[BOLT_CONSUME_TRIPLES_KEY].toString()
             echo "[bolt-consume] scoped to ${BOLT_CONSUME_TRIPLES}"
         }
+        if (globalVars[STORED_WHEEL_BUILD]?.toString() == "true") {
+            STORED_WHEEL_ENABLED = true
+            echo "Packing the wheel without compression (globalVars.stored_wheel_build)"
+        }
         // Same reason as boltConsume directly above: boltPublishVariant is not
         // registered on the remote build jobs, so the Parameterized Remote
         // Trigger drops it and the param resolution at the top of this file
@@ -1037,60 +1067,85 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
     }
 
     def versionOverride = globalVars[TRTLLM_VERSION_OVERRIDE] ?: ""
+    def reuseArtifactPath = env.reuseArtifactPath
+    // copyCachedArtifacts walks the artifact map as it stands BEFORE the build
+    // runs, and bolted-<tarName> is added to that map by applyLatestBolt during
+    // the build. So a cache hit would copy canonical only, report success, and
+    // leave the test stages fetching a variant that was never published.
+    if (reuseArtifactPath && BOLT_PUBLISH_VARIANT) {
+        echo "[bolt-consume] ignoring reuseArtifactPath: this run publishes " +
+             "bolted- variants, which a cached build has no way to supply"
+        reuseArtifactPath = null
+    }
+
+    def wheelVersion = null
+    if (reuseArtifactPath) {
+        wheelVersion = versionOverride.trim()
+        if (!wheelVersion) {
+            def versionDir = pwd(tmp: true)
+            trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "tensorrt_llm/version.py", versionDir)
+            def versionLine = readFile("${versionDir}/version.py").readLines().find { it.startsWith("__version__") }
+            def parts = versionLine ? versionLine.split('"') : []
+            wheelVersion = parts.size() >= 2 ? parts[1].trim() : ""
+            if (!wheelVersion) {
+                echo "Could not parse __version__ from tensorrt_llm/version.py; disabling reuseArtifactPath"
+                reuseArtifactPath = null
+            }
+        }
+    }
+
     buildConfigs = [
         "Build TRT-LLM": [LLM_DOCKER_IMAGE] + prepareLLMBuild(
             pipeline,
             cpu_arch == AARCH64_TRIPLE ?
                 CONFIG_LINUX_AARCH64 : CONFIG_LINUX_X86_64_VANILLA,
-            versionOverride),
+            versionOverride,
+            wheelVersion),
         "Build TRT-LLM LLVM": [LLM_DOCKER_IMAGE] + prepareLLMBuild(
             pipeline,
             cpu_arch == AARCH64_TRIPLE ?
                 CONFIG_LINUX_AARCH64_LLVM : CONFIG_LINUX_X86_64_LLVM,
-            versionOverride),
+            versionOverride,
+            wheelVersion),
     ]
 
     if (cpu_arch == X86_64_TRIPLE) {
         buildConfigs += [
         "Build TRT-LLM SingleDevice": [LLM_DOCKER_IMAGE] + prepareLLMBuild(
-            pipeline, CONFIG_LINUX_X86_64_SINGLE_DEVICE, versionOverride),
+            pipeline, CONFIG_LINUX_X86_64_SINGLE_DEVICE, versionOverride, wheelVersion),
         ]
     }
 
+    def wheelConfigs = cpu_arch == X86_64_TRIPLE ?
+        [CONFIG_LINUX_X86_64_WHEEL_PY312, CONFIG_LINUX_X86_64_WHEEL_PY314] :
+        [CONFIG_LINUX_AARCH64_WHEEL_PY312]
+    def imageDefaults = [:]
+    for (config in wheelConfigs) {
+        def buildFlags = BUILD_CONFIGS[config]
+        def image = globalVars[buildFlags.imageKey] ?: (buildFlags.imageParameter ? env[buildFlags.imageParameter] : null)
+        if (!image && !imageDefaults) {
+            def imageDir = pwd(tmp: true)
+            trtllm_utils.checkoutFile(LLM_REPO, env.gitlabCommit, "jenkins/current_image_tags.properties", imageDir)
+            imageDefaults = readProperties(file: "${imageDir}/current_image_tags.properties", interpolate: true)
+        }
+        image = image ?: imageDefaults[buildFlags.imageKey]
+        if (!image) {
+            error("Missing wheel build image ${buildFlags.imageParameter ? "${buildFlags.imageParameter} / " : ""}${buildFlags.imageKey}")
+        }
+        buildConfigs["Build Wheel ${buildFlags.pythonTag}"] =
+            [image] + prepareLLMBuild(pipeline, config, versionOverride, wheelVersion)
+    }
+
     rtServer (
-        id: 'Artifactory',
-        url: 'https://urm.nvidia.com/artifactory',
-        credentialsId: 'urm-artifactory-creds',
+        id: 'ArtifactoryAws',
+        url: 'https://artifactory.nvidia.com/artifactory',
+        credentialsId: 'aws-artifactory-credentials',
         // If Jenkins is configured to use an http proxy, you can bypass the proxy when using this Artifactory server:
         bypassProxy: true,
         // Configure the connection timeout (in seconds).
         // The default value (if not configured) is 300 seconds:
         timeout: 300
     )
-    rtServer (
-        id: 'ArtifactoryAws',
-        url: 'https://artifactory.nvidia.com/artifactory',
-        credentialsId: 'aws-artifactory-credentials',
-        bypassProxy: true,
-        timeout: 300
-    )
-    def reuseArtifactPath = env.reuseArtifactPath
-    // copyCachedArtifacts walks the artifact map as it stands BEFORE the build
-    // runs, and bolted-<tarName> is added to that map by applyLatestBolt during
-    // the build. So a cache hit would copy canonical only, report success, and
-    // leave the test stages fetching a variant that was never published.
-    //
-    // Pre-declaring the variant in the map instead would break the builds where
-    // it is legitimately absent (x86_64 is outside the consume scope), so the
-    // reuse is dropped rather than taught about an artifact it cannot predict.
-    // reuse_build is a manual `/bot run` opt-in, never a default, and asking to
-    // skip the build on a run whose purpose is to produce these binaries is
-    // already contradictory.
-    if (reuseArtifactPath && BOLT_PUBLISH_VARIANT) {
-        echo "[bolt-consume] ignoring reuseArtifactPath: this run publishes " +
-             "bolted- variants, which a cached build has no way to supply"
-        reuseArtifactPath = null
-    }
 
     def k8s_cpu = "amd64"
     if (cpu_arch == AARCH64_TRIPLE) {
@@ -1108,11 +1163,12 @@ def launchStages(pipeline, cpu_arch, enableFailFast, globalVars)
         parallelJobs += [
         (key): {
             script {
-                trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build", k8s_cpu), "trt-llm", {
+                trtllm_utils.launchKubernetesPod(pipeline, createKubernetesPodConfig(LLM_DOCKER_IMAGE, "build", k8s_cpu, key), "trt-llm", {
                     stage(key) {
                         stage("[${key}] Run") {
                             echoNodeAndGpuInfo(pipeline, key)
-                            buildWheelInContainer(pipeline, [], X86_64_TRIPLE, false, false, "-a '90' -b Debug --micro_benchmarks", true)
+                            buildWheelInContainer(pipeline, [], X86_64_TRIPLE, false, false,
+                                "-a '90' -b Debug --micro_benchmarks -D ENABLE_NANOBIND_PROFILING=ON -D ENABLE_NCCL_PROFILING=ON", true)
                         }
                     }
                 })
@@ -1152,7 +1208,7 @@ pipeline {
         //Workspace normally is: /home/jenkins/agent/workspace/LLM/L0_MergeRequest@tmp/
         HF_HOME="${env.WORKSPACE_TMP}/.cache/huggingface"
         CCACHE_DIR="${CCACHE_DIR}"
-        GITHUB_MIRROR="https://urm.nvidia.com/artifactory/github-go-remote"
+        GITHUB_MIRROR="https://artifactory.nvidia.com/artifactory/github-go-remote"
         PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"
         // force datasets to be offline mode, to prevent CI jobs are downloading HF dataset causing test failures
         HF_DATASETS_OFFLINE=1

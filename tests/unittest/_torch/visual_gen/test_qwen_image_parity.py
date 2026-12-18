@@ -409,7 +409,9 @@ def test_qwen_image_transformer_full_parity(transformer_state_dict, transformer_
     dtype = torch.bfloat16
     cfg = transformer_config
 
-    ref_model = RefT.from_config(cfg).to(dtype).to(device).eval()
+    ref_model = RefT.from_config(cfg)
+    assert isinstance(ref_model, torch.nn.Module)
+    ref_model = ref_model.to(dtype).to(device).eval()
     ref_model.load_state_dict(transformer_state_dict, strict=False)
 
     our_model = QwenImageTransformer2DModel.from_config_dict(cfg).to(dtype).to(device).eval()

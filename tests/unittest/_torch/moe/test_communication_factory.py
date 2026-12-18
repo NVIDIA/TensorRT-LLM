@@ -23,35 +23,31 @@ import pytest
 import torch
 from packaging.version import Version
 
+from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
 from tensorrt_llm._torch.moe.fused_moe import moe_comm_timeout_guard, nccl_ep_utils
 from tensorrt_llm._torch.moe.fused_moe.communication import communication_factory
-from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_one_sided as one_sided_module
-from tensorrt_llm._torch.moe.fused_moe.communication import nvlink_two_sided as two_sided_module
-from tensorrt_llm._torch.moe.fused_moe.communication import (
-    nvlink_two_sided_flashinfer as flashinfer_module,
-)
 from tensorrt_llm._torch.moe.fused_moe.communication.allgather_reducescatter import (
     AllGatherReduceScatter,
 )
 from tensorrt_llm._torch.moe.fused_moe.communication.nccl_ep import NcclEP
+from tensorrt_llm.bindings.internal.thop import BufferKind
+from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.models.modeling_utils import QuantConfig
 from tensorrt_llm.quantization import QuantAlgo
+
+pytestmark = pytest.mark.cpu_only
+
+
+def _ep_mapping() -> Mapping:
+    return Mapping(world_size=2, tp_size=2, moe_ep_size=2, enable_attention_dp=True)
 
 
 def _make_model_config(
     act_dtype: torch.dtype = torch.bfloat16,
     moe_max_num_tokens: int | None = 1024,
 ):
-    mapping = SimpleNamespace(
-        enable_attention_dp=True,
-        dp_size=2,
-        moe_tp_size=1,
-        moe_ep_size=2,
-        moe_ep_rank=0,
-        has_cp_helix=Mock(return_value=False),
-    )
     return SimpleNamespace(
-        mapping=mapping,
+        mapping=_ep_mapping(),
         pretrained_config=SimpleNamespace(hidden_size=4096),
         torch_dtype=act_dtype,
         quant_config=None,
@@ -97,114 +93,62 @@ def test_create_strategy_rejects_invalid_comm_timeout_before_selection(
     one_sided.assert_not_called()
 
 
-@pytest.mark.parametrize("use_flashinfer", [False, True])
-def test_forced_two_sided_rejects_helix_before_workspace_allocation(
-    monkeypatch: pytest.MonkeyPatch,
-    use_flashinfer: bool,
+def _cp_mapping(cp_type: str) -> Mapping:
+    return Mapping(
+        world_size=4,
+        tp_size=2,
+        cp_size=2,
+        cp_config={"cp_type": cp_type},
+        moe_ep_size=4,
+        enable_attention_dp=cp_type == "Helix",
+    )
+
+
+@pytest.mark.parametrize("cp_type", ["Helix", "Ulysses"])
+@pytest.mark.parametrize("one_sided", [True, False], ids=["one_sided", "two_sided"])
+def test_nvlink_rejects_cp_before_workspace_allocation(
+    monkeypatch: pytest.MonkeyPatch, cp_type: str, one_sided: bool
 ) -> None:
-    model_config = _make_model_config()
-    model_config.mapping.has_cp_helix = Mock(return_value=True)
-    monkeypatch.setattr(
-        communication_factory.NVLinkTwoSided,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    monkeypatch.setattr(
-        communication_factory.NVLinkTwoSidedFlashinfer,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
+    mapping = _cp_mapping(cp_type)
+    for backend in (communication_factory.NVLinkOneSided, communication_factory.NVLinkTwoSided):
+        monkeypatch.setattr(backend, "is_platform_supported", Mock(return_value=True))
     native_initialize = Mock(side_effect=AssertionError("native allocation reached"))
-    flashinfer_symbols = Mock(side_effect=AssertionError("FlashInfer allocation reached"))
-    monkeypatch.setattr(two_sided_module.MnnvlMemory, "initialize", native_initialize)
-    monkeypatch.setattr(flashinfer_module, "_flashinfer_mnnvl", flashinfer_symbols)
+    monkeypatch.setattr(MnnvlMemory, "initialize", native_initialize)
 
-    with pytest.raises(ValueError, match="does not support Helix context parallelism"):
-        communication_factory.CommunicationFactory._create_forced_method(
-            "NVLINK_TWO_SIDED",
-            model_config,
-            num_experts=32,
-            num_slots=32,
-            top_k=8,
-            expert_size_per_partition=16,
-            payload_in_workspace=False,
-            alltoall_result_do_sum=True,
-            use_flashinfer=use_flashinfer,
-            hidden_size=4096,
-        )
-
-    native_initialize.assert_not_called()
-    flashinfer_symbols.assert_not_called()
-
-
-def test_forced_one_sided_rejects_helix_before_workspace_allocation(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    model_config = _make_model_config()
-    model_config.mapping.world_size = model_config.mapping.moe_ep_size
-    model_config.mapping.has_cp_helix = Mock(return_value=True)
-    monkeypatch.setattr(
-        communication_factory.NVLinkOneSided,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    native_initialize = Mock(side_effect=AssertionError("native allocation reached"))
-    monkeypatch.setattr(one_sided_module.MnnvlMemory, "initialize", native_initialize)
-
-    with pytest.raises(ValueError, match="does not support Helix context parallelism"):
-        communication_factory.CommunicationFactory._create_forced_method(
-            "NVLINK_ONE_SIDED",
-            model_config,
-            num_experts=32,
-            num_slots=32,
-            top_k=8,
-            expert_size_per_partition=16,
-            payload_in_workspace=False,
-            alltoall_result_do_sum=True,
-            use_flashinfer=False,
-            hidden_size=4096,
-        )
+    with pytest.raises(ValueError, match=f"does not support {cp_type} context parallelism"):
+        if one_sided:
+            communication_factory.NVLinkOneSided(
+                mapping, num_slots=4, top_k=1, max_num_tokens_per_rank=1
+            )
+        else:
+            communication_factory.NVLinkTwoSided(mapping, num_experts=4, num_slots=4)
 
     native_initialize.assert_not_called()
 
 
-def test_auto_selection_rejects_unrepurposed_helix(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("cp_type", "match"), [("Helix", "repurpose_helix_cp_to_tp"), ("Ulysses", "Ulysses")]
+)
+def test_auto_selection_rejects_cp_before_trying_backends(
+    monkeypatch: pytest.MonkeyPatch, cp_type: str, match: str
 ) -> None:
     model_config = _make_model_config()
-    model_config.mapping.world_size = model_config.mapping.moe_ep_size
-    model_config.mapping.has_cp_helix = Mock(return_value=True)
-    monkeypatch.setattr(
-        communication_factory.NVLinkOneSided,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    monkeypatch.setattr(
-        communication_factory.NVLinkTwoSided,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    monkeypatch.setattr(
-        communication_factory.NVLinkTwoSidedFlashinfer,
-        "is_platform_supported",
-        Mock(return_value=True),
-    )
-    native_initialize = Mock(side_effect=AssertionError("native allocation reached"))
-    flashinfer_symbols = Mock(side_effect=AssertionError("FlashInfer allocation reached"))
-    monkeypatch.setattr(one_sided_module.MnnvlMemory, "initialize", native_initialize)
-    monkeypatch.setattr(flashinfer_module, "_flashinfer_mnnvl", flashinfer_symbols)
-    with pytest.raises(ValueError, match="repurpose_helix_cp_to_tp"):
+    model_config.mapping = _cp_mapping(cp_type)
+    one_sided = Mock()
+    monkeypatch.setattr(communication_factory, "NVLinkOneSided", one_sided)
+    monkeypatch.delenv("TRTLLM_FORCE_COMM_METHOD", raising=False)
+
+    with pytest.raises(ValueError, match=match):
         communication_factory.CommunicationFactory.create_strategy(
             model_config,
-            num_experts=32,
-            num_slots=32,
-            top_k=8,
-            expert_size_per_partition=16,
-            hidden_size=4096,
+            num_experts=4,
+            num_slots=4,
+            top_k=1,
+            expert_size_per_partition=1,
+            hidden_size=128,
         )
 
-    native_initialize.assert_not_called()
-    flashinfer_symbols.assert_not_called()
+    one_sided.assert_not_called()
 
 
 def _install_failing_nccl_module(monkeypatch: pytest.MonkeyPatch, error: BaseException):
@@ -286,6 +230,44 @@ def test_nccl_ep_without_runtime_group_timeout_is_unavailable(monkeypatch: pytes
     assert reason is not None and "set_timeout_ns" in reason
 
 
+@pytest.mark.parametrize(
+    ("num_slots", "smem_optin", "match"),
+    [
+        (32, 232448, None),
+        (32, 101376, "requires 202240 bytes of dynamic shared memory"),
+        (2632, 232448, None),
+        (4096, 232448, "at most 14 expert warp groups"),
+    ],
+    ids=["fits", "smem-too-small", "max-warp-groups", "too-many-warp-groups"],
+)
+def test_nccl_ep_v01_low_latency_combine_device_limits(
+    monkeypatch: pytest.MonkeyPatch, num_slots: int, smem_optin: int, match: str | None
+):
+    """NCCL-EP v0.1 LL combine is limited by the device's dynamic SMEM and 14 expert warp groups."""
+    monkeypatch.setattr(communication_factory, "nccl_ep_supports_version", lambda _: False)
+    monkeypatch.setattr(communication_factory, "is_nccl_ep_installed", lambda: False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _: SimpleNamespace(
+            multi_processor_count=188,
+            shared_memory_per_block_optin=smem_optin,
+            shared_memory_per_block=49152,
+        ),
+    )
+
+    reason = communication_factory.CommunicationFactory._get_nccl_ep_unavailable_reason(
+        torch.bfloat16, None, num_slots, 4096, 1024, 1024, 8
+    )
+
+    if match is None:
+        assert reason is None
+    else:
+        assert reason is not None and match in reason
+
+
 class _FakeNcclEP:
     def __init__(
         self,
@@ -330,7 +312,6 @@ def test_forced_nccl_ep_validates_preconditions(
             expert_size_per_partition=16,
             payload_in_workspace=False,
             alltoall_result_do_sum=True,
-            use_flashinfer=False,
             hidden_size=4096,
         )
 
@@ -358,7 +339,6 @@ def test_forced_nccl_ep_does_not_apply_host_smem_gate(
         expert_size_per_partition=16,
         payload_in_workspace=False,
         alltoall_result_do_sum=True,
-        use_flashinfer=False,
         hidden_size=4096,
     )
 
@@ -381,7 +361,6 @@ def test_forced_nccl_ep_allows_missing_moe_max_num_tokens(
         expert_size_per_partition=16,
         payload_in_workspace=False,
         alltoall_result_do_sum=True,
-        use_flashinfer=False,
         hidden_size=4096,
     )
 
@@ -392,12 +371,13 @@ def test_forced_nccl_ep_allows_missing_moe_max_num_tokens(
 
 def test_nccl_ep_downgrades_unsupported_low_precision_combine(
     monkeypatch: pytest.MonkeyPatch,
-):
+) -> None:
     """Strategy selection may request combine quantization for BF16 workloads."""
-    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda: True)
+    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda mapping=None: True)
+    monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
 
     strategy = NcclEP(
-        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        mapping=_ep_mapping(),
         num_slots=32,
         hidden_size=4096,
         use_low_precision_combine=True,
@@ -406,19 +386,25 @@ def test_nccl_ep_downgrades_unsupported_low_precision_combine(
     assert not strategy.use_low_precision_combine
 
 
-def test_nccl_ep_window_refusal_returns_persistent_dispatch_buffer(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    """A rejected NCCL window must not replace the buffer written by dispatch."""
+@pytest.mark.parametrize("window_available", [False, True])
+def test_nccl_ep_dispatch_window(monkeypatch: pytest.MonkeyPatch, window_available: bool) -> None:
+    """Dispatch uses a registered window or the persistent output on allocation refusal."""
 
     class FakeTensor:
-        def __init__(self, tensor, **_):
+        def __init__(self, tensor: torch.Tensor, **kwargs: object) -> None:
             self.tensor = tensor
+            self.__dict__.update(kwargs)
 
     class FakeHandle:
-        def dispatch(self, _, outputs, **__):
-            assert outputs is context.dispatch_outputs
-            context.output_tokens_buf.fill_(7)
+        def dispatch(self, _: object, outputs: SimpleNamespace, **__: object) -> None:
+            """Check dispatch's selected destination and emulate its output write."""
+            if window_available:
+                assert outputs.tokens.window.handle == 123
+                assert outputs.tokens.window_offset == 0
+                outputs.tokens.tensor.fill_(7)
+            else:
+                assert outputs is context.dispatch_outputs
+                context.output_tokens_buf.fill_(7)
 
     fake_ep = SimpleNamespace(
         DispatchInputs=lambda **kwargs: SimpleNamespace(**kwargs),
@@ -452,17 +438,19 @@ def test_nccl_ep_window_refusal_returns_persistent_dispatch_buffer(
     comm.num_local_experts = comm.max_top_k = 1
     comm.max_tokens_per_rank = comm.max_recv_tokens = 1
     comm.hidden_size = 4
-    comm.use_fp8 = comm.uses_internal_fp8_dispatch = False
-    comm.use_external_fp8 = comm.use_external_nvfp4 = False
+    comm.uses_internal_fp8_dispatch = False
+    comm._ctx = None
+    comm.set_quant_config(None)
     comm._dispatch_state = {}
     monkeypatch.setattr(comm, "_get_context", lambda: context)
     monkeypatch.setattr(comm, "_setup_handle", lambda *_: FakeHandle())
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-    fallback_tokens = torch.zeros_like(persistent_tokens)
+    window_tokens = torch.zeros_like(persistent_tokens)
+    window_kind = int(BufferKind.NCCL_WINDOW if window_available else BufferKind.DEFAULT)
+    allocate = Mock(return_value=(window_tokens, window_kind, 123 if window_available else 0))
     monkeypatch.setattr(
         torch.ops.trtllm,
         "allocate_output_with_nccl_window",
-        lambda *_: (fallback_tokens, 0, 0),
+        allocate,
     )
 
     recv_hs, *_ = comm.dispatch(
@@ -474,6 +462,10 @@ def test_nccl_ep_window_refusal_returns_persistent_dispatch_buffer(
     )
 
     assert torch.equal(recv_hs, torch.full_like(recv_hs, 7))
+    allocate.assert_called_once()
+    expected = window_tokens if window_available else persistent_tokens
+    assert recv_hs.data_ptr() == expected.data_ptr()
+    assert context.output_tokens_buf is persistent_tokens
 
 
 def test_forced_nccl_ep_forwards_low_precision_combine(
@@ -493,7 +485,6 @@ def test_forced_nccl_ep_forwards_low_precision_combine(
         expert_size_per_partition=16,
         payload_in_workspace=False,
         alltoall_result_do_sum=True,
-        use_flashinfer=False,
         hidden_size=4096,
     )
 
@@ -578,10 +569,11 @@ def test_nccl_ep_quantized_transport_selection(
     quant_algo: QuantAlgo | None,
     low_precision_combine: bool,
 ) -> None:
-    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda: True)
+    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda mapping=None: True)
+    monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
     monkeypatch.setattr(nccl_ep_utils, "nccl_ep_supports_version", lambda _: True)
     strategy = NcclEP(
-        mapping=SimpleNamespace(moe_ep_size=2, moe_ep_rank=0),
+        mapping=_ep_mapping(),
         num_slots=128,
         hidden_size=3072,
         top_k=4,
@@ -704,3 +696,65 @@ def test_nccl_ep_handle_init_rejects_cuda_graph_capture(
         RuntimeError, match="dispatch handle must be initialized before CUDA graph capture"
     ):
         strategy._setup_handle(ctx, object(), 0)
+
+
+def test_nccl_ep_rejects_format_change_after_context_initialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An allocated context cannot switch to a different transport format."""
+    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda mapping=None: True)
+    monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
+    monkeypatch.setattr(nccl_ep_utils, "nccl_ep_supports_version", lambda _: True)
+    comm = NcclEP(
+        mapping=_ep_mapping(),
+        num_slots=32,
+        hidden_size=4096,
+    )
+    context = comm._ctx = object()
+    comm.set_quant_config(QuantConfig())  # An unchanged transport remains valid.
+    with pytest.raises(RuntimeError, match="after context initialization"):
+        comm.set_quant_config(QuantConfig(quant_algo=QuantAlgo.NVFP4))
+    assert comm._ctx is context
+    assert not comm.supports_post_quant_dispatch()
+
+
+@pytest.mark.parametrize(
+    ("quant_algo", "version_supported", "hidden_size", "reason"),
+    [
+        (QuantAlgo.FP8, False, 4096, "libnccl_ep >= 0.2"),
+        (QuantAlgo.NVFP4, False, 4096, "libnccl_ep >= 0.2"),
+        (QuantAlgo.NVFP4, True, 384, "hidden_size divisible by 256"),
+    ],
+)
+def test_nccl_ep_falls_back_for_unsupported_quantized_configuration(
+    monkeypatch: pytest.MonkeyPatch,
+    quant_algo: QuantAlgo,
+    version_supported: bool,
+    hidden_size: int,
+    reason: str,
+) -> None:
+    """Unsupported quantized transport keeps BF16 dispatch and disables LP combine."""
+    monkeypatch.setattr(nccl_ep_utils, "is_nccl_ep_installed", lambda mapping=None: True)
+    monkeypatch.setattr(nccl_ep_utils, "_ep_comm_key", lambda _: ())
+    monkeypatch.setattr(nccl_ep_utils, "nccl_ep_supports_version", lambda _: version_supported)
+    warning = Mock()
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.moe.fused_moe.communication.nccl_ep.logger.warning", warning
+    )
+    comm = NcclEP(
+        mapping=_ep_mapping(),
+        num_slots=32,
+        hidden_size=hidden_size,
+        use_low_precision_combine=True,
+    )
+    comm.set_quant_config(QuantConfig(quant_algo=quant_algo))
+    assert not comm.supports_post_quant_dispatch()
+    assert not comm.use_low_precision_combine
+    warning.assert_called_once()
+    assert reason in warning.call_args.args[0]
+    assert "falling back to BF16" in warning.call_args.args[0]
+
+    # Reapplying a config that resolves to the same transport preserves the context.
+    context = comm._ctx = object()
+    comm.set_quant_config(QuantConfig(quant_algo=quant_algo))
+    assert comm._ctx is context

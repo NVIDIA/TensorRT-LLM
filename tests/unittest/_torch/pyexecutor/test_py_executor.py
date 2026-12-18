@@ -12,15 +12,28 @@ to PyExecutor, including:
 - Event-loop crash propagation to await_responses callers (nvbug 6038228)
 """
 
+import gc
 import threading
 import time
 import types
+from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
+from datetime import timedelta
+from pkgutil import resolve_name
 from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
 import torch
+from _torch.disaggregation.fake_dist import FakeDistGroup
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
+from _torch.pyexecutor.llm_request_factory import make_llm_request
+from engine_test_utils import DummyModel
+from test_common.host_cache_manager import make_host_cache_manager
+from test_common.interface_checks import mock_target, verify_instance
+from test_common.llm_request_stubs import make_llm_request_mock, make_llm_request_stub
+from torch.multiprocessing.reductions import StorageWeakRef
+from transformers import PretrainedConfig
 
 from tensorrt_llm._torch import models as torch_models
 from tensorrt_llm._torch.disaggregation.kv_cache_transceiver import GenTransferStatus
@@ -30,6 +43,7 @@ from tensorrt_llm._torch.disaggregation.orchestration.admission import (
 from tensorrt_llm._torch.disaggregation.orchestration.coordinator import DisaggTransferCoordinator
 from tensorrt_llm._torch.disaggregation.orchestration.interfaces import ExecutorEffects
 from tensorrt_llm._torch.distributed.communicator import ReduceOp
+from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor.engine.runners.encoder_decoder import EncoderDecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import ScheduledModelRunner
@@ -37,6 +51,7 @@ from tensorrt_llm._torch.pyexecutor.executor_request_queue import (
     SHUTDOWN_REQUEST_ID,
     RequestQueueItem,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.kv_cache_load import KvLoadTracker
 from tensorrt_llm._torch.pyexecutor.llm_request import (
     ExecutorRequest,
@@ -46,26 +61,48 @@ from tensorrt_llm._torch.pyexecutor.llm_request import (
     LlmResult,
     PyResult,
     SamplingConfig,
+    SequenceGroupState,
 )
 from tensorrt_llm._torch.pyexecutor.model_engine import ModelEngine
 from tensorrt_llm._torch.pyexecutor.py_executor import (
+    _GPU_MEM_USAGE_REFRESH_INTERVAL_S,
     ATTENTION_DP_DUMMY_REQUEST_ID,
+    BatchState,
+    BatchStatePP,
     EncoderStepResult,
     PyExecutor,
     _ADPForwardIntent,
+    _GpuMemUsageSampler,
 )
-from tensorrt_llm._torch.pyexecutor.resource_manager import NoFreeSlotsError, ResourceManagerType
+from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
+from tensorrt_llm._torch.pyexecutor.resource_manager import (
+    KVCacheManager,
+    NoFreeSlotsError,
+    ResourceManagerType,
+)
+from tensorrt_llm._torch.pyexecutor.sampler.sampler import NONFINITE_LOGITS_ERROR, SampleState
 from tensorrt_llm._torch.pyexecutor.scheduler import (
     FCFSWaitingQueue,
+    KVCacheV2Scheduler,
     RequestScheduler,
     ScheduledRequests,
+    SchedulerOutput,
     SerializableSchedulerOutput,
 )
-from tensorrt_llm.bindings.executor import RequestType
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler import (
+    split_encoder_from_decoder_context_requests,
+)
+from tensorrt_llm.bindings.executor import KvCacheRetentionConfig, RequestType
 from tensorrt_llm.bindings.internal.batch_manager import LlmRequestType
+from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.llmapi import DisaggScheduleStyle
-from tensorrt_llm.llmapi.llm_args import EncodeCudaGraphConfig, MTPDecodingConfig
-from tensorrt_llm.mapping import CpType
+from tensorrt_llm.llmapi.llm_args import (
+    EncodeCudaGraphConfig,
+    KvCacheConfig,
+    MTPDecodingConfig,
+    TorchLlmArgs,
+)
+from tensorrt_llm.mapping import CpType, Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import OutOfPagesError
 
 pytestmark = pytest.mark.cpu_only
@@ -80,11 +117,13 @@ def _forward_step_executor(
         kv_connector_manager=None,
         resource_manager=object(),
         iter_counter=0,
+        is_warmup=False,
         enable_spec_decode=enable_spec_decode,
         runtime_draft_len=runtime_draft_len,
         sampler=Mock(get_cache_indirection=Mock(return_value=object())),
         execution_stream=Mock(),
         _loop_on_execution_stream=False,
+        _is_kv_manager_v2=False,
         _iter_adp_dummy_ctx_tokens=0,
         _iter_adp_dummy_gen_tokens=0,
         _compute_adp_dummy_tokens=PyExecutor._compute_adp_dummy_tokens,
@@ -101,8 +140,12 @@ def _forward_step_executor(
 
 def _run_forward_step(executor, batch, new_tensors=None):
     with (
-        patch("torch.cuda.current_stream", return_value=Mock()),
-        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream", return_value=Mock()
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.CudaStreamScope", return_value=nullcontext()
+        ),
         patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
     ):
         return PyExecutor._forward_step(executor, batch, new_tensors)
@@ -124,8 +167,7 @@ def test_shutdown_graph_lifecycle(shutdown_method: str, releases_model_owned_gra
     executor.kv_cache_transceiver = None
     executor.pending_encoder_steps = []
     executor.active_requests = []
-    executor.responses = {}
-    executor.result_wait_queues = {}
+    executor._response_channel = ResponseChannel()
     executor._pending_transfer_responses = []
     executor._pending_response_terminations = []
     executor.request_accumulated = []
@@ -181,10 +223,22 @@ def test_forward_step_carries_context_logits_request_to_runner(request_flags, ex
     runner.forward.side_effect = lambda inputs, **kwargs: {
         "logits": logits if inputs.gather_context_logits else logits[2::3]
     }
-    engine = object.__new__(ModelEngine)
-    engine._runner = runner
-    engine._warmup_depth = 0
-    engine.route_capture = None
+    with (
+        patch("tensorrt_llm._torch.pyexecutor.model_engine.init_process_setup"),
+        patch("tensorrt_llm._torch.pyexecutor.model_engine.configure_autotuner_nvmmh"),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.model_engine.create_input_processor", return_value=None
+        ),
+        mock_target("tensorrt_llm._torch.pyexecutor.model_engine:ModelEngine._initialize_runner")(
+            patch.object(ModelEngine, "_initialize_runner", autospec=True, return_value=runner)
+        ),
+    ):
+        engine = ModelEngine(
+            model_path="dummy",
+            llm_args=TorchLlmArgs(model="dummy", cuda_graph_config=None),
+            mapping=Mapping(),
+            model=DummyModel(torch.float32),
+        )
     new_tensors = object()
     executor = _forward_step_executor(engine)
 
@@ -224,6 +278,69 @@ def test_forward_step_passes_spec_state_and_takes_length_update(outputs, expecte
         assert "runtime_draft_len" not in outputs
 
 
+def test_speculation_gate_scores_only_completed_proposals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short handoff must not disable speculation when its only draft matches."""
+    from tensorrt_llm._torch.speculative.interface import (
+        FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+        SpeculativeDecodingMode,
+    )
+    from tensorrt_llm._torch.speculative.speculation_gate import SpeculationGate
+
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "3")
+    engine = Mock(route_capture=None)
+    engine.spec_config.spec_dec_mode = SpeculativeDecodingMode.MTP
+    engine.forward.return_value = {"logits": None}
+    executor = _forward_step_executor(engine, enable_spec_decode=True, runtime_draft_len=3)
+    executor.dist = types.SimpleNamespace(has_pp=False)
+    executor.max_draft_len = 3
+    executor.speculation_gate = SpeculationGate(1, 0.75)
+    executor.speculation_permanently_disabled = False
+    request = types.SimpleNamespace(
+        py_request_id=7,
+        is_dummy=False,
+        py_received_draft_len=1,
+        py_real_draft_len=0,
+        num_draft_tokens=3,
+        py_num_draft_tokens_verified=0,
+        py_num_accepted_draft_tokens=1,
+    )
+    state = types.SimpleNamespace(
+        requests=[request], runtime_draft_len=3, host=types.SimpleNamespace(new_tokens_lens=[2])
+    )
+
+    def forward() -> ScheduledRequests:
+        batch = ScheduledRequests()
+        batch.generation_requests = [request]
+        _run_forward_step(executor, batch)
+        return batch
+
+    received = forward()
+    request.py_received_draft_len = None
+    empty = forward()
+    request.py_real_draft_len = 1
+    widened = forward()
+    request.py_real_draft_len = 3
+    # The next forward has already replaced the request's draft width.
+    update = PyExecutor._update_batch_acceptance_rate
+    assert update(executor, received, state) == (False, 1.0)
+    assert update(executor, empty, state) == (False, None)
+    # DSpark verifies one draft but produces three proposals for the next step.
+    engine.spec_config.spec_dec_mode = SpeculativeDecodingMode.DSPARK
+    engine.forward.return_value = {"logits": None, "runtime_draft_len": 1}
+    narrow = forward()
+    engine.forward.return_value = {"logits": None, "runtime_draft_len": 3}
+    full = forward()
+    assert update(executor, narrow, state) == (False, 1.0)
+    # A matching padding token cannot raise the rate above one.
+    request.py_num_accepted_draft_tokens = 2
+    state.host.new_tokens_lens = [3]
+    assert update(executor, widened, state) == (False, 1.0)
+    # A shorter executed window also limits a full proposal.
+    state.host.verify_lens = torch.tensor([3])
+    assert update(executor, full, state) == (False, 1.0)
+    assert not executor.speculation_permanently_disabled
+
+
 def test_forward_step_finishes_inforward_snapshots_before_the_stream_handoff():
     """The snapshot copies run on the execution stream ahead of the batch's sampler event."""
     engine = Mock(route_capture=None)
@@ -253,29 +370,74 @@ def test_forward_step_keeps_draft_len_when_forward_fails():
     assert executor.runtime_draft_len == 2
 
 
+@pytest.mark.parametrize("case", ["real", "dummy", "empty", "failure", "no_outputs", "warmup"])
+def test_scheduler_progress_requires_a_successful_real_forward(case):
+    engine = Mock(route_capture=None)
+    engine.forward.return_value = None if case == "no_outputs" else {}
+    if case == "failure":
+        engine.forward.side_effect = RuntimeError("decoder failure")
+    executor = _forward_step_executor(engine)
+    executor._is_kv_manager_v2 = True
+    executor.is_warmup = case == "warmup"
+    executor._scheduler_progress_since_vote = False
+    executor._scheduler_stall_rounds = 2
+    executor._wait_for_model_engine_input_copy = Mock()
+    executor.dist = types.SimpleNamespace(tp_size=1, cp_size=1, pp_size=1)
+    batch = ScheduledRequests()
+    if case != "empty":
+        batch.generation_requests = [types.SimpleNamespace(is_dummy=case == "dummy")]
+    _run_forward_step(executor, batch)
+    assert executor._scheduler_progress_since_vote is (case == "real")
+    if case == "failure":
+        executor._handle_errors.assert_called_once()
+    else:
+        executor._handle_errors.assert_not_called()
+    # A completed forward clears the next stall vote even if its request has
+    # already left the scheduler's current batch.
+    PyExecutor._fail_scheduler_requests(executor, ScheduledRequests())
+    assert executor._scheduler_stall_rounds == (0 if case == "real" else 2)
+
+
+def _request_with_end_id(end_id: int | None) -> LlmRequest:
+    return LlmRequest(
+        request_id=1,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        end_id=end_id,
+    )
+
+
 @pytest.mark.parametrize("end_id", [None, -1, 0, 127])
 def test_validate_token_id_range_accepts_end_id(end_id) -> None:
     model = Mock(spec=DecoderModelForCausalLM)
     object.__setattr__(model, "lm_head", types.SimpleNamespace(num_embeddings=128))
-    executor = types.SimpleNamespace(model_engine=types.SimpleNamespace(model=model))
-    request = types.SimpleNamespace(
-        py_end_id=end_id,
-        py_multimodal_data=None,
-        check_token_id_range=lambda _vocab_size: True,
-    )
+    executor = object.__new__(PyExecutor)
+    executor.model_engine = types.SimpleNamespace(model=model)
+    executor._num_embeddings = model.lm_head.num_embeddings
+    request = _request_with_end_id(end_id)
 
-    PyExecutor._validate_token_id_range(executor, request)
+    PyExecutor._validate_token_id_range(
+        executor,
+        request,
+    )
 
 
 @pytest.mark.parametrize("end_id", [-2, 128])
 def test_validate_token_id_range_rejects_end_id(end_id) -> None:
     model = Mock(spec=DecoderModelForCausalLM)
     object.__setattr__(model, "lm_head", types.SimpleNamespace(num_embeddings=128))
-    executor = types.SimpleNamespace(model_engine=types.SimpleNamespace(model=model))
-    request = types.SimpleNamespace(py_end_id=end_id)
+    executor = object.__new__(PyExecutor)
+    executor.model_engine = types.SimpleNamespace(model=model)
+    executor._num_embeddings = model.lm_head.num_embeddings
+    request = _request_with_end_id(end_id)
 
     with pytest.raises(ValueError, match=rf"EndId \({end_id}\) is not within acceptable range"):
-        PyExecutor._validate_token_id_range(executor, request)
+        PyExecutor._validate_token_id_range(
+            executor,
+            request,
+        )
 
 
 @pytest.mark.parametrize(
@@ -290,10 +452,14 @@ def test_validate_token_id_range_rejects_end_id(end_id) -> None:
 def test_validate_token_id_range_accepts_encoder_decoder_end_id(model_class_name, end_id) -> None:
     model = Mock(spec=getattr(torch_models, model_class_name))
     object.__setattr__(model, "lm_head", types.SimpleNamespace(num_embeddings=128))
-    executor = types.SimpleNamespace(model_engine=types.SimpleNamespace(model=model))
-    request = types.SimpleNamespace(py_end_id=end_id)
+    executor = make_partial_executor(
+        is_encoder_decoder=True,
+        model_engine=types.SimpleNamespace(model=model),
+        _num_embeddings=model.lm_head.num_embeddings,
+    )
+    request = _request_with_end_id(end_id)
 
-    PyExecutor._validate_token_id_range(executor, request)
+    executor._validate_token_id_range(request)
 
 
 @pytest.mark.parametrize(
@@ -308,11 +474,15 @@ def test_validate_token_id_range_accepts_encoder_decoder_end_id(model_class_name
 def test_validate_token_id_range_rejects_encoder_decoder_end_id(model_class_name, end_id) -> None:
     model = Mock(spec=getattr(torch_models, model_class_name))
     object.__setattr__(model, "lm_head", types.SimpleNamespace(num_embeddings=128))
-    executor = types.SimpleNamespace(model_engine=types.SimpleNamespace(model=model))
-    request = types.SimpleNamespace(py_end_id=end_id)
+    executor = make_partial_executor(
+        is_encoder_decoder=True,
+        model_engine=types.SimpleNamespace(model=model),
+        _num_embeddings=model.lm_head.num_embeddings,
+    )
+    request = _request_with_end_id(end_id)
 
     with pytest.raises(ValueError, match=rf"EndId \({end_id}\) is not within acceptable range"):
-        PyExecutor._validate_token_id_range(executor, request)
+        executor._validate_token_id_range(request)
 
 
 def _make_remote_tail_executor_and_request(
@@ -421,7 +591,8 @@ def test_completed_remote_tail_receive_restarts_local_context(tail_start: int) -
         state=LlmRequestState.DISAGG_GENERATION_TRANS_COMPLETE,
         py_csa2_remote_tail_mode="source",
     )
-    executor = types.SimpleNamespace(active_requests=[destination, pending, source])
+    executor = object.__new__(PyExecutor)
+    executor.active_requests = [destination, pending, source]
 
     PyExecutor._activate_completed_remote_tails(executor)
 
@@ -468,16 +639,95 @@ def test_context_model_without_decoder_rejects_non_context_requests(
         PyExecutor._configure_csa2_remote_tail(executor, request)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    ("request_type", "max_new_tokens", "overlap", "rejected"),
+    [
+        (LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY, 1, False, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 2, False, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION, 1, True, False),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 2, True, True),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 2, False, False),
+        (LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY, 1, True, False),
+    ],
+)
+def test_dspark_context_worker_rejects_requests_that_would_decode(
+    request_type: LlmRequestType, max_new_tokens: int, overlap: bool, rejected: bool
+) -> None:
+    executor = types.SimpleNamespace(
+        model_engine=types.SimpleNamespace(_dspark_context_worker=True),
+        disable_overlap_scheduler=not overlap,
+        _configure_csa2_remote_tail=Mock(),
+        _is_kv_manager_v2=True,
+        kv_cache_manager=types.SimpleNamespace(validate_completion_capacity=Mock()),
+        kv_cache_transceiver=None,
+        max_beam_width=1,
+        _validate_token_id_range=Mock(),
+        _validate_embedding_bias=Mock(),
+        _validate_request_budget=Mock(),
+        sampler=Mock(),
+    )
+    request = LlmRequest(
+        request_id=41,
+        max_new_tokens=max_new_tokens,
+        input_tokens=[1, 2, 3],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+        llm_request_type=request_type,
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="DSpark context worker cannot run decode"):
+            PyExecutor._validate_request(executor, request)
+        executor.kv_cache_manager.validate_completion_capacity.assert_not_called()
+        executor.sampler.validate_request.assert_not_called()
+    else:
+        PyExecutor._validate_request(executor, request)
+        executor.kv_cache_manager.validate_completion_capacity.assert_called_once_with(request)
+        executor.sampler.validate_request.assert_called_once_with(request)
+
+
+@pytest.mark.parametrize("reserves_completion", [False, True])
+def test_arrival_leaves_guaranteed_no_evict_to_the_budget_check(reserves_completion: bool) -> None:
+    """Under GUARANTEED_NO_EVICT the budget check rejects an impossible request on arrival."""
+    executor = types.SimpleNamespace(
+        model_engine=types.SimpleNamespace(),
+        _configure_csa2_remote_tail=Mock(),
+        _is_kv_manager_v2=True,
+        kv_cache_manager=types.SimpleNamespace(
+            reserves_completion=reserves_completion, validate_completion_capacity=Mock()
+        ),
+        kv_cache_transceiver=None,
+        max_beam_width=1,
+        _validate_token_id_range=Mock(),
+        _validate_embedding_bias=Mock(),
+        _validate_request_budget=Mock(),
+        sampler=Mock(),
+    )
+    request = LlmRequest(
+        request_id=42,
+        max_new_tokens=2,
+        input_tokens=[1, 2, 3],
+        sampling_config=SamplingConfig(),
+        is_streaming=False,
+    )
+    PyExecutor._validate_request(executor, request)
+    executor._validate_request_budget.assert_called_once_with(request)
+    if reserves_completion:
+        executor.kv_cache_manager.validate_completion_capacity.assert_not_called()
+    else:
+        executor.kv_cache_manager.validate_completion_capacity.assert_called_once_with(request)
+
+
 @pytest.mark.parametrize("is_warmup", [False, True])
 @pytest.mark.parametrize("has_transceiver", [False, True])
 def test_context_model_capacity_profile_uses_real_dummy_requests(
     is_warmup: bool, has_transceiver: bool
 ) -> None:
     from tensorrt_llm._torch.pyexecutor._util import KvCacheCreator
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.llm_request import executor_request_to_llm_request
 
-    creator = object.__new__(KvCacheCreator)
-    creator._model_engine = types.SimpleNamespace(
+    model_engine = types.SimpleNamespace(
         model=types.SimpleNamespace(
             model_config=types.SimpleNamespace(
                 pretrained_config=types.SimpleNamespace(vocab_size=512)
@@ -485,9 +735,28 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
         ),
         use_mrope=False,
     )
-    creator._max_num_tokens = 256
-    creator._max_beam_width = 1
-    creator._mapping = types.SimpleNamespace(enable_attention_dp=False)
+    with patch.object(
+        KvCacheCreator, "_get_model_kv_cache_manager_cls", return_value=KVCacheManager
+    ):
+        creator = KvCacheCreator(
+            model_engine=model_engine,
+            mapping=Mapping(),
+            net_max_seq_len=256,
+            kv_connector_manager=None,
+            max_num_tokens=256,
+            max_beam_width=1,
+            tokens_per_block=32,
+            max_seq_len=256,
+            max_batch_size=1,
+            kv_cache_config=KvCacheConfig(),
+            llm_args=types.SimpleNamespace(
+                cache_transceiver_config=None, disable_overlap_scheduler=False
+            ),
+            speculative_config=None,
+            sparse_attention_config=None,
+            profiling_stage_data=None,
+            is_disagg=False,
+        )
     (dummy,) = creator._create_dummy_context_requests(256)
     request = executor_request_to_llm_request(
         41, dummy, child_req_ids=[], exclude_last_generation_logits=False
@@ -498,13 +767,14 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
     if not has_transceiver:
         executor.kv_cache_transceiver = None
     executor.max_beam_width = 1
-    executor.kv_cache_manager = None
+    executor.kv_cache_manager = Mock(spec=KVCacheManagerV2)
     executor.sampler = Mock()
     executor._configure_csa2_remote_tail = types.MethodType(
         PyExecutor._configure_csa2_remote_tail, executor
     )
     executor._validate_token_id_range = Mock()
     executor._validate_request_budget = Mock()
+    executor._validate_embedding_bias = Mock()
 
     if is_warmup:
         PyExecutor._validate_request(executor, request)
@@ -523,6 +793,78 @@ def test_context_model_capacity_profile_uses_real_dummy_requests(
     assert request.context_remaining_length == 256
     assert request.py_csa2_remote_tail_mode is None
     assert request.py_csa2_remote_tail_start is None
+
+
+def _retention(
+    decode_duration_ms: int | None = None, range_duration_ms: int | None = None
+) -> KvCacheRetentionConfig:
+    token_range = KvCacheRetentionConfig.TokenRangeRetentionConfig(
+        0,
+        None,
+        80,
+        None if range_duration_ms is None else timedelta(milliseconds=range_duration_ms),
+    )
+    return KvCacheRetentionConfig(
+        [token_range],
+        decode_retention_priority=50,
+        decode_duration_ms=(
+            None if decode_duration_ms is None else timedelta(milliseconds=decode_duration_ms)
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "retention, enable_block_reuse, has_cp_helix, has_transceiver, rejected",
+    [
+        (_retention(decode_duration_ms=100), True, True, False, True),
+        (_retention(range_duration_ms=100), True, True, False, True),
+        (_retention(), True, True, False, False),
+        (_retention(decode_duration_ms=100), False, True, False, False),
+        (_retention(decode_duration_ms=100), True, False, False, False),
+        (_retention(decode_duration_ms=100), True, True, True, False),
+    ],
+    ids=["decode_duration", "range_duration", "priority_only", "no_reuse", "no_helix", "disagg"],
+)
+def test_retention_duration_rejected_with_reuse_under_agg_helix(
+    retention: KvCacheRetentionConfig,
+    enable_block_reuse: bool,
+    has_cp_helix: bool,
+    has_transceiver: bool,
+    rejected: bool,
+) -> None:
+    """Each aggregated helix CP rank would expire a retention duration on its
+    own clock and evict different blocks; priorities alone stay rank-invariant."""
+    executor = types.SimpleNamespace(
+        _configure_csa2_remote_tail=Mock(),
+        _is_kv_manager_v2=True,
+        _kv_connector_moves_kv=False,
+        kv_cache_manager=types.SimpleNamespace(
+            enable_block_reuse=enable_block_reuse, validate_completion_capacity=Mock()
+        ),
+        dist=types.SimpleNamespace(
+            mapping=types.SimpleNamespace(has_cp_helix=lambda: has_cp_helix), pp_size=1
+        ),
+        kv_cache_transceiver=(
+            types.SimpleNamespace(pipeline_transfer_enabled=False) if has_transceiver else None
+        ),
+        _validate_token_id_range=Mock(),
+        _validate_embedding_bias=Mock(),
+        sampler=Mock(),
+        model_engine=None,
+        _validate_request_budget=Mock(),
+    )
+    request = types.SimpleNamespace(
+        raise_if_validation_failed=Mock(),
+        kv_cache_retention_config=retention,
+        py_disaggregated_params=None,
+        sampling_config=None,
+        py_multimodal_data=None,
+    )
+    if rejected:
+        with pytest.raises(ValueError, match="retention duration_ms is not supported"):
+            PyExecutor._validate_request(executor, request)
+    else:
+        PyExecutor._validate_request(executor, request)
 
 
 @pytest.mark.parametrize(
@@ -601,6 +943,7 @@ def test_context_model_without_decoder_requires_replay_configuration(
         ("py_beam_width", 2, "requires beam_width == 1"),
         ("py_return_context_logits", True, "does not support context logits"),
         ("py_multimodal_data", {"image": object()}, "supports text prompts only"),
+        ("py_prompt_embeds", object(), "does not support prompt_embeds"),
     ],
 )
 def test_remote_tail_short_prompt_rejects_unsupported_requests(
@@ -613,14 +956,16 @@ def test_remote_tail_short_prompt_rejects_unsupported_requests(
         PyExecutor._configure_csa2_remote_tail(executor, request)
 
 
-@pytest.mark.parametrize("context_only", [False, True])
-def test_remote_tail_short_prompt_rejects_block_reuse(context_only: bool) -> None:
-    executor, request = _make_remote_tail_executor_and_request(64, context_only)
-    executor.resource_manager.resource_managers[
-        ResourceManagerType.KV_CACHE_MANAGER
-    ].enable_block_reuse = True
+def test_remote_tail_destination_rejects_prompt_embeds_identity() -> None:
+    # A generation-only request carries the rows' identity but no rows to replay.
+    from tensorrt_llm.inputs.prompt_embeds import build_prompt_embeds
 
-    with pytest.raises(ValueError, match="requires block reuse to be disabled"):
+    executor, request = _make_remote_tail_executor_and_request(64, context_only=False)
+    request.py_llm_request_type = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    request.py_disaggregated_params.remote_tail_start = 0
+    request.py_prompt_embeds = build_prompt_embeds([0] * 64, torch.ones(64, 4))[1].identity_only()
+
+    with pytest.raises(ValueError, match="does not support prompt_embeds"):
         PyExecutor._configure_csa2_remote_tail(executor, request)
 
 
@@ -646,9 +991,14 @@ def test_remote_tail_rejects_replay_window_larger_than_batch(limited_by: str) ->
 
 
 def test_model_without_remote_tail_does_not_inspect_request() -> None:
-    executor = types.SimpleNamespace(model_engine=types.SimpleNamespace(model=None))
+    executor = object.__new__(PyExecutor)
+    executor.model_engine = types.SimpleNamespace(model=None)
+    request = _request_with_end_id(None)
 
-    PyExecutor._configure_csa2_remote_tail(executor, types.SimpleNamespace())
+    with patch.object(
+        LlmRequest, "__getattribute__", side_effect=AssertionError("Request must not be read")
+    ):
+        executor._configure_csa2_remote_tail(request)
 
 
 def _make_admission_executor(model, requests):
@@ -668,25 +1018,112 @@ def _make_admission_executor(model, requests):
         _configure_csa2_remote_tail=Mock(),
         _validate_token_id_range=Mock(),
         _validate_request_budget=Mock(),
+        _validate_embedding_bias=Mock(),
         _handle_errors=Mock(),
+        _postlaunch_items=[],
+        is_shutdown=False,
+        control_requests=[],
+        _num_embeddings=1234,
     )
     executor._validate_request = types.MethodType(PyExecutor._validate_request, executor)
+    executor._respond_if_invalid = types.MethodType(PyExecutor._respond_if_invalid, executor)
     return executor
 
 
 def _make_admission_request(request_id: int) -> types.SimpleNamespace:
-    return types.SimpleNamespace(
+    return make_llm_request_stub(
         request_id=request_id,
+        child_requests=[],
+        py_embedding_bias=None,
+        is_generation_only_request=False,
         py_disaggregated_params=None,
         sampling_config=None,
-        kv_cache_retention_config=None,
+        raise_if_validation_failed=Mock(),
+    )
+
+
+@pytest.mark.parametrize("offload", [False, True], ids=["resident", "offload"])
+@pytest.mark.parametrize(
+    "request_type",
+    [
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_ONLY,
+        LlmRequestType.LLMREQUEST_TYPE_CONTEXT_AND_GENERATION,
+    ],
+    ids=["context_only", "context_and_generation"],
+)
+def test_sparse_offload_admission_fails_only_prefill_request(
+    offload: bool, request_type: LlmRequestType
+) -> None:
+    def make_request(request_id: int, kind: LlmRequestType) -> LlmRequest:
+        return LlmRequest(
+            request_id=request_id,
+            max_new_tokens=16,
+            input_tokens=[1, 2, 3],
+            sampling_config=SamplingConfig(1),
+            is_streaming=False,
+            draft_tokens=None,
+            llm_request_type=kind,
+        )
+
+    generation_only = LlmRequestType.LLMREQUEST_TYPE_GENERATION_ONLY
+    requests = [
+        make_request(1, generation_only),
+        make_request(2, request_type),
+        make_request(3, generation_only),
+    ]
+    assert requests[0].is_disagg_generation_init_state
+    assert requests[2].is_disagg_generation_init_state
+    existing = make_request(0, generation_only)
+    existing.state = LlmRequestState.GENERATION_IN_PROGRESS
+    executor = _make_admission_executor(None, requests)
+    executor._decode_only = offload
+    executor.active_requests.append(existing)
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    expected = [requests[0], requests[2]] if offload else requests
+    assert admitted == expected
+    assert executor.active_requests == [existing, *expected]
+    assert [call.args[0] for call in executor.sampler.validate_request.call_args_list] == expected
+    if offload:
+        executor._handle_errors.assert_called_once_with(
+            "Sparse KV offload supports generation-only requests; route prefill to a context worker.",
+            requests=[requests[1]],
+            charge_budget=False,
+        )
+    else:
+        executor._handle_errors.assert_not_called()
+
+    followup = make_request(4, generation_only)
+    executor._fetch_new_requests.return_value = [followup]
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [followup]
+    assert executor.active_requests == [existing, *expected, followup]
+    assert executor._handle_errors.call_count == int(offload)
+
+
+@pytest.mark.parametrize("bad_id", [-1, 10])
+def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
+    model = types.SimpleNamespace(embedding_bias_vocab_size=10)
+    requests = [_make_admission_request(i) for i in range(3)]
+    for request, token_id in zip(requests, (0, bad_id, 9)):
+        request.py_embedding_bias = ((token_id, 1.0),)
+    executor = _make_admission_executor(model, requests)
+    executor._num_embeddings = None
+    executor._validate_embedding_bias = types.MethodType(
+        PyExecutor._validate_embedding_bias, executor
+    )
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._handle_errors.assert_called_once_with(
+        "Embedding bias index must be in [0, 9]", requests=[requests[1]], charge_budget=False
     )
 
 
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 
-    def validate_request(request) -> None:
+    def validate_request(request: types.SimpleNamespace) -> None:
         if request.request_id == 1:
             raise ValueError("frame too large")
 
@@ -705,21 +1142,511 @@ def test_model_validation_fails_only_the_request_it_rejects() -> None:
     assert executor._validate_request_budget.call_count == 2
 
 
+def test_failed_parent_fails_its_child_sequences() -> None:
+    parent, child, other = (_make_admission_request(i) for i in (1, 10, 2))
+    parent.child_requests = [child]
+
+    def validate_request(request: types.SimpleNamespace) -> None:
+        if request.request_id == 1:
+            raise ValueError("over budget")
+
+    model = types.SimpleNamespace(validate_request=Mock(side_effect=validate_request))
+    executor = _make_admission_executor(model, [parent, child, other])
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    assert admitted == [other]
+    executor._handle_errors.assert_called_once_with(
+        "over budget", requests=[parent, child], charge_budget=False
+    )
+    assert [call.args[0] for call in model.validate_request.call_args_list] == [parent, other]
+
+
+@pytest.mark.parametrize("child_first", [False, True])
+@pytest.mark.parametrize("separate_calls", [False, True])
+def test_failed_sequence_group_gets_one_error_response(
+    child_first: bool, separate_calls: bool
+) -> None:
+    group = SequenceGroupState(size=2)
+
+    def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            is_child=parent_id is not None,
+            parent_request_id=parent_id,
+            py_client_id=7,
+            context_remaining_length=0,
+            py_sequence_group=group,
+        )
+
+    parent, child = sequence(1, None), sequence(10, 1)
+    executor = MagicMock(
+        enable_attention_dp=False,
+        kv_connector_manager=None,
+        _fatal_error=None,
+        active_requests=[parent, child],
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+    )
+    executor._transfer_owns_request_blocks.return_value = False
+    executor._held_transfer_failures.return_value = {}
+    executor._publish_responses_and_terminate = types.MethodType(
+        PyExecutor._publish_responses_and_terminate, executor
+    )
+    ended_groups: dict = {}
+    executor._ended_sequence_groups.return_value = ended_groups
+
+    failed = [child, parent] if child_first else [parent, child]
+    for requests in [failed[:1], failed[1:]] if separate_calls else [failed]:
+        PyExecutor._handle_errors(executor, "over budget", requests=requests, charge_budget=False)
+
+    responses = [
+        (req_id, response.request_id, response.has_error(), response.error_msg)
+        for call in executor._enqueue_responses.call_args_list
+        for req_id, response in call.args[0]
+    ]
+    assert responses == [(1, 1, True, "over budget")]
+    assert ended_groups == {id(group): group}
+    assert executor.active_requests == []
+    assert [call.args[0] for call in executor._terminate_request.call_args_list] == failed
+
+
+def test_child_waits_for_its_groups_buffered_error() -> None:
+    executor = types.SimpleNamespace(_pending_transfer_responses=[(1, object())])
+    child = types.SimpleNamespace(py_request_id=10, is_child=True, parent_request_id=1)
+    other = types.SimpleNamespace(py_request_id=20, is_child=True, parent_request_id=2)
+
+    assert PyExecutor._has_pending_response(executor, child)
+    assert not PyExecutor._has_pending_response(executor, other)
+
+
+@pytest.mark.parametrize("single", [False, True], ids=["await_any", "await_single"])
+def test_sequence_group_drains_in_publication_order(single: bool) -> None:
+    """A child's error drains after the group's tokens, and nothing drains after it."""
+    group = SequenceGroupState(size=2)
+
+    def sequence(request_id: int, parent_id: int | None) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            is_child=parent_id is not None,
+            parent_request_id=parent_id,
+            py_client_id=7,
+            context_remaining_length=0,
+            py_sequence_group=group,
+            py_decoding_iter=1,
+            py_batch_idx=None,
+        )
+
+    def token(request: types.SimpleNamespace, **_: object) -> LlmResponse:
+        # As LlmRequest.create_response: a child answers under its parent's id.
+        return LlmResponse(
+            request_id=request.parent_request_id if request.is_child else request.py_request_id,
+            result=types.SimpleNamespace(is_final=False, sequence=request.py_request_id),
+            client_id=request.py_client_id,
+        )
+
+    parent, child = sequence(1, None), sequence(10, 1)
+    channel = ResponseChannel()
+    executor = MagicMock(
+        enable_attention_dp=False,
+        kv_connector_manager=None,
+        _fatal_error=None,
+        active_requests=[parent, child],
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+    )
+    executor._transfer_owns_request_blocks.return_value = False
+    executor._held_transfer_failures.return_value = {}
+    executor._publish_responses_and_terminate = types.MethodType(
+        PyExecutor._publish_responses_and_terminate, executor
+    )
+    executor._enqueue_responses.side_effect = channel.publish
+
+    with patch("tensorrt_llm._torch.pyexecutor.py_executor.prepare_response", side_effect=token):
+        PyExecutor._handle_first_token_response(
+            executor, types.SimpleNamespace(generation_requests=[parent, child])
+        )
+    PyExecutor._handle_errors(executor, "bad grammar", requests=[child], charge_budget=False)
+    # The surviving parent's last token, published in the same pass.
+    channel.publish([(1, token(parent))])
+    drained = (
+        channel.await_single(1, 0, **_NO_EXECUTOR_ERROR)
+        if single
+        else channel.await_any(0, **_NO_SHUTDOWN)
+    )
+
+    assert [(r.request_id, r.error_msg, getattr(r.result, "sequence", None)) for r in drained] == [
+        (1, None, 1),
+        (1, None, 10),
+        (1, "bad grammar", None),
+    ]
+
+    # The single-process worker ends the shared result on the error; every
+    # token before it still finds the result.
+    delivered = []
+    worker = types.SimpleNamespace(
+        result_queue=None,
+        _results={7: types.SimpleNamespace(queue=types.SimpleNamespace(put=delivered.append))},
+        _refused_client_ids=set(),
+    )
+    worker.return_queue = types.MethodType(BaseWorker.return_queue, worker)
+    worker._pop_result = worker._results.pop
+    with patch("tensorrt_llm.executor.base_worker._maybe_wrap_response", lambda _, r: r):
+        AwaitResponseHelper.handle_for_worker(types.SimpleNamespace(worker=worker), drained)
+    assert delivered == drained
+    assert worker._results == {}
+
+    # After a reader took the error, a later token of the group stays dropped;
+    # another group still delivers.
+    other = sequence(2, None)
+    other.py_sequence_group = SequenceGroupState()
+    channel.publish([(1, token(parent)), (2, token(other))])
+    assert channel.await_single(1, 0, **_NO_EXECUTOR_ERROR) == []
+    assert [(r.request_id, r.result.sequence) for r in channel.await_any(0, **_NO_SHUTDOWN)] == [
+        (2, 2)
+    ]
+
+    # A later request reusing the key, whose group retired on another rank, delivers.
+    reused = sequence(1, None)
+    reused.py_client_id = 8
+    channel.publish([(1, token(reused))])
+    assert [r.client_id for r in channel.await_single(1, 0, **_NO_EXECUTOR_ERROR)] == [8]
+    assert 1 not in channel._ended
+
+
+_NO_SHUTDOWN = {"is_shutdown": lambda: False}
+_NO_EXECUTOR_ERROR = {
+    **_NO_SHUTDOWN,
+    "read_error": lambda: None,
+    "mark_error_delivered": lambda: None,
+}
+
+
+def test_ended_sequence_group_retires_without_another_response() -> None:
+    """A group's surviving sequence retires silently, and its key reopens once every sequence retired."""
+    group = SequenceGroupState(error_sent=True, size=2)
+    # A streaming step that would emit, were the group not ended.
+    parent = _make_gen_only_stream_request(1, decoding_iter=20)
+    parent.is_generation_only_request = False
+    parent.is_disagg_context_transmission_state = False
+    parent.is_disagg_context_complete_state = False
+    parent.py_sequence_group = group
+    executor = _make_stream_executor([parent])
+    executor.should_exclude_last_generation_logits = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._terminate_request = MagicMock()
+    executor._ended_groups = {id(group): group}
+
+    PyExecutor._handle_responses(executor)
+
+    parent.create_response.assert_not_called()
+    assert parent.state == LlmRequestState.GENERATION_COMPLETE
+    executor._enqueue_responses.assert_called_once_with([])
+    executor._terminate_request.assert_called_once_with(parent)
+    assert executor.active_requests == []
+
+    channel = ResponseChannel()
+    channel.publish(
+        [(1, LlmResponse(request_id=1, error_msg="bad grammar", ends_sequence_group=True))]
+    )
+    channel.await_any(0, **_NO_SHUTDOWN)
+    executor._response_channel = channel
+    executor.gather_all_responses = False
+    executor._free_request_resources = MagicMock()
+    executor._release_multimodal_resources = MagicMock()
+    executor._can_release_request = MagicMock(return_value=True)
+
+    def late_token() -> list[LlmResponse]:
+        channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
+        return channel.await_any(0, **_NO_SHUTDOWN)
+
+    # The parent's first termination only pauses it, which is no retirement;
+    # a failed KV transfer ends it as a finish does.
+    running, transfer_error = (
+        LlmRequestState.GENERATION_IN_PROGRESS,
+        LlmRequestState.DISAGG_TRANS_ERROR,
+    )
+    for request_id, is_child, finished, state, reopened in [
+        (1, False, False, running, False),
+        (10, True, True, running, False),
+        (1, False, False, transfer_error, True),
+    ]:
+        PyExecutor._do_terminate_request(
+            executor,
+            types.SimpleNamespace(
+                py_request_id=request_id,
+                is_child=is_child,
+                parent_request_id=1 if is_child else None,
+                is_finished=finished,
+                state=state,
+                py_sequence_group=group,
+                py_request_terminated=False,
+            ),
+        )
+        assert bool(late_token()) is reopened
+    assert executor._ended_groups == {}
+
+
+@pytest.mark.parametrize("pp", [True, False])
+def test_ended_group_survivor_queued_in_another_microbatch_stays(pp: bool) -> None:
+    """A survivor queued in a microbatch other than the handled one is not retired yet.
+
+    Under PP that includes one still in prefill, whose queued chunk carries no inflight id.
+    """
+    group = SequenceGroupState(error_sent=True, size=5)
+
+    def survivor(request_id: int, prefilling: bool = False) -> types.SimpleNamespace:
+        return types.SimpleNamespace(
+            py_request_id=request_id,
+            py_sequence_group=group,
+            is_disagg_context_transmission_state=False,
+            is_disagg_context_complete_state=False,
+            is_context_init_state=prefilling,
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+        )
+
+    queued, handled, idle, prefilling = survivor(1), survivor(10), survivor(11), survivor(12, True)
+    # Its context KV is still being sent: it stays until the transfer completes.
+    transmitting = survivor(13)
+    transmitting.is_disagg_context_transmission_state = True
+    transmitting.state = LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+    executor = _make_stream_executor([queued, handled, idle, prefilling, transmitting])
+    executor._ended_groups = {id(group): group}
+    # Outside PP no microbatch is being handled: only request 1 has a step in flight.
+    executor.inflight_req_ids = {1, 10} if pp else {1}
+
+    survivors = PyExecutor._take_ended_group_survivors(executor, [10] if pp else None)
+
+    staying = [queued, prefilling, transmitting] if pp else [queued, transmitting]
+    assert survivors == [r for r in [handled, idle, prefilling] if r not in staying]
+    assert executor.active_requests == staying
+    assert queued.state == LlmRequestState.GENERATION_IN_PROGRESS
+    assert transmitting.state == LlmRequestState.DISAGG_CONTEXT_TRANS_IN_PROGRESS
+
+
+def test_ended_group_key_stays_closed_for_its_staged_responses() -> None:
+    """A sibling response staged before its group retired is dropped when the stage flushes afterwards."""
+    group = SequenceGroupState(error_sent=True, size=2)
+    channel = ResponseChannel()
+    channel.publish(
+        [(1, LlmResponse(request_id=1, error_msg="bad grammar", ends_sequence_group=True))]
+    )
+    channel.await_any(0, **_NO_SHUTDOWN)
+    executor = _make_stream_executor([])
+    executor._response_channel = channel
+    executor.gather_all_responses = False
+    executor._free_request_resources = MagicMock()
+    executor._release_multimodal_resources = MagicMock()
+    executor._can_release_request = MagicMock(return_value=True)
+    executor._staged_responses = channel.route(
+        [(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))]
+    )
+    executor._staged_retirements = []
+
+    for request_id, is_child in [(10, True), (1, False)]:
+        PyExecutor._do_terminate_request(
+            executor,
+            types.SimpleNamespace(
+                py_request_id=request_id,
+                is_child=is_child,
+                parent_request_id=1 if is_child else None,
+                is_finished=True,
+                py_sequence_group=group,
+                py_request_terminated=False,
+            ),
+        )
+    PyExecutor._flush_staged_responses(executor)
+
+    assert not channel.await_any(0, **_NO_SHUTDOWN)
+    channel.publish([(1, LlmResponse(request_id=1, result=types.SimpleNamespace()))])
+    assert channel.await_any(0, **_NO_SHUTDOWN)
+
+
+@pytest.mark.parametrize("cancel_releases", [False, True])
+def test_ended_sequence_group_waits_for_an_unpinned_send(cancel_releases: bool) -> None:
+    """A surviving sequence whose pipelined send reads its blocks unpinned is cancelled, and parked until it lets go."""
+    request = _make_gen_only_stream_request(1, decoding_iter=20)
+    request.is_generation_only_request = False
+    request.is_context_only_request = True
+    request.is_disagg_context_transmission_state = False
+    request.is_disagg_context_complete_state = False
+    request.state = LlmRequestState.CONTEXT_INIT
+    group = SequenceGroupState(error_sent=True, size=2)
+    request.py_sequence_group = group
+    executor = _make_stream_executor([request])
+    executor._ended_groups = {id(group): group}
+    executor.should_exclude_last_generation_logits = False
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._terminate_request = MagicMock()
+    in_flight = [True]
+    executor.kv_cache_transceiver = MagicMock()
+    executor.kv_cache_transceiver.has_inflight_transfer.side_effect = lambda _: in_flight[0]
+    executor.async_transfer_manager = MagicMock()
+    executor.async_transfer_manager.requests_in_transfer.return_value = set()
+
+    def cancel(_: object) -> bool:
+        in_flight[0] = not cancel_releases
+        return cancel_releases
+
+    executor._disagg_coordinator = MagicMock()
+    executor.disagg.request_cancellation.side_effect = cancel
+
+    PyExecutor._handle_responses(executor)
+
+    executor.disagg.request_cancellation.assert_called_once_with(request)
+    if cancel_releases:
+        request.create_response.assert_not_called()
+        executor._terminate_request.assert_called_once_with(request)
+        assert executor.active_requests == []
+        assert executor._held_transfer_failures() == {}
+        return
+    executor._terminate_request.assert_not_called()
+    assert executor.active_requests == [request]
+    assert request.state == LlmRequestState.CONTEXT_INIT
+
+    executor._handle_errors = MagicMock()
+    PyExecutor._sweep_transfer_held_failures(executor)
+    executor._handle_errors.assert_not_called()
+    in_flight[0] = False
+    PyExecutor._sweep_transfer_held_failures(executor)
+    executor._handle_errors.assert_called_once_with(
+        "sequence group failed", requests=[request], charge_budget=False
+    )
+
+
+@pytest.mark.parametrize("replicas", [None, 1, 2])
+def test_inline_encoder_admission_rejects_only_incomplete_distributed_requests(replicas):
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.models.modeling_multimodal_mixin import (
+        MultimodalModelMixin,
+        make_multimodal_encoder_model_config,
+    )
+    from tensorrt_llm.inputs.multimodal import (
+        MULTIMODAL_ENCODER_ITEM_METADATA_KEY,
+        MultimodalItemMetadata,
+    )
+    from tensorrt_llm.llmapi.llm_args import MultimodalConfig
+    from tensorrt_llm.mapping import Mapping
+
+    config = ModelConfig(
+        mapping=Mapping(world_size=2, tp_size=2),
+        multimodal_config=MultimodalConfig(encoder_data_parallel_size=replicas),
+    )
+    make_multimodal_encoder_model_config(config)
+    record = MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[1])
+    payloads = [
+        {"image": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: record},
+        {"image": {}},
+        {"image": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: MultimodalItemMetadata([("image", 0)])},
+        {"image": {}, "video": {}, MULTIMODAL_ENCODER_ITEM_METADATA_KEY: record},
+        {"multimodal_embedding": torch.ones(1, 1)},
+    ]
+    requests = [_make_admission_request(i) for i in range(len(payloads))]
+    for request, data in zip(requests, payloads, strict=True):
+        request.py_multimodal_data = data
+
+    class Model(MultimodalModelMixin, torch.nn.Module):
+        supports_mm_encoder_data_parallel = True
+
+    model = Model()
+    model.model_config = config
+    executor = _make_admission_executor(torch.compile(model, backend="eager"), requests)
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    if replicas == 2:
+        assert admitted == [requests[0], requests[4]]
+        errors = executor._handle_errors.call_args_list
+        assert [call.kwargs["requests"] for call in errors] == [[req] for req in requests[1:4]]
+        assert all("output_embedding_lengths" in call.args[0] for call in errors)
+    else:
+        assert admitted == requests
+        executor._handle_errors.assert_not_called()
+
+
+class DummyCausalLM(torch.nn.Module):
+    def __init__(self, *, disable_mm_encoder: bool = True, support_mm_disagg: bool = False) -> None:
+        super().__init__()
+        self.model_config = ModelConfig(disable_mm_encoder=disable_mm_encoder)
+        self.support_mm_disagg = support_mm_disagg
+
+
+def _mm_request(
+    data: dict | None,
+    request_id: int = 0,
+    kind: RequestType = RequestType.REQUEST_TYPE_CONTEXT_AND_GENERATION,
+) -> LlmRequest:
+    request = make_llm_request(request_id, kind, max_tokens=1)
+    request.py_multimodal_data = data
+    return request
+
+
+_NO_ENCODER = "has no local multimodal encoder"
+
+
+def test_raw_image_admission_follows_disable_mm_encoder() -> None:
+    image = _mm_request({"image": {"pixel_values": torch.ones(1)}})
+    text = _mm_request(None, request_id=1)
+    local = _make_admission_executor(DummyCausalLM(disable_mm_encoder=False), [])
+    local._validate_request(image)
+    audio = _mm_request(
+        {"audio": {"encoder_input_features": torch.ones(1), "encoder_output_len": torch.ones(1)}}
+    )
+    local._validate_request(audio)
+
+    executor = _make_admission_executor(DummyCausalLM(), [image, text])
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
+    executor._handle_errors.assert_called_once_with(
+        "DummyCausalLM has no local multimodal encoder for image",
+        requests=[image],
+        charge_budget=False,
+    )
+
+
+def test_raw_audio_prefill_is_rejected_without_an_encoder() -> None:
+    audio = _mm_request({"audio": {"input_audio_features": torch.ones(1, 1, 1)}})
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        _make_admission_executor(DummyCausalLM(), [])._validate_request(audio)
+
+
+def test_attached_embeddings_need_model_support_without_an_encoder() -> None:
+    request = _mm_request(
+        {"multimodal_embedding": torch.ones(1, 2)}, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY
+    )
+    supported = DummyCausalLM(support_mm_disagg=True)
+    _make_admission_executor(supported, [])._validate_request(request)
+    with pytest.raises(ValueError, match="does not accept precomputed multimodal embeddings"):
+        _make_admission_executor(DummyCausalLM(), [])._validate_request(request)
+
+
+def test_generation_only_request_skips_encoder_admission() -> None:
+    executor = _make_admission_executor(DummyCausalLM(), [])
+    image = {"image": {"pixel_values": torch.ones(1)}}
+    executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_GENERATION_ONLY))
+    with pytest.raises(ValueError, match=_NO_ENCODER):
+        executor._validate_request(_mm_request(image, kind=RequestType.REQUEST_TYPE_CONTEXT_ONLY))
+
+
 def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
     for request, encoder_output_len in zip(requests, (16, 17, None)):
         request.try_get_encoder_output_len = lambda length=encoder_output_len: length
-    executor = _make_admission_executor(None, requests)
-    executor.model_engine.max_num_tokens = 16
-    executor.model_engine.encoder_max_num_tokens = 16
-    executor.resource_manager = Mock(
-        get_request_kv_block_budgets=Mock(return_value=[]),
-        get_resource_manager=Mock(return_value=None),
+    executor = make_partial_executor(
+        is_encoder_decoder=True,
+        model_engine=types.SimpleNamespace(
+            model=None, max_num_tokens=16, encoder_max_num_tokens=16
+        ),
+        resource_manager=Mock(
+            get_request_kv_block_budgets=Mock(return_value=[]),
+            get_resource_manager=Mock(return_value=None),
+        ),
+        _fetch_new_requests=Mock(return_value=requests),
+        _configure_csa2_remote_tail=Mock(),
+        _validate_token_id_range=Mock(),
+        _handle_errors=Mock(),
     )
-    for name in ("_validate_request_budget", "_validate_encoder_output_len"):
-        setattr(executor, name, types.MethodType(getattr(PyExecutor, name), executor))
 
-    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+    admitted = executor._fetch_and_activate_new_requests()
 
     assert admitted == [requests[0], requests[2]]
     assert executor.active_requests == [requests[0], requests[2]]
@@ -727,6 +1654,358 @@ def test_encoder_input_above_max_num_tokens_fails_only_that_request() -> None:
     (error_msg,), kwargs = executor._handle_errors.call_args
     assert "The number of encoder tokens (17) exceeds the limit value (16)" in error_msg
     assert kwargs == {"requests": [requests[1]], "charge_budget": False}
+
+
+def _nonfinite_logits_executor(requests: list) -> tuple[PyExecutor, list[tuple[int, LlmResponse]]]:
+    responses: list[tuple[int, LlmResponse]] = []
+    executor = make_partial_executor(
+        active_requests=list(requests),
+        _error_budget=Mock(),
+        _fatal_error=None,
+        _pending_transfer_responses=[],
+        _pending_response_terminations=[],
+        _enqueue_responses=Mock(side_effect=responses.extend),
+        _terminate_request=Mock(),
+        _wait_for_model_engine_input_copy=Mock(),
+        _transfer_owns_request_blocks=Mock(return_value=False),
+    )
+    return executor, responses
+
+
+def _sequence(request_id: int, parent_request_id: int | None = None) -> types.SimpleNamespace:
+    return make_llm_request_stub(
+        py_request_id=request_id,
+        is_child=parent_request_id is not None,
+        parent_request_id=parent_request_id,
+        py_client_id=None,
+    )
+
+
+def test_nonfinite_logits_fail_only_the_flagged_request() -> None:
+    requests = [_sequence(i) for i in range(3)]
+    state = SampleState(requests=requests, nonfinite_requests=[requests[1]])
+    executor, responses = _nonfinite_logits_executor(requests)
+
+    executor._handle_nonfinite_logits(state)
+
+    assert [(rid, r.error_msg) for rid, r in responses] == [(1, NONFINITE_LOGITS_ERROR)]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._terminate_request.assert_called_once_with(requests[1])
+    executor._error_budget.consume.assert_not_called()
+
+
+def test_nonfinite_logits_fail_the_sequence_group_sampled_with_it() -> None:
+    parent, other = _sequence(0), _sequence(2)
+    child = _sequence(1, parent_request_id=0)
+    # Not in the sampled batch, e.g. still loading its prefix through a connector.
+    loading_child = _sequence(3, parent_request_id=0)
+    state = SampleState(requests=[parent, child, other], nonfinite_requests=[child])
+    executor, _ = _nonfinite_logits_executor([parent, child, other, loading_child])
+    executor._handle_errors = Mock()
+
+    executor._handle_nonfinite_logits(state)
+
+    executor._handle_errors.assert_called_once_with(
+        NONFINITE_LOGITS_ERROR, requests=[parent, child], charge_budget=False
+    )
+
+
+def test_nonfinite_logits_group_is_not_handed_off_or_saved_before_it_fails() -> None:
+    # The healthy parent finishes in the step its child is flagged, and fails with it.
+    parent, child, other = _sequence(0), _sequence(1, parent_request_id=0), _sequence(2)
+    requests = [parent, child, other]
+    for request in requests:
+        request.is_finished = True
+    state = SampleState(requests=requests)
+
+    def update_requests(sample_state: SampleState, resource_manager: object) -> None:
+        sample_state.nonfinite_requests.append(child)
+
+    executor, responses = _nonfinite_logits_executor(requests)
+    executor.sampler = Mock(update_requests=Mock(side_effect=update_requests))
+    executor._accumulate_spec_dec_stats = Mock()
+    disagg = Mock()
+    executor._disagg_coordinator = disagg
+    executor.kv_connector_manager = Mock(capacity_only=False)
+    executor.disable_overlap_scheduler = True
+    executor._start_connector_async_save = Mock()
+
+    executor._update_requests(state)
+    executor._send_kv_async(requests)
+    assert disagg.send_completed_context.call_args.args[0] == [other]
+    executor._start_connector_async_save.assert_called_once_with(other)
+
+    executor._handle_nonfinite_logits(state)
+    # The group's error is published once, under the parent's id.
+    assert [(rid, r.error_msg) for rid, r in responses] == [(0, NONFINITE_LOGITS_ERROR)]
+    # The overlap batch scheduled before the failure still holds the group.
+    executor._start_connector_async_save.reset_mock()
+    executor._send_kv_async(requests)
+    assert disagg.send_completed_context.call_args.args[0] == [other]
+    executor._start_connector_async_save.assert_called_once_with(other)
+
+
+def test_nonfinite_logits_groups_get_no_first_token() -> None:
+    parent, child, other = _sequence(0), _sequence(1, parent_request_id=0), _sequence(2)
+    batch = BatchState(
+        scheduled_requests=ScheduledRequests(),
+        sample_state=SampleState(requests=[parent, child, other], nonfinite_requests=[child]),
+    )
+    executor, _ = _nonfinite_logits_executor([parent, child, other])
+    executor.capturable_guided_decoder = None
+
+    assert executor._failed_request_ids(batch) == {0, 1}
+
+
+def test_a_batch_whose_sampling_failed_has_no_nonfinite_logits() -> None:
+    # _sample_async returns None after a sampling error it already handled.
+    executor, responses = _nonfinite_logits_executor([_sequence(0)])
+    executor.capturable_guided_decoder = None
+
+    executor._handle_nonfinite_logits(None)
+
+    assert responses == []
+    batch = BatchState(scheduled_requests=ScheduledRequests(), sample_state=None)
+    assert executor._failed_request_ids(batch) == set()
+
+
+# Memory profiling gathers every response; serving does not.
+@pytest.mark.parametrize("gather_all_responses", [False, True])
+def test_attention_dp_nonfinite_errors_ride_on_the_batch_response_gather(
+    gather_all_responses: bool,
+) -> None:
+    requests = [_sequence(i) for i in range(2)]
+    batch = ScheduledRequests()
+    batch.generation_requests = list(requests)
+    executor, _ = _nonfinite_logits_executor(requests)
+    executor.enable_attention_dp = True
+    executor.dist = types.SimpleNamespace(rank=0, tp_size=2, pp_size=1, world_size=2)
+    executor._merged_transfer_flush = None
+    executor.gather_all_responses = gather_all_responses
+    executor.capturable_guided_decoder = None
+    executor.previous_batch = BatchState(
+        scheduled_requests=batch,
+        sample_state=SampleState(requests=requests, nonfinite_requests=list(requests)),
+    )
+    executor._update_v2_generation_resources = Mock()
+    executor._handle_canceled_requests = Mock()
+    executor.model_engine = types.SimpleNamespace(attn_metadata=None, kv_cache_dtype_byte_size=2.0)
+    executor.enable_iter_perf_stats = False
+    executor.enable_early_first_token_response = False
+    executor.perf_manager = types.SimpleNamespace(get_timestamp=lambda: 0, enabled=False)
+    executor._has_pending_preemption = Mock(return_value=False)
+    executor._disagg_coordinator = Mock()
+    # The real batch response path runs; only the transport and the release are stubbed.
+    del executor._enqueue_responses
+    events = []
+    executor._gather_and_publish_responses = Mock(
+        side_effect=lambda responses: events.append(("publish", list(responses)))
+    )
+    executor._terminate_request = Mock(
+        side_effect=lambda request: events.append(("terminate", request))
+    )
+
+    # Every remaining request fails, so no later iteration would flush them.
+    executor._process_previous_batch()
+
+    (publish, published), *terminations = events
+    assert publish == "publish"
+    assert [(rid, r.error_msg) for rid, r in published] == [
+        (0, NONFINITE_LOGITS_ERROR),
+        (1, NONFINITE_LOGITS_ERROR),
+    ]
+    assert terminations == [("terminate", request) for request in requests]
+    assert executor._merged_transfer_flush is None
+    assert executor.active_requests == []
+
+
+@pytest.mark.parametrize("declares_handoff", [False, True], ids=["undeclared", "declared"])
+def test_worker_without_encoder_fails_only_the_unsupported_requests(declares_handoff):
+    from tensorrt_llm._torch.modeling_v2.models.minimax_m3.minimax_m3_1_flash_nvfp4__sm_107__dep.modeling import (
+        ModelingV2MiniMaxM31FlashNvfp4Sm107Dep,
+    )
+    from tensorrt_llm.inputs.multimodal import MultimodalItemMetadata, MultimodalParams
+    from tensorrt_llm.inputs.registry import BaseMultimodalInputProcessor
+
+    cls = ModelingV2MiniMaxM31FlashNvfp4Sm107Dep
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.model_config = ModelConfig(
+        modeling_v2_target=cls,
+        pretrained_config=PretrainedConfig(vision_config={}),
+        disable_mm_encoder=True,
+    )
+    if declares_handoff:
+        model.support_mm_disagg = True
+    raw, embedded, generation, text = requests = [_make_admission_request(i) for i in range(4)]
+    embedded.py_multimodal_data = MultimodalParams.from_embeddings(
+        [torch.ones(1, 4)],
+        MultimodalItemMetadata([("image", 0)], output_embedding_lengths=[1]),
+        multimodal_positions=[0],
+        multimodal_lengths=[1],
+    ).multimodal_data
+    raw.py_multimodal_data = {
+        **embedded.py_multimodal_data,
+        "image": {"pixel_values": torch.zeros(1)},
+        "video": {"pixel_values_videos": torch.zeros(1)},
+        "audio": {"input_audio_features": torch.zeros(1)},
+    }
+    generation.is_generation_only_request = True
+    generation.py_multimodal_data = raw.py_multimodal_data
+    text.py_multimodal_data = {
+        "image": None,
+        "mrope_config": {"mrope_position_deltas": torch.zeros(1, 1)},
+    }
+    executor = _make_admission_executor(model, requests)
+    executor.model_engine.input_processor = Mock(spec=BaseMultimodalInputProcessor)
+
+    expected = [embedded, generation, text] if declares_handoff else [generation, text]
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == expected
+    assert executor.active_requests == expected
+    errors = executor._handle_errors.call_args_list
+    rejected = [raw] if declares_handoff else [raw, embedded]
+    assert [call.kwargs for call in errors] == [
+        {"requests": [request], "charge_budget": False} for request in rejected
+    ]
+    assert "no local multimodal encoder for image, video, audio" in errors[0].args[0]
+    if not declares_handoff:
+        assert "does not accept precomputed multimodal embeddings" in errors[1].args[0]
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "kimi_k31.kimi_k31_pro_nvfp4__sm_107__helix8.modeling:ModelingV2KimiK31ProNvfp4Sm107Helix8",
+        "kimi_k31.kimi_k31_pro_nvfp4__sm_107__dep16.modeling:ModelingV2KimiK31ProNvfp4Sm107Dep16",
+        "qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default.modeling:"
+        "Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2",
+    ],
+    ids=["helix8", "dep16", "qwen-disabled"],
+)
+def test_generation_only_image_request_activated_without_local_tower(target, monkeypatch):
+    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.{target}")
+    if target.startswith("qwen4_exp."):
+        config = ModelConfig(
+            pretrained_config=PretrainedConfig(), disable_mm_encoder=True, modeling_v2_target=cls
+        )
+        decoder = Mock(model_config=config, config=config.pretrained_config)
+        decoder.lm_head.num_embeddings = 8
+        monkeypatch.setattr(cls, "llm_class", Mock(return_value=decoder))
+        model = cls(config)
+    else:
+        model = cls.__new__(cls)
+        torch.nn.Module.__init__(model)
+        model.model_config = ModelConfig(modeling_v2_target=cls, disable_mm_encoder=True)
+        model.model = types.SimpleNamespace(_vision=None)
+
+    generation, context = [_make_admission_request(i) for i in range(2)]
+    generation.is_generation_only_request = True
+    for request in (generation, context):
+        request.py_prompt_token_bound = 1
+        request.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    executor = _make_admission_executor(model, [generation, context])
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [generation]
+    assert executor.active_requests == [generation]
+    executor._handle_errors.assert_called_once()
+    (message,), kwargs = executor._handle_errors.call_args
+    assert "no local multimodal encoder for image" in message
+    assert kwargs == {"requests": [context], "charge_budget": False}
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "kimi_k31_pro_nvfp4__sm_107__dep16.modeling:ModelingV2KimiK31ProNvfp4Sm107Dep16",
+        "kimi_k31_pro_nvfp4__sm_107__tep8.modeling:ModelingV2KimiK31ProNvfp4Sm107Tep8",
+    ],
+    ids=["dep16", "tep8"],
+)
+def test_k31_target_without_tower_fails_only_the_image_request(target):
+    cls = resolve_name(f"tensorrt_llm._torch.modeling_v2.models.kimi_k31.{target}")
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    # A checkpoint without vision_config: no tower, and disable_mm_encoder stays off.
+    model.model_config = ModelConfig(modeling_v2_target=cls)
+    model.model = types.SimpleNamespace(_vision=None)
+    image, generation, text = requests = [_make_admission_request(i) for i in range(3)]
+    for request in requests:
+        request.py_prompt_token_bound = 1
+    image.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    generation.is_generation_only_request = True
+    generation.py_multimodal_data = image.py_multimodal_data
+    executor = _make_admission_executor(model, requests)
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [generation, text]
+    executor._handle_errors.assert_called_once()
+    (message,), kwargs = executor._handle_errors.call_args
+    assert "this server runs no vision tower" in message
+    assert kwargs == {"requests": [image], "charge_budget": False}
+
+
+def test_encoder_prefill_worker_serves_text_on_the_qwen_composite(monkeypatch):
+    cls = resolve_name(
+        "tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_nvfp4__sm_10x__default"
+        ".modeling:Qwen38FlashNextNvfp4Sm10xDefaultForConditionalGenerationV2"
+    )
+    # The LLM arguments set disable_mm_encoder on a prefill worker under
+    # TLLM_MULTIMODAL_DISAGGREGATED=1.
+    config = ModelConfig(
+        pretrained_config=PretrainedConfig(
+            architectures=["Qwen4ExpForConditionalGeneration"], vision_config={}
+        ),
+        disable_mm_encoder=True,
+        modeling_v2_target=cls,
+    )
+    decoder = Mock(model_config=config, config=config.pretrained_config)
+    decoder.lm_head.num_embeddings = 8
+    monkeypatch.setattr(cls, "llm_class", Mock(return_value=decoder))
+    model = cls(config)
+    assert not model.mm_encoders
+
+    image, handoff, text = requests = [_make_admission_request(i) for i in range(3)]
+    for request in requests:
+        request.py_prompt_token_bound = 1
+    image.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    handoff.py_multimodal_data = {"multimodal_embedding": torch.ones(1, 4)}
+    executor = _make_admission_executor(model, requests)
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [text]
+    errors = executor._handle_errors.call_args_list
+    assert [call.kwargs for call in errors] == [
+        {"requests": [request], "charge_budget": False} for request in (image, handoff)
+    ]
+    assert "no local multimodal encoder for image" in errors[0].args[0]
+    assert "does not accept precomputed multimodal embeddings" in errors[1].args[0]
+
+
+def test_item_scheduling_skips_generation_only_raw_media() -> None:
+    from _torch.modeling_v2.test_modeling_v2_multimodal import _model
+
+    model = _model()
+    tower = model.mm_encoders["vision"]
+    tower.validate_request = Mock()
+    generation, context = [_make_admission_request(i) for i in range(2)]
+    generation.is_generation_only_request = True
+    for request in (generation, context):
+        request.py_prompt_token_bound = 1
+        request.py_multimodal_data = {"image": {"pixel_values": torch.zeros(1)}}
+    executor = _make_admission_executor(model, [generation, context])
+    executor._mm_encoder_item_scheduling_enabled = True
+    executor.model_engine.encoder_max_num_tokens = 16
+    executor.model_engine.mm_encoder_output_budget_bytes = None
+    executor.model_engine.bytes_per_mm_encoder_embedding = 0
+    executor.scheduler = types.SimpleNamespace()
+
+    admitted = PyExecutor._fetch_and_activate_new_requests(executor)
+
+    tower.validate_request.assert_called_once_with(context)
+    executor._handle_errors.assert_called_once_with(
+        "The input processor did not return an item record with per-item output lengths",
+        requests=[context],
+        charge_budget=False,
+    )
+    assert admitted == executor.active_requests == [generation]
 
 
 def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None:
@@ -745,7 +2024,7 @@ def test_model_validation_runs_after_the_sampler_and_before_the_budget() -> None
     "model",
     [
         types.SimpleNamespace(),
-        Mock(spec=DecoderModelForCausalLM),
+        (Mock(spec=DecoderModelForCausalLM)),
         types.SimpleNamespace(validate_request=None),
         None,
     ],
@@ -804,8 +2083,16 @@ def test_remote_tail_source_with_empty_prefix_remains_schedulable(
     assert request.py_csa2_remote_tail_start == transfer_end
 
 
+@pytest.mark.parametrize(
+    ("manager_cls", "enable_spec_decode"),
+    [(None, False), (None, True), (KVCacheManager, True), (KVCacheManagerV2, True)],
+)
 @pytest.mark.parametrize("accepted", [False, True])
-def test_disagg_generation_model_state_is_prepared_after_first_token(accepted: bool) -> None:
+def test_disagg_generation_model_state_is_prepared_after_first_token(
+    accepted: bool,
+    manager_cls: type[KVCacheManager] | type[KVCacheManagerV2] | None,
+    enable_spec_decode: bool,
+) -> None:
     events = []
     request = types.SimpleNamespace(
         is_disagg_generation_transmission_complete=True,
@@ -821,24 +2108,29 @@ def test_disagg_generation_model_state_is_prepared_after_first_token(accepted: b
     draft = types.SimpleNamespace(
         prepare_disagg_generation_request=lambda req: events.append(("draft", req))
     )
-    executor = types.SimpleNamespace(
-        model_engine=types.SimpleNamespace(model=target),
-        enable_spec_decode=False,
-        draft_model_engine=types.SimpleNamespace(model=draft),
-        resource_manager=types.SimpleNamespace(
-            resource_managers={ResourceManagerType.SEQ_SLOT_MANAGER: Mock()}
-        ),
-        kv_cache_transceiver=None,
-        disagg=types.SimpleNamespace(
-            completed_gen_receives=lambda batch: batch.generation_requests,
-            try_finish_gen_receive=lambda req: True,
-        ),
-        _setup_sampler_step=Mock(),
-        _update_sampler_state_for_disagg_gen_request=Mock(return_value=accepted),
-        _maybe_prepend_logprobs_and_logits=Mock(),
+    executor = object.__new__(PyExecutor)
+    executor.model_engine = types.SimpleNamespace(model=target, max_total_draft_tokens=0)
+    executor.enable_spec_decode = enable_spec_decode
+    executor.draft_model_engine = types.SimpleNamespace(model=draft)
+    executor.resource_manager = types.SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.SEQ_SLOT_MANAGER: Mock(),
+            ResourceManagerType.KV_CACHE_MANAGER: object.__new__(manager_cls)
+            if manager_cls is not None
+            else None,
+        }
     )
+    executor.kv_cache_transceiver = None
+    executor._disagg_coordinator = types.SimpleNamespace(
+        completed_gen_receives=lambda batch: batch.generation_requests,
+        try_finish_gen_receive=lambda req: True,
+    )
+    executor._setup_sampler_step = Mock()
+    executor._update_sampler_state_for_disagg_gen_request = Mock(return_value=accepted)
+    executor._maybe_prepend_logprobs_and_logits = Mock()
     PyExecutor._prepare_disagg_gen_transmission_complete(
-        executor, types.SimpleNamespace(generation_requests=[request])
+        executor,
+        types.SimpleNamespace(generation_requests=[request]),
     )
     if accepted:
         assert events == [("first_token", 17, 0), ("target", request), ("draft", request)]
@@ -846,7 +2138,10 @@ def test_disagg_generation_model_state_is_prepared_after_first_token(accepted: b
         assert events == []
 
 
-def test_disagg_generation_rebuilds_imported_cache_before_first_forward() -> None:
+@pytest.mark.parametrize("enable_spec_decode", [False, True])
+def test_disagg_generation_rebuilds_imported_cache_before_first_forward(
+    enable_spec_decode: bool,
+) -> None:
     events = []
     received = types.SimpleNamespace(
         is_disagg_generation_transmission_complete=True,
@@ -860,6 +2155,9 @@ def test_disagg_generation_rebuilds_imported_cache_before_first_forward() -> Non
     )
 
     def setup_sampler_step(_requests):
+        events.append(
+            ("sampler", [req.py_request_id for req in _requests.context_requests_last_chunk])
+        )
         # A failed sampler setup terminates the request before generation.
         terminated.is_disagg_generation_transmission_complete = False
 
@@ -868,30 +2166,36 @@ def test_disagg_generation_rebuilds_imported_cache_before_first_forward() -> Non
         return False
 
     kv_cache_manager = types.SimpleNamespace(
+        on_state_transfer_complete=lambda ids: events.append(("transfer", ids)),
         rebuild_disagg_imported_cache=lambda requests: events.append(
             ("rebuild", [req.py_request_id for req in requests])
-        )
-    )
-    executor = types.SimpleNamespace(
-        enable_spec_decode=False,
-        resource_manager=types.SimpleNamespace(
-            resource_managers={
-                ResourceManagerType.SEQ_SLOT_MANAGER: Mock(),
-                ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager,
-            }
         ),
-        disagg=types.SimpleNamespace(
-            completed_gen_receives=lambda batch: batch.generation_requests,
-            try_finish_gen_receive=finish_gen_receive,
-        ),
-        _setup_sampler_step=setup_sampler_step,
     )
+    executor = object.__new__(PyExecutor)
+    executor.enable_spec_decode = enable_spec_decode
+    executor.resource_manager = types.SimpleNamespace(
+        resource_managers={
+            ResourceManagerType.SEQ_SLOT_MANAGER: Mock(),
+            ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager,
+        }
+    )
+    executor._disagg_coordinator = types.SimpleNamespace(
+        completed_gen_receives=lambda batch: batch.generation_requests,
+        try_finish_gen_receive=finish_gen_receive,
+    )
+    executor._setup_sampler_step = setup_sampler_step
 
     PyExecutor._prepare_disagg_gen_transmission_complete(
-        executor, types.SimpleNamespace(generation_requests=[received, terminated])
+        executor,
+        types.SimpleNamespace(generation_requests=[received, terminated]),
     )
 
-    assert events == [("rebuild", [41]), ("finish", 41), ("finish", 42)]
+    transfer = [("transfer", [41, 42])] if enable_spec_decode else []
+    assert events == [("sampler", [41, 42])] + transfer + [
+        ("rebuild", [41]),
+        ("finish", 41),
+        ("finish", 42),
+    ]
 
 
 def test_free_request_resources_releases_target_and_draft_model_state() -> None:
@@ -899,20 +2203,30 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     events = []
     sampler = Mock()
     sampler.release_request.side_effect = lambda request: events.append(request.py_seq_slot)
-    executor = types.SimpleNamespace(
-        sampler=sampler,
-        model_engine=types.SimpleNamespace(model=target),
-        draft_model_engine=types.SimpleNamespace(model=draft),
-        resource_manager=Mock(),
-        _prefetched_request_ids={41},
-        enable_attention_dp=False,
-        disagg=Mock(),
+    executor = object.__new__(PyExecutor)
+    executor.sampler = sampler
+    executor.model_engine = types.SimpleNamespace(model=target)
+    executor.draft_model_engine = types.SimpleNamespace(model=draft)
+    executor.resource_manager = Mock()
+    executor.kv_connector_manager = None
+    executor._prefetched_request_ids = {41}
+    executor.enable_attention_dp = False
+    executor._disagg_coordinator = Mock()
+    request = LlmRequest(
+        request_id=41,
+        max_new_tokens=1,
+        input_tokens=[1],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        seq_slot=3,
     )
-    request = types.SimpleNamespace(py_request_id=41, py_seq_slot=3)
     executor.resource_manager.free_resources.side_effect = lambda req: setattr(
         req, "py_seq_slot", None
     )
-    PyExecutor._free_request_resources(executor, request)
+    PyExecutor._free_request_resources(
+        executor,
+        request,
+    )
     sampler.release_request.assert_called_once_with(request)
     assert events == [3]
     target.release_request_state.assert_called_once_with(41)
@@ -920,18 +2234,65 @@ def test_free_request_resources_releases_target_and_draft_model_state() -> None:
     assert not executor._prefetched_request_ids
 
 
-class _InflightRequestIds:
-    def __init__(self):
-        self.ids = set()
+@pytest.mark.parametrize("is_v2", [False, True])
+@pytest.mark.parametrize("forward_fails", [False, True])
+def test_forward_step_updates_kv_after_model_stream_join(is_v2: bool, forward_fails: bool) -> None:
+    batch = ScheduledRequests()
+    events = []
+    logits = object()
 
-    def insert(self, request_id):
-        self.ids.add(request_id)
+    def forward(*args: object, **kwargs: object) -> object:
+        events.append("forward")
+        if forward_fails:
+            raise RuntimeError("forward failed")
+        return logits
 
-    def erase(self, request_id):
-        self.ids.discard(request_id)
+    caller_stream = Mock()
+    caller_stream.wait_event.side_effect = lambda event: events.append("join")
+    kv_cache_manager = Mock()
 
-    def __contains__(self, request_id):
-        return request_id in self.ids
+    def update_forward_resources(
+        scheduled_batch: ScheduledRequests, *, wait_for_input_copy: Callable[[], None]
+    ) -> None:
+        wait_for_input_copy()
+        events.append("history")
+
+    kv_cache_manager.update_forward_resources.side_effect = update_forward_resources
+    executor = _forward_step_executor(types.SimpleNamespace(route_capture=None, forward=forward))
+    executor.kv_cache_manager = kv_cache_manager
+    executor._is_kv_manager_v2 = is_v2
+    executor._wait_for_model_engine_input_copy = Mock(
+        side_effect=lambda: events.append("input_copy")
+    )
+    with (
+        patch("torch.cuda.current_stream", return_value=caller_stream),
+        patch("torch.cuda.stream", return_value=nullcontext()),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.current_cuda_stream",
+            return_value=caller_stream,
+        ),
+        patch(
+            "tensorrt_llm._torch.pyexecutor.py_executor.CudaStreamScope",
+            return_value=nullcontext(),
+        ),
+        patch("tensorrt_llm._torch.pyexecutor.py_executor.ExpertStatistic.set_iter"),
+    ):
+        result = PyExecutor._forward_step(executor, batch)
+    if forward_fails:
+        assert result is None
+        assert events == ["forward"]
+        executor._handle_errors.assert_called_once_with("forward failed")
+    else:
+        assert result is logits
+        assert events == ["forward", "join"] + (["input_copy", "history"] if is_v2 else [])
+        executor._handle_errors.assert_not_called()
+    if is_v2 and not forward_fails:
+        kv_cache_manager.update_forward_resources.assert_called_once_with(
+            batch, wait_for_input_copy=executor._wait_for_model_engine_input_copy
+        )
+    else:
+        kv_cache_manager.update_forward_resources.assert_not_called()
+        executor._wait_for_model_engine_input_copy.assert_not_called()
 
 
 class MockPyExecutor:
@@ -1016,16 +2377,14 @@ def mock_dist():
     return mock_dist
 
 
-def _make_async_encoder_executor(future):
-    executor = object.__new__(PyExecutor)
-    executor.dist = types.SimpleNamespace(tp_size=1)
-    executor.encoder_launch_executor = Mock()
-    executor.encoder_launch_executor.submit.return_value = future
-    executor.pending_encoder_steps = []
-    executor.inflight_req_ids = _InflightRequestIds()
-    executor._run_encoder_step_unchecked = Mock()
-    executor._publish_encoder_step = Mock()
-    executor._handle_errors = Mock()
+def _make_encoder_step_executor(tp_size=1):
+    executor = make_partial_executor(
+        is_encoder_decoder=True,
+        encoder_launch_executor=Mock(),
+        _run_encoder_step_unchecked=Mock(),
+        _handle_errors=Mock(),
+    )
+    executor.dist.tp_size = tp_size
     return executor
 
 
@@ -1038,70 +2397,22 @@ def _encoder_decoder_runner(batch_sizes, *, pad_to_limit):
     return runner
 
 
-def _make_encoder_batch_wait_executor(batch_sizes=None, encoder_max_batch_size=8):
-    """Build a PyExecutor stub wired for token-path encoder batch-wait admission."""
-    executor = object.__new__(PyExecutor)
-    executor.max_batch_size = 32
-    batch_sizes = batch_sizes or [1, 2, 4, 8]
-    executor.llm_args = types.SimpleNamespace(
-        encoder_cuda_graph_config=types.SimpleNamespace(
-            batch_sizes=batch_sizes,
-            enable_padding=True,
-            num_tokens=[96],
-            seq_lens=[512],
-        ),
-        encoder_max_batch_size=encoder_max_batch_size,
-    )
-    executor.model_engine = object.__new__(ModelEngine)
-    executor.model_engine._cleanup_done = True
-    executor.model_engine._runner = _encoder_decoder_runner(batch_sizes, pad_to_limit=True)
-    executor.batch_wait_timeout_iters = 48
-    executor.encoder_batch_wait_iters_count = 0
-    return executor
-
-
-def _make_feature_encoder_batch_wait_executor(
-    runner_batch_sizes, encoder_max_batch_size=8, runner_enabled=True
+def _make_encoder_batch_wait_executor(
+    graph_config, runner_batch_sizes, *, pad_to_limit=False, encoder_max_batch_size=8
 ):
-    """Batch-wait executor whose encoder graph config is the feature variant.
-
-    A feature encoder leaves `num_tokens` / `seq_lens` unset and may have had
-    its `batch_sizes` derived rather than configured, so the resolved sizes come
-    from the encoder manager's resolved startup settings rather than the config.
-    """
-    executor = object.__new__(PyExecutor)
-    executor.max_batch_size = 32
-    executor.llm_args = types.SimpleNamespace(
-        encoder_cuda_graph_config=EncodeCudaGraphConfig(enable_padding=True),
-        encoder_max_batch_size=encoder_max_batch_size,
+    engine = object.__new__(ModelEngine)
+    engine._cleanup_done = True
+    engine._runner = _encoder_decoder_runner(runner_batch_sizes, pad_to_limit=pad_to_limit)
+    return make_partial_executor(
+        is_encoder_decoder=True,
+        llm_args=types.SimpleNamespace(
+            encoder_cuda_graph_config=graph_config,
+            encoder_max_batch_size=encoder_max_batch_size,
+        ),
+        model_engine=engine,
+        max_batch_size=32,
+        batch_wait_timeout_iters=48,
     )
-    executor.model_engine = object.__new__(ModelEngine)
-    executor.model_engine._cleanup_done = True
-    executor.model_engine._runner = _encoder_decoder_runner(
-        runner_batch_sizes if runner_enabled else (), pad_to_limit=False
-    )
-    executor.batch_wait_timeout_iters = 48
-    executor.encoder_batch_wait_iters_count = 0
-    return executor
-
-
-def _make_encoder_fallback_batch_wait_executor():
-    """Build a PyExecutor stub with no encoder graph config, for the fallback path."""
-    executor = object.__new__(PyExecutor)
-    executor.llm_args = types.SimpleNamespace(
-        encoder_cuda_graph_config=None,
-        encoder_max_batch_size=None,
-    )
-    executor.model_engine = object.__new__(ModelEngine)
-    executor.model_engine._cleanup_done = True
-    executor.model_engine._runner = None
-    executor.batch_wait_timeout_iters = 48
-    executor.encoder_batch_wait_iters_count = 0
-    executor.batch_wait_max_tokens_ratio = 0.5
-    executor.max_num_tokens = 32
-    executor.active_requests = []
-    executor.inflight_req_ids = _InflightRequestIds()
-    return executor
 
 
 def _make_encoder_request(request_id):
@@ -1113,11 +2424,7 @@ def _make_encoder_request(request_id):
 
 
 def test_encoder_graph_warmup_uses_runtime_encoder_stream():
-    executor = object.__new__(PyExecutor)
-    executor.device_id = 3
-    executor.encoder_stream = Mock()
-    executor.resource_manager = object()
-    executor.model_engine = Mock()
+    executor = make_partial_executor(is_encoder_decoder=True, device_id=3, model_engine=Mock())
     stream_context = MagicMock()
 
     with (
@@ -1148,6 +2455,8 @@ def test_warmup_scope_enters_every_engine_and_nests():
                 events.append(("exit", self.name))
 
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor.model_engine = _Engine("target")
     executor.draft_model_engine = _Engine("draft")
 
@@ -1186,7 +2495,9 @@ def test_encoder_microbatch_admission_uses_resolved_feature_batch_sizes(
     runner_batch_sizes, config_batch_sizes, num_requests, expected
 ):
     """Feature admission targets the runner's resolved sizes, not the configured ones."""
-    executor = _make_feature_encoder_batch_wait_executor(runner_batch_sizes)
+    executor = _make_encoder_batch_wait_executor(
+        EncodeCudaGraphConfig(enable_padding=True), runner_batch_sizes
+    )
     if config_batch_sizes is not None:
         executor.llm_args.encoder_cuda_graph_config.batch_sizes = config_batch_sizes
     encoder_requests = [object() for _ in range(num_requests)]
@@ -1207,7 +2518,9 @@ def test_encoder_microbatch_admission_skips_uncaptured_padded_size():
     # bucket beyond the admission limit. Padding admission up to the limit
     # itself is a token-path move: a feature batch of 8 would have to pad to
     # the captured 16, which `pad_batch` refuses, so it must target 4 instead.
-    executor = _make_feature_encoder_batch_wait_executor([1, 2, 4, 16], encoder_max_batch_size=16)
+    executor = _make_encoder_batch_wait_executor(
+        EncodeCudaGraphConfig(enable_padding=True), [1, 2, 4, 16], encoder_max_batch_size=16
+    )
     executor.max_batch_size = 8
     encoder_requests = [object() for _ in range(12)]
 
@@ -1223,11 +2536,9 @@ def test_encoder_microbatch_admission_ignores_disabled_feature_runner():
     # was declined (TP > 1, or no bucket fits), so waiting on those shapes
     # would stall a batch that can only ever run eager. With no decoder work
     # the request must be released immediately instead.
-    executor = _make_feature_encoder_batch_wait_executor([1, 2, 4, 8], runner_enabled=False)
+    executor = _make_encoder_batch_wait_executor(EncodeCudaGraphConfig(enable_padding=True), ())
     executor.batch_wait_max_tokens_ratio = 0.5
     executor.max_num_tokens = 32
-    executor.active_requests = []
-    executor.inflight_req_ids = _InflightRequestIds()
     encoder_requests = [_make_encoder_request(0)]
 
     scheduled = executor._waiting_encoder_requests(encoder_requests, [], [])
@@ -1237,7 +2548,11 @@ def test_encoder_microbatch_admission_ignores_disabled_feature_runner():
 
 
 def test_encoder_microbatch_graph_admission_boundaries():
-    executor = _make_encoder_batch_wait_executor()
+    batch_sizes = [1, 2, 4, 8]
+    graph_config = types.SimpleNamespace(
+        batch_sizes=batch_sizes, enable_padding=True, num_tokens=[96], seq_lens=[512]
+    )
+    executor = _make_encoder_batch_wait_executor(graph_config, batch_sizes, pad_to_limit=True)
     encoder_requests = [object()] * 7
     scheduled = executor._waiting_encoder_requests(
         encoder_requests,
@@ -1247,7 +2562,7 @@ def test_encoder_microbatch_graph_admission_boundaries():
     assert scheduled == []
     assert executor.encoder_batch_wait_iters_count == 1
 
-    executor = _make_encoder_batch_wait_executor()
+    executor = _make_encoder_batch_wait_executor(graph_config, batch_sizes, pad_to_limit=True)
     encoder_requests = [object() for _ in range(12)]
     scheduled = executor._waiting_encoder_requests(
         encoder_requests,
@@ -1257,9 +2572,12 @@ def test_encoder_microbatch_graph_admission_boundaries():
     assert scheduled == encoder_requests[:8]
     assert executor.encoder_batch_wait_iters_count == 0
 
+    deadline_batch_sizes = [1, 3, 6]
+    deadline_graph_config = types.SimpleNamespace(
+        batch_sizes=deadline_batch_sizes, enable_padding=True, num_tokens=[96], seq_lens=[512]
+    )
     executor = _make_encoder_batch_wait_executor(
-        batch_sizes=[1, 3, 6],
-        encoder_max_batch_size=8,
+        deadline_graph_config, deadline_batch_sizes, pad_to_limit=True
     )
     executor.encoder_batch_wait_iters_count = executor.batch_wait_timeout_iters
     encoder_requests = [object() for _ in range(5)]
@@ -1271,7 +2589,7 @@ def test_encoder_microbatch_graph_admission_boundaries():
     assert scheduled == encoder_requests[:3]
     assert executor.encoder_batch_wait_iters_count == 0
 
-    executor = _make_encoder_batch_wait_executor()
+    executor = _make_encoder_batch_wait_executor(graph_config, batch_sizes, pad_to_limit=True)
     executor.encoder_batch_wait_iters_count = executor.batch_wait_timeout_iters
     encoder_requests = [object() for _ in range(8)]
     scheduled = executor._waiting_encoder_requests(
@@ -1293,7 +2611,19 @@ def test_encoder_microbatch_graph_admission_boundaries():
 
 
 def test_encoder_fallback_distinguishes_inflight_encoder_and_decoder_work():
-    executor = _make_encoder_fallback_batch_wait_executor()
+    engine = object.__new__(ModelEngine)
+    engine._cleanup_done = True
+    engine._runner = None
+    engine.encoder_batch_size = 8
+    engine.encoder_max_num_tokens = 32
+    executor = make_partial_executor(
+        is_encoder_decoder=True,
+        llm_args=types.SimpleNamespace(encoder_cuda_graph_config=None, encoder_max_batch_size=None),
+        model_engine=engine,
+        batch_wait_timeout_iters=48,
+        batch_wait_max_tokens_ratio=0.5,
+        max_num_tokens=32,
+    )
     encoder_requests = [_make_encoder_request(1)]
     inflight_encoder_request = _make_encoder_request(2)
     executor.active_requests.append(inflight_encoder_request)
@@ -1326,7 +2656,9 @@ def test_async_encoder_step_lifecycle():
     )
     future = Mock()
     future.result.return_value = result
-    executor = _make_async_encoder_executor(future)
+    executor = _make_encoder_step_executor()
+    executor.encoder_launch_executor.submit.return_value = future
+    executor._publish_encoder_step = Mock()
     active_request = types.SimpleNamespace(
         request_id=11,
         state=LlmRequestState.ENCODER_INIT,
@@ -1352,7 +2684,7 @@ def test_async_encoder_step_lifecycle():
     future.done.assert_not_called()
     ready_event.query.assert_not_called()
     executor._publish_encoder_step.assert_not_called()
-    assert executor.inflight_req_ids.ids == {11, 12}
+    assert set(executor.inflight_req_ids) == {11, 12}
     assert len(executor.pending_encoder_steps) == 1
     executor.encoder_launch_executor.submit.assert_called_once_with(
         executor._run_encoder_step_unchecked,
@@ -1363,14 +2695,14 @@ def test_async_encoder_step_lifecycle():
     future.result.assert_called_once_with()
     ready_event.query.assert_called_once_with()
     executor._publish_encoder_step.assert_not_called()
-    assert executor.inflight_req_ids.ids == {11, 12}
+    assert set(executor.inflight_req_ids) == {11, 12}
     assert len(executor.pending_encoder_steps) == 1
 
     executor._poll_encoder_steps()
     future.result.assert_called_once_with()
     assert ready_event.query.call_count == 2
     executor._publish_encoder_step.assert_called_once_with(requests, result)
-    assert executor.inflight_req_ids.ids == set()
+    assert set(executor.inflight_req_ids) == set()
     assert executor.pending_encoder_steps == []
     assert active_request.state == LlmRequestState.CONTEXT_INIT
     assert active_request.py_encoder_output_ready_event is ready_event
@@ -1378,7 +2710,6 @@ def test_async_encoder_step_lifecycle():
     assert completed_request.state == LlmRequestState.GENERATION_COMPLETE
     assert not hasattr(completed_request, "py_encoder_output")
 
-    executor.execution_stream = Mock()
     encoder_output = Mock()
     active_request.py_encoder_output = encoder_output
     scheduled_requests = types.SimpleNamespace(context_requests=[active_request])
@@ -1403,8 +2734,9 @@ def test_tp_encoder_step_synchronizes_and_publishes_inline():
     )
     future = Mock()
     future.result.side_effect = lambda: (call_order.append("result"), result)[1]
-    executor = _make_async_encoder_executor(future)
-    executor.dist.tp_size = 2
+    executor = _make_encoder_step_executor(tp_size=2)
+    executor.encoder_launch_executor.submit.return_value = future
+    executor._publish_encoder_step = Mock()
     executor.execution_stream = execution_stream
     executor.encoder_stream = encoder_stream
     executor._publish_encoder_step.side_effect = lambda requests, encoder_result: call_order.append(
@@ -1416,8 +2748,256 @@ def test_tp_encoder_step_synchronizes_and_publishes_inline():
 
     assert call_order == ["wait_stream", "result", "synchronize", "publish"]
     encoder_stream.wait_stream.assert_called_once_with(execution_stream)
-    assert executor.inflight_req_ids.ids == set()
+    assert set(executor.inflight_req_ids) == set()
     assert executor.pending_encoder_steps == []
+
+
+_ENCODER_HIDDEN_SIZE = 4
+
+
+def _make_encoder_decoder_request(request_id, encoder_input, encoder_len):
+    if encoder_input == "token":
+        encoder_kwargs = {"encoder_input_tokens": list(range(1, encoder_len + 1))}
+    else:
+        # The encoder downsamples features, so the output length is explicit.
+        encoder_kwargs = {
+            "encoder_input_features": torch.ones(2 * encoder_len, 8),
+            "encoder_output_len": encoder_len,
+        }
+    return LlmRequest(
+        request_id=request_id,
+        max_new_tokens=8,
+        input_tokens=[1, 2, 3],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        **encoder_kwargs,
+    )
+
+
+def _run_encoder_step_and_poll(
+    executor, requests, *, sync=False, launch_error=None, hidden_states=True
+):
+    """Run one encoder step whose ready event has completed, then poll it."""
+    lengths = [request.encoder_output_len for request in requests]
+    ready_event = Mock()
+    ready_event.query.return_value = True
+    result = EncoderStepResult(
+        hidden_states=torch.randn(sum(lengths), _ENCODER_HIDDEN_SIZE) if hidden_states else None,
+        sequence_lengths=lengths,
+        ready_event=ready_event,
+    )
+    future = Mock()
+    future.result.return_value = result
+    future.result.side_effect = launch_error
+    executor.encoder_launch_executor.submit.return_value = future
+    if sync:
+        executor._run_encoder_step(requests)
+    else:
+        executor._submit_encoder_step(requests)
+        executor._poll_encoder_steps()
+    executor.encoder_launch_executor.submit.reset_mock(return_value=True)
+    return result
+
+
+def _cancel_requests(executor, requests):
+    executor.active_requests = list(requests)
+    executor.canceled_req_ids = [request.py_request_id for request in requests]
+    executor._handle_canceled_requests()
+
+
+def _cross_kv_reservation(request):
+    """Return what V2 admission and the V1 cross manager reserve for a context step."""
+    v1_manager = object.__new__(KVCacheManager)
+    v1_manager._preprepared_dummy_request_ids = set()
+    v1_manager.kv_connector_manager = None
+    return (
+        KVCacheV2Scheduler._needs_cross_context_allocation(request),
+        v1_manager._context_seq_len(request, is_cross=True),
+    )
+
+
+def _forward_context_step(executor, requests):
+    batch = types.SimpleNamespace(context_requests=list(requests))
+    executor._attach_encoder_output_to_execution_stream(batch)
+    executor._mark_cross_kv_projection_consumed(batch)
+
+
+@pytest.fixture
+def recorded_streams():
+    """Record ``Tensor.record_stream`` calls, which CPU tensors do not support."""
+    calls = []
+
+    def record_stream(tensor, stream):
+        calls.append((tensor.data_ptr(), stream))
+
+    with patch.object(torch.Tensor, "record_stream", record_stream):
+        yield calls
+
+
+@pytest.mark.parametrize("encoder_input", ["token", "feature"])
+@pytest.mark.parametrize(
+    "tp_size, sync", [(1, False), (2, False), (1, True)], ids=["tp1_async", "tp2_inline", "sync"]
+)
+def test_published_output_is_consumed_once(encoder_input, tp_size, sync, recorded_streams):
+    request = _make_encoder_decoder_request(1, encoder_input, 5)
+    executor = _make_encoder_step_executor(tp_size)
+
+    result = _run_encoder_step_and_poll(executor, [request], sync=sync)
+
+    assert request.state == LlmRequestState.CONTEXT_INIT
+    assert torch.equal(request.py_encoder_output, result.hidden_states)
+    assert set(executor.inflight_req_ids) == set()
+    assert executor.pending_encoder_steps == []
+    assert _cross_kv_reservation(request) == (True, 5)
+
+    output_ptr = request.py_encoder_output.data_ptr()
+    _forward_context_step(executor, [request])
+
+    assert recorded_streams == [(output_ptr, executor.execution_stream)]
+    assert request.py_encoder_output is None
+    assert request.py_encoder_output_ready_event is None
+    assert _cross_kv_reservation(request) == (False, None)
+
+    # Later chunks and decode steps neither project nor reserve cross-KV again.
+    _forward_context_step(executor, [request])
+    assert len(recorded_streams) == 1
+    assert _cross_kv_reservation(request) == (False, None)
+
+
+def test_cancel_before_submission_leaves_the_encoder_window():
+    request = _make_encoder_decoder_request(1, "token", 4)
+    scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.no_schedule_until_state = LlmRequestState.ENCODER_INIT
+    scheduler.no_schedule_after_state = LlmRequestState.GENERATION_TO_COMPLETE
+    assert scheduler.is_request_in_schedulable_state(request)
+
+    _cancel_requests(_make_encoder_step_executor(), [request])
+
+    assert request.is_finished
+    assert not scheduler.is_request_in_schedulable_state(request)
+
+
+@pytest.mark.parametrize("encoder_input", ["token", "feature"])
+def test_cancel_while_step_pending_is_not_revived(encoder_input):
+    requests = [
+        _make_encoder_decoder_request(i, encoder_input, length)
+        for i, length in ((1, 2), (2, 3), (3, 4))
+    ]
+    first, cancelled, last = requests
+    executor = _make_encoder_step_executor()
+    future = Mock()
+    executor.encoder_launch_executor.submit.return_value = future
+    ready_event = Mock()
+    ready_event.query.return_value = False
+    hidden_states = torch.randn(9, _ENCODER_HIDDEN_SIZE)
+    future.result.return_value = EncoderStepResult(hidden_states, [2, 3, 4], ready_event)
+
+    executor._submit_encoder_step(requests)
+    _cancel_requests(executor, [cancelled])
+    assert cancelled.is_finished
+    executor._poll_encoder_steps()
+    assert set(executor.inflight_req_ids) == {1, 2, 3}
+
+    ready_event.query.return_value = True
+    executor._poll_encoder_steps()
+
+    assert set(executor.inflight_req_ids) == set()
+    assert executor.pending_encoder_steps == []
+    assert torch.equal(first.py_encoder_output, hidden_states[0:2])
+    assert torch.equal(last.py_encoder_output, hidden_states[5:9])
+    assert first.state == last.state == LlmRequestState.CONTEXT_INIT
+    assert cancelled.state == LlmRequestState.GENERATION_COMPLETE
+    assert cancelled.py_encoder_output is None
+    assert cancelled.py_encoder_output_ready_event is None
+
+
+@pytest.mark.parametrize(
+    "tp_size, sync", [(1, False), (2, False), (1, True)], ids=["tp1_async", "tp2_inline", "sync"]
+)
+@pytest.mark.parametrize("failure", ["launch", "publish"])
+def test_encoder_failure_fails_only_unfinished_requests(tp_size, sync, failure):
+    unfinished, cancelled = (
+        _make_encoder_decoder_request(1, "token", 2),
+        _make_encoder_decoder_request(2, "token", 3),
+    )
+    executor = _make_encoder_step_executor(tp_size)
+    _cancel_requests(executor, [cancelled])
+
+    _run_encoder_step_and_poll(
+        executor,
+        [unfinished, cancelled],
+        sync=sync,
+        launch_error=RuntimeError("encoder failed") if failure == "launch" else None,
+        hidden_states=failure != "publish",
+    )
+
+    executor._handle_errors.assert_called_once()
+    failed = executor._handle_errors.call_args.kwargs["requests"]
+    assert [request.py_request_id for request in failed] == [1]
+    assert set(executor.inflight_req_ids) == set()
+    assert executor.pending_encoder_steps == []
+    for request in (unfinished, cancelled):
+        assert request.py_encoder_output is None
+        assert request.py_encoder_output_ready_event is None
+
+
+@pytest.mark.parametrize("encoder_input", ["token", "feature"])
+@pytest.mark.parametrize("pause", ["v1_pause", "v2_recompute"])
+def test_recompute_projects_cross_kv_once_per_cycle(encoder_input, pause, recorded_streams):
+    request = _make_encoder_decoder_request(1, encoder_input, 5)
+    executor = _make_encoder_step_executor()
+
+    for cycle in range(2):
+        _run_encoder_step_and_poll(executor, [request])
+        assert request.state == LlmRequestState.CONTEXT_INIT
+        assert _cross_kv_reservation(request) == (True, 5)
+
+        _forward_context_step(executor, [request])
+        assert len(recorded_streams) == cycle + 1
+        assert _cross_kv_reservation(request) == (False, None)
+
+        request.context_chunk_size = request.context_remaining_length
+        request.move_to_next_context_chunk()
+        request.state = LlmRequestState.GENERATION_IN_PROGRESS
+        request.add_new_token(9, 0)
+        if pause == "v1_pause":
+            executor._pause_requests([request])
+        else:
+            executor._pause_recompute_request(request)
+
+        # Back in ENCODER_INIT, the request reaches no reader of the skip
+        # flag until the next publish resets it.
+        assert request.state == LlmRequestState.ENCODER_INIT
+        assert request.py_encoder_output is None
+        assert split_encoder_from_decoder_context_requests([request]) == ([request], [])
+
+
+def test_recompute_active_requests_rejects_encoder_decoder() -> None:
+    executor = _make_encoder_step_executor()
+
+    with pytest.raises(NotImplementedError, match="encoder-decoder"):
+        executor.recompute_active_requests()
+
+
+def test_request_terminated_before_first_context_releases_packed_output(recorded_streams):
+    cancelled, sibling = (
+        _make_encoder_decoder_request(1, "token", 3),
+        _make_encoder_decoder_request(2, "token", 5),
+    )
+    executor = _make_encoder_step_executor()
+    packed = StorageWeakRef(
+        _run_encoder_step_and_poll(executor, [cancelled, sibling]).hidden_states.untyped_storage()
+    )
+
+    _cancel_requests(executor, [cancelled])
+    _forward_context_step(executor, [sibling])
+    gc.collect()
+    assert not packed.expired()
+
+    executor._do_terminate_request(cancelled)
+    gc.collect()
+
+    assert packed.expired()
 
 
 @pytest.fixture
@@ -1464,7 +3044,7 @@ def test_update_waiting_queue(mock_executor):
         RequestQueueItem(2, Mock()),
         RequestQueueItem(3, Mock()),
     ]
-    mock_executor.waiting_queue.extend(items)
+    mock_executor.waiting_queue.add_requests(items)
     mock_executor.canceled_req_ids = [2]
 
     mock_executor.update_waiting_queue()
@@ -1489,7 +3069,7 @@ def test_getter_methods(mock_executor):
     mock_executor.canceled_req_ids = [3, 4]
     mock_executor.expected_num_active_requests = 5
     mock_executor.new_active_requests_queue_latency_ms = 10.5
-    mock_executor.waiting_queue.append(RequestQueueItem(1, Mock()))
+    mock_executor.waiting_queue.add_request(RequestQueueItem(1, Mock()))
 
     assert mock_executor.get_canceled_req_ids_size() == 2
     assert mock_executor.get_canceled_req_ids() == [3, 4]
@@ -1500,22 +3080,21 @@ def test_getter_methods(mock_executor):
 
 def _make_executor_with_kv_cache_manager(kv_cache_manager: object | None) -> PyExecutor:
     executor = PyExecutor.__new__(PyExecutor)
+    executor.kv_cache_transceiver = None
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor.resource_manager = Mock()
     executor.resource_manager.resource_managers = {
         ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager
     }
     executor.enable_attention_dp = False
+    executor.kv_cache_transceiver = None
     executor._kv_connector_deadlines = {}
     executor.adp_router = Mock(exclude_retiring_requests=False)
+    executor._fetch_hint_enabled = False
     executor._kv_cache_capacity = executor._read_kv_cache_capacity()
     executor._kv_load_tracker = KvLoadTracker(kv_cache_manager, rank=0, enabled=True)
     return executor
-
-
-def test_get_kv_cache_capacity_without_manager():
-    executor = _make_executor_with_kv_cache_manager(None)
-
-    assert executor.get_kv_cache_capacity() == {}
 
 
 @pytest.mark.parametrize("streaming_events", [False, True])
@@ -1617,7 +3196,7 @@ def test_idle_entry_refreshes_load_before_waiting():
     class ReachedIdleWait(Exception):
         pass
 
-    def idle_wait(waiting_queue, num_active):
+    def idle_wait(waiting_queue, num_active, **kwargs):
         assert num_active == 0
         assert executor.get_kv_cache_load()["usedKvBlocks"] == 0
         raise ReachedIdleWait
@@ -1703,7 +3282,7 @@ def test_adp_running_counts_update_without_a_new_block_sample():
     class ReachedWait(Exception):
         pass
 
-    def stop_at_wait(*args):
+    def stop_at_wait(*args, **kwargs):
         raise ReachedWait
 
     executor._fetch_and_enqueue_requests = stop_at_wait
@@ -1757,7 +3336,6 @@ def _make_transfer_coordinator(
     *,
     active_requests=None,
     canceled_request_ids=(),
-    force_terminate_ctx_for_partial_reuse: bool = False,
     tp_size: int = 1,
 ):
     """Coordinator over mocked services; returns (coordinator, transceiver, effects)."""
@@ -1780,7 +3358,6 @@ def _make_transfer_coordinator(
             canceled_request_ids=lambda: list(canceled_request_ids),
         ),
         enable_attention_dp=False,
-        force_terminate_ctx_for_partial_reuse=force_terminate_ctx_for_partial_reuse,
     )
     return coordinator, transceiver, effects
 
@@ -1841,11 +3418,11 @@ class TestDisaggTerminationGuard:
         AND out of new_active_requests, so it is removed from active_requests
         but retained by AsyncTransferManager. The coordinator's release must
         then terminate it exactly once when the transfer completes
-        (force_terminate_ctx_for_partial_reuse=False)."""
+        (release_transfer terminates the departed request regardless of the
+        flag)."""
         req = Mock()
         coordinator, _, effects = _make_transfer_coordinator(
             active_requests=[],  # already removed by _handle_responses
-            force_terminate_ctx_for_partial_reuse=False,
         )
         coordinator._transfers.end_transfer.return_value = True
 
@@ -1853,21 +3430,19 @@ class TestDisaggTerminationGuard:
 
         effects.terminate_request.assert_called_once_with(req)
 
-    def test_pp1_does_not_double_terminate_on_transfer_complete(self):
-        """PP=1: the early path already terminated the request (and removed it
-        from active_requests). The coordinator's release must skip
-        re-terminating it (force_terminate_ctx_for_partial_reuse=True) to
-        avoid a double free_resources (nvbug/5961736)."""
+    def test_pp1_retries_deferred_termination_on_transfer_complete(self):
+        """The early path cannot free KV while a transfer owns it. Once the
+        final claim is released, the departed request must be terminated even
+        when the PP=1 early-termination optimization was requested."""
         req = Mock()
         coordinator, _, effects = _make_transfer_coordinator(
-            active_requests=[],  # already removed + terminated by early path
-            force_terminate_ctx_for_partial_reuse=True,
+            active_requests=[],  # early termination deferred until transfer release
         )
         coordinator._transfers.end_transfer.return_value = True
 
         coordinator.release_transfer(req)
 
-        effects.terminate_request.assert_not_called()
+        effects.terminate_request.assert_called_once_with(req)
 
 
 # ---------------------------------------------------------------------------
@@ -1909,6 +3484,7 @@ def _make_disagg_transfer_request(
     req.py_prompt_len = prompt_len
     req.total_input_len_cp = prompt_len if total_input_len_cp is None else total_input_len_cp
     req.is_disagg_generation_transmission_in_progress = in_progress
+    req.is_disagg_generation_transmission_complete = False
     return req
 
 
@@ -2048,6 +3624,8 @@ class TestIdleDisaggLoopPacing:
             "tensorrt_llm._torch.disaggregation.orchestration.coordinator.time.sleep", sleep
         )
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor.kv_cache_transceiver = Mock() if has_transceiver else None
         executor.async_transfer_manager = Mock()
         executor.async_transfer_manager.has_any_inflight_requests.return_value = ctx_inflight
@@ -2066,6 +3644,7 @@ class TestDeferUnreadyGenReceivesGate:
     @staticmethod
     def _build(*, kv_manager_v2: bool, overlap: bool, pp_size: int, kv_connector: bool):
         executor = object.__new__(PyExecutor)
+        executor.dense_dwdp_manager = None
         executor.kv_cache_transceiver = Mock()
         executor._is_kv_manager_v2 = kv_manager_v2
         executor.disable_overlap_scheduler = not overlap
@@ -2102,6 +3681,8 @@ class TestDisaggTransferAdmissionPP:
         """Rank 0 admits right after scheduling; the admitted subset and the
         backpressure flag are what it serializes for the other ranks."""
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor.dist = Mock(
             rank=0, is_first_pp_rank=True, is_last_pp_rank=True, tp_size=1, cp_size=1
         )
@@ -2113,7 +3694,8 @@ class TestDisaggTransferAdmissionPP:
         executor._schedule = Mock(return_value=(scheduled_batch, [candidate], 0))
 
         scheduled, fitting, num_fitting, wait_for_progress = PyExecutor._pp_schedule_and_propagate(
-            executor, microbatch_id=0
+            executor,
+            microbatch_id=0,
         )
 
         executor._disagg_coordinator.admit.assert_called_once_with([candidate])
@@ -2124,6 +3706,8 @@ class TestDisaggTransferAdmissionPP:
 
     def test_pp_schedule_propagates_the_admission_decision_to_the_next_rank(self) -> None:
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor.dist = Mock(
             rank=0,
             is_first_pp_rank=True,
@@ -2143,7 +3727,8 @@ class TestDisaggTransferAdmissionPP:
         executor._schedule = Mock(return_value=(scheduled_batch, [candidate], 0))
 
         scheduled, fitting, num_fitting, wait_for_progress = PyExecutor._pp_schedule_and_propagate(
-            executor, microbatch_id=0
+            executor,
+            microbatch_id=0,
         )
 
         assert scheduled is scheduled_batch
@@ -2164,6 +3749,8 @@ class TestDisaggTransferAdmissionPP:
 
     def test_pp_schedule_restores_propagated_gate_decision(self):
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor.dist = Mock(
             rank=1,
             is_first_pp_rank=False,
@@ -2190,20 +3777,44 @@ class TestDisaggTransferAdmissionPP:
         executor.dist.recv_object = Mock(return_value=serializable_schedule)
 
         _, fitting, _, wait_for_progress = PyExecutor._pp_schedule_and_propagate(
-            executor, microbatch_id=0
+            executor,
+            microbatch_id=0,
         )
 
         assert [req.py_request_id for req in fitting] == [2]
         assert wait_for_progress
 
 
+def _snapshot_point_manager(
+    manager_kind: str, calls: list[tuple]
+) -> Mock | KVCacheManager | KVCacheManagerV2 | None:
+    """A recording stand-in, no manager, or a plain V1 or V2 manager."""
+    if manager_kind == "hook":
+        manager = Mock()
+        manager.prepare_expect_snapshot_points.side_effect = lambda requests: calls.append(
+            ("prepare", requests)
+        )
+        return manager
+    manager_cls = {"none": None, "v1": KVCacheManager, "v2": KVCacheManagerV2}[manager_kind]
+    return None if manager_cls is None else object.__new__(manager_cls)
+
+
+def _expected_schedule_calls(executor: PyExecutor, manager_kind: str) -> list[tuple]:
+    prepare = [("prepare", executor.active_requests)] if manager_kind == "hook" else []
+    return prepare + [("schedule", executor.active_requests, executor.inflight_req_ids)]
+
+
+@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
 def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
-    monkeypatch,
-):
+    monkeypatch: pytest.MonkeyPatch,
+    manager_kind: str,
+) -> None:
     class StopLocalSchedule(RuntimeError):
         pass
 
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._is_kv_manager_v2 = False
     executor.dist = Mock(pp_rank=1, rank=1, is_first_pp_rank=False)
     executor.device_id = 0
@@ -2223,13 +3834,10 @@ def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     request = Mock()
     executor.active_requests = [request]
     executor.inflight_req_ids = set()
-    executor.kv_cache_manager = Mock()
-    executor.scheduler = Mock()
-
     calls = []
-    executor.kv_cache_manager.prepare_expect_snapshot_points.side_effect = lambda requests: (
-        calls.append(("prepare", requests))
-    )
+    executor.kv_cache_manager = _snapshot_point_manager(manager_kind, calls)
+    request.expect_snapshot_points = [13]
+    executor.scheduler = Mock()
 
     def stop_after_schedule(requests, inflight_req_ids):
         calls.append(("schedule", requests, inflight_req_ids))
@@ -2244,10 +3852,8 @@ def test_nonzero_pp_rank_prepares_snapshot_points_before_local_schedule(
     with pytest.raises(StopLocalSchedule):
         PyExecutor._executor_loop_pp(executor)
 
-    assert calls == [
-        ("prepare", executor.active_requests),
-        ("schedule", executor.active_requests, executor.inflight_req_ids),
-    ]
+    assert calls == _expected_schedule_calls(executor, manager_kind)
+    assert request.expect_snapshot_points == [13]
 
 
 @pytest.mark.parametrize(
@@ -2274,6 +3880,9 @@ def test_each_pp_rank_schedules_once_per_iteration(
         pass
 
     executor = object.__new__(PyExecutor)
+    executor._reset_scheduler_failure_state()
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor._is_kv_manager_v2 = True
     executor._pp_rebalance_drain_iters = None
     executor._can_pause_for_rebalance = Mock(return_value=False)
@@ -2297,6 +3906,9 @@ def test_each_pp_rank_schedules_once_per_iteration(
     executor.inflight_req_ids = set()
     executor.kv_cache_manager = Mock()
     executor.scheduler = Mock()
+    executor.scheduler.schedule_request.return_value = types.SimpleNamespace(
+        failed_requests=[], fitting_disagg_gen_init_requests=[]
+    )
 
     def schedule_and_propagate(microbatch_id):
         if executor._pp_rank_schedules():
@@ -2325,7 +3937,13 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
         pass
 
     executor = object.__new__(PyExecutor)
-    executor.dist = Mock(pp_rank=1, rank=1, is_first_pp_rank=False)
+    executor._reset_scheduler_failure_state()
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
+    executor.enable_attention_dp = False
+    executor.dist = Mock(
+        pp_rank=1, rank=1, tp_size=1, cp_size=1, pp_size=2, world_size=2, is_first_pp_rank=False
+    )
     executor.device_id = 0
     profiler = MagicMock()
     profiler.__enter__.return_value = Mock()
@@ -2358,7 +3976,7 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
         return_value=(scheduled_batch, [canonical], 0, False)
     )
     executor.scheduler.schedule_request.return_value = types.SimpleNamespace(
-        fitting_disagg_gen_init_requests=[local_canonical, local_only]
+        fitting_disagg_gen_init_requests=[local_canonical, local_only], failed_requests=[]
     )
     # Gen-transfer polling and the receive start live in the coordinator, so
     # stub them there. Touch ``executor.disagg`` only after ``_is_kv_manager_v2``
@@ -2382,21 +4000,21 @@ def test_nonzero_pp_rank_reconciles_local_only_disagg_allocations(
     executor._revert_ctx_alloc.assert_called_once_with([local_only])
 
 
-def test_schedule_prepares_snapshot_points_before_scheduling():
+@pytest.mark.parametrize("manager_kind", ["hook", "none", "v1", "v2"])
+def test_schedule_prepares_snapshot_points_before_scheduling(manager_kind: str) -> None:
     class StopSchedule(RuntimeError):
         pass
 
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     request = Mock()
     executor.active_requests = [request]
     executor.inflight_req_ids = set()
-    executor.kv_cache_manager = Mock()
-    executor.scheduler = Mock()
-
     calls = []
-    executor.kv_cache_manager.prepare_expect_snapshot_points.side_effect = lambda requests: (
-        calls.append(("prepare", requests))
-    )
+    executor.kv_cache_manager = _snapshot_point_manager(manager_kind, calls)
+    request.expect_snapshot_points = [13]
+    executor.scheduler = Mock()
 
     def stop_after_schedule(requests, inflight_req_ids):
         calls.append(("schedule", requests, inflight_req_ids))
@@ -2407,10 +4025,218 @@ def test_schedule_prepares_snapshot_points_before_scheduling():
     with pytest.raises(StopSchedule):
         PyExecutor._schedule(executor)
 
-    assert calls == [
-        ("prepare", executor.active_requests),
-        ("schedule", executor.active_requests, executor.inflight_req_ids),
+    assert calls == _expected_schedule_calls(executor, manager_kind)
+    assert request.expect_snapshot_points == [13]
+
+
+@pytest.mark.parametrize("pp_size", [1, 2])
+def test_held_transfer_failure_keeps_other_lora_requests_schedulable(pp_size):
+    from tensorrt_llm.bindings.internal.batch_manager import ReqIdsSet
+
+    class StopSchedule(RuntimeError):
+        pass
+
+    executor = object.__new__(PyExecutor)
+    executor.dist = types.SimpleNamespace(pp_size=pp_size)
+    executor._is_kv_manager_v2 = True
+    held = types.SimpleNamespace(request_id=1, py_request_id=1, lora_task_id=7)
+    healthy = types.SimpleNamespace(py_request_id=2, lora_task_id=8)
+    executor.active_requests = [held, healthy]
+    executor.inflight_req_ids = ReqIdsSet()
+    executor.inflight_req_ids.insert(9)
+    executor.kv_cache_manager = Mock()
+    executor.scheduler = Mock()
+    executor.scheduler.schedule_request.side_effect = StopSchedule
+    executor._held_transfer_failures()[id(held)] = (held, "transfer failed")
+
+    with pytest.raises(StopSchedule):
+        executor._schedule()
+
+    executor.scheduler.schedule_request.assert_called_once()
+    requests, inflight = executor.scheduler.schedule_request.call_args.args
+    assert requests == ([healthy] if pp_size == 1 else [held, healthy])
+    assert inflight is executor.inflight_req_ids
+    if pp_size == 1:
+        executor.scheduler.set_transfer_held_requests.assert_called_once_with([held])
+    else:
+        executor.scheduler.set_transfer_held_requests.assert_not_called()
+    assert set(executor.inflight_req_ids) == {9}
+
+
+def _partial_prefill_rank(dist, tp_size, *, write_in_flight):
+    """One CTX rank whose pipelined send has an earlier chunk's write submitted."""
+    from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus, WaitResult
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+
+    class PartialSendSession:
+        disagg_request_id = 5
+
+        def __init__(self):
+            self.status = SessionStatus.READY
+            self.write_in_flight = write_in_flight
+            self.cancel_calls = 0
+            self.closed = False
+
+        def cancel(self):
+            self.cancel_calls += 1
+            self.status = SessionStatus.CANCELLED
+
+        def has_failed(self):
+            return self.status == SessionStatus.CANCELLED
+
+        def is_completed(self):
+            return False
+
+        def has_transferring_tasks(self):
+            return self.write_in_flight
+
+        def wait_complete(self, blocking=True):
+            return WaitResult.FAILED if self.has_failed() else None
+
+        def close(self):
+            self.closed = True
+            return True
+
+    request = types.SimpleNamespace(
+        py_request_id=5,
+        request_id=5,
+        py_client_id=105,
+        py_disaggregated_params=None,
+        is_context_only_request=True,
+        is_generation_only_request=False,
+        state=LlmRequestState.CONTEXT_INIT,
+        context_remaining_length=4,
+        context_current_position=4,
+        py_kv_transfer_timed_out=False,
+        py_kv_send_session_retired=False,
+    )
+    session = PartialSendSession()
+
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    transceiver._init_receive_cancellation_state()
+    transceiver._send_sessions = {5: session}
+    transceiver._send_reqs = {5: request}
+    transceiver._recv_sessions = {}
+    transceiver._wait_reqs = {}
+    transceiver._rank_info_start_failures = None
+    transceiver._pending_rank_info_admissions = None
+    transceiver._ever_had_send_session = True
+    transceiver._dist = dist
+    transceiver._ctx_need_tp_sync = tp_size > 1
+    transceiver._ctx_need_pp_sync = False
+    transceiver._transfer_worker = Mock()
+
+    coordinator = object.__new__(DisaggTransferCoordinator)
+    coordinator._transceiver = transceiver
+    coordinator._deferred_gen_receives = []
+    coordinator._unpublished_gen_receives = {}
+    # The partial send is not in the transfer manager; only the reaper retires it.
+    coordinator._dist = dist
+    coordinator._transfers = Mock()
+    coordinator._transfers.has_any_inflight_requests.return_value = False
+    coordinator._transfers.requests_in_transfer.return_value = {}
+    coordinator._context_cancellation_drains = set()
+    coordinator._pending_ctx_transfer_failures = set()
+    coordinator._timed_out_ctx_cancelled_ids = set()
+    coordinator._released_ctx_send_ids = set()
+    coordinator._check_transfer_errors = Mock()
+
+    executor = object.__new__(PyExecutor)
+    executor._error_budget = Mock()
+    executor._fatal_error = None
+    executor.enable_attention_dp = False
+    executor.dist = Mock(world_size=tp_size)
+    executor._pending_transfer_responses = []
+    executor._pending_response_terminations = []
+    executor.kv_cache_transceiver = transceiver
+    executor._disagg_coordinator = coordinator
+    executor.async_transfer_manager = Mock()
+    executor.async_transfer_manager.requests_in_transfer.return_value = {}
+    responses = []
+    executor._enqueue_responses = Mock(side_effect=responses.extend)
+    executor._terminate_request = Mock()
+    executor._wait_for_model_engine_input_copy = Mock()
+    executor.active_requests = [request]
+    return types.SimpleNamespace(
+        request=request,
+        session=session,
+        transceiver=transceiver,
+        coordinator=coordinator,
+        executor=executor,
+        responses=responses,
+    )
+
+
+@pytest.mark.parametrize("tp_size", [1, 2])
+def test_failed_partial_pipelined_prefill_retires_its_send_session(monkeypatch, tp_size):
+    """A forward failure after an earlier pipelined chunk retires that send on every rank.
+
+    The failure is parked, so no later chunk runs and the send never gets its
+    last slice, and the generation side never cancels. The send is cancelled
+    when the failure is parked. The request is the only one and is excluded
+    from scheduling, so only the idle poll of an empty batch drives the reaper.
+    On TP2 the first rank's write has already drained while the last rank's is
+    in flight: the drained rank keeps its session, so both ranks retire it in
+    the same idle pass once the last write drains, and each reports the
+    original error exactly once.
+    """
+    from tensorrt_llm._torch.disaggregation.base.transfer import SessionStatus
+
+    monkeypatch.setenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "1")
+    group = FakeDistGroup(world_size=tp_size, tp_size=tp_size)
+    ranks = [
+        _partial_prefill_rank(group.rank(rank), tp_size, write_in_flight=rank == tp_size - 1)
+        for rank in range(tp_size)
     ]
+
+    def reap_round(rank):
+        state = ranks[rank]
+        state.coordinator.poll_progress_when_idle(batch_is_empty=True)
+        state.executor._sweep_transfer_held_failures()
+
+    for state in ranks:
+        state.executor._handle_errors(
+            "forward failed", requests=[state.request], charge_budget=False
+        )
+        # A later error while the write is in flight keeps the original outcome.
+        state.executor._handle_errors(
+            "transfer failed", requests=[state.request], charge_budget=False
+        )
+
+    # Cancelled locally (which notifies the generation side), but a submitted
+    # write still reads the pages on one rank: nothing is released or reported.
+    for _ in range(5):
+        for state in ranks:
+            assert state.session.status == SessionStatus.CANCELLED
+            assert state.session.cancel_calls == 2
+            assert state.transceiver._send_sessions == {5: state.session}
+            assert not state.session.closed
+            assert state.executor._held_transfer_failures() == {
+                id(state.request): (state.request, "forward failed")
+            }
+            assert state.executor.active_requests == [state.request]
+            state.executor._terminate_request.assert_not_called()
+            assert state.responses == []
+        group.run(reap_round)
+
+    ranks[-1].session.write_in_flight = False
+    group.run(reap_round)
+    for state in ranks:
+        assert state.session.closed
+        assert state.transceiver._send_sessions == {}
+        assert state.request.py_kv_send_session_retired
+        assert state.executor._held_transfer_failures() == {}
+        assert state.executor.active_requests == []
+
+    group.run(reap_round)
+    for state in ranks:
+        state.executor._terminate_request.assert_called_once_with(state.request)
+        assert [(req_id, response.error_msg) for req_id, response in state.responses] == [
+            (5, "forward failed")
+        ]
+    collectives = [[name for name, _ in group.rank(rank).calls] for rank in range(tp_size)]
+    assert all(names == collectives[0] for names in collectives)
+    assert bool(collectives[0]) == (tp_size > 1)
 
 
 class TestComputeScheduledTokens:
@@ -2521,6 +4347,391 @@ class TestComputeScheduledTokens:
         assert PyExecutor._compute_scheduled_tokens([req0, req1], []) == 20 + 40
 
 
+def _make_batch_wait_ctx(request_id, chunk=200, remaining=200, first=True):
+    """Context request carrying the fields batch waiting and ScheduledRequests read."""
+    return types.SimpleNamespace(
+        py_request_id=request_id,
+        py_batch_wait_iters=0,
+        context_chunk_size=chunk,
+        context_remaining_length=remaining,
+        estimated_reusable_tokens=0,
+        is_first_context_chunk=first,
+        context_current_position=0,
+        is_last_context_chunk=chunk >= remaining,
+        py_ced_replay=None,
+    )
+
+
+def _make_batch_wait_gen(request_id, num_draft_tokens=7):
+    return types.SimpleNamespace(py_request_id=request_id, num_draft_tokens=num_draft_tokens)
+
+
+def _make_batch_wait_executor(
+    timeout_iters=3, ratio=1.0, max_num_tokens=8128, enable_attention_dp=False
+):
+    """PyExecutor stub with only the attributes `_schedule` reads."""
+    executor = object.__new__(PyExecutor)
+    executor.max_num_tokens = max_num_tokens
+    executor.batch_wait_timeout_iters = timeout_iters
+    executor.batch_wait_max_tokens_ratio = ratio
+    executor.enable_batch_waiting = timeout_iters > 0 or ratio > 0
+    executor.batch_wait_iters_count = 0
+    executor._init_batch_wait_stats()
+    executor.is_encoder_decoder = False
+    executor.enable_attention_dp = enable_attention_dp
+    executor.attention_dp_enable_balance = False
+    executor.kv_cache_transceiver = None
+    executor.kv_cache_manager = Mock(spec=["prepare_expect_snapshot_points"])
+    executor._cap_context_by_total_kv_len = lambda requests: requests
+    executor._maybe_record_hang_diagnostic_phase = Mock()
+    executor.active_requests = []
+    executor.inflight_req_ids = set()
+    executor.scheduler = Mock(spec=["schedule_request", "take_lost_kv_requests"])
+    executor.scheduler.take_lost_kv_requests.return_value = []
+    executor.global_rank = 0
+    return executor
+
+
+def _schedule_batch_wait(executor, context_requests, generation_requests):
+    """Run one `_schedule` pass and return the admitted context requests."""
+    executor.scheduler.schedule_request.return_value = SchedulerOutput(
+        encoder_requests=[],
+        context_requests=list(context_requests),
+        generation_requests=list(generation_requests),
+        paused_requests=[],
+        fitting_disagg_gen_init_requests=[],
+        num_fitting_requests=len(context_requests) + len(generation_requests),
+    )
+    scheduled, _, _ = PyExecutor._schedule(executor)
+    assert scheduled.generation_requests == list(generation_requests)
+    return scheduled.context_requests
+
+
+class TestScheduleBatchWaiting:
+    """Batch waiting in `_schedule`: per-request hold counts, release and the hold limit."""
+
+    def test_holds_context_while_generation_is_scheduled(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        for expected_count in (1, 2, 3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+            assert ctx.py_batch_wait_iters == expected_count
+            assert executor.batch_wait_iter_log == f"batch_wait_hold = {expected_count}, "
+        assert executor._batch_wait_stats["held_iters"] == 3
+        assert executor._batch_wait_stats["max_hold"] == 3
+
+    def test_releases_at_timeout(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        for _ in range(3):
+            _schedule_batch_wait(executor, [ctx], [gen])
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert ctx.py_batch_wait_iters == 4
+        assert executor.batch_wait_iters_count == 0
+        assert executor.batch_wait_iter_log == ""
+        assert executor._batch_wait_stats["release_timeout"] == 1
+
+    def test_drained_hold_does_not_shorten_next_hold(self):
+        """Regression: a hold that ended because generation drained used to leak its count."""
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        for _ in range(2):
+            assert _schedule_batch_wait(executor, [first], [gen]) == []
+
+        # Generation drained: no wait check, the held request is admitted.
+        assert _schedule_batch_wait(executor, [first], []) == [first]
+
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [second], [gen]) == []
+        assert _schedule_batch_wait(executor, [second], [gen]) == [second]
+        assert executor._batch_wait_stats["release_drain"] == 1
+
+    def test_admission_without_generation_counts_no_drain(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx = _make_batch_wait_ctx(1)
+
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_drain"] == 0
+
+    def test_disabled_batch_waiting_admits_and_leaves_state(self):
+        executor = _make_batch_wait_executor(timeout_iters=0, ratio=0)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert ctx.py_batch_wait_iters == 0
+        assert executor.batch_wait_iters_count == 0
+        assert executor.batch_wait_iter_log == ""
+
+    def test_ratio_without_timeout_never_holds(self):
+        executor = _make_batch_wait_executor(timeout_iters=0, ratio=1.0)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor.batch_wait_iters_count == 0
+
+    def test_timeout_without_ratio_never_holds(self):
+        """The token threshold is ratio * max_num_tokens, so ratio 0 releases every batch."""
+        executor = _make_batch_wait_executor(timeout_iters=3, ratio=0)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+
+    def test_attention_dp_does_not_hold(self):
+        executor = _make_batch_wait_executor(timeout_iters=3, enable_attention_dp=True)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor.batch_wait_iters_count == 0
+
+    def test_chunk_at_token_threshold_is_admitted(self):
+        executor = _make_batch_wait_executor(timeout_iters=3, max_num_tokens=8128)
+        small, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [small], [gen]) == []
+
+        # Fresh request reaching the token threshold alone never waited: release_tokens stays 0.
+        large = _make_batch_wait_ctx(2, chunk=8120, remaining=8120)
+        assert _schedule_batch_wait(executor, [large], [gen]) == [large]
+        assert large.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_tokens"] == 0
+
+        # A previously held request admitted when the batch reaches the token threshold counts once.
+        filler = _make_batch_wait_ctx(3, chunk=8100, remaining=8100)
+        assert _schedule_batch_wait(executor, [small, filler], [gen]) == [small, filler]
+        assert small.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_tokens"] == 1
+
+        # A previously released peer alongside a held request still counts token release.
+        held = _make_batch_wait_ctx(4)
+        assert _schedule_batch_wait(executor, [held], [gen]) == []
+        assert _schedule_batch_wait(executor, [large, held], [gen]) == [large, held]
+        assert executor._batch_wait_stats["release_tokens"] == 2
+
+    def test_chunk_below_token_threshold_is_held(self):
+        """A 64-aligned chunk under the generation-reduced budget stays below the threshold."""
+        executor = _make_batch_wait_executor(timeout_iters=3, max_num_tokens=8128)
+        chunk = _make_batch_wait_ctx(1, chunk=8064, remaining=40000)
+        assert _schedule_batch_wait(executor, [chunk], [_make_batch_wait_gen(100)]) == []
+
+    def test_cancelled_hold_does_not_shorten_next_hold(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        cancelled, later = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        for _ in range(2):
+            _schedule_batch_wait(executor, [cancelled], [gen])
+
+        # The held request is gone; generation-only iterations hold nothing.
+        assert _schedule_batch_wait(executor, [], [gen]) == []
+
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [later], [gen]) == []
+        assert _schedule_batch_wait(executor, [later], [gen]) == [later]
+
+    def test_deferred_held_request_keeps_its_count(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        for _ in range(2):
+            _schedule_batch_wait(executor, [ctx], [gen])
+
+        # The scheduler skips the held request for one pass, then returns it.
+        _schedule_batch_wait(executor, [], [gen])
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+        assert ctx.py_batch_wait_iters == 3
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+
+    def test_new_arrival_is_released_with_the_oldest_held_request(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        _schedule_batch_wait(executor, [first], [gen])
+
+        for _ in range(2):
+            assert _schedule_batch_wait(executor, [first, second], [gen]) == []
+        assert (first.py_batch_wait_iters, second.py_batch_wait_iters) == (3, 2)
+        assert _schedule_batch_wait(executor, [first, second], [gen]) == [first, second]
+        assert second.py_batch_wait_iters == 4
+
+    def test_continuation_chunk_is_not_held_again(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        gen = _make_batch_wait_gen(100)
+        first_chunk = _make_batch_wait_ctx(1, chunk=4096, remaining=20000)
+        for _ in range(3):
+            _schedule_batch_wait(executor, [first_chunk], [gen])
+        assert _schedule_batch_wait(executor, [first_chunk], [gen]) == [first_chunk]
+
+        continuation = first_chunk
+        continuation.is_first_context_chunk = False
+        newcomer = _make_batch_wait_ctx(2)
+        assert _schedule_batch_wait(executor, [continuation, newcomer], [gen]) == [
+            continuation,
+            newcomer,
+        ]
+
+    def test_request_admitted_without_generation_is_not_held_later(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=4096, remaining=20000), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+
+        ctx.is_first_context_chunk = False
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+
+    def test_request_deferred_by_kv_cap_after_release_is_admitted_next_pass(self):
+        """A request released by the wait logic but deferred by a later capacity cap is not held again."""
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        executor._cap_context_by_total_kv_len = lambda requests: requests[:1]
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [first, second], [gen]) == []
+
+        assert _schedule_batch_wait(executor, [first, second], [gen]) == [first]
+        assert _schedule_batch_wait(executor, [second], [gen]) == [second]
+
+    @pytest.mark.parametrize("held_before", [0, 1], ids=["fresh", "held_once"])
+    def test_request_deferred_by_kv_cap_without_wait_check_keeps_its_count(self, held_before):
+        """Regression: a pass without generation used to release requests the KV cap then deferred.
+
+        The deferred request then ran its first prefill next to the decode of the request admitted
+        with it, although the batch stayed below the token threshold.
+        """
+        timeout_iters = 3
+        executor = _make_batch_wait_executor(timeout_iters=timeout_iters)
+        executor._cap_context_by_total_kv_len = lambda requests: requests[:1]
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        for _ in range(held_before):
+            assert _schedule_batch_wait(executor, [second], [_make_batch_wait_gen(100)]) == []
+
+        # No generation scheduled, so no wait check: the KV cap keeps `first` and defers `second`.
+        assert _schedule_batch_wait(executor, [first, second], []) == [first]
+        assert first.py_batch_wait_iters == timeout_iters + 1
+        assert second.py_batch_wait_iters == held_before
+        assert executor._batch_wait_stats["release_drain"] == 0
+
+        # `first` decodes now: `second` is held for the rest of its window, then released.
+        first_gen = _make_batch_wait_gen(first.py_request_id)
+        for expected_count in range(held_before + 1, timeout_iters + 1):
+            assert _schedule_batch_wait(executor, [second], [first_gen]) == []
+            assert second.py_batch_wait_iters == expected_count
+        assert _schedule_batch_wait(executor, [second], [first_gen]) == [second]
+        assert executor._batch_wait_stats["release_timeout"] == 1
+
+    def test_alternating_requests_are_each_held_at_most_timeout_iters(self):
+        """The scheduler alternating two held requests cannot extend either hold."""
+        timeout_iters = 3
+        executor = _make_batch_wait_executor(timeout_iters=timeout_iters)
+        first, second = _make_batch_wait_ctx(1), _make_batch_wait_ctx(2)
+        gen = _make_batch_wait_gen(100)
+        held = {first.py_request_id: 0, second.py_request_id: 0}
+        admitted = set()
+
+        for _ in range(4 * timeout_iters):
+            for ctx in (first, second):
+                if ctx.py_request_id in admitted:
+                    continue
+                if _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]:
+                    admitted.add(ctx.py_request_id)
+                else:
+                    held[ctx.py_request_id] += 1
+
+        assert admitted == {first.py_request_id, second.py_request_id}
+        assert held == {first.py_request_id: timeout_iters, second.py_request_id: timeout_iters}
+
+    def test_hold_marker_ignores_capacity_filters(self):
+        """A batch released by the wait logic and then emptied by a capacity cap is not a hold."""
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        for _ in range(3):
+            _schedule_batch_wait(executor, [ctx], [gen])
+
+        executor._cap_context_by_total_kv_len = lambda requests: []
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+        assert executor.batch_wait_iter_log == ""
+        assert executor._batch_wait_stats["held_iters"] == 3
+
+    def test_stats_logged_at_most_once_a_minute_and_on_flush(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        with patch("tensorrt_llm._torch.pyexecutor.py_executor.logger") as mock_logger:
+            executor._batch_wait_stats_logged_at -= 61.0
+            _schedule_batch_wait(executor, [ctx], [gen])
+            _schedule_batch_wait(executor, [ctx], [gen])
+            mock_logger.info.assert_called_once()
+            assert "held_iters=1" in mock_logger.info.call_args.args[0]
+
+            executor._maybe_log_batch_wait_stats(force=True)
+            assert mock_logger.info.call_count == 2
+            assert "held_iters=2" in mock_logger.info.call_args.args[0]
+
+            # Nothing new since the last log: a flush logs nothing.
+            executor._maybe_log_batch_wait_stats(force=True)
+            assert mock_logger.info.call_count == 2
+
+    def test_drain_at_exact_timeout_limit_counts_once_and_continuation_does_not_recount(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=64, remaining=256), _make_batch_wait_gen(100)
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == []
+        assert ctx.py_batch_wait_iters == 3
+
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 4
+        assert executor._batch_wait_stats["release_drain"] == 1
+
+        ctx.is_first_context_chunk = False
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor._batch_wait_stats["release_drain"] == 1
+        assert executor._batch_wait_stats["release_timeout"] == 0
+
+    def test_continuations_and_unheld_modes_do_not_inflate_release_counters(self):
+        # Drain-admitted request followed by mixed continuations records zero releases.
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        ctx, gen = _make_batch_wait_ctx(1, chunk=64, remaining=256), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        ctx.is_first_context_chunk = False
+        for _ in range(3):
+            assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert executor._batch_wait_stats == {
+            "held_iters": 0,
+            "release_timeout": 0,
+            "release_drain": 0,
+            "release_tokens": 0,
+            "max_hold": 0,
+        }
+
+        # Ratio-only (timeout=0) and timeout-only (ratio=0) record zero releases.
+        for timeout_iters, ratio in ((0, 1.0), (3, 0.0)):
+            ex = _make_batch_wait_executor(timeout_iters=timeout_iters, ratio=ratio)
+            req = _make_batch_wait_ctx(1)
+            assert _schedule_batch_wait(ex, [req], [gen]) == [req]
+            assert ex._batch_wait_stats["release_timeout"] == 0
+            assert ex._batch_wait_stats["release_tokens"] == 0
+
+    @pytest.mark.parametrize(
+        "flag", ["enable_attention_dp", "is_encoder_decoder"], ids=["adp", "encdec"]
+    )
+    def test_ineligible_modes_do_not_mutate_batch_wait_state(self, flag):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        setattr(executor, flag, True)
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        assert _schedule_batch_wait(executor, [ctx], [gen]) == [ctx]
+        assert _schedule_batch_wait(executor, [ctx], []) == [ctx]
+        assert ctx.py_batch_wait_iters == 0
+        assert executor._batch_wait_stats["release_drain"] == 0
+
+    def test_stats_logged_on_rank_zero_only(self):
+        executor = _make_batch_wait_executor(timeout_iters=3)
+        executor.global_rank = 1
+        ctx, gen = _make_batch_wait_ctx(1), _make_batch_wait_gen(100)
+        with patch("tensorrt_llm._torch.pyexecutor.py_executor.logger") as mock_logger:
+            _schedule_batch_wait(executor, [ctx], [gen])
+            executor._maybe_log_batch_wait_stats(force=True)
+        mock_logger.info.assert_not_called()
+
+
 # ---------------------------------------------------------------------------
 # Tests for event-loop crash propagation to _await_single_response callers.
 #
@@ -2540,11 +4751,10 @@ class _ResponseStub:
     """Minimal stub carrying only the state used by _await_single_response."""
 
     def __init__(self):
-        self.response_lock = threading.Lock()
-        self.response_cv = threading.Condition(self.response_lock)
-        self.responses = {}
+        self._response_channel = ResponseChannel()
         self.is_shutdown = False
         self._event_loop_error = None
+        self._fatal_error = None
         # Set when the stashed error is handed to a caller: that is what tells
         # the rank-crash kill the crash was already reported and the world does
         # not need tearing down.
@@ -2552,6 +4762,9 @@ class _ResponseStub:
 
     # Bind the real production method so the test exercises real code.
     _await_single_response = PyExecutor._await_single_response
+    # And the members it reads: the terminal error and the delivery mark.
+    execution_error = PyExecutor.execution_error
+    _mark_loop_error_delivered = PyExecutor._mark_loop_error_delivered
 
 
 class TestAwaitSingleResponseShutdown:
@@ -2560,11 +4773,11 @@ class TestAwaitSingleResponseShutdown:
     def test_returns_response_when_available(self):
         """Normal path: response exists, returned and consumed."""
         stub = _ResponseStub()
-        stub.responses = {7: ["resp_a", "resp_b"]}
+        stub._response_channel.responses = {7: ["resp_a", "resp_b"]}
 
         result = stub._await_single_response(id=7, timeout=1.0)
         assert result == ["resp_a", "resp_b"]
-        assert 7 not in stub.responses
+        assert 7 not in stub._response_channel.responses
 
     def test_returns_response_even_during_shutdown(self):
         """If a response was enqueued before shutdown it is still returned;
@@ -2572,7 +4785,7 @@ class TestAwaitSingleResponseShutdown:
         stub = _ResponseStub()
         stub.is_shutdown = True
         stub._event_loop_error = RuntimeError("crash")
-        stub.responses = {7: ["resp"]}
+        stub._response_channel.responses = {7: ["resp"]}
 
         result = stub._await_single_response(id=7, timeout=1.0)
         assert result == ["resp"]
@@ -2623,9 +4836,9 @@ class TestAwaitSingleResponseShutdown:
         def crash_after_delay():
             time.sleep(0.05)
             stub._event_loop_error = original_error
-            with stub.response_cv:
+            with stub._response_channel.response_cv:
                 stub.is_shutdown = True
-                stub.response_cv.notify_all()
+                stub._response_channel.response_cv.notify_all()
 
         crash_thread = threading.Thread(target=crash_after_delay, daemon=True)
         crash_thread.start()
@@ -2648,8 +4861,7 @@ class _CleanupStub:
     _executor_events = None
 
     def __init__(self, pp_handles_raise=False):
-        self.response_lock = threading.Lock()
-        self.response_cv = threading.Condition(self.response_lock)
+        self._response_channel = ResponseChannel()
         self.is_shutdown = False
         self.shutdown_event = threading.Event()
         self.num_micro_batches = 1
@@ -2658,14 +4870,17 @@ class _CleanupStub:
         self.send_expected_batch_num_handles = {}
         self._pp_handles_raise = pp_handles_raise
         self._events: list = []
+        self._staged_responses = []
+        self._intake_window = threading.Event()
 
-        original_notify = self.response_cv.notify_all
+        response_cv = self._response_channel.response_cv
+        original_notify = response_cv.notify_all
 
         def record_notify():
             self._events.append("notify_all")
             original_notify()
 
-        self.response_cv.notify_all = record_notify
+        response_cv.notify_all = record_notify
 
     def wait_on_pp_send_handles(self, handles, idx):
         self._events.append(f"wait_pp_{idx}")
@@ -2673,6 +4888,7 @@ class _CleanupStub:
             raise RuntimeError("PP send handle in bad state")
 
     _executor_loop_cleanup = PyExecutor._executor_loop_cleanup
+    _flush_staged_responses = PyExecutor._flush_staged_responses
 
 
 class TestExecutorLoopCleanup:
@@ -2722,7 +4938,7 @@ def _make_adp_request(
     is_child=False,
     parent_request_id=None,
 ):
-    req = Mock()
+    req = make_llm_request_mock()
     req.state = state
     req.state_value = (
         state.value
@@ -2748,115 +4964,114 @@ def _make_adp_request(
     return req
 
 
-class _StubADPExecutor:
-    _dspark_adp_shape_cache_enabled = PyExecutor._dspark_adp_shape_cache_enabled
+def _make_adp_executor(
+    *,
+    enable_attention_dp: bool = True,
+    kv_cache_transceiver: object | None = object(),
+    max_num_tokens: int = 8192,
+    max_seq_len: int = 8192,
+    kv_manager_max_seq_len: int | None = None,
+    is_warmup: bool = False,
+    benchmark_req_queues_size: int = 0,
+    enable_adp_dummy_fixes: bool = True,
+    enable_scheduler_aware_adp_dummy: bool | None = None,
+    enable_non_overlap_adp_forward_intent: bool | None = None,
+    peer_forward_intent: _ADPForwardIntent = _ADPForwardIntent.GENERATION,
+    exclude_retiring_requests: bool = True,
+    tp_size: int = 2,
+) -> PyExecutor:
+    executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor._num_skipped_forward_ctx_chunks = 0
+    executor._num_reverted_ctx_tokens = 0
+    executor.enable_attention_dp = enable_attention_dp
+    executor.kv_cache_transceiver = kv_cache_transceiver
+    executor.is_warmup = is_warmup
+    executor.benchmark_req_queues_size = benchmark_req_queues_size
+    executor._benchmark_fill_phase_active = False
+    executor.num_fetch_requests = 0
+    executor.active_requests = []
+    executor.expected_num_active_requests = 1
+    executor.max_num_active_requests = 8
+    executor.max_total_draft_tokens = 0
+    executor.enable_joint_kv_cache_reuse = False
+    executor.max_num_tokens = max_num_tokens
+    executor._adp_dummy_is_gen = True
+    executor._pending_adp_dummy_request = None
+    executor._enable_adp_dummy_fixes = enable_adp_dummy_fixes
+    executor._enable_scheduler_aware_adp_dummy = (
+        enable_adp_dummy_fixes
+        if enable_scheduler_aware_adp_dummy is None
+        else enable_scheduler_aware_adp_dummy
+    )
+    executor._enable_non_overlap_adp_forward_intent = (
+        enable_adp_dummy_fixes
+        if enable_non_overlap_adp_forward_intent is None
+        else enable_non_overlap_adp_forward_intent
+    )
+    executor.model_engine = Mock(
+        max_num_tokens=max_num_tokens,
+        max_seq_len=max_seq_len,
+        _dspark_confidence_enabled=False,
+    )
 
-    def __init__(
-        self,
-        *,
-        enable_attention_dp=True,
-        kv_cache_transceiver=object(),
-        max_num_tokens=8192,
-        max_seq_len=8192,
-        kv_manager_max_seq_len=None,
-        is_warmup=False,
-        benchmark_req_queues_size=0,
-        enable_adp_dummy_fixes=True,
-        enable_scheduler_aware_adp_dummy=None,
-        enable_non_overlap_adp_forward_intent=None,
-        peer_forward_intent=_ADPForwardIntent.GENERATION,
-        exclude_retiring_requests=True,
-        tp_size=2,
-    ):
-        self.enable_attention_dp = enable_attention_dp
-        self.kv_cache_transceiver = kv_cache_transceiver
-        self.is_warmup = is_warmup
-        self.benchmark_req_queues_size = benchmark_req_queues_size
-        self._benchmark_fill_phase_active = False
-        self.num_fetch_requests = 0
-        self.active_requests = []
-        self.expected_num_active_requests = 1
-        self.max_num_active_requests = 8
-        self.max_total_draft_tokens = 0
-        self.max_num_tokens = max_num_tokens
-        self._adp_dummy_is_gen = True
-        self._pending_adp_dummy_request = None
-        self._enable_adp_dummy_fixes = enable_adp_dummy_fixes
-        self._enable_scheduler_aware_adp_dummy = (
-            enable_adp_dummy_fixes
-            if enable_scheduler_aware_adp_dummy is None
-            else enable_scheduler_aware_adp_dummy
+    executor.dist = Mock()
+    # Peers are modeled through peer_forward_intent; tp_size only tells the
+    # executor whether attention DP has any peer at all.
+    executor.dist.tp_size = tp_size
+    executor.dist.cp_size = 1
+    executor.dist.tp_rank = 0
+    executor.dist.tp_allgather.side_effect = lambda value: [value]
+    executor.dist.tp_allreduce.side_effect = lambda value, op: max(value, int(peer_forward_intent))
+    executor.adp_router = Mock(exclude_retiring_requests=exclude_retiring_requests)
+
+    executor.scheduler = Mock()
+    executor.scheduler.scheduling_state_range = (
+        LlmRequestState.CONTEXT_INIT,
+        LlmRequestState.GENERATION_TO_COMPLETE,
+    )
+    executor.scheduler.is_request_in_schedulable_state.side_effect = lambda request: (
+        RequestScheduler.is_request_in_schedulable_state(executor.scheduler, request)
+    )
+
+    kv_cache_manager = Mock()
+    kv_cache_manager.mapping.has_cp_helix.return_value = False
+    kv_cache_manager.get_num_available_tokens.return_value = 1 << 30
+    kv_cache_manager.is_linear_attention = False
+    kv_cache_manager.max_seq_len = (
+        max_seq_len if kv_manager_max_seq_len is None else kv_manager_max_seq_len
+    )
+    kv_cache_manager.num_extra_kv_tokens = 0
+    kv_cache_manager.tokens_per_block = 128
+    kv_cache_manager.is_context_only_cache = False
+
+    def _add_dummy(**kwargs):
+        state = _STATE_GENERATION_IN_PROGRESS if kwargs["is_gen"] else LlmRequestState.CONTEXT_INIT
+        req = _make_adp_request(
+            state,
+            request_id=kwargs["request_ids"][0],
+            is_dummy_request=True,
         )
-        self._enable_non_overlap_adp_forward_intent = (
-            enable_adp_dummy_fixes
-            if enable_non_overlap_adp_forward_intent is None
-            else enable_non_overlap_adp_forward_intent
-        )
-        self.add_dummy_calls = []
-        self.model_engine = Mock(
-            max_num_tokens=max_num_tokens,
-            max_seq_len=max_seq_len,
-            _dspark_confidence_enabled=False,
-        )
+        if not kwargs["is_gen"]:
+            req.context_remaining_length = kwargs["token_nums"][0]
+        return [req]
 
-        self.dist = Mock()
-        # Peers are modeled through peer_forward_intent; tp_size only tells the
-        # executor whether attention DP has any peer at all.
-        self.dist.tp_size = tp_size
-        self.dist.cp_size = 1
-        self.dist.tp_rank = 0
-        self.dist.tp_allgather.side_effect = lambda value: [value]
-        self.dist.tp_allreduce.side_effect = lambda value, op: max(value, int(peer_forward_intent))
-        self.adp_router = Mock(exclude_retiring_requests=exclude_retiring_requests)
+    kv_cache_manager.add_dummy_requests.side_effect = _add_dummy
+    executor.kv_cache_manager = kv_cache_manager
 
-        self.scheduler = Mock()
-        self.scheduler.scheduling_state_range = (
-            LlmRequestState.CONTEXT_INIT,
-            LlmRequestState.GENERATION_TO_COMPLETE,
-        )
-        self.scheduler.is_request_in_schedulable_state.side_effect = lambda request: (
-            RequestScheduler.is_request_in_schedulable_state(self.scheduler, request)
-        )
-
-        kv_cache_manager = Mock()
-        kv_cache_manager.mapping.has_cp_helix.return_value = False
-        kv_cache_manager.get_num_available_tokens.return_value = 1 << 30
-        kv_cache_manager.is_linear_attention = False
-        kv_cache_manager.max_seq_len = (
-            max_seq_len if kv_manager_max_seq_len is None else kv_manager_max_seq_len
-        )
-        kv_cache_manager.num_extra_kv_tokens = 0
-        kv_cache_manager.tokens_per_block = 128
-        kv_cache_manager.kda_context_only = False
-
-        def _add_dummy(**kwargs):
-            self.add_dummy_calls.append(kwargs)
-            state = (
-                _STATE_GENERATION_IN_PROGRESS if kwargs["is_gen"] else LlmRequestState.CONTEXT_INIT
-            )
-            req = _make_adp_request(
-                state,
-                request_id=kwargs["request_ids"][0],
-                is_dummy_request=True,
-            )
-            return [req]
-
-        kv_cache_manager.add_dummy_requests.side_effect = _add_dummy
-        self.kv_cache_manager = kv_cache_manager
-
-        self.resource_manager = Mock()
-        self.resource_manager.get_resource_manager.return_value = None
+    executor.resource_manager = Mock()
+    executor.resource_manager.get_resource_manager.return_value = None
+    return executor
 
 
-def _run_pad(stub):
-    for helper in (
-        "_count_schedulable_active_requests",
-        "_get_non_overlap_adp_forward_intent",
-        "_has_adp_dummy_kv_capacity",
-        "_should_skip_dummy_for_benchmark_disagg",
-    ):
-        setattr(stub, helper, types.MethodType(getattr(PyExecutor, helper), stub))
-    PyExecutor._pad_attention_dp_dummy_request(stub)
+def _recorded_dummy_calls(executor: PyExecutor) -> list[dict[str, object]]:
+    manager = executor.kv_cache_manager
+    assert isinstance(manager, Mock)
+    return [call.kwargs for call in manager.add_dummy_requests.call_args_list]
+
+
+def _run_pad(stub: PyExecutor) -> None:
+    stub._pad_attention_dp_dummy_request()
 
 
 def _run_update_role(stub, candidates):
@@ -2870,12 +5085,12 @@ def _make_adp_queue_item(request_type: RequestType, request_id: int = 1) -> Requ
 
 def test_pad_dummy_skipped_for_single_rank_attention_dp():
     # tp1 attention DP (e.g. DWDP context workers) has no peer to keep in step.
-    stub = _StubADPExecutor(tp_size=1)
+    stub = _make_adp_executor(tp_size=1)
     stub.expected_num_active_requests = 1
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert stub.active_requests == []
 
 
@@ -2883,17 +5098,17 @@ def test_pad_dummy_skipped_for_single_rank_attention_dp():
 def test_pad_dummy_single_rank_attention_dp_with_kv_connector(capacity_only: bool) -> None:
     # A connector that moves KV needs a forward pass to flush its finished
     # loads, so a tp1 rank still pads; a capacity-only connector does not.
-    stub = _StubADPExecutor(tp_size=1)
+    stub = _make_adp_executor(tp_size=1)
     stub.expected_num_active_requests = 1
     stub.kv_connector_manager = Mock(capacity_only=capacity_only)
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == (0 if capacity_only else 1)
+    assert len(_recorded_dummy_calls(stub)) == (0 if capacity_only else 1)
 
 
 def test_adp_dummy_role_set_to_ctx_on_context_only_request():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     req = _make_adp_queue_item(RequestType.REQUEST_TYPE_CONTEXT_ONLY)
     _run_update_role(stub, [req])
 
@@ -2901,7 +5116,7 @@ def test_adp_dummy_role_set_to_ctx_on_context_only_request():
 
 
 def test_adp_dummy_role_set_to_gen_on_generation_only_request():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub._adp_dummy_is_gen = False
     req = _make_adp_queue_item(RequestType.REQUEST_TYPE_GENERATION_ONLY)
     _run_update_role(stub, [req])
@@ -2910,7 +5125,7 @@ def test_adp_dummy_role_set_to_gen_on_generation_only_request():
 
 
 def test_adp_dummy_role_flips_when_request_type_changes():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     ctx_req = _make_adp_queue_item(RequestType.REQUEST_TYPE_CONTEXT_ONLY)
     _run_update_role(stub, [ctx_req])
     assert stub._adp_dummy_is_gen is False
@@ -2921,7 +5136,7 @@ def test_adp_dummy_role_flips_when_request_type_changes():
 
 
 def test_adp_dummy_role_unchanged_for_non_disagg_worker():
-    stub = _StubADPExecutor(kv_cache_transceiver=None)
+    stub = _make_adp_executor(kv_cache_transceiver=None)
     req = _make_adp_queue_item(RequestType.REQUEST_TYPE_CONTEXT_ONLY)
     _run_update_role(stub, [req])
 
@@ -2929,7 +5144,7 @@ def test_adp_dummy_role_unchanged_for_non_disagg_worker():
 
 
 def test_adp_dummy_role_unchanged_when_attention_dp_disabled():
-    stub = _StubADPExecutor(enable_attention_dp=False)
+    stub = _make_adp_executor(enable_attention_dp=False)
     req = _make_adp_queue_item(RequestType.REQUEST_TYPE_CONTEXT_ONLY)
     _run_update_role(stub, [req])
 
@@ -2944,7 +5159,7 @@ def test_adp_dummy_role_unchanged_when_attention_dp_disabled():
     ],
 )
 def test_adp_dummy_role_prefers_context_for_mixed_queued_requests(request_types):
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     candidates = [
         _make_adp_queue_item(request_type, request_id)
         for request_id, request_type in enumerate(request_types, start=1)
@@ -2957,7 +5172,7 @@ def test_adp_dummy_role_prefers_context_for_mixed_queued_requests(request_types)
 
 @pytest.mark.parametrize("is_gen", [False, True])
 def test_adp_dummy_role_unchanged_for_empty_queue(is_gen):
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub._adp_dummy_is_gen = is_gen
 
     _run_update_role(stub, [])
@@ -2974,13 +5189,13 @@ def test_adp_dummy_role_unchanged_for_empty_queue(is_gen):
 )
 def test_disabled_adp_dummy_fix_gate_preserves_pp_behavior(state):
     # PP configurations remain on the established dummy path.
-    stub = _StubADPExecutor(enable_adp_dummy_fixes=False)
+    stub = _make_adp_executor(enable_adp_dummy_fixes=False)
     stub.active_requests = [_make_adp_request(state)]
     stub.expected_num_active_requests = 1
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 1
 
 
@@ -2989,13 +5204,13 @@ def test_pad_dummy_added_when_only_to_complete_requests_disagg():
     # MicroBatchScheduler (no_schedule_after_state). When a peer has real
     # generation work, a rank holding only terminal requests must receive a
     # pad dummy or can_queue goes False fleet-wide.
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [_make_adp_request(_STATE_GENERATION_TO_COMPLETE)]
     stub.expected_num_active_requests = 2
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
@@ -3004,7 +5219,7 @@ def test_pad_dummy_tolerates_active_request_overshoot():
     # when disagg transfer-error requests linger a tick before cleanup) used to
     # trip a hard assert that crashed the gen loop on every ADP rank. It must now
     # warn and continue instead of raising.
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [
         _make_adp_request(_STATE_GENERATION_IN_PROGRESS),
         _make_adp_request(_STATE_GENERATION_IN_PROGRESS),
@@ -3016,7 +5231,7 @@ def test_pad_dummy_tolerates_active_request_overshoot():
 
     # Both requests are schedulable, so no dummy is added; pin it so the test
     # cannot pass on an early return or a stray pad.
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 2
 
 
@@ -3024,7 +5239,7 @@ def test_pad_dummy_added_when_overshoot_has_no_schedulable_requests():
     # The branch that matters: overshoot AND nothing schedulable (all at
     # GENERATION_TO_COMPLETE) must still pad, or can_queue goes False
     # fleet-wide.
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [
         _make_adp_request(_STATE_GENERATION_TO_COMPLETE, request_id=1),
         _make_adp_request(_STATE_GENERATION_TO_COMPLETE, request_id=2),
@@ -3033,7 +5248,7 @@ def test_pad_dummy_added_when_overshoot_has_no_schedulable_requests():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 3
 
 
@@ -3043,13 +5258,13 @@ def test_pad_dummy_added_when_only_wait_scheduler_requests_disagg():
     # (no_schedule_until_state), so a rank holding only such requests
     # schedules batch=0. A peer's generation intent therefore requires a pad
     # dummy — the left-boundary mirror of the TO_COMPLETE case above.
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [_make_adp_request(LlmRequestState.DISAGG_CONTEXT_WAIT_SCHEDULER)]
     stub.expected_num_active_requests = 2
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
@@ -3061,13 +5276,13 @@ def test_pad_dummy_tolerates_surplus_over_expected_on_busy_rank() -> None:
     # gather_all_rank_states counts it. This used to trip a bare assert and
     # kill the executor event loop; a busy rank needs no dummy, so it must be
     # tolerated instead.
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [_make_adp_request(_STATE_GENERATION_IN_PROGRESS) for _ in range(3)]
     stub.expected_num_active_requests = 2
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 3
     # Tolerating must not leak a mutated expectation to downstream consumers.
     assert stub.expected_num_active_requests == 2
@@ -3078,18 +5293,18 @@ def test_pad_dummy_still_added_when_surplus_requests_are_unschedulable() -> None
     # more requests than expected AND have none of them schedulable (all parked
     # at GENERATION_TO_COMPLETE), in which case it still schedules batch=0 and
     # needs a dummy to stay in the forward-pass collectives.
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [_make_adp_request(_STATE_GENERATION_TO_COMPLETE) for _ in range(3)]
     stub.expected_num_active_requests = 2
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert stub.expected_num_active_requests == 2
 
 
 def test_encoder_init_uses_encoder_decoder_scheduler_state_window():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.scheduler.scheduling_state_range = (
         LlmRequestState.ENCODER_INIT,
         LlmRequestState.GENERATION_TO_COMPLETE,
@@ -3099,7 +5314,7 @@ def test_encoder_init_uses_encoder_decoder_scheduler_state_window():
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 1
 
 
@@ -3112,7 +5327,7 @@ def test_encoder_init_uses_encoder_decoder_scheduler_state_window():
     ],
 )
 def test_encoder_decoder_disagg_wait_and_transfer_states_are_not_schedulable(state):
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.scheduler.scheduling_state_range = (
         LlmRequestState.ENCODER_INIT,
         LlmRequestState.GENERATION_TO_COMPLETE,
@@ -3122,12 +5337,12 @@ def test_encoder_decoder_disagg_wait_and_transfer_states_are_not_schedulable(sta
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
 def test_decoder_context_waiting_for_encoder_output_is_not_counted():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     request = _make_adp_request(LlmRequestState.CONTEXT_INIT)
     request.py_encoder_output_ready_event = Mock()
     request.py_encoder_output_ready_event.query.return_value = False
@@ -3136,12 +5351,12 @@ def test_decoder_context_waiting_for_encoder_output_is_not_counted():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     assert len(stub.active_requests) == 2
 
 
 def test_pad_does_not_warn_when_surplus_is_only_retiring_requests():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [
         _make_adp_request(_STATE_GENERATION_IN_PROGRESS, request_id=1),
         _make_adp_request(_STATE_GENERATION_TO_COMPLETE, request_id=2),
@@ -3153,11 +5368,11 @@ def test_pad_does_not_warn_when_surplus_is_only_retiring_requests():
         _run_pad(stub)
 
     assert mock_logger.warning.call_count == 0
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
 
 
 def test_pad_still_warns_on_a_genuine_routable_surplus():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [
         _make_adp_request(_STATE_GENERATION_IN_PROGRESS, request_id=1),
         _make_adp_request(_STATE_GENERATION_IN_PROGRESS, request_id=2),
@@ -3189,12 +5404,15 @@ def _run_non_adp_fetch(active_requests, *, exclude_retiring_requests, max_num_ac
         _should_exclude_last_generation_logits=lambda: False,
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
+        track_unique_tokens=False,
+        _postlaunch_build=False,
+        _is_kv_manager_v2=False,
+        _num_embeddings=1234,
     )
     seen = {}
-    stub._cancel_queued_context_requests = types.MethodType(
-        PyExecutor._cancel_queued_context_requests, stub
-    )
-    stub._fetch_and_enqueue_requests = lambda waiting_queue, live: seen.update(live=live)
+    stub._cancel_queued_requests = types.MethodType(PyExecutor._cancel_queued_requests, stub)
+    stub._stage_postlaunch_items = types.MethodType(PyExecutor._stage_postlaunch_items, stub)
+    stub._fetch_and_enqueue_requests = lambda waiting_queue, live, **kw: seen.update(live=live)
 
     def _pop(waiting_queue, total_num_active_requests, all_ranks_num_active_requests):
         seen["active"] = total_num_active_requests
@@ -3279,15 +5497,20 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
         _should_exclude_last_generation_logits=lambda: False,
         _kv_load_tracker=KvLoadTracker(None, rank=0, enabled=False),
         _kv_cache_capacity={},
+        track_unique_tokens=False,
+        _postlaunch_build=False,
+        _is_kv_manager_v2=False,
+        _num_embeddings=123,
     )
     for name in (
         "_get_request_admission_capacity",
         "_pop_from_waiting_queue",
-        "_cancel_queued_context_requests",
+        "_cancel_queued_requests",
+        "_stage_postlaunch_items",
     ):
         setattr(stub, name, types.MethodType(getattr(PyExecutor, name), stub))
     live = []
-    stub._fetch_and_enqueue_requests = lambda queue, num_live: live.append(num_live)
+    stub._fetch_and_enqueue_requests = lambda queue, num_live, **kw: live.append(num_live)
 
     with patch(
         "tensorrt_llm._torch.pyexecutor.py_executor.merge_requests",
@@ -3295,7 +5518,11 @@ def test_non_adp_fetch_pops_a_full_batch_beside_retiring_requests(
     ):
         admitted = PyExecutor._fetch_new_requests(stub, waiting_queue, retiring)
 
-    assert [item.id for item in admitted] == expected_admitted_ids
+    admitted_ids = []
+    for item in admitted:
+        assert isinstance(item, RequestQueueItem)
+        admitted_ids.append(item.id)
+    assert admitted_ids == expected_admitted_ids
     assert [item.id for item in waiting_queue] == [10, 11, 12, 13][len(expected_admitted_ids) :]
     assert live == [4]
     assert stub.num_fetch_requests == len(expected_admitted_ids)
@@ -3305,18 +5532,18 @@ def test_generic_disagg_adp_mixed_rank_states_stay_queueable():
     # The generic non-PP path must give both ranks a non-empty scheduled batch:
     # one rank schedules its real request, while the terminal-only rank
     # schedules the dummy inserted for the scheduler-excluded request.
-    busy_rank = _StubADPExecutor()
+    busy_rank = _make_adp_executor()
     busy_rank.active_requests = [_make_adp_request(_STATE_GENERATION_IN_PROGRESS)]
     busy_rank.expected_num_active_requests = 2
-    terminal_rank = _StubADPExecutor()
+    terminal_rank = _make_adp_executor()
     terminal_rank.active_requests = [_make_adp_request(_STATE_GENERATION_TO_COMPLETE)]
     terminal_rank.expected_num_active_requests = 2
 
     _run_pad(busy_rank)
     _run_pad(terminal_rank)
 
-    assert busy_rank.add_dummy_calls == []
-    assert len(terminal_rank.add_dummy_calls) == 1
+    assert _recorded_dummy_calls(busy_rank) == []
+    assert len(_recorded_dummy_calls(terminal_rank)) == 1
     rank_batch_sizes = [
         busy_rank._count_schedulable_active_requests(),
         terminal_rank._count_schedulable_active_requests(),
@@ -3343,7 +5570,7 @@ def test_pad_dummy_allocation_failure_skips_padding():
     # resources for even a 1-token dummy (possible while non-schedulable
     # requests still hold theirs). Padding must degrade to a skipped
     # iteration, not crash on an unchecked [0].
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [_make_adp_request(_STATE_GENERATION_TO_COMPLETE)]
     stub.expected_num_active_requests = 2
     stub.kv_cache_manager.add_dummy_requests.side_effect = None
@@ -3367,7 +5594,7 @@ def test_legacy_pad_dummy_allocation_failure_skips_padding(failure):
     # KV-saturated rank still has to survive a refused dummy allocation.
     # Crashing here kills the event-loop thread and hangs every peer in the
     # can_queue allgather until the hang detector fires.
-    stub = _StubADPExecutor(enable_adp_dummy_fixes=False)
+    stub = _make_adp_executor(enable_adp_dummy_fixes=False)
     stub.active_requests = [_make_adp_request(_STATE_DISAGG_GENERATION_INIT)]
     stub.expected_num_active_requests = 1
     stub.kv_cache_manager.add_dummy_requests.side_effect = None
@@ -3381,7 +5608,7 @@ def test_legacy_pad_dummy_allocation_failure_skips_padding(failure):
 
 
 def test_adp_pad_dummy_checks_minimal_context_capacity():
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         max_num_tokens=4096,
         peer_forward_intent=_ADPForwardIntent.CONTEXT,
     )
@@ -3397,7 +5624,7 @@ def test_adp_pad_dummy_checks_minimal_context_capacity():
 
 
 def test_adp_pad_dummy_ctx_preserves_helix_two_token_minimum():
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         max_num_tokens=4096,
         peer_forward_intent=_ADPForwardIntent.CONTEXT,
     )
@@ -3409,14 +5636,14 @@ def test_adp_pad_dummy_ctx_preserves_helix_two_token_minimum():
     stub.kv_cache_manager.get_num_available_tokens.assert_called_once_with(
         token_num_upper_bound=2, max_num_draft_tokens=0
     )
-    assert len(stub.add_dummy_calls) == 1
+    assert len(_recorded_dummy_calls(stub)) == 1
     # add_dummy_requests applies the same Helix minimum when constructing the
     # request; keep the caller's generic context minimum at one token.
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
 
 
 def test_adp_pad_dummy_checks_full_generation_capacity():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.kv_cache_manager.get_num_available_tokens.return_value = 0
 
     _run_pad(stub)
@@ -3429,7 +5656,7 @@ def test_adp_pad_dummy_checks_full_generation_capacity():
 
 
 def test_adp_pad_dummy_capacity_includes_draft_reserve():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.max_total_draft_tokens = 3
     stub.kv_cache_manager.get_num_available_tokens.return_value = 3
 
@@ -3443,7 +5670,7 @@ def test_adp_pad_dummy_capacity_includes_draft_reserve():
 
 
 def test_pad_dummy_spec_allocation_failure_rolls_back_kv_candidate():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     terminal_request = _make_adp_request(_STATE_GENERATION_TO_COMPLETE)
     stub.active_requests = [terminal_request]
     stub.expected_num_active_requests = 2
@@ -3459,7 +5686,7 @@ def test_pad_dummy_spec_allocation_failure_rolls_back_kv_candidate():
 
 
 def test_adp_dummy_peer_empty_rolls_back_and_retry_succeeds():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     spec_resource_manager = Mock()
     stub.resource_manager.get_resource_manager.return_value = spec_resource_manager
     terminal_request = _make_adp_request(_STATE_GENERATION_TO_COMPLETE)
@@ -3497,7 +5724,7 @@ def test_adp_dummy_peer_empty_rolls_back_and_retry_succeeds():
 
 
 def test_adp_dummy_rollback_only_frees_pending_candidate():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     prior_dummy = _make_adp_request(
         _STATE_GENERATION_IN_PROGRESS, request_id=10, is_dummy_request=True
     )
@@ -3516,7 +5743,7 @@ def test_adp_dummy_rollback_only_frees_pending_candidate():
 
 
 def test_adp_dummy_post_prepare_rollback_uses_normal_termination():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     dummy_request = _make_adp_request(_STATE_GENERATION_IN_PROGRESS, is_dummy_request=True)
     dummy_request.is_attention_dp_dummy = True
     dummy_request.py_seq_slot = 3
@@ -3532,13 +5759,13 @@ def test_adp_dummy_post_prepare_rollback_uses_normal_termination():
 
 
 def test_pad_dummy_skips_when_active_request_present():
-    stub = _StubADPExecutor()
+    stub = _make_adp_executor()
     stub.active_requests = [_make_adp_request(_STATE_GENERATION_IN_PROGRESS)]
     stub.expected_num_active_requests = 1
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert len(stub.active_requests) == 1
 
 
@@ -3557,7 +5784,7 @@ def test_pad_dummy_ctx_uses_minimal_prompt_independent_of_configured_limits(
 ):
     # max_num_tokens is a batch-wide scheduling limit, not a target length for
     # the single synthetic context request.
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         max_num_tokens=max_num_tokens,
         max_seq_len=model_max_seq_len,
         kv_manager_max_seq_len=manager_max_seq_len,
@@ -3567,22 +5794,22 @@ def test_pad_dummy_ctx_uses_minimal_prompt_independent_of_configured_limits(
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    call = stub.add_dummy_calls[0]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    call = _recorded_dummy_calls(stub)[0]
     assert call["token_nums"] == [1]
     assert call["is_gen"] is False
     assert stub.active_requests[-1].state == LlmRequestState.CONTEXT_INIT
 
 
 def test_pad_dummy_gen_keeps_default_token_nums():
-    stub = _StubADPExecutor(max_num_tokens=4096)
+    stub = _make_adp_executor(max_num_tokens=4096)
     stub._adp_dummy_is_gen = True
     stub.expected_num_active_requests = 1
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    call = stub.add_dummy_calls[0]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    call = _recorded_dummy_calls(stub)[0]
     assert call["token_nums"] is None
     assert call["is_gen"] is True
     assert stub.active_requests[-1].state == _STATE_GENERATION_IN_PROGRESS
@@ -3627,9 +5854,12 @@ def test_update_request_states_uses_common_dummy_cleanup():
     stub._terminate_attention_dp_dummy_requests.assert_called_once_with()
 
 
-@pytest.mark.parametrize("cp_type", [CpType.ULYSSES, CpType.RING, CpType.HELIX])
-def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
-    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=1))
+@pytest.mark.parametrize(
+    "cp_type,cp_size",
+    [(CpType.ULYSSES, 1), (CpType.RING, 1), (CpType.HELIX, 1), (CpType.ULYSSES, 2)],
+)
+def test_update_request_states_takes_tp_path(cp_type, cp_size):
+    stub = Mock(dist=Mock(cp_config={"cp_type": cp_type}, cp_size=cp_size))
     scheduled_requests = Mock(context_requests=[])
 
     PyExecutor._update_request_states(stub, scheduled_requests)
@@ -3638,16 +5868,16 @@ def test_update_request_states_single_cp_rank_takes_tp_path(cp_type):
 
 
 def test_update_request_states_rejects_unsupported_cp_type_with_context_parallelism():
-    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.ULYSSES}, cp_size=2))
+    stub = Mock(dist=Mock(cp_config={"cp_type": CpType.RING}, cp_size=2))
 
-    with pytest.raises(NotImplementedError, match="Unsupported cp type ULYSSES"):
+    with pytest.raises(NotImplementedError, match="Unsupported cp type RING"):
         PyExecutor._update_request_states(stub, Mock(context_requests=[]))
 
     stub._update_request_states_tp.assert_not_called()
 
 
 def test_overlap_adp_preserves_legacy_role_without_forward_intent_collective():
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         max_num_tokens=4096,
         enable_scheduler_aware_adp_dummy=False,
         enable_non_overlap_adp_forward_intent=False,
@@ -3657,14 +5887,14 @@ def test_overlap_adp_preserves_legacy_role_without_forward_intent_collective():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
-    assert stub.add_dummy_calls[0]["is_gen"] is False
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is False
     stub.dist.tp_allreduce.assert_not_called()
 
 
 def test_pad_dummy_ctx_uses_minimal_prompt_when_max_num_tokens_missing():
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         max_num_tokens=None,
         peer_forward_intent=_ADPForwardIntent.CONTEXT,
     )
@@ -3672,12 +5902,12 @@ def test_pad_dummy_ctx_uses_minimal_prompt_when_max_num_tokens_missing():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
 
 
 def test_pad_dummy_not_added_when_all_ranks_only_await_kv_transfer():
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         max_num_tokens=4096,
         peer_forward_intent=_ADPForwardIntent.NONE,
     )
@@ -3686,13 +5916,13 @@ def test_pad_dummy_not_added_when_all_ranks_only_await_kv_transfer():
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert stub._adp_dummy_is_gen is True
     stub.dist.tp_allreduce.assert_called_once_with(int(_ADPForwardIntent.NONE), op=ReduceOp.MAX)
 
 
 def test_pad_dummy_context_role_re_evaluated_while_local_rank_drains():
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         max_num_tokens=4096,
         peer_forward_intent=_ADPForwardIntent.CONTEXT,
     )
@@ -3702,9 +5932,9 @@ def test_pad_dummy_context_role_re_evaluated_while_local_rank_drains():
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["token_nums"] == [1]
-    assert stub.add_dummy_calls[0]["is_gen"] is False
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] == [1]
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is False
 
 
 def test_compute_adp_dummy_tokens_splits_context_and_generation_work():
@@ -3731,20 +5961,20 @@ def test_compute_adp_dummy_tokens_splits_context_and_generation_work():
         ],
     )
 
-    ctx_tokens, gen_tokens = PyExecutor._compute_adp_dummy_tokens(scheduled_requests)
+    ctx_tokens, gen_tokens = PyExecutor._compute_adp_dummy_tokens((scheduled_requests))
 
     assert ctx_tokens == 1
     assert gen_tokens == 4
 
 
 def test_pad_dummy_no_op_when_attention_dp_disabled():
-    stub = _StubADPExecutor(enable_attention_dp=False)
+    stub = _make_adp_executor(enable_attention_dp=False)
     stub.active_requests = [_make_adp_request(_STATE_GENERATION_TO_COMPLETE)]
     stub.expected_num_active_requests = 1
 
     _run_pad(stub)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
 
 
 # ---------------------------------------------------------------------------
@@ -3764,7 +5994,7 @@ def _run_pad_empty(stub, scheduled_batch):
 
 def _unfittable_rank(**kwargs):
     """A rank holding one active request the capacity scheduler could not fit."""
-    stub = _StubADPExecutor(**kwargs)
+    stub = _make_adp_executor(**kwargs)
     stub.active_requests = [_make_adp_request(_STATE_GENERATION_IN_PROGRESS)]
     stub.expected_num_active_requests = 1
     return stub, ScheduledRequests()
@@ -3786,13 +6016,13 @@ def test_pad_empty_batch_adds_generation_dummy_to_scheduled_batch(has_local_requ
     assert dummy in stub.active_requests
     # Post-schedule padding uses a generation dummy for both a starved owner
     # and an owner left empty by cancellation.
-    assert stub.add_dummy_calls[0]["is_gen"] is True
-    assert stub.add_dummy_calls[0]["token_nums"] is None
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is True
+    assert _recorded_dummy_calls(stub)[0]["token_nums"] is None
 
 
-def test_pad_empty_batch_uses_context_dummy_on_kda_context_only_worker():
+def test_pad_empty_batch_uses_context_dummy_on_context_only_cache():
     stub, scheduled_batch = _unfittable_rank()
-    stub.kv_cache_manager.kda_context_only = True
+    stub.kv_cache_manager.is_context_only_cache = True
     stub.max_total_draft_tokens = 3
 
     _run_pad_empty(stub, scheduled_batch)
@@ -3803,27 +6033,7 @@ def test_pad_empty_batch_uses_context_dummy_on_kda_context_only_worker():
     dummy = scheduled_batch.context_requests[0]
     assert dummy.is_attention_dp_dummy is True
     assert dummy in stub.active_requests
-    call = stub.add_dummy_calls[0]
-    assert call["is_gen"] is False
-    assert call["token_nums"] == [1]
-    assert call["max_num_draft_tokens"] == 0
-    assert stub._pending_adp_dummy_request is dummy
-
-
-def test_pad_empty_batch_uses_context_dummy_on_context_only_fp4_mla_cache():
-    stub, scheduled_batch = _unfittable_rank()
-    stub.kv_cache_manager.fp4_mla_context_only_cache = True
-    stub.max_total_draft_tokens = 3
-
-    _run_pad_empty(stub, scheduled_batch)
-
-    # A context-only FP4 MLA cache keeps no V scales, so a generation dummy
-    # would fail in attention.
-    assert scheduled_batch.generation_requests == []
-    assert len(scheduled_batch.context_requests) == 1
-    dummy = scheduled_batch.context_requests[0]
-    assert dummy.is_attention_dp_dummy is True
-    call = stub.add_dummy_calls[0]
+    call = _recorded_dummy_calls(stub)[0]
     assert call["is_gen"] is False
     assert call["token_nums"] == [1]
     assert call["max_num_draft_tokens"] == 0
@@ -3831,41 +6041,40 @@ def test_pad_empty_batch_uses_context_dummy_on_context_only_fp4_mla_cache():
 
 
 @pytest.mark.parametrize("enable_non_overlap_adp_forward_intent", [False, True])
-@pytest.mark.parametrize("context_only_attr", ["fp4_mla_context_only_cache", "kda_context_only"])
 def test_pad_dummy_is_context_on_context_only_cache(
-    enable_non_overlap_adp_forward_intent, context_only_attr
-):
+    enable_non_overlap_adp_forward_intent: bool,
+) -> None:
     # The default role and the peers' intent say generation, but a
     # context-only cache cannot run a generation row.
-    stub = _StubADPExecutor(
+    stub = _make_adp_executor(
         enable_non_overlap_adp_forward_intent=enable_non_overlap_adp_forward_intent,
         peer_forward_intent=_ADPForwardIntent.GENERATION,
     )
-    setattr(stub.kv_cache_manager, context_only_attr, True)
+    stub.kv_cache_manager.is_context_only_cache = True
     stub.expected_num_active_requests = 1
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    call = stub.add_dummy_calls[0]
+    assert len(_recorded_dummy_calls(stub)) == 1
+    call = _recorded_dummy_calls(stub)[0]
     assert call["is_gen"] is False
     assert call["token_nums"] == [1]
     assert stub._adp_dummy_is_gen is False
 
 
 def test_pad_dummy_keeps_generation_role_on_full_cache():
-    stub = _StubADPExecutor(peer_forward_intent=_ADPForwardIntent.GENERATION)
+    stub = _make_adp_executor(peer_forward_intent=_ADPForwardIntent.GENERATION)
     stub.expected_num_active_requests = 1
 
     _run_pad(stub)
 
-    assert len(stub.add_dummy_calls) == 1
-    assert stub.add_dummy_calls[0]["is_gen"] is True
+    assert len(_recorded_dummy_calls(stub)) == 1
+    assert _recorded_dummy_calls(stub)[0]["is_gen"] is True
 
 
 def test_pad_empty_batch_context_dummy_checks_capacity_without_draft_reserve():
     stub, scheduled_batch = _unfittable_rank()
-    stub.kv_cache_manager.kda_context_only = True
+    stub.kv_cache_manager.is_context_only_cache = True
     stub.max_total_draft_tokens = 3
     # The dummy role can still say generation when no transceiver drives it.
     stub._adp_dummy_is_gen = True
@@ -3887,7 +6096,7 @@ def test_pad_empty_batch_no_op_when_batch_is_not_empty():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.generation_requests == []
 
 
@@ -3898,7 +6107,7 @@ def test_pad_empty_batch_no_op_for_single_rank_attention_dp():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.batch_size == 0
     assert stub._pending_adp_dummy_request is None
 
@@ -3922,7 +6131,7 @@ def test_pad_empty_batch_no_op_when_attention_dp_disabled():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.batch_size == 0
 
 
@@ -3933,7 +6142,7 @@ def test_pad_empty_batch_no_op_when_no_rank_has_active_requests() -> None:
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert stub.active_requests == []
     assert scheduled_batch.batch_size == 0
 
@@ -3948,7 +6157,7 @@ def test_pad_empty_batch_respects_max_num_active_requests():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
     assert scheduled_batch.batch_size == 0
 
 
@@ -3960,7 +6169,7 @@ def test_pad_empty_batch_skips_when_dummy_already_active():
 
     _run_pad_empty(stub, scheduled_batch)
 
-    assert stub.add_dummy_calls == []
+    assert _recorded_dummy_calls(stub) == []
 
 
 def test_pad_empty_batch_degrades_when_kv_cache_cannot_afford_dummy():
@@ -4035,16 +6244,18 @@ def test_pad_empty_batch_dummy_is_excluded_from_gen_alloc_revert():
 
     stub._is_kv_manager_v2 = True
     stub.enable_joint_kv_cache_reuse = False
-    PyExecutor._revert_gen_alloc(stub, scheduled_batch)
+    PyExecutor._revert_unexecuted_alloc(stub, scheduled_batch)
 
     reverted = [c.args[0] for c in stub.kv_cache_manager.revert_allocate_generation.call_args_list]
     assert reverted == [real_gen_request]
 
 
-def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse():
+def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse() -> None:
     # The V2 scheduler grows both pools together, so a skipped batch hands both
     # back. Attention DP keeps one unified pool and never reaches this pairing.
     stub = object.__new__(PyExecutor)
+    stub.kv_connector_manager = None
+    stub.dense_dwdp_manager = None
     stub._is_kv_manager_v2 = True
     stub.kv_cache_manager = Mock()
     stub.draft_kv_cache_manager = Mock()
@@ -4053,19 +6264,58 @@ def test_revert_gen_alloc_gives_back_both_pools_under_joint_reuse():
     scheduled_batch = ScheduledRequests()
     scheduled_batch.generation_requests.append(gen_request)
 
-    PyExecutor._revert_gen_alloc(stub, scheduled_batch)
+    PyExecutor._revert_unexecuted_alloc(
+        stub,
+        scheduled_batch,
+    )
 
     stub.kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
     stub.draft_kv_cache_manager.revert_allocate_generation.assert_called_once_with(gen_request)
 
 
+@pytest.mark.parametrize("capacity_only", [False, True])
+@pytest.mark.parametrize("reported", [False, True])
+def test_skipped_context_chunk_keeps_pages_a_moving_connector_was_told_about(
+    monkeypatch: pytest.MonkeyPatch, reported: bool, capacity_only: bool
+) -> None:
+    # Shrinking a reported context allocation frees pages the connector still
+    # addresses, and a same-length retry would not report their replacements.
+    stub = object.__new__(PyExecutor)
+    stub.kv_connector_manager = Mock(capacity_only=capacity_only)
+    stub._is_kv_manager_v2 = True
+    stub.kv_cache_manager = Mock()
+    stub.enable_joint_kv_cache_reuse = False
+    context_request = _make_adp_request(LlmRequestState.CONTEXT_INIT, request_id=5)
+    context_request.py_connector_allocation_reported = reported
+    context_request.is_dummy = False
+    context_request.context_chunk_size = 4
+    scheduled_batch = ScheduledRequests()
+    scheduled_batch.append_context_request(context_request)
+    assert scheduled_batch.context_requests == [context_request]
+    # A KV-moving connector finishes the skipped forward's loads on the current stream.
+    monkeypatch.setattr(torch.cuda, "current_stream", Mock)
+
+    PyExecutor._revert_unexecuted_alloc(stub, scheduled_batch)
+
+    if reported and not capacity_only:
+        stub.kv_cache_manager.keep_context_allocation.assert_called_once_with(context_request)
+        stub.kv_cache_manager.revert_unexecuted_context_chunk.assert_not_called()
+    else:
+        stub.kv_cache_manager.revert_unexecuted_context_chunk.assert_called_once_with(
+            context_request
+        )
+        stub.kv_cache_manager.keep_context_allocation.assert_not_called()
+
+
 def test_reset_prefix_cache_clears_target_and_draft_reuse_trees():
     stub = object.__new__(PyExecutor)
+    stub.kv_connector_manager = None
+    stub.dense_dwdp_manager = None
     stub.kv_cache_manager = Mock()
     stub.draft_kv_cache_manager = Mock()
     stub.enable_joint_kv_cache_reuse = True
 
-    PyExecutor.reset_prefix_cache(stub)
+    stub.reset_prefix_cache()
 
     stub.kv_cache_manager.reset_reuse_state.assert_called_once_with()
     stub.draft_kv_cache_manager.reset_reuse_state.assert_called_once_with()
@@ -4073,11 +6323,10 @@ def test_reset_prefix_cache_clears_target_and_draft_reuse_trees():
 
 @pytest.mark.parametrize("failure_stage", ["native_clear", "conversation_clear", "flush"])
 def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_stage):
-    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
     from tensorrt_llm._torch.pyexecutor.kv_cache_events import StreamingKVCacheEventManager
     from tensorrt_llm._torch.route_capture import RouteCapture
 
-    manager = object.__new__(KVCacheManagerV2)
+    manager = make_host_cache_manager()
     manager.impl = Mock()
     manager.event_manager = None
     manager.conversation_manager = Mock()
@@ -4094,6 +6343,8 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     route_capture = RouteCapture(rank=0)
     route_capture._shared[1] = torch.ones((1, 1), dtype=torch.int16)
     stub = object.__new__(PyExecutor)
+    stub.kv_connector_manager = None
+    stub.dense_dwdp_manager = None
     stub.kv_cache_manager = manager
     stub.enable_joint_kv_cache_reuse = False
     stub.model_engine = types.SimpleNamespace(route_capture=route_capture)
@@ -4105,10 +6356,396 @@ def test_reset_prefix_cache_preserves_routes_only_if_native_clear_fails(failure_
     assert bool(route_capture._shared) == (failure_stage == "native_clear")
 
 
+@pytest.mark.parametrize("estimating", [False, True])
+def test_sleep_routes_native_kv_memory_around_runtime_vmm(monkeypatch, estimating):
+    from tensorrt_llm._torch import virtual_memory
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    stub = object.__new__(PyExecutor)
+    stub._is_kv_manager_v2 = True
+    stub._sleeping_memory_tags = set()
+    stub.llm_args = types.SimpleNamespace(
+        sleep_config=SleepConfig(restore_modes={ExecutorMemoryType.KV_CACHE: "CPU"})
+    )
+    main = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=False)
+    draft = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=estimating)
+    # Aliased managers are released once.
+    managers = {"main": main, "alias": main, "draft": draft, "spec": Mock()}
+    stub.resource_manager = types.SimpleNamespace(resource_managers=managers)
+    runner = Mock()
+    runner.retiring_padding_ids.side_effect = lambda _, manager: {7} if manager is main else set()
+    stub.draft_model_engine = stub.model_engine = types.SimpleNamespace(cuda_graph_runner=runner)
+    events = []
+    for manager in (main, draft):
+        manager.release_memory.side_effect = lambda _: events.append("native_release")
+        manager.materialize_memory.side_effect = lambda: events.append("native_materialize")
+    runtime = Mock()
+    runtime.release_with_tag.side_effect = lambda _: events.append("runtime_release") or 1
+    runtime.materialize_with_tag.side_effect = lambda _: events.append("runtime_materialize") or 1
+    monkeypatch.setattr(virtual_memory, "get_virtual_memory_manager", lambda: runtime)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    tags = [ExecutorMemoryType.KV_CACHE]
+
+    stub.validate_sleep_config(tags)
+    stub.validate_memory_release(tags)
+    for manager in (main, draft):
+        manager.validate_sleep_config.assert_called_once_with(virtual_memory.RestoreMode.CPU)
+        manager.validate_memory_release.assert_called_once_with(
+            virtual_memory.RestoreMode.CPU, retiring_padding_ids={7} if manager is main else set()
+        )
+    assert runner.retiring_padding_ids.call_count == 2  # one visit per manager, despite the aliases
+    virtual_memory.release_with_tag(*tags, resource=stub)
+    virtual_memory.materialize_with_tag(*tags, resource=stub)
+
+    # Native pools are released before, and restored after, the tagged runtime allocations.
+    assert events == [
+        "native_release",
+        "native_release",
+        "runtime_release",
+        "runtime_materialize",
+        "native_materialize",
+        "native_materialize",
+    ]
+    assert not stub._sleeping_memory_tags
+
+
+@pytest.mark.parametrize("main_is_v2", [False, True])
+@pytest.mark.parametrize("hybrid", [False, True])
+def test_mixed_kv_managers_reject_kv_sleep_but_allow_weight_sleep(
+    main_is_v2: bool, hybrid: bool
+) -> None:
+    """Neither target/draft ordering can bypass the mixed-manager safety check."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        CppMambaHybridCacheManager,
+    )
+    from tensorrt_llm._torch.pyexecutor.resource_manager import KVCacheManager
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = main_is_v2
+    legacy_class = CppMambaHybridCacheManager if hybrid else KVCacheManager
+    classes = [KVCacheManagerV2, legacy_class] if main_is_v2 else [legacy_class, KVCacheManagerV2]
+    executor.resource_manager = types.SimpleNamespace(
+        resource_managers={name: Mock(spec=cls) for name, cls in zip(("main", "draft"), classes)}
+    )
+    executor.validate_sleep_tags([ExecutorMemoryType.MODEL_ENGINE_MAIN])
+    with pytest.raises(ValueError, match="mixed V1/V2"):
+        executor.validate_sleep_tags([ExecutorMemoryType.KV_CACHE])
+
+
+def test_native_hybrid_manager_is_not_misclassified_as_v1() -> None:
+    """Common Mamba inheritance does not make a native V2 manager a V1 resource."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
+        MambaHybridCacheManagerV2,
+    )
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+    executor = object.__new__(PyExecutor)
+    executor.resource_manager = types.SimpleNamespace(
+        resource_managers={"main": Mock(spec=MambaHybridCacheManagerV2)}
+    )
+    executor.kv_cache_transceiver = None
+    executor.kv_connector_manager = None
+    executor.validate_sleep_tags([ExecutorMemoryType.KV_CACHE])
+
+
+@pytest.mark.parametrize("family", ["minimax", "kimi", "glm"])
+@pytest.mark.parametrize("mode", ["NONE", "CPU"])
+def test_kv_sleep_preflight_for_sparse_offload_and_kda_mtp_replay(family: str, mode: str) -> None:
+    from tensorrt_llm._torch.attention.backends.sparse.glm_kpool.cache_manager import (
+        Glm5NextCacheManager,
+    )
+    from tensorrt_llm._torch.attention.backends.sparse.minimax_m3.cache_manager import (
+        MiniMaxM3KVCacheManagerV2,
+    )
+    from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
+        KDAMtpReplayState,
+        KDAReplayState,
+        KimiK3HybridCacheManager,
+    )
+    from tensorrt_llm._torch.virtual_memory import RestoreMode
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    if family == "minimax":
+        manager = object.__new__(MiniMaxM3KVCacheManagerV2)
+        manager._index_v_buffers = {}
+        manager._enable_kv_cache_offload = True
+        reason = "MiniMax-M3 sparse KV offload"
+    else:
+        manager = object.__new__(
+            KimiK3HybridCacheManager if family == "kimi" else Glm5NextCacheManager
+        )
+        manager._kda_mtp_replay = True
+        manager._kda_replay = KDAMtpReplayState(2)
+        reason = "KDA MTP replay"
+
+    kv = ExecutorMemoryType.KV_CACHE
+    executor = object.__new__(PyExecutor)
+    restore_mode = RestoreMode[mode]
+    executor.llm_args = types.SimpleNamespace(
+        sleep_config=SleepConfig(restore_modes={kv: restore_mode})
+    )
+    executor.resource_manager = types.SimpleNamespace(resource_managers={"main": manager})
+    executor.validate_sleep_config([ExecutorMemoryType.MODEL_WEIGHTS_MAIN])
+    with pytest.raises(ValueError, match=reason):
+        executor.validate_sleep_config([ExecutorMemoryType.MODEL_WEIGHTS_MAIN, kv])
+
+    # Even a direct release must reject before accessing or mutating native storage.
+    manager._sleep_restore_mode = None
+    with pytest.raises(ValueError, match=reason):
+        manager.release_memory(restore_mode)
+    assert manager._sleep_restore_mode is None
+
+    if isinstance(manager, MiniMaxM3KVCacheManagerV2):
+        manager._enable_kv_cache_offload = False
+    else:
+        # The model requested MTP replay but the manager selected ordinary KDA replay.
+        manager._kda_replay = KDAReplayState(2)
+    manager.validate_sleep_config(RestoreMode.NONE)
+
+
+def test_sleep_validation_collects_errors_from_all_unique_managers() -> None:
+    """Preflight reports every manager error, including retained estimators, once."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = True
+    executor.llm_args = types.SimpleNamespace(sleep_config=SleepConfig())
+    managers = {
+        name: Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=name == "estimate")
+        for name in ("main", "draft", "estimate")
+    }
+    for name, manager in managers.items():
+        manager.validate_sleep_config.side_effect = ValueError(f"{name} rejected")
+    executor.resource_manager = types.SimpleNamespace(
+        resource_managers={**managers, "main_alias": managers["main"]}
+    )
+
+    with pytest.raises(ValueError) as caught:
+        executor.validate_sleep_config([ExecutorMemoryType.KV_CACHE])
+
+    assert str(caught.value) == (
+        "Invalid sleep configuration: main rejected; draft rejected; estimate rejected"
+    )
+    mode = executor.llm_args.sleep_config.restore_modes[ExecutorMemoryType.KV_CACHE]
+    for manager in managers.values():
+        manager.validate_sleep_config.assert_called_once_with(mode)
+        manager.release_memory.assert_not_called()
+
+
+@pytest.mark.parametrize("validation", ["validate_sleep_config", "validate_memory_release"])
+def test_estimation_manager_cannot_bypass_sleep_preflight(validation):
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = True
+    executor.llm_args = types.SimpleNamespace(sleep_config=SleepConfig())
+    manager = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=True)
+    executor.resource_manager = types.SimpleNamespace(resource_managers={"estimate": manager})
+    getattr(manager, validation).side_effect = ValueError("capacity or ownership check failed")
+    with pytest.raises(ValueError, match="capacity or ownership check failed"):
+        getattr(executor, validation)([ExecutorMemoryType.KV_CACHE])
+    manager.release_memory.assert_not_called()
+
+
+@pytest.mark.parametrize("rollback_fails", [False, True])
+@pytest.mark.parametrize("mode", ["CPU", "NONE"])
+def test_native_release_abort_restores_earlier_resources(monkeypatch, rollback_fails, mode):
+    from tensorrt_llm._torch import virtual_memory
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = True
+    executor._sleeping_memory_tags = {ExecutorMemoryType.MODEL_ENGINE_MAIN}
+    executor.llm_args = types.SimpleNamespace(
+        sleep_config=SleepConfig(restore_modes={ExecutorMemoryType.KV_CACHE: mode})
+    )
+    main = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=False)
+    draft = Mock(spec=KVCacheManagerV2, is_estimating_kv_cache=False)
+    executor.resource_manager = types.SimpleNamespace(
+        resource_managers={"main": main, "draft": draft}
+    )
+    executor._pp_rebalance_drain_iters = 3
+    draft.release_memory.side_effect = virtual_memory.MemoryReleaseAbortedError("release recovered")
+    if rollback_fails:
+        main.materialize_memory.side_effect = RuntimeError("restore failed")
+    runtime = Mock()
+    monkeypatch.setattr(virtual_memory, "get_virtual_memory_manager", lambda: runtime)
+
+    with pytest.raises(RuntimeError) as caught:
+        virtual_memory.release_with_tag(ExecutorMemoryType.KV_CACHE, resource=executor)
+
+    main.materialize_memory.assert_called_once_with()
+    runtime.release_with_tag.assert_not_called()
+    assert isinstance(caught.value, virtual_memory.MemoryReleaseAbortedError) != rollback_fails
+    assert (ExecutorMemoryType.KV_CACHE in executor._sleeping_memory_tags) == rollback_fails
+    assert ExecutorMemoryType.MODEL_ENGINE_MAIN in executor._sleeping_memory_tags
+    assert executor._pp_rebalance_drain_iters == 3
+    if isinstance(caught.value, virtual_memory.MemoryReleaseAbortedError):
+        assert caught.value.reuse_state_changed
+
+
+def test_native_release_wires_route_reset_to_main_manager_only(monkeypatch) -> None:
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    executor = object.__new__(PyExecutor)
+    executor._is_kv_manager_v2 = True
+    executor._sleeping_memory_tags = set()
+    executor.llm_args = types.SimpleNamespace(sleep_config=SleepConfig())
+    main = Mock(spec=KVCacheManagerV2)
+    draft = Mock(spec=KVCacheManagerV2)
+    executor.kv_cache_manager = main
+    executor.resource_manager = types.SimpleNamespace(
+        resource_managers={"main": main, "draft": draft}
+    )
+    routes = Mock()
+    executor.model_engine = types.SimpleNamespace(route_capture=routes)
+
+    executor.release_memory((ExecutorMemoryType.KV_CACHE,))
+
+    mode = executor.llm_args.sleep_config.restore_modes[ExecutorMemoryType.KV_CACHE]
+    main.release_memory.assert_called_once_with(mode, on_cleared=routes.clear_shared)
+    draft.release_memory.assert_called_once_with(mode)
+
+
+@pytest.mark.parametrize("mode", ["NONE", "MEMSET", "CPU", "PINNED"])
+@pytest.mark.parametrize("outcome", ["wake", "recovered_release", "failed_release"])
+def test_sleep_recreates_internal_caches_in_order(
+    monkeypatch: pytest.MonkeyPatch, mode: str, outcome: str
+) -> None:
+    """Exercise executor ordering with native storage and GPU calls isolated."""
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm._torch.virtual_memory import MemoryReleaseAbortedError
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType, SleepConfig
+
+    events = []
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: events.append("sync"))
+    executor = object.__new__(PyExecutor)
+    executor._sleeping_memory_tags = set()
+    executor.llm_args = types.SimpleNamespace(
+        sleep_config=SleepConfig(restore_modes={ExecutorMemoryType.KV_CACHE: mode})
+    )
+    manager = Mock(spec=KVCacheManagerV2)
+    manager.release_guard_page_for_sleep.side_effect = lambda: (
+        events.append("guard_release") or True
+    )
+    manager.restore_guard_page_after_sleep.side_effect = lambda: events.append("guard_restore")
+    manager.materialize_memory.side_effect = lambda: events.append("native_restore")
+    runner = Mock(spec=CUDAGraphRunner)
+    variants = ((0, 0), (2, 0), (2, 1))
+    runner.release_padding_dummies.side_effect = lambda _: (
+        events.append("dummy_release") or variants
+    )
+    runner.restore_padding_dummies.side_effect = lambda *_: events.append("dummy_restore")
+    executor.model_engine = types.SimpleNamespace(cuda_graph_runner=runner)
+    executor.draft_model_engine = executor.model_engine
+    executor.resource_manager = types.SimpleNamespace(resource_managers={"main": manager})
+
+    def release(_mode: object) -> None:
+        events.append("native_release")
+        if outcome == "recovered_release":
+            raise MemoryReleaseAbortedError("recovered")
+        if outcome == "failed_release":
+            raise RuntimeError("native failure")
+
+    manager.release_memory.side_effect = release
+    tags = (ExecutorMemoryType.KV_CACHE,)
+    if outcome == "wake":
+        executor.release_memory(tags)
+        executor.release_memory(tags)
+        executor.materialize_memory(tags)
+        executor.materialize_memory(tags)
+    else:
+        with pytest.raises(RuntimeError):
+            executor.release_memory(tags)
+
+    expected = ["sync", "dummy_release", "guard_release", "native_release"]
+    if outcome == "wake":
+        expected.append("native_restore")
+    if outcome != "failed_release":
+        expected += ["guard_restore", "dummy_restore", "sync"]
+        runner.restore_padding_dummies.assert_called_once_with(executor.resource_manager, variants)
+    else:
+        runner.restore_padding_dummies.assert_not_called()
+    assert events == expected
+    assert bool(executor._sleeping_memory_tags) == (outcome == "failed_release")
+
+
+@pytest.mark.parametrize("failure", ["guard", "dummy"])
+def test_internal_cache_rebuild_failure_does_not_complete_wake(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """Rank completion remains unavailable when an internal resource is missing."""
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    executor = object.__new__(PyExecutor)
+    executor._sleeping_memory_tags = {ExecutorMemoryType.KV_CACHE}
+    manager = Mock(spec=KVCacheManagerV2)
+    runner = Mock(spec=CUDAGraphRunner)
+    executor.resource_manager = types.SimpleNamespace(resource_managers={"main": manager})
+    executor._sleep_guard_managers = [manager]
+    executor._sleep_padding_dummies = [(runner, ((0, 0),))]
+    target = (
+        manager.restore_guard_page_after_sleep
+        if failure == "guard"
+        else runner.restore_padding_dummies
+    )
+    target.side_effect = RuntimeError("rebuild failed")
+    with pytest.raises(RuntimeError, match="rebuild failed"):
+        executor.materialize_memory((ExecutorMemoryType.KV_CACHE,))
+    assert executor._sleeping_memory_tags == {ExecutorMemoryType.KV_CACHE}
+    assert executor._sleep_padding_dummies
+    manager.materialize_memory.assert_called_once()
+
+
+@pytest.mark.parametrize("kv_first", [False, True])
+def test_sleep_rebuild_waits_for_all_tagged_dependencies(
+    monkeypatch: pytest.MonkeyPatch, kv_first: bool
+) -> None:
+    """Padding may use speculative buffers outside the KV tag."""
+    from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+    from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
+
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda: None)
+    executor = object.__new__(PyExecutor)
+    kv = ExecutorMemoryType.KV_CACHE
+    engine = ExecutorMemoryType.MODEL_ENGINE_MAIN
+    executor._sleeping_memory_tags = {kv, engine}
+    manager = Mock(spec=KVCacheManagerV2)
+    runner = Mock(spec=CUDAGraphRunner)
+    executor.resource_manager = types.SimpleNamespace(resource_managers={"main": manager})
+    executor._sleep_guard_managers = [manager]
+    executor._sleep_padding_dummies = [(runner, ((0, 0),))]
+    first, last = (kv, engine) if kv_first else (engine, kv)
+    executor.materialize_memory((first,))
+    assert executor._sleeping_memory_tags == {last}
+    runner.restore_padding_dummies.assert_not_called()
+    manager.restore_guard_page_after_sleep.assert_not_called()
+    executor.materialize_memory((last,))
+    manager.materialize_memory.assert_called_once()
+    runner.restore_padding_dummies.assert_called_once()
+    assert not executor._sleeping_memory_tags
+
+
 class TestPendingTransferResponseFlush:
-    def test_rank_local_fatal_error_does_not_issue_adp_response_gather(self):
+    def test_rank_local_fatal_error_does_not_issue_adp_response_gather(self) -> None:
         """A lone fatal rank must fail locally rather than desynchronize TP."""
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor._error_budget = Mock()
         executor._error_budget.consume.return_value = True
         executor._error_budget.budget = 0.0
@@ -4126,39 +6763,48 @@ class TestPendingTransferResponseFlush:
         executor._terminate_request = Mock()
 
         with pytest.raises(RuntimeError, match="Fatal error: local failure"):
-            PyExecutor._handle_errors(executor, "local failure")
+            PyExecutor._handle_errors(
+                executor,
+                "local failure",
+            )
 
         executor._enqueue_responses.assert_not_called()
         executor.executor_request_queue.enqueue_shutdown_request.assert_called_once_with()
 
-    def test_adp_flush_participates_with_an_empty_response_list(self):
+    def test_adp_flush_participates_with_an_empty_response_list(self) -> None:
         """Ranks without an error still join the synchronized response gather."""
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor._pending_transfer_responses = []
         executor._pending_response_terminations = []
         executor.enable_attention_dp = True
         executor._enqueue_responses = Mock()
 
-        PyExecutor._flush_pending_transfer_responses(executor)
+        executor._flush_pending_transfer_responses()
 
         executor._enqueue_responses.assert_called_once_with([])
 
-    def test_flush_delivers_and_clears_buffered_responses(self):
+    def test_flush_delivers_and_clears_buffered_responses(self) -> None:
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         responses = [(7, Mock())]
         executor._pending_transfer_responses = responses
         executor._pending_response_terminations = []
         executor.enable_attention_dp = False
         executor._enqueue_responses = Mock()
 
-        PyExecutor._flush_pending_transfer_responses(executor)
+        executor._flush_pending_transfer_responses()
 
         executor._enqueue_responses.assert_called_once_with(responses)
         assert executor._pending_transfer_responses == []
 
-    def test_rank_zero_keeps_result_queue_until_buffered_error_flushes(self):
+    def test_rank_zero_keeps_result_queue_until_buffered_error_flushes(self) -> None:
         """A queued client receives a rank-0 ADP error before cleanup."""
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         request_id = 7
         response = LlmResponse(request_id=request_id)
         response.request_id = request_id
@@ -4172,22 +6818,23 @@ class TestPendingTransferResponseFlush:
         executor.gather_all_responses = False
         executor.dist = Mock(rank=0)
         executor.dist.mapping.tp_group = [0]
-        executor.responses = {}
-        executor.response_cv = threading.Condition()
-        executor.result_wait_queues = {request_id: result_queue}
+        executor._response_channel = ResponseChannel()
+        executor._response_channel.register([request_id], result_queue)
         executor._terminate_request = Mock(
-            side_effect=lambda _: executor.result_wait_queues.pop(request_id)
+            side_effect=lambda _: executor._response_channel.result_wait_queues.pop(request_id)
         )
 
-        PyExecutor._flush_pending_transfer_responses(executor)
+        executor._flush_pending_transfer_responses()
 
         result_queue.put_response.remote.assert_called_once_with(42, response)
-        assert request_id not in executor.result_wait_queues
+        assert request_id not in executor._response_channel.result_wait_queues
         executor._terminate_request.assert_called_once_with(request)
 
     @staticmethod
     def _make_executor_loop_stub() -> PyExecutor:
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor.enable_attention_dp = False
         executor.device_id = 0
         profiler = MagicMock()
@@ -4199,7 +6846,11 @@ class TestPendingTransferResponseFlush:
         executor._is_kv_manager_v2 = False
         executor._mm_encoder_item_scheduling_enabled = False
         executor.is_benchmark_disagg = False
+        executor.previous_batch = None
+        executor.enable_kv_cache_events = False
         executor._flush_pending_transfer_responses = Mock()
+        executor._packed_sync_enabled = False
+        executor._stage_timing = False
         return executor
 
     @staticmethod
@@ -4257,7 +6908,7 @@ class TestPendingTransferResponseFlush:
         executor._pause_requests = Mock()
         executor._can_queue = Mock(return_value=(False, None))
         executor.kv_connector_manager = None
-        executor._revert_gen_alloc = Mock()
+        executor._revert_unexecuted_alloc = Mock()
         executor._finalize_adp_dummy_allocation = Mock()
         executor.kv_cache_transceiver = None
         executor._kv_connector_terminate_requests = Mock()
@@ -4367,6 +7018,8 @@ class TestOneModelMTPDraftTokenScheduling:
         immediately instead of padding a batch this test does not exercise.
         """
         ex = object.__new__(PyExecutor)
+        ex.kv_connector_manager = None
+        ex.dense_dwdp_manager = None
         ex.drafter = None
         ex.max_total_draft_tokens = cls.MAX_TOTAL_DRAFT_TOKENS
         spec_config = MTPDecodingConfig(
@@ -4386,7 +7039,10 @@ class TestOneModelMTPDraftTokenScheduling:
         ex.enable_attention_dp = False
         ex.speculation_permanently_disabled = False
         ex.active_requests = active_requests
+        ex._packed_sync_enabled = False
+        ex._stage_timing = False
         ex.waiting_queue = []
+        ex.canceled_req_ids = []
 
         ex._fetch_and_activate_new_requests = Mock(return_value=[])
         ex._pad_attention_dp_dummy_request = Mock()
@@ -4474,6 +7130,8 @@ class TestAdpBalanceExcludesPadDummies:
     def _make_executor(per_rank, threshold):
         """per_rank: list of (num_ctx, num_gen, num_real) as allgathered."""
         executor = object.__new__(PyExecutor)
+        executor.kv_connector_manager = None
+        executor.dense_dwdp_manager = None
         executor.dist = Mock()
         executor.dist.tp_allgather_int64 = Mock(
             return_value=np.array([[ctx, gen, ctx + gen, real] for ctx, gen, real in per_rank])
@@ -4552,6 +7210,8 @@ class TestAdpBalanceExcludesPadDummies:
 
 def _make_pp_relay_executor(*, pp_size: int, is_last_pp_rank: bool) -> PyExecutor:
     executor = PyExecutor.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor.dist = Mock(pp_size=pp_size, is_last_pp_rank=is_last_pp_rank)
     executor.num_micro_batches = pp_size
     executor.send_handles = [object() for _ in range(pp_size)]
@@ -4590,7 +7250,10 @@ def test_non_last_pp_rank_drains_every_relay_send():
 @pytest.mark.parametrize("loop", ["overlap", "pp"])
 def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     batch = ScheduledRequests()
+    batch.added_inflight_req_ids = [7]
     metadata = object()
     executor._is_kv_manager_v2 = True
     executor.model_engine = types.SimpleNamespace(
@@ -4600,6 +7263,7 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     executor.resource_manager = Mock()
     executor.enable_kv_cache_events = False
     executor.enable_iter_perf_stats = False
+    executor.capturable_guided_decoder = None
     events = []
     executor._handle_canceled_requests = Mock(side_effect=lambda: events.append("cancel"))
     executor.kv_cache_manager.update_resources.side_effect = lambda *args: events.append(
@@ -4611,8 +7275,11 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     )
 
     if loop == "overlap":
-        executor.previous_batch = types.SimpleNamespace(scheduled_requests=batch)
+        executor.previous_batch = BatchState(
+            scheduled_requests=batch, sample_state=SampleState(requests=[])
+        )
         executor.enable_early_first_token_response = False
+        executor._merge_pending_transfer_responses = Mock()
         executor._process_previous_batch()
     else:
         executor._update_requests = Mock()
@@ -4620,14 +7287,35 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
         executor._update_v2_context_resources = Mock()
         executor.kv_cache_transceiver = None
         executor._flush_pending_transfer_responses = Mock()
+        executor._merge_pending_transfer_responses = Mock()
         executor._disagg_coordinator = Mock()
         executor._remove_inflight_ids = Mock()
         executor._commit_kv_cache_stats = Mock()
         executor._flush_iter_stats_synced = Mock()
         executor._disagg_pp_termination_handler = None
         executor._handle_executed_batch(
-            types.SimpleNamespace(scheduled_requests=batch, sample_state=None)
+            verify_instance(
+                types.SimpleNamespace(
+                    scheduled_requests=batch,
+                    sample_state=SampleState(requests=[]),
+                    iter_start_time=0,
+                    iter_stats=None,
+                    iter_id=None,
+                    scheduled_batch_stats=None,
+                    gpu_forward_start_event=None,
+                    gpu_forward_end_event=None,
+                    gpu_forward_events_from_perf_pool=False,
+                    guided_batch_id=None,
+                    guided_failures=None,
+                    microbatch_id=-1,
+                    guided_decoder_failures=[],
+                ),
+                "tensorrt_llm._torch.pyexecutor.py_executor:BatchStatePP",
+                members_only=True,
+            )
         )
+        # Only the handled microbatch's survivors may retire.
+        executor._handle_responses.assert_called_once_with(handled_inflight_ids=[7])
 
     assert events == ["target_update", "cancel", "responses", "other_updates"]
     executor.kv_cache_manager.update_resources.assert_called_once_with(batch, metadata, 2.0)
@@ -4636,17 +7324,67 @@ def test_v2_generation_update_runs_before_cancel_and_responses(loop):
     )
 
 
+def test_pp_guided_failure_is_relayed_and_failed_when_its_microbatch_is_handled():
+    """Only the last PP rank finds guided decoding failures; the others fail them from the relay.
+
+    A failed request sends no KV, and its error precedes the batch's KV send and response flush.
+    """
+    request, sibling = (
+        types.SimpleNamespace(py_request_id=i, py_result=MagicMock()) for i in (7, 8)
+    )
+    batch = ScheduledRequests()
+    batch.context_requests_last_chunk = [request, sibling]
+    executed = BatchStatePP(
+        scheduled_requests=batch,
+        sample_state=types.SimpleNamespace(requests=[request, sibling], host=None),
+        microbatch_id=0,
+    )
+    executor = MagicMock(enable_iter_perf_stats=False, _disagg_pp_termination_handler=None)
+    executor.dist = MagicMock(is_last_pp_rank=False, is_second_last_pp_rank=False)
+    executor.dist.recv_object.return_value = ("host", [None, None], [(7, "bad grammar")])
+    executor.send_handles = [None]
+    executor._handle_guided_decoder_errors = types.MethodType(
+        PyExecutor._handle_guided_decoder_errors, executor
+    )
+
+    PyExecutor._ring_broadcast_sample_state(executor, executed)
+    PyExecutor._handle_executed_batch(executor, executed)
+
+    # A middle rank relays them on to the next one.
+    assert executor.dist.isend_object.call_args.args[0][2] == [(7, "bad grammar")]
+    executor._handle_errors.assert_called_once_with(
+        "bad grammar", requests=[request], charge_budget=False
+    )
+    executor._send_kv_async.assert_called_once_with([sibling])
+    calls = [name for name, *_ in executor.method_calls]
+    assert calls.index("_handle_errors") < calls.index("_send_kv_async")
+    assert calls.index("_send_kv_async") < calls.index("_flush_pending_transfer_responses")
+    assert calls.index("_flush_pending_transfer_responses") < calls.index("_handle_responses")
+
+
 # -- first-token logprobs and logits transferred from prefill -----------------
 
 
 def _prepared_gen_request(rid: int, py_result: PyResult, **disagg_params) -> types.SimpleNamespace:
     """Generation request at its first decoding step, carrying what the
     context side transferred for the first token."""
-    transferred = {"first_gen_log_probs": None, "first_gen_logits": None, **disagg_params}
-    request = types.SimpleNamespace(
+    transferred = {
+        "first_gen_log_probs": None,
+        "first_gen_logits": None,
+        "ctx_usage": None,
+        **disagg_params,
+    }
+    request = make_llm_request_stub(
         py_request_id=rid,
         py_decoding_iter=1,
+        py_batch_idx=None,
         py_result=py_result,
+        cached_tokens=0,
+        py_draft_tokens=[],
+        py_per_pos_drafted=[],
+        py_per_pos_accepted=[],
+        py_total_draft_tokens=0,
+        py_total_accepted_draft_tokens=0,
         py_disaggregated_params=types.SimpleNamespace(**transferred),
     )
     request.create_response = lambda: LlmResponse(request_id=rid, result=LlmResult(b"", py_result))
@@ -4656,15 +7394,15 @@ def _prepared_gen_request(rid: int, py_result: PyResult, **disagg_params) -> typ
 def _first_token_executor(*, overlap: bool) -> PyExecutor:
     """Bare single-rank executor whose first-token response path runs for real."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor.should_exclude_last_generation_logits = overlap
     executor.dist = types.SimpleNamespace(
         rank=0, world_size=1, mapping=types.SimpleNamespace(tp_group=[0])
     )
     executor.enable_attention_dp = False
     executor.gather_all_responses = False
-    executor.response_cv = threading.Condition()
-    executor.responses = {}
-    executor.result_wait_queues = {}
+    executor._response_channel = ResponseChannel()
     return executor
 
 
@@ -4685,6 +7423,8 @@ def test_prefill_logprobs_lead_the_generation_logprobs_one_entry_per_token():
     generation side reports exactly one entry per generated token. Beam search
     does not carry per-beam first-token logprobs and prepends nothing."""
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     py_result = PyResult(prompt_len=4, max_new_tokens=4, return_log_probs=True)
     first_token = {7: types.SimpleNamespace(logprob=-0.5, rank=None)}
     request = _prepared_gen_request(1, py_result, first_gen_log_probs=[first_token])
@@ -4730,7 +7470,7 @@ def test_first_token_response_carries_the_prefill_logits(monkeypatch, overlap):
     executor._maybe_prepend_logprobs_and_logits(request, beam_width=1)
     executor._handle_first_token_response(types.SimpleNamespace(generation_requests=[request]))
 
-    (response,) = executor.responses[1]
+    (response,) = executor._response_channel.responses[1]
     assert torch.equal(response.result.generation_logits, first_logits.transpose(0, 1))
     if overlap:
         # Read through the shared result the excluded latest chunk is invisible;
@@ -4759,6 +7499,8 @@ def _make_gen_only_stream_request(request_id, decoding_iter):
 
 def _make_stream_executor(requests):
     executor = object.__new__(PyExecutor)
+    executor.kv_connector_manager = None
+    executor.dense_dwdp_manager = None
     executor.active_requests = list(requests)
     executor.perf_manager = MagicMock()
     executor.iter_counter = 1
@@ -4787,3 +7529,183 @@ def test_disagg_gen_first_step_is_streamed_once():
     executor.active_requests = [request]
     PyExecutor._handle_responses(executor)
     assert request.create_response.call_count == 1
+
+
+def test_dynamo_recompile_limit_is_reapplied_on_the_worker_thread():
+    """torch keeps each Dynamo config value per thread: the limit the engine sets while it is built does
+    not reach PyExecutor's worker thread, which applies it again."""
+    from tensorrt_llm._torch.pyexecutor.engine.model_setup import DYNAMO_RECOMPILE_LIMIT
+
+    config = torch._dynamo.config
+    original = config.cache_size_limit
+    seen = {}
+    executor = object.__new__(PyExecutor)
+    executor._uses_torch_compile = True
+
+    def worker():
+        seen["inherited"] = config.cache_size_limit
+        PyExecutor._apply_dynamo_recompile_limit(executor)
+        seen["applied"] = config.cache_size_limit
+
+    config.cache_size_limit = DYNAMO_RECOMPILE_LIMIT
+    try:
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+    finally:
+        config.cache_size_limit = original
+    assert seen["inherited"] != DYNAMO_RECOMPILE_LIMIT, (
+        "Dynamo config is process-wide; drop the hook"
+    )
+    assert seen["applied"] == DYNAMO_RECOMPILE_LIMIT
+
+
+def test_early_response_suppresses_repeat_and_leaves_terminal_for_normal_pass() -> None:
+    from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
+    from tensorrt_llm.bindings import executor as native
+
+    executor = _first_token_executor(overlap=True)
+    executor.perf_manager = Mock()
+    executor.iter_counter = 1
+    executor.stream_interval = 1
+    executor.kv_cache_transceiver = None
+    executor.force_terminate_ctx_for_partial_reuse = False
+    executor._terminate_request = Mock()
+    request = LlmRequest(
+        request_id=42,
+        input_tokens=[1, 2, 3],
+        max_new_tokens=2,
+        sampling_config=native.SamplingConfig(),
+        is_streaming=True,
+    )
+    request.state = LlmRequestState.GENERATION_IN_PROGRESS
+    request.add_new_tokens([4])
+    request.py_decoding_iter = 1
+    executor.active_requests = [request]
+    batch = types.SimpleNamespace(all_requests=lambda: [request])
+
+    executor._emit_first_token_responses(batch)
+    assert len(executor._response_channel.responses[42]) == 1
+    assert not executor._response_channel.responses[42][0].result.is_final
+    executor._handle_responses(emit_first_iter=False)
+    assert len(executor._response_channel.responses[42]) == 1
+    executor._terminate_request.assert_not_called()
+
+    request.finish_by_reason(native.FinishReason.CANCELLED)
+    executor._emit_first_token_responses(batch)
+    assert len(executor._response_channel.responses[42]) == 1
+    executor._handle_responses(emit_first_iter=False)
+    assert len(executor._response_channel.responses[42]) == 2
+    assert executor._response_channel.responses[42][-1].result.is_final
+    executor._terminate_request.assert_called_once_with(request)
+    executor._handle_responses(emit_first_iter=False)
+    assert len(executor._response_channel.responses[42]) == 2
+    assert executor._terminate_request.call_count == 1
+
+
+@pytest.mark.parametrize(
+    ("kv_is_v2", "draft_kind", "cross_kind", "transceiver_reads", "expected"),
+    [
+        (True, None, None, None, False),
+        (True, "v2", "v2", False, False),
+        (False, None, None, None, True),
+        (True, "v1", None, False, True),
+        (True, None, "v1", False, True),
+        (True, None, None, True, True),
+    ],
+)
+def test_track_unique_tokens_contract(
+    kv_is_v2: bool,
+    draft_kind: str | None,
+    cross_kind: str | None,
+    transceiver_reads: bool | None,
+    expected: bool,
+) -> None:
+    """Pure V2 KV managers (even with block reuse) skip C++ UniqueToken tracking,
+    while V1 managers and unique-token-reading transceivers keep it enabled."""
+    from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
+
+    def _make_v2():
+        mgr = object.__new__(KVCacheManagerV2)
+        mgr.enable_block_reuse = True
+        return mgr
+
+    def _make_optional(kind: str | None):
+        if kind == "v2":
+            return _make_v2()
+        if kind == "v1":
+            return types.SimpleNamespace(enable_block_reuse=False)
+        return None
+
+    kv_mgr = _make_v2() if kv_is_v2 else types.SimpleNamespace(enable_block_reuse=False)
+    draft_mgr = _make_optional(draft_kind)
+    cross_mgr = _make_optional(cross_kind)
+    transceiver = (
+        None
+        if transceiver_reads is None
+        else types.SimpleNamespace(reads_unique_tokens=transceiver_reads)
+    )
+    assert (
+        PyExecutor._should_track_unique_tokens(kv_mgr, draft_mgr, cross_mgr, transceiver)
+        is expected
+    )
+
+
+@pytest.mark.parametrize("route", [None, "transceiver", "connector"])
+def test_kv_transfer_routes_cannot_rebalance_pools(route: str | None) -> None:
+    """A KV transceiver or connector, the routes completion reservation runs on, blocks rebalance."""
+    executor = object.__new__(PyExecutor)
+    executor.enable_kv_pool_rebalance = True
+    executor._sleeping_memory_tags = set()
+    executor.is_warmup = False
+    executor.is_shutdown = False
+    executor.drafter = None
+    executor.iter_counter = 0
+    executor._rebalance_check_interval = 1
+    executor.kv_cache_transceiver = Mock() if route == "transceiver" else None
+    executor.kv_connector_manager = Mock() if route == "connector" else None
+    assert executor._can_pause_for_rebalance() is (route is None)
+
+
+def test_gpu_mem_usage_sampler_throttles_within_interval_and_refreshes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First query reads mem_get_info; calls inside the interval reuse cache; expiry refreshes."""
+    from tensorrt_llm._torch.pyexecutor import py_executor as py_executor_mod
+
+    now = [100.0]
+    samples = iter([(300, 1000), (200, 1000), (100, 1000)])
+    calls = 0
+
+    def fake_mem_get_info() -> tuple[int, int]:
+        nonlocal calls
+        calls += 1
+        return next(samples)
+
+    monkeypatch.setattr(py_executor_mod.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(py_executor_mod.torch.cuda, "mem_get_info", fake_mem_get_info)
+
+    sampler = _GpuMemUsageSampler()
+    interval = _GPU_MEM_USAGE_REFRESH_INTERVAL_S
+
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Still within the refresh interval: returns cached value without querying CUDA.
+    now[0] = 100.0 + interval - 1e-3
+    assert sampler.get() == 700
+    assert calls == 1
+
+    # Exact expiry triggers a fresh query and advances the next refresh deadline.
+    now[0] = 100.0 + interval
+    assert sampler.get() == 800
+    assert calls == 2
+
+    now[0] = 100.0 + 2.0 * interval - 0.5
+    assert sampler.get() == 800
+    assert calls == 2
+
+    # Past the refreshed interval triggers another update.
+    now[0] = 100.0 + 3.0 * interval
+    assert sampler.get() == 900
+    assert calls == 3

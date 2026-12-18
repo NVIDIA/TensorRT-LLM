@@ -22,6 +22,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import re
 
 import pytest
 from pydantic import ValidationError
@@ -37,7 +38,12 @@ from tensorrt_llm.serve.anthropic_adapter import (
     map_stop_reason,
     reframe_openai_stream,
 )
-from tensorrt_llm.serve.anthropic_protocol import AnthropicMessagesRequest
+from tensorrt_llm.serve.anthropic_protocol import (
+    AnthropicMessagesRequest,
+    AnthropicTextBlock,
+    AnthropicThinkingBlock,
+    AnthropicToolUseBlock,
+)
 from tensorrt_llm.serve.openai_protocol import (
     ChatCompletionResponse,
     ChatCompletionResponseChoice,
@@ -657,14 +663,25 @@ def test_tool_choice_any_rejected_instead_of_downgraded():
         )
 
 
-def test_disable_parallel_tool_use_rejected():
-    with pytest.raises(AnthropicRequestError, match="disable_parallel_tool_use"):
-        convert_anthropic_request(
-            make_request(
-                tools=[{"name": "f", "input_schema": {"type": "object"}}],
-                tool_choice={"type": "auto", "disable_parallel_tool_use": True},
-            )
+@pytest.mark.parametrize(
+    ("tool_choice", "parallel_tool_calls"),
+    [
+        ({"type": "auto", "disable_parallel_tool_use": True}, False),
+        ({"type": "auto", "disable_parallel_tool_use": False}, None),
+        ({"type": "auto"}, None),
+        # "none" allows no call at all, so there is nothing to limit.
+        ({"type": "none", "disable_parallel_tool_use": True}, None),
+    ],
+)
+def test_disable_parallel_tool_use_asks_for_one_call(tool_choice, parallel_tool_calls):
+    """The chat pipeline then stops generation after the first tool call."""
+    chat = convert_anthropic_request(
+        make_request(
+            tools=[{"name": "f", "input_schema": {"type": "object"}}],
+            tool_choice=tool_choice,
         )
+    )
+    assert chat.parallel_tool_calls is parallel_tool_calls
 
 
 @pytest.mark.parametrize("choice", [{"type": "any"}, {"type": "tool", "name": "f"}])
@@ -765,6 +782,7 @@ def test_text_response():
     assert resp.role == "assistant"
     assert resp.stop_reason == "end_turn"
     assert resp.content[0].type == "text"
+    assert isinstance(resp.content[0], AnthropicTextBlock)
     assert resp.content[0].text == "hi there"
     assert resp.usage.input_tokens == 10
     assert resp.usage.output_tokens == 5
@@ -785,6 +803,7 @@ def test_tool_call_response():
     types = [block.type for block in resp.content]
     assert types == ["text", "tool_use"]
     tool_block = resp.content[1]
+    assert isinstance(tool_block, AnthropicToolUseBlock)
     assert tool_block.id == "call_1"
     assert tool_block.name == "get_weather"
     assert tool_block.input == {"city": "sf"}
@@ -803,6 +822,7 @@ def test_reasoning_becomes_thinking_block():
     message = ChatMessage(role="assistant", content="answer", reasoning_content="step by step")
     resp = convert_chat_response(make_chat_response(message))
     assert resp.content[0].type == "thinking"
+    assert isinstance(resp.content[0], AnthropicThinkingBlock)
     assert resp.content[0].thinking == "step by step"
     assert resp.content[1].type == "text"
 
@@ -815,6 +835,7 @@ def test_thinking_block_is_signed():
     """
     message = ChatMessage(role="assistant", content="answer", reasoning_content="step by step")
     resp = convert_chat_response(make_chat_response(message))
+    assert isinstance(resp.content[0], AnthropicThinkingBlock)
     assert resp.content[0].signature == thinking_signature("step by step")
     assert resp.model_dump(exclude_none=True)["content"][0]["signature"]
 
@@ -823,6 +844,7 @@ def test_empty_content_gets_placeholder_text_block():
     resp = convert_chat_response(make_chat_response(ChatMessage(role="assistant", content=None)))
     assert len(resp.content) == 1
     assert resp.content[0].type == "text"
+    assert isinstance(resp.content[0], AnthropicTextBlock)
     assert resp.content[0].text == ""
 
 
@@ -899,8 +921,8 @@ def chunk(
     )
 
 
-def run_reframer(chunks):
-    reframer = AnthropicStreamReframer(model=MODEL)
+def run_reframer(chunks, request_id=None):
+    reframer = AnthropicStreamReframer(model=MODEL, request_id=request_id)
     frames = []
     for c in chunks:
         frames.extend(reframer.process_chunk(c))
@@ -1445,6 +1467,7 @@ def test_stream_reframer_reads_the_upstream_to_its_end_before_message_stop():
             frames.append(frame)
             if frame.startswith("event: message_stop"):
                 break
+        assert isinstance(stream, adapter._ClosingAsyncIterator)
         await stream.aclose()
         return frames
 
@@ -2050,6 +2073,7 @@ def test_a_client_that_leaves_while_a_frame_waits_closes_the_upstream(monkeypatc
         # The reader fills the queue and then waits to hand over the next frame.
         for _ in range(5):
             await asyncio.sleep(0)
+        assert isinstance(stream, adapter._ClosingAsyncIterator)
         await stream.aclose()
         return list(closed)
 
@@ -2075,6 +2099,7 @@ def test_stopping_the_stream_cancels_its_pending_read(monkeypatch):
         async for frame in stream:
             if frame.startswith("event: ping"):
                 break
+        assert isinstance(stream, adapter._ClosingAsyncIterator)
         await stream.aclose()
         # Checked while the loop still runs: asyncio.run cancels every task left at its exit.
         for _ in range(100):
@@ -2155,3 +2180,48 @@ def test_stream_ends_when_the_upstream_is_cancelled_on_its_own(monkeypatch):
 
     events = parse_frames(asyncio.run(asyncio.wait_for(collect(), 5)))
     assert "ping" in [name for name, _ in events]
+
+
+# Message ids carry the caller's request id
+# ---------------------------------------------------------------------------
+
+
+def test_message_id_carries_the_callers_request_id():
+    """``request_id`` 42 names the message ``msg_42_<hex>``, unique per message."""
+    response = make_chat_response(ChatMessage(role="assistant", content="hello"))
+    response.id = "chatcmpl-0a1b2c3d4e5f60718293a4b5c6d7e8f9"
+
+    first = convert_chat_response(response, request_id=42).id
+    second = convert_chat_response(response, request_id=42).id
+
+    assert re.fullmatch(r"msg_42_[0-9a-f]{16}", first)
+    assert re.fullmatch(r"msg_42_[0-9a-f]{16}", second)
+    assert first != second
+
+
+def test_message_id_without_a_request_id_is_random():
+    """The chat completion's id is not read, even when it ends in digits."""
+    response = make_chat_response(ChatMessage(role="assistant", content="hello"))
+    response.id = "chatcmpl-123"
+
+    assert re.fullmatch(r"msg_[0-9a-f]{32}", convert_chat_response(response).id)
+
+
+def _streamed_message_id(chat_id, request_id):
+    first = chunk({"role": "assistant", "content": "hi"})
+    first.id = chat_id
+    last = chunk({}, finish_reason="stop", usage=UsageInfo(prompt_tokens=3, completion_tokens=1))
+    last.id = chat_id
+
+    events = run_reframer([first, last], request_id=request_id)
+
+    return next(payload for name, payload in events if name == "message_start")["message"]["id"]
+
+
+def test_streamed_message_id_carries_the_callers_request_id():
+    assert re.fullmatch(r"msg_77_[0-9a-f]{16}", _streamed_message_id("chatcmpl-5", 77))
+
+
+def test_streamed_message_id_without_a_request_id_is_random():
+    """The chunks' id is not read, even when it ends in digits."""
+    assert re.fullmatch(r"msg_[0-9a-f]{32}", _streamed_message_id("chatcmpl-77", None))

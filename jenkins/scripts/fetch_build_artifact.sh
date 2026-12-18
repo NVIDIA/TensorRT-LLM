@@ -14,14 +14,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Reads one file under llm-artifacts/ from the primary Artifactory location, and from the secondary
-# location only when the primary does not have it. CI reads a build's build_info.txt, packaged
-# builds, and waive_list/ with it, and it reads any other file there the same way. Run it with
-# --help for the interface and the exit codes.
+# Reads one file under llm-artifacts/ from artifactory.nvidia.com. CI reads a build's
+# build_info.txt, packaged builds, and waive_list/ with it, and it reads any other file there the
+# same way. With --list, it prints the files in one folder there, which is how CI finds a run's
+# test results. Run it with --help for the interface and the exit codes.
 #
-# Credentials go to the aws location only, through curl's --netrc-file; urm is read anonymously.
-# The script turns off xtrace that a caller passes on, because a trace would show response URLs,
-# which can carry a CDN's signature. Never pass a secret on a command line.
+# Credentials come from a netrc file, through curl's --netrc-file. The script turns off xtrace
+# that a caller passes on, because a trace would show response URLs, which can carry a CDN's
+# signature. Never pass a secret on a command line.
 
 # The steps run through with_retries and cleanup runs from a trap, so shellcheck cannot see that
 # they are reachable.
@@ -33,7 +33,6 @@ set -uo pipefail
 readonly PROG="fetch_build_artifact"
 readonly MAX_ATTEMPTS=3
 readonly AWS_BASE_URL="https://artifactory.nvidia.com/artifactory/sw-tensorrt-llm-generic-local"
-readonly URM_BASE_URL="https://urm.nvidia.com/artifactory/sw-tensorrt-generic"
 # Exit codes other than success. Readers that act on one define the same name for it, and
 # tests/unittest/scripts/test_fetch_build_artifact.py checks that the values match.
 readonly FETCH_ABSENT=2
@@ -44,36 +43,41 @@ readonly FETCH_USAGE=64
 usage() {
     cat <<'EOF'
 Usage: fetch_build_artifact.sh [--properties | --exists] <artifact-path> [<dest-file>]
+       fetch_build_artifact.sh --list <directory-path>
 
-Reads a build artifact from the primary Artifactory location, and from the secondary location
-only when the primary does not have it. A rejected request, a server or connection error, or a
-checksum mismatch never falls back.
+Reads a build artifact from artifactory.nvidia.com, repository sw-tensorrt-llm-generic-local,
+which CI calls the aws location. --list lists a folder there instead.
 
 Arguments:
   <artifact-path>  A legacy path (sw-tensorrt-generic/llm-artifacts/... or
                    sw-tensorrt-generic-local/llm-artifacts/...) or a layout path
                    (llm-artifacts/...).
   <dest-file>      Output file, written as <dest-file>.part and renamed when complete.
-                   Required unless --exists is given.
+                   Required unless --exists is given; not allowed with --list.
   --properties     Write the artifact's properties (storage API JSON) instead of the file.
-  --exists         Write no file; print "<url> <sha1>" for the location that holds the artifact.
+  --exists         Write no file; print "<url> <sha1>" for the artifact.
+  --list           Print the name of each file directly in the folder <directory-path>, a
+                   legacy or layout path that may end in "/", one name per line.
 
 Environment:
-  LLM_ARTIFACTS_PRIMARY      aws (the default) or urm; the other location is the secondary.
   ARTIFACTORY_NETRC          netrc file holding an Artifactory access token for
-                             artifactory.nvidia.com; required whenever aws is contacted.
+                             artifactory.nvidia.com; required.
   ARTIFACTORY_CREDENTIAL_ID  Name of the CI credential behind ARTIFACTORY_NETRC, for messages.
-  LLM_ARTIFACTS_AWS_URL, LLM_ARTIFACTS_URM_URL
-                             Replace a location's base URL, <root>/<repository>.
+  LLM_ARTIFACTS_AWS_URL      Replaces the base URL, <root>/<repository>.
 
 Exit codes:
-  0   Success; stderr gets "fetch_build_artifact: served-by=<aws|urm> path=<layout path>".
-  2   Neither location has the artifact (with --properties: has properties for it).
-  3   The primary rejected the request; the secondary was not contacted.
+  0   Success; stderr ends with "fetch_build_artifact: served-by=aws path=<layout path>".
+      With --list, the folder exists; stderr ends with
+      "fetch_build_artifact: listed <n> path=<layout path>", as it does when --list exits 2
+      or 4.
+  2   artifactory.nvidia.com does not have the artifact (with --properties: has no
+      properties for it; with --list: does not have the folder).
+  3   artifactory.nvidia.com rejected the credential (HTTP 401 or 403).
   4   The transfer failed after retries: a connection or server error, a persistent CDN
-      rejection, a checksum mismatch, or a failure other than "absent" on the secondary.
-  64  Usage error, unmappable path, bad LLM_ARTIFACTS_PRIMARY, missing ARTIFACTORY_NETRC,
-      or a missing tool.
+      rejection, or a checksum mismatch. A file that was deleted or replaced between its
+      lookup and its download is looked up again before the next attempt, and is absent
+      when it is gone. With --list, the listing failed after retries.
+  64  Usage error, unmappable path, missing ARTIFACTORY_NETRC, or a missing tool.
 EOF
 }
 
@@ -122,22 +126,6 @@ url_host() {
     printf '%s\n' "${rest,,}"
 }
 
-# use_location <aws|urm>: sets LOC, LOC_BASE (<root>/<repository>), LOC_ROOT, LOC_REPO, and
-# LOC_HOST. Fails when the base URL does not have that shape.
-use_location() {
-    LOC="$1"
-    if [[ "$LOC" == aws ]]; then
-        LOC_BASE="${LLM_ARTIFACTS_AWS_URL:-$AWS_BASE_URL}"
-    else
-        LOC_BASE="${LLM_ARTIFACTS_URM_URL:-$URM_BASE_URL}"
-    fi
-    LOC_BASE="${LOC_BASE%/}"
-    LOC_ROOT="${LOC_BASE%/*}"
-    LOC_REPO="${LOC_BASE##*/}"
-    LOC_HOST="$(url_host "$LOC_BASE")"
-    [[ "$LOC_ROOT" =~ ^https?://[^/]+ && -n "$LOC_REPO" ]]
-}
-
 file_url() {
     printf '%s/%s\n' "$LOC_BASE" "$LAYOUT_PATH"
 }
@@ -147,7 +135,7 @@ storage_url() {
 }
 
 require_netrc() {
-    local need="reading $LAYOUT_PATH from aws needs a netrc file with an Artifactory access token"
+    local need="reading $LAYOUT_PATH needs a netrc file with an Artifactory access token"
     need+=" for artifactory.nvidia.com."
     if [[ -z "${ARTIFACTORY_NETRC:-}" ]]; then
         fail "$FETCH_USAGE" "ARTIFACTORY_NETRC is not set; $need"
@@ -158,22 +146,19 @@ require_netrc() {
 }
 
 # http_get <output file> <url> [<curl option>...]
-# Sends one GET and follows redirects, with the netrc only when the location is aws; curl applies
-# a netrc entry only to the host it names, so a redirect to another host carries no credential.
-# Sets HTTP_STATUS (000 when no response arrived) and FINAL_HOST (host[:port] of the last URL
-# requested), and returns curl's exit status.
+# Sends one GET with the netrc and follows redirects; curl applies a netrc entry only to the host
+# it names, so a redirect to another host carries no credential. Sets HTTP_STATUS (000 when no
+# response arrived) and FINAL_HOST (host[:port] of the last URL requested), and returns curl's
+# exit status.
 http_get() {
     local output="$1" url="$2" result rc
     shift 2
-    if [[ "$LOC" == aws ]]; then
-        set -- --netrc-file "$ARTIFACTORY_NETRC" "$@"
-    fi
     # Start from an empty file, so that it never holds the body of an earlier attempt.
     : >"$output"
     # -q must come first. It keeps curl from reading a curlrc, which could, for example, turn on
     # verbose output that prints the Authorization header.
     result="$(curl -q --silent --show-error --location --connect-timeout 30 \
-        --speed-limit 1 --speed-time 300 "$@" \
+        --speed-limit 1 --speed-time 300 --netrc-file "$ARTIFACTORY_NETRC" "$@" \
         --output "$output" --write-out '%{http_code} %{url_effective}' "$url")"
     rc=$?
     HTTP_STATUS="${result%% *}"
@@ -187,6 +172,34 @@ extract_sha1() {
     tr -d ' \t\r\n' <"$1" \
         | sed -n 's/.*"checksums":{[^}]*"sha1":"\([0-9a-fA-F]\{40\}\)".*/\1/p' \
         | tr 'A-F' 'a-f'
+}
+
+# Prints the names of the files directly in a folder, one per line, from the storage API's answer
+# for the folder: the "uri" of each child whose "folder" is false, without its leading "/", as the
+# JSON text writes it. Fails unless the answer holds a complete "children" array. grep splits the
+# JSON into tokens, one per line, and awk walks them, so whitespace and the order of a child's
+# keys do not matter and a name keeps any character it holds. A JSON string holds no raw line
+# break, so joining the lines first changes no name.
+extract_file_names() {
+    tr -d '\r\n' <"$1" \
+        | grep -oE '"([^"\\]|\\.)*"|[][{}:,]|[^][{}:,"[:space:]]+' \
+        | awk '
+            $0 == ":" { key = prev }
+            $0 == "[" && depth == 1 && prev == ":" && key == "\"children\"" { children = 1 }
+            $0 == "{" || $0 == "[" {
+                depth++
+                if (children && depth == 3) { uri = ""; folder = "" }
+            }
+            children && depth == 3 && prev == ":" && key == "\"uri\"" { uri = $0 }
+            children && depth == 3 && prev == ":" && key == "\"folder\"" { folder = $0 }
+            $0 == "}" && children && depth == 3 && folder == "false" && uri ~ /^"\/./ {
+                print substr(uri, 3, length(uri) - 3)
+            }
+            $0 == "]" && children && depth == 2 { children = 0; complete = 1 }
+            $0 == "}" || $0 == "]" { depth-- }
+            { prev = $0 }
+            END { exit !complete }
+        '
 }
 
 # Steps make one attempt each and return 0 (done), 1 (transient failure, reason in FAILURE),
@@ -219,7 +232,9 @@ lookup_step() {
     return 1
 }
 
-# Downloads the file to PART, and renames it to DEST when its SHA-1 matches SHA1.
+# Downloads the file to PART, and renames it to DEST when its SHA-1 matches SHA1. A 404 from the
+# location itself, or a SHA-1 that differs from the lookup's, sets STALE_LOOKUP: the file was
+# deleted or replaced after the lookup.
 download_step() {
     local rc cdn_host=""
     http_get "$PART" "$(file_url)"
@@ -247,6 +262,9 @@ download_step() {
         return "$FETCH_REJECTED"
     else
         FAILURE="the download answered HTTP $HTTP_STATUS from $FINAL_HOST"
+        if [[ "$FINAL_HOST" == "$LOC_HOST" && "$HTTP_STATUS" == 404 ]]; then
+            STALE_LOOKUP=true
+        fi
     fi
     return 1
 }
@@ -258,12 +276,29 @@ verify_download() {
     if [[ "$actual" != "$SHA1" ]]; then
         rm -f -- "$PART"
         FAILURE="checksum mismatch: the download has SHA-1 $actual, the storage API reports $SHA1"
+        STALE_LOOKUP=true
         return 1
     fi
     if ! mv -f -- "$PART" "$DEST"; then
         FAILURE="could not rename $PART to $DEST"
         return 1
     fi
+}
+
+# Downloads the file found by the lookup. After an attempt that set STALE_LOOKUP, it looks the
+# file up again first, so that a file deleted since the first lookup is absent, and a file
+# replaced since then is checked against its new SHA-1.
+fetch_step() {
+    local rc
+    if [[ "$STALE_LOOKUP" == true ]]; then
+        lookup_step
+        rc=$?
+        if (( rc != 0 )); then
+            return "$rc"
+        fi
+        STALE_LOOKUP=false
+    fi
+    download_step
 }
 
 # Writes the artifact's properties (storage API JSON) to DEST.
@@ -291,6 +326,32 @@ properties_step() {
     return 1
 }
 
+# Writes the names of the files directly in the folder to WORK_DIR/files.
+list_step() {
+    local rc
+    http_get "$WORK_DIR/folder.json" "$(storage_url)"
+    rc=$?
+    if (( rc != 0 )); then
+        FAILURE="the folder listing failed (curl exit $rc)"
+        return 1
+    fi
+    case "$HTTP_STATUS" in
+        200)
+            if extract_file_names "$WORK_DIR/folder.json" >"$WORK_DIR/files"; then
+                return 0
+            fi
+            FAILURE="the folder listing answered without a complete children array"
+            ;;
+        404) return "$FETCH_ABSENT" ;;
+        401 | 403)
+            REJECTED_STATUS="$HTTP_STATUS"
+            return "$FETCH_REJECTED"
+            ;;
+        *) FAILURE="the folder listing answered HTTP $HTTP_STATUS" ;;
+    esac
+    return 1
+}
+
 # with_retries <step>: repeats a step while it fails transiently, at most MAX_ATTEMPTS times in
 # total, sleeping 2 s and then 4 s in between. Returns the step's result, or
 # FETCH_TRANSFER_FAILED when its last attempt failed transiently.
@@ -303,25 +364,21 @@ with_retries() {
             return "$rc"
         fi
         if (( attempt >= MAX_ATTEMPTS )); then
-            log "attempt $attempt of $MAX_ATTEMPTS on $LOC ($LOC_HOST) failed: $FAILURE;" \
+            log "attempt $attempt of $MAX_ATTEMPTS on $LOC_HOST failed: $FAILURE;" \
                 "giving up on $LAYOUT_PATH."
             return "$FETCH_TRANSFER_FAILED"
         fi
         delay=$(( 2 ** attempt ))
-        log "attempt $attempt of $MAX_ATTEMPTS on $LOC ($LOC_HOST) failed: $FAILURE;" \
+        log "attempt $attempt of $MAX_ATTEMPTS on $LOC_HOST failed: $FAILURE;" \
             "retrying in ${delay}s."
         sleep "$delay"
     done
 }
 
-# read_from <aws|urm>: reads the artifact from one location. Returns 0 (served), FETCH_ABSENT,
-# FETCH_REJECTED, or FETCH_TRANSFER_FAILED (failed after retries).
-read_from() {
+# Reads the artifact as MODE asks. Returns 0 (served), FETCH_ABSENT, FETCH_REJECTED, or
+# FETCH_TRANSFER_FAILED (failed after retries).
+read_artifact() {
     local rc
-    use_location "$1"
-    if [[ "$LOC" == aws ]]; then
-        require_netrc
-    fi
     if [[ "$MODE" == properties ]]; then
         with_retries properties_step
         return
@@ -331,31 +388,44 @@ read_from() {
     if (( rc != 0 )) || [[ "$MODE" == exists ]]; then
         return "$rc"
     fi
-    # The lookup found the file here, so a failed download is a transfer failure and never
-    # sends the read to the other location.
-    with_retries download_step
+    # The lookup found the file, so a failed download is a transfer failure, unless a new lookup
+    # shows that the file is gone.
+    STALE_LOOKUP=false
+    with_retries fetch_step
 }
 
 # The message names both causes for a 401 and a 403 alike, so that a missing permission is never
 # taken for an expired token.
 report_rejection() {
-    if [[ "$LOC" == aws ]]; then
-        log "$LOC_HOST rejected the credentials for $LAYOUT_PATH (HTTP $REJECTED_STATUS)."
-        log "the Artifactory access token in credential" \
-            "'${ARTIFACTORY_CREDENTIAL_ID:-<unset: ARTIFACTORY_CREDENTIAL_ID>}' needs renewal" \
-            "or lacks read permission on $LOC_REPO;" \
-            "an Artifactory access token for artifactory.nvidia.com is required."
-    else
-        log "$LOC_HOST rejected the anonymous request for $LAYOUT_PATH (HTTP $REJECTED_STATUS)."
-    fi
+    log "$LOC_HOST rejected the credentials for $LAYOUT_PATH (HTTP $REJECTED_STATUS)."
+    log "the Artifactory access token in credential" \
+        "'${ARTIFACTORY_CREDENTIAL_ID:-<unset: ARTIFACTORY_CREDENTIAL_ID>}' needs renewal" \
+        "or lacks read permission on $LOC_REPO;" \
+        "an Artifactory access token for artifactory.nvidia.com is required."
 }
 
-served() {
-    if [[ "$MODE" == exists ]]; then
-        printf '%s %s\n' "$(file_url)" "$SHA1"
-    fi
-    log "served-by=$LOC path=$LAYOUT_PATH"
-    exit 0
+# Lists the folder and, once the listing is complete, prints the name of each file directly in
+# it. Exits as usage() describes for --list.
+list_folder() {
+    local rc name listed=0
+    with_retries list_step
+    rc=$?
+    case "$rc" in
+        0)
+            while IFS= read -r name; do
+                printf '%s\n' "$name"
+                listed=$(( listed + 1 ))
+            done <"$WORK_DIR/files"
+            ;;
+        "$FETCH_ABSENT") log "$LOC_HOST does not have $LAYOUT_PATH." ;;
+        "$FETCH_REJECTED")
+            report_rejection
+            exit "$FETCH_REJECTED"
+            ;;
+        *) ;;
+    esac
+    log "listed $listed path=$LAYOUT_PATH"
+    exit "$rc"
 }
 
 cleanup() {
@@ -373,9 +443,9 @@ while (( $# > 0 )); do
             usage
             exit 0
             ;;
-        --properties | --exists)
+        --properties | --exists | --list)
             if [[ "$MODE" != download && "$MODE" != "${1#--}" ]]; then
-                usage_error "--properties and --exists cannot be combined."
+                usage_error "--$MODE and $1 cannot be combined."
             fi
             MODE="${1#--}"
             ;;
@@ -391,18 +461,24 @@ while (( $# > 0 )); do
 done
 
 case "$MODE:${#ARGS[@]}" in
-    download:2 | properties:2 | exists:1 | exists:2) ;;
+    download:2 | properties:2 | exists:1 | exists:2 | list:1) ;;
+    list:2) usage_error "--list takes no <dest-file>." ;;
     *) usage_error "wrong number of arguments." ;;
 esac
 
-if ! LAYOUT_PATH="$(map_path "${ARGS[0]}")"; then
+if [[ "$MODE" == list ]]; then
+    # A directory path may end in one "/".
+    if ! LAYOUT_PATH="$(map_path "${ARGS[0]%/}")"; then
+        usage_error "not a directory path under llm-artifacts/: '${ARGS[0]}'"
+    fi
+elif ! LAYOUT_PATH="$(map_path "${ARGS[0]}")"; then
     usage_error "not a file path under llm-artifacts/: '${ARGS[0]}'"
 fi
 
-# --exists writes no file, so it ignores <dest-file>.
+# --exists and --list write no file, and --exists ignores <dest-file>.
 DEST=""
 PART=""
-if [[ "$MODE" != exists ]]; then
+if [[ "$MODE" == download || "$MODE" == properties ]]; then
     DEST="${ARGS[1]}"
     if [[ -z "$DEST" || "$DEST" == */ || -d "$DEST" ]]; then
         fail "$FETCH_USAGE" "<dest-file> must name a file: '$DEST'"
@@ -413,33 +489,31 @@ if [[ "$MODE" != exists ]]; then
     PART="$DEST.part"
 fi
 
-PRIMARY="${LLM_ARTIFACTS_PRIMARY:-aws}"
-case "$PRIMARY" in
-    aws) SECONDARY=urm ;;
-    urm) SECONDARY=aws ;;
-    *) fail "$FETCH_USAGE" "LLM_ARTIFACTS_PRIMARY must be 'aws' or 'urm', not '$PRIMARY'." ;;
-esac
-
-for location in aws urm; do
-    override="LLM_ARTIFACTS_${location^^}_URL"
-    # Messages show the base URL, so it must not carry credentials.
-    authority="${!override:-}"
-    authority="${authority#*://}"
-    if [[ "${authority%%/*}" == *@* ]]; then
-        fail "$FETCH_USAGE" "$override must not contain credentials; ARTIFACTORY_NETRC provides them."
-    fi
-    if ! use_location "$location"; then
-        fail "$FETCH_USAGE" "$override must be an http(s) URL of the form <root>/<repository>, not '$LOC_BASE'."
-    fi
-done
+# The base URL, <root>/<repository>, and its parts. Messages show it, so it must not carry
+# credentials.
+LOC_BASE="${LLM_ARTIFACTS_AWS_URL:-$AWS_BASE_URL}"
+authority="${LOC_BASE#*://}"
+if [[ "${authority%%/*}" == *@* ]]; then
+    fail "$FETCH_USAGE" "LLM_ARTIFACTS_AWS_URL must not contain credentials;" \
+        "ARTIFACTORY_NETRC provides them."
+fi
+LOC_BASE="${LOC_BASE%/}"
+LOC_ROOT="${LOC_BASE%/*}"
+LOC_REPO="${LOC_BASE##*/}"
+LOC_HOST="$(url_host "$LOC_BASE")"
+if [[ ! "$LOC_ROOT" =~ ^https?://[^/]+ || -z "$LOC_REPO" ]]; then
+    fail "$FETCH_USAGE" "LLM_ARTIFACTS_AWS_URL must be an http(s) URL of the form" \
+        "<root>/<repository>, not '$LOC_BASE'."
+fi
 
 command -v curl >/dev/null 2>&1 || fail "$FETCH_USAGE" "curl is required."
 if [[ "$MODE" == download ]]; then
     command -v sha1sum >/dev/null 2>&1 || fail "$FETCH_USAGE" "sha1sum is required."
 fi
+require_netrc
 
-LOC=""
 SHA1=""
+STALE_LOOKUP=false
 FAILURE=""
 REJECTED_STATUS=""
 HTTP_STATUS=""
@@ -450,32 +524,30 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-read_from "$PRIMARY"
-case $? in
-    0) served ;;
-    "$FETCH_ABSENT") ;;
-    "$FETCH_REJECTED")
-        report_rejection
-        exit "$FETCH_REJECTED"
-        ;;
-    *) exit "$FETCH_TRANSFER_FAILED" ;;
-esac
+if [[ "$MODE" == list ]]; then
+    list_folder
+fi
 
-read_from "$SECONDARY"
+read_artifact
 case $? in
-    0) served ;;
+    0)
+        if [[ "$MODE" == exists ]]; then
+            printf '%s %s\n' "$(file_url)" "$SHA1"
+        fi
+        log "served-by=aws path=$LAYOUT_PATH"
+        exit 0
+        ;;
     "$FETCH_ABSENT")
         if [[ "$MODE" == properties ]]; then
-            log "neither $PRIMARY nor $SECONDARY has properties for $LAYOUT_PATH."
+            log "$LOC_HOST has no properties for $LAYOUT_PATH."
         else
-            log "neither $PRIMARY nor $SECONDARY has $LAYOUT_PATH."
+            log "$LOC_HOST does not have $LAYOUT_PATH."
         fi
         exit "$FETCH_ABSENT"
         ;;
     "$FETCH_REJECTED")
-        # A rejection by the secondary is reported like any other failure there.
         report_rejection
-        exit "$FETCH_TRANSFER_FAILED"
+        exit "$FETCH_REJECTED"
         ;;
     *) exit "$FETCH_TRANSFER_FAILED" ;;
 esac

@@ -12,12 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Runtime profiling controller for ``PyExecutor``.
+"""Runtime profiling for the PyTorch executors.
 
-The ``PyExecutorProfileManager`` owns the entire profile-state machine
-that backs the ``trtllm-serve`` ``/start_profile`` / ``/stop_profile``
-HTTP endpoints (and the equivalent programmatic
-``LLM.start_profile`` / ``LLM.stop_profile`` calls):
+The ``ProfileController`` owns the profile-state machine that backs the
+``trtllm-serve`` ``/start_profile`` / ``/stop_profile`` HTTP endpoints
+(and the equivalent programmatic ``LLM.start_profile`` /
+``LLM.stop_profile`` calls) as well as the ``TLLM_PROFILE_START_STOP`` /
+``TLLM_TORCH_PROFILE_TRACE`` environment variables:
 
 * ``start_profile`` / ``stop_profile`` — caller-thread entry points
   that schedule a profile window via the executor's request queue.
@@ -26,36 +27,45 @@ HTTP endpoints (and the equivalent programmatic
 * ``apply_start_config`` / ``apply_stop_config`` — replay the
   broadcasted config on every rank so all ranks fire the same start
   and stop iterations.
-* ``profile_step`` — context manager driving the per-iteration
-  ``torch.profiler`` / ``cudaProfilerStart`` / ``Stop`` calls. Runs
-  on the executor thread because torch.profiler / Kineto require
-  the start and stop calls to happen on the same thread.
+* ``iterations`` — context manager inside which the executor loop
+  calls ``end_iteration`` / ``begin_iteration`` once per iteration to
+  drive the ``torch.profiler`` / ``cudaProfilerStart`` / ``Stop``
+  calls. Runs on the executor thread because torch.profiler / Kineto
+  require the start and stop calls to happen on the same thread.
 * ``cleanup`` — best-effort tear-down on executor shutdown.
 
-The profile state itself (``profile_start_iters``, ``profile_stop_iters``,
-``_runtime_profile_*`` fields, ``_profile_state_lock``,
-``_profile_enabled``) lives on the ``PyExecutor`` instance so callers
-and unit tests can introspect it directly. The manager holds a weak
-reference back to the executor and operates on those fields. This
-keeps ``py_executor.py`` mostly orchestration / thin forwarding while
-isolating the lifecycle logic in this module for review.
+``PyExecutorProfileManager`` adds ``PyExecutor``'s per-iteration
+timing and iteration log around the controller's windows.
 """
 
 import functools
+import hashlib
+import itertools
 import os
+import stat
+import tempfile
+import threading
 import time
 import uuid
 import weakref
-from contextlib import contextmanager
-from typing import Dict, List, Optional
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from typing import TYPE_CHECKING, Callable, Dict, Iterator, List, Mapping, Optional, Union
 
 import torch
 
+from tensorrt_llm._utils import current_cuda_stream, wait_event
 from tensorrt_llm.logger import logger
-from tensorrt_llm.tools.layer_wise_benchmarks import get_calibrator
+from tensorrt_llm.metrics.logging import LoggerExposure, format_kv_pool_fields
+from tensorrt_llm.metrics.perf import PerfMetricsRecord
+from tensorrt_llm.tools.layer_wise_benchmarks.calibrator import Calibrator, get_calibrator
 from tensorrt_llm.tools.profiler.host_profile_tools.host_profiler import get_global_profiler
 
+from .host_stall import arm_executor_thread
+from .perf_metrics_manager import GpuTimestamp, timing_event
 from .runtime_hooks import runtime_hooks_of
+
+if TYPE_CHECKING:
+    from .py_executor import PyExecutor
 
 # Environment-variable names used by both the env-var-driven legacy
 # path and the runtime HTTP-endpoint path. They are duplicated as
@@ -64,10 +74,59 @@ from .runtime_hooks import runtime_hooks_of
 PROFILE_START_STOP_ENV_VAR_NAME = "TLLM_PROFILE_START_STOP"
 PROFILE_TRACE_ENV_VAR_NAME = "TLLM_TORCH_PROFILE_TRACE"
 PROFILE_LOG_RANKS_ENV_VAR_NAME = "TLLM_PROFILE_LOG_RANKS"
+KV_POOL_LOG_ENV_VAR_NAME = "TLLM_KV_POOL_LOG"
+
+
+def load_kv_pool_log_enabled(env_var: str = KV_POOL_LOG_ENV_VAR_NAME) -> bool:
+    """Parse the per-pool KV cache log switch, ignoring case and surrounding spaces.
+
+    ``1``, ``true``, ``on`` and ``yes`` enable it; unset, empty, ``0``, ``false``, ``off`` and
+    ``no`` do not. Any other value leaves it disabled with a warning.
+    """
+    raw = os.environ.get(env_var, "").strip().lower()
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    if raw not in ("", "0", "false", "off", "no"):
+        logger.warning(
+            f"Ignoring unrecognized {env_var}={raw!r}; per-pool KV cache logging stays "
+            "disabled. Use 1/true/on/yes to enable it."
+        )
+    return False
+
 
 # The iteration log refreshes kv_cache_util (a full KV cache stats build) once
 # per this many iterations and reuses the last value in between.
 ITER_LOG_KV_UTIL_REFRESH_ITERS = 16
+
+
+def _profile_trace_path(path: str, start_iter: int, stop_iter: int, multiple_ranges: bool) -> str:
+    """Add iteration boundaries within the filesystem's basename byte limit."""
+    if not multiple_ranges:
+        return path
+    base, extension = os.path.splitext(path)
+    directory, stem = os.path.split(base)
+    suffix = f"-iterations-{start_iter}-{stop_iter}"
+    try:
+        name_max = os.pathconf(directory or ".", "PC_NAME_MAX")
+    except (AttributeError, OSError, ValueError):
+        name_max = 255
+    if name_max <= 0:
+        name_max = 255
+    # Kineto writes an adjacent ".tmp" file; gzip export uses a separate temporary file.
+    if extension != ".gz":
+        name_max -= len(b".tmp")
+    if len(os.fsencode(stem + suffix + extension)) > name_max:
+        # Hash the complete rank-specific stem before shortening its visible prefix.
+        digest = hashlib.sha256(os.fsencode(stem)).hexdigest()[:16]
+        suffix = f"-{digest}{suffix}"
+        stem_budget = name_max - len(os.fsencode(suffix + extension))
+        if stem_budget < 0:
+            raise ValueError("Trace filename extension and iteration boundaries exceed NAME_MAX")
+        prefix = stem[:stem_budget]
+        while len(os.fsencode(prefix)) > stem_budget:
+            prefix = prefix[:-1]
+        base = base[: -len(stem)] + prefix
+    return f"{base}{suffix}{extension}"
 
 
 @functools.cache
@@ -104,72 +163,237 @@ def load_iteration_indexes(env_var: str):
     return frozenset(starts), frozenset(stops)
 
 
-class PyExecutorProfileManager:
-    """Owns the runtime-profiling state machine for ``PyExecutor``.
+def _prepare_peer_default_temp_dir(output_dir: str, rank: int) -> str:
+    """Create or verify a peer's copy of rank 0's default temporary output directory.
 
-    Instantiated from ``PyExecutor.__init__`` after the executor has
-    populated ``profile_start_iters`` / ``profile_stop_iters`` /
-    ``_runtime_profile_*`` / ``_profile_state_lock`` /
-    ``_profile_enabled``. The manager keeps a ``weakref`` back to the
-    executor so it can read ``iter_counter``, ``is_warmup``,
-    ``executor_request_queue``, ``dist``, and ``global_rank`` on demand
-    without creating a cycle that defeats garbage collection.
+    Only creates the leaf with ``0o700`` when its parent exists and is sticky or
+    not group/other-writable (and owned by root or this user). Accepts an existing
+    leaf only when ``lstat`` confirms it is a directory owned by this user with no
+    group or other permissions. Otherwise falls back to a local ``mkdtemp``.
+    """
+    uid = os.getuid()
+    parent = os.path.dirname(os.path.normpath(output_dir))
+    safe_parent = False
+    if parent:
+        try:
+            parent_st = os.stat(parent)
+            safe_parent = (
+                stat.S_ISDIR(parent_st.st_mode)
+                and parent_st.st_uid in (0, uid)
+                and (bool(parent_st.st_mode & stat.S_ISVTX) or not (parent_st.st_mode & 0o022))
+            )
+        except OSError:
+            safe_parent = False
 
-    All methods follow the same threading invariants as the inline
-    code they replace; see the per-method docstrings for details.
+    if safe_parent:
+        try:
+            os.mkdir(output_dir, 0o700)
+            return output_dir
+        except FileExistsError:
+            try:
+                leaf_st = os.lstat(output_dir)
+                if (
+                    stat.S_ISDIR(leaf_st.st_mode)
+                    and leaf_st.st_uid == uid
+                    and (leaf_st.st_mode & 0o077) == 0
+                ):
+                    return output_dir
+            except OSError:
+                pass
+        except OSError:
+            pass
+
+    fallback = tempfile.mkdtemp(prefix="trtllm-profile-")
+    logger.warning(
+        f"Rank {rank} could not safely use rank-0 temporary profile directory "
+        f"{output_dir!r}; writing trace to local directory {fallback!r} instead."
+    )
+    return fallback
+
+
+_COMPLETION_TOKENS = itertools.count(1)
+
+
+class _ProfileCompletion:
+    """The result shared by callers waiting for the same runtime window."""
+
+    def __init__(self) -> None:
+        self.token = next(_COMPLETION_TOKENS)
+        self.event = threading.Event()
+        self.error: Exception | None = None
+
+
+class ProfileController:
+    """Profile windows scheduled by executor iteration, from the environment or at runtime.
+
+    One controller serves one executor. Callers on any thread schedule a
+    window with ``start_profile`` / ``stop_profile``; rank 0 broadcasts it
+    through the executor's request queue, and every rank applies it with
+    ``apply_start_config`` / ``apply_stop_config`` when the broadcast item
+    arrives, so all ranks open and close the window on the same iteration.
+    The executor thread drives the windows inside ``iterations()``.
+
+    Args:
+        rank: This rank; rank 0 broadcasts, and trace files are named after it.
+        current_iteration: The executor's iteration counter, which advances
+            once per loop iteration.
+        is_warmup: Whether the executor is warming up; no window opens or
+            closes during warmup.
+        broadcast_start: Enqueue a profile-start item carrying a config.
+        broadcast_stop: Enqueue a profile-stop item.
+        sync_ranks_stop: Gather each rank's flush error after a coordinated stop.
+        barrier: Fallback synchronization callback when no error gathering is available.
     """
 
-    def __init__(self, executor: "PyExecutor") -> None:  # noqa: F821
-        self._executor_ref = weakref.ref(executor)
+    # Minimum hang-detector budget (seconds) while waiting for peers at the
+    # cross-rank stop collective after local trace export finishes.
+    _STOP_SYNC_HANG_TIMEOUT_S = 1800.0
 
-    # ---- helpers ---------------------------------------------------
+    def __init__(
+        self,
+        *,
+        rank: int,
+        current_iteration: Callable[[], int],
+        is_warmup: Callable[[], bool],
+        broadcast_start: Callable[[dict], None],
+        broadcast_stop: Callable[[], None],
+        pause_hang_detector: Callable[[], AbstractContextManager] = nullcontext,
+        extend_hang_detector: Optional[Callable[[float], AbstractContextManager]] = None,
+        barrier: Optional[Callable[[], None]] = None,
+        sync_ranks_stop: Optional[Callable[[str | None], list[str | None]]] = None,
+    ) -> None:
+        self.rank = rank
+        self._current_iteration = current_iteration
+        self._is_warmup = is_warmup
+        self._broadcast_start = broadcast_start
+        self._broadcast_stop = broadcast_stop
+        self._pause_hang_detector = pause_hang_detector
+        self._extend_hang_detector = extend_hang_detector or (lambda _seconds: nullcontext())
+        self._barrier = barrier
+        self._sync_ranks_stop = sync_ranks_stop
+        self._control_lock = threading.Lock()
+
+        # Runtime-configurable profiling state. Populated by start_profile()
+        # when triggered via HTTP endpoints (e.g. trtllm-serve /start_profile)
+        # or API calls. These settings belong to the scheduled runtime start.
+        self._runtime_profile_trace_path: Optional[str] = None
+        self._runtime_profile_output_error: str | None = None
+        self._runtime_profile_activities: Optional[List[str]] = None
+        self._runtime_with_stack = False
+        self._runtime_record_shapes = True
+        self._runtime_profile_memory = False
+        # ``_profile_state_lock`` guards every read and write of
+        # ``_profile_enabled`` AND of the pending markers /
+        # runtime window fields above. Both the
+        # re-entrancy guard in ``start_profile()`` and the
+        # cancel-vs-schedule decision in ``apply_stop_config()`` depend
+        # on that combined state, and they race against the executor
+        # thread flipping the same fields inside ``iterations()``.
+        self._profile_state_lock = threading.Lock()
+        self._profile_enabled: bool = False
+        self._runtime_completion: _ProfileCompletion | None = None
+        self._env_completion: _ProfileCompletion | None = None
+        self._last_export_failure: tuple[int, str] | None = None
+        self._runtime_window_epoch: int = 0
+
+        self.reset_iterations()
+
+        # Window state owned by the executor thread inside ``iterations()``.
+        self._window_open = False
+        self._active_cuda_profiler_started = False
+        self._active_cuda_start_error: RuntimeError | None = None
+        self._step = -1
+        self._calibrator: Calibrator  # Assigned on entry to iterations().
+        self._torch_profiler = None
+        self._active_torch_trace_path: Optional[str] = None
+        self._active_enable_torch_trace = False
+        self._env_torch_trace_path: Optional[str] = None
+        self._env_enable_torch_trace = False
+        self._active_profile_start_iter = 0
+        self._active_env_trace = False
+        self._env_multiple_ranges = False
 
     @property
-    def _executor(self) -> "PyExecutor":  # noqa: F821
-        ex = self._executor_ref()
-        if ex is None:
-            raise RuntimeError(
-                "PyExecutorProfileManager: owning PyExecutor has been "
-                "garbage collected; profile control calls are no longer "
-                "valid."
+    def enabled(self) -> bool:
+        """Whether a profile window is open; read without the lock, so it may lag one iteration."""
+        return self._profile_enabled
+
+    def has_active_or_scheduled_window(self) -> bool:
+        """Return whether a current or pending profile window prevents resident capture."""
+        with self._profile_state_lock:
+            iteration = self._current_iteration()
+            return (
+                self._profile_enabled
+                or self._runtime_profile_pending_start_iter is not None
+                or any(index >= iteration for index in self.profile_start_iters)
             )
-        return ex
+
+    def reset_iterations(self) -> None:
+        """Schedule only the environment's windows, dropping runtime-scheduled iterations."""
+        with self._profile_state_lock:
+            self._env_start_iters, self._env_stop_iters = load_iteration_indexes(
+                PROFILE_START_STOP_ENV_VAR_NAME
+            )
+            self.profile_start_iters = set(self._env_start_iters)
+            self.profile_stop_iters = set(self._env_stop_iters)
+            self._warmup_start_iter: int | None = None
+            self._runtime_profile_pending_start_iter: int | None = None
+            self._pending_start_claim: object | None = None
+            self._runtime_profile_pending_stop_iter: int | None = None
+            self._last_runtime_request: str | int | None = None
+            self._last_export_failure = None
+            self._finish_runtime_window_locked(self._runtime_completion)
+            self._finish_env_window_locked(self._env_completion)
 
     @staticmethod
     def _activities_from_names(
         names: Optional[List[str]],
     ) -> List["torch.profiler.ProfilerActivity"]:
-        if not names:
-            return [
-                torch.profiler.ProfilerActivity.CPU,
-                torch.profiler.ProfilerActivity.CUDA,
-                torch.profiler.ProfilerActivity.XPU,
-            ]
         mapping = {
             "CPU": torch.profiler.ProfilerActivity.CPU,
             "GPU": torch.profiler.ProfilerActivity.CUDA,
             "CUDA": torch.profiler.ProfilerActivity.CUDA,
-            "XPU": torch.profiler.ProfilerActivity.XPU,
         }
         resolved: List[torch.profiler.ProfilerActivity] = []
-        for name in names:
+        memory_requested = False
+        for name in names or ["CPU", "GPU"]:
+            if not isinstance(name, str):
+                raise ValueError(f"Unknown profiling activity: {name!r}")
             key = name.upper()
+            if key == "MEM":
+                memory_requested = True
+                continue
             if key == "CUDA_PROFILER":
                 # CUDA_PROFILER controls cudaProfilerStart/Stop only;
                 # it is not a torch.profiler activity.
                 continue
-            if key in mapping and mapping[key] not in resolved:
+            if key == "XPU":
+                if not (hasattr(torch, "xpu") and torch.xpu.is_available()):
+                    raise ValueError("XPU profiling is not available on this host.")
+                mapping[key] = torch.profiler.ProfilerActivity.XPU
+            if key not in mapping:
+                raise ValueError(f"Unknown profiling activity: {name!r}")
+            if mapping[key] not in resolved:
                 resolved.append(mapping[key])
+        if memory_requested and not resolved:
+            return [mapping["CPU"], mapping["GPU"]]
+        if resolved == [mapping["CUDA"]] and not torch.cuda.is_available():
+            raise ValueError("CUDA profiling is not available on this host.")
         return resolved
 
     # ---- HTTP-callable entry points --------------------------------
 
     def start_profile(
         self,
-        output_dir: Optional[str] = None,
+        output_dir: Optional[Union[str, os.PathLike]] = None,
         num_steps: Optional[int] = None,
         start_step: int = 0,
         activities: Optional[List[str]] = None,
+        *,
+        with_stack: bool = False,
+        record_shapes: bool = True,
+        profile_memory: bool = False,
+        profile_prefix: Optional[str] = None,
     ) -> None:
         """Schedule a runtime profile window on every rank.
 
@@ -177,93 +401,83 @@ class PyExecutorProfileManager:
         ``TLLM_TORCH_PROFILE_TRACE`` path but is callable at runtime
         (e.g. from the ``trtllm-serve /start_profile`` HTTP handler).
 
+        MEM enables memory profiling and defaults to CPU and CUDA when
+        no torch activity is selected. Mixed XPU/non-XPU rank groups are
+        unsupported. When ``output_dir`` is omitted, rank 0 creates a
+        temporary directory and peers use it when safe and accessible,
+        falling back to a local temporary directory otherwise.
+
         Runs on the caller thread (FastAPI worker thread / user
         thread). Atomically claims
         ``_runtime_profile_pending_start_iter`` under
         ``_profile_state_lock`` so a concurrent second call is
-        rejected immediately, then broadcasts the config on rank 0 via
+        rejected, then broadcasts the config on rank 0 via
         the executor's request queue so every rank sees the same start.
         """
-        executor = self._executor
-        # Reject overlapping profile windows. Check locally on the
-        # caller thread so the HTTP handler gets a clean error instead
-        # of the executor thread crashing on ``assert not enabled``
-        # inside ``profile_step``.
-        #
-        # The check and the claim of the pending marker must happen in
-        # one critical section. Two ``POST /start_profile`` requests
-        # are dispatched through ``asyncio.to_thread`` onto different
-        # worker threads, and the in-process / Ray paths call
-        # ``PyExecutor.start_profile`` directly without the
-        # single-owner-thread serialization that
-        # ``GenerationExecutorProxy`` applies. A non-atomic
-        # check-then-set would let both callers pass the guard and
-        # broadcast a profile start, and the second
-        # ``apply_start_config`` would overwrite the trace path and
-        # activities of the first window.
-        with executor._profile_state_lock:
-            already_active = executor._profile_enabled
-            pending_start = executor._runtime_profile_pending_start_iter
-            claimed = not already_active and pending_start is None
-            if claimed:
-                # Claim the window before releasing the lock. The
-                # sentinel (0) means "pending but not yet scheduled";
-                # the real ``profile_start_iters`` / trace_path state
-                # is only populated once the broadcast reaches
-                # ``_handle_special_queue_items``. Every failure path
-                # below rolls the claim back under the same lock.
-                executor._runtime_profile_pending_start_iter = 0
+        if self.rank != 0:
+            return
 
-        if not claimed:
-            # Use ``RequestError`` (a ``RuntimeError`` subclass) so the
-            # ``GenerationExecutor`` error monitor treats this as a
-            # per-call rejection rather than a fatal engine error.
-            from tensorrt_llm.executor.utils import RequestError
+        from tensorrt_llm.executor.request import PROFILE_ALREADY_IN_PROGRESS
+        from tensorrt_llm.executor.utils import RequestError
 
-            raise RequestError(
-                "Profiling is already in progress (or a pending start has "
-                "been scheduled); call stop_profile first before starting "
-                "a new window. (state: _profile_enabled="
-                f"{already_active}, _runtime_profile_pending_start_iter="
-                f"{pending_start}, "
-                f"profile_start_iters="
-                f"{sorted(executor.profile_start_iters)[:5]}, "
-                f"profile_stop_iters="
-                f"{sorted(executor.profile_stop_iters)[:5]})"
-            )
+        with self._control_lock:
+            claim_token = object()
+            with self._profile_state_lock:
+                if self._profile_enabled or self._runtime_profile_pending_start_iter is not None:
+                    raise RequestError(
+                        f"{PROFILE_ALREADY_IN_PROGRESS} (or a pending start has been scheduled); "
+                        "call stop_profile first before starting a new window."
+                    )
+                self._runtime_profile_pending_start_iter = -1
+                self._pending_start_claim = claim_token
+                self._runtime_completion = _ProfileCompletion()
+                prev_export_failure = self._last_export_failure
+                self._last_export_failure = None
 
-        started = False
-        try:
-            self._prepare_and_broadcast_start(output_dir, num_steps, start_step, activities)
-            started = True
-        finally:
-            if not started:
-                # Validation error, ``output_dir`` creation failure or
-                # a failed broadcast: release the claim so a
-                # subsequent ``start_profile()`` is not rejected as
-                # "already pending", and so non-zero ranks (which
-                # never received the broadcast) do not drift out of
-                # sync with rank 0.
-                self._release_pending_start()
+            started = False
+            try:
+                self._prepare_and_broadcast_start(
+                    output_dir,
+                    num_steps,
+                    start_step,
+                    activities,
+                    with_stack=with_stack,
+                    record_shapes=record_shapes,
+                    profile_memory=profile_memory,
+                    profile_prefix=profile_prefix,
+                )
+                with self._profile_state_lock:
+                    self._runtime_window_epoch += 1
+                started = True
+            finally:
+                if not started:
+                    self._release_pending_start(claim_token, prev_export_failure)
 
-    def _release_pending_start(self) -> None:
-        """Roll back the pending-start claim taken by ``start_profile``.
-
-        Mutates the shared markers under ``_profile_state_lock`` so the
-        rollback is atomic with respect to a concurrent
-        ``start_profile()`` / ``stop_profile()`` on another thread.
-        """
-        executor = self._executor
-        with executor._profile_state_lock:
-            executor._runtime_profile_pending_start_iter = None
-            executor._runtime_profile_activities = None
+    def _release_pending_start(
+        self,
+        claim_token: object,
+        prev_export_failure: tuple[int, str] | None = None,
+    ) -> None:
+        """Roll back the caller's claim if the executor has yet to consume it."""
+        with self._profile_state_lock:
+            if self._pending_start_claim is claim_token:
+                self._runtime_profile_pending_start_iter = None
+                self._pending_start_claim = None
+                self._runtime_completion = None
+                if self._last_export_failure is None:
+                    self._last_export_failure = prev_export_failure
 
     def _prepare_and_broadcast_start(
         self,
-        output_dir: Optional[str],
+        output_dir: Optional[Union[str, os.PathLike]],
         num_steps: Optional[int],
         start_step: int,
         activities: Optional[List[str]],
+        *,
+        with_stack: bool,
+        record_shapes: bool,
+        profile_memory: bool,
+        profile_prefix: Optional[str],
     ) -> None:
         """Validate and broadcast a profile window already claimed.
 
@@ -272,57 +486,76 @@ class PyExecutorProfileManager:
         claim back through a single ``finally``. Must only be called
         once ``_runtime_profile_pending_start_iter`` has been claimed.
         """
-        executor = self._executor
 
-        # Reject ``num_steps <= 0``. The HTTP layer already rejects
-        # this via the ``StartProfileRequest`` Pydantic schema, but
-        # programmatic callers (``LLM.start_profile``, env-var-driven
-        # paths, unit tests) bypass that schema. With
-        # ``num_steps == 0``, ``stop_iter`` would equal ``start_iter``
-        # in ``apply_start_config`` below, ``profile_step`` would
-        # discard the stop marker as stale, and the profile window
-        # would run forever until an explicit ``stop_profile()``.
-        if num_steps is not None and num_steps <= 0:
-            raise ValueError(
-                f"start_profile: num_steps must be >= 1 if provided "
-                f"(got num_steps={num_steps!r}). Pass num_steps=None to "
-                "run until an explicit stop_profile() call."
-            )
+        from tensorrt_llm.executor.request import profile_trace_filename, validate_profile_prefix
+        from tensorrt_llm.executor.utils import RequestError
 
+        for option, value in (
+            ("with_stack", with_stack),
+            ("record_shapes", record_shapes),
+            ("profile_memory", profile_memory),
+        ):
+            if not isinstance(value, bool):
+                raise ValueError(f"start_profile: {option} must be a bool.")
+        if isinstance(start_step, bool) or not isinstance(start_step, int) or start_step < 0:
+            raise ValueError("start_profile: start_step must be an integer >= 0.")
+        if num_steps is not None and (
+            isinstance(num_steps, bool) or not isinstance(num_steps, int) or num_steps < 1
+        ):
+            raise ValueError("start_profile: num_steps must be >= 1 and an integer if provided.")
+        if output_dir is not None:
+            try:
+                resolved_dir = os.fspath(output_dir)
+            except TypeError as exc:
+                raise ValueError(
+                    "start_profile: output_dir must be a non-empty string or path."
+                ) from exc
+            if not isinstance(resolved_dir, str) or not resolved_dir:
+                raise ValueError("start_profile: output_dir must be a non-empty string or path.")
+            output_dir = resolved_dir
         if activities is None:
             activities = ["CPU", "GPU"]
+        elif not isinstance(activities, (list, tuple)) or not activities:
+            raise ValueError("start_profile: activities must be a non-empty list or tuple.")
+        activities = list(activities)
+        torch_activities = self._activities_from_names(activities)
+        if profile_memory and not torch_activities:
+            raise ValueError("start_profile: profile_memory requires a torch activity or MEM.")
+        validate_profile_prefix(profile_prefix)
 
         if output_dir is None:
-            # ``/tmp`` is the documented developer default for the
-            # profile trace directory (matches the server docs); the
-            # user-facing override is the
-            # ``TLLM_TORCH_PROFILER_DIR`` env var or the
-            # ``output_dir`` request body field.
-            output_dir = os.environ.get(
-                "TLLM_TORCH_PROFILER_DIR",
-                "/tmp",  # nosec B108
-            )
+            output_dir = os.environ.get("TLLM_TORCH_PROFILER_DIR")
 
-        # Fail fast if the directory cannot be created. Returning
-        # success here would schedule a profile window that later
-        # blows up in ``export_chrome_trace()`` on the executor
-        # thread, after the HTTP caller has already been told the
-        # request was accepted. ``RequestError`` (a ``RuntimeError``
-        # subclass) routes through the same per-call rejection
-        # plumbing as the "already in progress" guard above, so the
-        # HTTP handler can map it to a 5xx with a meaningful body.
+        temporary_output = output_dir is None
         try:
-            os.makedirs(output_dir, exist_ok=True)
+            if output_dir is None:
+                output_dir = tempfile.mkdtemp(prefix="trtllm-profile-")
+            else:
+                os.makedirs(output_dir, exist_ok=True)
         except OSError as e:
-            from tensorrt_llm.executor.utils import RequestError
+            target = output_dir if output_dir is not None else "the system temporary directory"
+            raise RequestError(f"Failed to create profile output directory at {target}: {e}") from e
 
-            raise RequestError(f"Failed to create profile output_dir {output_dir}: {e}") from e
-
-        # Include a unique profile id (monotonic timestamp + short
-        # uuid fragment) so successive start/stop cycles under the
-        # same output_dir don't silently overwrite each other's
-        # traces.
+        # A shared ID groups the rank traces and keeps successive windows distinct.
         profile_id = f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+
+        # Verify trace filename fits the target filesystem's NAME_MAX (plus Kineto's ".tmp").
+        try:
+            name_max = os.pathconf(output_dir, "PC_NAME_MAX")
+        except (AttributeError, OSError, ValueError):
+            name_max = 255
+        if name_max > 0:
+            sample_name = profile_trace_filename(profile_id, 2147483647, profile_prefix)
+            if len(os.fsencode(sample_name)) + len(b".tmp") > name_max:
+                if temporary_output:
+                    try:
+                        os.rmdir(output_dir)
+                    except OSError:
+                        pass
+                raise ValueError(
+                    f"profile_prefix makes the trace filename exceed the filesystem limit "
+                    f"({name_max} bytes) for {output_dir!r}."
+                )
 
         # Build the per-request config that every rank consumes. We
         # do NOT pre-compute start_iter here: each rank must derive
@@ -336,17 +569,16 @@ class PyExecutorProfileManager:
         # the same start_iter/stop_iter.
         profile_config = {
             "output_dir": output_dir,
+            "default_temp_dir": temporary_output,
             "profile_id": profile_id,
-            "activities": list(activities),
-            "start_step": int(max(0, start_step)),
+            "activities": activities,
+            "start_step": start_step,
             "num_steps": num_steps,
+            "with_stack": with_stack,
+            "record_shapes": record_shapes,
+            "profile_memory": profile_memory,
+            "profile_prefix": profile_prefix,
         }
-
-        # The pending marker was already claimed by ``start_profile``;
-        # publish the requested activities under the same lock so a
-        # concurrent reader never observes a half-written window.
-        with executor._profile_state_lock:
-            executor._runtime_profile_activities = list(activities)
 
         # Broadcast to every rank via the request queue so non-zero
         # ranks update their own ``profile_start_iters`` in
@@ -357,112 +589,113 @@ class PyExecutorProfileManager:
         # ``_handle_special_queue_items`` — no forward pass runs for
         # this iteration, so the chrome trace captures only real
         # user workload).
-        rank = getattr(getattr(executor, "dist", None), "rank", 0)
-        eq = getattr(executor, "executor_request_queue", None)
-        if rank == 0 and eq is not None:
-            try:
-                eq.enqueue_profile_start_request(profile_config)
-            except (RuntimeError, OSError, ValueError, AttributeError) as e:
-                # ``start_profile``'s ``finally`` rolls the pending
-                # markers back, so a subsequent ``start_profile()`` is
-                # not rejected as "already pending" and non-zero ranks
-                # (which never received the broadcast) don't drift out
-                # of sync with rank 0. Surface the failure to the HTTP
-                # layer rather than silently logging and continuing.
-                raise RuntimeError(
-                    f"start_profile: failed to enqueue profile-start broadcast item: {e}"
-                ) from e
+        broadcasted = False
+        try:
+            self._broadcast_start(profile_config)
+            broadcasted = True
+        except (RuntimeError, OSError, ValueError, AttributeError) as e:
+            raise RuntimeError(
+                f"start_profile: failed to enqueue profile-start broadcast item: {e}"
+            ) from e
+        finally:
+            if not broadcasted and temporary_output:
+                try:
+                    os.rmdir(output_dir)
+                except OSError as e:
+                    logger.debug(f"Could not remove unused profile directory {output_dir}: {e}")
 
     def stop_profile(self) -> None:
-        """Schedule the in-progress runtime profile to stop.
+        """Cancel a pending window or wait for an active window to flush.
 
-        The actual ``torch.profiler.stop()`` +
-        ``export_chrome_trace()`` call happens inside
-        ``profile_step`` on the executor thread, so torch.profiler /
-        Kineto's "stop must run on the same thread that called
-        start" invariant is respected.
-
-        Two extra cases are handled so no profile window is leaked:
-
-        * If ``start_profile()`` was called but the engine has not
-          yet reached the scheduled ``start_iter`` (e.g. the caller
-          stopped before sending any requests), cancel the pending
-          start so profiling does not begin later.
-        * Otherwise schedule a stop iteration. When called via an
-          HTTP handler the server layer is responsible for tickling
-          the executor loop so the stop iteration actually runs even
-          when the engine would otherwise be idle (see
-          ``OpenAIServer.stop_profile``).
+        For runtime windows, waits for every rank to finish flushing and
+        propagates any export error. For environment-var driven windows
+        (``TLLM_PROFILE_START_STOP``), broadcasts the stop to all ranks and
+        waits for rank 0's local env window to finish (other ranks stop at the
+        same iteration without a cross-rank collective).
         """
-        executor = self._executor
-        # Apply locally so diagnostic state (profile_stop_iters,
-        # pending_stop_iter) is visible on the caller thread
-        # immediately. ``apply_stop_config`` decides atomically
-        # whether it cancelled a start that had not fired yet or
-        # scheduled a stop for an active window.
-        cancelled_pending_start = self.apply_stop_config()
+        if self.rank != 0:
+            return
 
-        # Broadcast to every rank so non-zero ranks add the same
-        # stop_iter to their own profile_stop_iters (or, in the
-        # cancel case, clear their own pending starts — otherwise a
-        # ``start_profile``-then-``stop_profile`` cycle on an idle
-        # multi-rank deployment would leave stale pending starts on
-        # the subordinates). Also wakes the idle executor loop on
-        # rank 0; the broadcast then propagates the wake to all ranks
-        # inside ``_fetch_and_enqueue_requests``.
-        rank = getattr(getattr(executor, "dist", None), "rank", 0)
-        eq = getattr(executor, "executor_request_queue", None)
-        if rank == 0 and eq is not None:
+        from tensorrt_llm.executor.request import (
+            PROFILE_EXPORT_FAILED,
+            PROFILE_STOP_TIMEOUT,
+            PROFILE_STOP_TIMEOUT_S,
+        )
+        from tensorrt_llm.executor.utils import RequestError
+
+        # Queue ordering is shared with start_profile. The executor can finish
+        # the stop while another caller acquires the control lock.
+        with self._control_lock:
+            with self._profile_state_lock:
+                runtime_completion = self._runtime_completion
+                env_completion = self._env_completion
+                retained_failure: tuple[int, str] | None = None
+                retained_epoch = self._runtime_window_epoch
+                if runtime_completion is None and self._last_export_failure is not None:
+                    retained_failure = self._last_export_failure
+                    self._last_export_failure = None
             try:
-                eq.enqueue_profile_stop_request()
+                self._broadcast_stop()
             except (RuntimeError, OSError, ValueError, AttributeError) as e:
-                # Subordinate ranks won't see the stop. Bail out
-                # with a real error rather than silently waiting on
-                # a stop that will never fire.
+                if retained_failure is not None:
+                    with self._profile_state_lock:
+                        if (
+                            self._last_export_failure is None
+                            and self._runtime_window_epoch == retained_epoch
+                        ):
+                            self._last_export_failure = retained_failure
                 raise RuntimeError(
                     f"stop_profile: failed to enqueue profile-stop broadcast item: {e}"
                 ) from e
 
-        if cancelled_pending_start:
-            # Nothing was ever started on this rank, so there is no
-            # trace to flush and nothing to wait for.
+        completions = [c for c in (runtime_completion, env_completion) if c is not None]
+        if not completions:
+            if retained_failure is not None:
+                raise RequestError(f"{PROFILE_EXPORT_FAILED}: {retained_failure[1]}")
             return
+        deadline = time.monotonic() + PROFILE_STOP_TIMEOUT_S
+        for index, completion in enumerate(completions):
+            remaining = PROFILE_STOP_TIMEOUT_S if index == 0 else deadline - time.monotonic()
+            if remaining <= 0 or not completion.event.wait(timeout=remaining):
+                if retained_failure is not None:
+                    with self._profile_state_lock:
+                        if (
+                            self._last_export_failure is None
+                            and self._runtime_window_epoch == retained_epoch
+                        ):
+                            self._last_export_failure = retained_failure
+                raise RequestError(PROFILE_STOP_TIMEOUT)
 
-        # Wait (with timeout) for the stop to actually fire so that
-        # by the time stop_profile() returns the chrome trace has
-        # been exported to disk. Without this wait, callers that hit
-        # the HTTP /stop_profile endpoint and then immediately try
-        # to read the trace file would see an empty directory.
-        deadline = time.monotonic() + 30.0
-        while time.monotonic() < deadline:
-            with executor._profile_state_lock:
-                if not executor._profile_enabled:
-                    return
-            time.sleep(0.005)
-        logger.warning(
-            "stop_profile: executor loop did not fire the scheduled stop "
-            "within 30s; the trace may not be fully flushed yet."
-        )
+        for completion in completions:
+            error = completion.error
+            if error is not None:
+                with self._profile_state_lock:
+                    if (
+                        self._last_export_failure is not None
+                        and self._last_export_failure[0] == completion.token
+                    ):
+                        self._last_export_failure = None
+                    elif (
+                        retained_failure is not None
+                        and self._last_export_failure is None
+                        and self._runtime_window_epoch == retained_epoch
+                    ):
+                        self._last_export_failure = retained_failure
+                raise RequestError(f"{PROFILE_EXPORT_FAILED}: {error}") from error
+        if retained_failure is not None:
+            raise RequestError(f"{PROFILE_EXPORT_FAILED}: {retained_failure[1]}")
 
     # ---- broadcast handlers (called on every rank) -----------------
 
     def apply_start_config(self, config: Dict) -> None:
         """Apply a broadcasted profile-start config to this rank.
 
-        Called from two places: directly on the caller thread from
-        ``start_profile()`` (so
-        ``_runtime_profile_pending_start_iter`` becomes visible for
-        re-entrancy checks) AND from ``_handle_special_queue_items``
-        when the broadcasted ``PROFILE_START_REQUEST_ID`` item
-        arrives. The operation is idempotent: the second call on
-        rank 0 sees the same state and is a no-op.
+        Each rank schedules the request against its local iteration counter.
+        Repeated delivery of the same request keeps its original schedule.
         """
-        executor = self._executor
-        activities = config.get("activities") or ["CPU", "GPU"]
-        # ``/tmp`` matches the documented developer default; see
-        # ``start_profile`` for the rationale.
-        output_dir = config.get("output_dir") or "/tmp"  # nosec B108
-        profile_id = config.get("profile_id") or f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+        from tensorrt_llm.executor.request import profile_trace_filename
+
+        activities = list(config.get("activities") or ["CPU", "GPU"])
         # Prefer the legacy absolute ``start_iter`` form (older unit
         # tests and env-var driven paths set this directly). For the
         # broadcast path the caller sends ``start_step`` instead so
@@ -474,113 +707,141 @@ class PyExecutorProfileManager:
             start_iter = int(config["start_iter"])
         else:
             start_step = int(config.get("start_step", 0))
-            current_iter = int(getattr(executor, "iter_counter", 0))
+            current_iter = self._current_iteration()
             start_iter = current_iter + 1 + start_step
         num_steps = config.get("num_steps")
         stop_iter = config.get("stop_iter")
-        if stop_iter is None and num_steps is not None:
+        if stop_iter is not None:
+            stop_iter = int(stop_iter)
+        elif num_steps is not None:
             stop_iter = start_iter + int(num_steps)
-
-        # Rank-specific trace path so every rank writes its own file
-        # when running with TP/PP > 1.
-        trace_filename = f"trtllm-trace-{profile_id}-rank-{executor.global_rank}.json"
-        trace_path = os.path.join(output_dir, trace_filename)
 
         # Publish the whole window under ``_profile_state_lock`` so a
         # concurrent ``start_profile()`` / ``stop_profile()`` on a
         # caller thread never observes a half-applied window (this
         # method runs on the executor thread for the broadcast path).
-        with executor._profile_state_lock:
-            # First apply on this rank? If the start_iter is already in
-            # profile_start_iters it means either rank 0's local apply
-            # ran (before the broadcast echo-back) or a prior broadcast
-            # already applied — in both cases the pending marker
-            # belongs to the original apply, and re-setting it here
-            # would overwrite a subsequent clear by ``profile_step()``
-            # and leak stale state.
-            is_first_apply = start_iter not in executor.profile_start_iters
-
-            executor._runtime_profile_trace_path = trace_path
-            executor._runtime_profile_activities = list(activities)
-            executor._runtime_profile_cuda_only = (
-                len(activities) == 1 and activities[0].upper() == "CUDA_PROFILER"
+        with self._profile_state_lock:
+            # A runtime request can share an environment start. Broadcasts
+            # carry a stable ID; legacy configs only identify the iteration.
+            profile_id = config.get("profile_id")
+            request_key = profile_id or start_iter
+            if request_key == self._last_runtime_request:
+                return
+            output_dir = config.get("output_dir")
+            default_temp_dir = bool(config.get("default_temp_dir", False))
+            profile_id = profile_id or f"{int(time.time())}-{uuid.uuid4().hex[:8]}"
+            trace_name = profile_trace_filename(profile_id, self.rank, config.get("profile_prefix"))
+            trace_path = None
+            output_error: str | None = None
+            try:
+                if output_dir is None:
+                    output_dir = tempfile.mkdtemp(prefix="trtllm-profile-")
+                    os.makedirs(output_dir, exist_ok=True)
+                elif default_temp_dir and self.rank != 0:
+                    output_dir = _prepare_peer_default_temp_dir(output_dir, self.rank)
+                else:
+                    os.makedirs(output_dir, exist_ok=True)
+                trace_path = os.path.join(output_dir, trace_name)
+            except OSError as error:
+                # Keep the window scheduled so this rank can report the failure
+                # in the same collective that gathers trace export failures.
+                output_error = str(error)
+            self._last_runtime_request = request_key
+            self._runtime_profile_trace_path = trace_path
+            self._runtime_profile_output_error = output_error
+            self._last_export_failure = None
+            self._runtime_window_epoch += 1
+            self._runtime_profile_activities = activities
+            self._runtime_with_stack = config.get("with_stack", False)
+            self._runtime_record_shapes = config.get("record_shapes", True)
+            self._runtime_profile_memory = config.get("profile_memory", False) or any(
+                name.upper() == "MEM" for name in activities
             )
-
-            executor.profile_start_iters.add(start_iter)
-            if is_first_apply:
-                executor._runtime_profile_pending_start_iter = start_iter
-                if stop_iter is not None:
-                    executor.profile_stop_iters.add(int(stop_iter))
-                    executor._runtime_profile_pending_stop_iter = int(stop_iter)
-                # ``num_steps is None`` branch: leave pending_stop_iter
-                # alone — caller set it to None in start_profile.
-            elif stop_iter is not None:
-                # Broadcast echoes back to rank 0 after its local apply,
-                # or after the start has already fired. Only ensure the
-                # stop iter is in the set on this rank (idempotent);
-                # don't reset pending markers.
-                executor.profile_stop_iters.add(int(stop_iter))
+            self.profile_start_iters.add(start_iter)
+            self._runtime_profile_pending_start_iter = start_iter
+            self._pending_start_claim = None
+            if self._runtime_completion is None:
+                self._runtime_completion = _ProfileCompletion()
+            # A runtime stop still coordinates all ranks when it shares an environment boundary.
+            self._runtime_profile_pending_stop_iter = stop_iter
+            if stop_iter is not None:
+                self.profile_stop_iters.add(stop_iter)
+                self._runtime_profile_pending_stop_iter = stop_iter
 
         logger.info(
-            f"_apply_profile_start_config[rank={executor.global_rank}]: "
+            f"_apply_profile_start_config[rank={self.rank}]: "
             f"start_iter={start_iter}, stop_iter={stop_iter}, "
-            f"activities={activities}, trace_path={trace_path}, "
-            f"is_first_apply={is_first_apply}"
+            f"activities={activities}, trace_path={trace_path}"
         )
 
+    def _discard_pending_window_locked(self, pending_start: int) -> None:
+        """Drop a runtime window while preserving boundaries shared with the environment."""
+        if pending_start not in self._env_start_iters:
+            self.profile_start_iters.discard(pending_start)
+        self._runtime_profile_pending_start_iter = None
+        self._clear_runtime_stop_locked()
+        self._finish_runtime_window_locked(self._runtime_completion)
+
+    def _clear_runtime_stop_locked(self) -> None:
+        pending_stop = self._runtime_profile_pending_stop_iter
+        if pending_stop is not None and pending_stop not in self._env_stop_iters:
+            self.profile_stop_iters.discard(pending_stop)
+        self._runtime_profile_pending_stop_iter = None
+
+    def _finish_runtime_window_locked(
+        self, completion: _ProfileCompletion | None, failure: Exception | None = None
+    ) -> None:
+        self._runtime_profile_output_error = None
+        if failure is not None:
+            token = completion.token if completion is not None else 0
+            self._last_export_failure = (token, str(failure))
+        if completion is not None:
+            completion.error = failure
+            if self._runtime_completion is completion:
+                self._runtime_completion = None
+            completion.event.set()
+
+    def _finish_env_window_locked(
+        self, completion: _ProfileCompletion | None, failure: Exception | None = None
+    ) -> None:
+        if completion is not None:
+            completion.error = failure
+            if self._env_completion is completion:
+                self._env_completion = None
+            completion.event.set()
+
     def apply_stop_config(self) -> bool:
-        """Apply a broadcasted profile-stop to this rank.
+        """Apply a broadcasted stop and return whether it cancelled a pending start."""
+        stop_iter = self._current_iteration() + 1
 
-        Handles both the cancel-pending-start case and the
-        schedule-a-stop case so the broadcast from rank 0 replays
-        correctly on every rank. The whole decision runs under
-        ``_profile_state_lock`` so a concurrent ``start_profile()`` on
-        another thread cannot claim a pending start between the check
-        and the marker updates.
-
-        Returns:
-            ``True`` when a pending start was cancelled before it
-            fired (nothing was profiled, so there is no trace to
-            flush), ``False`` when a stop iteration was scheduled for
-            an active window.
-        """
-        executor = self._executor
-        # Fire condition inside profile_step(): stop iter matches
-        # ``self.iter_counter`` at the top of the NEXT executor loop
-        # iteration. ``iter_counter`` is incremented at the END of
-        # the current body, so setting ``stop_iter = iter_counter +
-        # 1`` fires the stop on the very next profile_step call
-        # whether this function runs mid-body (pre-increment) or
-        # between iterations (post-increment). One cancel-wake (or
-        # the profile-stop broadcast item acting as a wake) is
-        # enough to flush.
-        current_iter = getattr(executor, "iter_counter", 0)
-        stop_iter = current_iter + 1
-
-        with executor._profile_state_lock:
-            currently_enabled = executor._profile_enabled
-            pending_start = executor._runtime_profile_pending_start_iter
-            cancelled_pending_start = not currently_enabled and pending_start is not None
+        with self._profile_state_lock:
+            currently_enabled = self._profile_enabled
+            runtime_open = currently_enabled and not self._active_env_trace
+            pending_start = self._runtime_profile_pending_start_iter
+            # Decide pending-start cancellation from shared runtime state so all
+            # ranks agree even if an env-var window is open on a subset of ranks.
+            cancelled_pending_start = (
+                not runtime_open and pending_start is not None and pending_start != -1
+            )
             if cancelled_pending_start:
-                pending_stop = executor._runtime_profile_pending_stop_iter
-                executor.profile_start_iters.discard(pending_start)
-                if pending_stop is not None:
-                    executor.profile_stop_iters.discard(pending_stop)
-                executor._runtime_profile_pending_start_iter = None
-                executor._runtime_profile_pending_stop_iter = None
-            else:
-                executor.profile_stop_iters.add(stop_iter)
-                executor._runtime_profile_pending_stop_iter = stop_iter
+                self._discard_pending_window_locked(pending_start)
+            if runtime_open:
+                self._clear_runtime_stop_locked()
+                self._runtime_profile_pending_stop_iter = stop_iter
+                self.profile_stop_iters.add(stop_iter)
+            elif currently_enabled:
+                # Env window open on this rank: schedule local stop, no collective.
+                self.profile_stop_iters.add(stop_iter)
 
         if cancelled_pending_start:
             logger.info(
-                f"_apply_profile_stop_config[rank={executor.global_rank}]: "
+                f"_apply_profile_stop_config[rank={self.rank}]: "
                 f"cancelled pending start at iteration {pending_start} "
                 "before it fired"
             )
-        else:
+        if currently_enabled:
             logger.info(
-                f"_apply_profile_stop_config[rank={executor.global_rank}]: "
+                f"_apply_profile_stop_config[rank={self.rank}]: "
                 f"scheduled stop at iteration {stop_iter}"
             )
         return cancelled_pending_start
@@ -588,51 +849,17 @@ class PyExecutorProfileManager:
     # ---- per-iteration driver (executor thread) --------------------
 
     @contextmanager
-    def profile_step(self):
-        """Context manager driving per-iteration profile bookkeeping.
+    def iterations(self) -> Iterator[None]:
+        """Drive profile windows from the executor thread.
 
-        Replaces the inline ``_profiler()`` context manager that used
-        to live on ``PyExecutor``. Yields a callable
-        (``profile_step``) the executor loop invokes once per
-        iteration.
-
-        Runs on the executor thread; ``torch.profiler.start`` /
-        ``stop`` MUST happen on the same thread, so all of the
-        per-iteration ``torch.profiler`` activations live here
-        rather than on the HTTP-caller path.
+        Inside the context the executor loop calls ``end_iteration`` and
+        then ``begin_iteration`` at the top of every iteration.
+        ``torch.profiler.start`` / ``stop`` MUST happen on the same
+        thread, so all of the per-iteration ``torch.profiler``
+        activations live here rather than on the HTTP-caller path. A
+        window still open when the context exits is stopped and its
+        trace exported.
         """
-        executor = self._executor
-        it = -1
-        enabled = False
-        start_time = None
-
-        # These events are used to record the time of the previous
-        # batch. We need two sets of start-end events so that the
-        # ping-pong pattern works with the overlap scheduler.
-        start_event_1 = None
-        end_event_1 = torch.cuda.Event(enable_timing=True)
-        start_event_2 = None
-        end_event_2 = torch.cuda.Event(enable_timing=True)
-        prev_device_step_time = None
-        # With RuntimeHooks.iteration_timing_one_event, boundary_events[k % 3] marks the boundary before
-        # iteration k, recorded on timing_stream, and replaces the start/end ping-pong above.
-        one_timing_event = runtime_hooks_of(
-            getattr(executor.model_engine, "model", None)
-        ).iteration_timing_one_event
-        boundary_events = (
-            [torch.cuda.Event(enable_timing=True) for _ in range(3)] if one_timing_event else None
-        )
-        boundary_count = 0
-        timing_stream = torch.cuda.Stream() if one_timing_event else None
-        if one_timing_event:
-            logger.info("[M3 host] iteration timing: one side-stream event per iteration boundary")
-        # Cumulative fetch counter as of the previous iter log line; the
-        # per-iteration ``num_fetched`` on the log line is the delta.
-        prev_fetch_requests_cur_rank = 0
-        # Last kv_cache_util printed and the iteration it was computed at.
-        kv_util_str = "N/A"
-        kv_util_iter = None
-
         env_torch_trace_path = os.environ.get(PROFILE_TRACE_ENV_VAR_NAME, None)
         if env_torch_trace_path is not None:
             # Append the rank so each rank writes to its own file.
@@ -641,9 +868,11 @@ class PyExecutorProfileManager:
             # path concurrently, producing interleaved output that
             # fails to parse in Chrome tracing / Perfetto.
             trace_base, trace_ext = os.path.splitext(env_torch_trace_path)
-            env_torch_trace_path = f"{trace_base}-rank-{executor.global_rank}{trace_ext}"
+            env_torch_trace_path = f"{trace_base}-rank-{self.rank}{trace_ext}"
         profile_start_stop = os.environ.get(PROFILE_START_STOP_ENV_VAR_NAME, None)
-        env_enable_torch_trace = bool(env_torch_trace_path and profile_start_stop)
+        self._env_multiple_ranges = len(self._env_start_iters) > 1
+        self._env_torch_trace_path = env_torch_trace_path
+        self._env_enable_torch_trace = bool(env_torch_trace_path and profile_start_stop)
         if env_torch_trace_path and profile_start_stop is None:
             logger.warning(
                 f"{PROFILE_START_STOP_ENV_VAR_NAME} environment variable "
@@ -655,15 +884,530 @@ class PyExecutorProfileManager:
         # ``torch_profiler`` is created lazily on the first start
         # iteration so it can pick up runtime-configured trace paths
         # / activity lists set via ``start_profile()``. The following
-        # variables track the active configuration for the current
+        # fields track the active configuration for the current
         # profiling window.
-        torch_profiler = None
-        active_torch_trace_path: Optional[str] = None
-        active_enable_torch_trace: bool = False
+        self._torch_profiler = None
+        self._active_torch_trace_path = None
+        self._active_enable_torch_trace = False
+        self._window_open = False
+        self._step = -1
+        self._calibrator = get_calibrator()
         # Make sure ``_profile_enabled`` starts cleared for a fresh
         # executor run (in case the instance is re-entered).
-        with executor._profile_state_lock:
-            executor._profile_enabled = False
+        with self._profile_state_lock:
+            self._profile_enabled = False
+
+        exiting_on_exception = False
+        try:
+            yield
+        except BaseException:
+            exiting_on_exception = True
+            raise
+        finally:
+            try:
+                if self._window_open:
+                    # Stop on early exit / exception
+                    with self._profile_state_lock:
+                        is_env = self._active_env_trace
+                        completion = self._env_completion if is_env else self._runtime_completion
+                    failure = None
+                    try:
+                        self._stop_window(
+                            sync_ranks=False,
+                            abort_calibrator=exiting_on_exception,
+                        )
+                    except Exception as error:
+                        failure = error
+                        raise
+                    finally:
+                        if (
+                            not is_env
+                            and failure is None
+                            and (self._sync_ranks_stop is not None or self._barrier is not None)
+                        ):
+                            failure = RuntimeError(
+                                "executor exited before cross-rank trace flush completed"
+                            )
+                        with self._profile_state_lock:
+                            self._profile_enabled = False
+                            if is_env:
+                                self._finish_env_window_locked(completion, failure)
+                            else:
+                                self._clear_runtime_stop_locked()
+                                self._finish_runtime_window_locked(completion, failure)
+            finally:
+                # Always settle any remaining pending start/completion on executor loop exit
+                # (even when closing an active env window above re-raised) so post-shutdown
+                # stop_profile() returns promptly instead of timing out.
+                with self._profile_state_lock:
+                    pending_start = self._runtime_profile_pending_start_iter
+                    if pending_start is not None and pending_start != -1:
+                        self._discard_pending_window_locked(pending_start)
+                    else:
+                        self._runtime_profile_pending_start_iter = None
+                        self._pending_start_claim = None
+                        self._clear_runtime_stop_locked()
+                        self._finish_runtime_window_locked(self._runtime_completion)
+                    self._finish_env_window_locked(self._env_completion)
+
+    def end_iteration(self) -> None:
+        """Close the open window if the current iteration is its stop iteration."""
+        self._calibrator.post_step(self._step)
+        iteration = self._current_iteration()
+        # A warmup iteration can be revisited. Once it has passed, its runtime
+        # stop must not close another window, even if that stop is due now.
+        missed_start = self._warmup_start_iter
+        if missed_start is not None and missed_start < iteration:
+            with self._profile_state_lock:
+                if self._runtime_profile_pending_start_iter == missed_start:
+                    self._discard_pending_window_locked(missed_start)
+            self._warmup_start_iter = None
+        if iteration in self.profile_stop_iters and not self._is_warmup():
+            if not self._window_open:
+                # Happens when stop_profile() was called before
+                # the scheduled start_iter was reached (e.g.
+                # the user calls /start_profile then
+                # /stop_profile quickly while the engine is
+                # still warming up).  Silently drop the stale
+                # stop marker so we do not crash the event
+                # loop.
+                logger.warning(
+                    f"profile stop scheduled at iter "
+                    f"{iteration} but no active "
+                    "profiling window - skipping"
+                )
+                self.profile_stop_iters.discard(iteration)
+            else:
+                with self._profile_state_lock:
+                    if (
+                        not self._active_env_trace
+                        and iteration != self._runtime_profile_pending_stop_iter
+                    ):
+                        return
+                    is_env = self._active_env_trace
+                    completion = self._env_completion if is_env else self._runtime_completion
+                failure = None
+                try:
+                    self._stop_window(sync_ranks=not is_env)
+                except Exception as error:
+                    failure = error
+                    # A runtime control failure is reported to the caller; env
+                    # failures still settle rank 0's env completion before re-raising.
+                    if is_env:
+                        raise
+                    logger.error(f"Profiling stop failed on rank {self.rank}: {error}")
+                finally:
+                    with self._profile_state_lock:
+                        self._profile_enabled = False
+                        if is_env:
+                            self._finish_env_window_locked(completion, failure)
+                        else:
+                            self._clear_runtime_stop_locked()
+                            self._finish_runtime_window_locked(completion, failure)
+            self._active_enable_torch_trace = False
+
+    def _should_open_window(self, iteration: int) -> bool:
+        """Remember scheduled starts skipped during warmup until the counter advances."""
+        if self._is_warmup():
+            self._warmup_start_iter = iteration
+            return False
+        return True
+
+    def begin_iteration(self) -> None:
+        """Open a window if the current iteration is a start iteration, then start the step."""
+        self._step += 1
+        iteration = self._current_iteration()
+        if iteration in self.profile_start_iters and self._should_open_window(iteration):
+            with self._profile_state_lock:
+                runtime_start = self._runtime_profile_pending_start_iter == iteration
+            skip_start = False
+            if self._window_open:
+                if self._active_env_trace and runtime_start:
+                    # Runtime window takes precedence over an active env window on all ranks.
+                    with self._profile_state_lock:
+                        env_completion = self._env_completion
+                    env_failure = None
+                    try:
+                        self._stop_window(sync_ranks=False, abort_calibrator=True)
+                    except Exception as error:
+                        env_failure = error
+                        logger.error(
+                            f"Closing env profile before runtime window on rank {self.rank} "
+                            f"failed: {error}"
+                        )
+                    finally:
+                        with self._profile_state_lock:
+                            self._profile_enabled = False
+                            self._finish_env_window_locked(env_completion, env_failure)
+                elif not self._active_env_trace and not runtime_start:
+                    logger.info(
+                        f"Skipping environment profile start at iteration {iteration} "
+                        "because a runtime profile window is already active."
+                    )
+                    skip_start = True
+
+            if not skip_start:
+                assert not self._window_open, "Inconsistent CUDA profiling state"
+                self._active_profile_start_iter = iteration
+                with self._profile_state_lock:
+                    self._active_env_trace = not runtime_start
+                    runtime_trace_path = self._runtime_profile_trace_path
+                    runtime_activities = self._runtime_profile_activities
+                    runtime_with_stack = self._runtime_with_stack
+                    runtime_record_shapes = self._runtime_record_shapes
+                    runtime_profile_memory = self._runtime_profile_memory
+                if not self._active_env_trace:
+                    self._active_torch_trace_path = runtime_trace_path
+                    try:
+                        torch_activities = self._activities_from_names(runtime_activities)
+                    except ValueError as err:
+                        with self._profile_state_lock:
+                            if self._runtime_profile_output_error is None:
+                                self._runtime_profile_output_error = str(err)
+                        torch_activities = []
+                    self._active_enable_torch_trace = bool(torch_activities)
+                else:
+                    self._active_torch_trace_path = self._env_torch_trace_path
+                    self._active_enable_torch_trace = self._env_enable_torch_trace
+                    torch_activities = [
+                        torch.profiler.ProfilerActivity.CPU,
+                        torch.profiler.ProfilerActivity.CUDA,
+                        torch.profiler.ProfilerActivity.XPU,
+                    ]
+
+                env_completion: _ProfileCompletion | None = None
+                if self._active_env_trace:
+                    # Publish env completion before starting the profiler so a concurrent
+                    # stop_profile() cannot observe None and return before the flush runs.
+                    with self._profile_state_lock:
+                        env_completion = _ProfileCompletion()
+                        self._env_completion = env_completion
+                cuda_profiler_started = False
+                torch_profiler_started = False
+                try:
+                    cuda_err = torch.cuda.cudart().cudaProfilerStart()
+                    err_code = (
+                        cuda_err if isinstance(cuda_err, int) else getattr(cuda_err, "value", None)
+                    )
+                    if isinstance(err_code, int) and err_code != 0:
+                        message = f"cudaProfilerStart() returned status {cuda_err!r}"
+                        if not self._active_env_trace and not self._active_enable_torch_trace:
+                            self._active_cuda_start_error = RuntimeError(message)
+                        else:
+                            logger.warning(
+                                f"{message} on rank {self.rank}; "
+                                "continuing without marking CUDA profiler active."
+                            )
+                    else:
+                        cuda_profiler_started = True
+                    if self._active_enable_torch_trace:
+                        if self._active_env_trace:
+                            self._torch_profiler = torch.profiler.profile(
+                                activities=torch_activities, record_shapes=True, with_modules=True
+                            )
+                        else:
+                            self._torch_profiler = torch.profiler.profile(
+                                activities=torch_activities,
+                                record_shapes=runtime_record_shapes,
+                                with_stack=runtime_with_stack,
+                                profile_memory=runtime_profile_memory,
+                                with_modules=True,
+                            )
+                        self._torch_profiler.start()
+                        torch_profiler_started = True
+                    # Start calibrator last so profiler startup failures never leave
+                    # calibrator started or require calling collective calibrator.stop().
+                    self._calibrator.start()
+                except Exception as error:
+                    self._active_cuda_start_error = None
+                    if torch_profiler_started and self._torch_profiler is not None:
+                        try:
+                            self._torch_profiler.stop()
+                        except Exception:
+                            pass
+                    self._torch_profiler = None
+                    if cuda_profiler_started:
+                        try:
+                            torch.cuda.cudart().cudaProfilerStop()
+                        except Exception:
+                            pass
+                    with self._profile_state_lock:
+                        if env_completion is not None:
+                            self._finish_env_window_locked(env_completion, error)
+                        else:
+                            if self._runtime_profile_pending_start_iter == iteration:
+                                if iteration not in self._env_start_iters:
+                                    self.profile_start_iters.discard(iteration)
+                                self._runtime_profile_pending_start_iter = None
+                            self._clear_runtime_stop_locked()
+                            self._finish_runtime_window_locked(self._runtime_completion, error)
+                    raise
+                logger.info(f"Profiling started at iteration {iteration}.")
+                self._window_open = True
+                self._active_cuda_profiler_started = cuda_profiler_started
+                with self._profile_state_lock:
+                    self._profile_enabled = True
+                    # The scheduled start has arrived; clear the
+                    # pending marker so the next ``start_profile()``
+                    # after this window ends is not rejected as
+                    # "already pending". Same critical section as
+                    # ``_profile_enabled`` so the two markers always
+                    # flip together from a caller thread's view.
+                    if self._runtime_profile_pending_start_iter == iteration:
+                        self._runtime_profile_pending_start_iter = None
+
+        # Notify host line profiler of iteration for
+        # iteration-aware profiling.
+        host_profiler = get_global_profiler()
+        if host_profiler is not None:
+            host_profiler.notify_iteration(iteration)
+
+        self._calibrator.pre_step(self._step)
+
+    def _stop_window(self, *, sync_ranks: bool = False, abort_calibrator: bool = False) -> None:
+        with self._profile_state_lock:
+            output_error = None if self._active_env_trace else self._runtime_profile_output_error
+        failure: Exception | None = (
+            OSError(output_error) if output_error is not None else self._active_cuda_start_error
+        )
+        try:
+            # Pause the hang detector only around local trace stop/export; the
+            # cross-rank collective below runs under an explicit extended budget.
+            with self._pause_hang_detector():
+                try:
+                    if self._active_enable_torch_trace and self._torch_profiler is not None:
+                        self._torch_profiler.stop()
+                    trace_path = self._active_torch_trace_path
+                    if (
+                        failure is None
+                        and self._torch_profiler is not None
+                        and trace_path is not None
+                    ):
+                        trace_path = _profile_trace_path(
+                            trace_path,
+                            self._active_profile_start_iter,
+                            self._current_iteration(),
+                            self._active_env_trace and self._env_multiple_ranges,
+                        )
+                        self._torch_profiler.export_chrome_trace(trace_path)
+                        logger.info(
+                            f"Profiling stopped at iteration "
+                            f"{self._current_iteration()}, "
+                            f"trace saved to {trace_path}"
+                        )
+                except Exception as error:
+                    # A profiler failure must still allow this rank to enter the collective.
+                    if failure is None:
+                        failure = error
+                    else:
+                        logger.debug(f"profile cleanup after {failure!r}: {error!r}")
+                finally:
+                    stops = []
+                    if self._active_cuda_profiler_started:
+
+                        def _stop_cuda_profiler() -> None:
+                            cuda_err = torch.cuda.cudart().cudaProfilerStop()
+                            err_code = (
+                                cuda_err
+                                if isinstance(cuda_err, int)
+                                else getattr(cuda_err, "value", None)
+                            )
+                            if isinstance(err_code, int) and err_code != 0:
+                                raise RuntimeError(
+                                    f"cudaProfilerStop() returned status {cuda_err!r}"
+                                )
+
+                        stops.append(_stop_cuda_profiler)
+                    stops.append(
+                        self._calibrator.abort if abort_calibrator else self._calibrator.stop
+                    )
+                    for stop in stops:
+                        try:
+                            stop()
+                        except Exception as error:
+                            if failure is None:
+                                failure = error
+                            else:
+                                logger.debug(f"profile cleanup after {failure!r}: {error!r}")
+            if sync_ranks:
+                with self._extend_hang_detector(self._STOP_SYNC_HANG_TIMEOUT_S):
+                    if self._sync_ranks_stop is not None:
+                        local_error = str(failure) if failure is not None else None
+                        errors = self._sync_ranks_stop(local_error)
+                        if failure is None:
+                            for rank, error in enumerate(errors):
+                                if error is not None:
+                                    failure = RuntimeError(f"rank {rank}: {error}")
+                                    break
+                    elif self._barrier is not None:
+                        self._barrier()
+        finally:
+            # Prevent context exit from retrying an already stopped observer.
+            self._window_open = False
+            self._active_cuda_profiler_started = False
+            self._active_cuda_start_error = None
+            self._torch_profiler = None
+            self._active_torch_trace_path = None
+            self._active_enable_torch_trace = False
+        if failure is not None:
+            raise failure
+
+    # ---- shutdown --------------------------------------------------
+
+    def cleanup(self) -> None:
+        """Best-effort shutdown of any active or pending profile window.
+
+        Called during executor shutdown when an HTTP caller forgot to
+        issue a matching ``stop_profile()``. Idempotent and never
+        raises -- shutdown must continue even if the underlying
+        ``torch.profiler`` / ``cudaProfilerStop`` fails.
+        """
+        try:
+            with self._profile_state_lock:
+                still_active = self._profile_enabled
+                self._profile_enabled = False
+                pending_start = self._runtime_profile_pending_start_iter
+                if pending_start is not None and pending_start != -1:
+                    self._discard_pending_window_locked(pending_start)
+                else:
+                    self._runtime_profile_pending_start_iter = None
+                    self._pending_start_claim = None
+                    self._clear_runtime_stop_locked()
+                    self._finish_runtime_window_locked(self._runtime_completion)
+                self._finish_env_window_locked(self._env_completion)
+        except Exception:  # pragma: no cover - defensive
+            still_active = False
+        if not still_active:
+            return
+        try:
+            torch.cuda.cudart().cudaProfilerStop()
+        except Exception as e:  # pragma: no cover - defensive
+            logger.debug(f"profile cleanup: cudaProfilerStop failed: {e!r}")
+
+
+class PyExecutorProfileManager:
+    """PyExecutor's per-iteration timing and iteration log, around its profile windows.
+
+    The executor loop calls the step that ``profile_step`` yields once per
+    iteration. The step closes and opens profile windows through the
+    executor's ``ProfileController``, and in between records the
+    iteration's host and device time for iteration stats and the
+    ``print_iter_log`` line. The manager keeps a ``weakref`` back to the
+    executor so it can read its counters on demand without creating a
+    cycle that defeats garbage collection.
+    """
+
+    def __init__(self, executor: "PyExecutor") -> None:  # noqa: F821
+        self._executor_ref = weakref.ref(executor)
+        self.metrics = executor._perf_metrics
+        self.metrics_logger = LoggerExposure(logger.info)
+        self._metrics_log_rank_enabled = False
+        self._kv_pool_log_enabled = load_kv_pool_log_enabled()
+        # (rank snapshot, per-pool utilization read together with that snapshot's KV stats)
+        self._kv_pool_sample = None
+        self._kv_pool_gib_logged = False
+        if self._kv_pool_log_enabled:
+            self.metrics.rank_listener = self._sample_kv_pools
+
+    @property
+    def _executor(self) -> "PyExecutor":  # noqa: F821
+        ex = self._executor_ref()
+        if ex is None:
+            raise RuntimeError(
+                "PyExecutorProfileManager: owning PyExecutor has been "
+                "garbage collected; profile control calls are no longer "
+                "valid."
+            )
+        return ex
+
+    def expose_metrics(self, record: PerfMetricsRecord) -> None:
+        """Select executor-loop logging after collection and rank filtering."""
+        if self._executor.print_log and self._metrics_log_rank_enabled:
+            kv_pool_text = (
+                self._kv_pool_log_text(record) if self._kv_pool_log_enabled else ""
+            ) + self._executor.batch_wait_iter_log
+            self.metrics_logger.emit(record, kv_pool_text=kv_pool_text)
+
+    def _sample_kv_pools(self, snapshot: Mapping) -> None:
+        """Read per-pool KV cache utilization right after ``snapshot`` read the KV cache stats.
+
+        The collector makes a rank snapshot whenever ``kv_cache_util`` is read: every
+        ``ITER_LOG_KV_UTIL_REFRESH_ITERS`` loops in logger-only mode, or each measured
+        iteration with iteration stats. Reading the pools at that point, rather than when the
+        line is printed, keeps both fields at the same moment even if pages are released in
+        between. Warmup (a temporary KV cache manager), the V1 manager and ranks that do not
+        print read nothing.
+        """
+        self._kv_pool_sample = None
+        executor = self._executor
+        manager = executor.kv_cache_manager
+        if (
+            "kvCacheStats" not in snapshot
+            or manager is None
+            or not executor._is_kv_manager_v2
+            or executor.is_warmup
+            or not executor.print_log
+            or not self._metrics_log_rank_enabled
+        ):
+            return
+        self._kv_pool_sample = (snapshot, manager.get_kv_cache_pool_utilization())
+
+    def _kv_pool_log_text(self, record: PerfMetricsRecord) -> str:
+        """Return the per-pool fields sampled with this line's KV snapshot, once per snapshot."""
+        sample = self._kv_pool_sample
+        if sample is None or sample[0] is not record.per_rank:
+            return ""
+        self._kv_pool_sample = None
+        gpu_pool_gib = None
+        if not self._kv_pool_gib_logged:
+            self._kv_pool_gib_logged = True
+            manager = self._executor.kv_cache_manager
+            gpu_pool_gib = [size / 2**30 for size in manager.get_gpu_pool_bytes()]
+        return format_kv_pool_fields(sample[1], gpu_pool_gib)
+
+    @contextmanager
+    def profile_step(self):
+        """Context manager driving per-iteration profile bookkeeping.
+
+        Yields a callable (``profile_step``) the executor loop invokes
+        once per iteration, on the executor thread.
+        """
+        executor = self._executor
+        controller = executor._profile_controller
+        it = -1
+        self.metrics_logger.reset()
+        start_time = None
+
+        # These events are used to record the time of the previous
+        # batch. We need two sets of start-end events so that the
+        # ping-pong pattern works with the overlap scheduler.
+        start_event_1 = None
+        end_event_1 = timing_event()
+        # Every event of this loop is of end_event_1's type, even if another executor in the
+        # process arms GPU timestamps meanwhile: elapsed_time needs both ends of one type.
+        if isinstance(end_event_1, GpuTimestamp):
+            make_event = GpuTimestamp
+        else:
+
+            def make_event():
+                return torch.cuda.Event(enable_timing=True)
+
+        start_event_2 = None
+        end_event_2 = make_event()
+        prev_device_step_time = None
+        # With RuntimeHooks.iteration_timing_one_event, boundary_events[k % 3] marks the boundary before
+        # iteration k, recorded on timing_stream, and replaces the start/end ping-pong above.
+        one_timing_event = runtime_hooks_of(
+            getattr(executor.model_engine, "model", None)
+        ).iteration_timing_one_event
+        boundary_events = [make_event() for _ in range(3)] if one_timing_event else None
+        boundary_count = 0
+        # A GpuTimestamp (arm_gpu_timestamps) has its own follower stream: it records at the current stream's position
+        # without the side stream.
+        stamp_boundaries = one_timing_event and isinstance(boundary_events[0], GpuTimestamp)
+        timing_stream = torch.cuda.Stream() if one_timing_event and not stamp_boundaries else None
+        if one_timing_event:
+            logger.info("[M3 host] iteration timing: one side-stream event per iteration boundary")
 
         log_ranks_str = os.environ.get(PROFILE_LOG_RANKS_ENV_VAR_NAME, "0")
         if log_ranks_str.strip().lower() == "all":
@@ -672,66 +1416,26 @@ class PyExecutorProfileManager:
         else:
             log_all_ranks = False
             log_ranks = {int(r) for r in log_ranks_str.split(",")}
+        self._metrics_log_rank_enabled = log_all_ranks or executor.dist.rank in log_ranks
+        if (
+            self._kv_pool_log_enabled
+            and not executor.is_warmup
+            and not (executor._is_kv_manager_v2 and executor.print_log)
+        ):
+            logger.warning(
+                f"{KV_POOL_LOG_ENV_VAR_NAME} has no "
+                "effect: per-pool KV cache logging requires KV Cache Manager V2 and "
+                "print_iter_log=True."
+            )
 
-        calibrator = get_calibrator()
-
-        # Local helper so the inner closure does not need to call
-        # ``self._activities_from_names`` which would force a
-        # method-name lookup per iteration.
-        activities_from_names = self._activities_from_names
+        arm_executor_thread(executor)
 
         def profile_step_fn():
-            nonlocal it, enabled, start_time
+            nonlocal it, start_time
             nonlocal start_event_1, end_event_1, start_event_2, end_event_2
-            nonlocal prev_device_step_time, prev_fetch_requests_cur_rank
+            nonlocal prev_device_step_time
             nonlocal boundary_count
-            nonlocal kv_util_str, kv_util_iter
-            nonlocal torch_profiler, active_torch_trace_path
-            nonlocal active_enable_torch_trace
-            calibrator.post_step(it)
-            if executor.iter_counter in executor.profile_stop_iters and not executor.is_warmup:
-                if not enabled:
-                    # Happens when stop_profile() was called before
-                    # the scheduled start_iter was reached (e.g.
-                    # the user calls /start_profile then
-                    # /stop_profile quickly while the engine is
-                    # still warming up).  Silently drop the stale
-                    # stop marker so we do not crash the event
-                    # loop.
-                    logger.warning(
-                        f"profile stop scheduled at iter "
-                        f"{executor.iter_counter} but no active "
-                        "profiling window - skipping"
-                    )
-                    executor.profile_stop_iters.discard(executor.iter_counter)
-                else:
-                    if active_enable_torch_trace and torch_profiler is not None:
-                        torch_profiler.stop()
-                        torch_profiler.export_chrome_trace(active_torch_trace_path)
-                        logger.info(
-                            f"Profiling stopped at iteration "
-                            f"{executor.iter_counter}, "
-                            f"trace saved to {active_torch_trace_path}"
-                        )
-                    torch.cuda.cudart().cudaProfilerStop()
-                    calibrator.stop()
-                    enabled = False
-                    # Reset lazy state so a subsequent start/stop
-                    # window can pick up a fresh runtime
-                    # configuration.
-                    torch_profiler = None
-                    active_torch_trace_path = None
-                    with executor._profile_state_lock:
-                        executor._profile_enabled = False
-                        # Clear the pending-stop marker so
-                        # ``start_profile()``'s guard no longer sees a
-                        # stale window. Same critical section as
-                        # ``_profile_enabled`` so a caller thread
-                        # cannot observe "not enabled but still
-                        # pending" and reject a legitimate restart.
-                        if executor._runtime_profile_pending_stop_iter == executor.iter_counter:
-                            executor._runtime_profile_pending_stop_iter = None
-                active_enable_torch_trace = False
+            controller.end_iteration()
 
             # Capture per-loop timing whenever stats or the iter log
             # are enabled. The reading of the OTHER parity's event
@@ -743,8 +1447,11 @@ class PyExecutorProfileManager:
             should_capture_timing = executor.print_log or executor.enable_iter_perf_stats
             if should_capture_timing and one_timing_event:
                 # Iteration k - 2 spans the two previous boundaries: the step the ping-pong reports here.
-                timing_stream.wait_stream(torch.cuda.current_stream())
-                boundary_events[boundary_count % 3].record(timing_stream)
+                if stamp_boundaries:
+                    boundary_events[boundary_count % 3].record()
+                else:
+                    timing_stream.wait_stream(torch.cuda.current_stream())
+                    boundary_events[boundary_count % 3].record(timing_stream)
                 if boundary_count >= 2:
                     boundary_events[(boundary_count - 1) % 3].synchronize()
                     prev_device_step_time = boundary_events[(boundary_count - 2) % 3].elapsed_time(
@@ -756,68 +1463,60 @@ class PyExecutorProfileManager:
                 if one_timing_event:
                     pass
                 elif it % 2 == 0:
-                    end_event_1.record()
+                    end_event_1.record(current_cuda_stream())
                     if start_event_2 is not None:
-                        end_event_2.synchronize()
+                        wait_event(end_event_2)
                         prev_device_step_time = start_event_2.elapsed_time(end_event_2)
                 else:
-                    end_event_2.record()
+                    end_event_2.record(current_cuda_stream())
                     if start_event_1 is not None:
-                        end_event_1.synchronize()
+                        wait_event(end_event_1)
                         prev_device_step_time = start_event_1.elapsed_time(end_event_1)
 
                 host_step_time = (end_time - start_time) * 1000  # ms
                 executor._latest_host_step_time_ms = host_step_time
                 executor._latest_prev_device_step_time_ms = prev_device_step_time
 
-                if executor.print_log and (log_all_ranks or executor.dist.rank in log_ranks):
-                    if prev_device_step_time is None:
-                        prev_device_step_time_str = "N/A"  # first iteration
-                    else:
-                        prev_device_step_time_str = f"{prev_device_step_time}ms"
-                    if executor.kv_cache_manager is not None and (
-                        kv_util_iter is None or it - kv_util_iter >= ITER_LOG_KV_UTIL_REFRESH_ITERS
-                    ):
-                        kv_util_iter = it
-                        kv_util_str = "N/A"
-                        kv_stats = executor.kv_cache_manager.get_kv_cache_stats()
-                        if kv_stats.max_num_blocks > 0:
-                            kv_util_str = (
-                                f"{1.0 - kv_stats.free_num_blocks / kv_stats.max_num_blocks:.3f}"
-                            )
-                    import datetime
-
-                    formatted_timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    # Per-rank routing/scheduling observability for
-                    # attention-DP load-imbalance diagnosis. ``num_fetched``
-                    # is the number of new requests the ADP router assigned
-                    # to this rank since the previous log line.
-                    # ``num_dummy`` / ``num_unscheduled`` are sampled at
-                    # schedule time, so here they lag one iteration (like
-                    # ``num_scheduled_requests``).
-                    num_fetched = (
-                        executor.num_fetch_requests_cur_rank - prev_fetch_requests_cur_rank
-                    )
-                    prev_fetch_requests_cur_rank = executor.num_fetch_requests_cur_rank
-                    logger.info(
-                        f"iter = {executor.iter_counter}, "
-                        f"global_rank = {executor.global_rank}, "
-                        f"rank = {executor.dist.rank}, "
-                        f"num_scheduled_requests = {executor.num_scheduled_requests}, "
-                        f"adp_dummy_ctx_tokens = {executor._iter_adp_dummy_ctx_tokens}, "
-                        f"adp_dummy_gen_tokens = {executor._iter_adp_dummy_gen_tokens}, "
-                        f"kv_cache_util = {kv_util_str}, "
-                        f"currank_total_requests = {executor.num_fetch_requests_cur_rank}/"
-                        f"{executor.num_fetch_requests}, "
-                        f"host_step_time = {host_step_time}ms, "
-                        f"prev_device_step_time = {prev_device_step_time_str}, "
-                        f"timestamp = {formatted_timestamp}, "
-                        f"states = {executor.model_engine.iter_states}, "
-                        f"num_active = {len(executor.active_requests)}, "
-                        f"num_fetched = {num_fetched}, "
-                        f"num_dummy = {executor.num_dummy_requests}, "
-                        f"num_unscheduled = {executor.num_unscheduled_requests}"
-                    )
+                # Logger-only mode reads the KV cache on the collector's cadence;
+                # batch collection reuses its own rank snapshots instead.
+                read_kv_cache = None
+                if (
+                    executor.print_log
+                    and not executor.enable_iter_perf_stats
+                    and self._metrics_log_rank_enabled
+                    and executor.kv_cache_manager is not None
+                ):
+                    read_kv_cache = executor.kv_cache_manager.get_kv_cache_stats
+                record = self.metrics.collect_loop(
+                    {
+                        "iter": executor.iter_counter,
+                        "globalRank": executor.global_rank,
+                        "rank": executor.dist.rank,
+                        "numScheduledRequests": executor.num_scheduled_requests,
+                        "adpDummyCtxTokens": executor._iter_adp_dummy_ctx_tokens,
+                        "adpDummyGenTokens": executor._iter_adp_dummy_gen_tokens,
+                        "numFetchedRequestsTotal": (
+                            executor.num_fetch_requests_cur_rank
+                            if executor.enable_attention_dp
+                            else executor.num_fetch_requests
+                        ),
+                        "numFetchedRequestsAllRanks": executor.num_fetch_requests,
+                        "hostStepTimeMS": host_step_time,
+                        "prevDeviceStepTimeMS": prev_device_step_time,
+                        "states": str(executor.model_engine.iter_states),
+                        "numActiveRequests": len(executor.active_requests),
+                        "numDummyRequests": executor.num_dummy_requests,
+                        "numUnscheduledRequests": executor.num_unscheduled_requests,
+                    },
+                    read_kv_cache=read_kv_cache,
+                    kv_refresh_interval=ITER_LOG_KV_UTIL_REFRESH_ITERS,
+                )
+                # Sampled iteration statistics thin the log to the same iterations.
+                if (
+                    not executor.enable_iter_perf_stats
+                    or executor.iter_counter % executor.iter_perf_stats_interval == 0
+                ):
+                    self.expose_metrics(record)
 
             # profile_step runs at the start of each executor loop after
             # logging the preceding loop. Clear the counters before the next
@@ -826,115 +1525,23 @@ class PyExecutorProfileManager:
             executor._iter_adp_dummy_gen_tokens = 0
             it += 1
 
-            if executor.iter_counter in executor.profile_start_iters and not executor.is_warmup:
-                assert not enabled, "Inconsistent CUDA profiling state"
-                # Resolve active trace path + torch.profiler
-                # configuration at start time so runtime overrides
-                # from ``start_profile()`` take precedence over the
-                # environment variables.
-                runtime_trace_path = executor._runtime_profile_trace_path
-                runtime_cuda_only = executor._runtime_profile_cuda_only
-                runtime_activities = executor._runtime_profile_activities
-                if runtime_trace_path is not None:
-                    active_torch_trace_path = runtime_trace_path
-                    # CUDA_PROFILER only: skip torch.profiler so we
-                    # do not pay its overhead and so nsys traces
-                    # stay clean.
-                    active_enable_torch_trace = not runtime_cuda_only
-                    torch_activities = activities_from_names(runtime_activities)
-                    if active_enable_torch_trace and not torch_activities:
-                        # Runtime requested only CUDA_PROFILER even
-                        # though cuda_only was False; treat as
-                        # cuda-only.
-                        active_enable_torch_trace = False
-                else:
-                    active_torch_trace_path = env_torch_trace_path
-                    active_enable_torch_trace = env_enable_torch_trace
-                    torch_activities = [
-                        torch.profiler.ProfilerActivity.CPU,
-                        torch.profiler.ProfilerActivity.CUDA,
-                        torch.profiler.ProfilerActivity.XPU,
-                    ]
-
-                calibrator.start()
-                torch.cuda.cudart().cudaProfilerStart()
-                if active_enable_torch_trace:
-                    if torch_profiler is None:
-                        torch_profiler = torch.profiler.profile(
-                            activities=torch_activities, record_shapes=True, with_modules=True
-                        )
-                    torch_profiler.start()
-                logger.info(f"Profiling started at iteration {executor.iter_counter}.")
-                enabled = True
-                with executor._profile_state_lock:
-                    executor._profile_enabled = True
-                    # The scheduled start has arrived; clear the
-                    # pending marker so the next ``start_profile()``
-                    # after this window ends is not rejected as
-                    # "already pending". Same critical section as
-                    # ``_profile_enabled`` so the two markers always
-                    # flip together from a caller thread's view.
-                    if executor._runtime_profile_pending_start_iter == executor.iter_counter:
-                        executor._runtime_profile_pending_start_iter = None
-
-            # Notify host line profiler of iteration for
-            # iteration-aware profiling.
-            host_profiler = get_global_profiler()
-            if host_profiler is not None:
-                host_profiler.notify_iteration(executor.iter_counter)
-
-            calibrator.pre_step(it)
+            controller.begin_iteration()
             start_time = time.time()
             if should_capture_timing and not one_timing_event:
                 if it % 2 == 0:
                     if start_event_1 is None:
-                        start_event_1 = torch.cuda.Event(enable_timing=True)
-                    start_event_1.record()
+                        start_event_1 = make_event()
+                    start_event_1.record(current_cuda_stream())
                 else:
                     if start_event_2 is None:
-                        start_event_2 = torch.cuda.Event(enable_timing=True)
-                    start_event_2.record()
+                        start_event_2 = make_event()
+                    start_event_2.record(current_cuda_stream())
 
-        try:
+        with controller.iterations():
             yield profile_step_fn
-        finally:
-            if enabled:
-                # Stop on early exit / exception
-                if active_enable_torch_trace and torch_profiler is not None:
-                    torch_profiler.stop()
-                    torch_profiler.export_chrome_trace(active_torch_trace_path)
-                    logger.info(
-                        f"Profiling stopped at iteration "
-                        f"{executor.iter_counter}, "
-                        f"trace saved to {active_torch_trace_path}"
-                    )
-                torch.cuda.cudart().cudaProfilerStop()
-                calibrator.stop()
-                with executor._profile_state_lock:
-                    executor._profile_enabled = False
-
-    # ---- shutdown --------------------------------------------------
 
     def cleanup(self) -> None:
-        """Best-effort shutdown of any active profile window.
-
-        Called during ``PyExecutor.shutdown()`` when an HTTP caller
-        forgot to issue a matching ``stop_profile()``. Idempotent
-        and never raises -- shutdown must continue even if the
-        underlying ``torch.profiler`` / ``cudaProfilerStop`` fails.
-        """
+        """Best-effort shutdown of any active profile window; see ``ProfileController.cleanup``."""
         executor = self._executor_ref()
-        if executor is None:
-            return
-        try:
-            with executor._profile_state_lock:
-                still_active = executor._profile_enabled
-                executor._profile_enabled = False
-        except Exception:  # pragma: no cover - defensive
-            still_active = False
-        if not still_active:
-            return
-        try:
-            torch.cuda.cudart().cudaProfilerStop()
-        except Exception as e:  # pragma: no cover - defensive
-            logger.debug(f"profile cleanup: cudaProfilerStop failed: {e!r}")
+        if executor is not None:
+            executor._profile_controller.cleanup()

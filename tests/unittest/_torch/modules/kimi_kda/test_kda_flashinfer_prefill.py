@@ -305,7 +305,7 @@ def test_module_continuation_decode_and_verify(conv_mode: str) -> None:
 @torch.inference_mode()
 def test_graph_replay_refreshes_packed_lengths(mode: str, conv_mode: str) -> None:
     candidate = make_attention(6, hidden_size=768)
-    candidate._dispatch.prefill_mode = mode
+    setattr(candidate._dispatch, "prefill_mode", mode)
     candidate._fuse_prefill_conv = conv_mode == "fused_all"
     batch = make_batch(6, [17, 65], hidden_size=768, initial="mixed")
     batch.metadata.kda_max_seqlen = sum([17, 65])
@@ -351,7 +351,7 @@ def test_production_forward_updates_live_cache(state_dtype: torch.dtype) -> None
     slots = torch.empty(batch.n + 1, dtype=torch.int32, device="cuda")
     slots[1:].copy_(batch.indices)
     batch.indices = slots[1:]
-    batch.metadata.state_indices = batch.indices
+    batch.metadata.state_indices = batch.metadata.replay_state_indices = batch.indices
     state = batch.state.to(state_dtype)
     initial_state = state.clone()
     ref_state, ref_conv = state.clone(), batch.conv.clone()

@@ -5,9 +5,10 @@
 Covers the per-sublayer convolutions and the pairwise candidate selector
 against nested-loop oracles, the config/weight contract of the released
 drafter (incoai/Qwen3.8-27B-DFlash2), and the no-regression property that a
-checkpoint without the DFlash 2 fields resolves to plain DFlash. The tiny
-end-to-end block-decode parity test needs CUDA + flash_attn and is
-skip-guarded.
+checkpoint without the DFlash 2 fields resolves to plain DFlash. Also covers
+drafters whose hidden_size differs from target_hidden_size (usually narrower),
+with input/output adapters. The tiny end-to-end block-decode tests need CUDA +
+flash_attn and are skip-guarded.
 """
 
 from types import SimpleNamespace
@@ -687,7 +688,7 @@ def test_trtllm_backend_lowers_the_released_drafter_window():
 
 
 @pytest.mark.cpu_only
-def test_trtllm_backend_keeps_causal_and_unwindowed_layers_on_their_kernels():
+def test_trtllm_backend_keeps_causal_and_unwindowed_layers_on_their_kernels() -> None:
     # A causal sliding window is supported by the decode kernel directly.
     assert (
         _mask_wrapper(
@@ -695,13 +696,13 @@ def test_trtllm_backend_keeps_causal_and_unwindowed_layers_on_their_kernels():
         ).validate_block_attention_windows()
         == ["causal decode"] * 2
     )
-    # No window at all runs the non-causal context kernel.
+    # Unwindowed blocks fold query positions into the non-causal decode heads.
     assert (
         _mask_wrapper(
             SimpleNamespace(num_hidden_layers=2, layer_types=["full_attention"] * 2),
             backend="TRTLLM",
         ).validate_block_attention_windows()
-        == ["non-causal context"] * 2
+        == ["non-causal folded decode"] * 2
     )
 
 
@@ -1019,13 +1020,14 @@ def _oracle_block_decode(weights, captured, noise_embedding, dflash2):
         hidden = hidden + delta
 
         normed = _rms(hidden, w[prefix + "post_attention_layernorm.weight"])
+        mlp_coefficients = None
         if dflash2:
             mlp_coefficients = _oracle_conv_coefficients(w, prefix + "mlp_conv", normed)
             normed = _oracle_conv(w, prefix + "mlp_conv", 0, normed, mlp_coefficients)
         gate = normed @ w[prefix + "mlp.gate_proj.weight"].T
         up = normed @ w[prefix + "mlp.up_proj.weight"].T
         delta = (F.silu(gate) * up) @ w[prefix + "mlp.down_proj.weight"].T
-        if dflash2:
+        if mlp_coefficients is not None:
             delta = _oracle_conv(w, prefix + "mlp_conv", 1, delta, mlp_coefficients)
         hidden = hidden + delta
 
@@ -1170,3 +1172,222 @@ def test_dflash2_block_decode_matches_reference_oracle():
         f"negative control failed: the conv-free oracle is too close "
         f"({no_conv_diff} vs {conv_diff}) -- the convolutions may not be applied"
     )
+
+
+# ---------------------------------------------------------------------------
+# Drafter of another width than the target (usually narrower), with input/output adapters
+# ---------------------------------------------------------------------------
+
+TARGET_HIDDEN = 2 * TINY["hidden_size"]
+# A target narrower than the drafter.
+NARROW_TARGET_HIDDEN = TINY["hidden_size"] // 2
+
+
+def _narrow_config(dflash2: bool = False, target_hidden: int = TARGET_HIDDEN):
+    config = _tiny_config(dflash2)
+    config.target_hidden_size = target_hidden
+    return config
+
+
+def _narrow_weights(seed=11, target_hidden: int = TARGET_HIDDEN):
+    generator = torch.Generator().manual_seed(seed)
+
+    def rnd(*shape):
+        return (torch.randn(*shape, generator=generator) * 0.05).to(torch.bfloat16)
+
+    hidden = TINY["hidden_size"]
+    return {
+        **_tiny_weights(False),
+        "fc.weight": rnd(hidden, target_hidden * NUM_CAPTURE),
+        # Stored in FP32 so the BF16 drafter has to convert them.
+        "input_adapter.weight": rnd(hidden, target_hidden).float(),
+        "output_adapter.weight": rnd(target_hidden, hidden).float(),
+    }
+
+
+def _narrow_drafter(dflash2: bool = False, cls=DFlashForCausalLM, target_hidden=TARGET_HIDDEN):
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    config = _narrow_config(dflash2, target_hidden)
+    return cls(ModelConfig(pretrained_config=config, attn_backend="TRTLLM"))
+
+
+class _DFlashSubclass(DFlashForCausalLM):
+    """Stands for the DSpark, LiLiCorr and Laguna drafters, which subclass DFlashForCausalLM."""
+
+
+class _MultimodalTargetConfig:
+    """A multimodal target config, which keeps hidden_size only in its text config."""
+
+    def __init__(self, hidden_size):
+        self.text_config = SimpleNamespace(hidden_size=hidden_size)
+
+    def get_text_config(self):
+        return self.text_config
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("multimodal", [False, True], ids=["text_target", "multimodal_target"])
+@pytest.mark.parametrize(
+    "narrow_config, target_hidden, match",
+    [
+        (True, TARGET_HIDDEN, None),
+        (True, TARGET_HIDDEN + 64, f"target_hidden_size={TARGET_HIDDEN}"),
+        (False, TARGET_HIDDEN, "its config has no target_hidden_size"),
+    ],
+    ids=["matching_target", "declared_for_another_target", "undeclared_narrow"],
+)
+def test_narrow_drafter_for_another_target_width_is_rejected(
+    monkeypatch, multimodal, narrow_config, target_hidden, match
+):
+    from tensorrt_llm._torch.models import modeling_dflash
+
+    # Stands in for the drafter build, which needs a GPU.
+    monkeypatch.setattr(modeling_dflash, "DFlashForCausalLM", lambda *args, **kwargs: "built")
+    target_config = (
+        _MultimodalTargetConfig(target_hidden)
+        if multimodal
+        else SimpleNamespace(hidden_size=target_hidden)
+    )
+    target = SimpleNamespace(
+        pretrained_config=target_config, spec_config=SimpleNamespace(attention_backend="AUTO")
+    )
+    config = _narrow_config() if narrow_config else _tiny_config(False)
+    draft = SimpleNamespace(pretrained_config=config)
+    if match is None:
+        assert modeling_dflash._build_dflash_draft(target, draft, None, None) == "built"
+        return
+    with pytest.raises(ValueError, match=match):
+        modeling_dflash._build_dflash_draft(target, draft, None, None)
+
+
+def _weights_check_wrapper(narrow: bool = True):
+    """A drafter shell whose load_weights runs the width checks without a GPU.
+
+    load_weights rejects bad widths before it builds anything on the GPU.
+    """
+    wrapper = DFlashForCausalLM.__new__(DFlashForCausalLM)
+    torch.nn.Module.__init__(wrapper)
+    wrapper.config = _narrow_config() if narrow else _tiny_config(False)
+    wrapper.target_hidden_size = TARGET_HIDDEN if narrow else TINY["hidden_size"]
+    wrapper.target_layer_ids = RELEASED_DFLASH_CONFIG["target_layer_ids"]
+    wrapper._is_dflash2 = False
+    return wrapper
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "key, transform",
+    [
+        ("input_adapter.weight", None),
+        ("output_adapter.weight", torch.Tensor.t),
+        ("fc.weight", lambda w: w[:, :TARGET_HIDDEN]),
+        ("fc.weight", torch.Tensor.flatten),
+    ],
+    ids=[
+        "missing_input_adapter",
+        "transposed_output_adapter",
+        "fc_for_one_capture_layer",
+        "fc_of_rank_one",
+    ],
+)
+def test_narrow_checkpoint_needs_matching_widths(key, transform):
+    """Without the check, the adapters or fc would be missing or wrongly shaped at draft time."""
+    weights = _narrow_weights()
+    if transform is None:
+        del weights[key]
+    else:
+        weights[key] = transform(weights[key])
+    with pytest.raises(ValueError, match=f"needs {key}"):
+        _weights_check_wrapper().load_weights(weights)
+
+
+@pytest.mark.cpu_only
+def test_adapters_with_a_full_width_config_are_rejected():
+    """The backbone loader would otherwise drop the adapters without a message."""
+    weights = _narrow_weights()
+    weights["fc.weight"] = _tiny_weights(False)["fc.weight"]
+    with pytest.raises(ValueError, match="declares the target's width"):
+        _weights_check_wrapper(narrow=False).load_weights(weights)
+
+
+@pytest.mark.cpu_only
+def test_adapter_bias_is_rejected():
+    """The adapters are bias-free, so the backbone loader would drop a bias without a message."""
+    weights = _narrow_weights()
+    weights["input_adapter.bias"] = torch.zeros(TINY["hidden_size"], dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match=r"bias-free.*input_adapter\.bias"):
+        _weights_check_wrapper().load_weights(weights)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "dflash2, cls",
+    [(True, DFlashForCausalLM), (False, _DFlashSubclass)],
+    ids=["dflash2", "subclass"],
+)
+def test_narrow_config_on_a_drafter_variant_is_rejected(dflash2, cls):
+    """Rejected before the backbone is built, so no GPU is needed."""
+    with pytest.raises(NotImplementedError, match="supported only for generic DFlash"):
+        _narrow_drafter(dflash2, cls)
+
+
+@needs_gpu
+@pytest.mark.parametrize("target_hidden", [TINY["hidden_size"], None], ids=["equal", "null"])
+@pytest.mark.parametrize(
+    "dflash2, cls",
+    [(False, DFlashForCausalLM), (True, DFlashForCausalLM), (False, _DFlashSubclass)],
+    ids=["dflash", "dflash2", "subclass"],
+)
+def test_target_width_of_the_drafter_builds_no_adapters(dflash2, cls, target_hidden):
+    """SpecForge writes target_hidden_size even when it equals hidden_size."""
+    drafter = _narrow_drafter(dflash2, cls, target_hidden=target_hidden)
+    assert drafter.target_hidden_size == TINY["hidden_size"]
+    assert drafter.input_adapter is None
+    assert drafter.output_adapter is None
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("target_hidden", [0, -TINY["hidden_size"]], ids=["zero", "negative"])
+def test_non_positive_target_hidden_size_is_rejected(target_hidden):
+    """Rejected before the backbone is built, so no GPU is needed."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    config = _tiny_config(False)
+    config.target_hidden_size = target_hidden
+    with pytest.raises(ValueError, match="must be positive"):
+        DFlashForCausalLM(ModelConfig(pretrained_config=config, attn_backend="TRTLLM"))
+
+
+@needs_gpu
+@pytest.mark.parametrize(
+    "target_hidden", [TARGET_HIDDEN, NARROW_TARGET_HIDDEN], ids=["narrow_drafter", "wider_drafter"]
+)
+def test_block_decode_adapts_in_and_out_of_the_target_width(target_hidden):
+    """input_adapter runs before the first layer and output_adapter after the final norm."""
+    weights = _narrow_weights(target_hidden=target_hidden)
+    drafter = _narrow_drafter(target_hidden=target_hidden).to("cuda")
+    drafter.load_weights(dict(weights))
+    # The checkpoint stores the adapters in FP32; the drafter runs them in its BF16.
+    assert drafter.input_adapter.weight.dtype == torch.bfloat16
+    assert drafter.output_adapter.weight.dtype == torch.bfloat16
+
+    generator = torch.Generator().manual_seed(42)
+    captured = torch.randn(CTX_LEN, target_hidden * NUM_CAPTURE, generator=generator) * 0.5
+    noise_embedding = torch.randn(BLOCK, target_hidden, generator=generator) * 0.5
+
+    out = _run_block_decode(drafter, captured, noise_embedding)
+
+    # The reference applies the checkpoint's adapter weights, not the drafter's copies.
+    input_weight, output_weight = (
+        weights[f"{name}.weight"].to("cuda", torch.bfloat16)
+        for name in ("input_adapter", "output_adapter")
+    )
+    drafter.input_adapter = drafter.output_adapter = None
+    with torch.no_grad():
+        adapted = F.linear(noise_embedding.to("cuda", torch.bfloat16), input_weight)
+        inner = _run_block_decode(drafter, captured, adapted.float().cpu())
+        expected = F.linear(inner.to("cuda", torch.bfloat16), output_weight).float().cpu()
+
+    assert out.shape == (BLOCK, target_hidden)
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=1e-3)

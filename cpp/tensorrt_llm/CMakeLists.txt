@@ -40,6 +40,8 @@ set(TRTLLM_FMHA_PARAMS_USAGE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionFeature.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionVariant.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/thop/attentionOp.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/thop/phasedFmha.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/nanobind/thop/bindings.cpp")
 set(TRTLLM_FMHA_PARAMS_SCHEMA_ARGS "")
 foreach(_schema ${TRTLLM_FMHA_PARAMS_SCHEMAS})
@@ -195,12 +197,8 @@ add_subdirectory(common)
 add_subdirectory(kernels)
 add_subdirectory(runtime)
 
-set(BATCH_MANAGER_TARGET tensorrt_llm_batch_manager_static)
-set(BATCH_MANAGER_TARGET_ARCH ${TARGET_ARCH})
 add_subdirectory(batch_manager)
 
-set(EXECUTOR_TARGET tensorrt_llm_executor_static)
-set(EXECUTOR_TARGET_ARCH ${TARGET_ARCH})
 set(UCX_WRAPPER_TARGET tensorrt_llm_ucx_wrapper)
 
 if(NIXL_ROOT)
@@ -214,17 +212,12 @@ endif()
 
 add_subdirectory(executor)
 
-target_link_libraries(${BATCH_MANAGER_TARGET} INTERFACE Threads::Threads)
-target_link_libraries(${EXECUTOR_TARGET} INTERFACE Threads::Threads)
-
 set(TRTLLM_LINK_LIBS
     ${CUDA_DRV_LIB}
     ${CUBLAS_LIB}
     ${CUBLASLT_LIB}
     ${CURAND_LIB}
     ${CMAKE_DL_LIBS}
-    common_src
-    kernels_src
     flash_mla_src
     context_attention_src
     decoder_attention_src
@@ -245,21 +238,16 @@ set(TRTLLM_LINK_LIBS
     fb_gemm_src
     cutlass_src
     cute_dsl_src
-    runtime_src
     compressorKernels_src
+    csa2_sparse_context_src
+    csa2_sparse_decode_src
+    csa2_indexer_sm103_src
+    csa2_sm103_kernels_src
+    engram_sm103_src
     fusedSamplingKernels_src
     mhcKernels_src
     ${DECODER_SHARED_TARGET_0}
     ${DECODER_SHARED_TARGET_1})
-if(USING_OSS_CUTLASS_LOW_LATENCY_GEMM)
-  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} low_latency_gemm_src)
-  message(STATUS "USING_OSS_CUTLASS_LOW_LATENCY_GEMM")
-endif()
-
-if(USING_OSS_CUTLASS_FP4_GEMM)
-  set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} fp4_gemm_src)
-  message(STATUS "USING_OSS_CUTLASS_FP4_GEMM")
-endif()
 
 if(USING_OSS_CUTLASS_MOE_GEMM)
   set(TRTLLM_LINK_LIBS ${TRTLLM_LINK_LIBS} moe_gemm_src)
@@ -301,6 +289,11 @@ set_target_properties(
   PROPERTIES CXX_STANDARD "20" CXX_STANDARD_REQUIRED "YES" CXX_EXTENSIONS "NO"
              LINK_FLAGS "${AS_NEEDED_FLAG} ${UNDEFINED_FLAG}")
 
+include(tllm_cutlass_runtime)
+tllm_localize_cutlass_runtime_helpers(${SHARED_TARGET})
+include(tllm_cubin_archive)
+tllm_configure_cubin_lrodata_layout(${SHARED_TARGET})
+
 # Keep statically linked NVRTC symbols local so they cannot be interposed by a
 # dynamic NVRTC loaded elsewhere in the process.
 if(NOT WIN32 AND NOT NVRTC_DYNAMIC_LINKING)
@@ -312,19 +305,48 @@ endif()
 
 target_link_libraries(${SHARED_TARGET} PUBLIC ${TRTLLM_LINK_LIBS})
 
+find_library(TORCH_PYTHON_LIB torch_python REQUIRED
+             HINTS ${TORCH_INSTALL_PREFIX}/lib)
+target_link_libraries(
+  ${SHARED_TARGET} PRIVATE ${TORCH_PYTHON_LIB} Python3::Python pg_utils
+                           tensorrt_llm_xgrammar_static Threads::Threads)
+
 set(TLLM_FACADE_COMPONENT_TARGETS
     ipc_nvls_memory_src
+    tllm_batch_cache_transceiver
+    tllm_batch_context_progress
     tllm_batch_request_info
+    tllm_batch_rnn_cache_routing
     tllm_batch_scheduler
+    tllm_common_attention_workspace
+    tllm_common_cublas
     tllm_common_cuda
+    tllm_common_cuda_architectures
     tllm_common_environment
     tllm_common_error
+    tllm_common_fp8
+    tllm_common_ip
     tllm_common_logging
+    tllm_common_mcast_registry
+    tllm_common_native_memory
+    tllm_common_nccl
+    tllm_common_nccl_comm
+    tllm_common_op_utils
     tllm_common_profiler
+    tllm_common_safetensors
+    tllm_common_sage_quant
+    tllm_common_sage_scale_geometry
     tllm_context_transfer_consensus
+    tllm_executor_agent_connection
     tllm_executor_agent_name
+    tllm_executor_cache_routing
+    tllm_executor_cache_transfer_cuda
+    tllm_executor_json_serialization
+    tllm_executor_kv_cache_events
     tllm_executor_memory_desc
+    tllm_executor_mpi_connection
     tllm_executor_serialization
+    tllm_executor_socket_serialization
     tllm_executor_transfer_agent
     tllm_executor_types
     tllm_executor_values
@@ -332,34 +354,36 @@ set(TLLM_FACADE_COMPONENT_TARGETS
     tllm_kv_cache
     tllm_kv_cache_host_memory
     tllm_kv_cache_legacy
+    tllm_kv_cache_v2_utils
     tllm_peft_cache
     tllm_runtime_buffers
+    tllm_runtime_debug
     tllm_runtime_distributed
     tllm_runtime_gdr
     tllm_runtime_host_accessible_memory
+    tllm_runtime_ipc
     tllm_runtime_locality
     tllm_runtime_lora
     tllm_runtime_lora_cache
     tllm_runtime_memory
+    tllm_runtime_moe_load_balance
+    tllm_runtime_multicast
+    tllm_runtime_nccl
     tllm_runtime_numpy
+    tllm_runtime_nvls_buffers
     tllm_runtime_topology
     tllm_runtime_utils
     tllm_runtime_worker_pool
     userbuffers_src)
 
-foreach(
-  component
-  ${TLLM_FACADE_COMPONENT_TARGETS} ${BATCH_MANAGER_TARGET} ${EXECUTOR_TARGET}
-  fp8_blockscale_gemm_src ${INTERNAL_CUTLASS_KERNELS_TARGET})
-  target_link_libraries(${SHARED_TARGET}
-                        PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,${component}>)
-endforeach()
+if(BUILD_PYT)
+  list(APPEND TLLM_FACADE_COMPONENT_TARGETS tllm_common_profiler_metadata)
+endif()
 
-foreach(component IN LISTS TLLM_KERNEL_COMPONENT_TARGETS)
+foreach(component ${TLLM_FACADE_COMPONENT_TARGETS} fp8_blockscale_gemm_src
+                  ${INTERNAL_CUTLASS_KERNELS_TARGET})
   target_link_libraries(${SHARED_TARGET}
                         PRIVATE $<LINK_LIBRARY:WHOLE_ARCHIVE,${component}>)
-  set_property(TARGET ${SHARED_TARGET}
-               PROPERTY LINK_LIBRARY_OVERRIDE_${component} WHOLE_ARCHIVE)
 endforeach()
 
 # Components also link each other normally; retain all component exports here.
@@ -368,27 +392,18 @@ foreach(component IN LISTS TLLM_FACADE_COMPONENT_TARGETS)
                PROPERTY LINK_LIBRARY_OVERRIDE_${component} WHOLE_ARCHIVE)
 endforeach()
 
-# Link kernel_src and cutlass_src. static internal cutlass lib overridden.
-target_link_libraries(${SHARED_TARGET} PUBLIC kernels_src cutlass_src)
+# Keep aggregate dependencies private and retain the explicit facade exports.
+tllm_link_kernel_facade(${SHARED_TARGET})
 
-# Cyclic dependency of batch manager on TRT-LLM
-target_link_libraries(${BATCH_MANAGER_TARGET} INTERFACE ${SHARED_TARGET})
-# Cyclic dependency of executor on TRT-LLM
-target_link_libraries(${EXECUTOR_TARGET} INTERFACE ${SHARED_TARGET})
-
-# Cyclic dependency of UCX data transceiver on TRT-LLM
 if(TARGET ${UCX_WRAPPER_TARGET})
-  target_link_libraries(${UCX_WRAPPER_TARGET} INTERFACE ${SHARED_TARGET})
   add_dependencies(${SHARED_TARGET} ${UCX_WRAPPER_TARGET})
 endif()
 
 if(TARGET ${NIXL_WRAPPER_TARGET})
-  target_link_libraries(${NIXL_WRAPPER_TARGET} INTERFACE ${SHARED_TARGET})
   add_dependencies(${SHARED_TARGET} ${NIXL_WRAPPER_TARGET})
 endif()
 
 if(TARGET ${MOONCAKE_WRAPPER_TARGET})
-  target_link_libraries(${MOONCAKE_WRAPPER_TARGET} INTERFACE ${SHARED_TARGET})
   add_dependencies(${SHARED_TARGET} ${MOONCAKE_WRAPPER_TARGET})
 endif()
 
@@ -399,10 +414,33 @@ if(NOT WIN32)
                         PROPERTIES BUILD_RPATH "$ORIGIN;$ORIGIN/../../../..")
 endif()
 
+set(TRTLLM_X86_64_PC32_WINDOW_MAX_PCT
+    "85"
+    CACHE
+      STRING
+      "Maximum allowed percentage of the 2 GiB x86_64 R_X86_64_PC32 window for libtensorrt_llm.so (0 disables)."
+)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux"
+   AND CMAKE_SYSTEM_PROCESSOR STREQUAL "x86_64"
+   AND CMAKE_READELF
+   AND TRTLLM_X86_64_PC32_WINDOW_MAX_PCT GREATER 0)
+  add_custom_command(
+    TARGET ${SHARED_TARGET}
+    POST_BUILD
+    COMMAND
+      "${Python3_EXECUTABLE}"
+      "${TRTLLM_REPO_ROOT_DIR}/scripts/check_elf_section_layout.py"
+      "$<TARGET_FILE:${SHARED_TARGET}>" --readelf "${CMAKE_READELF}"
+      --max-window-pct "${TRTLLM_X86_64_PC32_WINDOW_MAX_PCT}"
+    COMMENT "Checking x86_64 PC32 section window of libtensorrt_llm.so"
+    VERBATIM)
+endif()
+
 if(BUILD_PYT)
   add_subdirectory(thop)
   # modeling_v2 family libraries: torch-op libraries loaded on demand.
   add_subdirectory(modeling_v2)
+  add_subdirectory(visual_gen)
 endif()
 
 add_subdirectory(nanobind)

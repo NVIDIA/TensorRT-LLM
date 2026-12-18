@@ -4,7 +4,6 @@
 
 import asyncio
 import json
-import os
 import re
 import time
 import uuid
@@ -18,7 +17,6 @@ from typing import (Any, Callable, List, Literal, Optional, OrderedDict, Tuple,
 
 import anyio
 from fastapi.responses import StreamingResponse
-from jinja2.exceptions import TemplateError
 from openai.types.responses import (ResponseCompletedEvent,
                                     ResponseContentPartAddedEvent,
                                     ResponseContentPartDoneEvent,
@@ -52,16 +50,16 @@ from openai_harmony import (Author, Conversation, DeveloperContent,
                             StreamState, SystemContent, TextContent,
                             ToolDescription, load_harmony_encoding)
 from transformers import AutoProcessor, PretrainedConfig
-from transformers.utils.chat_template_utils import render_jinja_template
 
 from tensorrt_llm._utils import \
     get_steady_clock_now_in_seconds  # noqa: F401  (re-export)
-from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor import (EngineDeadError, GenerationResult,
                                    RequestError)
 from tensorrt_llm.inputs import PromptInputs, prompt_inputs
+from tensorrt_llm.inputs.chat_template_guard import \
+    unreferenced_chat_template_kwargs
 from tensorrt_llm.inputs.multimodal import MultimodalServerConfig
-from tensorrt_llm.inputs.utils import resolve_hf_chat_template
+from tensorrt_llm.inputs.utils import rendered_hf_chat_template_source
 from tensorrt_llm.llmapi import SamplingParams
 from tensorrt_llm.llmapi.disagg_utils import get_usage_tokens_from_ctx
 from tensorrt_llm.llmapi.llm import RequestOutput
@@ -72,34 +70,29 @@ from tensorrt_llm.llmapi.thinking_budget import \
     add_thinking_budget_logits_processor
 from tensorrt_llm.llmapi.tokenizer import TokenizerBase, TransformersTokenizer
 from tensorrt_llm.logger import logger
+from tensorrt_llm.serve import envs
 from tensorrt_llm.serve.chat_utils import (VALID_MESSAGE_CONTENT_MM_PART_TYPES,
                                            parse_chat_messages_coroutines,
                                            resolve_top_level_model_type)
-from tensorrt_llm.serve.openai_protocol import (ChatCompletionMessageParam,
-                                                ChatCompletionToolsParam,
-                                                FunctionDefinition,
-                                                InputTokensDetails,
-                                                NamespacedFunctionToolParam,
-                                                OpenAIBaseModel,
-                                                OutputTokensDetails,
-                                                ReasoningAssistantMessage,
-                                                ResponseInputOutputItem,
-                                                ResponsesRequest,
-                                                ResponsesResponse,
-                                                ResponseUsage,
-                                                StreamingResponsesResponse,
-                                                UCompletionRequest,
-                                                UCompletionResponse,
-                                                to_disaggregated_params)
-from tensorrt_llm.serve.render import RenderResources, render_conversation
+from tensorrt_llm.serve.disagg_auth import sanitize_opaque_state_text
+from tensorrt_llm.serve.openai_protocol import (
+    ChatCompletionMessageParam, ChatCompletionToolsParam, FunctionDefinition,
+    InputTokensDetails, NamespacedFunctionToolParam, OpenAIBaseModel,
+    OutputTokensDetails, ReasoningAssistantMessage, ResponseInputOutputItem,
+    ResponsesRequest, ResponsesResponse, ResponseUsage,
+    StreamingResponsesResponse, UCompletionRequest, UCompletionResponse,
+    _response_format_text_config_to_guided_decoding_params,
+    to_disaggregated_params)
+from tensorrt_llm.serve.render import (RenderResources,
+                                       prefer_native_ids_for_chat,
+                                       render_conversation_with_media)
 from tensorrt_llm.serve.responses_web_search import is_web_search_tool
+from tensorrt_llm.serve.serving_extensions import normalize_reasoning_effort
 from tensorrt_llm.serve.tool_parser.base_tool_parser import (
     BaseToolParser, warn_if_tool_call_unparsed)
 from tensorrt_llm.serve.tool_parser.core_types import ToolCallItem
 from tensorrt_llm.serve.tool_parser.tool_parser_factory import ToolParserFactory
 from tensorrt_llm.serve.web_search import load_web_search_config
-from tensorrt_llm.tokenizer.deepseek_v4 import DeepseekV4Tokenizer
-from tensorrt_llm.tokenizer.deepseek_v32 import DeepseekV32Tokenizer
 
 from .harmony_adapter import HarmonyAdapter, get_harmony_adapter
 
@@ -112,12 +105,6 @@ REASONING_EFFORT = {
     "medium": ReasoningEffort.MEDIUM,
     "low": ReasoningEffort.LOW,
 }
-
-# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
-# prompt handed to the model. Off by default: it prints whole
-# conversations, so it is a debugging aid rather than something to leave
-# enabled on a shared server.
-ENABLE_RESPONSES_DEBUG_MSG = os.environ.get("TRTLLM_RESPONSES_DEBUG") == "1"
 
 # The parameter a freeform custom tool is described with; see
 # _get_chat_completion_function_tools and _tool_call_output_item.
@@ -140,8 +127,12 @@ class StreamedItem:
     text: str = ""
 
 
+# Set TRTLLM_RESPONSES_DEBUG=1 to log each parsed input item and the full
+# prompt handed to the model. Off by default: it prints whole
+# conversations, so it is a debugging aid rather than something to leave
+# enabled on a shared server.
 def _responses_debug_log(msg):
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         logger.info(msg)
 
 
@@ -296,7 +287,7 @@ class ConversationHistoryStore:
         resp_id = resp.id
         _responses_debug_log(
             f"ConversationHistoryStore storing resp: {resp_id}")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             _responses_debug_log(f" -> resp_msgs:")
             for msg in resp_msgs:
                 _responses_debug_log(f" -> {msg}")
@@ -353,7 +344,7 @@ class ConversationHistoryStore:
             None
         """
         _responses_debug_log(f"ConversationHistoryStore storing msg:")
-        if ENABLE_RESPONSES_DEBUG_MSG:
+        if envs.TRTLLM_RESPONSES_DEBUG:
             for msg in msgs:
                 _responses_debug_log(f" -> {msg}")
 
@@ -605,7 +596,7 @@ def _construct_harmony_messages(
 
 def _render_for_completion(messages: list[Message]) -> list[int]:
     conversation = Conversation.from_messages(messages)
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log("Rendering conversation:")
         _responses_debug_log(conversation.to_json())
     token_ids = _get_encoding().render_conversation_for_completion(
@@ -904,73 +895,6 @@ def _tool_output_content(output):
     if isinstance(output, str):
         return output
     return str(output)
-
-
-def _render_developer_as_system(
-    messages: list[ChatCompletionMessageParam],
-    tokenizer: Optional[TokenizerBase],
-    processor: Optional[AutoProcessor],
-    tools: Optional[list[dict[str, Any]]],
-    chat_template: Optional[str] = None,
-) -> list[ChatCompletionMessageParam]:
-    """Render ``developer`` messages as ``system`` where the template lacks them.
-
-    A chat template that does not render a ``developer`` message (it has no
-    branch for the role, or rejects it) loses that message unless it is sent
-    as ``system``. The DeepSeek tokenizers render ``developer`` themselves.
-    """
-    if not any(message.get("role") == "developer" for message in messages):
-        return messages
-    if isinstance(tokenizer, (DeepseekV32Tokenizer, DeepseekV4Tokenizer)):
-        return messages
-    template = resolve_hf_chat_template(getattr(tokenizer, "tokenizer",
-                                                tokenizer),
-                                        processor,
-                                        chat_template=chat_template,
-                                        tools=tools)
-    if not isinstance(template, str) or _template_renders(
-            template, "developer"):
-        return messages
-    if not _template_renders(template, "system"):
-        # The probe cannot tell what the template does; leave the roles alone.
-        return messages
-    return [{
-        **message, "role": "system"
-    } if message.get("role") == "developer" else message
-            for message in messages]
-
-
-_ROLE_PROBE = "trtllm-chat-template-role-probe"
-_TEMPLATE_RENDERS_ROLE: dict[tuple[str, str], bool] = {}
-
-
-def _template_renders(template: str, role: str) -> bool:
-    """Whether ``template`` renders the content of a message with ``role``.
-
-    Decided by rendering one such message rather than by searching the source
-    for the role's name: a template may name a role only to reject it. A
-    template that raises renders nothing. Cached per template and role.
-    """
-    key = (template, role)
-    renders = _TEMPLATE_RENDERS_ROLE.get(key)
-    if renders is None:
-        conversation = [{
-            "role": role,
-            "content": _ROLE_PROBE
-        }, {
-            "role": "user",
-            "content": "hi"
-        }]
-        try:
-            rendered, _ = render_jinja_template(conversations=[conversation],
-                                                chat_template=template,
-                                                add_generation_prompt=True)
-            renders = _ROLE_PROBE in rendered[0]
-        except (TemplateError, TypeError, KeyError, IndexError, ValueError,
-                AttributeError):
-            renders = False
-        _TEMPLATE_RENDERS_ROLE[key] = renders
-    return renders
 
 
 def _response_output_item_to_chat_completion_message(
@@ -1292,6 +1216,30 @@ def _create_output_messages(
     return messages
 
 
+def _custom_tool_parameters() -> dict[str, Any]:
+    # A custom tool takes one freeform string rather than JSON arguments -
+    # apply_patch is the common case, whose payload is a patch, not an
+    # object. The chat template can only describe functions, so it is
+    # described as a single named string parameter and the call is turned
+    # back into a custom tool call on the way out; see
+    # _tool_call_output_item. Without the named parameter the model invents
+    # its own argument name and the client rejects the call as an
+    # incompatible payload.
+    return {
+        "type": "object",
+        "properties": {
+            CUSTOM_TOOL_INPUT_ARG: {
+                "type":
+                "string",
+                "description":
+                "The complete freeform input for this tool, "
+                "passed through verbatim.",
+            },
+        },
+        "required": [CUSTOM_TOOL_INPUT_ARG],
+    }
+
+
 def _get_chat_completion_function_tools(
         tools: Optional[list[Tool]]) -> list[ChatCompletionToolsParam]:
     function_tools: list[ChatCompletionToolsParam] = []
@@ -1317,29 +1265,6 @@ def _get_chat_completion_function_tools(
                                         function=definition(
                                             name, description, parameters))
 
-    def custom_parameters() -> dict[str, Any]:
-        # A custom tool takes one freeform string rather than JSON arguments -
-        # apply_patch is the common case, whose payload is a patch, not an
-        # object. The chat template can only describe functions, so it is
-        # described as a single named string parameter and the call is turned
-        # back into a custom tool call on the way out; see
-        # _tool_call_output_item. Without the named parameter the model invents
-        # its own argument name and the client rejects the call as an
-        # incompatible payload.
-        return {
-            "type": "object",
-            "properties": {
-                CUSTOM_TOOL_INPUT_ARG: {
-                    "type":
-                    "string",
-                    "description":
-                    "The complete freeform input for this tool, "
-                    "passed through verbatim.",
-                },
-            },
-            "required": [CUSTOM_TOOL_INPUT_ARG],
-        }
-
     for tool in tools:
         tool_type = getattr(tool, "type", None)
         if isinstance(tool, FunctionTool):
@@ -1364,7 +1289,7 @@ def _get_chat_completion_function_tools(
                 # tool as custom, so the output path goes looking for
                 # CUSTOM_TOOL_INPUT_ARG the prompt never mentioned.
                 if getattr(inner, "type", None) == "custom":
-                    inner_parameters = custom_parameters()
+                    inner_parameters = _custom_tool_parameters()
                 else:
                     inner_parameters = getattr(inner, "parameters", None)
                 inner_description = getattr(inner, "description", None)
@@ -1383,7 +1308,7 @@ def _get_chat_completion_function_tools(
         elif tool_type in ("custom", ):
             function_tools.append(
                 as_function(tool.name, getattr(tool, "description", None),
-                            custom_parameters()))
+                            _custom_tool_parameters()))
         elif is_web_search_tool(tool):
             # Web search is a *server* tool: the client sends the definition
             # and expects the server to run the query and feed the results
@@ -1422,7 +1347,149 @@ def _get_chat_completion_function_tools(
     return function_tools
 
 
-async def _create_input_tokens(
+def _template_supports_deferred_tools(template_source: Optional[str]) -> bool:
+    """Whether the active template renders namespace/deferred tools natively.
+
+    Keyed on the template reading `deferred_render_mode`: the template
+    revision that introduced that variable is the one that renders
+    `{"type": "namespace"}` tools and `defer_loading` flags itself.
+    `None` (a renderer with no analyzable Jinja source) and templates the
+    reference analysis cannot see into stay on the flattened rendering,
+    which every template understands.
+    """
+    if not isinstance(template_source, str):
+        return False
+    return not unreferenced_chat_template_kwargs(template_source,
+                                                 ("deferred_render_mode", ))
+
+
+def _explicit_defer_flag(tool) -> Optional[bool]:
+    """The tool's `defer_loading` only when the client set it.
+
+    Tri-state matters: the template reads an absent flag on a namespace
+    member as "inherit the namespace's deferral", while explicit flags can
+    carve members out (a member set `false` renders eagerly when other
+    members are explicitly `true`). A pydantic default of `None` must
+    therefore not be serialized as `false`.
+    """
+    flag = getattr(tool, "defer_loading", None)
+    return flag if isinstance(flag, bool) else None
+
+
+def _wants_native_tool_rendering(tools: Optional[list[Tool]]) -> bool:
+    """True when the request carries structure only the native form keeps."""
+    for tool in tools or []:
+        if getattr(tool, "type", None) == "namespace":
+            return True
+        if _explicit_defer_flag(tool):
+            return True
+    return False
+
+
+def _native_function_tool_dict(name: str, description: Optional[str],
+                               parameters: Optional[Any],
+                               defer_flag: Optional[bool]) -> dict[str, Any]:
+    function: dict[str, Any] = {
+        "name": name,
+        "description": description or "",
+        "parameters": parameters if parameters is not None else {
+            "type": "object",
+            "properties": {},
+        },
+    }
+    if defer_flag is not None:
+        function["defer_loading"] = defer_flag
+    return {"type": "function", "function": function}
+
+
+def _native_tools_for_chat_template(tools: list[Tool]) -> list[dict[str, Any]]:
+    """Tool dicts in the shape the native template rendering expects.
+
+    Function and custom tools keep the chat-completions wrapping (with the
+    same freeform schema a flattened custom tool gets); a namespace passes
+    through as `{"type": "namespace", ...}` with flat member entries, so
+    the template itself qualifies the names, writes the namespace metadata
+    line and recipient pattern, and applies `defer_loading`. Tools the
+    template cannot describe (web_search and unknown types) are dropped
+    exactly as the flattened conversion drops them; the flattened pass over
+    the same request already warned about them.
+    """
+    native: list[dict[str, Any]] = []
+    for tool in tools:
+        tool_type = getattr(tool, "type", None)
+        if isinstance(tool, FunctionTool) or tool_type == "function":
+            native.append(
+                _native_function_tool_dict(tool.name,
+                                           getattr(tool, "description", None),
+                                           getattr(tool, "parameters", None),
+                                           _explicit_defer_flag(tool)))
+        elif tool_type == "namespace":
+            members: list[dict[str, Any]] = []
+            for inner in getattr(tool, "tools", None) or []:
+                inner_name = getattr(inner, "name", None)
+                if not inner_name:
+                    continue
+                if getattr(inner, "type", None) == "custom":
+                    inner_parameters = _custom_tool_parameters()
+                else:
+                    inner_parameters = getattr(inner, "parameters", None)
+                member: dict[str, Any] = {
+                    "name":
+                    inner_name,
+                    "description":
+                    getattr(inner, "description", None)
+                    or getattr(tool, "description", None) or "",
+                    "parameters":
+                    inner_parameters if inner_parameters is not None else {
+                        "type": "object",
+                        "properties": {},
+                    },
+                }
+                member_flag = _explicit_defer_flag(inner)
+                if member_flag is not None:
+                    member["defer_loading"] = member_flag
+                members.append(member)
+            entry: dict[str, Any] = {
+                "type": "namespace",
+                "name": tool.name,
+                "description": getattr(tool, "description", None) or "",
+                "tools": members,
+            }
+            ns_flag = _explicit_defer_flag(tool)
+            if ns_flag is not None:
+                entry["defer_loading"] = ns_flag
+            native.append(entry)
+        elif tool_type in ("custom", ):
+            native.append(
+                _native_function_tool_dict(tool.name,
+                                           getattr(tool, "description", None),
+                                           _custom_tool_parameters(),
+                                           _explicit_defer_flag(tool)))
+    return native
+
+
+def _tools_for_chat_template(
+        tools: Optional[list[Tool]], flat_tool_dicts: list[dict[str, Any]],
+        template_source: Optional[str]) -> list[dict[str, Any]]:
+    """The tool dicts handed to `apply_chat_template`.
+
+    Default is the flattened function-tool view every template understands.
+    A request carrying namespace tools or explicit `defer_loading` flags
+    switches to the native structures when the active template renders them
+    (see _template_supports_deferred_tools): the model was trained on the
+    native rendering, and flattening erases the deferral, so every tool
+    arrives eagerly with its full schema. On an older template the flattened
+    view keeps today's eager rendering rather than handing the template
+    structures it would mis-render.
+    """
+    if not _wants_native_tool_rendering(tools):
+        return flat_tool_dicts
+    if not _template_supports_deferred_tools(template_source):
+        return flat_tool_dicts
+    return _native_tools_for_chat_template(tools)
+
+
+async def _render_input_tokens(
     request: ResponsesRequest,
     prev_response: Optional[ResponsesResponse],
     prev_msgs: list[ChatCompletionMessageParam],
@@ -1433,18 +1500,10 @@ async def _create_input_tokens(
     processor: AutoProcessor,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
-) -> PromptInputs:
-    """Create the model input for a Responses request.
-
-    Text-only input is rendered straight to token ids. Input that carries
-    media is rendered to a text prompt and returned together with its
-    multimodal data, the form the chat completions route submits: the model's
-    input processor expands each media placeholder into the tokens the media
-    occupies, which pre-tokenized input would skip.
-
-    Returns:
-        PromptInputs: The token ids, or a prompt dict with the multimodal data.
-    """
+    input_processor: Optional[Any] = None,
+    media_processor: Any = None,
+) -> tuple[PromptInputs, Optional[str]]:
+    """Render the model input and template text for a Responses request."""
     messages = await _create_input_messages(
         request=request,
         prev_msgs=prev_msgs,
@@ -1454,23 +1513,38 @@ async def _create_input_tokens(
         await conversation_store.store_messages(request.request_id, messages,
                                                 request.previous_response_id)
 
+    model_type = resolve_top_level_model_type(model_config)
     # Same pipeline as the chat route: the server template and the model
     # extension's tool serialization apply here too.
     render_resources = RenderResources.from_parts(
         tokenizer=tokenizer,
-        model_type=resolve_top_level_model_type(model_config),
+        model_type=model_type,
         hf_config=model_config,
         processor=processor,
         default_chat_template=chat_template)
-    tools_dict = [
+    flat_tool_dicts = [
         render_resources.extension.serialize_tool(tool)
         for tool in _get_chat_completion_function_tools(request.tools)
     ]
-    messages = _render_developer_as_system(messages, tokenizer, processor,
-                                           tools_dict, chat_template)
     conversation, mm_coroutines, mm_placeholder_counts, mm_item_order = parse_chat_messages_coroutines(
-        messages, model_config, multimodal_server_config)
+        messages,
+        model_config,
+        multimodal_server_config,
+        processor=media_processor)
     has_media = any(message.get("media") for message in conversation)
+    # Resolved before the tool-form decision: the same source drives both
+    # the native-vs-flattened choice and the reasoning-kwargs injection.
+    # Template resolution only uses tools for variant selection, which the
+    # flattened view serves as well as the native one.
+    template_source = rendered_hf_chat_template_source(
+        tokenizer=tokenizer,
+        processor=processor,
+        chat_template=chat_template,
+        tools=flat_tool_dicts,
+        model_type=model_type,
+    )
+    tools_dict = _tools_for_chat_template(request.tools, flat_tool_dicts,
+                                          template_source)
     # Carry the request's reasoning configuration into the chat template.
     #
     # Chat templates that support thinking are opt-in: DeepSeek-V4's custom
@@ -1484,10 +1558,28 @@ async def _create_input_tokens(
     # It matters beyond effort level: when thinking is not enabled the model
     # can still emit a stray closing think tag, and the reasoning parser -
     # which expects the thinking-mode framing - leaves it in the visible text.
-    chat_template_kwargs = reasoning_chat_template_kwargs(request)
+    #
+    # The injection is template-aware: templates differ in which reasoning
+    # kwargs they implement (some read reasoning_effort but have no thinking
+    # toggle), so injected keys the active template never reads are dropped
+    # rather than handed to it. Kwargs the client sent are forwarded
+    # untouched and stay subject to the render-site guard. A serve-derived
+    # effort also goes through the model's normalizer (see
+    # ServingExtension.normalize_reasoning_effort).
+    chat_template_kwargs = reasoning_chat_template_kwargs(
+        request,
+        template_source=template_source,
+        model_type=model_type,
+    )
 
-    render_task = render_conversation(
+    prefer_native = prefer_native_ids_for_chat(
+        conversation,
+        input_processor,
+        disaggregated_params=getattr(request, "disaggregated_params", None),
+    )
+    rendered, (mm_data, mm_embeddings) = await render_conversation_with_media(
         render_resources,
+        mm_coroutines,
         conversation=conversation,
         mm_placeholder_counts=mm_placeholder_counts,
         add_generation_prompt=True,
@@ -1495,25 +1587,32 @@ async def _create_input_tokens(
         chat_template_kwargs=chat_template_kwargs or None,
         injected_chat_template_kwargs=reasoning_injected_chat_template_keys(
             request),
-        # Media is rendered to text for the model's input processor to expand.
+        # Media is rendered to text for the model's input processor to expand,
+        # unless the renderer tokenizes it itself or the processor expands IDs.
         tokenize=not has_media,
+        prefer_native_ids=has_media and prefer_native,
     )
-    rendered, (mm_data,
-               mm_embeddings) = await asyncio.gather(render_task, mm_coroutines)
+    template_text = getattr(rendered, "template_text", None)
     if not has_media:
-        return rendered.token_ids
+        return rendered.token_ids, template_text
 
     if mm_data and mm_embeddings:
         raise ValueError(
             "Passing 'multi_modal_data' and 'multi_modal_embeddings' at the "
             "same time is not supported.")
-    inputs = prompt_inputs(rendered.text)
+    inputs = prompt_inputs(
+        rendered.text if rendered.text is not None else rendered.token_ids)
     if mm_data:
         inputs["multi_modal_data"] = mm_data
         if mm_item_order:
             inputs["mm_item_order"] = mm_item_order
     if mm_embeddings:
         inputs["multi_modal_embeddings"] = mm_embeddings
+    return inputs, template_text
+
+
+async def _create_input_tokens(*args, **kwargs) -> PromptInputs:
+    inputs, _ = await _render_input_tokens(*args, **kwargs)
     return inputs
 
 
@@ -1550,20 +1649,27 @@ async def request_preprocess(
     reasoning_parser: Optional[str] = None,
     multimodal_server_config: Optional[MultimodalServerConfig] = None,
     chat_template: Optional[str] = None,
+    input_processor: Optional[Any] = None,
+    media_processor: Any = None,
 ) -> tuple[PromptInputs, SamplingParams]:
-
+    """Prepare prompt inputs and sampling parameters for a Responses request."""
+    model_type = (None if use_harmony else
+                  resolve_top_level_model_type(model_config))
     sampling_params = request.to_sampling_params(
         default_sampling_params={
             "stop_token_ids":
             get_harmony_adapter().get_stop_tokens() if use_harmony else []
         },
         reasoning_parser=reasoning_parser,
+        chat_template_kwargs=(None if use_harmony else
+                              reasoning_chat_template_kwargs(
+                                  request, model_type=model_type)),
     )
 
     prev_response_id = request.previous_response_id
 
     # TODO: better way to enable metrics
-    if len(os.getenv("TRTLLM_KVCACHE_TIME_OUTPUT_PATH", "")) > 0:
+    if len(envs.TRTLLM_KVCACHE_TIME_OUTPUT_PATH) > 0:
         sampling_params.return_perf_metrics = True
 
     prev_msgs = []
@@ -1578,6 +1684,7 @@ async def request_preprocess(
     # A generation worker in disaggregated serving gets the context worker's
     # tokens: rendering again could produce a prompt that was never prefilled.
     pretokenized = request.relayed_prompt_token_ids()
+    rendered_prompt: Optional[str] = None
     if pretokenized is not None:
         input_tokens = pretokenized
     elif use_harmony:
@@ -1590,7 +1697,7 @@ async def request_preprocess(
         )
 
     else:
-        input_tokens = await _create_input_tokens(
+        input_tokens, rendered_prompt = await _render_input_tokens(
             request=request,
             prev_response=prev_response,
             prev_msgs=prev_msgs,
@@ -1599,14 +1706,38 @@ async def request_preprocess(
             tokenizer=tokenizer,
             model_config=model_config,
             processor=processor,
+            media_processor=media_processor,
             multimodal_server_config=multimodal_server_config,
             chat_template=chat_template,
+            input_processor=input_processor,
         )
 
-    if ENABLE_RESPONSES_DEBUG_MSG:  # decoding is not free; skip it otherwise
-        # A multimodal prompt is submitted as text; token ids are decoded.
-        prompt_text = (input_tokens.get("prompt") if isinstance(
-            input_tokens, dict) else _decode_tokens(input_tokens, tokenizer))
+    if (not use_harmony and reasoning_parser
+            and ReasoningParserFactory.resolves_thinking_from_prompt(
+                reasoning_parser)):
+        thinking = (ReasoningParserFactory.resolve_prefilled_thinking(
+            reasoning_parser, rendered_prompt) if rendered_prompt else None)
+        if thinking is None and request.disaggregated_params is not None:
+            thinking = request.disaggregated_params.resolved_thinking
+        if thinking is not None:
+            request._resolved_thinking = thinking
+            if request.text is not None and request.text.format is not None:
+                sampling_params.guided_decoding = (
+                    _response_format_text_config_to_guided_decoding_params(
+                        request.text.format,
+                        reasoning_parser=reasoning_parser,
+                        chat_template_kwargs=reasoning_chat_template_kwargs(
+                            request, model_type=model_type),
+                    ))
+
+    if envs.TRTLLM_RESPONSES_DEBUG:  # decoding is not free; skip it otherwise
+        if isinstance(input_tokens, dict):
+            prompt_text = (input_tokens.get("prompt")
+                           if "prompt" in input_tokens else _decode_tokens(
+                               input_tokens.get("prompt_token_ids", []),
+                               tokenizer))
+        else:
+            prompt_text = _decode_tokens(input_tokens, tokenizer)
         _responses_debug_log("======= Complete Inputs to model =======")
         _responses_debug_log(prompt_text)
         _responses_debug_log("========================================")
@@ -1619,7 +1750,9 @@ async def request_preprocess(
 
 
 # TODO(JunyiXu-nv): move to use the same function in postprocess_handlers after multiple post processors are supported
-def reasoning_chat_template_kwargs(request) -> dict:
+def reasoning_chat_template_kwargs(request,
+                                   template_source: Optional[str] = None,
+                                   model_type: Optional[str] = None) -> dict:
     """Chat-template kwargs implied by a request's reasoning configuration.
 
     Both the prompt and the reasoning parser need these. DeepSeek-V4's
@@ -1628,6 +1761,19 @@ def reasoning_chat_template_kwargs(request) -> dict:
     constructed with the same flag - otherwise it falls back to an identity
     parser and the reasoning, plus its closing tag, stays in the visible
     answer. Deriving both from one place keeps them from drifting apart.
+
+    `template_source` (the Jinja source about to be rendered, from
+    `rendered_hf_chat_template_source`) makes the injection template-aware:
+    templates differ in which reasoning kwargs they implement, so injected
+    keys the template never reads are dropped instead of being handed to it.
+    Only injected keys are filtered: kwargs the client sent are returned
+    untouched and keep their render-site guard semantics. Callers with no
+    template to render (the reasoning-parser sites, custom non-Jinja
+    tokenizers) pass no source and get the full injection.
+
+    `model_type` selects the model's effort normalizer (see
+    `ServingExtension.normalize_reasoning_effort`) for an effort derived
+    from `reasoning.effort`; without it the effort is forwarded unchanged.
     """
     # Check the type rather than the truthiness of each attribute. A caller
     # that passes a stand-in object - a Mock in a unit test, say - hands back a
@@ -1635,18 +1781,34 @@ def reasoning_chat_template_kwargs(request) -> dict:
     # `attr.keys()` and fail with a TypeError instead of falling back.
     raw = getattr(request, "chat_template_kwargs", None)
     kwargs = dict(raw) if isinstance(raw, Mapping) else {}
+    client_keys = frozenset(kwargs)
     reasoning = getattr(request, "reasoning", None)
-    if reasoning is None:
-        return kwargs
-    effort = getattr(reasoning, "effort", None)
-    if effort == "none":
-        kwargs.setdefault("thinking", False)
-        return kwargs
-    if isinstance(effort, str) and effort:
-        kwargs.setdefault("reasoning_effort", effort)
-    # A `reasoning` object asks a reasoning model to reason; without an
-    # effort it reasons at the model's default effort.
-    kwargs.setdefault("thinking", True)
+    if reasoning is not None:
+        effort = getattr(reasoning, "effort", None)
+        if isinstance(effort, str) and effort:
+            # Serve-derived, so it goes through the model's normalizer (identity
+            # unless the model registers one). None means "leave the template
+            # default"; a model whose template cannot turn reasoning off maps
+            # `none` to one of its levels instead.
+            effort = normalize_reasoning_effort(effort, model_type)
+        if effort == "none":
+            kwargs.setdefault("thinking", False)
+        else:
+            if isinstance(effort, str) and effort:
+                # A kwarg the client wrote stays verbatim.
+                kwargs.setdefault("reasoning_effort", effort)
+            # A `reasoning` object asks a reasoning model to reason; without an
+            # effort it reasons at the model's default effort.
+            kwargs.setdefault("thinking", True)
+            if template_source is not None:
+                injected = [key for key in kwargs if key not in client_keys]
+                for key in unreferenced_chat_template_kwargs(
+                        template_source, injected):
+                    del kwargs[key]
+    resolved = getattr(request, "_resolved_thinking", None)
+    if template_source is None and isinstance(resolved, bool):
+        kwargs["thinking"] = resolved
+        kwargs["enable_thinking"] = resolved
     return kwargs
 
 
@@ -1992,7 +2154,7 @@ def _create_output_content_harmony(
     output_messages = _parse_output_tokens(final_res.outputs[0].token_ids)
     output_content = []
 
-    if ENABLE_RESPONSES_DEBUG_MSG:
+    if envs.TRTLLM_RESPONSES_DEBUG:
         _responses_debug_log(f"output messages: {len(output_messages)}")
         for msg in output_messages:
             _responses_debug_log(f" -> {msg.to_json()}")
@@ -2265,6 +2427,10 @@ def _create_response(
         response.finish_reason = finish_reason
         response.disaggregated_params = to_disaggregated_params(
             final_res.outputs[0].disaggregated_params)
+        resolved_thinking = getattr(request, "_resolved_thinking", None)
+        if (response.disaggregated_params is not None
+                and isinstance(resolved_thinking, bool)):
+            response.disaggregated_params.resolved_thinking = resolved_thinking
         response.prompt_token_ids = getattr(final_res, "prompt_token_ids", None)
 
     _responses_debug_log("========== Response ===========")
@@ -2819,6 +2985,7 @@ def _generate_streaming_event(
     if calls:
         yield from _close_open_item(streaming_events_helper)
 
+    call_fragments = None
     if incremental_calls:
         call_fragments = streaming_events_helper.tool_call_fragments(output_idx)
         _accumulate_tool_call_fragments(call_fragments, calls)
@@ -3222,7 +3389,7 @@ def describe_stream_termination(exc: Exception, cause: str) -> str:
     name internal hosts.
     """
     if cause == STREAM_TERMINATION_ENGINE_ERROR and str(exc):
-        return f"{type(exc).__name__}: {exc}"
+        return f"{type(exc).__name__}: {sanitize_opaque_state_text(str(exc))}"
     return type(exc).__name__
 
 
@@ -3262,6 +3429,7 @@ async def guard_responses_stream(
                 text = tail + chunk
                 delimiter, markers = _sse_delimiter_and_markers(text)
                 events_sent += text.count(delimiter) - tail.count(delimiter)
+                frame_rest = 0
                 if in_terminal_frame:
                     # A delimiter that ends the frame takes a byte of this chunk.
                     frame_rest = max(len(tail) - len(delimiter) + 1, 0)
@@ -3282,13 +3450,15 @@ async def guard_responses_stream(
             raise
         cause = classify_stream_termination(exc)
         logger.error("Responses stream terminated before completion "
-                     f"({cause}): {type(exc).__name__}: {exc}")
+                     f"({cause}): {type(exc).__name__}: "
+                     f"{sanitize_opaque_state_text(str(exc))}")
         try:
             frames = terminal_events(cause,
                                      describe_stream_termination(exc, cause),
                                      events_sent)
         except Exception as report_error:  # noqa: BLE001 - keep the original error
-            logger.error(f"Failed to build the terminal event: {report_error}")
+            logger.error("Failed to build the terminal event: "
+                         f"{sanitize_opaque_state_text(str(report_error))}")
             frames = []
         if frames and tail:
             delimiter, _ = _sse_delimiter_and_markers(tail)
@@ -3298,6 +3468,10 @@ async def guard_responses_stream(
         for frame in frames:
             yield frame
         raise
+    finally:
+        # Close the source here: a guard closed before it ever iterates would
+        # otherwise leave it suspended until garbage collection.
+        await stream.aclose()
 
 
 # --------------------------------------------------------------------------
@@ -3486,40 +3660,6 @@ async def keep_responses_stream_alive(
     finally:
         # Stops the task reading ``frames`` when this stream ends early.
         await items.aclose()
-
-
-class ServerArrivalTimeMiddleware:
-    """
-    Custom ASGI middleware to track server arrival time.
-
-    We implement this as a pure ASGI middleware instead of using FastAPI's
-    @app.middleware("http") decorator because the decorator internally uses
-    BaseHTTPMiddleware, which wraps the ASGI `receive` callable. This wrapping
-    breaks Request.is_disconnected() functionality - the wrapped receive doesn't
-    properly forward http.disconnect events while the middleware is waiting in
-    call_next(), preventing detection of client disconnections during long-running
-    non-streaming requests.
-
-    By implementing pure ASGI middleware, we pass through the original receive/send
-    callables unchanged, preserving the ability to detect client disconnections.
-
-    See: https://github.com/encode/starlette/discussions/2094
-    """
-
-    def __init__(self,
-                 app,
-                 adjusted_clock: Optional[AdjustedSteadyClock] = None):
-        self.app = app
-        self._adjusted_clock = adjusted_clock or AdjustedSteadyClock()
-
-    async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            # Add arrival time to scope
-            scope["state"] = {}
-            scope["state"]["server_arrival_time"] = self._adjusted_clock.now()
-
-        # Pass through the original receive/send - no wrapping!
-        await self.app(scope, receive, send)
 
 
 class PeriodicLatencyLogger:

@@ -9,10 +9,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 from tensorrt_llm._torch.pyexecutor import h2d_cache, step_inputs
 from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import CUDAGraphRunner, KeyType
 from tensorrt_llm._torch.pyexecutor.h2d_cache import H2DSkipCache, copy_h2d_if_changed
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.step_inputs import StepInputPack
+from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpeculativeDecodingMode
 
 
 def _scatter_op_registered() -> bool:
@@ -493,6 +496,111 @@ def test_after_a_discarded_step_identical_values_are_sent_again(pack):
     assert dst.tolist() == [4, 5, 6]
 
 
+def test_a_metadata_upload_does_not_join_the_stock_pack(pack: StepInputPack) -> None:
+    """The stock pack is issued at the replay, so ``copy_metadata_`` copies directly into an open one."""
+    dst = _zeros(3)
+
+    step_inputs.begin()
+    step_inputs.copy_metadata_(dst, _host([1, 2, 3]))
+    assert pack.open and pack.h2d == [] and pack.d2d == []
+    torch.cuda.synchronize()
+    assert dst.tolist() == [1, 2, 3]
+
+
+class _PackIssuedAfterPrepare(StepInputPack):
+    issue_after_prepare = True
+
+
+def test_a_metadata_upload_joins_a_pack_issued_after_prepare() -> None:
+    step_pack = _PackIssuedAfterPrepare(_device())
+    dst = _zeros(3)
+
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        step_inputs.copy_metadata_(dst, _host([1, 2, 3]))
+        assert len(step_pack.h2d) == 1
+        torch.cuda.synchronize()
+        assert dst.tolist() == [0, 0, 0]
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert dst.tolist() == [1, 2, 3]
+
+
+def test_helix_metadata_uploads_join_a_pack_issued_after_prepare() -> None:
+    metadata = object.__new__(TrtllmAttentionMetadata)
+    metadata.helix_position_offsets = _zeros(4, dtype=torch.int)
+    metadata.helix_position_offsets_cpu = _host([0, 0, 0, 0], dtype=torch.int)
+    metadata.helix_is_inactive_rank = _zeros(4, dtype=torch.bool)
+    metadata.helix_is_inactive_rank_cpu = _host([False, False, False, False], dtype=torch.bool)
+    metadata.helix_global_kv_lens = _zeros(4, dtype=torch.int)
+    metadata.helix_global_kv_lens_cpu = _host([0, 0, 0, 0], dtype=torch.int)
+
+    step_pack = _PackIssuedAfterPrepare(_device())
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        metadata.update_helix_param([9, 15], [False, True])
+        assert [dst_ptr for dst_ptr, _, _ in step_pack.h2d] == [
+            metadata.helix_position_offsets.data_ptr(),
+            metadata.helix_is_inactive_rank.data_ptr(),
+            metadata.helix_global_kv_lens.data_ptr(),
+        ]
+        torch.cuda.synchronize()
+        assert metadata.helix_position_offsets[:2].tolist() == [0, 0]
+        assert metadata.helix_is_inactive_rank[:2].tolist() == [False, False]
+        assert metadata.helix_global_kv_lens[:2].tolist() == [0, 0]
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert metadata.helix_position_offsets[:2].tolist() == [9, 15]
+    assert metadata.helix_is_inactive_rank[:2].tolist() == [False, True]
+    assert metadata.helix_global_kv_lens[:2].tolist() == [10, 16]
+
+
+def test_spec_batch_slot_ids_join_a_pack_issued_after_prepare() -> None:
+    metadata = SpecMetadata(
+        max_num_requests=8,
+        max_draft_len=1,
+        max_total_draft_tokens=1,
+        spec_dec_mode=SpeculativeDecodingMode.MTP,
+        use_rejection_sampling=True,
+    )
+    metadata.runtime_draft_len = 1
+    metadata.prepare_rejection_sampling_buffers()
+    assert metadata.batch_slot_ids is not None
+    metadata.batch_slot_ids.fill_(-1)
+
+    slots = [5, 1, 7]
+    requests = [
+        SimpleNamespace(
+            sampling_config=SimpleNamespace(
+                temperature=None, top_k=None, top_p=None, min_p=None, seed=None
+            ),
+            state=LlmRequestState.GENERATION_IN_PROGRESS,
+            py_seq_slot=slot,
+            py_request_id=100 + idx,
+            py_spec_sampling_params=None,
+            py_logits_post_processors=None,
+        )
+        for idx, slot in enumerate(slots)
+    ]
+
+    step_pack = _PackIssuedAfterPrepare(_device())
+    with step_inputs.active(step_pack):
+        step_inputs.begin()
+        metadata.populate_sampling_params_for_one_model(requests)
+        assert [dst_ptr for dst_ptr, _, _ in step_pack.h2d] == [
+            metadata.batch_slot_ids.data_ptr(),
+        ]
+        torch.cuda.synchronize()
+        assert metadata.batch_slot_ids.tolist() == [-1] * 8
+        step_inputs.flush()
+    torch.cuda.synchronize()
+
+    assert metadata.batch_slot_ids[:3].tolist() == slots
+    assert metadata.batch_slot_ids[3:].tolist() == [-1] * 5
+
+
 def test_skip_cache_copies_join_the_active_pack(pack):
     skip_cache = H2DSkipCache()
     dst = _zeros(3)
@@ -607,11 +715,11 @@ def test_threads_with_their_own_packs_keep_them_apart():
     assert dsts[1].tolist() == [2] * 4
 
 
-def _random_pack_run(parallel: bool, seed: int, overlap: bool):
+def _random_pack_run(parallel: bool, seed: int, overlap: bool, cpp: bool = False):
     """Stage a fixed random mix of host copies (2-D page-table rows included) and device copies that read a host
     copy's destination; return every destination after the flush."""
     g = torch.Generator().manual_seed(seed)
-    pack = StepInputPack(_device(), parallel_scatter=parallel)
+    pack = StepInputPack(_device(), parallel_scatter=parallel, cpp_scatter=cpp)
     big = _zeros(4096)
     table = torch.zeros((8, 64), dtype=torch.int32, device=_device())
     out = _zeros(256)
@@ -679,6 +787,30 @@ def test_parallel_scatter_is_bitwise_for_every_copy_count(count):
     assert torch.equal(mirror.cpu(), values.flatten())
     variants = _compiled_variants(step_inputs._parallel_scatter_kernel)
     assert variants in (-1, 1, 2), variants  # at most one per DEVICE_SRC
+
+
+@pytest.mark.parametrize("overlap", [False, True], ids=["disjoint", "overlapping"])
+@pytest.mark.parametrize("seed", [0])
+def test_cpp_scatter_writes_what_the_parallel_scatter_writes_without_triton(
+    seed, overlap, monkeypatch
+):
+    """cpp_scatter: an order-free pack takes the native serial scatter instead of the Triton parallel one."""
+    from triton.runtime import jit
+
+    parallel = _random_pack_run(True, seed, overlap)
+    launches = []
+    run = jit.JITFunction.run
+
+    def counted(fn, *args, **kwargs):
+        launches.append(fn)
+        return run(fn, *args, **kwargs)
+
+    monkeypatch.setattr(jit.JITFunction, "run", counted)
+    native = _random_pack_run(True, seed, overlap, cpp=True)
+    monkeypatch.undo()
+    for a, b in zip(parallel, native):
+        assert torch.equal(a, b)
+    assert launches == []
 
 
 def test_parallel_scatter_only_for_order_free_packs():
@@ -978,11 +1110,13 @@ def test_replay_with_a_different_pack_issues_its_copies_eagerly(early):
     runner = object.__new__(CUDAGraphRunner)
     runner.graph_metadata = {key: {"attn_metadata": metadata, "spec_metadata": None}}
     runner.shared_static_tensors = {"input_ids": a, "position_ids": b.view(1, 16)}
-    runner.config = SimpleNamespace(use_mrope=False)
+    runner.config = SimpleNamespace(use_mrope=False, stage_decode_inputs=False)
     runner._check_strict_buffer_stability = lambda meta: None
     runner._get_num_tokens_for_key = lambda key: 16
     runner._step_input_prologue_keys = {key: captured}
+    runner._prologue_copiers = {}
     runner._pre_replay_hooks = []
+    runner._hostfunc_graph_keys = set()
     runner.graphs = {key: graph}
     runner.graph_outputs = {key: out}
     inputs = {
