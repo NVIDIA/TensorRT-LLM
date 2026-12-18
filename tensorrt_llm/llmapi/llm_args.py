@@ -7243,56 +7243,17 @@ RemoteTransportConfig: TypeAlias = Annotated[
     Field(discriminator="kind"),
 ]
 
-_DonationBytes: TypeAlias = Union[Annotated[StrictInt,
-                                            PydanticField(ge=0, le=0)],
-                                  Annotated[StrictInt,
-                                            PydanticField(
-                                                ge=REMOTE_CACHE_CHUNK_BYTES)]]
-
 
 class RemoteDonorConfig(StrictBaseModel):
     """Host memory this rank donates to remote cache levels."""
 
-    size: Union[Annotated[StrictInt, PydanticField(
-        ge=0, le=0
-    )], Annotated[int, PydanticField(ge=REMOTE_CACHE_CHUNK_BYTES)]] = Field(
-        default=0,
+    size: int = Field(
+        ge=REMOTE_CACHE_CHUNK_BYTES,
         status="prototype",
         description=
-        "Default bytes per rank. Zero skips donation. Each donor publishes whole 1 GiB chunks."
-    )
-
-    size_per_node: list[_DonationBytes] | None = Field(
-        default=None,
-        min_length=1,
-        status="prototype",
-        description=
-        "Bytes per rank on each node, indexed by rank // gpus_per_node. Missing nodes use size."
-    )
-
-    size_per_rank: dict[NonNegativeInt, _DonationBytes] | None = Field(
-        default=None,
-        status="prototype",
-        description=
-        "Bytes by global rank. These values override size_per_node and size. Zero skips this rank."
-    )
-
-    @model_validator(mode="after")
-    def validate_donation(self) -> 'RemoteDonorConfig':
-        if not (self.size or any(self.size_per_node or ()) or any(
-            (self.size_per_rank or {}).values())):
-            raise ValueError(
-                "remote_cache_config.donor requires a positive donation")
-        return self
-
-    def size_for_rank(self, rank: int, gpus_per_node: int) -> int:
-        """Return the configured bytes before rounding down to whole chunks."""
-        if self.size_per_rank is not None and rank in self.size_per_rank:
-            return self.size_per_rank[rank]
-        node = rank // gpus_per_node
-        if self.size_per_node is not None and node < len(self.size_per_node):
-            return self.size_per_node[node]
-        return self.size
+        "Bytes donated for the lifetime of the process, in whole 1 GiB chunks "
+        "(a remainder below one chunk is not donated; the rank logs the size "
+        "it donates).")
 
 
 class RemoteExpectedDonorsConfig(StrictBaseModel):

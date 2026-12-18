@@ -752,7 +752,7 @@ def test_hot_prefetch_excludes_busy_requests_and_respects_pool_budgets() -> None
     manager.impl.get_life_cycle_pool_group_indices.return_value = [0, 1, 1]
     manager.impl.get_storage_statistics.return_value = [
         SimpleNamespace(total=100, free=65, evictable=0),
-        SimpleNamespace(total=40, free=10, evictable=30),
+        SimpleNamespace(total=40, free=10, evictable=0),
     ]
     # Pool 1 needs two slots per block. After reserving six slots, only two blocks fit.
     manager.impl.probe_reuse.side_effect = [9, 8]
@@ -813,7 +813,7 @@ def test_hot_tier_requires_independent_scheduling(tp, cp, attention_dp, enabled)
     assert executor._hot_tier_maintenance_enabled() is enabled
 
 
-def test_hot_prefetch_preserves_free_slots_and_caps_joint_reuse() -> None:
+def _make_hot_prefetch_manager(pool: SimpleNamespace) -> KVCacheManagerV2:
     manager = object.__new__(KVCacheManagerV2)
     manager.impl = Mock()
     manager._can_evict = True
@@ -826,23 +826,83 @@ def test_hot_prefetch_preserves_free_slots_and_caps_joint_reuse() -> None:
     manager.proactive_evict_pct = 20
     manager.cold_prefetch_num_reqs = 2
     manager.impl.get_life_cycle_pool_group_indices.return_value = [0]
-    pool = SimpleNamespace(total=100, free=5, evictable=95)
     manager.impl.get_storage_statistics.return_value = [pool]
+    return manager
+
+
+def test_hot_prefetch_preserves_headroom_and_caps_joint_reuse() -> None:
+    pool = SimpleNamespace(total=100, free=5, evictable=10)
+    manager = _make_hot_prefetch_manager(pool)
     manager.impl.probe_reuse.return_value = 8
     req = SimpleNamespace(py_request_id=7, lora_task_id=None, cache_salt=None)
     draft = Mock()
     draft.probe_context_reuse.return_value = 8
     assert not manager.maintain_hot_tier([req], draft)
-    pool.free = 20
+    pool.free, pool.evictable = 15, 0
     assert not manager.maintain_hot_tier([req], draft)
     draft.probe_context_reuse.assert_not_called()
-    pool.free = 22
+    pool.free, pool.evictable = 15, 2
     scoring = SimpleNamespace(py_request_id=6, py_prompt_logprobs=0, is_dummy=False)
     with patch.object(manager, "_context_reuse_tokens", return_value=list(range(8))) as tokens:
         assert manager.maintain_hot_tier([scoring, req], draft) == [6, 7]
     draft.probe_context_reuse.assert_called_once_with(req)
     tokens.assert_called_once_with(req, reuse_limit=8)
     manager.impl.prefetch_reuse.assert_called_once()
+
+
+def test_prefetch_spends_proactive_eviction_slots_across_passes() -> None:
+    pool = SimpleNamespace(total=100, free=0, evictable=100)
+    manager = _make_hot_prefetch_manager(pool)
+    manager.proactive_evict_pct = 15
+    manager.cold_prefetch_num_reqs = 8
+    manager.impl.probe_reuse.return_value = 60  # 15 blocks
+
+    def evict(pct: float) -> None:
+        assert pct == 15
+        pool.free += 5
+        pool.evictable -= 5
+
+    manager.impl.proactive_evict.side_effect = evict
+    executor = object.__new__(PyExecutor)
+    executor.kv_cache_manager = manager
+    executor.enable_joint_kv_cache_reuse = False
+    executor.previous_batch = None
+    executor._hot_prefetch_checked_ids = set()
+    manager.kv_cache_map = {}
+    req = SimpleNamespace(
+        py_request_id=9,
+        is_first_context_chunk=True,
+        is_dummy=False,
+        is_dummy_request=False,
+        is_generation_only_request=False,
+        lora_task_id=None,
+        cache_salt=None,
+    )
+    executor.active_requests = [req]
+    scheduled = Mock()
+    scheduled.all_requests.return_value = []
+    with patch.object(manager, "_context_reuse_tokens", return_value=list(range(60))):
+        for _ in range(2):
+            executor._maintain_kv_hot_tier(scheduled)
+            manager.impl.prefetch_reuse.assert_not_called()
+            assert not executor._hot_prefetch_checked_ids
+        executor._maintain_kv_hot_tier(scheduled)
+    manager.impl.prefetch_reuse.assert_called_once()
+    assert executor._hot_prefetch_checked_ids == {9}
+
+
+@pytest.mark.parametrize("free, evictable, budget", [(5, 95, 5), (10, 8, 3), (80, 20, 25)])
+def test_prefetch_respects_free_slots_admission_and_step_cap(free, evictable, budget):
+    manager = _make_hot_prefetch_manager(SimpleNamespace(total=100, free=free, evictable=evictable))
+    manager.proactive_evict_pct = 0
+    manager.impl.probe_reuse.side_effect = [4 * (budget + 1), 4 * budget]
+    requests = [
+        SimpleNamespace(py_request_id=i, lora_task_id=None, cache_salt=None) for i in range(2)
+    ]
+    with patch.object(manager, "_context_reuse_tokens", side_effect=[[1], [2]]):
+        manager.maintain_hot_tier(requests)
+    manager.impl.prefetch_reuse.assert_called_once()
+    assert manager.impl.prefetch_reuse.call_args.args[1] == [2]
 
 
 class TestConstruction:

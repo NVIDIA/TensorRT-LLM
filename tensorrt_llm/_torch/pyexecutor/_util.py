@@ -1345,8 +1345,6 @@ class KvCacheCreator:
     # estimation so that clients do not wait out the warmup; the final target
     # manager takes it over.
     _remote_donor: Optional["RemoteMemDonor"] = None
-    # This includes zero-byte ranks. Keep the common remote config for initialization collectives.
-    _peer_donations_started: bool = False
     # The donation handed to the final target manager (close_remote_donor).
     _handed_remote_donor: Optional["RemoteMemDonor"] = None
 
@@ -2919,7 +2917,6 @@ class KvCacheCreator:
             layer_specs=draft_specs or unified_layer_specs,
             shared_draft_block_width=shared_draft_block_width,
             remote_donor=remote_donor,
-            peer_donations_started=self._peer_donations_started,
             guaranteed_no_evict=(issubclass(kv_cache_manager_cls,
                                             KVCacheManagerV2)
                                  and not estimating_kv_cache
@@ -5051,16 +5048,12 @@ class KvCacheCreator:
         if (remote_config is None or remote_config.donor is None
                 or self._remote_donor is not None):
             return
-        from .kv_cache.remote_donor import donation_for_rank, start_donation
-        donation = donation_for_rank(remote_config, self._mapping)
-        self._peer_donations_started = True
-        if donation is None:
-            return
+        from .kv_cache.remote_donor import start_donation
         kv_config = self._kv_cache_config
         strict_host_tier = (kv_config.host_cache_bind_to_gpu_numa_node
                             and kv_config.host_cache_size != 0)
         self._remote_donor = start_donation(
-            donation,
+            remote_config,
             torch.cuda.current_device(),
             prefer_gpu_numa_node=not strict_host_tier,
         )
@@ -5349,7 +5342,6 @@ def _create_kv_cache_manager(
         gen_preemption_headroom: int = 0,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
-        peer_donations_started: bool = False,
         **draft_cache_kwargs) -> KVCacheManager:
     """
     Args:
@@ -5528,7 +5520,6 @@ def _create_kv_cache_manager(
         manager_extra_kwargs[
             "shared_draft_block_width"] = shared_draft_block_width
         manager_extra_kwargs["remote_donor"] = remote_donor
-        manager_extra_kwargs["peer_donations_started"] = peer_donations_started
         manager_extra_kwargs[
             "gen_completion_reservation"] = gen_completion_reservation
         manager_extra_kwargs["guaranteed_no_evict"] = guaranteed_no_evict

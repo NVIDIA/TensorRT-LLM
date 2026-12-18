@@ -476,7 +476,6 @@ def _make_manager_for_cache_tier_test(
     dtype: DataType = DataType.HALF,
     layer_specs: list[KVCacheLayerSpec] | None = None,
     remote_donor: object | None = None,
-    peer_donations_started: bool = False,
     manager_cls: type = KVCacheManagerV2,
     kv_connector_manager: object | None = None,
 ) -> tuple[KVCacheManagerV2, Mock]:
@@ -588,7 +587,6 @@ def _make_manager_for_cache_tier_test(
             execution_stream=Mock(),
             cold_page_codec_provider=cold_page_codec_provider,
             remote_donor=remote_donor,
-            peer_donations_started=peer_donations_started,
             kv_connector_manager=kv_connector_manager,
         )
     return manager, impl_constructor
@@ -2579,41 +2577,6 @@ class TestRemoteTierInitStatus:
         ):
             manager.shutdown()
         donor.close.assert_called_once_with(None)
-
-    @pytest.mark.cpu_only
-    @pytest.mark.parametrize(
-        "is_draft, started, host_size", [(False, True, 0), (False, True, None), (True, False, None)]
-    )
-    def test_zero_donor_syncs_without_charging_placed_peer_memory(
-        self, tmp_path, is_draft, started, host_size
-    ) -> None:
-        config = KvCacheConfig(
-            max_gpu_total_bytes=16 << 20,
-            host_cache_size=host_size,
-            remote_cache_config={
-                "directory": str(tmp_path),
-                "transport": {"kind": "fabric"},
-                "donor": {"size_per_rank": {0: 0, 1: 1 << 50}},
-            },
-        )
-        with (
-            patch(
-                f"{self.module}._sync_kv_cache_manager_init_status",
-                side_effect=lambda status, mapping: status,
-            ) as sync,
-            patch(f"{self.module}.get_host_memory_limits", return_value=(2, 8 << 30, 8 << 30)),
-            patch("tensorrt_llm._torch.pyexecutor.kv_cache.remote_donor.start_donation") as start,
-        ):
-            manager, _ = _make_manager_for_cache_tier_test(
-                config,
-                [Mock()],
-                is_draft=is_draft,
-                peer_donations_started=started,
-                mapping=Mapping(world_size=2, tp_size=2, rank=0, gpus_per_node=2),
-            )
-        sync.assert_called_once_with(_KVCacheManagerInitStatus.OK, manager.mapping)
-        start.assert_not_called()
-        assert manager.remote_donor is None
 
     @pytest.mark.cpu_only
     def test_draft_waits_for_the_targets_donation_instead_of_charging_it_again(

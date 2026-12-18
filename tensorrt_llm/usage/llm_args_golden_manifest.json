@@ -1032,11 +1032,6 @@
       "path": "kv_cache_config.remote_cache_config.donor.size"
     },
     {
-      "capture_policy": "list[int]|none",
-      "kind": "value",
-      "path": "kv_cache_config.remote_cache_config.donor.size_per_node"
-    },
-    {
       "capture_policy": "float",
       "kind": "value",
       "path": "kv_cache_config.remote_cache_config.level.donor_wait_timeout_s"

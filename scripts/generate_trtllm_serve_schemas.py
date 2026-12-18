@@ -282,16 +282,6 @@ def _cross_field_rules(definitions: dict) -> None:
     def when(condition: dict, then: dict) -> dict:
         return {"if": condition, "then": then}
 
-    # RemoteDonorConfig.validate_donation(). JSON object keys represent nonnegative ranks.
-    donor = definitions["RemoteDonorConfig"]
-    donor["properties"]["size_per_rank"]["propertyNames"] = {"pattern": "^[0-9]+$"}
-    donor["anyOf"] = [
-        _is_set_to("size", {"exclusiveMinimum": 0}),
-        _is_set_to("size_per_node", {"type": "array", "contains": {"exclusiveMinimum": 0}}),
-        _is_set_to(
-            "size_per_rank", {"type": "object", "not": {"additionalProperties": {"const": 0}}}
-        ),
-    ]
     # RemoteCacheConfig.validate_remote_cache().
     definitions["RemoteCacheConfig"]["anyOf"] = [
         {"required": ["donor"], "properties": {"donor": {"type": "object"}}},

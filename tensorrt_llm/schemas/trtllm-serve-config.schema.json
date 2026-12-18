@@ -7627,124 +7627,19 @@
     },
     "RemoteDonorConfig": {
       "additionalProperties": false,
-      "anyOf": [
-        {
-          "properties": {
-            "size": {
-              "exclusiveMinimum": 0
-            }
-          },
-          "required": [
-            "size"
-          ]
-        },
-        {
-          "properties": {
-            "size_per_node": {
-              "contains": {
-                "exclusiveMinimum": 0
-              },
-              "type": "array"
-            }
-          },
-          "required": [
-            "size_per_node"
-          ]
-        },
-        {
-          "properties": {
-            "size_per_rank": {
-              "not": {
-                "additionalProperties": {
-                  "const": 0
-                }
-              },
-              "type": "object"
-            }
-          },
-          "required": [
-            "size_per_rank"
-          ]
-        }
-      ],
       "description": "Host memory this rank donates to remote cache levels.",
       "properties": {
         "size": {
-          "anyOf": [
-            {
-              "maximum": 0,
-              "minimum": 0,
-              "type": "integer"
-            },
-            {
-              "minimum": 1073741824,
-              "type": "integer"
-            }
-          ],
-          "default": 0,
-          "description": "Default bytes per rank. Zero skips donation. Each donor publishes whole 1 GiB chunks.",
+          "description": "Bytes donated for the lifetime of the process, in whole 1 GiB chunks (a remainder below one chunk is not donated; the rank logs the size it donates).",
+          "minimum": 1073741824,
           "status": "prototype",
-          "title": "Size"
-        },
-        "size_per_node": {
-          "anyOf": [
-            {
-              "items": {
-                "anyOf": [
-                  {
-                    "maximum": 0,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  {
-                    "minimum": 1073741824,
-                    "type": "integer"
-                  }
-                ]
-              },
-              "minItems": 1,
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Bytes per rank on each node, indexed by rank // gpus_per_node. Missing nodes use size.",
-          "status": "prototype",
-          "title": "Size Per Node"
-        },
-        "size_per_rank": {
-          "anyOf": [
-            {
-              "additionalProperties": {
-                "anyOf": [
-                  {
-                    "maximum": 0,
-                    "minimum": 0,
-                    "type": "integer"
-                  },
-                  {
-                    "minimum": 1073741824,
-                    "type": "integer"
-                  }
-                ]
-              },
-              "type": "object"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Bytes by global rank. These values override size_per_node and size. Zero skips this rank.",
-          "propertyNames": {
-            "pattern": "^[0-9]+$"
-          },
-          "status": "prototype",
-          "title": "Size Per Rank"
+          "title": "Size",
+          "type": "integer"
         }
       },
+      "required": [
+        "size"
+      ],
       "title": "RemoteDonorConfig",
       "type": "object"
     },

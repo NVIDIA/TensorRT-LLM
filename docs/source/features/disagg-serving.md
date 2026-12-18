@@ -606,8 +606,8 @@ Configure each worker in its serving YAML. This example gives the worker a local
 kv_cache_config:
   use_kv_cache_manager_v2: true
   host_cache_size: 8589934592
-  proactive_evict_pct: 10
-  cold_prefetch_num_reqs: 2
+  proactive_evict_pct: 15
+  cold_prefetch_num_reqs: 8
 ```
 
 Both options default to zero. To enable either option, use KV cache manager V2.
@@ -623,7 +623,9 @@ can delay the scheduler while it waits for I/O.
 - `proactive_evict_pct` sets the target percentage of free slots in each hot pool, from 0 to 50.
   One pass moves at most 5% of a pool, with a minimum burst limit of one slot.
 - `cold_prefetch_num_reqs` limits the queued context requests to check for prefix reuse on each pass.
-  Enable block reuse. The scheduler checks each queued request once. Prefetch uses only free slots above the larger of 15% and the eviction target.
+  Enable block reuse. Prefetch reserves 15% of each pool for admission across free and evictable slots.
+  It can use slots that proactive eviction just freed. It cannot request additional evictions.
+  Each pass uses at most 25% of each pool. A prefix that fits at the target can retry as slots become free.
   It respects the request's reuse limit and the common prefix for joint draft and target caches.
   This option is independent of `disk_prefetch_num_reqs`, which moves pages to the host tier.
 
@@ -631,25 +633,6 @@ For remote KV storage, configure the transport under `kv_cache_config.remote_cac
 With `transport: {kind: fabric}`, the default codec copies pages directly between hot pools and mapped fabric memory.
 The driver batches independent copies where supported. Otherwise, it submits individual copies on the same stream.
 Custom codecs still encode and decode through staging. These settings do not change the context-to-generation transceiver.
-
-A donor worker can select different amounts of host memory by node and global rank.
-
-```yaml
-kv_cache_config:
-  use_kv_cache_manager_v2: true
-  remote_cache_config:
-    directory: /shared/job/kv
-    transport: {kind: fabric}
-    donor:
-      size: 1073741824
-      size_per_node: [0, 2147483648]
-      size_per_rank: {2: 1073741824}
-```
-
-Each entry specifies bytes **per rank**. A rank override takes precedence over the node entry at `rank // gpus_per_node`.
-Missing nodes use `size`, which defaults to zero. Zero skips donation. Positive values must cover at least one GiB.
-Each donor publishes only whole GiB chunks. Count only participating ranks in `level.expected.num_donors`.
-Use a private shared directory for each job. The separate `store_host_donor.startup_size_per_node` sets a node total for the store.
 
 ### Deferred KV cache release on generation servers (prototype)
 

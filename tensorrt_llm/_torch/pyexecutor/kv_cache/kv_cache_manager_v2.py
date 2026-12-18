@@ -2840,7 +2840,6 @@ class KVCacheManagerV2(BaseResourceManager):
         draft_pool_fixes: bool = False,
         gen_completion_reservation: bool = False,
         guaranteed_no_evict: bool = False,
-        peer_donations_started: bool = False,
         **kwargs,
     ) -> None:
         # A donation started before this manager (remote_donor.start_donation) is owned from here and closed by
@@ -2849,9 +2848,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if not is_draft:
             self._remote_donor = remote_donor
             if remote_config is not None and remote_config.donor is not None:
-                from .remote_donor import donation_for_rank
-
-                self._planned_donation = donation_for_rank(remote_config, mapping)
+                self._planned_donation = remote_config
         self.mapping = mapping
         # Standalone-drafter opt-ins of this manager (see DRAFT_KV_OPT_IN_KWARGS).
         self._draft_kv_reserve_guard = draft_kv_reserve_guard
@@ -3574,7 +3571,8 @@ class KVCacheManagerV2(BaseResourceManager):
             # OOM the host (observed on GB300 NVL72 with 4 ranks/node and
             # ~170GiB device quota each on a 975GiB node).
             remote_config = kv_cache_config.remote_cache_config
-            if remote_donor is not None:
+            donation_started = remote_donor is not None
+            if donation_started:
                 # The co-located ranks started their donations as early as this one: measure with them resident.
                 remote_donor.wait_started()
             local_ranks, mem_available, memlock_limit = get_host_memory_limits(mapping)
@@ -3595,17 +3593,13 @@ class KVCacheManagerV2(BaseResourceManager):
             if (
                 remote_config is not None
                 and remote_config.donor is not None
-                # The target owns all donations. A draft measures memory after target construction.
-                and not is_draft
-                and remote_donor is None
-                and not peer_donations_started
+                and not donation_started
             ):
-                from .remote_donor import node_donation_bytes
-
-                donated = node_donation_bytes(remote_config, mapping, local_ranks)
-                if donated and donated >= mem_available:
+                # Every co-located rank donates this much more, faulted in after this sizing.
+                donated = local_ranks * remote_config.donor.size
+                if donated >= mem_available:
                     remote_init_error = ValueError(
-                        f"remote_cache_config.donor ({donated} bytes on this node) leaves none of the "
+                        f"remote_cache_config.donor.size x {local_ranks} rank(s) leaves none of the "
                         f"{mem_available / (1 << 30):.2f}GiB available host memory to the automatic "
                         "host tier; set kv_cache_config.host_cache_size."
                     )
@@ -11831,12 +11825,12 @@ class KVCacheManagerV2(BaseResourceManager):
         """Start this rank's donation, unless it was started before, and append the remote cache level to
         `cache_tiers`.
 
-        The target owns donations and claims. A draft measures available memory after the target starts."""
+        Both happen once per rank, in the target manager; a draft manager only counts the
+        donation in its automatic host tier."""
         if self.is_draft:
             return
         from .remote_donor import (
             check_remote_capacity,
-            donation_for_rank,
             ensure_rendezvous_directory,
             nixl_ucx_backend_params,
             resolve_rendezvous_directory,
@@ -11852,14 +11846,12 @@ class KVCacheManagerV2(BaseResourceManager):
             nixl_ucx_backend_params(resolve_ucx_devices(transport.ucx_devices)) if nixl else {}
         )
         if remote_config.donor is not None and self._remote_donor is None:
-            donation = donation_for_rank(remote_config, self.mapping)
-            if donation is not None:
-                # Publish before this rank creates its own cache. Clients wait for donors.
-                self._remote_donor = start_donation(
-                    donation,
-                    torch.cuda.current_device(),
-                    prefer_gpu_numa_node=self._donation_prefers_gpu_node,
-                )
+            # This rank's memory joins the pool before its own cache exists: clients wait for donors.
+            self._remote_donor = start_donation(
+                remote_config,
+                torch.cuda.current_device(),
+                prefer_gpu_numa_node=self._donation_prefers_gpu_node,
+            )
         level = remote_config.level
         if level is not None:
             if level.expected is not None:
@@ -13688,8 +13680,7 @@ class KVCacheManagerV2(BaseResourceManager):
     ) -> list[int]:
         """Queue bounded migrations and return the IDs checked during this pass.
 
-        Check each queued request once so a miss cannot block the next request.
-        Admission always performs its own lookup.
+        Retry a prefix that can fit after another eviction pass. Admission performs its own lookup.
         """
         if (
             not self.can_evict
@@ -13705,17 +13696,22 @@ class KVCacheManagerV2(BaseResourceManager):
                 self.impl.proactive_evict(self.proactive_evict_pct)
             if not self.cold_prefetch_num_reqs or not self.enable_block_reuse:
                 return []
-            # Protect the watermark and admission headroom. Prefetch must not evict other pages.
+            # Reserve admission capacity across free and evictable slots. Only spend slots that are
+            # already free, so prefetch cannot force another eviction after the bounded eviction pass.
             groups = self._gpu_slots_per_block()
             stats = self._get_storage_statistics(GPU_LEVEL)
-            reserve_pct = max(15, self.proactive_evict_pct)
             budgets = []
+            target_budgets = []
             for group, slots in groups.items():
                 pool = stats[group]
-                reserve = max(slots, math.ceil(pool.total * reserve_pct / 100))
-                available = pool.free - reserve
-                budgets.append(min(available, pool.total // 4) // slots)
+                reserve = max(slots, math.ceil(pool.total * 0.15))
+                headroom = max(0, pool.free + pool.evictable - reserve)
+                cap = min(headroom, pool.total // 4)
+                budgets.append(min(pool.free, cap) // slots)
+                target = int(pool.total * self.proactive_evict_pct / 100)
+                target_budgets.append(min(max(pool.free, target), cap) // slots)
             budget = min(budgets, default=0)
+            target_budget = min(target_budgets, default=0)
             for req in itertools.islice(candidates, self.cold_prefetch_num_reqs):
                 if budget <= 0:
                     break
@@ -13736,6 +13732,10 @@ class KVCacheManagerV2(BaseResourceManager):
                 )
                 matched = self.impl.probe_reuse(scope, tokens)
                 blocks = (matched + self.tokens_per_block - 1) // self.tokens_per_block
+                if blocks > budget and blocks <= target_budget:
+                    # The eviction burst or a previous prefetch limited this pass.
+                    checked.pop()
+                    continue
                 if not 0 < blocks <= budget:
                     continue
                 if not self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL):
