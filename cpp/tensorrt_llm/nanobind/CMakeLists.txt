@@ -20,6 +20,10 @@ set(TRTLLM_NB_MODULE
 # Native codec of the trtllm.engine.v1 wire, built from its own directory
 add_subdirectory(${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native engine_wire)
 
+# Lock-free direct rank-0 gRPC ring bridge (pure C++20, no protobuf/gRPC dep)
+set(DIRECT_RING_SOURCES
+    ${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native/direct_grpc/ringBridge.cpp)
+
 set(SRCS
     batch_manager/algorithms.cpp
     batch_manager/bindings.cpp
@@ -30,6 +34,7 @@ set(SRCS
     batch_manager/kvCacheManagerV2.cpp
     common/tllmExceptions.cpp
     csa2HostPrep/csa2HostPrep.cpp
+    ${DIRECT_RING_SOURCES}
     ${ENGINE_WIRE_SOURCES}
     executor/bindings.cpp
     executor/executorConfig.cpp
@@ -64,6 +69,9 @@ if(ENABLE_BOLT_COMPATIBLE)
 else()
   nanobind_add_module(${TRTLLM_NB_MODULE} ${SRCS})
 endif()
+
+target_include_directories(
+  ${TRTLLM_NB_MODULE} PRIVATE ${TRT_LLM_ROOT_DIR}/tensorrt_llm/executor/native)
 
 if(ENABLE_NANOBIND_PROFILING)
   file(STRINGS "${nanobind_SOURCE_DIR}/src/nb_func.cpp" TRTLLM_NB_HOOK

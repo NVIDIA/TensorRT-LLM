@@ -562,7 +562,311 @@ def test_vanilla_local_topk_uses_trtllm_pool_coordinates():
 
     expected = torch.tensor([[448, 961, -1], [767, 1216, -1]], dtype=torch.int32)
     torch.testing.assert_close(actual, expected)
-    metadata._ensure_pool_view_cached.assert_called_once_with()
+    metadata._ensure_pool_view_cached.assert_called_once_with(local_layer_idx=1)
+
+
+@pytest.mark.cpu_only
+def test_vanilla_indexer_skips_negative_unowned_slot_mappings():
+    """Unowned Helix tokens carry -1 slot mappings and must leave the Vanilla K cache untouched."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.vanilla_backend import DSAVanillaIndexer
+
+    # Case 1: FP8 mixed unowned (-1) and owned rows.
+    indexer = object.__new__(DSAVanillaIndexer)
+    indexer.layer_idx = 0
+    indexer.head_dim = 8
+    indexer.use_fp4 = False
+    cache = torch.full((64,), 0x5A, dtype=torch.uint8)
+    metadata = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(get_indexer_k_cache_buffers=lambda _idx: cache),
+        slot_mapping_fp8=torch.tensor([-1, 16], dtype=torch.int64),
+        slot_mapping_scale=torch.tensor([-1, 32], dtype=torch.int64),
+    )
+    k_fp8 = torch.tensor(
+        [[1, 2, 3, 4, 5, 6, 7, 8], [11, 12, 13, 14, 15, 16, 17, 18]], dtype=torch.uint8
+    )
+    k_scale = torch.tensor([[1.0], [2.0]], dtype=torch.float32)
+    indexer._update_k_cache(k_fp8, k_scale, metadata)
+    assert torch.all(cache[:16] == 0x5A)
+    assert cache[16:24].tolist() == [11, 12, 13, 14, 15, 16, 17, 18]
+    assert torch.all(cache[24:32] == 0x5A)
+    assert (
+        cache[32:36].tolist() == torch.tensor([2.0], dtype=torch.float32).view(torch.uint8).tolist()
+    )
+    assert torch.all(cache[36:] == 0x5A)
+
+    # Case 2: All-invalid (-1) rows must be a complete no-op.
+    cache_all_invalid = torch.full((64,), 0x3C, dtype=torch.uint8)
+    md_invalid = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(
+            get_indexer_k_cache_buffers=lambda _idx: cache_all_invalid
+        ),
+        slot_mapping_fp8=torch.tensor([-1, -1], dtype=torch.int64),
+        slot_mapping_scale=torch.tensor([-1, -1], dtype=torch.int64),
+    )
+    indexer._update_k_cache(k_fp8, k_scale, md_invalid)
+    assert torch.all(cache_all_invalid == 0x3C)
+
+    # Case 3: FP4 packed data + packed UE8M0 scale with mixed unowned (-1) and owned rows.
+    indexer_fp4 = object.__new__(DSAVanillaIndexer)
+    indexer_fp4.layer_idx = 0
+    indexer_fp4.head_dim = 8
+    indexer_fp4.use_fp4 = True
+    cache_fp4 = torch.full((64,), 0x5A, dtype=torch.uint8)
+    md_fp4 = SimpleNamespace(
+        kv_cache_manager=SimpleNamespace(get_indexer_k_cache_buffers=lambda _idx: cache_fp4),
+        slot_mapping_fp8=torch.tensor([-1, 12], dtype=torch.int64),
+        slot_mapping_scale=torch.tensor([-1, 28], dtype=torch.int64),
+    )
+    k_fp4 = torch.tensor([[1, 2, 3, 4], [21, 22, 23, 24]], dtype=torch.uint8)
+    scale_fp4 = torch.tensor([[7, 8, 9, 10], [31, 32, 33, 34]], dtype=torch.uint8)
+    indexer_fp4._update_k_cache(k_fp4, scale_fp4, md_fp4)
+    assert torch.all(cache_fp4[:12] == 0x5A)
+    assert cache_fp4[12:16].tolist() == [21, 22, 23, 24]
+    assert torch.all(cache_fp4[16:28] == 0x5A)
+    assert cache_fp4[28:32].tolist() == [31, 32, 33, 34]
+    assert torch.all(cache_fp4[32:] == 0x5A)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("enable_helix", [False, True])
+def test_helix_disables_skip_indexer_for_gen_reqs(enable_helix):
+    """Short generation steps must not skip the indexer under Helix CP."""
+    md = object.__new__(DSAtrtllmAttentionMetadata)
+    md._num_contexts = 0
+    md._num_generations = 1
+    md._seq_lens = torch.tensor([1], dtype=torch.int32)
+    md.enable_helix = enable_helix
+    md.enable_indexer_skip = True
+    md.num_sparse_topk = 2048
+    md.kv_cache_params = SimpleNamespace(num_extra_kv_tokens=0)
+    md.dense_topk_on_device = False
+    md.prepare_dense_topk_indices = lambda *args, **kwargs: None
+    md.prepare_for_skip_indexer(torch.tensor([8], dtype=torch.int32))
+    assert md.skip_indexer_for_gen_reqs is (not enable_helix)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("mode", ["no_hook", "coalesced", "disjoint"])
+def test_recompute_slot_mappings_helix_host_gen_slot_rows_hook(mode):
+    """Optional ``helix_host_gen_slot_rows`` hook coalesces overlapping uploads and appends disjoint ones."""
+    from tensorrt_llm._torch.attention.backends.sparse.dsa.indexer import Indexer, IndexerParams
+
+    class _TrackedBuffer:
+        def __init__(self, n: int):
+            self.data = torch.full((n,), -9, dtype=torch.int64)
+            self.slices: list[slice] = []
+
+        def __getitem__(self, key):
+            buf = self
+
+            class _View:
+                def copy_(self, src, non_blocking=False):
+                    buf.slices.append(key)
+                    buf.data[key] = src
+
+            return _View()
+
+    fp8_dst = _TrackedBuffer(10)
+    scale_dst = _TrackedBuffer(10)
+    host_fp8 = torch.full((10,), -9, dtype=torch.int64)
+    host_scale = torch.full((10,), -9, dtype=torch.int64)
+    params = IndexerParams(
+        num_contexts=0,
+        num_generations=1,
+        num_ctx_tokens=0,
+        head_dim=128,
+        quant_block_size=128,
+        tokens_per_block=4,
+        compress_ratio=1,
+        request_ids=[0],
+        num_past_tokens=[0],
+        seq_lens=torch.tensor([2], dtype=torch.int32),
+        data_bytes_per_token=128,
+    )
+    md = SimpleNamespace(
+        enable_helix=True,
+        num_generations=1,
+        host_indexer_k_cache_block_offsets=torch.tensor([[0, 1]], dtype=torch.int32),
+        host_slot_mapping_fp8=host_fp8,
+        host_slot_mapping_scale=host_scale,
+        slot_mapping_fp8=fp8_dst,
+        slot_mapping_scale=scale_dst,
+    )
+    if mode == "coalesced":
+
+        def _rewrite(_params):
+            md.host_slot_mapping_fp8[1:4] = torch.tensor([-1, 777, 888], dtype=torch.int64)
+            md.host_slot_mapping_scale[1:4] = torch.tensor([-1, 77, 88], dtype=torch.int64)
+            return slice(1, 4)
+
+        md.helix_host_gen_slot_rows = _rewrite
+    elif mode == "disjoint":
+
+        def _rewrite(_params):
+            md.host_slot_mapping_fp8[5:7] = torch.tensor([555, 666], dtype=torch.int64)
+            md.host_slot_mapping_scale[5:7] = torch.tensor([55, 66], dtype=torch.int64)
+            return slice(5, 7)
+
+        md.helix_host_gen_slot_rows = _rewrite
+
+    Indexer.recompute_slot_mappings(md, params)
+    if mode == "no_hook":
+        assert fp8_dst.slices == [slice(None, 2, None)]
+        assert scale_dst.slices == [slice(None, 2, None)]
+        assert torch.equal(fp8_dst.data[:2], host_fp8[:2])
+    elif mode == "coalesced":
+        assert fp8_dst.slices == [slice(0, 4, None)]
+        assert scale_dst.slices == [slice(0, 4, None)]
+        assert fp8_dst.data[1:4].tolist() == [-1, 777, 888]
+        assert scale_dst.data[1:4].tolist() == [-1, 77, 88]
+    else:
+        assert fp8_dst.slices == [slice(0, 2, None), slice(5, 7, 1)]
+        assert scale_dst.slices == [slice(0, 2, None), slice(5, 7, 1)]
+        assert fp8_dst.data[5:7].tolist() == [555, 666]
+        assert scale_dst.data[5:7].tolist() == [55, 66]
+
+
+@pytest.mark.cpu_only
+def test_sparse_attn_predict_nvfp4_context_uses_local_layer_pool(monkeypatch):
+    """Mixed-pool ``sparse_attn_predict`` dispatches NVFP4 gather per layer pool dtype,
+    not by manager dtype alone."""
+    import tensorrt_llm.bindings
+
+    slots, nvfp4_pages, fp8_pages, tokens_per_block, head_dim = 5, 22, 2, 64, 576
+    nvfp4_pool = torch.zeros(
+        slots, nvfp4_pages, 1, tokens_per_block * head_dim // 2, dtype=torch.int8
+    )
+    fp8_pool = torch.zeros(
+        slots, fp8_pages, 1, tokens_per_block * head_dim, dtype=torch.float8_e4m3fn
+    )
+    pools = {3: nvfp4_pool, 91: fp8_pool}
+    asked: list[int] = []
+
+    def get_primary_pool(layer_idx: int) -> torch.Tensor:
+        asked.append(layer_idx)
+        return pools[layer_idx]
+
+    manager = SimpleNamespace(
+        dtype=tensorrt_llm.bindings.DataType.NVFP4,
+        tokens_per_block=tokens_per_block,
+        head_dim=head_dim,
+        mla_kv_cache_residual_dim=64,
+        get_primary_pool=get_primary_pool,
+        get_unique_primary_pool=lambda: (_ for _ in ()).throw(
+            AssertionError("mixed manager must not call get_unique_primary_pool")
+        ),
+        get_primary_pool_page_index_params=lambda layer_idx: (
+            (nvfp4_pages, layer_idx + 4) if layer_idx == 3 else (fp8_pages, 0)
+        ),
+    )
+
+    topk_indices = torch.tensor([[0, 1, 2, 3], [1, 2, 3, 4]], dtype=torch.int32)
+    metadata = SimpleNamespace(
+        kv_cache_manager=manager,
+        num_ctx_tokens=2,
+        num_tokens=2,
+        num_contexts=1,
+        num_seqs=1,
+        num_ctx_mla_kv_tokens=8,
+        shared_topk_indices=topk_indices,
+        block_table=torch.arange(4, dtype=torch.int32).view(1, 4),
+        req_idx_per_token=torch.tensor([0, 0], dtype=torch.int32),
+        ctx_kv_indptr=torch.tensor([0, 8], dtype=torch.int32),
+        host_kv_cache_pool_pointers=torch.zeros(1, dtype=torch.int64),
+        host_kv_cache_pool_mapping=torch.zeros(1, dtype=torch.int32),
+        has_mixed_precision_high_rows=False,
+        nvfp4_mla_context_fp8_scratch=None,
+        in_mtp_draft_loop=False,
+        _pool_cache_valid=False,
+        _cached_pool_key=None,
+        _cached_pool_view=None,
+        _cached_num_pool_tokens=0,
+        _cached_tokens_per_block=0,
+        check_shared_topk_fallback=lambda _local_idx: None,
+    )
+    metadata._ensure_pool_view_cached = MethodType(
+        DSAtrtllmAttentionMetadata._ensure_pool_view_cached, metadata
+    )
+
+    backend = SimpleNamespace(
+        indexer=None,
+        sparse_params=SimpleNamespace(enable_kv_cache_offload=False),
+        get_local_layer_idx=Mock(return_value=3),
+        _nvfp4_mla_kv_scale_quant_orig=torch.ones(1, dtype=torch.float32),
+    )
+    backend._remap_topk_to_global = MethodType(DSATrtllmAttention._remap_topk_to_global, backend)
+    backend._grouped_remap_topk_to_global = Mock(return_value=None)
+
+    gather_calls: list[tuple] = []
+    gen_gather_calls: list[tuple] = []
+    remapped = torch.tensor([[10, 11, 12, 13], [14, 15, 16, 17]], dtype=torch.int32)
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "nvfp4_mla_context_kv_cache_gather",
+        lambda *args: gather_calls.append(args),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "nvfp4_mla_kv_cache_gather",
+        lambda *args: gen_gather_calls.append(args),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        torch.ops.trtllm,
+        "convert_req_index_to_global",
+        lambda *args: remapped,
+        raising=False,
+    )
+
+    forward_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.context_only,
+        sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=[]),
+    )
+    compact_indices, extra = DSATrtllmAttention.sparse_attn_predict(
+        backend,
+        torch.empty((2, 1)),
+        None,
+        metadata,
+        forward_args,
+    )
+
+    assert extra is None
+    assert compact_indices is not None and compact_indices.shape == topk_indices.shape
+    assert set(asked) == {3}
+    assert len(gather_calls) == 1
+    gather_args = gather_calls[0]
+    assert gather_args[9] == 3
+    assert gather_args[12] == nvfp4_pages * tokens_per_block
+    assert gather_args[13] == 7
+    assert gather_args[15] == slots * nvfp4_pages * tokens_per_block
+    assert metadata.nvfp4_mla_context_fp8_scratch is not None
+    assert (
+        forward_args.sparse_runtime_params.aux_kv_cache_pool_ptr
+        == metadata.nvfp4_mla_context_fp8_scratch.data_ptr()
+    )
+
+    # An FP8 layer on the same NVFP4 manager must bypass NVFP4 gather in both context and decode.
+    backend.get_local_layer_idx.return_value = 91
+    for input_type in (AttentionInputType.context_only, AttentionInputType.generation_only):
+        fp8_args = AttentionForwardArgs(
+            attention_input_type=input_type,
+            sparse_backend_args=DSABackendForwardArgs(indexer_intermediates=[]),
+        )
+        out, fp8_extra = DSATrtllmAttention.sparse_attn_predict(
+            backend,
+            torch.empty((2, 1)),
+            None,
+            metadata,
+            fp8_args,
+        )
+        assert fp8_extra is None
+        assert out is remapped
+        assert fp8_args.sparse_runtime_params.aux_kv_cache_pool_ptr is None
+    assert len(gather_calls) == 1
+    assert gen_gather_calls == []
+    assert metadata._cached_pool_view is not None
+    assert metadata._cached_pool_view.data_ptr() == fp8_pool.data_ptr()
 
 
 @pytest.mark.parametrize("kv_layout", ["NHD", "HND"])

@@ -30,6 +30,7 @@ from unittest.mock import Mock
 import pytest
 
 from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+from tensorrt_llm.mapping import CpType, Mapping
 
 pytestmark = pytest.mark.cpu_only
 
@@ -84,13 +85,13 @@ def test_adp_with_cp_and_pp_is_rejected() -> None:
     Only the pp=1 executor loops align gen-init admission across the CP ranks.
     """
     tc = object.__new__(KvCacheTransceiverV2)
-    tc._mapping = _mapping(
+    tc._mapping = Mapping(
         tp_size=2,
         cp_size=2,
         pp_size=2,
         world_size=8,
         enable_attention_dp=True,
-        has_cp_helix=lambda: True,
+        cp_config={"cp_type": CpType.HELIX},
     )
 
     with pytest.raises(ValueError, match=r"pp_size > 1"):

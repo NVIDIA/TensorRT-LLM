@@ -49,7 +49,12 @@ from .modeling_qwen3vl import (
     Qwen3VLInputProcessorBase,
     Qwen3VLModelBase,
 )
-from .modeling_utils import ModelConfig, register_auto_model, register_vision_encoder
+from .modeling_utils import (
+    ModelConfig,
+    register_auto_model,
+    register_vision_encoder,
+    resolve_text_recurrent_state_dtype,
+)
 
 _LANG_PREFIX = "model.language_model."
 
@@ -799,6 +804,8 @@ class _Qwen3_5VLModel(Qwen3VLModelBase):
     ) -> Literal["PYTHON"]:
         """Match the hybrid text decoder's Python disaggregated route."""
         return "PYTHON"
+
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @staticmethod
     def get_recurrent_state_spec(

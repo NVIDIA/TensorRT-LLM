@@ -7,7 +7,7 @@ import pytest
 from tensorrt_llm import SamplingParams
 from tensorrt_llm.llmapi import KvCacheConfig
 
-from ._engine import shortcut_text_engine
+from ._engine import BF16_MEMORY_MIB, shortcut_text_engine
 
 _PASSKEY = "74926"
 _FILLER = (
@@ -29,7 +29,13 @@ def _passkey_prompt(tokenizer, min_tokens: int = 4096) -> str:
 
 
 @pytest.mark.skip_less_device(4)
-@pytest.mark.parametrize("precision", ["bf16", "nvfp4"])
+@pytest.mark.parametrize(
+    "precision",
+    [
+        pytest.param("bf16", marks=pytest.mark.skip_less_device_memory(BF16_MEMORY_MIB)),
+        "nvfp4",
+    ],
+)
 def test_long_context_passkey(model_root, precision):
     # Prompt length exceeds index_topk=2048 so sparse selection must pick the early needle.
     with shortcut_text_engine(
