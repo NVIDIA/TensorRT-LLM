@@ -51,9 +51,11 @@ from ...executor.mpi_session import (MpiCommSession, MpiPoolSession, MpiSession,
 from ...executor.request import (PROFILE_EXPORT_FAILED, PROFILE_START_TIMEOUT,
                                  PROFILE_STOP_TIMEOUT, PROFILE_STOP_TIMEOUT_S,
                                  CancellingRequest, GenerationRequest,
-                                 StartProfileRequest, StopProfileRequest)
+                                 StandbyStreamEnd, StartProfileRequest,
+                                 StopProfileRequest)
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import RPCError, get_unique_ipc_addr
+from ...executor.standby import standby_role
 # yapf: disable
 from ...executor.utils import (AdmissionResponse, EngineDeadError,
                                ErrorResponse, PackedResponses,
@@ -75,7 +77,8 @@ from ..thinking_budget import ThinkingBudgetLogitsProcessor
 from ..tracer import enable_llm_tracer, get_tracer, global_tracer
 from ..utils import (AsyncQueue, ManagedThread, _SyncQueue, enable_llm_debug,
                      logger_debug, print_colored)
-from .executor import GenerationExecutor
+from .executor import (GenerationExecutor, _fetch_managed_metadata,
+                       _invoke_rank0_rpc)
 from .postproc_worker import PostprocWorker
 from .prompt_tail import PromptTailPolicy
 from .result import GenerationResult, IterationResult
@@ -327,10 +330,11 @@ def _create_request_sender(
         error_queue: Queue,
         serve_engine_wire_mode: str = "off",
         *,
-        frontend_postproc: bool = False) -> Optional[_RequestSender]:
+        frontend_postproc: bool = False,
+        managed_standby: bool = False) -> Optional[_RequestSender]:
     """Use one writer for batching, frontend postprocessing, and strict-mode continuations."""
     batch_requests = os.getenv("TRTLLM_PROXY_BATCH_REQUESTS", "0") == "1"
-    if not (batch_requests or frontend_postproc
+    if not (batch_requests or frontend_postproc or managed_standby
             or serve_engine_wire_mode == "strict"):
         return None
     return _RequestSender(request_queue,
@@ -356,6 +360,20 @@ def _validate_serve_engine_prompt_tail(
             and (peer_protocol_minor is None or peer_protocol_minor < 2)):
         raise ValueError(
             "gen_prompt_tail_tokens in strict mode requires protocol v1.2")
+
+
+def _retire_thinking_request(proxy: "GenerationExecutorProxy",
+                             client_id: int) -> Optional["ProxyThinkingBudget"]:
+    """Retire a logical request under the proxy's thinking lock."""
+    thinking = proxy._thinking_requests.pop(client_id, None)
+    if thinking is not None and thinking.request._standby_stream_id is not None:
+        try:
+            proxy._send_request(StandbyStreamEnd(client_id))
+        except (OSError, StrictProtoWireError, zmq.ZMQError) as exc:
+            # Keep the worker gate closed if the final notification is lost.
+            logger.warning("Failed to retire standby stream %d: %s", client_id,
+                           exc)
+    return thinking
 
 
 class GenerationExecutorProxy(GenerationExecutor):
@@ -426,6 +444,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         postproc_worker_config, worker_postproc_config = _serve_engine_postproc_config(
             postproc_worker_config, self._serve_engine_wire_mode)
         _llm_args = worker_kwargs.get("llm_args", None)
+        env_overrides = getattr(_llm_args, "env_overrides", None)
+        self._standby_enabled = standby_role(env_overrides) is not None
         prompt_tail = (_llm_args.gen_prompt_tail_tokens if isinstance(
             _llm_args, TorchLlmArgs) else None)
         self._engine_max_seq_len = getattr(_llm_args, "max_seq_len", None)
@@ -553,6 +573,8 @@ class GenerationExecutorProxy(GenerationExecutor):
 
         # Create RPC client after workers are started (worker starts RPC server)
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
+        if self._engine_dead:
+            self.rpc_client.fail_pending_calls()
         try:
             if self._control_addr is not None:
                 self._connect_control(self._control_addr, self.hmac_key)
@@ -688,7 +710,7 @@ class GenerationExecutorProxy(GenerationExecutor):
         lock = getattr(self, "_thinking_lock", None)
         if lock is not None:
             with lock:
-                thinking = self._thinking_requests.pop(client_id, None)
+                thinking = _retire_thinking_request(self, client_id)
                 active_id = (thinking.active_id
                              if thinking is not None else client_id)
                 if self._results.get(active_id) is result:
@@ -802,6 +824,9 @@ class GenerationExecutorProxy(GenerationExecutor):
             self._engine_dead = True
             pending_results = list(self._results.values())
         dead_error = EngineDeadError(error)
+        client = getattr(self, "rpc_client", None)
+        if client is not None:
+            client.fail_pending_calls()
         pool = self._frontend_postproc_pool
         # Snapshot to avoid mutation-during-iteration; best-effort per result.
         # Use put() (not put_nowait()) so the async _SyncQueue path also wakes
@@ -939,7 +964,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self.request_queue,
                 self._error_queue,
                 self._serve_engine_wire_mode,
-                frontend_postproc=self._frontend_postproc_pool is not None)
+                frontend_postproc=self._frontend_postproc_pool is not None,
+                managed_standby=self._standby_enabled)
             self.result_queue = FusedIpcQueue(
                 frontend_result_addrs[0],
                 is_server=True,
@@ -957,7 +983,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 self.request_queue,
                 self._error_queue,
                 self._serve_engine_wire_mode,
-                frontend_postproc=self._frontend_postproc_pool is not None)
+                frontend_postproc=self._frontend_postproc_pool is not None,
+                managed_standby=self._standby_enabled)
             # TODO[chunweiy]: Unify IpcQueue and FusedIpcQueue
             # Use PULL mode when enable_postprocess_parallel as there are
             # multiple senders from multiple processes.
@@ -1015,6 +1042,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         attach_info = {
             "mode":
             "classic",
+            "standby_enabled":
+            self._standby_enabled,
             "request_addr":
             multi_frontend_request_addr(ipc_dir),
             "result_addrs": [
@@ -1050,6 +1079,8 @@ class GenerationExecutorProxy(GenerationExecutor):
         Args:
             request_id (int): The id of the request to abort.
         """
+        if getattr(self, "_engine_dead", False):
+            return
         # NOTE, it just sends a cancelling request to the request queue, but it
         # may take a while for the request to be cancelled in the worker and
         # send back a finished result.
@@ -1456,7 +1487,7 @@ class GenerationExecutorProxy(GenerationExecutor):
                     if (frontend_postproc is None
                             and (isinstance(res, ErrorResponse)
                                  or res.has_error() or res.result.is_final)):
-                        self._thinking_requests.pop(result.request_id, None)
+                        _retire_thinking_request(self, result.request_id)
             if frontend_postproc is not None:
                 frontend_postproc.submit(res, result,
                                          self._retire_postprocessed_result)
@@ -2246,6 +2277,9 @@ class GenerationExecutorProxy(GenerationExecutor):
                 thinking = ProxyThinkingBudget(request, processor,
                                                effective_max_tokens)
                 wire_request = thinking.request
+                if self._serve_engine_wire_mode == "strict" and getattr(
+                        self, "_standby_enabled", False):
+                    wire_request._standby_stream_id = request.id
 
         prev_wire_generated_only = getattr(request, "_wire_generated_only",
                                            False)
@@ -2371,11 +2405,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                                     unique_reply_rank,
                                     target_ranks,
                                     method=method)
-        kwargs = kwargs or {}
-        remote_call = getattr(self.rpc_client, method)(*args, **kwargs)
-        if non_block:
-            return [remote_call.remote_future()]
-        return [remote_call.remote()]
+        return _invoke_rank0_rpc(self.rpc_client, method, args, kwargs,
+                                 non_block)
 
     def _collective_memory_control(self, method: str, args: tuple, kwargs: dict,
                                    non_block: bool) -> list:
@@ -2618,6 +2649,8 @@ class GenerationExecutorProxy(GenerationExecutor):
                 "RPC client not initialized, cannot get disaggregated params")
             return {}
         try:
+            if getattr(self, "_standby_enabled", False):
+                return _fetch_managed_metadata(self.rpc_client)
             params = self.rpc_client.get_disaggregated_params().remote()
             return params if isinstance(params, dict) else {}
         except RPCError as e:
@@ -2809,6 +2842,7 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
         self.rpc_client: Optional[RPCClient] = None
         self._worker_process_monitor: Optional[WorkerProcessMonitor] = None
         self._frontend_id = frontend_id
+        self._standby_enabled = attach_info.get("standby_enabled", False)
         self._serve_engine_wire_mode = "off"
         self._wire_session_key: object = None
         self._worker_response_shm_token: Optional[str] = None
@@ -2884,7 +2918,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 self.request_queue,
                 self._error_queue,
                 self._serve_engine_wire_mode,
-                frontend_postproc=self._frontend_postproc_pool is not None)
+                frontend_postproc=self._frontend_postproc_pool is not None,
+                managed_standby=self._standby_enabled)
             self.result_queue = FusedIpcQueue(
                 (attach_info["result_addrs"][frontend_id], hmac_key),
                 is_server=True,
@@ -2967,7 +3002,8 @@ class GenerationExecutorFrontendProxy(GenerationExecutorProxy):
                 with self._thinking_lock:
                     pending = list(self._results.values())
                     self._results.clear()
-                    self._thinking_requests.clear()
+                    for stream_id in list(self._thinking_requests):
+                        _retire_thinking_request(self, stream_id)
                 for result in pending:
                     try:
                         result.queue.put(error)

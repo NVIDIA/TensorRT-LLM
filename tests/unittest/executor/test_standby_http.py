@@ -16,16 +16,17 @@
 
 import asyncio
 import json
-import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
 
 import pytest
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse
+from test_common.serve.app_factory import AggConfig, isolated_serve_env
+from test_common.serve.fakes import FakeLLM
 
-from tensorrt_llm._utils import AdjustedSteadyClock
 from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest, PostprocParams
 from tensorrt_llm.executor.standby import ADMISSION_CLOSED
@@ -36,7 +37,7 @@ from tensorrt_llm.executor.utils import (
     context_length_exceeded_message,
 )
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-from tensorrt_llm.llmapi.llm import LLM, RequestOutput
+from tensorrt_llm.llmapi.llm import RequestOutput
 from tensorrt_llm.sampling_params import SamplingParams
 from tensorrt_llm.serve.openai_protocol import CompletionRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
@@ -49,23 +50,12 @@ _KV_ERROR = (
 )
 
 
-def _bare_server() -> OpenAIServer:
-    server = object.__new__(OpenAIServer)
-    server.generator = SimpleNamespace(
-        args=SimpleNamespace(
-            num_postprocess_workers=0,
-            gather_generation_logits=False,
-            backend="pytorch",
-            reasoning_parser=None,
-            cache_transceiver_config=None,
+@pytest.fixture
+def managed_server(tmp_path: Path) -> Iterator[OpenAIServer]:
+    with isolated_serve_env(tmp_path) as env:
+        yield env.build_openai_server(
+            AggConfig(runtime_control=True, managed_standby=True, model_name="test-model")
         )
-    )
-    server.tokenizer = SimpleNamespace(tokenizer=SimpleNamespace(vocab_size=32000))
-    server.model = "test-model"
-    server.model_config = None
-    server._internal_disagg_auth_key = None
-    server._adjusted_steady_clock = AdjustedSteadyClock(time_source=time.monotonic)
-    return server
 
 
 @pytest.mark.asyncio
@@ -75,11 +65,12 @@ def _bare_server() -> OpenAIServer:
         (ADMISSION_CLOSED, True, 503, "PARKING"),
         (ADMISSION_CLOSED, True, 503, "PARKED"),
         (ADMISSION_CLOSED, True, 503, "WAKING"),
-        (_KV_ERROR, True, 200, None),
-        (context_length_exceeded_message(2, 3), False, 400, None),
+        (_KV_ERROR, True, 400, None),
+        (context_length_exceeded_message(2, 3), True, 400, None),
     ],
 )
 async def test_real_llm_dispatch_preserves_worker_admission_errors(
+    managed_server: OpenAIServer,
     message: str,
     stream: bool,
     status: int,
@@ -88,7 +79,6 @@ async def test_real_llm_dispatch_preserves_worker_admission_errors(
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
     from tensorrt_llm.executor.standby import StandbyInstance
 
-    server = _bare_server()
     queue = ExecutorRequestQueue(SimpleNamespace(rank=0), 4, False, 0)
     queue.standby = StandbyInstance(queue, "active")
     if phase:
@@ -108,11 +98,6 @@ async def test_real_llm_dispatch_preserves_worker_admission_errors(
     worker._enqueue_request = (
         queue.enqueue_request if phase else Mock(side_effect=ValueError(message))
     )
-
-    generator = object.__new__(LLM)
-    generator.args = server.generator.args
-    generator.args.env_overrides = {"TRTLLM_STANDBY_ROLE": "active"}
-    generator._encode_only = False
 
     def generate_async(
         inputs: dict,
@@ -138,37 +123,29 @@ async def test_real_llm_dispatch_preserves_worker_admission_errors(
         output.abort = lambda: None
         return output
 
-    generator._executor = SimpleNamespace(shutdown=Mock())
-    generator.generate_async = generate_async
-    server.generator = generator
+    managed_server.generator.generate_async = generate_async
     raw_request = SimpleNamespace(state=SimpleNamespace(no_client_connection=True), headers={})
     request = CompletionRequest(model="test-model", prompt=[1, 2, 3], max_tokens=4, stream=stream)
 
-    response = await server.openai_completion(request, raw_request)
+    response = await managed_server.openai_completion(request, raw_request)
     await asyncio.sleep(0)
 
     assert response.status_code == status
-    if status == 200:
-        assert isinstance(response, StreamingResponse)
-        chunks = [chunk async for chunk in response.body_iterator]
-        assert json.loads(chunks[0][len("data: ") :])["error"]["message"] == message
-        assert chunks[1] == "data: [DONE]\n\n"
-    else:
-        assert isinstance(response, JSONResponse)
-        payload = json.loads(response.body)
-        assert payload["message"] == message
-        if status == 400:
-            assert payload["code"] == "context_length_exceeded"
+    assert isinstance(response, JSONResponse)
+    payload = json.loads(response.body)
+    assert payload["message"] == message
+    if message == context_length_exceeded_message(2, 3):
+        assert payload["code"] == "context_length_exceeded"
 
 
 @pytest.mark.asyncio
 async def test_standby_responses_stream_emits_opening_events_and_keepalives_before_first_token(
+    managed_server: OpenAIServer,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Standby admission wait must not block Responses opening events or keepalives on first token."""
     from queue import Queue
     from threading import RLock
-    from unittest.mock import AsyncMock, Mock
 
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
     from tensorrt_llm._torch.pyexecutor.request_delivery import ResponseChannel
@@ -181,7 +158,6 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
     from tensorrt_llm.serve import openai_server as server_module
     from tensorrt_llm.serve import responses_utils
     from tensorrt_llm.serve.openai_protocol import ResponsesRequest
-    from tensorrt_llm.serve.openai_server import AdjustedSteadyClock
 
     monkeypatch.setattr(responses_utils, "RESPONSES_STREAM_KEEPALIVE_INTERVAL_S", 0.02)
 
@@ -257,51 +233,17 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
 
     calls: list[tuple[str, dict]] = []
 
-    def collective_rpc(method: str, args: tuple[str, dict]) -> list[dict]:
+    def collective_rpc(
+        method: str, *, args: tuple[str, dict], kwargs: dict | None = None
+    ) -> list[dict]:
         assert method == "standby_control"
         calls.append(args)
-        return [worker.standby_control(*args)]
+        return [worker.standby_control(*args, **(kwargs or {}))]
 
-    class _FakeStandbyLLM(LLM):
-        def __init__(self) -> None:
-            self.args = SimpleNamespace(
-                reasoning_parser=None,
-                num_postprocess_workers=0,
-                backend="pytorch",
-                cache_transceiver_config=None,
-                orchestrator_type="mpi",
-                env_overrides={"TRTLLM_STANDBY_ROLE": "active"},
-            )
-
-        def __del__(self) -> None:
-            pass
-
-        def generate_async(self, **kwargs):
-            return _generate_async(**kwargs)
-
-        def _collective_rpc(self, method: str, *, args=()):
-            return collective_rpc(method, args=args)
-
-    server = _bare_server()
-    generator = _FakeStandbyLLM()
-    server.generator = generator
-    server.tokenizer = SimpleNamespace(
-        tokenizer=SimpleNamespace(vocab_size=32000),
-        decode=lambda ids, **_kw: "hello",
-    )
-    server.tool_parser = None
-    server.processor = None
-    server.multimodal_server_config = None
-    server.chat_template = None
-    server._is_visual_gen = False
-    server.use_harmony = False
-    server.enable_store = False
-    server.metrics_collector = None
-    server.conversation_store = None
-    server._validate_internal_disagg_request = lambda request, raw_request: None
-    server._extract_metrics = AsyncMock()
-    server._adjusted_steady_clock = AdjustedSteadyClock()
-    server._responses_prompt_tokens_excluded_from_usage = lambda request: 0
+    generator = managed_server.generator
+    assert isinstance(generator, FakeLLM)
+    monkeypatch.setattr(generator, "generate_async", _generate_async)
+    monkeypatch.setattr(generator, "_collective_rpc", collective_rpc)
 
     async def _preprocess(**kwargs: Any) -> tuple[list[int], Any]:
         return [1, 2, 3], kwargs["request"].to_sampling_params()
@@ -315,7 +257,9 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
     submit(101)
     assert channel._notified
     worker._await_response_helper.process_and_handle_responses([])
-    response = await asyncio.wait_for(server.openai_responses(request, raw_request), timeout=2.0)
+    response = await asyncio.wait_for(
+        managed_server.openai_responses(request, raw_request), timeout=2.0
+    )
     assert isinstance(response, responses_utils.ClosingStreamingResponse)
     assert not calls
     assert await promises[-1].aqueue.peek() == AdmissionResponse(101)
@@ -340,7 +284,7 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
         promises[-1].aqueue.put(
             PostprocWorker.Output(
                 client_id=101,
-                res=CompletionOutput(index=0, text="hello", token_ids=[42], finish_reason="stop"),
+                res=CompletionOutput(index=0, text="hello", token_ids=[6], finish_reason="stop"),
                 is_final=True,
             )
         )
@@ -364,7 +308,9 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
         ErrorResponse(102, str(rejection.value), 102)
     )
     worker._await_response_helper.process_and_handle_responses([])
-    rejected = await asyncio.wait_for(server.openai_responses(request, raw_request), timeout=2.0)
+    rejected = await asyncio.wait_for(
+        managed_server.openai_responses(request, raw_request), timeout=2.0
+    )
     assert isinstance(rejected, JSONResponse)
     assert rejected.status_code == 503
     assert json.loads(rejected.body)["message"] == ADMISSION_CLOSED
@@ -374,7 +320,7 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
     monkeypatch.setattr(standby_module, "ADMISSION_WAIT_SECONDS", 0.1)
     with queue.enqueue_lock:
         queue.standby_gate = "SERVING"
-    pending = asyncio.create_task(server.openai_responses(request, raw_request))
+    pending = asyncio.create_task(managed_server.openai_responses(request, raw_request))
     try:
         await asyncio.wait_for(submitted_late.wait(), timeout=2.0)
         identity = {
@@ -398,7 +344,9 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
     promises[-1].abort.assert_called_once()
     with pytest.raises(StandbyAdmissionError, match=ADMISSION_CLOSED):
         submit(late_request_id)
-    failed = await asyncio.wait_for(server.openai_responses(request, raw_request), timeout=2.0)
+    failed = await asyncio.wait_for(
+        managed_server.openai_responses(request, raw_request), timeout=2.0
+    )
     assert isinstance(failed, JSONResponse)
     assert failed.status_code == 500
     assert json.loads(failed.body)["message"] == standby_module.ADMISSION_FAILED
@@ -407,20 +355,14 @@ async def test_standby_responses_stream_emits_opening_events_and_keepalives_befo
 
 
 @pytest.mark.asyncio
-async def test_managed_server_info_retries_missing_endpoint_and_caches_success() -> None:
-    from tensorrt_llm.llmapi.llm import LLM
-    from tensorrt_llm.llmapi.llm_args import KvCacheConfig, SleepConfig
+async def test_managed_server_info_retries_missing_endpoint_and_caches_success(
+    managed_server: OpenAIServer,
+) -> None:
+    generator = managed_server.generator
+    assert isinstance(generator, FakeLLM)
+    from tensorrt_llm.llmapi.llm_args import CacheTransceiverConfig
 
-    server = _bare_server()
-    generator = object.__new__(LLM)
-    generator.args = SimpleNamespace(
-        **vars(server.generator.args),
-        kv_cache_config=KvCacheConfig(),
-        max_batch_size=None,
-        sleep_config=SleepConfig(),
-        env_overrides={"TRTLLM_STANDBY_ROLE": "active"},
-    )
-    generator._encode_only = False
+    generator.args.cache_transceiver_config = CacheTransceiverConfig(backend="DEFAULT")
     generator._disaggregated_params = None
     generator._startup_metrics = {}
     metadata = Mock(side_effect=[{}, {"ctx_info_endpoint": ["tcp://ctx:1"]}])
@@ -429,11 +371,9 @@ async def test_managed_server_info_retries_missing_endpoint_and_caches_success()
         get_disaggregated_params=metadata,
         get_kv_cache_capacity=Mock(return_value={"tokensPerBlock": 32}),
     )
-    server.generator = generator
-    server._render_fingerprint = {}
 
     async def info() -> dict:
-        return json.loads((await server.get_server_info()).body)
+        return json.loads((await managed_server.get_server_info()).body)
 
     assert (await info())["disaggregated_params"] == {}
     before = await info()
@@ -441,3 +381,10 @@ async def test_managed_server_info_retries_missing_endpoint_and_caches_success()
     assert "sleep_enabled" not in before
     assert (await info())["disaggregated_params"] == before["disaggregated_params"]
     assert metadata.call_count == 2
+
+    generator.args.cache_transceiver_config = None
+    generator._disaggregated_params = None
+    metadata.side_effect = [{}]
+    assert (await info())["disaggregated_params"] == {}
+    assert (await info())["disaggregated_params"] == {}
+    assert metadata.call_count == 3

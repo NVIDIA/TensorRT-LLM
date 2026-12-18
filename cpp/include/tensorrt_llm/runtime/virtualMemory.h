@@ -394,8 +394,10 @@ class DiskBackingFile;
  */
 struct DiskOffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
 {
-    DiskOffloadConfigurator(CUdeviceptr address, size_t size, std::string const& directory, CUstream stream);
-    DiskOffloadConfigurator(CUdeviceptr address, size_t size, std::shared_ptr<DiskBackingFile> file, CUstream stream);
+    DiskOffloadConfigurator(
+        CUdeviceptr address, size_t size, std::string const& directory, std::shared_ptr<CudaStream> stream);
+    DiskOffloadConfigurator(
+        CUdeviceptr address, size_t size, std::shared_ptr<DiskBackingFile> file, std::shared_ptr<CudaStream> stream);
     ~DiskOffloadConfigurator() override;
 
     DiskOffloadConfigurator(DiskOffloadConfigurator const&) = delete;
@@ -412,7 +414,7 @@ struct DiskOffloadConfigurator : CUDAVirtualMemoryChunk::Configurator
     CUdeviceptr mAddress;
     size_t mSize;
     size_t mDiskSize;
-    CUstream mStream;
+    std::shared_ptr<CudaStream> mStream;
     bool mBackupValid{false};
     int mFd{-1};
 

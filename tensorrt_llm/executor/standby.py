@@ -8,6 +8,7 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Annotated, Literal
@@ -129,10 +130,12 @@ def parse_standby_command(action: str, payload: dict) -> StandbyCommand:
     return _COMMAND_ADAPTER.validate_python({**payload, "action": action})
 
 
-def standby_memory_deadline(action: str, payload: dict, received_at: float) -> float:
-    command = parse_standby_command(action, payload)
-    assert isinstance(command, _StandbyMemory)
-    return received_at + command.timeout_seconds
+def standby_command_deadline(action: str, payload: dict, received_at: float) -> float:
+    command = None if action == "status" else parse_standby_command(action, payload)
+    timeout = (
+        command.timeout_seconds if isinstance(command, (_StandbyDrain, _StandbyMemory)) else 60.0
+    )
+    return received_at + timeout
 
 
 def _prepare_command(
@@ -179,6 +182,8 @@ class StandbyInstance:
         self.history: dict[str, tuple[str, dict]] = {}
         self.current_key = ""
         self.thread = threading.local()
+        self.transport_probe: Callable[[float], bool] | None = None
+        self.transport_ready = True
         self.backup: dict[str, int] = {}
 
     def snapshot(self) -> dict:
@@ -197,7 +202,7 @@ class StandbyInstance:
                 "memory_state": memory,
                 "parked_tags": sorted(self.queue._parked_tags),
                 "admission_open": self.queue.public_admission_open(),
-                "transport_ready": phase in {"SERVING", "RUNTIME_READY"},
+                "transport_ready": self.transport_ready and phase in {"SERVING", "RUNTIME_READY"},
                 "remaining_count": self.remaining,
                 "last_error": self.last_error,
                 "mutation_started": self.mutated,
@@ -217,6 +222,21 @@ class StandbyInstance:
 
     def begin_mutation(self) -> None:
         """Publish the start of potentially irreversible work before local or MPI commit."""
+        from .._torch.pyexecutor.hang_detector import propagate_hard_kill
+
+        if self.thread.watchdog is None:
+            remaining = self.thread.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Standby deadline expired before memory mutation.")
+            # Native disk I/O, KV refill and MPI can block before the next deadline check.
+            watchdog = threading.Timer(
+                remaining,
+                propagate_hard_kill,
+                kwargs={"diagnostics": False, "communicator": self.thread.communicator},
+            )
+            watchdog.daemon = True
+            watchdog.start()
+            self.thread.watchdog = watchdog
         with self.queue.enqueue_lock:
             self.mutated = True
 
@@ -251,13 +271,29 @@ class StandbyInstance:
     ) -> dict:
         received_at = time.monotonic()
         prepared = None if action == "status" else _prepare_command(action, payload)
+        if deadline is None:
+            deadline = received_at + (60.0 if prepared is None else prepared[1])
+        # Scheduler votes must run outside the admission lock. Never use the result
+        # of an earlier command to authorize activation.
+        ready = None
+        if self.transport_probe is not None and action in ("status", "activate", "bind"):
+            with self.queue.enqueue_lock:
+                probe = self.queue.active and self.queue.standby_phase in (
+                    "SERVING",
+                    "RUNTIME_READY",
+                )
+            ready = probe and self.transport_probe(deadline)
         with self.queue.enqueue_lock:
+            if ready is not None:
+                self.transport_ready = ready
             failed = self._record_executor_failure(worker)
             if prepared is None:
                 return self.snapshot()
             if failed:
                 raise StandbyConflictError(self.last_error)
-            command, timeout, tags, key = prepared
+            if time.monotonic() >= deadline:
+                raise StandbyConflictError("Standby command deadline expired before execution.")
+            command, _, tags, key = prepared
             revision = command.group_revision
             op, cmd = command.operation_id, command.command_id
             if command.expected_instance_id != self.instance_id:
@@ -312,8 +348,11 @@ class StandbyInstance:
                 and not (action == "cancel_drain" and phase in ("DRAINING", "DRAINED"))
             ):
                 raise StandbyConflictError("Standby command limit reached. Finish and rebind.")
-            if action == "activate" and self.queue._parked_tags:
-                raise StandbyConflictError("Activation requires resident resources.")
+            if action == "activate":
+                if self.queue._parked_tags:
+                    raise StandbyConflictError("Activation requires resident resources.")
+                if not self.transport_ready:
+                    raise StandbyConflictError("Activation requires ready transport on every rank.")
             if (
                 action == "finish"
                 and phase == "RUNTIME_READY"
@@ -347,22 +386,22 @@ class StandbyInstance:
 
         try:
             self.thread.authorized = True
-            if deadline is None:
-                deadline = (
-                    received_at + timeout
-                    if action in ("sleep", "wake")
-                    else time.monotonic() + timeout
-                )
             self.thread.deadline = deadline
+            self.thread.watchdog = None
+            self.thread.communicator = getattr(worker.engine, "_sleep_wakeup_comm", None)
             if action in ("sleep", "wake") and time.monotonic() >= deadline:
                 raise TimeoutError("Standby memory command deadline expired before execution.")
             if action == "drain":
                 self.thread.drain = drain
-                worker.engine.wait_standby_drain(self, timeout)
+                worker.engine.wait_standby_drain(self, max(0.0, deadline - time.monotonic()))
             elif action == "sleep":
                 worker.sleep(tags)
             else:
                 worker.wakeup(tags)
+                if self.transport_probe is not None and not self.queue._parked_tags:
+                    ready = self.transport_probe(deadline)
+                    with self.queue.enqueue_lock:
+                        self.transport_ready = ready
             if action in ("sleep", "wake") and time.monotonic() >= deadline:
                 self.queue.fail_sleep_wakeup_transition()
                 raise TimeoutError("Standby memory command deadline expired during execution.")
@@ -383,6 +422,9 @@ class StandbyInstance:
                 self.mutated = previously_mutated if recoverable or action == "drain" else True
                 return self._finish_command()
         finally:
+            if self.thread.watchdog is not None:
+                self.thread.watchdog.cancel()
+            self.thread.communicator = None
             self.thread.authorized = False
             self.thread.deadline = None
             self.thread.drain = None

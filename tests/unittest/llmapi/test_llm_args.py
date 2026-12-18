@@ -4123,9 +4123,19 @@ def test_SleepConfig_disk_requires_directory_and_excludes_native_kv(
     cfg_default = SleepConfig(restore_modes=disk_default_kv_none,
                               disk_backup_dir=str(tmp_path))
     args = TorchLlmArgs(model="/tmp/dummy_model", sleep_config=cfg_default)
-    apply_model_defaults_to_llm_args(args, {"enable_chunked_prefill": False})
+    apply_model_defaults_to_llm_args(args, {"sleep_config": {}})
     assert args.sleep_config.restore_modes[
         ExecutorMemoryType.MODEL_WEIGHTS_MAIN] == RestoreMode.DISK
+    apply_model_defaults_to_llm_args(
+        args, {"sleep_config": {
+            "restore_modes": {
+                "sampler": "MEMSET"
+            }
+        }})
+    assert args.sleep_config.restore_modes[
+        ExecutorMemoryType.SAMPLER] == RestoreMode.MEMSET
+    assert args.sleep_config.restore_modes[
+        ExecutorMemoryType.EXTRA_RESOURCES] == RestoreMode.DISK
     assert cfg_default.restore_modes[
         ExecutorMemoryType.KV_CACHE] == RestoreMode.NONE
 

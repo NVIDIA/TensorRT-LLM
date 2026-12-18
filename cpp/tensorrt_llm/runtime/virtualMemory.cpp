@@ -263,7 +263,8 @@ public:
     explicit DiskBackingFile(std::string const& directory)
     {
         TLLM_CHECK_WITH_INFO(
-            !directory.empty() && directory.front() == '/', "sleep_config.disk_backup_dir must be an absolute path");
+            !directory.empty() && directory.front() == '/' && directory.find('\0') == std::string::npos,
+            "sleep_config.disk_backup_dir must be an absolute path without embedded NULs");
         mFd = ::open(directory.c_str(), O_TMPFILE | O_RDWR | O_DIRECT | O_EXCL | O_CLOEXEC, 0600);
         bool ready = false;
         ScopeGuard closeOnError{ready,
@@ -340,9 +341,14 @@ public:
         }
         TLLM_CHECK_WITH_INFO(
             size <= static_cast<size_t>(std::numeric_limits<off_t>::max() - offset), "Disk backup offset overflow");
-        TLLM_CHECK_WITH_INFO(::fallocate(mFd, 0, offset, size) == 0, "Cannot preallocate %zu disk backup bytes: %s",
-            size, std::strerror(errno));
-        mRanges.emplace(offset, offset + static_cast<off_t>(size));
+        auto const [range, inserted] = mRanges.emplace(offset, offset + static_cast<off_t>(size));
+        TLLM_CHECK(inserted);
+        if (::fallocate(mFd, 0, offset, size) != 0)
+        {
+            int const error = errno;
+            mRanges.erase(range);
+            TLLM_THROW("Cannot preallocate %zu disk backup bytes: %s", size, std::strerror(error));
+        }
         mReserved += static_cast<off_t>(size);
         return offset;
     }
@@ -369,19 +375,20 @@ private:
 };
 
 DiskOffloadConfigurator::DiskOffloadConfigurator(
-    CUdeviceptr address, size_t size, std::string const& directory, CUstream stream)
-    : DiskOffloadConfigurator(address, size, DiskBackingFile::acquire(directory), stream)
+    CUdeviceptr address, size_t size, std::string const& directory, std::shared_ptr<CudaStream> stream)
+    : DiskOffloadConfigurator(address, size, DiskBackingFile::acquire(directory), std::move(stream))
 {
 }
 
 DiskOffloadConfigurator::DiskOffloadConfigurator(
-    CUdeviceptr address, size_t size, std::shared_ptr<DiskBackingFile> file, CUstream stream)
+    CUdeviceptr address, size_t size, std::shared_ptr<DiskBackingFile> file, std::shared_ptr<CudaStream> stream)
     : mAddress(address)
     , mSize(size)
     , mDiskSize(((size + kDiskAlignment - 1) / kDiskAlignment) * kDiskAlignment)
-    , mStream(stream)
+    , mStream(std::move(stream))
     , mFile(std::move(file))
 {
+    TLLM_CHECK_WITH_INFO(mStream != nullptr, "DISK requires a CUDA stream");
     TLLM_CHECK_WITH_INFO(mFile != nullptr, "DISK requires a backing file");
     mFd = mFile->getFd();
     mOffset = mFile->reserve(mDiskSize);
@@ -401,7 +408,7 @@ void DiskOffloadConfigurator::teardown(CUmemGenericAllocationHandle, bool destru
     mBackupValid = false;
     auto& pool = DiskStagingPool::instance();
     std::lock_guard lock(pool.mutex);
-    TLLM_CU_CHECK(cuStreamSynchronize(mStream));
+    TLLM_CU_CHECK(cuStreamSynchronize(mStream->get()));
     std::future<void> pending;
     for (size_t offset = 0; offset < mSize; offset += kDiskChunk)
     {
@@ -438,7 +445,7 @@ void DiskOffloadConfigurator::setup(CUmemGenericAllocationHandle)
     ScopeGuard fence{complete,
         [&]() noexcept
         {
-            if (auto const status = cuStreamSynchronize(mStream); status != CUDA_SUCCESS)
+            if (auto const status = cuStreamSynchronize(mStream->get()); status != CUDA_SUCCESS)
             {
                 TLLM_LOG_ERROR("Failed to fence disk restore stream: CUDA error %d", static_cast<int>(status));
             }
@@ -456,16 +463,16 @@ void DiskOffloadConfigurator::setup(CUmemGenericAllocationHandle)
                 [this, slots, i, offset, padded]
                 { directIo(::pread, mFd, slots + i * kDiskChunk, padded, mOffset + offset, "pread"); });
         }
-        TLLM_CU_CHECK(cuStreamSynchronize(mStream));
+        TLLM_CU_CHECK(cuStreamSynchronize(mStream->get()));
         for (size_t i = 0; i < count; ++i)
         {
             reads[i].get();
             size_t const offset = base + i * kDiskChunk;
             TLLM_CU_CHECK(cuMemcpyHtoDAsync(
-                mAddress + offset, slots + i * kDiskChunk, std::min(kDiskChunk, mSize - offset), mStream));
+                mAddress + offset, slots + i * kDiskChunk, std::min(kDiskChunk, mSize - offset), mStream->get()));
         }
     }
-    TLLM_CU_CHECK(cuStreamSynchronize(mStream));
+    TLLM_CU_CHECK(cuStreamSynchronize(mStream->get()));
     complete = true;
 }
 #endif
@@ -621,7 +628,8 @@ size_t CudaVirtualMemoryManager::materializeWithTag(std::string const& tag)
     std::unique_lock lock(mMutex);
 
     auto [begin, end] = mEntries.equal_range(tag);
-    size_t count = 0;
+    std::vector<PointerMemoryMap::iterator> restored;
+    restored.reserve(std::distance(begin, end));
 
     auto it = begin;
 
@@ -633,17 +641,16 @@ size_t CudaVirtualMemoryManager::materializeWithTag(std::string const& tag)
             if (memory.status() == CUDAVirtualMemoryChunk::RELEASED)
             {
                 memory.materialize();
-                ++count;
+                restored.push_back(it->second);
             }
         }
     }
     catch (...)
     {
-        for (auto itRollback = begin; itRollback != it;)
+        for (auto const& entry : restored)
         {
-            auto const handle = itRollback->second->first;
-            auto& memory = itRollback->second->second.mMemory;
-            ++itRollback;
+            auto const handle = entry->first;
+            auto& memory = entry->second.mMemory;
             try
             {
                 memory.release();
@@ -661,7 +668,7 @@ size_t CudaVirtualMemoryManager::materializeWithTag(std::string const& tag)
 
         throw;
     }
-    return count;
+    return restored.size();
 }
 
 size_t CudaVirtualMemoryManager::releaseHostBackupsWithTag(std::string const& tag)
@@ -774,7 +781,7 @@ void CudaVirtualMemoryAllocator::allocate(Pointer* ptr, std::size_t n, int devic
         auto const* disk = std::get_deleter<DiskConfigurationDeleter>(mConfig);
         TLLM_CHECK_WITH_INFO(disk && disk->file, "DISK requires sleep_config.disk_backup_dir");
         configurators.push_back(
-            std::make_unique<DiskOffloadConfigurator>(address, n, disk->file, mConfig->mBackStream->get()));
+            std::make_unique<DiskOffloadConfigurator>(address, n, disk->file, mConfig->mBackStream));
         break;
     }
 #else

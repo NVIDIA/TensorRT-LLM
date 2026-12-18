@@ -166,8 +166,7 @@ class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
 
     async def _await_admission(self) -> None:
         """Check the first worker reply without taking any generation output."""
-        from ..executor.standby import (ADMISSION_CLOSED, ADMISSION_FAILED,
-                                        ADMISSION_TIMEOUT,
+        from ..executor.standby import (ADMISSION_FAILED, ADMISSION_TIMEOUT,
                                         ADMISSION_WAIT_SECONDS)
 
         if self._admitted:
@@ -180,10 +179,10 @@ class RequestOutput(DetokenizedGenerationResultBase, GenerationResult):
             raise RequestError(ADMISSION_TIMEOUT) from error
         if isinstance(reply, EngineDeadError):
             raise RequestError(ADMISSION_FAILED)
-        if isinstance(reply, ErrorResponse) and str(
-                reply.error_msg) in (ADMISSION_CLOSED, ADMISSION_FAILED,
-                                     ADMISSION_TIMEOUT):
-            raise RequestError(str(reply.error_msg))
+        if isinstance(reply, ErrorResponse):
+            if isinstance(reply.error_msg, RequestError):
+                raise reply.error_msg
+            raise RequestError(reply.error_msg)
 
     def __init__(self) -> None:
         raise RuntimeError(
@@ -845,8 +844,9 @@ class BaseLLM:
             params = self._executor.get_disaggregated_params(
             ) if self._executor else {}
             # A failed metadata RPC returns an empty result. Let a later lookup retry it.
-            if not self._managed_standby_configured() or _has_ctx_info_endpoint(
-                    params):
+            if (not self._managed_standby_configured() or getattr(
+                    self.args, "cache_transceiver_config", None) is None
+                    or _has_ctx_info_endpoint(params)):
                 self._disaggregated_params = params
             return params
         return self._disaggregated_params
@@ -2634,8 +2634,10 @@ class _TorchLLM(BaseLLM):
     def _standby_control(self, action: str, payload: dict) -> dict:
         """Read or change this live MPI instance's managed placement state."""
         from tensorrt_llm.executor.standby import (STANDBY_ACTIONS,
+                                                   STANDBY_COMMAND_RECEIVED_AT,
                                                    StandbyConflictError,
-                                                   StandbyDisabledError)
+                                                   StandbyDisabledError,
+                                                   standby_command_deadline)
 
         if action not in STANDBY_ACTIONS and action != "status":
             raise ValueError("Unknown standby action.")
@@ -2643,23 +2645,17 @@ class _TorchLLM(BaseLLM):
             raise StandbyDisabledError(
                 "Standby controls require an MPI worker group.")
 
-        if action in ("sleep", "wake"):
-            from ..executor.standby import (STANDBY_COMMAND_RECEIVED_AT,
-                                            standby_memory_deadline)
-            received_at = STANDBY_COMMAND_RECEIVED_AT.get()
-            deadline = standby_memory_deadline(
-                action, payload,
-                time.monotonic() if received_at is None else received_at)
-            reply, = self._collective_rpc("standby_control",
-                                          args=(action, payload),
-                                          kwargs={"deadline": deadline})
-            if time.monotonic() >= deadline:
-                raise TimeoutError(
-                    "Standby memory command deadline expired awaiting the worker."
-                )
-        else:
-            reply, = self._collective_rpc("standby_control",
-                                          args=(action, payload))
+        received_at = STANDBY_COMMAND_RECEIVED_AT.get()
+        deadline = standby_command_deadline(
+            action, payload,
+            time.monotonic() if received_at is None else received_at)
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Standby deadline expired before dispatch.")
+        reply, = self._collective_rpc("standby_control",
+                                      args=(action, payload),
+                                      kwargs={"deadline": deadline})
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Standby deadline expired awaiting the worker.")
         errors = {
             "conflict": StandbyConflictError,
             "disabled": StandbyDisabledError,

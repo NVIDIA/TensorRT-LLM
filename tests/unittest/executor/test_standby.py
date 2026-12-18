@@ -59,6 +59,8 @@ def test_command_budget_preserves_replay_and_exit(
     bound = cmd("bind")
     cmd("drain")
     assert cmd("bind") == bound
+    with pytest.raises(StandbyConflictError, match="command limit"):
+        cmd("sleep", "over-limit", tags=["model"])
     assert cmd("cancel_drain")["admission_open"]
     with pytest.raises(StandbyConflictError, match="command limit"):
         cmd("drain", "extra")
@@ -111,7 +113,7 @@ def test_partial_wake_preserves_admission_until_activation(group: StandbyGroup) 
 
 @pytest.mark.parametrize("group", ["active", "standby"], indirect=True)
 def test_drain_timeout_can_be_cancelled_and_concurrent_requests_are_refused(
-    group: StandbyGroup,
+    group: StandbyGroup, request: pytest.FixtureRequest
 ) -> None:
     q, owner, worker, cmd = group
     entered, release = threading.Event(), threading.Event()
@@ -122,8 +124,15 @@ def test_drain_timeout_can_be_cancelled_and_concurrent_requests_are_refused(
         raise TimeoutError("requests still running")
 
     worker.engine.wait_standby_drain = drain
+    role = request.node.callspec.params["group"]
+    if role == "standby":
+        assert q.standby_phase == "RUNTIME_READY" and not q.can_enqueue_request()
+        with pytest.raises(StandbyAdmissionError):
+            q.enqueue_request(Mock())
+    else:
+        assert q.standby_phase == "SERVING" and q.can_enqueue_request()
     cmd("bind")
-    if q.standby_phase == "RUNTIME_READY":
+    if role == "standby":
         cmd("activate")
     with ThreadPoolExecutor() as executor:
         future = executor.submit(cmd, "drain")
@@ -141,6 +150,82 @@ def test_drain_timeout_can_be_cancelled_and_concurrent_requests_are_refused(
     assert cmd("cancel_drain")["admission_open"]
 
 
+@pytest.mark.parametrize("group", ["standby"], indirect=True)
+def test_activation_requires_all_rank_transport_readiness(group: StandbyGroup) -> None:
+    from tensorrt_llm._torch.disaggregation.transceiver import KvCacheTransceiverV2
+    from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+
+    queue, owner, worker, command = group
+    command("bind")
+    engine = object.__new__(PyExecutor)
+    engine.executor_request_queue = queue
+    engine._standby_transport_votes = {}
+    engine._event_loop_error = engine._fatal_error = None
+    transceiver = object.__new__(KvCacheTransceiverV2)
+    engine.kv_cache_transceiver = transceiver
+    transceiver._transfer_worker = SimpleNamespace(agent_available=True)
+    peer_ready = False
+    engine.dist = SimpleNamespace(world_size=2, rank=0, allgather=lambda value: [value, peer_ready])
+    owner.transport_probe = engine._standby_transport_ready
+    with ThreadPoolExecutor() as pool:
+
+        def query(action: str) -> dict:
+            response = pool.submit(command, action)
+            engine._handle_special_queue_items([queue.request_queue.get(timeout=5)])
+            return response.result(timeout=5)
+
+        assert not query("status")["transport_ready"]
+        with pytest.raises(StandbyConflictError, match="ready transport"):
+            query("activate")
+        peer_ready = True
+        transceiver._gen_agent_ready = False
+        with pytest.raises(StandbyConflictError, match="ready transport"):
+            query("activate")
+        assert not queue.can_enqueue_request()
+        transceiver._gen_agent_ready = True
+        assert query("activate")["admission_open"]
+    assert not engine._standby_transport_votes
+
+
+@pytest.mark.parametrize("action", ["sleep", "wake"])
+def test_watchdog_covers_managed_memory_mutation(
+    group: StandbyGroup, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from tensorrt_llm._torch.pyexecutor import hang_detector
+
+    queue, owner, worker, command = group
+    command("bind")
+    command("drain")
+    if action == "wake":
+        command("sleep", tags=["model"])
+
+    entered = threading.Event()
+    expired = threading.Event()
+    communicator = worker.engine._sleep_wakeup_comm = object()
+    kill = Mock(side_effect=lambda **kwargs: expired.set())
+    monkeypatch.setattr(hang_detector, "propagate_hard_kill", kill)
+    timer = Mock()
+    monkeypatch.setattr(threading, "Timer", timer)
+
+    def mutate(tags: list[str]) -> None:
+        owner.begin_mutation()
+        entered.set()
+        assert expired.wait(10)
+        raise RuntimeError("native mutation failed")
+
+    setattr(worker, "wakeup" if action == "wake" else "sleep", mutate)
+    with ThreadPoolExecutor() as pool:
+        result = pool.submit(command, action, tags=["model"])
+        assert entered.wait(10)
+        timer.return_value.start.assert_called_once()
+        _, callback = timer.call_args.args
+        callback(**timer.call_args.kwargs["kwargs"])
+        kill.assert_called_once_with(diagnostics=False, communicator=communicator)
+        assert result.result(timeout=10)["last_error"] == "native mutation failed"
+    timer.return_value.cancel.assert_called_once()
+    assert not queue.can_enqueue_request()
+
+
 def test_late_sleep_completion_fails_closed(group: StandbyGroup, monkeypatch) -> None:
     from tensorrt_llm.executor import standby
 
@@ -151,7 +236,7 @@ def test_late_sleep_completion_fails_closed(group: StandbyGroup, monkeypatch) ->
     clock = Mock(return_value=0.0)
     monkeypatch.setattr(standby, "time", SimpleNamespace(monotonic=clock))
 
-    def late_sleep(tags):
+    def late_sleep(tags: list[str]) -> None:
         sleep(tags)
         clock.return_value = 2.0
 
@@ -209,7 +294,9 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
     engine.shutdown_event = threading.Event()
     engine._standby_drain_condition = threading.Condition()
     engine.executor_request_queue = q
-    peer_counts = iter([2, 0, 0, 0, 0, 0])
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
+
+    peer_counts = iter([2, 0, 0, 0, 0, 0, 0])
     engine.dist.allgather.side_effect = lambda local: [local, next(peer_counts)]
     with ThreadPoolExecutor() as worker:
         vote = worker.submit(engine.wait_standby_drain, owner, 3)
@@ -242,7 +329,11 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
         poll = q.request_queue.get(timeout=2)
         assert owner.remaining == 1 and not vote.done()
         participant.has_pending_sleep_work.return_value = False
-        engine._vote_standby_drain(poll.control_id, 0)
+        accepted = RequestQueueItem(id=42)
+        assert engine._handle_special_queue_items([accepted, poll]) == [accepted]
+        poll = q.request_queue.get(timeout=2)
+        assert owner.remaining == 1 and not vote.done()
+        assert engine._handle_special_queue_items([poll]) == []
         assert remaining == 1
         assert vote.result(timeout=2) is None
     assert owner.remaining == 0
@@ -369,6 +460,7 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
     import time
 
     from tensorrt_llm._torch import virtual_memory
+    from tensorrt_llm._torch.distributed import mpi_polling
     from tensorrt_llm._torch.pyexecutor import py_executor as executor_module
     from tensorrt_llm.executor.base_worker import BaseWorker
     from tensorrt_llm.llmapi.llm_args import ExecutorMemoryType
@@ -389,7 +481,8 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
     leader.checkpoint = None
     leader._sleep_wakeup_lock = threading.Lock()
     leader._sleeping_memory_tags = set()
-    leader._has_mnnvl_checkpoint_resources = lambda tags: False
+    leader._has_mnnvl_checkpoint_resources = lambda tags: parked
+    leader._run_mnnvl_checkpoint_resources = Mock()
     follower.device_id = 0
     follower.enable_attention_dp = False
     follower.disable_overlap_scheduler = True
@@ -402,7 +495,7 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
     follower._retire_inflight_batch_for_control = lambda: None
     follower.control_requests = []
 
-    follower._has_mnnvl_checkpoint_resources = lambda tags: False
+    follower._has_mnnvl_checkpoint_resources = lambda tags: parked
     follower._run_mnnvl_checkpoint_resources = Mock()
     follower.validate_sleep_tags = Mock()
     follower.validate_sleep_config = Mock()
@@ -428,7 +521,11 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
         recv=lambda **_: acks.get(timeout=2),
     )
 
+    reject_precommit = parked
+
     def send_ack(ack: dict, **_: object) -> None:
+        if reject_precommit and ack.get("phase") == executor_module._SleepWakeupAction.PRECOMMIT:
+            ack.update(status="error", error="precommit rejected")
         if ack.get("phase") == executor_module._SleepWakeupAction.ABORT:
             abort_seen.set()
             if abort_result == "withheld":
@@ -449,7 +546,13 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
     monkeypatch.setattr(executor_module.cudart, "cudaSetDevice", Mock())
     monkeypatch.setattr(executor_module, "set_thread_local_mpi_comm", Mock())
     monkeypatch.setattr(executor_module.torch.cuda, "empty_cache", Mock())
-    monkeypatch.setattr(executor_module, "_SLEEP_WAKEUP_ACK_TIMEOUT_S", 0.15)
+    if abort_result in ("withheld", "listener_failure"):
+
+        def clock() -> float:
+            assert abort_seen.wait(10)
+            return float("inf")
+
+        monkeypatch.setattr(mpi_polling, "time", SimpleNamespace(monotonic=clock, sleep=time.sleep))
     hard_kill = Mock()
     monkeypatch.setattr(executor_module, "propagate_hard_kill", hard_kill)
     release = Mock()
@@ -488,7 +591,13 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
 
     def sleep(tags: list[str]) -> None:
         q.begin_sleep_transition(tags)
-        group_worker._multi_rank_sleep_wakeup("sleep", [ExecutorMemoryType(tag) for tag in tags])
+        try:
+            group_worker._multi_rank_sleep_wakeup(
+                "sleep", [ExecutorMemoryType(tag) for tag in tags]
+            )
+        except Exception:
+            q.abort_sleep_transition()
+            raise
         q.complete_sleep_transition()
 
     def wake(tags: list[str]) -> None:
@@ -511,11 +620,9 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
 
         q.enqueue_control_request = enqueue_control
         try:
-            started = time.monotonic()
-            outcome = command("sleep", tags=["model"])
+            outcome = pool.submit(command, "sleep", tags=["model"]).result(timeout=15)
             assert abort_seen.is_set()
             if abort_result != "ok":
-                assert time.monotonic() - started < 1
                 assert outcome["phase"] == "FAILED"
                 assert not outcome["admission_open"]
                 assert hard_kill.call_count == (2 if abort_result == "listener_failure" else 1)
@@ -525,6 +632,7 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
             assert outcome["phase"] == "DRAINED"
             assert "Timed out draining the scheduler" in outcome["last_error"]
             if parked:
+                scheduler_jobs[0].result(timeout=10)
                 assert not follower.control_request_barrier.is_set()
             else:
                 assert "first" in follower._sleep_wakeup_pending_aborts
@@ -533,12 +641,31 @@ def test_post_enqueue_scheduler_timeout_releases_follower(
             assert command("drain", "retry")["phase"] == "DRAINED"
             worker.sleep = sleep
             worker.wakeup = wake
+            phase = executor_module._SleepWakeupAction
+            with monkeypatch.context() as patch:
+                if not parked:
+                    patch.setattr(
+                        q.standby, "begin_mutation", Mock(side_effect=TimeoutError("late"))
+                    )
+                rejected = command("sleep", "reject", tags=["model"])
+                scheduler_jobs[-1].result(timeout=5)
+                assert rejected["phase"] == "DRAINED"
+                assert ("precommit rejected" if parked else "late") in rejected["last_error"]
+                assert sent[-1] == phase.ABORT
+                release.assert_not_called()
+                leader._run_mnnvl_checkpoint_resources.assert_not_called()
+                follower._run_mnnvl_checkpoint_resources.assert_not_called()
+            reject_precommit = False
             assert command("sleep", "retry-sleep", tags=["model"])["phase"] == "PARKED"
             scheduler_jobs[-1].result(timeout=2)
             assert command("wake", "retry-wake")["phase"] == "RUNTIME_READY"
             scheduler_jobs[-1].result(timeout=2)
             assert command("activate")["admission_open"]
-            assert sent.count(executor_module._SleepWakeupAction.ABORT) == 1
+            assert sent.count(phase.ABORT) == 2
+            if parked:
+                assert sent[-3:] == [phase.MATERIALIZE, phase.PRECOMMIT, phase.COMMIT]
+                assert leader._run_mnnvl_checkpoint_resources.call_count == 2
+                assert follower._run_mnnvl_checkpoint_resources.call_count == 2
             assert release.call_count == materialize.call_count == 2
             hard_kill.assert_not_called()
         finally:

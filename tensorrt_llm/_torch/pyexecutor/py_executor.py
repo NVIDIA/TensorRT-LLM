@@ -138,6 +138,7 @@ from .engine.multimodal import (_validate_multimodal_input,
 from .error_classification import ErrorBudget
 from .executor_request_queue import (PREFIX_LOAD_COMPLETION_REQUEST_ID,
                                      STANDBY_DRAIN_REQUEST_ID,
+                                     STANDBY_TRANSPORT_REQUEST_ID,
                                      ExecutorRequestQueue,
                                      RequestAdmissionState, RequestQueueItem)
 from .gpu_keepalive import GpuKeepalive
@@ -598,13 +599,13 @@ def _sleep_wakeup_profile(executor: "PyExecutor",
     from tensorrt_llm._torch.virtual_memory import RestoreMode
 
     queue = getattr(executor, "executor_request_queue", None)
-    managed = getattr(queue, "standby", None) is not None
+    enrolled = getattr(queue, "standby", None) is not None
     config = getattr(getattr(executor, "llm_args", None), "sleep_config", None)
     # A discard scope can contain preserved allocations backed by disk.
     disk = getattr(config, "disk_backup_dir", None) is not None and any(
         config.restore_modes[tag] in (RestoreMode.DISK, RestoreMode.NONE,
                                       RestoreMode.MEMSET) for tag in tags)
-    return managed, disk
+    return enrolled, disk
 
 
 def _sleep_wakeup_ack_filter(source, expected_op_id, expected_phase):
@@ -1054,6 +1055,7 @@ _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
 
 class PyExecutor:
     _standby_lifecycle: MemoryRegionLifecycle | None = None
+    _managed_sleep_op_id: str | None = None
     # Requests generate tokens, rather than finish after one forward.
     is_generation_model = True
     # True while the overlap loop runs with the execution stream current
@@ -6494,11 +6496,18 @@ class PyExecutor:
                                         "Standby wake deadline expired")
                                 torch.cuda.synchronize()
                             if action == _SleepWakeupAction.PREPARE:
-                                managed, disk = _sleep_wakeup_profile(
+                                enrolled, disk = _sleep_wakeup_profile(
                                     self, tags)
-                                if msg.get("standby", False) != managed:
+                                managed = msg.get("managed", False)
+                                if msg.get("standby", False) != enrolled or (
+                                        managed and not enrolled):
                                     raise RuntimeError(
                                         "Ranks disagree on standby enrollment")
+                                if managed and op_id is None:
+                                    raise RuntimeError(
+                                        "Managed PREPARE requires an operation ID"
+                                    )
+                                self._managed_sleep_op_id = op_id if managed else None
                                 if msg.get("disk_backed", False) != disk:
                                     raise RuntimeError(
                                         "Ranks disagree on disk backing")
@@ -6651,7 +6660,13 @@ class PyExecutor:
             self, phase: MemoryPhase,
             tags: Sequence[str] | None) -> list[MemoryParticipant]:
         queue = getattr(self, "executor_request_queue", None)
-        managed = getattr(queue, "standby", None) is not None
+        control = getattr(queue, "standby", None)
+        # Rank zero owns the command. Peers use its PREPARE only while the
+        # corresponding scheduler request is active.
+        managed = (getattr(getattr(control, "thread", None), "authorized",
+                           False) is True or
+                   (self._managed_sleep_op_id is not None
+                    and self._managed_sleep_op_id == self._active_control_id))
         if managed and self._standby_lifecycle is not None:
             return self._standby_lifecycle.select(phase, tags)
 
@@ -12528,9 +12543,43 @@ class PyExecutor:
                 "Standby requires an MPI executor with sleep_config.")
         self.executor_request_queue.standby = StandbyInstance(
             self.executor_request_queue, role)
+        self._standby_transport_votes: dict[str, Future[bool]] = {}
+        if self.kv_cache_transceiver is not None:
+            self.executor_request_queue.standby.transport_probe = self._standby_transport_ready
         self._standby_drain_condition = threading.Condition()
         self._standby_drain_response: tuple[str | None,
                                             int | None] = (None, None)
+
+    def _standby_transport_ready(self, deadline: float) -> bool:
+        """Schedule a world vote in the same order as other scheduler collectives."""
+        query_id = uuid.uuid4().hex
+        vote: Future[bool] = Future()
+        queue = self.executor_request_queue
+        with queue.enqueue_lock:
+            if not queue.active or self.execution_error is not None:
+                return False
+            self._standby_transport_votes[query_id] = vote
+            queue.request_queue.put(
+                RequestQueueItem(id=STANDBY_TRANSPORT_REQUEST_ID,
+                                 control_id=query_id))
+        try:
+            return vote.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            return False
+        finally:
+            with queue.enqueue_lock:
+                self._standby_transport_votes.pop(query_id, None)
+
+    def _vote_standby_transport(self, query_id: str) -> None:
+        ready = getattr(self.kv_cache_transceiver, "standby_transport_ready",
+                        True)
+        if self.dist.world_size > 1:
+            ready = all(self.dist.allgather(ready))
+        if self.dist.rank == 0:
+            with self.executor_request_queue.enqueue_lock:
+                vote = self._standby_transport_votes.get(query_id)
+                if vote is not None:
+                    vote.set_result(ready)
 
     def wait_standby_drain(self, instance: "StandbyInstance",
                            timeout: float) -> None:
@@ -12552,6 +12601,9 @@ class PyExecutor:
                     if drain is not None and drain.done():
                         return
                     check_running()
+                    # A continuation may be enqueued behind this vote and finish
+                    # its logical stream before the scheduler returns the count.
+                    streams = len(self.executor_request_queue.standby_streams)
                     self._standby_drain_response = (None, None)
                     self.executor_request_queue.request_queue.put(
                         RequestQueueItem(id=STANDBY_DRAIN_REQUEST_ID,
@@ -12565,7 +12617,7 @@ class PyExecutor:
                         raise TimeoutError(
                             "Timed out obtaining the all-rank drain vote.")
                     self._standby_drain_condition.wait(delay)
-                remaining = self._standby_drain_response[1]
+                remaining = max(streams, self._standby_drain_response[1])
                 with self.executor_request_queue.enqueue_lock:
                     if drain is not None and drain.done():
                         return
@@ -12653,6 +12705,8 @@ class PyExecutor:
                                 self.canceled_req_ids.append(
                                     req.parent_request_id if req.
                                     is_child else req.py_request_id)
+            elif req_item.id == STANDBY_TRANSPORT_REQUEST_ID:
+                self._vote_standby_transport(req_item.control_id)
             elif req_item.id == STANDBY_DRAIN_REQUEST_ID:
                 self._vote_standby_drain(req_item.control_id,
                                          len(accepted_new_requests))

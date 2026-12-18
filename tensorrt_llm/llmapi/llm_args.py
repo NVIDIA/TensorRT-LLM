@@ -6092,7 +6092,8 @@ class SleepConfig(StrictBaseModel):
             if RestoreMode.DISK in modes.values(
             ) or default == RestoreMode.DISK:
                 raise ValueError("DISK backing requires disk_backup_dir")
-        elif not Path(self.disk_backup_dir).is_absolute():
+        elif "\x00" in self.disk_backup_dir or not Path(
+                self.disk_backup_dir).is_absolute():
             raise ValueError(
                 "disk_backup_dir must be an absolute path on each worker")
         return self

@@ -29,6 +29,7 @@ PREFIX_LOAD_COMPLETION_REQUEST_ID = -5
 # Rank 0 asks every rank to vote on draining the current benchmark stage.
 BENCHMARK_STAGE_VOTE_REQUEST_ID = -6
 STANDBY_DRAIN_REQUEST_ID = -7
+STANDBY_TRANSPORT_REQUEST_ID = -8
 # Shortest wait between two idle_tick calls in get_from_request_queue.
 _MIN_IDLE_TICK_WAIT_S = 0.001
 
@@ -96,8 +97,8 @@ class RequestQueueItem:
                     or self.is_control_request or self.is_profile_start_request
                     or self.is_profile_stop_request
                     or self.is_prefix_load_completion_request
-                    or self.is_benchmark_stage_vote_request
-                    or self.id == STANDBY_DRAIN_REQUEST_ID)
+                    or self.is_benchmark_stage_vote_request or self.id
+                    in (STANDBY_DRAIN_REQUEST_ID, STANDBY_TRANSPORT_REQUEST_ID))
 
     @property
     def is_prefix_load_completion_request(self):
@@ -152,6 +153,7 @@ class ExecutorRequestQueue:
         self._parked_tags: frozenset[str] = frozenset()
         self._pending_wakeup_tags: frozenset[str] = frozenset()
         self.standby = None
+        self.standby_streams: set[int] = set()
         # Only the resident gate is independent of the memory lifecycle.
         self.standby_gate: _StandbyGate = "SERVING"
         self._gate_before_drain: _StandbyGate = "SERVING"
@@ -181,10 +183,15 @@ class ExecutorRequestQueue:
         if self.standby_gate in {"DRAINING", "DRAINED"}:
             self.standby_gate = self._gate_before_drain
 
-    def check_standby_admission(self) -> None:
+    def check_standby_admission(self,
+                                continuation_id: int | None = None) -> None:
         """Check managed admission under enqueue_lock."""
         phase = self.standby_phase
-        if phase == "SERVING":
+        if continuation_id is None:
+            if phase == "SERVING":
+                return
+        elif (continuation_id in self.standby_streams
+              and phase in {"SERVING", "DRAINING"}):
             return
         from tensorrt_llm.executor.standby import (ADMISSION_CLOSED,
                                                    ADMISSION_FAILED,
@@ -192,6 +199,11 @@ class ExecutorRequestQueue:
         if phase == "FAILED":
             raise RuntimeError(ADMISSION_FAILED)
         raise StandbyAdmissionError(ADMISSION_CLOSED)
+
+    def finish_standby_stream(self, stream_id: int) -> None:
+        """Release an admitted stream after the proxy has ruled out more phases."""
+        with self.enqueue_lock:
+            self.standby_streams.discard(stream_id)
 
     def public_admission_open(self) -> bool:
         """Read the same gate for status and enqueue eligibility under enqueue_lock."""
@@ -428,12 +440,19 @@ class ExecutorRequestQueue:
 
         return child_req_ids
 
-    def _enqueue_impl(self, requests: Iterable[ExecutorRequest]) -> List[int]:
+    def _enqueue_impl(self, requests: list[ExecutorRequest]) -> List[int]:
         req_ids = []
         with self.enqueue_lock:
             assert self.active, "PyExecutor has already been shutdown."
+            stream_id = None
             if self.standby is not None:
-                self.check_standby_admission()
+                # Only single-request submission can continue an admitted stream.
+                if len(requests) == 1 and isinstance(requests[0],
+                                                     ExecutorRequest):
+                    stream_id = requests[0].standby_stream_id
+                self.check_standby_admission(
+                    stream_id if stream_id is not None
+                    and stream_id != requests[0].client_id else None)
             if self.admission_state is not RequestAdmissionState.RUNNING:
                 reason = (f" ({self._admission_failure_reason})"
                           if self._admission_failure_reason else "")
@@ -464,6 +483,8 @@ class ExecutorRequestQueue:
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
                 self.request_queue.put(item)
+                if stream_id is not None:
+                    self.standby_streams.add(stream_id)
                 req_ids.append(req_id)
         return req_ids
 

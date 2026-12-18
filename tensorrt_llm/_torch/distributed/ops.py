@@ -41,6 +41,9 @@ from tensorrt_llm.functional import (AllReduceFusionOp, AllReduceParams,
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+if typing.TYPE_CHECKING:
+    from .mnnvl_fused_allreduce import _SlotWorkspace
+
 # Feature flag: GEMM→NCCL-window zero-copy (writes GEMM output directly into
 # the window buffer so the allreduce needs no extra copy).  On by default
 # (1); set TLLM_NCCL_SYMMETRIC_ZERO_COPY=0 to disable.
@@ -227,14 +230,18 @@ def _initialize_allreduce_mnnvl_protocol(workspace: _MnnvlWorkspace,
 class _MnnvlWorkspaceCheckpoint:
     """In-process sleep keeps the TP communicator alive across fabric detach."""
 
-    def __init__(self, workspace: _MnnvlWorkspace) -> None:
+    def __init__(self,
+                 workspace: _MnnvlWorkspace,
+                 slot: Optional["_SlotWorkspace"] = None) -> None:
         self.workspace = workspace
+        self.slot = slot
+        self.handle = workspace["handle"] if slot is None else slot.handle
 
     def checkpoint_resource_key(self) -> int:
-        return id(self.workspace["handle"])
+        return id(self.handle)
 
     def checkpoint_prepare(self) -> None:
-        self.workspace["handle"].checkpoint_prepare()
+        self.handle.checkpoint_prepare()
 
     def checkpoint_restore(self) -> None:
         comm = self.workspace["comm"]
@@ -244,7 +251,9 @@ class _MnnvlWorkspaceCheckpoint:
         self.restore_with_comm(comm)
 
     def validate_sleep_config(self) -> None:
-        if not self.workspace["use_fabric_handle"]:
+        fabric = (self.workspace["use_fabric_handle"]
+                  if self.slot is None else self.slot.use_fabric_handle)
+        if not fabric:
             raise ValueError(
                 "MNNVL workspace sleep requires fabric memory handles")
 
@@ -255,11 +264,10 @@ class _MnnvlWorkspaceCheckpoint:
         mpi_group = None if mpi_disabled() else typing.cast(
             _MpiCommProtocol, comm)
         if mpi_group is None:
-            restore_pending = workspace["handle"].checkpoint_restore(
+            restore_pending = self.handle.checkpoint_restore(
                 process_group=comm, pybind11_abi=torch_pybind11_abi())
         else:
-            restore_pending = workspace["handle"].checkpoint_restore(
-                mpi_group.py2f())
+            restore_pending = self.handle.checkpoint_restore(mpi_group.py2f())
         if not restore_pending:
             return
         replace_comm = comm is not workspace["comm"]
@@ -274,13 +282,15 @@ class _MnnvlWorkspaceCheckpoint:
                 else:
                     owned_mpi_group = mpi_group.Dup()
                     workspace["comm"] = owned_mpi_group
-            _initialize_allreduce_mnnvl_protocol(workspace,
-                                                 converge_errors=False)
+            if self.slot is None:
+                _initialize_allreduce_mnnvl_protocol(workspace,
+                                                     converge_errors=False)
+            else:
+                self.slot.reset()
         except Exception as error:
             protocol_error = error
         try:
-            workspace["handle"].checkpoint_restore_complete(
-                protocol_error is None)
+            self.handle.checkpoint_restore_complete(protocol_error is None)
         except Exception as completion_error:
             if replace_comm:
                 workspace["comm"] = None
@@ -1158,10 +1168,13 @@ class MNNVLAllReduce(nn.Module):
     ) -> typing.Iterator[tuple[str | None, _MnnvlWorkspaceCheckpoint]]:
         """Expose live and graph-retained workspaces with their flag allocation scopes."""
         retired = self.allreduce_mnnvl_retired_workspaces.get(self.mapping, [])
-        for workspace in (*retired,
-                          self.allreduce_mnnvl_workspaces[self.mapping]):
+        live = self.allreduce_mnnvl_workspaces[self.mapping]
+        for workspace in (*retired, live):
             yield workspace["buffer_flags_tag"], _MnnvlWorkspaceCheckpoint(
                 workspace)
+        if self.fused_norm is not None:
+            slot = self.fused_norm.slot
+            yield slot.state_tag, _MnnvlWorkspaceCheckpoint(live, slot)
 
     def prescale_workspace(self, max_num_tokens: int, hidden_dim: int) -> None:
         """Grow the lamport workspace to cover the largest shard forward() can see.

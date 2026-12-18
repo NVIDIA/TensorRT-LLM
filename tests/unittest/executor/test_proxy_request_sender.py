@@ -93,6 +93,8 @@ def _pre_shutdown(proxy):
 def test_batching_is_opt_in(monkeypatch):
     monkeypatch.delenv("TRTLLM_PROXY_BATCH_REQUESTS", raising=False)
     assert _create_request_sender(_RecordingQueue(), queue.Queue()) is None
+    managed = _create_request_sender(_RecordingQueue(), queue.Queue(), managed_standby=True)
+    assert managed is not None and managed._batch_limit == 1
     strict_sender = _create_request_sender(_RecordingQueue(), queue.Queue(), "strict")
     assert strict_sender is not None and strict_sender._batch_limit == 1
     monkeypatch.setenv("TRTLLM_PROXY_BATCH_REQUESTS", "1")

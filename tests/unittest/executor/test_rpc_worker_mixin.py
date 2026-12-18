@@ -16,7 +16,7 @@
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
-from threading import Event, RLock
+from threading import Event, Lock, RLock
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -42,6 +42,8 @@ def test_proxy_registers_result_before_immediate_response(send_fails: bool) -> N
     """
     proxy = object.__new__(GenerationExecutorRpcProxy)
     proxy._results = {}
+    proxy._admission_lock = Lock()
+    proxy._fatal_error = None
     proxy.rpc_client = MagicMock()
     proxy._get_next_client_id = MagicMock(return_value=17)
     proxy._get_logprob_params = MagicMock(return_value=None)

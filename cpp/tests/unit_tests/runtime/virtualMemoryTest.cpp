@@ -262,12 +262,18 @@ TEST_F(VirtualMemoryTest, DiskAllocatorOwnsDirectoryAfterScopePop)
     constexpr size_t kLength = 65537;
     std::string const tag = "disk_allocator_scope";
     auto stream = std::make_shared<CudaStream>();
-    pushVirtualMemoryAllocator(tag, CudaVirtualMemoryAllocator::DISK, stream, ::testing::TempDir());
-    auto allocator = getVirtualMemoryAllocator();
-    popVirtualMemoryAllocator();
-
-    VirtualAddressDeviceBuffer buffer(kLength, tensorrt_llm::DataType::kINT8, allocator);
-    auto const address = reinterpret_cast<CUdeviceptr>(buffer.data());
+    std::weak_ptr<CudaStream> const lifetime = stream;
+    void* pointer{};
+    {
+        pushVirtualMemoryAllocator(tag, CudaVirtualMemoryAllocator::DISK, std::move(stream), ::testing::TempDir());
+        auto const allocator = getVirtualMemoryAllocator();
+        popVirtualMemoryAllocator();
+        allocator.allocate(&pointer, kLength, 0);
+    }
+    auto const deallocate = [](void* ptr) { getVirtualMemoryAllocator().deallocate(ptr, kLength); };
+    std::unique_ptr<void, decltype(deallocate)> buffer(pointer, deallocate);
+    ASSERT_FALSE(lifetime.expired());
+    auto const address = reinterpret_cast<CUdeviceptr>(buffer.get());
     TLLM_CU_CHECK(cuMemsetD8_v2(address, 0x43, kLength));
     TLLM_CU_CHECK(cuStreamSynchronize(nullptr));
 
@@ -277,10 +283,11 @@ TEST_F(VirtualMemoryTest, DiskAllocatorOwnsDirectoryAfterScopePop)
     EXPECT_EQ(hostBytes, 0U);
     EXPECT_GE(diskBytes, kLength);
     ASSERT_EQ(manager.materializeWithTag(tag), 1);
-    stream->synchronize();
     std::vector<uint8_t> output(kLength);
     TLLM_CU_CHECK(cuMemcpyDtoH_v2(output.data(), address, kLength));
     EXPECT_TRUE(std::all_of(output.begin(), output.end(), [](uint8_t value) { return value == 0x43; }));
+    buffer.reset();
+    EXPECT_TRUE(lifetime.expired());
 }
 
 TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
@@ -288,7 +295,7 @@ TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
     constexpr size_t kLength = 65537;
     auto buffer = BufferManager::gpuSync(kLength);
     auto const address = reinterpret_cast<CUdeviceptr>(buffer->data());
-    CudaStream stream;
+    auto const stream = std::make_shared<CudaStream>();
     auto const directory = ::testing::TempDir();
     auto expectDiskError = [](auto operation, char const* message)
     {
@@ -303,7 +310,7 @@ TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
         }
     };
     expectDiskError(
-        [&] { DiskOffloadConfigurator(address, kLength, "/dev/null", stream.get()); }, "Cannot open direct-I/O backup");
+        [&] { DiskOffloadConfigurator(address, kLength, "/dev/null", stream); }, "Cannot open direct-I/O backup");
     for (auto const mode : {CudaVirtualMemoryAllocator::DISK, CudaVirtualMemoryAllocator::NONE})
     {
         expectDiskError(
@@ -311,7 +318,7 @@ TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
     }
     int fd = -1;
     {
-        DiskOffloadConfigurator backup(address, kLength, directory, stream.get());
+        DiskOffloadConfigurator backup(address, kLength, directory, stream);
         fd = backup.mFd;
 
         struct stat info;
@@ -320,29 +327,40 @@ TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
         EXPECT_EQ(info.st_nlink, 0U);
         EXPECT_EQ(info.st_size, 131072);
         EXPECT_EQ(backup.diskBackupBytes(), 0U);
-        TLLM_CU_CHECK(cuMemsetD8Async(address, 0x43, kLength, stream.get()));
+        TLLM_CU_CHECK(cuMemsetD8Async(address, 0x43, kLength, stream->get()));
         backup.teardown({}, false);
         EXPECT_EQ(backup.diskBackupBytes(), 131072U);
         EXPECT_EQ(backup.hostBackupBytes(), 0U);
 
-        // Saving another allocation in the same file must not overwrite the first.
         {
-            DiskOffloadConfigurator second(address, kLength, directory, stream.get());
-            EXPECT_EQ(second.mFd, fd);
-            TLLM_CU_CHECK(cuMemsetD8Async(address, 0x56, kLength, stream.get()));
-            second.teardown({}, false);
-            backup.setup({});
-            uint8_t value{};
-            TLLM_CU_CHECK(cuMemcpyDtoH_v2(&value, address, 1));
-            EXPECT_EQ(value, 0x43);
-            second.setup({});
-            TLLM_CU_CHECK(cuMemcpyDtoH_v2(&value, address, 1));
-            EXPECT_EQ(value, 0x56);
-        }
-        {
-            DiskOffloadConfigurator reused(address, kLength, directory, stream.get());
-            ASSERT_EQ(::fstat(reused.mFd, &info), 0);
-            EXPECT_EQ(info.st_size, 2 * 131072);
+            auto middle = std::make_unique<DiskOffloadConfigurator>(address, kLength, directory, stream);
+            DiskOffloadConfigurator last(address, kLength, directory, stream);
+            ASSERT_EQ(middle->mFd, fd);
+            ASSERT_EQ(last.mFd, fd);
+            TLLM_CU_CHECK(cuMemsetD8Async(address, 0x56, kLength, stream->get()));
+            last.teardown({}, false);
+            ASSERT_EQ(::fstat(fd, &info), 0);
+            auto const originalSize = info.st_size;
+
+            middle.reset();
+            DiskOffloadConfigurator reused(address, kLength, directory, stream);
+            ASSERT_EQ(reused.mFd, fd);
+            ASSERT_EQ(::fstat(fd, &info), 0);
+            EXPECT_EQ(info.st_size, originalSize);
+            TLLM_CU_CHECK(cuMemsetD8Async(address, 0x78, kLength, stream->get()));
+            reused.teardown({}, false);
+
+            std::vector<uint8_t> output(kLength);
+            auto const checkBackup = [&](DiskOffloadConfigurator& saved, uint8_t expected)
+            {
+                saved.setup({});
+                TLLM_CU_CHECK(cuMemcpyDtoH_v2(output.data(), address, kLength));
+                EXPECT_TRUE(
+                    std::all_of(output.begin(), output.end(), [expected](uint8_t value) { return value == expected; }));
+            };
+            checkBackup(backup, 0x43);
+            checkBackup(last, 0x56);
+            checkBackup(reused, 0x78);
         }
         ASSERT_EQ(::ftruncate(fd, 0), 0);
         expectDiskError([&] { backup.setup({}); }, "pread: 131072 bytes remaining (short I/O)");
@@ -1430,6 +1448,13 @@ TEST_F(VirtualMemoryManagerTest, TestMaterializeException)
     // Create shared counter
     int sharedCreateCounter = 0;
 
+    // An already active allocation belongs to the caller, even if a later restore fails.
+    int activeCounter = 0;
+    CreatorState active(activeCounter);
+    CUDAVirtualMemoryChunk resident(std::make_unique<TestMatEx_DummyCreator>(active), {});
+    resident.materialize();
+    mVMManager->add(0x4000, "test_tag", std::move(resident));
+
     // Create state objects for each creator
     CreatorState state1(sharedCreateCounter);
     CreatorState state2(sharedCreateCounter);
@@ -1460,6 +1485,9 @@ TEST_F(VirtualMemoryManagerTest, TestMaterializeException)
     // materializeWithTag should stop at the first exception (second memory by create order)
     // and attempt to rollback the first memory that succeeded
     EXPECT_THROW(mVMManager->materializeWithTag("test_tag"), DummyException);
+
+    EXPECT_FALSE(active.releaseCalled);
+    EXPECT_TRUE(mVMManager->remove(0x4000));
 
     // Find which creators were called and in what order
     std::vector<std::pair<uintptr_t, CreatorState*>> creators

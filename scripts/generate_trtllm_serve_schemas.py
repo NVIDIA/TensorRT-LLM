@@ -286,7 +286,7 @@ def _cross_field_rules(definitions: dict) -> None:
             "kv_cache": {"enum": [mode.name for mode in RestoreMode if mode != RestoreMode.DISK]}
         },
     )
-    sleep["properties"]["disk_backup_dir"]["pattern"] = "^/"
+    sleep["properties"]["disk_backup_dir"]["pattern"] = r"^/[^\u0000]*$"
     sleep.setdefault("allOf", []).append(
         when(
             _is_set_to(

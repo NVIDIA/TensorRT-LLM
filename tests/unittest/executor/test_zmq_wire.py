@@ -1723,8 +1723,12 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
     import threading
     from queue import Queue
 
+    from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
     from tensorrt_llm.bindings.executor import FinishReason
-    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest
+    from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.request import CancellingRequest, GenerationRequest, StandbyStreamEnd
+    from tensorrt_llm.executor.standby import ADMISSION_CLOSED, StandbyInstance
+    from tensorrt_llm.executor.utils import RequestError
     from tensorrt_llm.llmapi.engine_client.proxy import GenerationExecutorProxy
     from tensorrt_llm.llmapi.thinking_budget import (
         ThinkingBudgetLogitsProcessor as BuiltinThinkingBudgetLogitsProcessor,
@@ -1737,7 +1741,15 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
             **resolved_sp_kwargs["guided_decoding"]
         )
 
+    queue = ExecutorRequestQueue(types.SimpleNamespace(rank=0), 4, False, 0)
+    queue.standby = StandbyInstance(queue, "active")
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker._lora_manager = None
+    worker.engine = types.SimpleNamespace(enqueue_request=queue.enqueue_request)
+
     class _Proxy:
+        _standby_enabled = True
         _serve_engine_wire_mode = "strict"
         _prompt_tail = None
         _engine_dead = False
@@ -1762,10 +1774,15 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
 
         def _send_request(self, request: object) -> None:
             worker_request = _send_real_request(request, mode="strict")
+            if isinstance(worker_request, StandbyStreamEnd):
+                queue.finish_standby_stream(worker_request.id)
+                return
             if isinstance(request, CancellingRequest):
                 assert isinstance(worker_request, CancellingRequest)
             else:
                 assert isinstance(worker_request, GenerationRequest)
+                worker._enqueue_request(worker_request)
+                assert queue.request_queue.get_nowait().request.client_id == worker_request.id
             self.requests.append(worker_request)
 
         def _start_dispatch_threads(self) -> None:
@@ -1811,6 +1828,11 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
     result = proxy.submit(request)
     (phase_one,) = proxy.requests
     assert phase_one.streaming and phase_one.sampling_params.logits_processor is None
+    assert queue.standby_streams == {101}
+    with queue.enqueue_lock:
+        queue.begin_standby_drain()
+    with pytest.raises(RequestError, match=ADMISSION_CLOSED):
+        worker._enqueue_request(GenerationRequest([1], SamplingParams(max_tokens=1)).set_id(103))
     proxy.respond(101, [10, 12], FinishReason.NOT_FINISHED)
     assert len(proxy.requests) == 2
     assert proxy.requests[1].id == 101
@@ -1820,9 +1842,11 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
         assert result.result(timeout=2).outputs[0].token_ids == [10, 30]
         assert result.outputs[0].finish_reason == "length"
         assert not proxy._results and not proxy._thinking_requests
+        assert not queue.standby_streams
         return
     phase_two = proxy.requests[2]
     assert phase_two.id == 102
+    assert queue.standby_streams == {101}
     assert phase_two.prompt_token_ids == [1, 28, 10, 30, 31]
     assert phase_two.sampling_params.max_tokens == 2
     proxy.respond(102, [20], FinishReason.END_ID)
@@ -1830,6 +1854,9 @@ def test_strict_proxy_continues_builtin_thinking_budget_without_pickle(
     assert result.request_id == 101
     assert result.outputs[0].token_ids == [10, 30, 31, 20]
     assert not proxy._results and not proxy._thinking_requests
+    assert not queue.standby_streams
+    with pytest.raises(RequestError, match=ADMISSION_CLOSED):
+        worker._enqueue_request(phase_two)
 
 
 @pytest.mark.parametrize("include_stop", [False, True])

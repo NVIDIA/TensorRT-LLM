@@ -102,6 +102,7 @@ _SLEEP_CONFIG_CASES = [
     ),
     ({"sleep_config": {"restore_modes": {"kv_cache": "invalid"}}}, False),
     ({"sleep_config": {"disk_backup_dir": "relative"}}, False),
+    ({"sleep_config": {"disk_backup_dir": "/raid\x00/tenant"}}, False),
 ]
 
 

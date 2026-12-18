@@ -14,6 +14,8 @@
 # limitations under the License.
 import json
 import threading
+import weakref
+from concurrent.futures import Future, wait
 from typing import List, Optional, Union
 
 from ...executor._load_balance_env import uses_collective_shutdown
@@ -22,13 +24,14 @@ from ...executor.mpi_session import (MpiPoolSession, MpiSession,
 from ...executor.rpc.rpc_common import RPCError
 from ...executor.rpc_worker import RpcWorker
 from ...executor.standby import standby_role
-from ...executor.utils import (PostprocWorkerConfig,
+from ...executor.utils import (EngineDeadError, PostprocWorkerConfig,
                                _check_collective_rpc_guard,
                                create_mpi_comm_session,
                                get_spawn_proxy_process_env)
 from ...logger import logger
-from ..utils import logger_debug, print_colored
-from .executor import GenerationExecutor
+from ..utils import AsyncQueue, logger_debug, print_colored
+from .executor import (GenerationExecutor, _fetch_managed_metadata,
+                       _invoke_rank0_rpc)
 from .result import IterationResult
 from .rpc_proxy_mixin import RpcExecutorMixin
 
@@ -91,6 +94,39 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         self.worker_futures = self.mpi_session.submit(RpcWorker.main_task,
                                                       rpc_addr=self.rpc_addr,
                                                       **self.worker_kwargs)
+
+        proxy_ref = weakref.ref(self)
+
+        def worker_done(future: Future) -> None:
+            proxy = proxy_ref()
+            if proxy is None:
+                return
+            error = (RuntimeError("MPI worker cancelled")
+                     if future.cancelled() else future.exception())
+            if error is not None:
+                proxy._set_fatal_error(error)
+
+        for future in self.worker_futures:
+            future.add_done_callback(worker_done)
+
+    def _set_fatal_error(self, error: BaseException) -> None:
+        with self._admission_lock:
+            if self._fatal_error is not None:
+                return
+            super()._set_fatal_error(error)
+            pending = tuple(self._results.values())
+            self._results.clear()
+            session = self.mpi_session
+
+        for result in pending:
+            try:
+                result.queue.put(EngineDeadError(error))
+            except AsyncQueue.EventLoopShutdownError:
+                # One caller closed its loop. Wake the remaining callers.
+                continue
+        self.rpc_client.fail_pending_calls()
+        if session is not None:
+            session.release_exit_joins()
 
     def _setup_mainloop_with_tasks(self):
         """Setup mainloop with tasks needed for RpcProxy.
@@ -297,11 +333,8 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
                                     unique_reply_rank,
                                     target_ranks,
                                     method=method)
-        kwargs = kwargs or {}
-        remote_call = getattr(self.rpc_client, method)(*args, **kwargs)
-        if non_block:
-            return [remote_call.remote_future()]
-        return [remote_call.remote()]
+        return _invoke_rank0_rpc(self.rpc_client, method, args, kwargs,
+                                 non_block)
 
     def get_data_transceiver_state(self) -> bytes:
         """Get serialized DataTransceiverState from worker runtime via RPC."""
@@ -340,6 +373,12 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             result._aborted = True
         self._send_standby_abort(request_id)
 
+    def get_disaggregated_params(self) -> dict:
+        args = self.worker_kwargs.get("llm_args")
+        if standby_role(getattr(args, "env_overrides", None)) is None:
+            return super().get_disaggregated_params()
+        return _fetch_managed_metadata(self.rpc_client)
+
     def start_profile(self,
                       output_dir=None,
                       num_steps=None,
@@ -363,8 +402,34 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
     def stop_profile(self) -> None:
         return self.rpc_client.stop_engine_profile().remote(need_response=True)
 
+    def _workers_failed(self) -> bool:
+        """Wait for healthy workers only while the group can still converge."""
+        pending = set(getattr(self, "worker_futures", ()))
+        while pending and self._fatal_error is None:
+            _, pending = wait(pending, timeout=0.5)
+        return self._fatal_error is not None
+
+    def _shutdown_failed_workers(self) -> None:
+        """Signal a surviving rank zero without waiting for missing peers."""
+        try:
+            self.rpc_client.shutdown().remote(timeout=2.0, need_response=False)
+        except (RPCError, OSError, RuntimeError) as error:
+            logger.warning(
+                f"Could not signal rank zero after worker failure: {error}")
+        finally:
+            try:
+                if self.mpi_session is not None and self._owns_mpi_session:
+                    self.mpi_session.abandon()
+                self.mpi_session = None
+            finally:
+                self.rpc_client.close()
+
     def shutdown(self):
         if self._shutdown_event.is_set():
+            return
+        if getattr(self, "_fatal_error", None) is not None:
+            self._shutdown_event.set()
+            self._shutdown_failed_workers()
             return
         if not self._uses_collective_shutdown():
             self._shutdown_rank_local()
@@ -378,6 +443,9 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         try:
             self.shutdown_remote()
         except BaseException:
+            if getattr(self, "_fatal_error", None) is not None:
+                self._shutdown_failed_workers()
+                return
             self._shutdown_event.clear()
             raise
 
@@ -397,6 +465,9 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             if self.main_loop_thread.is_alive():
                 logger.warning("Main loop thread did not exit gracefully")
 
+        if self._workers_failed():
+            self._shutdown_failed_workers()
+            return
         shutdown_errors = []
         # Worker futures complete only after followers observe the commit and
         # rank zero has joined its RPC server. Always converge them, including
@@ -431,7 +502,13 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
         logger_debug("Shutting down GenerationExecutorRpcProxy", color="yellow")
 
         # 1. shutdown the rpc server (PyExecutor Rank 0 + RPC server)
-        self.shutdown_remote()
+        try:
+            self.shutdown_remote()
+        except RPCError:
+            if self._fatal_error is None:
+                raise
+            self._shutdown_failed_workers()
+            return
 
         # 2. stop the main loop, so that no new rpc requests
         if self.main_loop and self.main_loop_task_obj:
@@ -451,6 +528,10 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
             self.main_loop_thread.join(timeout=2.0)
             if self.main_loop_thread.is_alive():
                 logger.warning("Main loop thread did not exit gracefully")
+
+        if self._workers_failed():
+            self._shutdown_failed_workers()
+            return
 
         # 3. shutdown the mpi session, this should wait until all the PyExecutor
         # processes are shutdown

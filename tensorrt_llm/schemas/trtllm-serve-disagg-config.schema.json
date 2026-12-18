@@ -10947,7 +10947,7 @@
           ],
           "default": null,
           "description": "Local direct-I/O directory for DISK backups and preserved allocations inside discard scopes.",
-          "pattern": "^/",
+          "pattern": "^/[^\\u0000]*$",
           "status": "prototype",
           "telemetry": {
             "exclude": true

@@ -42,8 +42,8 @@ from ._load_balance_env import (LAUNCH_QUEUES_ENV, configure_moe_launch_queues,
 from .base_worker import BaseWorker, _init_hf_modules, pack_final_responses
 from .ipc import FusedIpcQueue, IpcQueue, RawServeEngineFrame
 from .mpi_session import set_mpi_session_cpp
-from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
-                      StopProfileRequest)
+from .request import (CancellingRequest, GenerationRequest, StandbyStreamEnd,
+                      StartProfileRequest, StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
                     RequestError, WorkerCommIpcAddrs,
@@ -897,6 +897,9 @@ def worker_main(
                             serve_engine_wire_mode=serve_engine_wire_mode):
                         if isinstance(req, CancellingRequest):
                             worker.abort_request(req.id)
+                        elif isinstance(req, StandbyStreamEnd):
+                            worker.engine.executor_request_queue.finish_standby_stream(
+                                req.id)
                         elif isinstance(req, StartProfileRequest):
                             ack_err: str | ValueError | None = None
                             try:

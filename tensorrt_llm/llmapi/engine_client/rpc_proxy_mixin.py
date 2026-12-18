@@ -24,7 +24,13 @@ from ..._utils import nvtx_range_debug
 from ...executor.request import GenerationRequest
 from ...executor.rpc import RPCClient
 from ...executor.rpc.rpc_common import get_unique_ipc_addr
-from ...executor.utils import AdmissionResponse, ErrorResponse, RequestError, is_llm_response
+from ...executor.utils import (
+    AdmissionResponse,
+    EngineDeadError,
+    ErrorResponse,
+    RequestError,
+    is_llm_response,
+)
 from ...logger import logger
 from ..tracer import global_tracer
 from ..utils import _SyncQueue
@@ -50,6 +56,7 @@ class RpcExecutorMixin:
         self.rpc_client = RPCClient(self.rpc_addr, hmac_key=self.hmac_key)
 
         self._results = {}
+        self._admission_lock = threading.Lock()
         self._shutdown_event = threading.Event()
         self.main_loop_task_obj = None
         self.main_loop = None
@@ -115,7 +122,10 @@ class RpcExecutorMixin:
             disaggregated_params=request.disaggregated_params,
             logprob_params=logprob_params,
         )
-        self._results[request.id] = result
+        with self._admission_lock:
+            if self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error)
+            self._results[request.id] = result
 
         # submit is a fire-and-forget operation, don't need to wait for response
         try:
@@ -125,6 +135,8 @@ class RpcExecutorMixin:
             # The request never reached the worker: drop the registration so
             # the id does not linger in _results.
             self._results.pop(request.id, None)
+            if self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error) from self._fatal_error
             raise
 
         return result
@@ -146,12 +158,12 @@ class RpcExecutorMixin:
                 nonlocal event_loop
                 nonlocal async_queues
 
-                if client_id not in self._results:
+                result = self._results.get(client_id)
+                if result is None:
                     logger.warning(f"Received response for unknown client_id: {client_id}")
                     release_undelivered_response(r)
                     continue
 
-                result = self._results[client_id]
                 if isinstance(r, AdmissionResponse) and result.aborted():
                     # The worker publishes its client-to-request mapping before this ack.
                     self._send_standby_abort(client_id)

@@ -319,10 +319,30 @@ class RPCClient:
         self._fail_pending_futures(exception)
         self._broadcast_streaming_error(exception)
 
+    def fail_pending_calls(self) -> None:
+        """Reject new calls and wake callers when the engine dies."""
+        with self._call_lock:
+            if self._closed or self._server_stopped:
+                return
+            self._server_stopped = True
+            sending = tuple(self._sending_tasks)
+        error = RPCCancelled("RPC worker has died")
+        self._fail_pending_futures(error)
+
+        def cancel_send(task: asyncio.Task) -> None:
+            with self._call_lock:
+                if task in self._sending_tasks:
+                    task.cancel()
+
+        for task in sending:
+            if not task.get_loop().is_closed():
+                task.get_loop().call_soon_threadsafe(cancel_send, task)
+        self._broadcast_streaming_error(error)
+
     def _fail_pending_futures(self, exception: Exception) -> None:
         """Wake regular callers on their owning loops before RPC teardown."""
         for future, target_loop in tuple(self._pending_futures.values()):
-            if not future.done():
+            if not future.done() and not target_loop.is_closed():
 
                 def safe_set_exception(f=future, exc=exception):
                     """Safely set exception on future, handling race conditions."""
@@ -478,13 +498,13 @@ class RPCClient:
         nvtx_mark_debug(f"RPC.async.{method_name}",
                         color="yellow",
                         category="RPC")
-        if self._closed or self._server_stopped:
-            raise RPCCancelled("Server is shutting down, request cancelled")
-
         rpc_params = kwargs.pop("__rpc_params", RPCParams())
         need_response = rpc_params.need_response
         timeout = rpc_params.timeout if rpc_params.timeout is not None else self._timeout
 
+        # A failed follower can leave rank zero waiting for its shutdown signal.
+        shutdown = (method_name == "shutdown" and not need_response
+                    and timeout is not None)
         request_id = uuid.uuid4().hex
         request = RPCRequest(request_id,
                              method_name=method_name,
@@ -499,6 +519,8 @@ class RPCClient:
         with self._call_lock:
             if self._closed:
                 raise RPCCancelled("RPC client closed")
+            if self._server_stopped and not shutdown:
+                raise RPCCancelled("RPC worker has stopped")
             # Sending can yield to the response reader. Publish the receiver
             # before the request can reach the server.
             if need_response:
@@ -512,6 +534,8 @@ class RPCClient:
             except asyncio.CancelledError:
                 if self._closed:
                     raise RPCCancelled("RPC client closed") from None
+                if self._server_stopped:
+                    raise RPCCancelled("RPC worker has stopped") from None
                 raise
             finally:
                 with self._call_lock:
@@ -571,17 +595,29 @@ class RPCClient:
         nvtx_mark_debug(f"RPC.sync.{method_name}",
                         color="green",
                         category="RPC")
+        params = kwargs.get("__rpc_params")
+        deadline = None
+        if params is not None and params.timeout is not None:
+            deadline = time.monotonic() + params.timeout
         with self._call_lock:
             if self._closed:
                 raise RPCCancelled("RPC client closed")
             future = asyncio.run_coroutine_threadsafe(
                 self._call_async(method_name, *args, **kwargs), self._loop)
         while True:
+            wait = _CLOSE_CHECK_INTERVAL_SECONDS
+            if deadline is not None:
+                wait = min(wait, max(0.0, deadline - time.monotonic()))
             try:
-                return future.result(timeout=_CLOSE_CHECK_INTERVAL_SECONDS)
+                return future.result(timeout=wait)
             except concurrent.futures.TimeoutError:
                 if future.done():
                     return future.result()
+                if deadline is not None and time.monotonic() >= deadline:
+                    # Cancel the transport send or response wait on its owner loop.
+                    future.cancel()
+                    raise RPCTimeout(
+                        f"Request '{method_name}' timed out") from None
                 if self._closed and not self._loop.is_running():
                     future.cancel()
                     raise RPCCancelled("RPC client closed")
@@ -627,7 +663,7 @@ class RPCClient:
 
         # Register queue with lock to ensure thread-safe access
         with self._streaming_queues_lock:
-            if self._closed:
+            if self._closed or self._server_stopped:
                 raise RPCCancelled("RPC client closed")
             self._streaming_queues[request_id] = queue
             #logger_debug(f"[{datetime.now().isoformat()}] Registered streaming queue for request_id={request_id}")
@@ -657,8 +693,8 @@ class RPCClient:
         send_future = None
         try:
             with self._call_lock:
-                if self._closed:
-                    raise RPCCancelled("RPC client closed")
+                if self._closed or self._server_stopped:
+                    raise RPCCancelled("RPC client or worker stopped")
                 send_future = asyncio.run_coroutine_threadsafe(
                     _send_streaming_request(request), self._loop)
             sent = asyncio.wrap_future(send_future)
@@ -666,8 +702,8 @@ class RPCClient:
             while not sent.done():
                 await asyncio.wait((sent, ),
                                    timeout=_CLOSE_CHECK_INTERVAL_SECONDS)
-                if self._closed:
-                    raise RPCCancelled("RPC client closed")
+                if self._closed or self._server_stopped:
+                    raise RPCCancelled("RPC client or worker stopped")
             await sent
             logger_debug(
                 f"[client] [{datetime.now().isoformat()}] Starting to read streaming responses for request_id={request_id}"

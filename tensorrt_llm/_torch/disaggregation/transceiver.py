@@ -1269,6 +1269,11 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         return getattr(self, "_ctx_agent_ready", True)
 
     @property
+    def standby_transport_ready(self) -> bool:
+        """Require both admission gates and the local agent at the scheduler boundary."""
+        return self._local_agent_ready() and not self.has_pending_agent_recovery
+
+    @property
     def has_pending_agent_recovery(self) -> bool:
         """Keep the existing idle poll active until both groups reopen admission."""
         return not (self.can_admit_ctx_requests and self.can_admit_gen_requests)

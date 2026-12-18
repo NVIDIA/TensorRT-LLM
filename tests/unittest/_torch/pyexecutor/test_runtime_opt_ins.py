@@ -6,6 +6,7 @@ that declares neither leaves both off, even at a table shape on SM107; the MiniM
 declare both. The speculative one-hot index_fill opt-in stays on the model's own spec metadata."""
 
 import importlib
+from collections.abc import Iterator
 from contextlib import contextmanager
 from functools import partial
 from types import SimpleNamespace
@@ -110,19 +111,19 @@ def test_lazy_spec_metadata_uses_executor_pool(monkeypatch: pytest.MonkeyPatch) 
     events = []
 
     @contextmanager
-    def allocate(name, mode, disk_backup_dir):
+    def allocate(name: str, mode: object, disk_backup_dir: str | None) -> Iterator[object]:
         assert (name, disk_backup_dir) == (str(tag), None)
         events.append(mode)
         yield mode
         events.append("exit")
 
     @contextmanager
-    def preserve():
+    def preserve() -> Iterator[None]:
         events.append("preserve")
         yield
         events.append("restored")
 
-    def create():
+    def create() -> SimpleNamespace:
         events.append("create")
         return SimpleNamespace(
             use_rejection_sampling=True,

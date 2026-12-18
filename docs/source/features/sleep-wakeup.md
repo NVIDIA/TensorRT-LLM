@@ -315,11 +315,17 @@ Process restore and transport re-registration are separate capabilities.
 | `NONE` | Release GPU physical memory without preserving contents | Map new memory without restoring old contents |
 | `MEMSET` | Release GPU physical memory without a host copy | Map and zero new GPU memory |
 
-For `DISK`, set `sleep_config.disk_backup_dir` to an absolute path on each worker with enough space on a writable filesystem supporting direct I/O. KV cache does not support this restore mode. If a backup write or restore read fails, the worker reports the error and retires the affected allocation. Restart the worker and reload the model from its original checkpoint.
+For `DISK`, set `sleep_config.disk_backup_dir` to an absolute path on local storage on each worker.
+Use a writable filesystem that supports direct I/O and has enough space for the backups.
+TensorRT-LLM does not check whether the filesystem is local.
+KV cache does not support this restore mode. If a backup write or restore read fails, the worker reports the error and retires the affected allocation. Restart the worker and reload the model from its original checkpoint.
 Each process probes direct reads, writes and preallocation when it first opens
 a backup directory. Allocations share one anonymous file per directory. Each
 reserves an aligned range at allocation time, even before the first sleep.
-`disk_backup_bytes` counts only valid padded backups. A directory that runs
+Standby reports `host_backup_bytes` and `disk_backup_bytes` for the tags
+selected in the most recent successful managed sleep, summed across ranks.
+The disk count includes padding on valid backups. Neither count estimates
+total storage reserved by the process. A directory that runs
 out of space after the probe can still cause a CUDA out-of-memory error during
 model loading. Retired ranges can be reused. The file closes when its last
 allocator or backup is released.
@@ -472,16 +478,17 @@ versions are interpreted as version 1.
 6. `finish` releases ownership once the instance is in a permitted stable phase.
 
 Drain, sleep, and wake accept `timeout_seconds` (greater than zero and at
-most 3600, default 60). For sleep and wake, this budget starts when the
-frontend receives the command. Include the slowest rank's disk I/O, KV
+most 3600, default 60). This budget starts when the frontend receives the
+command. Status and other commands have a 60-second RPC timeout.
+An expired RPC returns HTTP 504. Check status before retrying. Include the slowest rank's disk I/O, KV
 reconstruction, registration and readiness checks in the budget.
 Managed sleep and wake have a hard deadline, including completion and rank
 acknowledgements. Expiry before memory mutation is recoverable. Once mutation
-starts, even a successful operation that returns late can leave a single rank
-in `FAILED` with memory still mapped. Stop it before reusing its GPUs. A
-multi-rank group terminates on a missed commit deadline and loses its status
-endpoint. A V2 worker also terminates if registration is still running at the
-wake deadline.
+starts, a watchdog terminates the worker group on expiry, including during
+disk I/O and native KV reconstruction. The status endpoint can disappear.
+Activation requires a fresh vote confirming that all ranks can transfer KV.
+During agent recovery, status reports `transport_ready: false` and activation
+keeps admission closed.
 
 The worker validates each command before execution. An exact retry in the
 same operation returns its existing status or cached result. After 128 commands
@@ -517,10 +524,8 @@ the native collectives. Once COMMIT is dispatched, each approved rank follows
 the same collective sequence. A deadline watchdog fail-stops the worker group
 if native execution blocks or the operation cannot finish in time.
 
-On multi-rank KV wake, each rank registers its restored pools and acknowledges
-COMMIT. Ranks verify that the registration round matches before opening their
-transfer gates. A failure or timeout at this point stops the group. Request
-admission stays closed until the wake succeeds and the instance is activated.
+Request admission stays closed after wake until the controller activates the
+instance. With a cache transceiver attached, leave KV memory resident.
 
 This Python example signs and sends matching bytes:
 

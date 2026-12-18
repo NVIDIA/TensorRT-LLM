@@ -24,10 +24,10 @@ import traceback
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Event, Lock, RLock, Thread
+from threading import Lock, RLock
 from typing import (TYPE_CHECKING, Any, Dict, List, Literal, Optional, Set,
                     Tuple, Union)
 
@@ -824,6 +824,7 @@ class BaseWorker(GenerationExecutor):
                     prompt_trimmed_prefix=trimmed_prefix,
                     prompt_embeds=request.prompt_embeds,
                 ),
+                standby_stream_id=request._standby_stream_id,
             )
 
             if result_wait_queue is not None:
@@ -1010,10 +1011,11 @@ class BaseWorker(GenerationExecutor):
                 if external_tensor_clients is not None:
                     external_tensor_clients.discard(client_id)
         self._handle_background_error()
-        if request.streaming and getattr(
-                getattr(self.engine, "executor_request_queue", None), "standby",
-                None) is not None:
-            # Cancellation must be possible as soon as the frontend sees admission.
+        # RPC cancellation can race submission even for non-streaming requests.
+        if (request.streaming or getattr(self, "_response_queue", None)
+                is not None) and getattr(
+                    getattr(self.engine, "executor_request_queue", None),
+                    "standby", None) is not None:
             if (self.result_queue is None and self.postproc_queues is None
                     and self.frontend_result_queues is None):
                 assert result is not None
@@ -1160,11 +1162,13 @@ class BaseWorker(GenerationExecutor):
         has_mnnvl_resources = getattr(self.engine,
                                       "_has_mnnvl_checkpoint_resources",
                                       lambda _tags: False)(tags)
-        managed, disk_backed = _sleep_wakeup_profile(self.engine, tags)
+        enrolled, disk_backed = _sleep_wakeup_profile(self.engine, tags)
+        control = self._check_standby_memory_owner()
         disk_started: float | None = None
         rebuilding_peers: set[int] = set()
         prepare_msg = {
-            "standby": managed,
+            "standby": enrolled,
+            "managed": control is not None,
             "disk_backed": disk_backed,
             "action": _SleepWakeupAction.PREPARE,
             "target_action": target_action,
@@ -1178,7 +1182,6 @@ class BaseWorker(GenerationExecutor):
             "op_id": op_id,
         }
 
-        control = self._check_standby_memory_owner()
         deadline = getattr(control.thread, "deadline",
                            None) if control else None
         collect_backup = action == "sleep" and control is not None
@@ -1190,8 +1193,7 @@ class BaseWorker(GenerationExecutor):
         # Serialize the whole group protocol, including PREPARE and ACK handling.
         # control_action() separately owns the local scheduler boundary; a
         # checkpoint can retain that boundary across multiple RPC calls.
-        with self._sleep_wakeup_boundary(
-                op_id, deadline), ExitStack() as commit_cleanup:
+        with self._sleep_wakeup_boundary(op_id, deadline):
             prepared_ranks = []
             errors = []
             local_error = None
@@ -1201,18 +1203,6 @@ class BaseWorker(GenerationExecutor):
             local_commit_started = False
             materialize_started = False
             abort_incomplete = False
-
-            def watch_collective(commit_deadline: float,
-                                 finished: Event) -> None:
-                # Native communicator duplication, restore and restore-completion
-                # can block in MPI. Their bindings release the GIL.
-                from tensorrt_llm._torch.pyexecutor.hang_detector import \
-                    propagate_hard_kill
-
-                if not finished.wait(
-                        max(0.0, commit_deadline - time.monotonic())):
-                    propagate_hard_kill(diagnostics=False,
-                                        communicator=sleep_wakeup_comm)
 
             def send_abort(reason: str,
                            ranks: Optional[list[int]] = None) -> list[int]:
@@ -1425,10 +1415,10 @@ class BaseWorker(GenerationExecutor):
                                 "Standby deadline expired before materialization"
                             )
                         materialize_msg["wake_remaining"] = remaining
-                    materialize_started = True
-                    local_commit_started = True
                     if control is not None:
                         control.begin_mutation()
+                    materialize_started = True
+                    local_commit_started = True
                     if disk_backed:
                         disk_started = time.monotonic()
                     for dest in prepared_ranks:
@@ -1464,12 +1454,6 @@ class BaseWorker(GenerationExecutor):
                             raise TimeoutError(
                                 "Standby deadline expired before MNNVL COMMIT")
                         commit_msg["collective_commit"] = True
-                        collective_finished = Event()
-                        commit_cleanup.callback(collective_finished.set)
-                        Thread(target=watch_collective,
-                               args=(deadline, collective_finished),
-                               name="standby-mnnvl-commit",
-                               daemon=True).start()
 
                 if not errors and has_mnnvl_resources:
                     if control is not None and not materialize_started:
@@ -1487,10 +1471,10 @@ class BaseWorker(GenerationExecutor):
                         ) >= deadline:
                             raise TimeoutError(
                                 "Standby deadline expired before local COMMIT")
-                    local_commit_started = True
                     if control is not None and not (commit_sent_early
                                                     or materialize_started):
                         control.begin_mutation()
+                    local_commit_started = True
                     if action == _SleepWakeupAction.SLEEP:
                         run_mnnvl = (getattr(
                             self.engine, "_run_mnnvl_checkpoint_resources",
@@ -1781,9 +1765,9 @@ class BaseWorker(GenerationExecutor):
                         raise TimeoutError(
                             "Standby memory command deadline expired before mutation"
                         )
-                    local_mutation_started = True
                     if control is not None:
                         control.begin_mutation()
+                    local_mutation_started = True
                     self._invalidate_v1_prefix_cache_for_sleep(tags)
                     release_with_tag(*tags, resource=self.engine)
                     torch.cuda.synchronize()
@@ -1857,9 +1841,9 @@ class BaseWorker(GenerationExecutor):
                         raise TimeoutError(
                             "Standby memory command deadline expired before mutation"
                         )
-                    local_mutation_started = True
                     if control is not None:
                         control.begin_mutation()
+                    local_mutation_started = True
                     materialize_with_tag(*tags,
                                          resource=self.engine,
                                          deadline=control.thread.deadline
@@ -2238,7 +2222,7 @@ class AwaitResponseHelper:
 
     def process_responses(
             self, responses: List[tllm.Response]) -> List[tllm.Response]:
-        """Forward managed stream acknowledgements and append deferred submission errors."""
+        """Forward managed admission acknowledgements and append deferred submission errors."""
         responses = [response for response in responses if response is not None]
         accepted = []
 

@@ -12,10 +12,13 @@ for it forever (seen as 1800 s request timeouts in disaggregated serving).
 
 import importlib.util
 import types
-from unittest.mock import Mock
+from queue import Queue
+from threading import Lock
+from unittest.mock import Mock, call
 
 import pytest
 
+from tensorrt_llm.executor.base_worker import AwaitResponseHelper, BaseWorker
 from tensorrt_llm.executor.request import GenerationRequest
 from tensorrt_llm.executor.utils import AdmissionResponse
 from tensorrt_llm.llmapi.engine_client.executor import GenerationExecutor
@@ -92,6 +95,8 @@ def _make_proxy(cls, rpc_client_factory):
     # submit() and handle_responses() touch.
     proxy = cls.__new__(cls)
     proxy._results = {}
+    proxy._admission_lock = Lock()
+    proxy._fatal_error = None
     proxy._last_client_id = 0
     proxy.postproc_config = types.SimpleNamespace(num_postprocess_workers=0)
     proxy.rpc_client = rpc_client_factory(proxy)
@@ -129,24 +134,55 @@ def test_failed_send_leaves_no_registration(cls):
     assert proxy._results == {}
 
 
-def test_standby_abort_before_rpc_admission() -> None:
+@pytest.mark.parametrize("streaming", [True, False])
+def test_standby_abort_before_rpc_admission(streaming: bool) -> None:
     proxy = _make_proxy(GenerationExecutorRpcProxy, lambda _: Mock())
     proxy.worker_kwargs = {
         "llm_args": types.SimpleNamespace(env_overrides={"TRTLLM_STANDBY_ROLE": "active"})
     }
-    request = GenerationRequest([1], SamplingParams(max_tokens=2), streaming=True)
+    request = GenerationRequest([1], SamplingParams(max_tokens=2), streaming=streaming)
     result = proxy.submit(request)
-    live = set()
+    responses = Queue()
+    live: set[int] = set()
+    worker = object.__new__(BaseWorker)
+    worker.doing_shutdown = True
+    worker.engine = types.SimpleNamespace(
+        executor_request_queue=types.SimpleNamespace(standby=object()),
+        notify_submission=Mock(),
+        can_enqueue_requests=lambda: True,
+        cancel_request=live.discard,
+    )
+    worker.rank = 0
+    worker.start = Mock()
+    worker._error_queue = Queue()
+    worker._enqueue_request = Mock(return_value=42)
+    worker._client_id_to_request_id = {}
+    worker._results = {}
+    worker.postproc_config = types.SimpleNamespace(enabled=False)
+    worker.result_queue = worker._response_queue = responses
+    worker.frontend_result_queues = worker.postproc_queues = None
+    worker._await_response_helper = AwaitResponseHelper(worker)
     abort = proxy.rpc_client.abort_request.return_value
-    abort.remote_future.side_effect = lambda **_: live.discard(request.id)
+
+    def abort_request(client_id: int) -> Mock:
+        abort.remote_future.side_effect = lambda **_: BaseWorker.abort_request(worker, client_id)
+        return abort
+
+    proxy.rpc_client.abort_request.side_effect = abort_request
     RequestOutput._from_generation_result(result).abort()
     abort.remote_future.assert_called_once_with(need_response=False)
     abort.remote.assert_not_called()
 
     # Submission completes after cancellation missed the worker's ID mapping.
-    live.add(request.id)
-    proxy.handle_responses([AdmissionResponse(request.id)])
+    live.add(42)
+    BaseWorker.submit(worker, request)
+    worker._await_response_helper.process_responses([])
+    ack = responses.get_nowait()
+    assert ack == [AdmissionResponse(request.id)]
+    proxy.handle_responses(ack)
     assert not live
-    assert abort.remote_future.call_count == 2
+    assert proxy.rpc_client.abort_request.call_args_list == [call(request.id)] * 2
+    assert abort.remote_future.call_args_list == [call(need_response=False)] * 2
+    abort.remote.assert_not_called()
     proxy.handle_responses([_FinalResponse(request.id)])
     assert request.id not in proxy._results

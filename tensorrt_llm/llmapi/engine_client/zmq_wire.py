@@ -32,6 +32,7 @@ from tensorrt_llm.executor.logprobs import Logprob, LogProbsResult
 from tensorrt_llm.executor.request import (
     CancellingRequest,
     GenerationRequest,
+    StandbyStreamEnd,
     StartProfileRequest,
     StopProfileRequest,
 )
@@ -72,6 +73,9 @@ from tensorrt_llm.executor.zmq_wire.transport import (
 )
 from tensorrt_llm.executor.zmq_wire.worker_bridge import (
     ADMISSION_SUB_TAG,
+    STANDBY_STREAM_END_SUB_TAG,
+    STANDBY_STREAM_HEADER,
+    STANDBY_STREAM_SUB_TAG,
     _bump_stat,
     encode_profile_control_payload,
     send_raw_proto,
@@ -842,12 +846,21 @@ def proxy_send_request(
                 # mixed batch can use pickle even for this protobuf submission.
                 assert original_request is not None
                 original_request._wire_generated_only = True
+                tag = ChannelTag.CLIENT_MESSAGE
+                payload = cmsg
+                if request._standby_stream_id is not None:
+                    tag = ChannelTag.CONTROL_REQUEST
+                    payload = (
+                        STANDBY_STREAM_HEADER.pack(request._standby_stream_id, sub_tag)
+                        + cmsg.SerializeToString()
+                    )
+                    sub_tag = STANDBY_STREAM_SUB_TAG
                 send_started = True
                 sent = send_raw_proto(
                     request_queue,
-                    ChannelTag.CLIENT_MESSAGE,
+                    tag,
                     sub_tag,
-                    cmsg,
+                    payload,
                     strict=strict,
                     request_sender=request_sender,
                     on_drop=_cleanup_on_drop
@@ -869,6 +882,17 @@ def proxy_send_request(
                     _release_exports(include_local=False)
                 return _dropped_or_fallback()
             return True
+        if isinstance(request, StandbyStreamEnd):
+            return bool(
+                send_raw_proto(
+                    request_queue,
+                    ChannelTag.CONTROL_REQUEST,
+                    STANDBY_STREAM_END_SUB_TAG,
+                    struct.pack("<Q", request.id),
+                    strict=strict,
+                    request_sender=request_sender,
+                )
+            )
         if isinstance(request, CancellingRequest):
             cmsg = encode_cancel_batch(
                 [int(request.id)],

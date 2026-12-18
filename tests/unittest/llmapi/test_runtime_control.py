@@ -98,6 +98,17 @@ def _make_server(
     server._runtime_control_api_key = "secret"
     server._runtime_control_replay_cache = RuntimeControlReplayCache(replay_cache_capacity)
     server._register_runtime_control_routes()
+    if standby:
+        from tensorrt_llm.serve.api.ops.standby.api_router import attach_router
+        from tensorrt_llm.serve.api.ops.standby.serving import StandbyServing
+
+        server.app.state.ops_serving_standby = StandbyServing(
+            server.generator,
+            server._require_runtime_control_auth,
+            server._runtime_control_error,
+            server._runtime_control_error_response,
+        )
+        attach_router(server.app)
     return server, methods
 
 
@@ -531,6 +542,7 @@ def test_runtime_control_rejects_multiple_frontends(generator_cls):
 def test_signed_standby_routes() -> None:
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import ExecutorRequestQueue
     from tensorrt_llm.executor.base_worker import BaseWorker
+    from tensorrt_llm.executor.rpc import RPCTimeout
     from tensorrt_llm.executor.standby import StandbyInstance
 
     server, _ = _make_server(standby=True)
@@ -565,6 +577,7 @@ def test_signed_standby_routes() -> None:
         status = client.get(path, headers=_signed_headers("GET", path, b""))
         assert status.status_code == 200
         assert status.json()["schema_version"] == 1
+        assert 0 < rpc.call_args.kwargs["kwargs"]["deadline"] - time.monotonic() <= 60
         assert llm._standby_control("status", {})["schema_version"] == 1
         identity = {
             "expected_instance_id": status.json()["instance_id"],
@@ -582,7 +595,7 @@ def test_signed_standby_routes() -> None:
         ):
             assert client.post(path, content=body, headers=headers).status_code == 401
         assert _post(client, path, cmd).json()["bound"]
-        rpc.assert_called_with("standby_control", args=("bind", cmd))
+        rpc.assert_called_with("standby_control", args=("bind", cmd), kwargs={"deadline": ANY})
         assert _post(client, "/standby/admission_outcome", cmd).status_code == 404
         conflict = _post(client, "/standby/drain", {**identity, "command_id": "bind"})
         assert conflict.status_code == 409
@@ -637,6 +650,14 @@ def test_signed_standby_routes() -> None:
                 "/standby/status", headers=_signed_headers("GET", "/standby/status", b"")
             ).status_code
             == 404
+        )
+
+        rpc.side_effect = RPCTimeout("No reply from worker")
+        assert (
+            client.get(
+                "/standby/status", headers=_signed_headers("GET", "/standby/status", b"")
+            ).status_code
+            == 504
         )
 
 
