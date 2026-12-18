@@ -1259,9 +1259,9 @@ def _gdn_replay_gate(
 
 
 def _has_runtime_draft_length(spec_config: object | None) -> bool:
-    return (
-        getattr(spec_config, "draft_len_schedule", None) is not None
-        or getattr(spec_config, "acceptance_rate_threshold", None) is not None
+    return getattr(spec_config, "draft_len_schedule", None) is not None or (
+        bool(getattr(spec_config, "acceptance_rate_window_size", None))
+        and getattr(spec_config, "acceptance_rate_threshold", None) is not None
     )
 
 
