@@ -4489,7 +4489,21 @@ class TestQwen4_35B_A3B(LlmapiAccuracyTestHarness):
             reuse_prompt = llm.tokenizer.encode(
                 "The capital of France is Paris. " * 40 +
                 "Question: What is the capital of France? Answer:")
-            assert_kv_cache_reuse_for_llm(llm, reuse_prompt)
+            reuse_params = SamplingParams(max_tokens=8,
+                                          temperature=0,
+                                          return_perf_metrics=True)
+            cold = llm.generate([reuse_prompt],
+                                sampling_params=reuse_params,
+                                use_tqdm=False)[0].outputs[0]
+            warm = llm.generate([reuse_prompt],
+                                sampling_params=reuse_params,
+                                use_tqdm=False)[0].outputs[0]
+            assert cold.request_perf_metrics is not None
+            assert warm.request_perf_metrics is not None
+            assert cold.request_perf_metrics.kv_cache_metrics.num_reused_blocks == 0
+            assert warm.request_perf_metrics.kv_cache_metrics.num_reused_blocks > 0
+            assert "Paris" in cold.text and "Paris" in warm.text, (
+                f"cold={cold.text!r}, warm={warm.text!r}")
 
 
 @skip_pre_blackwell
