@@ -4952,6 +4952,8 @@ class PyExecutor:
         self.num_fetch_requests += fetched_all
         self.num_fetch_requests_cur_rank += fetched_cur_rank
         new_requests, self._adp_early_requests = self._adp_early_requests, []
+        if not new_requests:
+            return new_requests
         # Error handling between the fetch and this schedule (a failed step)
         # takes the requests it fails out of active_requests; only the ones
         # still active go on.
