@@ -4558,3 +4558,36 @@ def test_private_engram_table_refit_preserves_storage_and_lookups(monkeypatch):
     )
     with torch.no_grad():
         assert torch.equal(table(indices), ref3(indices))
+
+
+@pytest.mark.cpu_only
+def test_decoder_forwards_streamk_mhc_to_csa2(monkeypatch):
+    from tensorrt_llm._torch.modules.mhc.mhc_lowm import Csa2ObPartials
+
+    layer, _ = _build_layer(monkeypatch, tp_size=1, attention_dp=False, eager_fusion=True)
+    attn = v41.DeepseekV41Attention.__new__(v41.DeepseekV41Attention)
+    torch.nn.Module.__init__(attn)
+    attn.o_b_proj = SimpleNamespace(reduce_output=False)
+    layer.self_attn = attn
+    layer._v41_defer_post_mapping = True
+    layer._mhc_split = lambda *args, ffn=False, **kwargs: ffn
+    layer.forward_MoE = lambda **kwargs: kwargs["hidden_states"]
+
+    def project(_, hidden_states, positions, metadata, *, hidden_states_mxfp8, streamk_mhc):
+        expected = v41.Csa2ObMhc(layer.post_attention_layernorm.variance_epsilon, True, False)
+        assert streamk_mhc == (expected if len(positions) == 64 else None)
+        return projected
+
+    def split(x, r, *args, **kwargs):
+        assert x is projected
+        return r, None, None, None, r[:, 0], None
+
+    monkeypatch.setattr(v41.CSA2Attention, "forward", project)
+    monkeypatch.setattr(layer.hc_ffn, "split_hc_lagged", split, raising=False)
+    monkeypatch.setattr(v41, "is_in_breakable_cuda_graph", lambda: False)
+    for rows in (64, 63):
+        residual = torch.randn(rows, 4, 8)
+        projected = object.__new__(Csa2ObPartials) if rows == 64 else residual[:, 0]
+        pre = layer.hc_attn.hc_coeffs(residual)[0]
+        state = layer(torch.arange(rows), HCState.resolved(residual, pre_mix=pre), None)
+        torch.testing.assert_close(state.x_prev, residual[:, 0])

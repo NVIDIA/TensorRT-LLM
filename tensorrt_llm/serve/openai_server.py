@@ -3419,8 +3419,9 @@ class OpenAIServer(_VideoRoutesMixin):
 
             generate_inputs = prompt
             preprocess_fn = getattr(self.generator, "preprocess", None)
-            # LLM.preprocess does not take prompt_embeds; generate_async
-            # places their rows itself.
+            # The chat path already built a PrebuiltPromptEmbeds off the event
+            # loop; through preprocess() generate_async would copy and hash it
+            # again on the loop, so prompt_embeds go to generate_async directly.
             if preprocess_fn is not None and not prompt_embeds_parts:
                 preprocess = functools.partial(preprocess_fn, prompt,
                                                sampling_params,

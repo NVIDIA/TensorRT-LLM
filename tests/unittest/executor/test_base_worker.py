@@ -1450,6 +1450,8 @@ def _prompt_embeds_worker(torch_dtype: str,
         ("attention_dp", "with attention data parallelism"),
         ("context_parallel", "with context parallelism"),
         ("model_refusal", "by SimpleNamespace: it reads token ids"),
+        # An encoder-only executor has no model_engine.
+        ("no_model_engine", "requires a decoder-only generation model"),
         ("hidden_size",
          r"hidden size \(3\) does not match the model hidden size \(4\)"),
         ("past_prompt", "positions exceed the prompt length"),
@@ -1479,6 +1481,8 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     elif case == "model_refusal":
         worker.engine.model_engine.model.prompt_embeds_config_unsupported_reason = (
             lambda: "it reads token ids")
+    elif case == "no_model_engine":
+        worker.engine = SimpleNamespace()
     elif case == "hidden_size":
         rows = torch.ones(2, 3)
     elif case == "past_prompt":

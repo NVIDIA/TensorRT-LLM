@@ -28,8 +28,7 @@ Totals come from spec_dec_totals (exact) while the histogram comes from the
 per-position vectors, so the second identity is the one that would break first
 if the two ever stopped agreeing.
 
-GPU-free logic, but importing postprocess_handlers is unproven on the CPU-only
-CI stage, so this file is wired into a GPU list (l0_a10.yml) like its sibling
+GPU-free logic, so it runs on the CPU stage, like its sibling
 test_spec_dec_stats_pairing.py.
 """
 
@@ -53,6 +52,8 @@ from tensorrt_llm.serve.postprocess_handlers import (
     completion_response_post_processor,
     completion_stream_post_processor,
 )
+
+pytestmark = pytest.mark.cpu_only
 
 
 def _rsp(survival, num_spec_steps, totals):

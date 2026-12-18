@@ -3800,6 +3800,22 @@ void KvCacheManagerV2Bindings::initBindings(nb::module_& m)
             nb::call_guard<nb::gil_scoped_release>())
         .def(
             "clear_reusable_blocks", &kv::KvCacheManager::clearReusableBlocks, nb::call_guard<nb::gil_scoped_release>())
+        // Batched per-iteration entry points. Both take owning shared_ptr<KvCache> references so
+        // caches stay alive across temporary Sequence conversions and (for resize_many) GIL release;
+        // get_ssm_block_base_indices is a lock-free read and runs with the GIL held (matching
+        // get_base_page_indices / has_scratch_slots).
+        .def("resize_many", &kv::KvCacheManager::resizeMany, nb::arg("caches"), nb::arg("capacities"),
+            nb::arg("history_lengths"), nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "get_ssm_block_base_indices",
+            [](kv::KvCacheManager const& self, std::vector<std::shared_ptr<kv::KvCache>> const& caches,
+                int layerGroupId, nb::ndarray<int32_t, nb::ndim<1>, nb::c_contig, nb::device::cpu> out)
+            {
+                TLLM_CHECK_WITH_INFO(out.shape(0) >= caches.size(),
+                    "get_ssm_block_base_indices(): out has %zu slots for %zu caches", out.shape(0), caches.size());
+                self.getSsmBlockBaseIndices(caches, kv::LayerGroupId{layerGroupId}, kv::BeamIndex{0}, out.data());
+            },
+            nb::arg("caches"), nb::arg("layer_group_id"), nb::arg("out").noconvert())
         .def(
             "create_kv_cache",
             [](std::shared_ptr<kv::KvCacheManager> self, nb::object reuseScopeObj, nb::object inputTokens,

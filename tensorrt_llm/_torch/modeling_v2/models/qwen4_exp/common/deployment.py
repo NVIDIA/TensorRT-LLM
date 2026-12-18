@@ -25,7 +25,7 @@ from tensorrt_llm._torch.utils import (
     is_gdn_replay_enabled,
 )
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.llmapi.llm_args import PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import MultimodalEncoderSchedulingPolicy, PrefillCudaGraphBackend
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import archs
@@ -404,14 +404,29 @@ def check_deployment(
         getattr(model_config, "disable_mm_encoder", False)
         or getattr(llm_args, "disable_mm_encoder", False)
     )
-    if not disable_mm_encoder and getattr(
-        llm_args.multimodal_config, "vision_gpu_normalize", False
-    ):
-        raise NoTarget(
-            "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
-            "pixels, and the vision tower runs at the bf16 activation dtype"
-        )
     mm_config = llm_args.multimodal_config
+    if not disable_mm_encoder and mm_config is not None:
+        if getattr(mm_config, "vision_gpu_normalize", False):
+            raise NoTarget(
+                "multimodal_config.vision_gpu_normalize: the input processor then ships uint8 "
+                "pixels, and the vision tower runs at the bf16 activation dtype"
+            )
+        if mm_config.encoder_cuda_graph:
+            raise NoTarget(
+                "multimodal_config.encoder_cuda_graph: the ModelCore runs its vision tower "
+                "inline without encoder CUDA graphs"
+            )
+        if mm_config.encoder_side_stream_max_ahead > 0:
+            raise NoTarget(
+                f"multimodal_config.encoder_side_stream_max_ahead="
+                f"{mm_config.encoder_side_stream_max_ahead}: the ModelCore runs its vision tower "
+                "inline without side-stream prefetch"
+            )
+        if mm_config.encoder_scheduling_policy == MultimodalEncoderSchedulingPolicy.EAGER:
+            raise NoTarget(
+                "multimodal_config.encoder_scheduling_policy=EAGER: the ModelCore runs its "
+                "vision tower inline without item-level encoder scheduling"
+            )
     if mm_config is not None and mm_config.encoder_attention_backend:
         raise NoTarget(
             "multimodal_config.encoder_attention_backend="

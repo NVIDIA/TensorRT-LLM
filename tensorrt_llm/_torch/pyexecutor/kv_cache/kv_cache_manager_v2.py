@@ -13123,6 +13123,17 @@ class KVCacheManagerV2(BaseResourceManager):
             )
         # Context request KV cache updates are handled by
         # update_context_resources, called separately from the executor loop.
+        # Batched path (native core): collect every per-request resize and issue
+        # them through one nanobind call = one GIL hand-off + one API lock per
+        # step instead of one per generation request.
+        impl = getattr(self, "impl", None)
+        resize_many = (
+            getattr(impl, "resize_many", None) if isinstance(impl, KVCacheManagerPy) else None
+        )
+        batch_reqs: list[LlmRequest] = []
+        batch_caches: list = []
+        batch_caps: list = []
+        batch_hists: list = []
         for req in scheduled_batch.generation_requests:
             if req.py_request_id not in self.kv_cache_map:
                 continue
@@ -13181,18 +13192,58 @@ class KVCacheManagerV2(BaseResourceManager):
             else:
                 new_capacity = kv_cache.capacity - rewind_len
             history_length = self._generation_history_length(req)
-            success = kv_cache.resize(new_capacity, history_length)
-            if not success:
+            batch_reqs.append(req)
+            batch_caches.append(kv_cache)
+            batch_caps.append(new_capacity)
+            batch_hists.append(history_length)
+        if batch_caches:
+            prev_caps = (
+                [kv_cache.capacity for kv_cache in batch_caches]
+                if self._sharing is not None
+                else None
+            )
+            try:
+                if resize_many is not None:
+                    try:
+                        results = resize_many(batch_caches, batch_caps, batch_hists)
+                    except TypeError:
+                        results = [
+                            kv_cache.resize(cap, hist)
+                            for kv_cache, cap, hist in zip(batch_caches, batch_caps, batch_hists)
+                        ]
+                else:
+                    results = [
+                        kv_cache.resize(cap, hist)
+                        for kv_cache, cap, hist in zip(batch_caches, batch_caps, batch_hists)
+                    ]
+            except Exception:
+                if prev_caps is not None:
+                    for req, kv_cache, prev_cap in zip(batch_reqs, batch_caches, prev_caps):
+                        if kv_cache.capacity < prev_cap:
+                            self._after_shrink(req.py_request_id, kv_cache)
+                raise
+            first_failure: Optional[tuple[LlmRequest, Optional[int], Optional[int]]] = None
+            for ok, req, kv_cache, cap, hist in zip(
+                results, batch_reqs, batch_caches, batch_caps, batch_hists
+            ):
+                if not ok:
+                    if first_failure is None:
+                        first_failure = (req, cap, hist)
+                    continue
+                # Inline check: without a lender this per-request hot path makes no extra call.
+                if cap is not None and self._sharing is not None:
+                    self._after_shrink(req.py_request_id, kv_cache)
+                self._allocated_draft_lens.pop(req.py_request_id, None)
+            for ok, req in zip(results, batch_reqs):
+                if ok:
+                    self.try_commit_generation_blocks(req)
+            if first_failure is not None:
+                req, cap, hist = first_failure
                 raise ValueError(
                     f"Failed to resize KV cache for request {req.py_request_id} "
-                    f"to capacity {new_capacity} and history length "
-                    f"{history_length} tokens at generation update"
+                    f"to capacity {cap} and history length "
+                    f"{hist} tokens at generation update"
                 )
-            # Inline check: without a lender this per-request hot path makes no extra call.
-            if new_capacity is not None and self._sharing is not None:
-                self._after_shrink(req.py_request_id, kv_cache)
-            self._allocated_draft_lens.pop(req.py_request_id, None)
-            self.try_commit_generation_blocks(req)
 
     def keep_growth_blocks(self) -> None:
         """Keep a decoding request's growth block across a draft shrink (``_kept_generation_capacity``),

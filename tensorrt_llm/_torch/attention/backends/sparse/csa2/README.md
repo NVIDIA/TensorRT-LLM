@@ -373,6 +373,12 @@ Normalization uses the shared `RMSNorm` module; index head weights are FP32,
 except that candidate consumers project BF16 weights, the dtype their sparse
 MQA logits read.
 
+On a full GB300 with attention TP1, the MXFP8 O-B AutoTuner can select
+Stream-K at 16 or 32 rows. Modeling V1 also uses Stream-K at eligible 64-row
+split mHC boundaries. FP32 fragment reduction can change BF16 rounding.
+`FORCE_DETERMINISTIC=1` disables these Stream-K paths.
+The separate 1536-row two-wave O-B tactic preserves K order.
+
 BF16 projection execution is the default. Optional
 `projection_quantization="mxfp8"` uses native MXFP8 linear/grouped output
 operations on SM100/SM103, with checkpoint scale validation and support for
@@ -839,6 +845,9 @@ expressions. A steady generation step keeps the previous geometry and re-reads
 the page tables when a request joins, rows are remapped, or a request's page
 storage may have changed. It validates the write pages for joining and changed
 requests before those tables are used.
+
+CSA2 uses `decode_page_changes` by default to check the advance and page boundaries in one CPU pass.
+A discontinuity requires full preparation. NumPy performs the same check when the binding is unavailable or declines the inputs.
 
 `set_source_batch()` permits encoder source lengths to differ from decoder
 query lengths. Compressor output capacity follows source rows; incomplete
