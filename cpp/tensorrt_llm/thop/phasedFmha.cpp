@@ -680,15 +680,7 @@ template <typename AttentionVariant>
 std::size_t TrtllmGenFmha<AttentionVariant>::getMultiCtasKvScratchSize(
     std::size_t headDimV, int multiProcessorCount) noexcept
 {
-    static constexpr std::size_t kMultiCtasKvRowsPerCta = 256;
-    static constexpr std::size_t kMultiCtasKvStatsPerRow = 2;
-    static constexpr std::size_t kMultiCtasKvPartialOElementSize = 2;
-
-    std::size_t const maxRows = kMultiCtasKvRowsPerCta * static_cast<std::size_t>(multiProcessorCount);
-    std::size_t const partialStatsSize = sizeof(float) * kMultiCtasKvStatsPerRow * maxRows;
-    std::size_t const partialOSize = kMultiCtasKvPartialOElementSize * maxRows * headDimV;
-
-    return partialStatsSize + partialOSize;
+    return AttentionWorkspaceManager::multiCtasKvScratchBytes(headDimV, multiProcessorCount);
 }
 
 template <typename AttentionVariant>

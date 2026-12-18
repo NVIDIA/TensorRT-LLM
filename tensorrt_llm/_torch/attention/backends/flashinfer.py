@@ -3044,7 +3044,8 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                 metadata.qo_indptr[:metadata.num_seqs + 1],
                 metadata._mixed_cu_kv_lens[:metadata.num_seqs + 1],
                 metadata._max_q_len, output.view_as(q),
-                _softmax_scale(self.head_dim, self.q_scaling))
+                _softmax_scale(self.head_dim,
+                               self.q_scaling), metadata.workspace_buffer)
             return
 
         # MLA dispatch
