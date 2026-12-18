@@ -7,19 +7,27 @@ import pytest
 
 def check_multicast(num_gpus: int | None, comm=None) -> None:
     """Check the selected local GPUs and agree on the outcome across MPI ranks."""
-    from tensorrt_llm._utils import CUASSERT, cudart
+    from cuda.bindings import driver
+
+    def check_result(result):
+        status, *values = result
+        if status != driver.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"CUDA Driver API error: {status!r}")
+        return values
 
     reason = None
     error = None
     try:
-        (device_count,) = CUASSERT(cudart.cudaGetDeviceCount())
+        check_result(driver.cuInit(0))
+        (device_count,) = check_result(driver.cuDeviceGetCount())
         num_gpus = min(num_gpus, device_count) if num_gpus is not None else device_count
         if not device_count:
             reason = "Requires a local CUDA GPU for NVLink multicast"
         for device in range(num_gpus):
-            (supported,) = CUASSERT(
-                cudart.cudaDeviceGetAttribute(
-                    cudart.cudaDeviceAttr.cudaDevAttrMulticastSupported, device
+            (handle,) = check_result(driver.cuDeviceGet(device))
+            (supported,) = check_result(
+                driver.cuDeviceGetAttribute(
+                    driver.CUdevice_attribute.CU_DEVICE_ATTRIBUTE_MULTICAST_SUPPORTED, handle
                 )
             )
             if not supported:
@@ -28,7 +36,7 @@ def check_multicast(num_gpus: int | None, comm=None) -> None:
                     "These kernels require an NVSwitch system and cannot run on switchless NVL4."
                 )
                 break
-    except RuntimeError as exc:
+    except (AttributeError, RuntimeError) as exc:
         error = exc
 
     # Report query errors before skips, including errors from another node.
