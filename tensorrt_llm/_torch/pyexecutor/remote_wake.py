@@ -801,13 +801,16 @@ class Card:
     """One RDMA port of this host, as :func:`topology` sees it for one caller.
 
     ``tier`` is 1 for the caller's GPU's card (behind a shared PCIe switch, or
-    an operator's list), 2 for another fabric card on its NUMA node, 0 for
-    neither, with ``why`` saying why: ``default-route``, ``storage`` or
+    an operator's list), 2 for another fabric card on its NUMA node, 3 for a
+    RoCE port on its node that NIQL qualified by elimination on a host where
+    no card has fabric evidence and no list is set (TCP may use it, RDMA
+    does not), 0 for none of these, with ``why`` saying
+    why: ``default-route``, ``storage`` or
     ``lnet`` (never used), ``names-full`` (more network device names than
     NIQL can check against those rules), ``not-listed``, ``not-job-listed``,
     ``not-fabric``, ``other-socket``, ``no-address`` or ``down``. ``fabric``
     is true for a card with fabric evidence and no never rule, on either
-    socket.
+    socket; NIQL also sets it on a card it picks by elimination.
     ``address`` is the GID the card's endpoint uses (an IPv4 address on RoCE,
     the GID itself on InfiniBand), with that GID's ``netdev`` and its ``vrf``;
     ``netdevs`` are all of the card's netdevs and ``signals`` its evidence and
@@ -873,8 +876,14 @@ def topology(
             card a never rule excludes).
         sys_root: A root for the ``/sys`` and ``/proc`` reads (tests).
         job_devices: The job's device list in ``NCCL_IB_HCA``'s syntax;
-            ``None`` reads the environment (``NCCL_IB_HCA``, else
-            ``UCX_NET_DEVICES`` when it names an RDMA device), ``""`` none.
+            ``""`` none. ``None`` reads it where NCCL does: ``NCCL_IB_HCA``
+            from the environment, else from ``NCCL_CONF_FILE`` (or
+            ``~/.nccl.conf``) and then ``/etc/nccl.conf``, both read under
+            ``sys_root``; else ``UCX_NET_DEVICES``, then
+            ``NIXL_UCX_NET_DEVICES``, a UCX list only when it names an RDMA
+            device here. A list that includes no RDMA device here is no
+            list (NIQL warns once): from the environment, the next source
+            decides. A list of exclusions (``^``) always applies.
 
     Raises:
         OSError: The helper cannot be loaded (:func:`remote_library`), or the

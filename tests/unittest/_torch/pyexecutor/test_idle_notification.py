@@ -10388,9 +10388,10 @@ def test_the_leader_describes_the_port_of_its_card_on_the_followers_rail(
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
 
     _helper_or_skip(_remote_wake.pair_library, "NIQL's pair verdict in the helper")
-    # Only the tree's cards count, not a job list of the host running the test.
-    monkeypatch.delenv("NCCL_IB_HCA", raising=False)
-    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    # Only the tree's cards count, not a job list of the host running the test: NIQL reads the
+    # lists in its environment, and NCCL's configuration files under the tree.
+    for name in ("NCCL_IB_HCA", "NCCL_CONF_FILE", "UCX_NET_DEVICES", "NIXL_UCX_NET_DEVICES"):
+        monkeypatch.delenv(name, raising=False)
     root = _two_port_roce_host(tmp_path)
     gpu = "0000:03:00.0"
     topology = _remote_wake.topology(gpu, sys_root=root)

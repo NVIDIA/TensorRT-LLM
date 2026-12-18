@@ -623,8 +623,9 @@ def _leader_rail_card(
     follower's VRF and of its port, else one in its VRF, else the one of its
     port, else the first. Else one of the same link layer in the same VRF.
     Only a card that is up with an address, that is a fabric card here (on
-    either socket) or one an operator's list names, and that no never rule and
-    no device list (the operator's or the job's) excludes. ``None``: no card
+    either socket), one an operator's list names or one NIQL chose by
+    elimination (tier 3, which serves TCP only), and that no never rule and no
+    device list (the operator's or the job's) excludes. ``None``: no card
     here reaches that rail.
     """
     usable = [
@@ -1120,7 +1121,10 @@ def _follower_address(
     """A remote follower's socket address, by the card verdict that gives it its RDMA card.
 
     NIQL's rule for the rank's GPU (``remote_wake.topology``) admits the cards
-    on its GPU's socket and chooses one, as for RDMA. The rank's address is
+    on its GPU's socket and chooses one, as for RDMA. On a host where no card
+    has fabric evidence, it may choose a RoCE port by elimination (tier 3):
+    RDMA takes no such card, but its address serves TCP, where the leader's
+    connection and hello at setup check each follower. The rank's address is
     then the first of these that :func:`_checked_address` passes:
 
     1. Its entry in ``TLLM_MPI_IDLE_NOTIFICATION_ADDRESSES``, an optional

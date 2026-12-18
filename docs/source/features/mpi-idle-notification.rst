@@ -60,8 +60,8 @@ participating MPI rank through the launcher's normal environment mechanism:
       channel opened) sleeps where it is instead, and the interrupt wakes it
       there.
     * ``tcp``: a TCP connection per follower through the same ``niql_remote``,
-      on the IPv4 address of the follower's fabric card (see below); the
-      follower's thread waits in NIQL's receive.
+      on the IPv4 address of the card the rule gives the follower (see
+      below); the follower's thread waits in NIQL's receive.
     * ``zmq``: ``ZeroMqQueue``.
 
     Unset or ``auto`` tries ``rdma``, then ``tcp``. Each rank's value can only
@@ -88,9 +88,15 @@ participating MPI rank through the launcher's normal environment mechanism:
     whose interrupt targets one of the follower's allowed CPUs.
 
     A fabric card is an active RDMA port with fabric evidence: InfiniBand, a
-    RoCE network device in a VRF, a card the job's ``NCCL_IB_HCA`` names
-    (NCCL's syntax, with ``^`` and ``=``; else ``UCX_NET_DEVICES`` when it
-    names RDMA devices), or a GPU's nearest card behind a shared PCIe switch.
+    RoCE network device in a VRF, a card the job's device list names, or a
+    GPU's nearest card behind a shared PCIe switch. The job's list is read
+    where NCCL reads it: ``NCCL_IB_HCA`` from the environment, else from
+    ``NCCL_CONF_FILE`` (or ``~/.nccl.conf``) and then ``/etc/nccl.conf``;
+    else ``UCX_NET_DEVICES``, then ``NIXL_UCX_NET_DEVICES``, a UCX list only
+    when it names an RDMA device here. NCCL's syntax applies, with ``^`` and
+    ``=``. A list that includes no RDMA device on this host is ignored, with
+    one warning, and the next source decides (NCCL itself would not use RDMA
+    with it); a list of exclusions always applies.
     A card is never used when one of its network devices carries a default
     route, reaches the server of a mounted network file system, or is named
     in LNet's networks: that is the front end or storage, whatever a list
@@ -99,10 +105,15 @@ participating MPI rank through the launcher's normal environment mechanism:
     by name on its GPU's socket (NUMA node), else not on RDMA. A RoCE port
     needs a v2 GID on a network device with an address; that GID is the
     follower's address, so no map is needed. Nothing is chosen by host name.
-    A RoCE port with none of this evidence is not used, and the follower's
-    line reads ``not-fabric: no fabric evidence found``; to use such ports,
-    list them in ``NCCL_IB_HCA`` or ``UCX_NET_DEVICES``, as NCCL and UCX jobs
-    usually do already. The never rules still apply to listed ports.
+    A RoCE port with none of this evidence is not used for RDMA, and the
+    follower's line reads ``not-fabric: no fabric evidence found``; to use
+    such ports for RDMA, list them in the job's device list, as NCCL and UCX
+    jobs usually do already. The never rules still apply to listed ports. On
+    a host with no device list and no fabric evidence on any card, NIQL may
+    choose a RoCE port by elimination (its tier 3): an active RoCE v2 port
+    with an IPv4 GID on the GPU's socket, with no storage use and no never
+    rule, when every such port of the host has the same link rate, MTU and
+    prefix length. RDMA never uses such a card; TCP does (below).
     The rule reads ``/sys`` and ``/proc`` only. Each rank logs its cards at
     setup, at DEBUG: for each, its tier or why it is not used (the rule that excluded
     it, and "listed by the job but excluded" when a list names such a card),
@@ -126,8 +137,14 @@ participating MPI rank through the launcher's normal environment mechanism:
     address of the card the rule gives its own GPU: the address of its RoCE
     GID, or of its InfiniBand card's IPoIB interface. So each rank has its own
     address, and two ranks on one host whose GPUs sit on different sockets
-    listen on their own sockets' cards. A follower without a fabric card has
-    no socket address, and so cannot fall back to TCP, unless
+    listen on their own sockets' cards. A card chosen by elimination serves
+    TCP too, without the evidence RDMA needs: the leader's connection and
+    hello at setup check each follower, with at most 2 s for each connection,
+    10 s for the setup and 2 s for the hello. A follower they do not reach
+    puts the group on ``ZeroMqQueue``, whose own hello must reach every
+    follower within 2 s, else every rank keeps the original wait. A follower
+    for which the rule chooses no card has no socket address, and so cannot
+    fall back to TCP, unless
     ``TLLM_MPI_IDLE_NOTIFICATION_FRONTEND_TCP=1`` allows the front end. The
     leader connects to each TCP follower from its own card on that follower's
     rail, matched as for RDMA: bound to that card's IPv4 address where only its
