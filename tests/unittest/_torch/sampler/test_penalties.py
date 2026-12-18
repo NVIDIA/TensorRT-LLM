@@ -964,8 +964,13 @@ class _SlotRequest:
         return self.tokens
 
 
-def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
-    """A disaggregated generation request reaches its slot without a context step."""
+@pytest.mark.parametrize("ignore", [1, 2, 10_000])
+def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request(ignore: int) -> None:
+    """A disaggregated generation request reaches its slot without a context step.
+
+    ``ignore`` is the prompt_ignore_length of the requests that hold generated tokens: at,
+    one past and far past their one-token prompt.
+    """
     vocab_size = 16
     meta = _seed_metadata(vocab_size)
     meta._penalty_value = SpecMetadata._penalty_value
@@ -1009,7 +1014,7 @@ def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
 
     # Prompt [3] plus the token 4 the context worker generated: the ignored prefix stops at
     # the prompt, so 4 is counted like the tokens generated here.
-    request = _SlotRequest([3, 4], 1, context=False, frequency=0.5, ignore=10_000)
+    request = _SlotRequest([3, 4], 1, context=False, frequency=0.5, ignore=ignore)
     expected_counts, expected_seen = _seed_reference([3, 4], 1, vocab_size)
     counts, seen = populate(request)
     torch.testing.assert_close(counts, expected_counts, rtol=0, atol=0)
@@ -1041,7 +1046,7 @@ def test_spec_slot_is_reset_and_seeded_for_a_generation_only_request() -> None:
             input_tokens=[3],
             sampling_config=SamplingConfig(
                 SamplingParams(
-                    frequency_penalty=0.5, prompt_ignore_length=10_000
+                    frequency_penalty=0.5, prompt_ignore_length=ignore
                 )._get_sampling_config()
             ),
             is_streaming=False,
