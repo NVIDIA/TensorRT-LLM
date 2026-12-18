@@ -1920,6 +1920,8 @@ class TestKVCacheFailuresGen:
         """
         monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(native)))
         sched, mgr, reqs = self._bounded_wait_case(None, gpu_only=True, fits=set())
+        # The trailing decode is already suspended and cannot be an ordinary victim.
+        mgr.kv_cache_map[1].is_active = False
         results = _observe_native_prefix(sched, native)
         victim = reqs[2]
         out = sched.schedule_request(reqs, set())
