@@ -34,7 +34,12 @@ Example structure:
 from ..modeling_v2 import register_pipelines
 from ..pipeline import BasePipeline
 from ..pipeline_registry import AutoPipeline, register_pipeline
-from .cosmos3 import Cosmos3MultiviewPipeline, Cosmos3OmniMoTPipeline, Cosmos3SimPipeline
+from .cosmos3 import (
+    Cosmos3MultiviewPipeline,
+    Cosmos3OmniMoTPipeline,
+    Cosmos3SimAutoPipeline,
+    Cosmos3SimPipeline,
+)
 from .flux import Flux2Pipeline, FluxPipeline
 from .flux3 import Flux3DistilledPipeline, Flux3Pipeline
 from .glm_image import GlmImagePipeline
@@ -62,6 +67,7 @@ __all__ = [
     "Cosmos3OmniMoTPipeline",
     "Cosmos3SimPipeline",
     "Cosmos3MultiviewPipeline",
+    "Cosmos3SimAutoPipeline",
     "LTX23Pipeline",
     "LTX23RetakePipeline",
     "register_pipeline",

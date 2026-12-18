@@ -129,6 +129,7 @@ See `examples/visual_gen/configs/`:
   - `kv_cache_inference_size: 64` with `attention_sink_size: 8` — the history window the cosmos-framework example runs this checkpoint with: a chunk being denoised sees the first 8 latent frames of the video, the 55 finished frames before the chunk, and every frame of the chunk itself. Remove both keys to run what the checkpoint declares. With a window, the cache does not limit how long a request may be, but the window has to fit the cache at the request's frame size, or the request is refused. With full history it does: a request whose frames do not fit the cache is refused.
   - `vae_decode_device` (commented out in the file) — a second GPU, such as `cuda:1`, that decodes each finished chunk while the rollout continues; the generator's GPU then holds the VAE's encoder alone. Without it, the chunk is decoded on the generator's GPU before the next one denoises. Either way the decode happens during the rollout, so the request metrics count it under `denoise`; `post_denoise` is left with the video guardrail when guardrails are on. With component offloading or parallel VAE decode, chunks are not decoded during the rollout: the whole video is decoded after it, under `post_denoise`. Component offloading needs `cuda_graph_config.enable: false`; the two are refused together.
 - `cosmos3-nano-transfer-auto-1gpu.yaml` (1 GPU), `cosmos3-nano-transfer-auto-fa4-compile-1gpu.yaml` (1 GPU, experimental torch.compile), `cosmos3-nano-transfer-auto-4gpu.yaml` (4 GPU, CFG 2 x Ulysses 2) — multiview transfer (`nvidia/Cosmos3-Nano-Transfer-Auto`); see [Multiview transfer](#multiview-transfer-cosmos3_multiviewpy) and [Measuring multiview performance](#measuring-multiview-performance).
+- `cosmos3-nano-sim-auto-1gpu.yaml` (1 GPU) — multiview causal generation (`nvidia/Cosmos3-Nano-Sim-Auto`); see [Multiview causal generation](#multiview-causal-generation-cosmos3-nano-sim-auto).
 
 Example prompts live under `prompts/` (mirroring `cosmos3-internal/inputs/omni`).
 
@@ -485,3 +486,31 @@ attention quantization and sparse-attention phase. A replay saves
 about 0.3-1.2% of a step, so graphs suit workloads that repeat the same key; at most four
 graphs are kept per transformer runner (eight per rank with separate BF16 and quantized runners
 for Linear `quant_config.ignore_steps`).
+
+## Multiview causal generation (Cosmos3-Nano-Sim-Auto)
+
+[`nvidia/Cosmos3-Nano-Sim-Auto`](https://huggingface.co/nvidia/Cosmos3-Nano-Sim-Auto) takes the
+same multiview requests as Cosmos3-Nano-Transfer-Auto, so `cosmos3_multiview.py` runs it unchanged.
+It is a causal, distilled model: it generates the latent frames chunk by chunk (the conditioning
+frame, then three latent frames per chunk) with a fixed 4-step sampler, and every chunk reads a
+rolling key/value memory of the first chunk and the previous chunk instead of the whole video.
+Requests are `image2video` with a control video per camera; the sampler fixes
+`num_inference_steps` to 4 and `guidance_scale` to 1, and a negative prompt or `flow_shift` is rejected. The
+pipeline defaults (`VisualGen.default_params`) already set these values:
+
+```bash
+SAMPLE=/path/to/Cosmos3-Nano-Transfer-Auto/assets/sample_data/daytime_scene
+CAMERAS="camera_cross_right_120fov camera_front_wide_120fov camera_cross_left_120fov"
+python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Sim-Auto \
+    --visual_gen_args ../../configs/cosmos3-nano-sim-auto-1gpu.yaml \
+    --cameras $CAMERAS \
+    --captions $(for c in $CAMERAS; do echo $SAMPLE/captions/$c.json; done) \
+    --control_videos $(for c in $CAMERAS; do echo $SAMPLE/wsm/$c.mp4; done) \
+    --vision_videos $(for c in $CAMERAS; do echo $SAMPLE/rgb/$c.mp4; done) \
+    --model_mode image2video --height 480 --width 832 --num_frames 93 --seed 0 \
+    --output_dir sim_auto_output
+```
+
+The Cosmos3-Nano-Sim-Auto pipeline runs on 1 GPU, eager: it rejects CFG and Ulysses parallelism,
+CUDA graphs, `quant_config.ignore_steps` / `quant_attention_config.ignore_steps`, and
+`pipeline_config` `enable_torch_compile: true` when `torch_compile_config.enable` is on (its default).

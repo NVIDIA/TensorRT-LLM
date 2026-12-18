@@ -6183,6 +6183,80 @@ async def test_multiview_cameras_outside_the_rig_are_rejected_at_submit(
         assert generator.last_params is None
 
 
+def _cosmos3_sim_auto_specs() -> dict:
+    """The Cosmos3 Sim-Auto pipeline's own extra-param specs for :data:`_COSMOS3_RIG_CAMERAS`,
+    without loading a checkpoint."""
+    from types import SimpleNamespace
+
+    from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_sim_auto import (
+        Cosmos3SimAutoPipeline,
+    )
+
+    pipeline = object.__new__(Cosmos3SimAutoPipeline)
+    # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
+    torch.nn.Module.__init__(pipeline)
+    pipeline.transformer = SimpleNamespace(
+        multiview_rig=SimpleNamespace(
+            camera_ids={camera: i for i, camera in enumerate(_COSMOS3_RIG_CAMERAS)}
+        )
+    )
+    return pipeline.extra_param_specs
+
+
+@pytest.mark.threadleak(enabled=False)  # offloaded encode / the sync route use worker threads
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/videos", "/v1/videos/sync"])
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        ({"model_mode": "image2video"}, None),
+        ({"model_mode": "text2video", "drop": ("vision",)}, "model_mode must be 'image2video'"),
+        ({"model_mode": "video2video"}, "model_mode must be 'image2video'"),
+        ({"model_mode": "image2video", "drop": ("control",)}, "every camera needs a control"),
+        ({"model_mode": "image2video", "flow_shift": 5.0}, "flow_shift is not used"),
+    ],
+    ids=["accepted", "text2video", "video2video", "no-control", "flow-shift"],
+)
+async def test_sim_auto_request_the_worker_refuses_is_rejected_at_submit(
+    route: str, block: dict, message, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the Cosmos3 Sim-Auto pipeline's own specs, a mode or control set its worker always
+    refuses is a 400 at submission on both routes (the async route accepts no job for it); the
+    causal request itself is accepted."""
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    _stub_multiview_camera_video_probe(monkeypatch, VideoStreamInfo(2, 2, None))
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(), extra_param_specs=_cosmos3_sim_auto_specs()
+    )
+    media = base64.b64encode(
+        b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"\x07" * 300
+    ).decode()
+    block = dict(block)
+    drop = block.pop("drop", ())
+    views = []
+    for camera in ("camera_front_wide_120fov", "camera_cross_left_120fov"):
+        view = {"camera_key": camera, "caption": "a road", "control": media, "vision": media}
+        views.append({key: value for key, value in view.items() if key not in drop})
+    body = {"prompt": "", "extra_params": {"multiview": {**block, "views": views}}}
+    jobs_before = len(await VIDEO_STORE.list_values())
+    server, client = _create_async_server(generator, media_load_workers=1)
+    async with server.app.router.lifespan_context(server.app), client:
+        resp = await client.post(route, json=body)
+        if message is None:
+            assert resp.status_code == (202 if route == "/v1/videos" else 200), resp.text
+            if route == "/v1/videos":
+                # The job finishes before the lifespan teardown.
+                assert await _adrive_job_to_completion(client, resp.json()["id"]) == "completed"
+    if message is None:
+        return
+    assert resp.status_code == 400, resp.text
+    assert message in resp.text
+    assert len(await VIDEO_STORE.list_values()) == jobs_before
+    if route == "/v1/videos":
+        # Rejected by the route's preflight, before a job is submitted.
+        assert generator.last_params is None
+
+
 def _stub_multiview_caption_tokenizer(monkeypatch) -> tuple:
     """Make the Cosmos3 multiview validator count one token per character of every turn's
     content, with no byte bound; returns the token limit and a caption one token over it after

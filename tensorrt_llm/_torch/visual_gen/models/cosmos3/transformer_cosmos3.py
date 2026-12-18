@@ -67,9 +67,11 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
     LSE_BACKENDS,
     AttentionWithLse,
     Cosmos3MultiviewAttentionPlan,
+    Cosmos3RollingSegment,
     attention_with_lse,
     backend_attention_with_lse,
     build_multiview_attention_plan,
+    build_rolling_attention_plan,
     flatten_per_view_captions,
     multiview_attention,
     multiview_attention_local_heads,
@@ -77,6 +79,17 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_attention import (
 from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_inputs import (
     MultiviewHostInputs,
     embed_multiview_vision_tokens,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.multiview_rolling import (
+    Cosmos3RollingForward,
+    Cosmos3RollingKVCache,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.sim_auto import (
+    SIM_AUTO_CONFIG_KEY,
+    Cosmos3SimAutoConfig,
+    parse_sim_auto_config,
+    sim_auto_block,
+    sim_auto_multiview_block,
 )
 from tensorrt_llm._torch.visual_gen.models.cosmos3.step_precision import (
     StepPrecisionController,
@@ -1215,6 +1228,7 @@ class Cosmos3CrossAttention(Attention):
         real_text_lens: Optional[torch.Tensor | list[int]] = None,
         global_generated_seq_len: Optional[int] = None,
         multiview_plan: Optional[Cosmos3MultiviewAttentionPlan] = None,
+        kv_destination: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """
         Args:
@@ -1226,6 +1240,9 @@ class Cosmos3CrossAttention(Attention):
             multiview_plan: multi-camera samples only: the decomposed attention plan. Then
                 ``k_und``/``v_und`` are ``[1, N_captions, H_kv, D]``, every camera's caption
                 in camera order, and each query reads only the keys the plan gives it.
+            kv_destination: multi-camera causal rollouts only: ``[1, S_gen, H_kv, D]`` key and
+                value buffers that receive this layer's generation keys (normed, rotated) and
+                values after the attention has read ``k_und``/``v_und``.
 
         Returns:
             [B, S_gen, hidden_size] cross-attention output
@@ -1250,12 +1267,23 @@ class Cosmos3CrossAttention(Attention):
             # The passes are merged by log-sum-exp, so they run on the LSE-returning kernel
             # chosen at construction (multiview_attention_kernel).
             if self._sequence_parallel:
+                if kv_destination is not None:
+                    raise NotImplementedError(
+                        "Cosmos3 causal multiview rollouts do not support sequence parallelism."
+                    )
                 out = self._multiview_ulysses_attention(q, k, v, k_und, v_und, multiview_plan)
             else:
                 out = multiview_attention(
                     q, k, v, k_und, v_und, multiview_plan, self._multiview_attend
                 )
+            if kv_destination is not None:
+                # After the attention: the destination may lie inside the k_und/v_und buffer.
+                k_destination, v_destination = kv_destination
+                k_destination.copy_(k)
+                v_destination.copy_(v)
             return self.to_out[0](out)
+        if kv_destination is not None:
+            raise ValueError("Cosmos3 kv_destination requires a multiview attention plan.")
 
         if self._sequence_parallel:
             if global_generated_seq_len is None:
@@ -1483,6 +1511,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
         real_text_lens: Optional[torch.Tensor | list[int]] = None,
         global_generated_seq_len: Optional[int] = None,
         multiview_plan: Optional[Cosmos3MultiviewAttentionPlan] = None,
+        kv_destination: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.input_layernorm(hidden_states)
@@ -1498,6 +1527,7 @@ class Cosmos3GenDecoderLayer(nn.Module):
             real_text_lens=real_text_lens,
             global_generated_seq_len=global_generated_seq_len,
             multiview_plan=multiview_plan,
+            kv_destination=kv_destination,
         )
         hidden_states = residual + hidden_states
 
@@ -1721,6 +1751,40 @@ def _read_back_caption_lens(text_mask: torch.Tensor) -> Tuple[int, ...]:
     return tuple(int(length) for length in text_mask.sum(dim=1).tolist())
 
 
+def _multiview_text_rope_freqs(
+    rotary_emb: Callable[..., Tuple[torch.Tensor, torch.Tensor]],
+    padded_len: int,
+    lengths: Sequence[int],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """mRoPE of per-camera captions ``[V, padded_len]``: each starts at position 0."""
+    text_pos_list = []
+    for length in lengths:
+        t_pos, _ = compute_mrope_position_ids_text(length, temporal_offset=0)
+        if length < padded_len:
+            padding = torch.zeros(3, padded_len - length, dtype=t_pos.dtype)
+            t_pos = torch.cat([t_pos, padding], dim=1)
+        text_pos_list.append(t_pos)
+    text_pos_ids = torch.stack(text_pos_list, dim=1).to(device)  # [3, V, S_text]
+    _dummy = torch.tensor([], dtype=dtype, device=device)
+    cos_und, sin_und = rotary_emb(_dummy, position_ids=text_pos_ids)
+    return cos_und.unsqueeze(2), sin_und.unsqueeze(2)
+
+
+def _vision_rope_freqs(
+    rotary_emb: Callable[..., Tuple[torch.Tensor, torch.Tensor]],
+    positions: torch.Tensor,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """mRoPE of one generation stream from its ``[3, S]`` position ids."""
+    vis_pos_ids = positions.unsqueeze(1).to(device)  # [3, 1, S_vis]
+    _dummy = torch.tensor([], dtype=dtype, device=device)
+    cos_gen, sin_gen = rotary_emb(_dummy, position_ids=vis_pos_ids)
+    return cos_gen.unsqueeze(2), sin_gen.unsqueeze(2)
+
+
 def _read_back_noisy_frames(noisy_frame_mask: torch.Tensor) -> Tuple[bool, ...]:
     return tuple(bool(noisy) for noisy in (noisy_frame_mask.reshape(-1) != 0).tolist())
 
@@ -1850,10 +1914,21 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         # The checkpoint's root config.json declares the attention policy; the pipeline
         # validates it and sets it here before any weights are loaded.
         self.multiview_attention: Optional[Cosmos3MultiviewAttentionPolicy] = None
+        # Causal (chunked) generation settings of a Sim-Auto checkpoint; None for every other
+        # checkpoint.
+        self.sim_auto: Optional[Cosmos3SimAutoConfig] = None
         if self.recipe.multiview:
-            self.multiview_rig = parse_multiview_rig_config(
-                getattr(pretrained_config, "multiview", None)
-            )
+            rig_block = getattr(pretrained_config, "multiview", None)
+            causal_block = sim_auto_block(pretrained_config)
+            if causal_block is not None:
+                if rig_block is not None:
+                    raise ValueError(
+                        f"Cosmos3 multiview config declares both 'multiview' and "
+                        f"{SIM_AUTO_CONFIG_KEY!r}; a checkpoint declares its rig once."
+                    )
+                self.sim_auto = parse_sim_auto_config(causal_block, pretrained_config)
+                rig_block = sim_auto_multiview_block(causal_block)
+            self.multiview_rig = parse_multiview_rig_config(rig_block)
             # One row per physical camera id, plus the final row reserved for LiDAR.
             self.rig_view_embed = nn.Embedding(self.multiview_rig.num_embeddings, self.hidden_size)
 
@@ -2386,14 +2461,6 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 f"Cosmos3 multiview expects one caption length per camera: {num_views} "
                 f"cameras, {len(lengths)} lengths."
             )
-        S_text = text_mask.shape[1]
-        text_pos_list = []
-        for length in lengths:
-            t_pos, _ = compute_mrope_position_ids_text(length, temporal_offset=0)
-            if length < S_text:
-                padding = torch.zeros(3, S_text - length, dtype=t_pos.dtype)
-                t_pos = torch.cat([t_pos, padding], dim=1)
-            text_pos_list.append(t_pos)
         v_pos, _ = compute_mrope_position_ids_vision(
             T,
             Hp,
@@ -2406,16 +2473,142 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             temporal_position_period=frames_per_view,
         )
         v_pos = torch.cat([v_pos] * num_vision_items, dim=1)
+        return (
+            _multiview_text_rope_freqs(
+                self.language_model.rotary_emb, text_mask.shape[1], lengths, device, dtype
+            ),
+            _vision_rope_freqs(self.language_model.rotary_emb, v_pos, device, dtype),
+        )
 
-        text_pos_ids = torch.stack(text_pos_list, dim=1).to(device)  # [3, V, S_text]
-        vis_pos_ids = v_pos.unsqueeze(1).to(device)  # [3, 1, S_vis]
-        rotary_emb = self.language_model.rotary_emb
-        _dummy = torch.tensor([], dtype=dtype, device=device)
-        cos_und, sin_und = rotary_emb(_dummy, position_ids=text_pos_ids)
-        cos_gen, sin_gen = rotary_emb(_dummy, position_ids=vis_pos_ids)
-        return (cos_und.unsqueeze(2), sin_und.unsqueeze(2)), (
-            cos_gen.unsqueeze(2),
-            sin_gen.unsqueeze(2),
+    def begin_rolling(
+        self,
+        text_ids: torch.Tensor,
+        text_mask: torch.Tensor,
+        *,
+        tokens_per_frame: int,
+        timestep: torch.Tensor,
+        dtype: torch.dtype,
+        offload_context: Callable[[str], ContextManager] = _noop_offload_context,
+    ) -> Cosmos3RollingKVCache:
+        """Run the text tower once and allocate the memory of a causal multiview rollout.
+
+        ``text_ids``/``text_mask`` hold one caption row per camera, camera order. Every media
+        query of camera ``v`` reads that camera's first ``sim_auto.text_sink_tokens`` caption
+        keys twice (the caption's sink, then the whole caption), as the checkpoint was trained.
+        ``timestep`` is the normalized timestep of the rollout's first denoising step and
+        ``dtype`` the generation dtype.
+
+        Raises:
+            ValueError: for a checkpoint without causal settings, inconsistent inputs or a
+                caption shorter than the sink.
+        """
+        if self.sim_auto is None:
+            raise ValueError("Cosmos3 causal rollouts need a checkpoint with causal settings.")
+        if self.sharder.is_active:
+            raise NotImplementedError(
+                "Cosmos3 causal multiview rollouts do not support sequence parallelism."
+            )
+        if text_ids.dim() != 2 or text_mask.shape != text_ids.shape:
+            raise ValueError(
+                f"Cosmos3 causal rollout expects [V, S] caption ids and mask, got "
+                f"{tuple(text_ids.shape)} and {tuple(text_mask.shape)}."
+            )
+        lengths = [int(length) for length in text_mask.sum(dim=1).tolist()]
+        sink = self.sim_auto.text_sink_tokens
+        if any(length < max(sink, 1) for length in lengths):
+            raise ValueError(
+                f"Cosmos3 causal rollout: every caption needs at least {max(sink, 1)} tokens, "
+                f"got {lengths}."
+            )
+        max_len = max(lengths)
+        freqs_und = _multiview_text_rope_freqs(
+            self.language_model.rotary_emb, max_len, lengths, text_ids.device, dtype
+        )
+        with offload_context("reasoner"):
+            per_view_kv = self.language_model(
+                text_ids[:, :max_len], text_mask[:, :max_len], freqs_und, timestep=timestep
+            )
+        sink_lens = [sink + length for length in lengths]
+
+        def with_sink(per_view: torch.Tensor) -> torch.Tensor:
+            rows = []
+            for view, length in enumerate(lengths):
+                rows.append(per_view[view, :sink])
+                rows.append(per_view[view, :length])
+            return torch.cat(rows, dim=0).unsqueeze(0)
+
+        caption_kv = [(with_sink(k), with_sink(v)) for k, v in per_view_kv]
+        cache = Cosmos3RollingKVCache(
+            caption_kv,
+            sink_lens,
+            num_views=len(lengths),
+            tokens_per_frame=tokens_per_frame,
+            frames_per_chunk=self.sim_auto.frames_per_chunk,
+            # Media positions start after the longest caption (its sink not counted).
+            media_temporal_offset=max_len + self.unified_3d_mrope_temporal_modality_margin,
+        )
+        return cache
+
+    def rolling_forward_inputs(
+        self,
+        cache: Cosmos3RollingKVCache,
+        chunk: Cosmos3RollingSegment,
+        *,
+        Hp: int,
+        Wp: int,
+        fps: float,
+        write_memory: bool,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Cosmos3RollingForward:
+        """Prefix keys, attention plan and rotary table of ``chunk``'s forwards.
+
+        With ``write_memory`` the forward also writes the chunk into the memory; the caller
+        commits it (``cache.commit(chunk)``) after that forward.
+        """
+        if self.multiview_attention is None:
+            raise RuntimeError(
+                "Cosmos3 multiview transformer: the attention policy must be validated before "
+                "a causal rollout."
+            )
+        num_views = cache.num_views
+        if Hp * Wp != cache.tokens_per_frame:
+            raise ValueError(
+                f"Cosmos3 causal rollout: {Hp}x{Wp} patches per frame, the memory holds "
+                f"{cache.tokens_per_frame}."
+            )
+        positions, _ = compute_mrope_position_ids_vision(
+            num_views * chunk.num_frames,
+            Hp,
+            Wp,
+            temporal_offset=cache.media_temporal_offset,
+            fps=fps,
+            base_fps=self.base_fps,
+            temporal_compression_factor=self.temporal_compression_factor,
+            enable_fps_modulation=self.enable_fps_modulation,
+            start_frame_offset=chunk.start,
+            temporal_position_period=chunk.num_frames,
+        )
+        # Controls share the target's positions.
+        positions = torch.cat([positions, positions], dim=1)
+        plan = build_rolling_attention_plan(
+            num_views=num_views,
+            tokens_per_frame=cache.tokens_per_frame,
+            caption_lens=cache.caption_lens,
+            chunk=chunk,
+            memory=cache.memory,
+            seconds_per_frame=self.temporal_compression_factor / float(fps),
+            cross_view_window_bounds=self.multiview_attention.cross_view_window_bounds,
+            # The conditioning frame of the first chunk reads only its own camera.
+            cross_view=chunk.start > 0,
+            device=device,
+        )
+        return Cosmos3RollingForward(
+            chunk=chunk,
+            prefix_kv=cache.prefix(),
+            plan=plan,
+            freqs_gen=_vision_rope_freqs(self.language_model.rotary_emb, positions, device, dtype),
+            kv_destinations=cache.destinations(chunk) if write_memory else None,
         )
 
     def _cache_multiview_text(
@@ -2543,6 +2736,54 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 ("multiview_plan", *layout), build_plan
             )
 
+    def _install_rolling_forward(
+        self,
+        rolling: Cosmos3RollingForward,
+        *,
+        num_views: int,
+        T: int,
+        tokens_per_frame: int,
+        has_control: bool,
+        has_extra_modality: bool,
+        fps: Optional[float],
+    ) -> None:
+        """Make one causal rollout chunk's caption/memory keys, plan and rotary table the
+        forward's text cache."""
+        if not self.recipe.multiview or self.sim_auto is None:
+            raise ValueError("Cosmos3 rolling forward needs a causal multiview checkpoint.")
+        if not has_control or has_extra_modality:
+            raise ValueError(
+                "Cosmos3 causal multiview rollouts take one control item and no audio or "
+                "action latents."
+            )
+        if fps is None:
+            raise ValueError("Cosmos3 causal multiview rollouts need the frame rate.")
+        plan = rolling.plan
+        if (
+            plan.num_views != num_views
+            or plan.frames_per_view * num_views != T
+            or plan.tokens_per_frame != tokens_per_frame
+        ):
+            raise ValueError(
+                f"Cosmos3 rolling forward: the plan covers {plan.num_views} cameras x "
+                f"{plan.frames_per_view} frames x {plan.tokens_per_frame} tokens, the inputs "
+                f"{num_views} cameras, {T} camera-major frames, {tokens_per_frame} tokens."
+            )
+        if len(rolling.prefix_kv) != len(self.gen_layers):
+            raise ValueError(
+                f"Cosmos3 rolling forward: {len(rolling.prefix_kv)} layers of caption and "
+                f"memory keys for {len(self.gen_layers)} generation layers."
+            )
+        if torch.cuda.is_current_stream_capturing():
+            raise NotImplementedError("Cosmos3 causal multiview rollouts run without CUDA graphs.")
+        prefix_len = plan.num_prefix_tokens
+        self.cached_kv = list(rolling.prefix_kv)
+        self.cached_multiview_plan = plan
+        self.cached_freqs_gen = rolling.freqs_gen
+        self.cached_real_text_lens = torch.tensor([prefix_len], dtype=torch.int32)
+        self.cached_real_text_lens_host = [prefix_len]
+        self.cached_text_lengths_uniform = True
+
     @staticmethod
     def _multiview_noisy_frames(
         noisy_frame_mask: Optional[torch.Tensor], num_frames: int, tokens: torch.Tensor
@@ -2565,6 +2806,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         timestep: torch.Tensor,
         layer_text_lens: Any,
         offload_context: Callable[[str], ContextManager],
+        kv_destinations: Optional[Sequence[Tuple[torch.Tensor, torch.Tensor]]] = None,
     ) -> torch.Tensor:
         """Run the generator decoder stack and its final norm on the packed sequence.
 
@@ -2578,6 +2820,9 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         A multi-camera sample runs the decomposed multiview attention plan that
         ``_cache_multiview_text`` cached with the caption K/V
         (``cached_multiview_plan``); every other sample has no plan.
+
+        ``kv_destinations`` (a causal rollout's clean forward only) are per layer the key and
+        value buffers that receive the layer's generation keys and values.
         """
         S_gen = hidden_gen.shape[1]
         hidden_gen = self.sharder.shard(hidden_gen, dim=1, pad_to_multiple=True)
@@ -2598,8 +2843,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         timestep=timestep,
                         real_text_lens=layer_text_lens,
                         multiview_plan=self.cached_multiview_plan,
+                        kv_destination=None if kv_destinations is None else kv_destinations[i],
                     )
                 else:
+                    if kv_destinations is not None:
+                        raise NotImplementedError(
+                            "Cosmos3 causal multiview rollouts do not support sequence parallelism."
+                        )
                     hidden_gen = layer(
                         hidden_gen,
                         k_und,
@@ -2917,6 +3167,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         transfer_share_vision_temporal_positions: bool = True,
         view_ids: Optional[torch.Tensor] = None,
         multiview_host_inputs: Optional[MultiviewHostInputs] = None,
+        rolling: Optional[Cosmos3RollingForward] = None,
         **kwargs,
     ) -> "TransformerOutput":
         """
@@ -2969,6 +3220,12 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                 must describe the same request as the tensors (the multiview pipeline builds
                 both from one request). A replay does not check it, so host values that match
                 a captured graph but differ from the tensors replay that graph silently wrong.
+            rolling: Multiview causal rollouts only: one chunk's caption and memory keys,
+                attention plan and rotary table (``rolling_forward_inputs``). Then
+                ``hidden_states`` and ``control_latents`` hold the chunk's frames of every
+                camera, camera-major, and ``text_ids``/``text_mask`` are not read (the captions
+                were encoded by ``begin_rolling``). With ``rolling.kv_destinations`` the forward
+                also writes the chunk's keys and values into the rollout memory.
 
         Returns:
             TransformerOutput with video (and image alias) always set.
@@ -2979,6 +3236,12 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         num_views = 1
         if self.recipe.multiview:
             num_views = self._check_multiview_forward(view_ids)
+            if self.sim_auto is not None and rolling is None:
+                raise ValueError(
+                    "This Cosmos3 checkpoint is causal (it declares "
+                    f"{SIM_AUTO_CONFIG_KEY!r}) and generates chunk by chunk: run it with "
+                    "Cosmos3SimAutoPipeline."
+                )
         elif view_ids is not None or multiview_host_inputs is not None:
             raise ValueError(
                 "Cosmos3 view_ids and multiview_host_inputs are only accepted by multiview "
@@ -3055,6 +3318,16 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         else:
             hidden_gen = hidden_gen + time_embed.unsqueeze(1)
 
+        if rolling is not None:
+            self._install_rolling_forward(
+                rolling,
+                num_views=num_views,
+                T=T,
+                tokens_per_frame=Hp * Wp,
+                has_control=bool(control_lantent_list),
+                has_extra_modality=audio_latents is not None or action_latents is not None,
+                fps=fps,
+            )
         if self.cached_kv is None and num_views > 1:
             if audio_latents is not None or action_latents is not None:
                 raise ValueError(
@@ -3280,12 +3553,16 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             freqs_gen_combined = self.cached_freqs_gen
         # --------------------------------------------------------------------------
 
+        gen_stack_kwargs = {}
+        if rolling is not None and rolling.kv_destinations is not None:
+            gen_stack_kwargs["kv_destinations"] = rolling.kv_destinations
         hidden_gen = self._run_gen_stack(
             hidden_gen,
             freqs_gen_combined,
             timestep=timestep,
             layer_text_lens=layer_text_lens,
             offload_context=offload_context,
+            **gen_stack_kwargs,
         )
 
         # --- Decode video velocity ------------------------------------------------

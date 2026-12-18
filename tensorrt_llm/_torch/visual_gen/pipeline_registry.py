@@ -273,7 +273,9 @@ class AutoPipeline:
             if "QwenImage" in class_name:
                 return "QwenImagePipeline"
 
-            # Check the multiview rig before the generic Cosmos3 match.
+            # Check the multiview rigs before the generic Cosmos3 match.
+            if "Cosmos3" in class_name and "SimAuto" in class_name:
+                return "Cosmos3SimAutoPipeline"
             if "Cosmos3Multiview" in class_name:
                 return "Cosmos3MultiviewPipeline"
             if "Cosmos3" in class_name:
