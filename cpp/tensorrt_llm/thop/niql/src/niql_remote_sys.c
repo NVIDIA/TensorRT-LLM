@@ -1378,9 +1378,11 @@ topo_gids(const char *root,
         }
         if (rn >= 0) {
             card_netdev(c, nds, nd, strnlen(nd, sizeof nd));
-        } else if (err && !*err && !niqlr_sys_absent(rn) && rn != -EINVAL) {
+        } else if (err && !*err && !niqlr_sys_absent(rn) && rn != -EINVAL && rn != -ENODATA) {
             /* rc8.34's re-review (entry 60): ib_core answers EINVAL for a GID with no netdev (every
-             * InfiniBand GID): none, not a failed read */
+             * InfiniBand GID): none, not a failed read. rc8.34.3 (the rc8.34.2 review's backlog):
+             * so is ENODATA, which a kernel can pass on from rdma_get_gid_attr for a GID removed
+             * between this read and the GID's own; mainline answers EINVAL there. */
             *err = rn;
         }
         snprintf(path,
@@ -3349,7 +3351,11 @@ niqlr_sys_netdev_ipv4(const char *root,
         /* rc8.34's re-review (entries 103 and 107): its VRF as the topology reads it; one that
          * could not be read gives 1, the address kept with master "" (unknown), for a caller that
          * binds by address alone (the team's TCP), where rc8.33 read it as none; the pair's pin
-         * refuses it (describe_pin). d83ae598 dropped the address. */
+         * refuses it (describe_pin). d83ae598 dropped the address. rc8.34.3 (CodeRabbit on
+         * #21362): vrf_master fills master before it learns the kind ran out of memory, so the
+         * name is cleared here; rc8.34.2 passed it on, and the pin took the card for a VRF one,
+         * which skips its gates. */
+        master[0] = 0;
         rc = 1;
     }
     return rc;
@@ -4427,7 +4433,10 @@ jv_skip(jv *j, int depth) {
     }
 }
 
-/* In the object at j->p, the value of key: j->p at it, 0; -1 absent (j->p past the object). */
+/* In the object at j->p, the value of key: j->p at it, 0; -1 absent (j->p past the object). A key
+ * compared on the way that holds an escape (a backslash) is not decoded, so whether it is key is
+ * unknown: the object is unparsable (j->bad), never "absent". rc8.34.3 (CodeRabbit on #21362):
+ * rc8.34.2 compared the raw bytes, so an escaped spelling of key read as absent. */
 static int
 jv_find(jv *j, const char *key) {
     jv_ws(j);
@@ -4445,6 +4454,10 @@ jv_find(jv *j, const char *key) {
         const char *s;
         size_t len;
         if (jv_string(j, &s, &len) < 0) {
+            return -1;
+        }
+        if (memchr(s, '\\', len)) {
+            j->bad = 1;
             return -1;
         }
         jv_ws(j);
@@ -4476,7 +4489,10 @@ jv_find(jv *j, const char *key) {
 }
 
 /* GPUDirect Storage: cufile.json's properties.rdma_dev_addr_list, each address's netdev. A config
- * that exists but cannot be read or parsed leaves every card unchecked. */
+ * that exists but cannot be read or parsed leaves every card unchecked. rc8.34.3 (CodeRabbit on
+ * #21362): the whole list is read (rc8.34.2 stopped at 64 addresses and said nothing of the rest;
+ * the marks' own room still reports an incomplete scan), and an address that holds an escape is
+ * unparsable, since its decoded text is unknown (rc8.34.2 skipped it, so its card read clean). */
 static void
 stor_gds(const char *root, stor_host *h) {
     const char *env = getenv("CUFILE_ENV_PATH_JSON");
@@ -4507,7 +4523,7 @@ stor_gds(const char *root, stor_host *h) {
         jv_ws(&j);
         if (j.p < j.end && *j.p == '[') {
             j.p++;
-            for (int k = 0; k < 64 && !j.bad; ++k) {
+            while (!j.bad) { /* each step reads an entry, or sets bad: the list ends */
                 jv_ws(&j);
                 if (j.p < j.end && *j.p == ']') {
                     break;
@@ -4516,7 +4532,9 @@ stor_gds(const char *root, stor_host *h) {
                 size_t len;
                 uint32_t ip;
                 if (j.p < j.end && *j.p == '"') {
-                    if (jv_string(&j, &s, &len) == 0 && ip_of(s, len, &ip) == 0) {
+                    if (jv_string(&j, &s, &len) == 0 && memchr(s, '\\', len)) {
+                        j.bad = 1;
+                    } else if (!j.bad && ip_of(s, len, &ip) == 0) {
                         const char *nd = stor_holder(h, ip);
                         if (nd) {
                             char a[INET_ADDRSTRLEN];

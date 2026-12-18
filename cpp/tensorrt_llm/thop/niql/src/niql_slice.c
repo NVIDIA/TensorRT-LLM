@@ -120,6 +120,22 @@ idle_enabled(const char *root, int cpu, int state) {
     return idle_value(root, cpu, state, "disable") == 0;
 }
 
+/* Whether cpu's state is in its table: its directory exists, or cannot be looked at for another
+ * reason than ENOENT (so it is unknown, not the table's end). */
+static int
+idle_state_exists(const char *root, int cpu, int state) {
+    char path[512];
+    if (snprintf(path,
+                 sizeof path,
+                 "%s/sys/devices/system/cpu/cpu%d/cpuidle/state%d",
+                 root,
+                 cpu,
+                 state) >= (int)sizeof path) {
+        return 0;
+    }
+    return access(path, F_OK) == 0 || errno != ENOENT;
+}
+
 int32_t
 niql_idle_deepest(const char *sys_root,
                   const uint64_t *cpus,
@@ -148,7 +164,13 @@ niql_idle_deepest(const char *sys_root,
                 long rk = idle_value(root, cpu, k, "residency");
                 long xk = idle_value(root, cpu, k, "latency");
                 if (rk < 0 || xk < 0) {
-                    break;
+                    /* rc8.34.3 (CodeRabbit on #21362): only a missing state ends the table; one
+                     * whose numbers can't be read is unknown, not counted, and the deeper ones
+                     * are still read (rc8.34.2 ended the table at it) */
+                    if (!idle_state_exists(root, cpu, k)) {
+                        break;
+                    }
+                    continue;
                 }
                 if (!idle_enabled(root, cpu, k)) {
                     continue; /* a disabled state is never entered; an unknown one may not be */

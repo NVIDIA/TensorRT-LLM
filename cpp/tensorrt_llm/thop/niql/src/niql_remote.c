@@ -1598,6 +1598,9 @@ tcp_bind_local(const niql_remote_domain *d,
     }
     const char *ip = d->o.local_ip ? d->o.local_ip : "?";
     if (m < 0) {
+        /* rc8.34.3 (main's check of rc8.34.2): a cut holder list (E2BIG) was read, but only in
+         * part; any other cause could not be read at all */
+        const char *unread = m == -E2BIG ? "could not all be read" : "could not be read";
         const int nonlocal = niqlr_sys_nonlocal_bind(root, family);
         if (nonlocal == 0) {
             int b = tcp_bind_once(fd, sa, sl, 0);
@@ -1614,10 +1617,11 @@ tcp_bind_local(const niql_remote_domain *d,
                 if ((b = niql_remote_pin_socket(fd, vrf)) == 0 &&
                     (b = tcp_bind_once(fd, sa, sl, 1)) == 0) {
                     niql__log(NIQL_LOG_INFO,
-                              "niql_remote: tcp: %s: its interfaces' VRFs could not be read (%s), "
-                              "and the main table does not have the address; the socket binds "
-                              "inside %s (interface %s), which has it",
+                              "niql_remote: tcp: %s: its interfaces' VRFs %s (%s), and the main "
+                              "table does not have the address; the socket binds inside %s "
+                              "(interface %s), which has it",
                               ip,
+                              unread,
                               niqlr_errno_name(m),
                               vrf,
                               ifname);
@@ -1625,10 +1629,11 @@ tcp_bind_local(const niql_remote_domain *d,
                     return 0;
                 }
                 niql__log(NIQL_LOG_WARN,
-                          "niql_remote: tcp: %s: its interfaces' VRFs could not be read (%s), and "
-                          "the main table does not have the address; binding inside %s (interface "
-                          "%s) failed too (%s); the socket is not bound",
+                          "niql_remote: tcp: %s: its interfaces' VRFs %s (%s), and the main table "
+                          "does not have the address; binding inside %s (interface %s) failed too "
+                          "(%s); the socket is not bound",
                           ip,
+                          unread,
                           niqlr_errno_name(m),
                           vrf,
                           ifname,
@@ -1637,9 +1642,9 @@ tcp_bind_local(const niql_remote_domain *d,
             }
         }
         niql__log(NIQL_LOG_WARN,
-                  "niql_remote: tcp: %s: its interfaces' VRFs could not be read (%s)%s; the socket "
-                  "is not bound",
+                  "niql_remote: tcp: %s: its interfaces' VRFs %s (%s)%s; the socket is not bound",
                   ip,
+                  unread,
                   niqlr_errno_name(m),
                   nonlocal == 0    ? ", and the main table does not have the address" :
                       nonlocal > 0 ? ", and ip_nonlocal_bind is on" :

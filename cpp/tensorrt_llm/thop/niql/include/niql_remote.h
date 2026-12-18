@@ -599,7 +599,9 @@ niql_remote_reason_name(int32_t reason);
  * owners, not excluding it, except under the narrow rule: while an RDMA-capable file system (GPFS,
  * BeeGFS, WekaFS, DAOS, Ceph) is mounted and its client shows on no card, a card with an
  * unclassified owner keeps TCP. A check that cannot run keeps the cards it concerns on TCP
- * (NIQL_REMOTE_CF_UNCHECKED): GPUDirect Storage's cufile.json present but unreadable; such a file
+ * (NIQL_REMOTE_CF_UNCHECKED): GPUDirect Storage's cufile.json present but unreadable or unparsable
+ * (rc8.34.3: also where a key compared on the way to rdma_dev_addr_list, or an address in it, holds
+ * an escape; the whole list is read); such a file
  * system mounted while the resource table cannot be read whole (every card when the table cannot be
  * read at all, else the cards it does not show whole). A card without storage use qualifies when
  * its port is ACTIVE with InfiniBand, or with a RoCE v2 GID of an IPv4 address (or with the
