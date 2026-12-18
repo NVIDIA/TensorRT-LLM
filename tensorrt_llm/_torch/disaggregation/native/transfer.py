@@ -2803,6 +2803,9 @@ class Sender(SenderBase):
             except (_DestinationDrainUnproven, _TransferNotSubmittedError) as error:
                 transfer_result = error
             except _TransferDeadlineExpired as expired:
+                # The record outlives this frame: drop the traceback, which would keep the frame (and the
+                # statuses it references) alive until the slice settles.
+                expired.with_traceback(None)
                 self._park_kv_send(
                     _ParkedKvSend(
                         write_meta=write_meta,
