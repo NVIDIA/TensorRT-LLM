@@ -3,6 +3,7 @@
 """The fused softmax/top-p op's host paths: a build without the family library, and the workspace setup."""
 
 import contextlib
+import threading
 
 import pytest
 import torch
@@ -92,3 +93,48 @@ def test_the_workspace_is_zeroed_before_it_is_returned(devices):
     # Later calls reuse it without another fill or synchronization.
     assert fused.prebuild(torch.device("cuda", 0)) is workspace
     assert len(devices.events) == 2
+
+
+_TIMEOUT_S = 10
+
+
+def test_concurrent_first_calls_keep_the_first_workspace(devices, monkeypatch):
+    devices.capturing = set()
+    first_in_sync = threading.Event()
+    release_first = threading.Event()
+    synchronize_calls = []
+
+    def current_stream(idx):
+        class _Stream:
+            def synchronize(self):
+                synchronize_calls.append(idx)
+                if len(synchronize_calls) == 1:
+                    # The first allocation yields here, as a real synchronize releases the GIL.
+                    first_in_sync.set()
+                    assert release_first.wait(_TIMEOUT_S)
+
+        return _Stream()
+
+    monkeypatch.setattr(torch.cuda, "current_stream", current_stream)
+    results = {}
+
+    def call(name):
+        results[name] = fused.prebuild(torch.device("cuda", 0))
+
+    first = threading.Thread(target=call, args=("first",))
+    first.start()
+    assert first_in_sync.wait(_TIMEOUT_S)
+    second = threading.Thread(target=call, args=("second",))
+    second.start()
+    # Give the second call time to race the first while that one is inside synchronize.
+    second.join(0.2)
+    release_first.set()
+    first.join(_TIMEOUT_S)
+    second.join(_TIMEOUT_S)
+    assert not first.is_alive() and not second.is_alive()
+
+    assert results["first"] is not None
+    assert results["second"] is results["first"]
+    assert fused._WORKSPACES[0] is results["first"]
+    assert [event[0] for event in devices.events] == ["zeros"]
+    assert synchronize_calls == [0]
