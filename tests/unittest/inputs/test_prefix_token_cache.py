@@ -641,10 +641,22 @@ def test_split_encode_needs_a_bos_added_token() -> None:
     assert not _cache().enable_split_encode(_MergeTokenizer())
 
 
-@pytest.mark.parametrize("added", ["x<s>y", "ab<"])
-def test_split_encode_refuses_an_added_token_that_spans_a_cut(added: str) -> None:
+@pytest.mark.parametrize(
+    "added, flags",
+    [
+        ("x<s>y", {}),
+        ("ab<", {}),
+        ("<s>foo", {"lstrip": True}),
+        ("<s>foo", {"single_word": True}),
+    ],
+    ids=["contains_bos", "ends_with_bos_start", "bos_prefix_lstrip", "bos_prefix_single_word"],
+)
+def test_split_encode_refuses_an_added_token_that_spans_a_cut(
+    added: str, flags: dict[str, bool]
+) -> None:
+    tokenizers = pytest.importorskip("tokenizers")
     tokenizer, cache = _fast_tokenizer(), _cache(min_chars=64)
-    tokenizer.add_tokens([added])
+    tokenizer.add_tokens([tokenizers.AddedToken(added, **flags)])
     assert not cache.enable_split_encode(tokenizer)
     for prompt in _chat_turns(4):
         assert (

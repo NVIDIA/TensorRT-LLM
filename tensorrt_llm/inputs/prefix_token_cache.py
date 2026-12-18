@@ -263,6 +263,8 @@ class _SplitEncoder:
             content = t.content
             if content == token:
                 continue
+            if content.startswith(token) and (t.lstrip or t.single_word):
+                return f"added token {content!r} depends on the text before its cut"
             # An added token that can start before a cut and end after it.
             if token in content[1:] or any(
                 content.endswith(token[:k]) for k in range(1, len(token))
