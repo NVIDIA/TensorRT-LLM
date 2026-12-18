@@ -5723,40 +5723,42 @@ def egm_env(monkeypatch):
 
 
 def test_store_transport_must_agree_across_ranks(monkeypatch):
-    def resolve(protocol=None, error=None):
-        def with_store_transport(rank):
-            if error is not None:
-                raise ValueError(error)
-            return SimpleNamespace(protocol=protocol), 1
-
-        return SimpleNamespace(with_store_transport=with_store_transport)
+    def resolve(protocol):
+        return lambda: (SimpleNamespace(protocol=protocol), 1)
 
     monkeypatch.setattr(worker_module, "mpi_allgather", lambda answer: [answer, ("nvlink", None)])
-    agree = worker_module._agreed_store_transport(resolve("nvlink"), 0, 2)
+    agree = worker_module._agreed_store_transport(resolve("nvlink"), 2)
     assert agree[0].protocol == "nvlink"
     with pytest.raises(ValueError, match="disagree"):
-        worker_module._agreed_store_transport(resolve("rdma"), 0, 2)
+        worker_module._agreed_store_transport(resolve("rdma"), 2)
     # A rank that fails alone still joins the exchange, so its peers fail too.
     monkeypatch.setattr(
         worker_module, "mpi_allgather", lambda answer: [("rdma", None), (None, "half-switched")]
     )
     with pytest.raises(RuntimeError, match="rank 1: half-switched"):
-        worker_module._agreed_store_transport(resolve("rdma"), 0, 2)
-    # The failing rank itself still joins before it raises (an environment
-    # latch refusal is a RuntimeError).
+        worker_module._agreed_store_transport(resolve("rdma"), 2)
+    # The failing rank itself joins before it raises its own error, whatever
+    # its type and wherever preparation failed: an environment latch refusal
+    # or a manifest this rank cannot read.
     gathered = []
     monkeypatch.setattr(
         worker_module, "mpi_allgather", lambda answer: gathered.append(answer) or [answer]
     )
 
-    def latch_refused(rank):
-        raise RuntimeError("latched")
+    def fails(exc):
+        def prepare():
+            raise exc
+
+        return prepare
 
     with pytest.raises(RuntimeError, match="latched"):
-        worker_module._agreed_store_transport(
-            SimpleNamespace(with_store_transport=latch_refused), 0, 2
-        )
-    assert gathered == [(None, "RuntimeError: latched")]
+        worker_module._agreed_store_transport(fails(RuntimeError("latched")), 2)
+    with pytest.raises(FileNotFoundError):
+        worker_module._agreed_store_transport(fails(FileNotFoundError("store.json")), 2)
+    assert gathered == [
+        (None, "RuntimeError: latched"),
+        (None, "FileNotFoundError: store.json"),
+    ]
     # Segment adoption reports through the same exchange, so a rank whose donor
     # cannot provide its segment fails the healthy ranks too.
     monkeypatch.setattr(
@@ -5809,6 +5811,82 @@ def test_worker_over_egm_shares_a_failed_setup_before_raising(
         with make_worker(fake_store):
             pass
     assert sent[-1] == (None, "ValueError: node cannot afford the segment")
+
+    # A rank whose own setup passed still raises when a peer's failed, and
+    # never opens the store.
+    sent.clear()
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda config, **_kw: None)
+
+    def peer_fails_setup(answer):
+        sent.append(answer)
+        # The transport exchange agrees; the setup exchange carries the peer's failure.
+        peer = answer if len(sent) == 1 else (None, "ValueError: node cannot afford the segment")
+        return [answer, peer]
+
+    monkeypatch.setattr(worker_module, "mpi_allgather", peer_fails_setup)
+    with pytest.raises(RuntimeError, match="Mooncake store setup failed on other ranks: rank 1"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None)
+
+
+def test_a_worker_off_egm_shares_its_setup_outcome_too(store_config, fake_store, monkeypatch):
+    # Off EGM a failed setup still joins the exchange, and a healthy rank
+    # fails with a peer instead of continuing into later startup collectives.
+    from tensorrt_llm._torch.pyexecutor import store_host_donor as shd
+
+    monkeypatch.delenv(shd.STORE_EGM_ENV, raising=False)
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(worker_module, "_open_store", lambda config: pytest.fail("opened"))
+
+    def refuse(config, **_kw):
+        raise ValueError("node cannot afford the segment")
+
+    monkeypatch.setattr(worker_module, "validate_node_budget", refuse)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer, answer]
+    )
+    with pytest.raises(ValueError, match="cannot afford"):
+        with make_worker(fake_store):
+            pass
+    assert sent == [("tcp", None), (None, "ValueError: node cannot afford the segment")]
+
+    sent.clear()
+    monkeypatch.setattr(worker_module, "validate_node_budget", lambda config, **_kw: None)
+    monkeypatch.setattr(
+        worker_module,
+        "mpi_allgather",
+        lambda answer: sent.append(answer) or [answer, answer if len(sent) == 1 else (None, "x")],
+    )
+    with pytest.raises(RuntimeError, match="setup failed on other ranks: rank 1: x"):
+        with make_worker(fake_store):
+            pass
+    assert sent[-1] == (None, None)
+
+
+@pytest.mark.parametrize("broken", ["no_model_key", "unreadable_manifest"])
+def test_a_rank_whose_config_fails_still_joins_the_transport_exchange(
+    store_config, fake_store, monkeypatch, broken
+):
+    # Reading, validating and keying the config are voted with the transport,
+    # so a rank that fails there fails its peers instead of stranding them.
+    sent = []
+    monkeypatch.setattr(worker_module, "mpi_world_size", lambda: 2)
+    monkeypatch.setattr(
+        worker_module, "mpi_allgather", lambda answer: sent.append(answer) or [answer]
+    )
+    monkeypatch.setattr(
+        worker_module, "validate_node_budget", lambda *_a, **_kw: pytest.fail("budget checked")
+    )
+    if broken == "no_model_key":
+        set_pool_setting(store_config, model_key="")
+    else:
+        monkeypatch.setenv("MOONCAKE_CONFIG_PATH", str(store_config) + ".missing")
+    with pytest.raises(Exception) as raised:
+        with make_worker(fake_store):
+            pass
+    assert sent == [(None, f"{type(raised.value).__name__}: {raised.value}")]
 
 
 def test_worker_over_egm_moves_its_segment_to_the_donor(
@@ -5900,12 +5978,23 @@ def test_egm_fanout_retires_every_range_before_raising(
             return [sum(size) for size in sizes]
 
         fake_store.batch_get_into_multi_buffers = get
+        # Set once the failed range has unwound and the load thread waits on
+        # its sibling.
+        joining = threading.Event()
+
+        class CheckpointedThread(threading.Thread):
+            def join(self, timeout=None):
+                if self.name.startswith("mooncake-store-fanout"):
+                    joining.set()
+                super().join(timeout)
+
+        monkeypatch.setattr(worker_module.threading, "Thread", CheckpointedThread)
         try:
             queue_async(
                 worker, RequestTransfers(7, [PageTransfer(h, 0, i) for i, h in enumerate(hashes)])
             )
             assert failed.wait(10)
-            time.sleep(0.05)  # give the failed range time to retire
+            assert joining.wait(10)
             # Its sibling still owns pages, so neither the error nor the request surfaces.
             assert 7 not in worker.get_finished([], [7])[1]
         finally:

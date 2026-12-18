@@ -419,11 +419,13 @@ def test_connector_transport():
     assert store_bytes == 210 * GIB
     assert (egm.protocol, egm.device_name, egm.global_segment_size) == ("nvlink", "", 0)
     assert not egm.stage_through_host and egm.local_buffer_size == config.local_buffer_size
-    # The donor's clients carry no tenant, so a tenant-scoped segment is refused.
-    with pytest.raises(ValueError, match="tenant_id"):
-        connector_config(tenant_id="team-a").with_store_transport(
-            0, environ={shd.STORE_EGM_ENV: "1"}
-        )
+    # The donor's clients carry no tenant, so a tenant-scoped connector is
+    # refused, including one that contributes no segment.
+    for segment in (210 * GIB, 0):
+        with pytest.raises(ValueError, match="tenant_id"):
+            connector_config(tenant_id="team-a", global_segment_size=segment).with_store_transport(
+                0, environ={shd.STORE_EGM_ENV: "1"}
+            )
 
 
 def test_ranks_must_agree_on_the_transport(monkeypatch):

@@ -89,7 +89,7 @@ import traceback
 from collections import defaultdict
 from contextlib import contextmanager
 from queue import Queue
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 import torch
 
@@ -375,17 +375,21 @@ def _exchange_startup_outcome(
 
 
 def _agreed_store_transport(
-    config: MooncakeStoreConnectorConfig, rank: int, world_size: int
+    prepare: Callable[[], Tuple[MooncakeStoreConnectorConfig, int]], world_size: int
 ) -> Tuple[MooncakeStoreConnectorConfig, int]:
-    """`MooncakeStoreConnectorConfig.with_store_transport`, agreed by every rank.
+    """Run this rank's config preparation, then agree on the transport with every rank.
 
-    Ranks that speak different protocols to one pool place pages where their
-    peers cannot read them.
+    `prepare` reads the manifest, validates it and selects the transport
+    (`MooncakeStoreConnectorConfig.with_store_transport`). It runs as one local
+    step whose outcome every rank exchanges, so a rank that fails anywhere in
+    it, say on an unreadable manifest, fails its peers instead of leaving them
+    in the exchange. Ranks that speak different protocols to one pool place
+    pages where their peers cannot read them.
     """
     resolved, error = None, None
     try:
-        resolved = config.with_store_transport(rank)
-    except (ValueError, RuntimeError) as exc:
+        resolved = prepare()
+    except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
         error = exc
     protocols = _exchange_startup_outcome(
         world_size, None if resolved is None else resolved[0].protocol, error, "transport"
@@ -697,11 +701,21 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         super().__init__(llm_args)
 
         validate_llm_args(llm_args)
-        self._config = MooncakeStoreConnectorConfig.resolve(llm_args)
-        validate_attention_dp_config(llm_args, self._config)
-        # Before the store is opened, so a drafter this connector cannot key
-        # fails before a segment is mounted.
-        validate_speculative_config(llm_args, self._config)
+        self._rank = mpi_rank()
+        self._world_size = mpi_world_size()
+
+        def prepare() -> Tuple[MooncakeStoreConnectorConfig, int]:
+            config = MooncakeStoreConnectorConfig.resolve(llm_args)
+            validate_attention_dp_config(llm_args, config)
+            # Before the store is opened, so a drafter this connector cannot key
+            # fails before a segment is mounted.
+            validate_speculative_config(llm_args, config)
+            self._model_key = config.resolve_model_key(llm_args.model)
+            return config.with_store_transport(self._rank)
+
+        # Over EGM the store host donor provides this rank's segment; the
+        # store bytes it stands for are unchanged.
+        self._config, store_bytes = _agreed_store_transport(prepare, self._world_size)
         loads = self._config.role.loads
         #: Read by `KVCacheManagerV2`, which is built after the connector. An
         #: offer starts at the local match and covers whole blocks, so a role
@@ -721,13 +735,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         # The pool behind the host tier (see chain.py), and how it treats a pool hit and a full ring.
         self._host_tier_chain = pool is not None and pool.host_tier_chain
         self._exclusive_pool = pool is not None and pool.exclusive_pool
-        self._rank = mpi_rank()
-        self._world_size = mpi_world_size()
-        # Over EGM the store host donor provides this rank's segment; the
-        # store bytes it stands for are unchanged.
-        self._config, store_bytes = _agreed_store_transport(
-            self._config, self._rank, self._world_size
-        )
         enable_attention_dp = getattr(llm_args, "enable_attention_dp", False) is True
         # A stored page is one attention shard's KV. Every attention-DP owner
         # holds all heads, so all owners key shard 0 of 1 on the shared pool;
@@ -737,7 +744,6 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
             self._attention_rank, self._attention_world_size = 0, 1
         else:
             self._attention_rank, self._attention_world_size = self._rank, self._world_size
-        self._model_key = self._config.resolve_model_key(llm_args.model)
         attn_backend = str(getattr(llm_args, "attn_backend", "") or "").upper()
         sparse_algo = getattr(getattr(llm_args, "sparse_attention_config", None), "algorithm", None)
         # VanillaAttention (and sparse variants inheriting it) stores NHD while
@@ -901,9 +907,9 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
         host_tier_bytes = (
             llm_args.kv_cache_config.host_cache_size if self.accepts_cache_tiers_below_gpu else None
         )
-        # Under EGM every rank joins one exchange after adoption, so a rank that
-        # fails anywhere from here up to its adoption fails every rank instead
-        # of leaving the others in the exchange.
+        # Every rank joins one exchange after this setup (under EGM, after its
+        # segment adoption), so a rank that fails anywhere in it fails every
+        # rank instead of leaving the others in a later startup collective.
         egm = self._config.protocol == EGM_PROTOCOL
         setup_error: Optional[BaseException] = None
         try:
@@ -950,11 +956,8 @@ class MooncakeStoreConnectorWorker(KvCacheConnectorWorker):
                     self._config.metadata_server,
                 )
         except BaseException as exc:  # noqa: BLE001 - re-raised after the exchange
-            if not egm:
-                raise
             setup_error = exc
-        if egm:
-            _exchange_startup_outcome(self._world_size, None, setup_error, "EGM store setup")
+        _exchange_startup_outcome(self._world_size, None, setup_error, "setup")
 
         self._store, self._segment_host = _open_store(self._config)
         try:
