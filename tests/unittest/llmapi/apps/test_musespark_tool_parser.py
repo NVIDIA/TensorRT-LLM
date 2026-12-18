@@ -199,7 +199,19 @@ def test_musespark_nullable_string_reads_bare_null_as_none(cursor_schema):
         assert [(i, n, json.loads(a)) for i, n, a in streamed] == [(0, "page", arguments)]
 
 
-def test_musespark_referenced_strings_keep_text_and_nullable_values():
+@pytest.mark.parametrize(
+    ("cursor_schema", "expected_cursor"),
+    [
+        ({"allOf": [{"$ref": "#/$defs/MaybeLabel"}]}, None),
+        ({"allOf": [{"type": ["string", "null"]}, {}]}, None),
+        ({"allOf": [{"type": ["string", "null"]}, {"type": "string"}]}, "null"),
+        ({"enum": ["null"], "anyOf": [{"type": "string"}, {"type": "null"}]}, "null"),
+    ],
+    ids=["nested_ref", "unconstrained", "string_only", "enum_excludes_null"],
+)
+def test_musespark_referenced_strings_keep_text_and_nullable_values(
+    cursor_schema: dict, expected_cursor: str | None
+) -> None:
     tools = [
         ChatCompletionToolsParam(
             function=FunctionDefinition(
@@ -211,7 +223,7 @@ def test_musespark_referenced_strings_keep_text_and_nullable_values():
                         "label": {"$ref": "#/$defs/Label"},
                     },
                     "$defs": {
-                        "Cursor": {"allOf": [{"$ref": "#/$defs/MaybeLabel"}]},
+                        "Cursor": cursor_schema,
                         "MaybeLabel": {"anyOf": [{"$ref": "#/$defs/Label"}, {"type": "null"}]},
                         "Label": {"type": "string"},
                     },
@@ -220,7 +232,7 @@ def test_musespark_referenced_strings_keep_text_and_nullable_values():
         )
     ]
     text = musespark_block(musespark_invoke("page", cursor="null", label="true"))
-    expected = [(0, "page", {"cursor": None, "label": "true"})]
+    expected = [(0, "page", {"cursor": expected_cursor, "label": "true"})]
     whole = MuseSparkToolParser().detect_and_parse(text, tools)
     assert musespark_calls_as_dicts(whole.calls) == expected
     _, streamed = musespark_stream_chunks(MuseSparkToolParser(), tools, text, [1] * len(text))

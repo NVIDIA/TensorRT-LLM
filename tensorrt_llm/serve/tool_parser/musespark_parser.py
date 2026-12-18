@@ -52,30 +52,39 @@ def _declared_schema(
 def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]) -> bool:
     """Whether a JSON schema accepts `null`: `Optional[str]` and its kin.
 
-    Follow local references with the same bound as type inference. All branches
-    of an `allOf` must admit `null`. One matching alternative suffices for a union.
+    A schema without constraints accepts `null`. Check each restriction,
+    including local references, with the same reference limit as type inference.
     """
     if not isinstance(schema, dict):
-        return False
+        return schema is True
     declared = schema.get("type")
-    if isinstance(declared, str):
-        return declared == "null"
-    if isinstance(declared, list):
-        return "null" in declared
+    if isinstance(declared, str) and declared != "null":
+        return False
+    if isinstance(declared, list) and "null" not in declared:
+        return False
     enum = schema.get("enum")
-    if isinstance(enum, list):
-        return None in enum
-    if "$ref" in schema and next(refs_followed) < _MAX_REFS_FOLLOWED:
-        return _admits_null(_resolve_local_ref(schema["$ref"], root), root, refs_followed)
-    branches = schema.get("allOf")
-    if isinstance(branches, list) and branches:
-        return all(_admits_null(branch, root, refs_followed) for branch in branches)
-    return any(
-        _admits_null(branch, root, refs_followed)
-        for key in ("anyOf", "oneOf")
-        if isinstance(schema.get(key), list)
-        for branch in schema[key]
-    )
+    if isinstance(enum, list) and None not in enum:
+        return False
+    if schema.get("const") is not None:
+        return False
+
+    def admits_null(branch: Any) -> bool:
+        return _admits_null(branch, root, refs_followed)
+
+    if "$ref" in schema:
+        if next(refs_followed) >= _MAX_REFS_FOLLOWED:
+            return False
+        if not admits_null(_resolve_local_ref(schema["$ref"], root)):
+            return False
+    if "not" in schema and admits_null(schema["not"]):
+        return False
+    if isinstance(schema.get("allOf"), list) and not all(map(admits_null, schema["allOf"])):
+        return False
+    if isinstance(schema.get("anyOf"), list) and not any(map(admits_null, schema["anyOf"])):
+        return False
+    if isinstance(schema.get("oneOf"), list):
+        return sum(map(admits_null, schema["oneOf"])) == 1
+    return True
 
 
 def _parse_param_value(raw: str, schema: Optional[dict], root: Optional[dict]) -> Any:
