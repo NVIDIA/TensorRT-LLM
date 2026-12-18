@@ -696,6 +696,9 @@ class TestMultiRankAckErrorPropagation:
         worker.llm_args.sleep_config = SleepConfig(
             disk_backup_dir="/scratch", restore_modes={"model_weights": "DISK", "kv_cache": "NONE"}
         )
+        assert not py_executor._sleep_wakeup_profile(worker.engine, [ExecutorMemoryType.KV_CACHE])[
+            1
+        ]
         comm = worker.engine._sleep_wakeup_comm
         phases = py_executor._SleepWakeupAction
         io_phase = phases.COMMIT if action == "sleep" else phases.MATERIALIZE

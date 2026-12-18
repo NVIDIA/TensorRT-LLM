@@ -6076,7 +6076,7 @@ class SleepConfig(StrictBaseModel):
         min_length=1,
         telemetry=False,
         description=
-        "Local direct-I/O directory for DISK backups and preserved allocations inside discard scopes.",
+        "Absolute local directory for direct I/O, used only by allocations with restore mode DISK.",
     )
 
     @model_validator(mode="after")

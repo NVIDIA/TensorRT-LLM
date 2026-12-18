@@ -8728,7 +8728,7 @@
             }
           ],
           "default": null,
-          "description": "Local direct-I/O directory for DISK backups and preserved allocations inside discard scopes.",
+          "description": "Absolute local directory for direct I/O, used only by allocations with restore mode DISK.",
           "pattern": "^/[^\\u0000]*$",
           "status": "prototype",
           "telemetry": {

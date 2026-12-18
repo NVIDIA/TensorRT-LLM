@@ -187,6 +187,37 @@ def test_activation_requires_all_rank_transport_readiness(group: StandbyGroup) -
     assert not engine._standby_transport_votes
 
 
+@pytest.mark.parametrize("group", ["standby"], indirect=True)
+@pytest.mark.parametrize("intervening", ["wake", "status"])
+def test_activation_discards_stale_vote(group: StandbyGroup, intervening: str) -> None:
+    queue, owner, _, command = group
+    command("bind")
+    started = threading.Event()
+    resume = threading.Event()
+
+    def probe(deadline: float) -> bool:
+        if started.is_set():
+            return False
+        started.set()
+        assert resume.wait(5)
+        return True
+
+    owner.transport_probe = probe
+    with ThreadPoolExecutor() as pool:
+        pending = pool.submit(command, "activate")
+        try:
+            assert started.wait(5)
+            if intervening == "wake":
+                command("drain")
+                command("sleep", tags=["model"])
+            assert not command(intervening)["transport_ready"]
+        finally:
+            resume.set()
+        with pytest.raises(StandbyConflictError, match="ready transport"):
+            pending.result(timeout=5)
+    assert not owner.transport_ready and not queue.can_enqueue_request()
+
+
 @pytest.mark.parametrize("action", ["sleep", "wake"])
 def test_watchdog_covers_managed_memory_mutation(
     group: StandbyGroup, monkeypatch: pytest.MonkeyPatch, action: str
@@ -296,7 +327,7 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
     engine.executor_request_queue = q
     from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 
-    peer_counts = iter([2, 0, 0, 0, 0, 0, 0])
+    peer_counts = iter([2, 0, 0, 0, 0, 0, 0, 0])
     engine.dist.allgather.side_effect = lambda local: [local, next(peer_counts)]
     with ThreadPoolExecutor() as worker:
         vote = worker.submit(engine.wait_standby_drain, owner, 3)
@@ -329,8 +360,15 @@ def test_drain_poll_counts_peer_work_batches_and_transfers(group: StandbyGroup) 
         poll = q.request_queue.get(timeout=2)
         assert owner.remaining == 1 and not vote.done()
         participant.has_pending_sleep_work.return_value = False
+        with q.enqueue_lock:
+            q.standby_streams.add(42)
         accepted = RequestQueueItem(id=42)
         assert engine._handle_special_queue_items([accepted, poll]) == [accepted]
+        poll = q.request_queue.get(timeout=2)
+        assert owner.remaining == 1 and not vote.done()
+        # The continuation finishes after the sentinel, before its zero vote.
+        q.finish_standby_stream(42)
+        assert engine._handle_special_queue_items([poll]) == []
         poll = q.request_queue.get(timeout=2)
         assert owner.remaining == 1 and not vote.done()
         assert engine._handle_special_queue_items([poll]) == []

@@ -20,7 +20,7 @@ from collections.abc import AsyncGenerator, Iterator
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from fastapi.responses import JSONResponse
@@ -37,9 +37,9 @@ from tensorrt_llm.executor.utils import (
     context_length_exceeded_message,
 )
 from tensorrt_llm.llmapi.engine_client.result import GenerationResult
-from tensorrt_llm.llmapi.llm import RequestOutput
+from tensorrt_llm.llmapi.llm import PreprocessedInputs, RequestOutput
 from tensorrt_llm.sampling_params import SamplingParams
-from tensorrt_llm.serve.openai_protocol import CompletionRequest
+from tensorrt_llm.serve.openai_protocol import ChatCompletionRequest, CompletionRequest
 from tensorrt_llm.serve.openai_server import OpenAIServer
 
 pytestmark = pytest.mark.cpu_only
@@ -60,19 +60,21 @@ def managed_server(tmp_path: Path) -> Iterator[OpenAIServer]:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("message", "stream", "status", "phase"),
+    ("message", "endpoint", "status", "phase"),
     [
-        (ADMISSION_CLOSED, True, 503, "PARKING"),
-        (ADMISSION_CLOSED, True, 503, "PARKED"),
-        (ADMISSION_CLOSED, True, 503, "WAKING"),
-        (_KV_ERROR, True, 400, None),
-        (context_length_exceeded_message(2, 3), True, 400, None),
+        (ADMISSION_CLOSED, "completion", 503, "PARKING"),
+        (ADMISSION_CLOSED, "completion", 503, "PARKED"),
+        (ADMISSION_CLOSED, "completion", 503, "WAKING"),
+        (ADMISSION_CLOSED, "chat", 503, "PARKED"),
+        (ADMISSION_CLOSED, "harmony", 503, "PARKED"),
+        (_KV_ERROR, "completion", 400, None),
+        (context_length_exceeded_message(2, 3), "completion", 400, None),
     ],
 )
 async def test_real_llm_dispatch_preserves_worker_admission_errors(
     managed_server: OpenAIServer,
     message: str,
-    stream: bool,
+    endpoint: str,
     status: int,
     phase: str | None,
 ) -> None:
@@ -100,14 +102,16 @@ async def test_real_llm_dispatch_preserves_worker_admission_errors(
     )
 
     def generate_async(
-        inputs: dict,
+        inputs: dict | list[int] | PreprocessedInputs,
         sampling_params: SamplingParams,
         _postproc_params: PostprocParams | None,
         streaming: bool,
         **_kwargs: object,
     ) -> RequestOutput:
+        if isinstance(inputs, PreprocessedInputs):
+            inputs = inputs.prompt_token_ids
         request = GenerationRequest(
-            inputs["prompt_token_ids"],
+            inputs["prompt_token_ids"] if isinstance(inputs, dict) else inputs,
             sampling_params,
             streaming=streaming,
             postproc_params=_postproc_params,
@@ -124,10 +128,29 @@ async def test_real_llm_dispatch_preserves_worker_admission_errors(
         return output
 
     managed_server.generator.generate_async = generate_async
-    raw_request = SimpleNamespace(state=SimpleNamespace(no_client_connection=True), headers={})
-    request = CompletionRequest(model="test-model", prompt=[1, 2, 3], max_tokens=4, stream=stream)
-
-    response = await managed_server.openai_completion(request, raw_request)
+    raw_request = SimpleNamespace(
+        state=SimpleNamespace(no_client_connection=True),
+        headers={},
+        json=AsyncMock(return_value={}),
+    )
+    if endpoint == "completion":
+        request = CompletionRequest(model="test-model", prompt=[1, 2, 3], max_tokens=4, stream=True)
+        response = await managed_server.openai_completion(request, raw_request)
+    else:
+        chat = ChatCompletionRequest(
+            model="test-model",
+            messages=[{"role": "user", "content": "Hello"}],
+            prompt_token_ids=[1, 2, 3],
+            max_tokens=4,
+            stream=True,
+        )
+        if endpoint == "harmony":
+            managed_server.harmony_adapter = Mock()
+            managed_server.harmony_adapter.get_stop_tokens.return_value = [4]
+            response = await managed_server.chat_harmony(chat, raw_request)
+        else:
+            with managed_server._input_proc_executor:
+                response = await managed_server.openai_chat(chat, raw_request)
     await asyncio.sleep(0)
 
     assert response.status_code == status

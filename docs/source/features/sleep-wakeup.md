@@ -334,9 +334,9 @@ The Python allocation `scope(..., disk_backup_dir=...)` inherits the parent
 directory when omitted. Select an absolute directory explicitly for a
 top-level DISK scope. The C++ four-argument `pushVirtualMemoryAllocator`
 overload takes the absolute directory explicitly. The three-argument overload
-does not configure DISK backing. In Python NONE or MEMSET scopes,
-`preserve_contents()` uses DISK when a directory is configured and CPU
-otherwise. Other allocations continue to use the enclosing restore mode.
+does not configure DISK backing. Only allocations with mode `DISK` open
+the directory. Inside `NONE` or `MEMSET` scopes, `preserve_contents()`
+keeps metadata in host memory even if another tag uses disk backing.
 
 For example, preserve model weights in pinned host memory and discard the KV
 cache:

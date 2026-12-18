@@ -81,12 +81,34 @@ def test_basic(process_gpu_memory_info_available):
         assert memory_usage_begin == memory_usage_end
 
 
-@pytest.mark.parametrize(
-    "mode", [virtual_memory.RestoreMode.DISK, virtual_memory.RestoreMode.NONE])
+@pytest.mark.parametrize("mode", [
+    virtual_memory.RestoreMode.DISK, virtual_memory.RestoreMode.NONE,
+    virtual_memory.RestoreMode.MEMSET
+])
 def test_disk_backup_two_cycles(tmp_path: Path,
                                 mode: virtual_memory.RestoreMode) -> None:
     tag = "model_weights"
-    with virtual_memory.scope(tag, mode, disk_backup_dir=str(tmp_path)) as pool:
+    disk = mode == virtual_memory.RestoreMode.DISK
+    if disk:
+        import errno
+        import fcntl
+        import os
+        import tempfile
+
+        with tempfile.TemporaryFile(dir=tmp_path) as probe:
+            try:
+                fcntl.fcntl(probe, fcntl.F_SETFL, os.O_DIRECT)
+                os.posix_fallocate(probe.fileno(), 0, 65536)
+            except OSError as error:
+                if error.errno not in (errno.EINVAL, errno.EOPNOTSUPP,
+                                       errno.ENOSYS):
+                    raise
+                pytest.skip(
+                    "Set TMPDIR to a filesystem supporting direct I/O and fallocate"
+                )
+    directory = tmp_path if disk else tmp_path / "missing"
+    with virtual_memory.scope(tag, mode,
+                              disk_backup_dir=str(directory)) as pool:
         with virtual_memory.preserve_contents():
             tensor = torch.full((65537, ), 17, dtype=torch.uint8, device="cuda")
     address = tensor.data_ptr()
@@ -95,8 +117,12 @@ def test_disk_backup_two_cycles(tmp_path: Path,
         torch.cuda.synchronize()
         virtual_memory.release_with_tag(tag)
         usage = virtual_memory.backup_bytes([tag])
-        assert usage["disk_backup_bytes"] >= tensor.numel()
-        assert usage["host_backup_bytes"] == 0
+        if disk:
+            assert usage["disk_backup_bytes"] >= tensor.numel()
+            assert usage["host_backup_bytes"] == 0
+        else:
+            assert usage["disk_backup_bytes"] == 0
+            assert usage["host_backup_bytes"] >= tensor.numel()
         virtual_memory.materialize_with_tag(tag)
         assert tensor.data_ptr() == address
         assert torch.all(tensor == value).item()

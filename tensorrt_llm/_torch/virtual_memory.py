@@ -105,8 +105,7 @@ def _scope(
     :param mode: The backed mode to choose how the memory content is backed up
     :param disk_backup_dir: Absolute local directory for temporary direct-I/O files.
         None inherits the enclosing scope's directory, if any. There is no
-        implicit directory for DISK. A configured directory also selects DISK
-        for preserve_contents() within NONE or MEMSET.
+        implicit directory for DISK. Other modes do not open the directory.
     """
 
     # TODO(ytong): Remove these ugly code after we upgrade to PyTorch 2.10,
@@ -122,8 +121,9 @@ def _scope(
     child_pushed = False
     try:
         stream = torch.cuda.current_stream()
-        push_virtual_memory_allocator(tag, mode, stream.cuda_stream,
-                                      disk_backup_dir or "")
+        directory = disk_backup_dir if mode == RestoreMode.DISK else None
+        push_virtual_memory_allocator(tag, mode, stream.cuda_stream, directory
+                                      or "")
         pushed_allocator = True
 
         proxy = _MultiPoolProxy(tag, mode, disk_backup_dir)
@@ -172,9 +172,7 @@ def preserve_contents() -> Generator[None, None, None]:
         yield
         return
     parent = _pool_stack[-1][1]
-    preserve_mode = (RestoreMode.DISK
-                     if parent.disk_backup_dir is not None else RestoreMode.CPU)
-    with scope(parent.tag, preserve_mode) as proxy:
+    with scope(parent.tag, RestoreMode.CPU) as proxy:
         try:
             yield
         finally:

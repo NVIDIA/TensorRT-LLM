@@ -26,8 +26,10 @@
 #include "tensorrt_llm/runtime/virtualMemory.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <fcntl.h>
 #include <future>
 #include <random>
@@ -257,8 +259,31 @@ INSTANTIATE_TEST_SUITE_P(
     Backends, VirtualMemoryOffloadConfigurator, ::testing::Values(MemoryType::kCPU, MemoryType::kPINNED));
 
 #ifdef __linux__
+namespace
+{
+bool diskBackupUnsupported()
+{
+    auto path = ::testing::TempDir() + "/trtllm-disk-probe-XXXXXX";
+    int const fd = ::mkostemp(path.data(), O_CLOEXEC);
+    if (fd < 0)
+    {
+        // Let the allocator report setup errors such as permissions or no space.
+        return false;
+    }
+    EXPECT_EQ(::unlink(path.c_str()), 0);
+    bool const supported = ::fcntl(fd, F_SETFL, O_DIRECT) == 0 && ::fallocate(fd, 0, 0, 65536) == 0;
+    int const error = errno;
+    ::close(fd);
+    return !supported && (error == EINVAL || error == EOPNOTSUPP || error == ENOSYS);
+}
+} // namespace
+
 TEST_F(VirtualMemoryTest, DiskAllocatorOwnsDirectoryAfterScopePop)
 {
+    if (diskBackupUnsupported())
+    {
+        GTEST_SKIP() << "Set TEST_TMPDIR to a filesystem supporting direct I/O and fallocate";
+    }
     constexpr size_t kLength = 65537;
     std::string const tag = "disk_allocator_scope";
     auto stream = std::make_shared<CudaStream>();
@@ -311,10 +336,13 @@ TEST_F(VirtualMemoryTest, DiskBackupPaddingShortReadAndCleanup)
     };
     expectDiskError(
         [&] { DiskOffloadConfigurator(address, kLength, "/dev/null", stream); }, "Cannot open direct-I/O backup");
-    for (auto const mode : {CudaVirtualMemoryAllocator::DISK, CudaVirtualMemoryAllocator::NONE})
+    expectDiskError([&] { pushVirtualMemoryAllocator("bad", CudaVirtualMemoryAllocator::DISK, nullptr, "/dev/null"); },
+        "sleep_config.disk_backup_dir");
+    ASSERT_NO_THROW(pushVirtualMemoryAllocator("scratch", CudaVirtualMemoryAllocator::NONE, nullptr, "/dev/null"));
+    popVirtualMemoryAllocator();
+    if (diskBackupUnsupported())
     {
-        expectDiskError(
-            [&] { pushVirtualMemoryAllocator("bad", mode, nullptr, "/dev/null"); }, "sleep_config.disk_backup_dir");
+        GTEST_SKIP() << "Set TEST_TMPDIR to a filesystem supporting direct I/O and fallocate";
     }
     int fd = -1;
     {

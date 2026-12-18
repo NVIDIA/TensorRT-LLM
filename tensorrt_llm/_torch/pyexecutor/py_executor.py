@@ -601,10 +601,8 @@ def _sleep_wakeup_profile(executor: "PyExecutor",
     queue = getattr(executor, "executor_request_queue", None)
     enrolled = getattr(queue, "standby", None) is not None
     config = getattr(getattr(executor, "llm_args", None), "sleep_config", None)
-    # A discard scope can contain preserved allocations backed by disk.
     disk = getattr(config, "disk_backup_dir", None) is not None and any(
-        config.restore_modes[tag] in (RestoreMode.DISK, RestoreMode.NONE,
-                                      RestoreMode.MEMSET) for tag in tags)
+        config.restore_modes[tag] == RestoreMode.DISK for tag in tags)
     return enrolled, disk
 
 

@@ -658,7 +658,7 @@ void pushVirtualMemoryAllocator(
 /**
  * Push an allocator scope with a DISK backing directory.
  * @param diskDirectory Absolute local directory for anonymous DISK files. Required
- *                      for DISK. When supplied, validated before the scope becomes active.
+ *                      and validated for DISK. Ignored for other modes.
  */
 void pushVirtualMemoryAllocator(std::string const& tag, CudaVirtualMemoryAllocator::RestoreMode mode,
     std::shared_ptr<CudaStream> backStream, std::string diskDirectory);

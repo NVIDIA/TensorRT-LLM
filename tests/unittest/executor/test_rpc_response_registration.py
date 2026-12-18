@@ -285,13 +285,21 @@ async def test_worker_death_fails_pending_rpc(
     sent = asyncio.Event()
 
     async def send(request: RPCRequest) -> None:
-        sent.set()
+        if request.method_name == "cancelled":
+            client._handle_regular_response(
+                RPCResponse(request.request_id, result=None, error=RPCCancelled("cancelled"))
+            )
+        else:
+            sent.set()
 
     client._client_socket.put_async.side_effect = send
     pending = asyncio.create_task(client.standby_control("status", {}).remote_async())
     await asyncio.wait_for(sent.wait(), timeout=1)
     error = RuntimeError("rank zero died")
     if ipc:
+        with pytest.raises(RPCCancelled):
+            await asyncio.wait_for(client._call_async("cancelled"), timeout=1)
+        assert client._server_stopped and not pending.done()
         proxy = object.__new__(GenerationExecutorProxy)
         proxy.workers_started = False
         proxy._multi_frontend_ipc_dir = None
@@ -341,7 +349,7 @@ async def test_worker_death_fails_pending_rpc(
     assert not client._pending_futures
     with pytest.raises(RPCCancelled):
         await client.standby_control("status", {}).remote_async()
-    client._client_socket.put_async.assert_awaited_once()
+    assert client._client_socket.put_async.await_count == (2 if ipc else 1)
 
 
 @pytest.mark.asyncio

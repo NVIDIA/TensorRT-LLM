@@ -184,6 +184,7 @@ class StandbyInstance:
         self.thread = threading.local()
         self.transport_probe: Callable[[float], bool] | None = None
         self.transport_ready = True
+        self._transport_epoch = 0
         self.backup: dict[str, int] = {}
 
     def snapshot(self) -> dict:
@@ -243,6 +244,7 @@ class StandbyInstance:
     def _finish_command(self) -> dict:
         command = self.active_command
         assert command is not None
+        self._transport_epoch += 1
         self.active_command = None
         self.drain = None
         result = self.snapshot()
@@ -273,18 +275,22 @@ class StandbyInstance:
         prepared = None if action == "status" else _prepare_command(action, payload)
         if deadline is None:
             deadline = received_at + (60.0 if prepared is None else prepared[1])
-        # Scheduler votes must run outside the admission lock. Never use the result
-        # of an earlier command to authorize activation.
+        # Scheduler votes run outside the admission lock. A newer probe or a
+        # completed command invalidates any outstanding vote.
         ready = None
+        probe_epoch = None
         if self.transport_probe is not None and action in ("status", "activate", "bind"):
             with self.queue.enqueue_lock:
+                self._transport_epoch += 1
+                probe_epoch = self._transport_epoch
                 probe = self.queue.active and self.queue.standby_phase in (
                     "SERVING",
                     "RUNTIME_READY",
                 )
             ready = probe and self.transport_probe(deadline)
         with self.queue.enqueue_lock:
-            if ready is not None:
+            stale = probe_epoch is not None and probe_epoch != self._transport_epoch
+            if ready is not None and not stale and self.active_command is None:
                 self.transport_ready = ready
             failed = self._record_executor_failure(worker)
             if prepared is None:
@@ -351,7 +357,7 @@ class StandbyInstance:
             if action == "activate":
                 if self.queue._parked_tags:
                     raise StandbyConflictError("Activation requires resident resources.")
-                if not self.transport_ready:
+                if stale or not self.transport_ready:
                     raise StandbyConflictError("Activation requires ready transport on every rank.")
             if (
                 action == "finish"

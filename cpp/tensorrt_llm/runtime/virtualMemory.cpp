@@ -843,7 +843,7 @@ void pushVirtualMemoryAllocator(std::string const& tag, CudaVirtualMemoryAllocat
     std::shared_ptr<CudaStream> backStream, std::string diskDirectory)
 {
     std::shared_ptr<AllocConf> config;
-    if (mode == CudaVirtualMemoryAllocator::DISK || !diskDirectory.empty())
+    if (mode == CudaVirtualMemoryAllocator::DISK)
     {
 #if defined(__linux__)
         try

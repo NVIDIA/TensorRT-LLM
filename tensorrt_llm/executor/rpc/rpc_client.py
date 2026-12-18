@@ -322,8 +322,10 @@ class RPCClient:
     def fail_pending_calls(self) -> None:
         """Reject new calls and wake callers when the engine dies."""
         with self._call_lock:
-            if self._closed or self._server_stopped:
+            if self._closed:
                 return
+            # A cancelled response can already have stopped new calls while
+            # other callers are still waiting for a reply from this worker.
             self._server_stopped = True
             sending = tuple(self._sending_tasks)
         error = RPCCancelled("RPC worker has died")
