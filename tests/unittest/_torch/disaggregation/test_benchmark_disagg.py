@@ -1183,6 +1183,8 @@ def _make_unscheduled_request_item(req_id=None):
     req_item = Mock()
     req_item.num_input_tokens = None
     req_item.request.py_scheduling_params = None
+    # No conversation: WorkAwareADPRouter charges the whole prompt.
+    req_item.request.py_conversation_params = None
     req_item.request.input_token_ids = [1, 2, 3]
     req_item.id = req_id if req_id is not None else id(req_item)
     # RequestQueueItem.child_req_ids is Optional[list]; a bare Mock attribute

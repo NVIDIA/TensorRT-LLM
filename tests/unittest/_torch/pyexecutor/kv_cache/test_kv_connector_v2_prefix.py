@@ -295,6 +295,7 @@ def make_manager(connector, num_extra_kv_tokens=0, is_draft=False):
     manager.impl = Mock()
     # The real property reads `impl.init_config.layers`; the Mock has no layers.
     manager._has_windowed_layer_groups = False
+    manager.enable_swa_scratch_reuse = False
     manager.index_mapper = Mock()
     manager._fill_fresh_kv_pages = Mock()
     manager._log_window_crossing = Mock()
@@ -1285,21 +1286,14 @@ class TestAdmissionQuery:
         assert connector.queries == []
         assert req.py_connector_admission_offer is None
 
-    @pytest.mark.parametrize(
-        "guard", ["reservations", "draft", "reported", "no_add_sequence", "capacity_only"]
-    )
+    @pytest.mark.parametrize("guard", ["reported", "no_add_sequence"])
     def test_every_guard_blocks_the_query(self, guard):
+        """The per-request guards; test_connector_admission_query_enabled_gates covers the gate."""
         connector, manager, req, _ = self._admitted()
-        if guard == "reservations":
-            connector.prefix_reservations_enabled = True
-        elif guard == "draft":
-            manager.is_draft = True
-        elif guard == "reported":
+        if guard == "reported":
             req.py_connector_allocation_reported = True
-        elif guard == "no_add_sequence":
-            connector.add_sequence = False
         else:
-            connector.capacity_only = True
+            connector.add_sequence = False
         assert not manager.query_connector_at_admission(req)
         assert connector.queries == []
 
@@ -1384,28 +1378,25 @@ class TestAdmissionGrow:
         assert manager.query_connector_at_admission(req) == (num_matched > 0)
         return connector, manager, req, kv_cache
 
-    def test_a_shifting_offer_is_covered_at_admission_and_served_in_full(self):
-        connector, manager, req, kv_cache = self._asked()
+    def test_without_pages_the_cover_fails_and_prepare_commits_the_capped_prefix(self):
+        """A failed cover leaves the allocation, and `prepare_resources` reuses the same-pass answer.
 
-        assert manager.cover_admission_offer(req)
-        # The shifted window [128, 192): capacity only, the history stays at the local match.
-        assert kv_cache.resize_calls == [(192, None)]
-        assert kv_cache.history_length == 0
-        assert req.py_ctx_pre_resize_cap == 64
-
-        manager._run_kv_connector_hooks(scheduled(req))
-
-        assert req.context_current_position == 128 and req.context_chunk_size == 64
-        assert kv_cache.capacity == 192
-        assert connector.commits == [(0, 128, True)]
-
-    def test_without_pages_the_cover_fails_and_leaves_the_allocation(self):
-        _, manager, req, kv_cache = self._asked(grow_ok=False)
+        It retries the grow first and then commits the capped prefix: every whole block of the
+        chunk but the last, which it computes.
+        """
+        connector, manager, req, kv_cache = self._asked(grow_ok=False)
 
         assert not manager.cover_admission_offer(req)
 
         assert kv_cache.capacity == 64 and kv_cache.history_length == 0
         assert req.py_ctx_pre_resize_cap is None
+
+        manager._run_kv_connector_hooks(scheduled(req))
+
+        assert (req.context_current_position, req.context_chunk_size) == (32, 32)
+        assert connector.commits == [(0, 32, True)]
+        assert connector.queries == [(0, 0)]
+        assert kv_cache.resize_calls == [(192, None), (192, 128), (64, 32)]
 
     @pytest.mark.parametrize("num_matched", [0, 32])
     def test_a_miss_or_an_offer_inside_the_chunk_needs_no_pages(self, num_matched):
@@ -1446,15 +1437,13 @@ class TestAdmissionGrow:
         assert manager.revert_allocate_context(req)
         assert kv_cache.capacity == 64
 
-    @pytest.mark.parametrize("grow_ok", [True, False])
-    def test_a_backed_off_offer_at_the_chunk_end_needs_no_pages(self, grow_ok):
+    def test_a_backed_off_offer_at_the_chunk_end_needs_no_pages(self):
         """The cover trims the offer as prepare_resources does.
 
         An offer of 64 ends at the chunk end, but the backoff trims it to the
-        block at 32, inside the chunk: nothing shifts, so nothing is grown or
-        deferred.
+        block at 32, inside the chunk: nothing shifts, so nothing grows.
         """
-        connector, manager, req, kv_cache = self._asked(num_matched=64, grow_ok=grow_ok, backoff=1)
+        connector, manager, req, kv_cache = self._asked(num_matched=64, backoff=1)
 
         assert manager.cover_admission_offer(req)
         assert kv_cache.resize_calls == []
@@ -1493,17 +1482,17 @@ class TestAdmissionGrow:
         assert (req.context_current_position, req.context_chunk_size) == (96, 64)
         assert connector.commits == [(0, 96, True)]
 
-    @pytest.mark.parametrize("grow_ok", [True, False])
     @pytest.mark.parametrize("layout", ["swa_scratch_reuse", "windowed_layer_group"])
-    def test_swa_layouts_leave_the_shift_to_prepare(self, grow_ok, layout):
+    def test_swa_layouts_leave_the_shift_to_prepare(self, layout):
         """Neither SWA layout grows at admission.
 
         Under SWA scratch reuse a grow past the cursor would be replayed exactly
         as a pre-grown chunk. A sliding-window layer group would need a page per
-        block of the offer before its history moves at prepare time.
+        block of the offer before its history moves at prepare time. A failed
+        grow at prepare time takes the capped fallback that
+        TestChunkedBeyondTheChunk covers.
         """
         connector, manager, req, kv_cache = self._asked(
-            grow_ok=grow_ok,
             scratch_reuse=layout == "swa_scratch_reuse",
             windowed=layout == "windowed_layer_group",
         )
@@ -1514,16 +1503,10 @@ class TestAdmissionGrow:
 
         manager._run_kv_connector_hooks(scheduled(req))
 
-        if grow_ok:
-            # As in TestChunkedBeyondTheChunk: the window shifts at prepare time.
-            assert (req.context_current_position, req.context_chunk_size) == (128, 64)
-            assert kv_cache.capacity == 192
-            assert connector.commits == [(0, 128, True)]
-        else:
-            # The grow fails at prepare time and the capped fallback applies.
-            assert (req.context_current_position, req.context_chunk_size) == (32, 32)
-            assert kv_cache.capacity == 64
-            assert connector.commits == [(0, 32, True)]
+        # As in TestChunkedBeyondTheChunk: the window shifts at prepare time.
+        assert (req.context_current_position, req.context_chunk_size) == (128, 64)
+        assert kv_cache.capacity == 192
+        assert connector.commits == [(0, 128, True)]
 
 
 def test_disagg_metadata_build_keeps_pending_context_reservation() -> None:

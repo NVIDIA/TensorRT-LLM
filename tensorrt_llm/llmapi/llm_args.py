@@ -2988,7 +2988,7 @@ class AttentionDpConfig(StrictBaseModel):
         "disaggregated generation workers. Has no effect with "
         "kv_cache_routing_conversation_affinity, or with "
         "enable_kv_cache_aware_routing when KV cache block reuse is enabled. "
-        "Cannot be combined with enable_work_aware_routing.",
+        "You cannot combine it with enable_work_aware_routing.",
         status="prototype")
     enable_cuda_graph_bucket_routing: bool = Field(
         default=False,
@@ -3138,21 +3138,22 @@ class AttentionDpConfig(StrictBaseModel):
         default=False,
         description=
         "Route attention-DP requests by estimated uncached prefill instead of "
-        "prompt length. A request's estimate is its prompt growth over the "
-        "longest of the last 8 prompt lengths recorded for its "
-        "conversation_params.conversation_id that is no longer than its "
-        "prompt (its whole prompt when there is none); a rank's load is the "
-        "prefill its requests still in the context phase, or parked for an "
-        "asynchronous connector load, have left (the estimate until a request "
-        "starts), and new requests go, largest first, to the least-loaded rank "
-        "with room below max_num_active_requests for each of their sequences "
-        "(an n>1 request adds its estimate per sequence). Intended for context "
-        "servers whose KV cache "
-        "connector restores prefixes from a pool shared by all attention-DP "
-        "ranks, where a conversation's earlier prompt is reusable on any rank. "
-        "Without such a connector (for mooncake-store: a role that loads, and "
-        "no host_tier_chain on a role that saves), load-based routing is used "
-        "and a warning is logged. Cannot be combined with "
+        "prompt length. A request's estimate is its prompt length minus the "
+        "longest of its conversation's last 8 prompt lengths that does not "
+        "exceed it. A request without conversation_params.conversation_id, or "
+        "without such a length, counts its whole prompt. A rank's load is the "
+        "prefill that its context requests have left, including requests that "
+        "wait for an asynchronous connector load. Before the connector answers "
+        "for a request's allocation, the request counts the smaller of its "
+        "estimate and its remaining context. Afterwards, it counts its "
+        "remaining context. New requests go, largest first, to the "
+        "least-loaded rank with room below max_num_active_requests for each of "
+        "their sequences. An n>1 request adds its estimate for each sequence. "
+        "Use it on context servers whose KV cache connector saves the prompts "
+        "they compute to a pool that every attention-DP rank loads from. For "
+        "mooncake-store, that is role 'both' without host_tier_chain, on a "
+        "disaggregated server. Without such a connector, the server logs a "
+        "warning and routes by load. You cannot combine it with "
         "enable_kv_cache_aware_routing, kv_cache_routing_conversation_affinity "
         "or enable_kv_balanced_admission.",
         status="prototype")
@@ -3956,30 +3957,26 @@ class KvCacheConnectorAdmissionConfig(StrictBaseModel):
     """Admission-time connector queries for the KVCacheManagerV2 scheduler.
 
     The scheduler asks a connector that declares
-    `KvCacheConnectorScheduler.supports_admission_query` for its prefix while
-    it admits a first context chunk, once the chunk is sized and its pages are
-    allocated, and books the pages a shifting offer needs at that point. Under
-    enable_swa_scratch_reuse, or when a layer group has a sliding window,
-    prepare_resources grows those pages instead and max_offer_deferrals has no
-    effect.
+    `KvCacheConnectorScheduler.supports_admission_query` for a first context
+    chunk's prefix during admission. It asks after it sizes the chunk and
+    allocates its pages, and then books the pages that a shifting offer needs.
+    Under enable_swa_scratch_reuse, or when a layer group has a sliding window,
+    prepare_resources grows those pages instead. When the KV cache cannot give
+    those pages, the scheduler still admits the chunk in that iteration. If
+    prepare_resources cannot grow them either, it serves only the whole blocks
+    that the chunk's pages hold.
     """
     max_uncharged_parks: NonNegativeInt = Field(
         default=0,
         status="prototype",
-        description="Per scheduling iteration, at most this many first context "
-        "chunks of at least two KV blocks, whose prefix the connector will load "
-        "asynchronously, are admitted without charging their tokens to "
-        "max_num_tokens. They still take a batch slot and keep their pages. "
-        "0 charges every chunk.")
-    max_offer_deferrals: NonNegativeInt = Field(
-        default=16,
-        status="prototype",
-        description="How many scheduling iterations a first context chunk may "
-        "give its pages back while the KV cache cannot cover the window a "
-        "connector offer moves the chunk to. Past this bound, or right after "
-        "the request preempted another one for pages, it is admitted and the "
-        "offer is capped to the whole blocks its chunk's pages hold. 0 never "
-        "defers.")
+        description="The maximum number of first context chunks per scheduling "
+        "iteration that the scheduler admits without a charge to "
+        "max_num_tokens. Each such chunk has at least two KV blocks, and the "
+        "connector loads its prefix asynchronously. These chunks still take a "
+        "batch slot and keep their pages. The cap limits the batch slots, KV "
+        "pages and store reads that they use in each iteration. It has an "
+        "effect only with a connector that loads asynchronously, for example "
+        "mooncake-store with async_load: true. 0 charges every chunk.")
 
 
 class KvCacheConnectorConfig(StrictBaseModel):
@@ -4049,16 +4046,18 @@ class KvCacheConnectorConfig(StrictBaseModel):
         status="prototype",
         description="Ask the connector for a first context chunk's prefix while "
         "the scheduler admits it, instead of after the batch is final. None "
-        "keeps final-batch queries; {} enables admission queries and page "
-        "booking only (no booking under enable_swa_scratch_reuse or with a "
-        "sliding-window layer group); max_uncharged_parks > 0 also admits "
+        "keeps final-batch queries. {} enables admission queries and page "
+        "booking, with no booking under enable_swa_scratch_reuse or with a "
+        "sliding-window layer group. max_uncharged_parks > 0 also admits "
         "chunks that park for an asynchronous load without a token charge. "
-        "Requires KVCacheManagerV2, context chunking "
-        "(enable_chunked_prefill=True, without which it has no effect) and "
-        "disable_overlap_scheduler=True. Ignored, with a warning, under "
-        "attention DP, for a capacity-only role, for prefix-reservation "
-        "connectors, and for connectors that do not declare "
-        "supports_admission_query.")
+        "Requires KVCacheManagerV2 and disable_overlap_scheduler=True, which "
+        "the server checks at startup. It also needs context chunking: "
+        "enable_chunked_prefill=True, or the chunking that "
+        "kv_cache_config.block_reuse_config.enable_branch_snapshot forces on a "
+        "model with SWA layers. Without chunking it has no effect. The "
+        "executor ignores it and logs a warning under attention DP, for a "
+        "capacity-only role, for prefix-reservation connectors, and for "
+        "connectors without supports_admission_query.")
 
     @model_validator(mode="after")
     def _resolve_preset(self) -> "KvCacheConnectorConfig":

@@ -8401,29 +8401,21 @@ class TestKvCacheConnectorAdmissionQuery:
 
     def test_empty_mapping_enables_page_booking_only(self) -> None:
         admission = self._config(admission_query={}).admission_query
-        assert admission.max_uncharged_parks == 0
-        assert admission.max_offer_deferrals == 16
+        # {} admits no chunk uncharged and has no other setting.
+        assert admission.model_dump() == {"max_uncharged_parks": 0}
 
     def test_round_trip(self) -> None:
         from tensorrt_llm.llmapi.llm_args import KvCacheConnectorConfig
-        config = self._config(admission_query={
-            "max_uncharged_parks": 4,
-            "max_offer_deferrals": 0
-        })
+        config = self._config(admission_query={"max_uncharged_parks": 4})
         dumped = config.model_dump()
-        assert dumped["admission_query"] == {
-            "max_uncharged_parks": 4,
-            "max_offer_deferrals": 0
-        }
+        assert dumped["admission_query"] == {"max_uncharged_parks": 4}
         restored = KvCacheConnectorConfig.model_validate_json(
             config.model_dump_json())
         assert restored.admission_query == config.admission_query
 
-    @pytest.mark.parametrize("field",
-                             ["max_uncharged_parks", "max_offer_deferrals"])
-    def test_negative_values_are_rejected(self, field: str) -> None:
-        with pytest.raises(ValidationError, match=field):
-            self._config(admission_query={field: -1})
+    def test_negative_parks_are_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="max_uncharged_parks"):
+            self._config(admission_query={"max_uncharged_parks": -1})
 
     def test_unknown_key_is_rejected(self) -> None:
         with pytest.raises(ValidationError, match="max_parks"):

@@ -53,6 +53,7 @@ from tensorrt_llm.llmapi.llm_args import (
     ContextChunkCapConfig,
     ContextChunkingPolicy,
     ContextSchedulingPolicy,
+    KvCacheConnectorAdmissionConfig,
 )
 from tensorrt_llm.runtime.kv_cache_manager_v2 import RemoteMemError
 
@@ -316,9 +317,6 @@ def make_ctx_request(
     req.py_encoder_output_ready_event = None
     req.py_skip_cross_kv_projection = False
     req.py_ctx_sched_since_iter = None
-    # Real values: the admission-time connector path compares and clears them.
-    req.py_connector_offer_deferrals = 0
-    req.py_preempted_for_pages = False
     return req
 
 
@@ -676,9 +674,6 @@ def make_scheduler(
     context_starvation_iterations: int | None = None,
     recover_lost_kv_per_rank: bool = True,
     scheduler_policy: CapacitySchedulerPolicy = CapacitySchedulerPolicy.MAX_UTILIZATION,
-    connector_admission_query: bool = False,
-    max_uncharged_connector_parks: int = 0,
-    max_connector_offer_deferrals: int = 16,
     **scheduler_kwargs,
 ) -> object:
     """Create KVCacheV2Scheduler, patching isinstance check for mock mgr."""
@@ -710,9 +705,6 @@ def make_scheduler(
             context_scheduling_policy=context_scheduling_policy,
             context_starvation_iterations=context_starvation_iterations,
             recover_lost_kv_per_rank=recover_lost_kv_per_rank,
-            connector_admission_query=connector_admission_query,
-            max_uncharged_connector_parks=max_uncharged_connector_parks,
-            max_connector_offer_deferrals=max_connector_offer_deferrals,
             **kwargs,
         )
 
@@ -1408,7 +1400,7 @@ class TestInflightPrefixWait:
             mgr,
             max_num_tokens=100000,
             ctx_chunk_config=(None, 64),
-            connector_admission_query=True,
+            connector_admission=KvCacheConnectorAdmissionConfig(),
         )
         owner = self._owner_in_flight(sched)
         waiter = self.make_request(1)
@@ -7988,9 +7980,10 @@ class TestLongContextDemotionProbe:
 class TestConnectorAdmission:
     """kv_connector_config.admission_query: the connector is asked while a first chunk is admitted.
 
-    A chunk the connector will park for an asynchronous load is admitted with no
-    token charge (up to max_uncharged_connector_parks per pass), and a chunk
-    whose offer needs pages the KV cache cannot give waits for a later pass.
+    The scheduler admits a chunk that the connector parks for an asynchronous
+    load with no token charge, up to max_uncharged_parks per pass. It also
+    admits, in that same pass, a chunk whose offer needs pages that the KV cache
+    cannot give.
     """
 
     @staticmethod
@@ -8009,23 +8002,15 @@ class TestConnectorAdmission:
         return mgr
 
     @staticmethod
-    def _scheduler(mgr, parks=2, deferrals=16, max_batch_size=100, admission=True):
+    def _scheduler(mgr, parks=2, max_batch_size=100, admission=True):
         return make_scheduler(
             mgr,
             max_batch_size=max_batch_size,
             max_num_tokens=8192,
             ctx_chunk_config=(None, 64),
-            connector_admission_query=admission,
-            max_uncharged_connector_parks=parks,
-            max_connector_offer_deferrals=deferrals,
-        )
-
-    @staticmethod
-    def _parked_head_and_two_more():
-        return (
-            make_ctx_request(0, context_remaining_length=20000),
-            make_ctx_request(1, context_remaining_length=6000),
-            make_ctx_request(2, context_remaining_length=1000),
+            connector_admission=(
+                KvCacheConnectorAdmissionConfig(max_uncharged_parks=parks) if admission else None
+            ),
         )
 
     def test_off_by_default(self):
@@ -8036,27 +8021,9 @@ class TestConnectorAdmission:
         assert ids(out.context_requests) == [0]
         assert head.context_chunk_size == 8192
         mgr.query_connector_at_admission.assert_not_called()
+        mgr.cover_admission_offer.assert_not_called()
         mgr.begin_connector_admission_pass.assert_not_called()
         assert sched.uncharged_park_ids == frozenset()
-
-    def test_parked_head_is_uncharged_and_the_budget_goes_to_the_rest(self):
-        sched = self._scheduler(self._parking_manager({0}))
-        head, long_second, short = self._parked_head_and_two_more()
-        out = sched.schedule_request([head, long_second, short], set())
-        assert sorted(ids(out.context_requests)) == [0, 1, 2]
-        # The parked head keeps its sized chunk and pages; only the charge is waived.
-        assert head.context_chunk_size == 8192
-        assert sched.uncharged_park_ids == frozenset({0})
-        assert long_second.context_chunk_size == 6000
-        assert short.context_chunk_size == 1000
-
-    def test_without_the_knob_the_park_burns_its_chunk(self):
-        sched = self._scheduler(self._parking_manager({0}), admission=False)
-        head, long_second, short = self._parked_head_and_two_more()
-        out = sched.schedule_request([head, long_second, short], set())
-        assert ids(out.context_requests) == [0]
-        assert long_second.context_chunk_size == 0
-        assert short.context_chunk_size == 0
 
     def test_a_follower_gets_the_whole_budget(self):
         sched = self._scheduler(self._parking_manager({0}), parks=1)
@@ -8064,6 +8031,7 @@ class TestConnectorAdmission:
         follower = make_ctx_request(1, context_remaining_length=20000)
         out = sched.schedule_request([head, follower], set())
         assert sorted(ids(out.context_requests)) == [0, 1]
+        # The parked head keeps its sized chunk and pages; the scheduler waives only the charge.
         assert head.context_chunk_size == 8192
         assert follower.context_chunk_size == 8192
         assert sched.uncharged_park_ids == frozenset({0})
@@ -8113,7 +8081,9 @@ class TestConnectorAdmission:
 
     def test_unchunked_scheduling_never_asks(self):
         mgr = self._parking_manager({0})
-        sched = make_scheduler(mgr, max_num_tokens=8192, connector_admission_query=True)
+        sched = make_scheduler(
+            mgr, max_num_tokens=8192, connector_admission=KvCacheConnectorAdmissionConfig()
+        )
         sched.schedule_request([make_ctx_request(0, context_remaining_length=4000)], set())
         mgr.query_connector_at_admission.assert_not_called()
         mgr.begin_connector_admission_pass.assert_not_called()
@@ -8140,83 +8110,32 @@ class TestConnectorAdmission:
         assert sched.uncharged_park_ids == frozenset()
         assert mgr.begin_connector_admission_pass.call_count == 2
 
-    def test_an_offer_without_pages_gives_its_chunk_back(self):
-        """Waiting a pass beats loading only the blocks the chunk's pages hold and recomputing the rest."""
-        mgr = self._parking_manager({0})
+    @pytest.mark.parametrize("parks", [False, True])
+    def test_an_offer_without_pages_is_admitted_in_the_same_pass(self, parks):
+        """A failed cover keeps the chunk and its pages; `prepare_resources` then caps the offer.
+
+        The pass releases and preempts nothing, so no younger chunk takes the
+        head's pages. A head that parks still takes no token charge.
+        """
+        mgr = self._parking_manager({0} if parks else set())
         mgr.cover_admission_offer.side_effect = lambda req: req.py_request_id != 0
         sched = self._scheduler(mgr)
-        head = make_ctx_request(0, context_remaining_length=20000)
-        other = make_ctx_request(1, context_remaining_length=6000)
+        head = make_ctx_request(0, context_remaining_length=3000)
+        follower = make_ctx_request(1, context_remaining_length=6000)
         with patch.object(
             sched, "release_context_admission", wraps=sched.release_context_admission
         ) as release:
-            out = sched.schedule_request([head, other], set())
-        assert ids(out.context_requests) == [1]
-        assert other.context_chunk_size == 6000
-        assert head.py_connector_offer_deferrals == 1
-        assert head.py_connector_admission_offer is None
-        # The first-chunk release frees the pools and rewinds; nothing is shrunk first.
-        release.assert_called_once_with(head)
-        mgr.revert_allocate_context.assert_not_called()
-        assert sched.uncharged_park_ids == frozenset()
-
-    def test_a_charged_pool_hit_past_the_cap_also_waits_for_pages(self):
-        mgr = self._parking_manager({0, 1})
-        mgr.cover_admission_offer.side_effect = lambda req: req.py_request_id != 1
-        sched = self._scheduler(mgr, parks=1)
-        reqs = [make_ctx_request(i, context_remaining_length=3000) for i in range(3)]
-        out = sched.schedule_request(reqs, set())
-        assert sorted(ids(out.context_requests)) == [0, 2]
-        assert sched.uncharged_park_ids == frozenset({0})
-        assert reqs[1].py_connector_offer_deferrals == 1
-
-    def test_the_wait_is_bounded(self):
-        mgr = self._parking_manager({0})
-        mgr.cover_admission_offer.return_value = False
-        sched = self._scheduler(mgr, deferrals=2)
-        head = make_ctx_request(0, context_remaining_length=20000)
-        with patch.object(
-            sched, "release_context_admission", wraps=sched.release_context_admission
-        ) as release:
-            scheduled = [
-                ids(sched.schedule_request([head], set()).context_requests) for _ in range(4)
-            ]
-        # Two passes waiting, then admitted (uncharged, since it parks) to take the capped prefix.
-        assert scheduled == [[], [], [0], [0]]
-        assert sched.uncharged_park_ids == frozenset({0})
-        assert release.call_count == 2
-
-    def test_a_wait_for_offer_pages_is_not_a_stall(self):
-        mgr = self._parking_manager({0})
-        mgr.cover_admission_offer.return_value = False
-        sched = self._scheduler(mgr)
-        head = make_ctx_request(0, context_remaining_length=20000)
-        for _ in range(5):
-            assert ids(sched.schedule_request([head], set()).context_requests) == []
-        assert sched._stalled_schedules == 0
-        assert head.py_connector_offer_deferrals == 5
-
-    def test_a_request_that_preempted_for_pages_keeps_them(self):
-        """Waiting would hand the pages a re-prefill paid for to the requests behind it."""
-        mgr = self._parking_manager({0})
-        mgr.cover_admission_offer.return_value = False
-        sched = self._scheduler(mgr)
-        head = make_ctx_request(0, context_remaining_length=20000)
-        head.py_preempted_for_pages = True
-        assert ids(sched.schedule_request([head], set()).context_requests) == [0]
-        assert head.py_connector_offer_deferrals == 0
-        assert head.py_preempted_for_pages is False
-        # The flag is spent: the next admission waits for pages again.
-        assert ids(sched.schedule_request([head], set()).context_requests) == []
-        assert head.py_connector_offer_deferrals == 1
-
-    def test_no_wait_without_the_knob(self):
-        mgr = self._parking_manager({0})
-        mgr.cover_admission_offer.return_value = False
-        sched = self._scheduler(mgr, admission=False)
-        out = sched.schedule_request([make_ctx_request(0, context_remaining_length=20000)], set())
-        assert ids(out.context_requests) == [0]
-        mgr.cover_admission_offer.assert_not_called()
+            out = sched.schedule_request([head, follower], set())
+        assert sorted(ids(out.context_requests)) == [0, 1]
+        assert head.context_chunk_size == 3000
+        # A charged head leaves the follower 5192 tokens, 5184 in 64-token units.
+        assert follower.context_chunk_size == (6000 if parks else 5184)
+        assert sched.uncharged_park_ids == (frozenset({0}) if parks else frozenset())
+        assert mgr.cover_admission_offer.call_args_list == [call(head), call(follower)]
+        release.assert_not_called()
+        mgr.free_resources.assert_not_called()
+        mgr.preempt_request.assert_not_called()
+        assert out.recompute_paused_requests == []
 
     def test_zero_parks_still_books_pages(self):
         """`admission_query: {}`: the connector is asked and the offer's pages are booked,
@@ -8231,103 +8150,11 @@ class TestConnectorAdmission:
         mgr.cover_admission_offer.assert_called_once_with(head)
         assert sched.uncharged_park_ids == frozenset()
 
-    @pytest.mark.parametrize("admission", [False, True])
-    def test_preemption_marks_the_requester_only_with_admission_queries(self, admission):
-        mgr = make_kv_cache_manager(
-            resize_context_fn=_out_of_pages_for(0),
-            has_cache_tier_below_gpu=False,
-        )
-        mgr.connector_admission_query_enabled.return_value = True
-        mgr.query_connector_at_admission.return_value = False
-        mgr.cover_admission_offer.return_value = True
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=1000,
-            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
-            connector_admission_query=admission,
-        )
-        requester = make_ctx_request(0, 500)
-        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
-
-        out = sched.schedule_request([requester, victim], set())
-
-        mgr.preempt_request.assert_called_once_with(victim)
-        assert ids(out.recompute_paused_requests) == [99]
-        assert requester.py_preempted_for_pages is admission
-
-    @pytest.mark.parametrize("admission", [False, True])
-    def test_a_victim_parked_behind_its_saves_still_marks_the_requester(self, admission):
-        """The victim releases its pages on a later pass, once its connector saves retire."""
-        mgr = make_kv_cache_manager(
-            resize_context_fn=_out_of_pages_for(0),
-            has_cache_tier_below_gpu=False,
-        )
-        defer_preemption(mgr, 99)
-        mgr.connector_admission_query_enabled.return_value = True
-        mgr.query_connector_at_admission.return_value = False
-        mgr.cover_admission_offer.return_value = True
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=1000,
-            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
-            connector_admission_query=admission,
-        )
-        requester = make_ctx_request(0, 500)
-        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
-
-        out = sched.schedule_request([requester, victim], set())
-
-        mgr.preempt_request.assert_called_once_with(victim)
-        # Parked rather than paused: nothing is released in this pass.
-        assert out.recompute_paused_requests == []
-        assert requester.py_preempted_for_pages is admission
-
-    def test_a_started_requester_is_not_marked(self):
-        """Only a first chunk is asked at admission; a started request would keep a stale marker."""
-        mgr = make_kv_cache_manager(
-            resize_context_fn=_out_of_pages_for(0),
-            has_cache_tier_below_gpu=False,
-        )
-        mgr.connector_admission_query_enabled.return_value = True
-        mgr.query_connector_at_admission.return_value = False
-        mgr.cover_admission_offer.return_value = True
-        sched = make_scheduler(
-            mgr,
-            max_num_tokens=1000,
-            ctx_chunk_config=(ContextChunkingPolicy.FIRST_COME_FIRST_SERVED, 64),
-            connector_admission_query=True,
-        )
-        requester = make_ctx_request(0, 500, is_first_context_chunk=False)
-        victim = make_ctx_request(99, 100, is_first_context_chunk=False)
-
-        out = sched.schedule_request([requester, victim], set())
-
-        mgr.preempt_request.assert_called_once_with(victim)
-        assert ids(out.recompute_paused_requests) == [99]
-        assert requester.py_preempted_for_pages is False
-
-    def test_an_offer_deferral_does_not_skip_the_remote_tail_retry(self):
-        """A deferral schedules nothing, so a pass that only defers a source replay
-        retries admission without the replay and lets the held-back decode run."""
-        mgr = self._parking_manager(set())
-        mgr.cover_admission_offer.return_value = False
-        sched = self._scheduler(mgr)
-        decoding = make_gen_request(0)
-        replay = make_ctx_request(1, context_remaining_length=4000)
-        replay.py_csa2_remote_tail_mode = "source"
-
-        out = sched.schedule_request([decoding, replay], set())
-
-        assert ids(out.generation_requests) == [0]
-        assert out.context_requests == []
-        assert replay.py_connector_offer_deferrals == 1
-
-    @pytest.mark.parametrize("answer", [False, "mock"])
-    def test_inert_when_the_manager_reports_no_capability(self, answer):
+    def test_inert_when_the_manager_reports_no_capability(self):
         """Attention DP, a capacity-only role, prefix reservations or a connector without
-        the capability all read as no capability; a mocked truthy answer does too."""
+        the capability all read as no capability."""
         mgr = self._parking_manager({0})
-        mgr.connector_admission_query_enabled.return_value = Mock() if answer == "mock" else False
+        mgr.connector_admission_query_enabled.return_value = False
         sched = self._scheduler(mgr)
         head = make_ctx_request(0, context_remaining_length=20000)
         out = sched.schedule_request([head, make_ctx_request(1, 1000)], set())
@@ -8350,8 +8177,7 @@ class TestConnectorAdmission:
             mgr,
             max_num_tokens=1024,
             ctx_chunk_config=(None, 64),
-            connector_admission_query=True,
-            max_uncharged_connector_parks=1,
+            connector_admission=KvCacheConnectorAdmissionConfig(max_uncharged_parks=1),
         )
         req = make_ctx_request(0, context_remaining_length=10_000)
         req.context_current_position = 1_024

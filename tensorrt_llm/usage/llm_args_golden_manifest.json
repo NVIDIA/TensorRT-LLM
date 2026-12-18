@@ -1106,11 +1106,6 @@
     {
       "capture_policy": "int",
       "kind": "value",
-      "path": "kv_connector_config.admission_query.max_offer_deferrals"
-    },
-    {
-      "capture_policy": "int",
-      "kind": "value",
       "path": "kv_connector_config.admission_query.max_uncharged_parks"
     },
     {

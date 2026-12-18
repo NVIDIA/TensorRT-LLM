@@ -113,11 +113,9 @@ def test_v2_connector_registers_layer_groups(
         windows[0] if len(windows) == 1 else None
     )
     connector.wait_for_initialization.assert_called_once()
-    # No kv_connector_config on an executor built without __init__: no admission queries.
-    assert executor._admission_query_scheduler is None
 
 
-def test_admission_query_is_resolved_during_connector_init(
+def test_admission_query_is_checked_during_connector_init(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
@@ -136,10 +134,11 @@ def test_admission_query_is_resolved_during_connector_init(
     executor.enable_attention_dp = False
     executor.llm_args = SimpleNamespace(kv_cache_config=None, scheduler_config=None)
     executor._kv_connector_config = SimpleNamespace(
-        admission_query=SimpleNamespace(max_uncharged_parks=0, max_offer_deferrals=16)
+        admission_query=SimpleNamespace(max_uncharged_parks=0)
     )
     executor.disable_overlap_scheduler = True
     scheduler = object.__new__(KVCacheV2Scheduler)
+    scheduler.chunking_enabled = True
     executor.scheduler = scheduler
     executor.kv_cache_manager = _v2_cache(AttentionLayerConfig)
     executor.model_engine = Mock()
@@ -149,10 +148,12 @@ def test_admission_query_is_resolved_during_connector_init(
         "tensorrt_llm._torch.pyexecutor.py_executor.build_kv_cache_layout_v2",
         lambda manager: layout,
     )
+    info = Mock()
+    monkeypatch.setattr(py_executor_module.logger, "info", info)
 
     executor._maybe_init_kv_connector_manager()
 
-    assert executor._admission_query_scheduler is scheduler
+    assert any("admission_query is on" in call.args[0] for call in info.call_args_list)
     connector.wait_for_initialization.assert_called_once()
 
 
