@@ -1064,7 +1064,9 @@ so the executor never blocks on it. A page that is gone by load time restarts on
 without the offered prefix, on a single-rank server or an attention-DP owner, and fails the
 server under tensor parallelism, as for synchronous loads; any other failed read fails the
 server (see [Restrictions](#restrictions)). An exception raised by Mooncake on a
-load thread always fails the server, at the next executor call. Under attention DP a parked load
+load thread always fails the server: at the next executor call on a single rank or under attention
+DP, and under tensor parallelism at the next completion poll, which every rank enters, so all ranks
+stop together. Under attention DP a parked load
 counts toward `kv_connector_config.transfer_timeout_sec` (see
 [Attention data parallelism](#attention-data-parallelism)). Asynchronous loads are tested only
 with `disable_overlap_scheduler: true`. Running them under the overlap scheduler, the default, is
