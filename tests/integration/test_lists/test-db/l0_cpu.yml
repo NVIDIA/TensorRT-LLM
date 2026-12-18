@@ -201,6 +201,7 @@ l0_cpu:
   - unittest/dynamo
   - unittest/evaluate/test_image_generation_eval_cli.py
   - unittest/evaluate/test_json_mode_eval.py
+  - unittest/evaluate/test_mmlu_num_samples.py
   - unittest/executor/test_base_worker.py ISOLATION
   # test_musespark_open_tokenizer.py reads the Muse Spark Open tokenizer files from LLM_MODELS_ROOT.
   - unittest/llmapi --ignore=unittest/llmapi/apps --ignore=unittest/llmapi/test_additional_model_outputs.py --ignore=unittest/llmapi/test_config_database.py --ignore=unittest/llmapi/test_features_contract.py --ignore=unittest/llmapi/test_mpi_lifecycle.py --ignore=unittest/llmapi/test_mpi_session.py --ignore=unittest/llmapi/test_tokenizer_multinode.py --ignore=unittest/llmapi/test_trtllm_serve_config_schemas.py
