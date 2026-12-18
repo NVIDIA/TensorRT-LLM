@@ -167,6 +167,8 @@ EXP2_POLY_PAIRS_SCORE_ONLY = (1, 2, 5, 10, 12)
 SEED_WIDTH = 16
 SF_VEC = 16
 TAIL_LIMITS = TailLimits(cluster_ctas=2, min_keys=8, max_splits=8, helpers=True)
+# Query heads of a KV head whose leftover rows fill one packed query tile.
+PACKED_QUERY_HEADS = (2 * TILE) // PACKED_QUERY_ROWS_PER_HEAD
 PACKED_K_BYTES = 16384
 PACKED_V_OFFSET = PACKED_K_BYTES + 2048
 PACKED_KV_SLOT = PACKED_V_OFFSET + 136 * TILE
@@ -922,6 +924,12 @@ class BlackwellPlpAttentionForward:
         self.full_range_probability = False
         self.priority_tiles = 4 if 15 * TILE < problem_size[2] <= 128 * TILE else 1
         self.pack_query_tail = pack_query_tail
+        batch, _, _, heads_q, heads_k = problem_size
+        if pack_query_tail and (batch != 1 or heads_q != PACKED_QUERY_HEADS * heads_k):
+            raise ValueError(
+                f"A packed query tail needs one batch and {PACKED_QUERY_HEADS} query heads per "
+                f"KV head, got a batch of {batch} and {heads_q} query heads for {heads_k} KV heads."
+            )
         remainder = problem_size[1] % (2 * TILE)
         self.full_query_tiles = remainder == 0 or (
             pack_query_tail and remainder == PACKED_QUERY_ROWS_PER_HEAD
@@ -1280,7 +1288,7 @@ class BlackwellPlpAttentionForward:
         packed_tail = None
         if cutlass.const_expr(self.pack_query_tail):
             scheduled_queries = (s_q // (2 * TILE)) * (2 * TILE)
-            packed_tail = (8, 8)
+            packed_tail = (h_k, PACKED_QUERY_HEADS)
         self.tile_sched_params, grid = tile_scheduler.compute_grid(
             cute.shape((scheduled_queries, d, heads)),
             self.cta_tiler,
@@ -5616,4 +5624,4 @@ def launch_pack_query_tail(
     tile of `packed_q4` (codes, (256, h_k, 128) bytes) and `packed_qsf` (their scales)."""
     _pack_query_tail_kernel(
         (q4, q_sf, packed_q4, packed_qsf, queries, heads_q), Int32(heads_k)
-    ).launch(grid=[8, heads_k, 1], block=[PACK_THREADS, 1, 1], stream=stream)
+    ).launch(grid=[PACKED_QUERY_HEADS, heads_k, 1], block=[PACK_THREADS, 1, 1], stream=stream)
