@@ -128,14 +128,20 @@ class _SeedManager:
         seed: Optional[int],
         initial_offset: int,
     ) -> None:
+        is_seeded = seed is not None
         if self._max_num_sequences is not None:
-            if self._slot_owner[seq_slot] != request_id:
+            owner_matches = self._slot_owner[seq_slot] == request_id
+            seeded_matches = self._slot_seeded[seq_slot] == is_seeded
+            seed_matches = (not is_seeded) or int(self._seeds[seq_slot]) == seed
+            if not (owner_matches and seeded_matches and seed_matches):
                 self._slot_owner[seq_slot] = request_id
                 self._seeds[seq_slot] = self._global_seed if seed is None else seed
                 self._offsets[seq_slot] = 0 if seed is None else initial_offset
-                self._slot_seeded[seq_slot] = seed is not None
+                self._slot_seeded[seq_slot] = is_seeded
             return
-        if self._dyn_slot_owner.get(seq_slot) != request_id:
+        owner_matches = self._dyn_slot_owner.get(seq_slot) == request_id
+        current_seed = self._dyn_seeds.get(seq_slot)
+        if not (owner_matches and current_seed == seed):
             self._dyn_slot_owner[seq_slot] = request_id
             if seed is None:
                 self._dyn_seeds.pop(seq_slot, None)

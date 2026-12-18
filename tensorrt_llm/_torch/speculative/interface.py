@@ -1304,27 +1304,6 @@ class SpecMetadata:
         """Window slot of the acceptance kernel."""
         return self._rng_target_slots + self.max_draft_len
 
-    def _take_rng_window_offsets(self, requests: list["LlmRequest"],
-                                 seeded: list[bool]) -> list[int]:
-        """
-        Hand each request the base of a fresh Philox offset window.
-
-        A window holds one ``_RNG_SLOT_SPAN``-wide slot per row the request
-        samples in a step: its target rows first, then its draft steps, then
-        the acceptance kernel. Distinct slots are what keep those rows' draws
-        apart.
-        """
-        window = (self.rng_accept_slot + 1) * _RNG_SLOT_SPAN
-        user_seeds = [
-            (0 if (s := getattr(request, "seed", None)) is None else s)
-            if is_seeded else None
-            for request, is_seeded in zip(requests, seeded, strict=True)
-        ]
-        _, offsets = self._rng_state.take_request_windows(requests,
-                                                          window_size=window,
-                                                          user_seeds=user_seeds)
-        return offsets
-
     def _populate_request_rng_state(
         self,
         requests: list["LlmRequest"],
@@ -4563,7 +4542,7 @@ class SpecWorkerBase(nn.Module, ABC):
         block sampler flattens it into.
 
         ``slot`` picks the slot of this step's offset window the rows draw from
-        (see ``SpecMetadata._take_rng_window_offsets``); the ``repeat`` rows of
+        (see ``SpecMetadata._populate_request_rng_state``); the ``repeat`` rows of
         one request take consecutive slots from there.
         """
         seeds = spec_metadata.request_seeds[start:end]
