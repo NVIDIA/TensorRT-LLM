@@ -2287,7 +2287,8 @@ class DFlashWorker(SpecWorkerBase):
         runs. Not called where a fused all-reduce + norm (enable_fused_ar_norm) takes the norm."""
         if not hasattr(draft_model, "_dflash_norm_mxfp8"):
             return False
-        draft_model._dflash_norm_mxfp8 = op
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(draft_model, "_dflash_norm_mxfp8", op)
         return op is not None
 
     def enable_fused_ar_norm_op(self, draft_model, op) -> bool:
@@ -2411,7 +2412,8 @@ class DFlashWorker(SpecWorkerBase):
         (nothing computed or written), and the stock MLP runs."""
         if not hasattr(draft_model, "_dflash_mlp"):
             return False
-        draft_model._dflash_mlp = mlp
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(draft_model, "_dflash_mlp", mlp)
         return mlp is not None
 
     def enable_fused_forward_indices(self, draft_model, indices) -> bool:
@@ -2435,7 +2437,8 @@ class DFlashWorker(SpecWorkerBase):
         called only while the current stream is capturing."""
         if not hasattr(draft_model, "_dflash_residual_clone"):
             return False
-        draft_model._dflash_residual_clone = clone
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(draft_model, "_dflash_residual_clone", clone)
         return clone is not None
 
     def enable_fused_qk_norm_rope(self, draft_model, fused) -> bool:
@@ -2476,7 +2479,8 @@ class DFlashWorker(SpecWorkerBase):
         leaves it; or None (nothing computed or written), and the stock lines run."""
         if not hasattr(draft_model, "_dflash_fused_qkv_norm_rope_append"):
             return False
-        draft_model._dflash_fused_qkv_norm_rope_append = fused
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(draft_model, "_dflash_fused_qkv_norm_rope_append", fused)
         return fused is not None
 
     def enable_attention_pdl(self, draft_model, enabled: bool) -> bool:
@@ -2499,7 +2503,8 @@ class DFlashWorker(SpecWorkerBase):
         `project(draft_model, rows)` must return exactly `draft_model.project_target_hidden(rows)` (it may have
         computed them earlier in the step, for example on a side stream, and join that work here), or None, and the
         stock projection runs."""
-        self._target_rows_projection = project
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(self, "_target_rows_projection", project)
         return project is not None
 
     def enable_fused_drafter_inputs(self, inputs) -> bool:
@@ -2534,7 +2539,8 @@ class DFlashWorker(SpecWorkerBase):
         store use, and is taken only when that store takes the step: the store derives its columns from the
         positions and never reads the context lengths the early advance moves (a store that declines after an early
         start raises)."""
-        self._fused_prep_fold = fold
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(self, "_fused_prep_fold", fold)
         return fold is not None
 
     def enable_fused_kv_rewind(self, rewind) -> bool:
@@ -2557,7 +2563,8 @@ class DFlashWorker(SpecWorkerBase):
         not take, decided by shapes and layouts only so that every rank and every graph replay agree."""
         if not hasattr(draft_model, "_dflash_block_attention"):
             return False
-        draft_model._dflash_block_attention = attention
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(draft_model, "_dflash_block_attention", attention)
         return attention is not None
 
     def enable_decode_merge(self, draft_model, decode_merge) -> bool:
@@ -2579,7 +2586,8 @@ class DFlashWorker(SpecWorkerBase):
         (and by the saturation of values past the pool dtype's range)."""
         if not hasattr(draft_model, "_dflash_decode_merge"):
             return False
-        draft_model._dflash_decode_merge = decode_merge
+        # Not registered as a submodule (see SpecWorkerBase.enable_spec_tail).
+        object.__setattr__(draft_model, "_dflash_decode_merge", decode_merge)
         return decode_merge is not None
 
     def enable_fused_block_refresh(self, refresh) -> bool:

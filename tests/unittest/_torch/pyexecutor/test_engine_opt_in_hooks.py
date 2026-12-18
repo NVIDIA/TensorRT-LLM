@@ -27,6 +27,7 @@ from tensorrt_llm._torch.pyexecutor.scheduler.adp_router import DefaultADPRouter
 from tensorrt_llm._torch.pyexecutor.scheduler.rank_state import RankState
 from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._torch.speculative import interface as spec_interface
+from tensorrt_llm._torch.speculative.dflash import DFlashWorker
 from tensorrt_llm._torch.speculative.interface import SpecMetadata, SpecWorkerBase
 
 pytestmark = pytest.mark.cpu_only
@@ -269,6 +270,56 @@ def test_module_and_plain_hooks_are_installed_and_cleared_without_registration(i
         assert getattr(host, name) is hook
         assert list(host.children()) == []
         assert install(host, None) is False
+        assert getattr(host, name) is None
+
+
+_DRAFTER_HOOKS = (
+    (DFlashWorker.enable_fused_norm_mxfp8, "_dflash_norm_mxfp8"),
+    (DFlashWorker.enable_drafter_mlp, "_dflash_mlp"),
+    (DFlashWorker.enable_residual_clone, "_dflash_residual_clone"),
+    (DFlashWorker.enable_fused_qkv_norm_rope_append, "_dflash_fused_qkv_norm_rope_append"),
+    (DFlashWorker.enable_block_attention, "_dflash_block_attention"),
+    (DFlashWorker.enable_decode_merge, "_dflash_decode_merge"),
+)
+
+
+class _DrafterHost(torch.nn.Module):
+    """A draft model with the drafter's class defaults for the hooks DFlashWorker installs on it."""
+
+    _dflash_norm_mxfp8 = None
+    _dflash_mlp = None
+    _dflash_residual_clone = None
+    _dflash_fused_qkv_norm_rope_append = None
+    _dflash_block_attention = None
+    _dflash_decode_merge = None
+
+
+class _DFlashWorkerHost(torch.nn.Module):
+    """A module with DFlashWorker's class defaults for the hooks it holds itself."""
+
+    _target_rows_projection = None
+    _fused_prep_fold = None
+
+
+@pytest.mark.parametrize(
+    "install, name, on_drafter",
+    [
+        *((install, name, True) for install, name in _DRAFTER_HOOKS),
+        (DFlashWorker.enable_target_rows_projection, "_target_rows_projection", False),
+        (DFlashWorker.enable_fused_prep_fold, "_fused_prep_fold", False),
+    ],
+)
+def test_dflash_module_and_plain_hooks_are_installed_and_cleared_without_registration(
+    install, name, on_drafter
+):
+    worker, drafter = _DFlashWorkerHost(), _DrafterHost()
+    host = drafter if on_drafter else worker
+    args = (worker, drafter) if on_drafter else (worker,)
+    for hook in (_ModuleHook(), lambda *args: None):
+        assert install(*args, hook) is True
+        assert getattr(host, name) is hook
+        assert list(host.children()) == []
+        assert install(*args, None) is False
         assert getattr(host, name) is None
 
 
