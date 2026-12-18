@@ -43,6 +43,7 @@ from .phased import PhasedFmha
 from .registry import get_enabled_fmha_lib_classes
 from .selection import (
     FmhaSelectionContext,
+    FmhaSelectionPolicy,
     FmhaSelectionTrace,
     FmhaSelector,
     _extract_max_kv_len,
@@ -403,6 +404,10 @@ class FmhaManager:
         self._cache_sanity_check_enabled = _is_fmha_cache_sanity_check_enabled()
         if fmha_selector is None:
             fmha_selector = GlobalFmhaSelector.from_env()
+        elif isinstance(fmha_selector, FmhaSelectionPolicy):
+            env_global = GlobalFmhaSelector.from_env(prior_policy=fmha_selector)
+            if env_global is not None:
+                fmha_selector = env_global
         self._selector: FmhaSelector | None = fmha_selector
         (
             self._batch_size_grid,

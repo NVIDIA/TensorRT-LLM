@@ -36,6 +36,7 @@ from tensorrt_llm._torch.attention.backends.fmha.global_selector import (
     FmhaLiveTuner,
     FmhaProfileKey,
     GlobalFmhaSelector,
+    normalize_batch_size_bucket,
 )
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaCompileCost, FmhaPhase
 from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
@@ -1322,15 +1323,206 @@ def test_global_selector_mla_path_and_from_env(
     selected = manager.select(attn, q, None, None, meta, fwd)
     assert type(selected).__name__ == "MlaSecondFmha"
 
-    # Verify opt-in environment factory.
+    # Verify opt-in environment factory & default-off autotune behavior.
     monkeypatch.delenv(FMHA_GLOBAL_SELECTOR_ENV, raising=False)
+    monkeypatch.delenv(FMHA_GLOBAL_AUTOTUNE_ENV, raising=False)
     assert GlobalFmhaSelector.from_env() is None
+    assert GlobalFmhaSelector().enable_live_tuning is False
 
-    cache_path = tmp_path / "env_cache.json"
+    # Enabling global selector alone keeps live autotune OFF by default.
     monkeypatch.setenv(FMHA_GLOBAL_SELECTOR_ENV, "1")
+    selector_no_tune = GlobalFmhaSelector.from_env()
+    assert selector_no_tune is not None
+    assert selector_no_tune.enable_live_tuning is False
+
+    # Live autotune is enabled only when TRTLLM_FMHA_GLOBAL_AUTOTUNE is set.
+    cache_path = tmp_path / "env_cache.json"
     monkeypatch.setenv(FMHA_GLOBAL_AUTOTUNE_ENV, "true")
     monkeypatch.setenv(FMHA_GLOBAL_CACHE_PATH_ENV, str(cache_path))
     env_selector = GlobalFmhaSelector.from_env()
     assert env_selector is not None
     assert env_selector.enable_live_tuning is True
     assert env_selector.cache_path == cache_path
+    assert GlobalFmhaSelector().enable_live_tuning is True
+    assert GlobalFmhaSelector(enable_live_tuning=False).enable_live_tuning is False
+
+    # Passing a declarative policy still honors TRTLLM_FMHA_GLOBAL_SELECTOR + AUTOTUNE.
+    prior_policy = FmhaSelectionPolicy(name="prior", rules=())
+    wrapped_mgr = FmhaManager(
+        attn,
+        fmha_libs=["mla_first", "mla_second"],
+        use_fmha_libs_env=False,
+        fmha_selector=prior_policy,
+    )
+    assert isinstance(wrapped_mgr.selector, GlobalFmhaSelector)
+    assert wrapped_mgr.selector.prior_policy is prior_policy
+    assert wrapped_mgr.selector.enable_live_tuning is True
+
+
+def test_global_selector_dual_layer_coarse_autotune_and_fine_correctness_grid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple] = []
+
+    bounded_fast_cls = _make_named_phased_cls(
+        "BoundedFastFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        support_predicate=lambda meta, phase: int(meta.num_generations) <= 22,
+    )
+    safe_cls = _make_perf_gated_phased_cls(
+        "SafeAllBatchFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    _patch_registry(monkeypatch, {"safe_lib": safe_cls, "fast_bounded": bounded_fast_cls})
+
+    assert normalize_batch_size_bucket(0) == 0
+    assert normalize_batch_size_bucket(17) == 32
+    assert normalize_batch_size_bucket(32) == 32
+    assert normalize_batch_size_bucket(33) == 64
+
+    bench_calls: list[int] = []
+
+    def _fake_bench(eligible, q, k, v, metadata, forward_args, phase):
+        bench_calls.append(int(metadata.num_generations))
+        return {"safe_lib": 25.0, "fast_bounded": 14.0}
+
+    cache_file = tmp_path / "dual_grid_cache.json"
+    tuner = FmhaLiveTuner(FmhaLiveBenchmarkConfig(), benchmark_fn=_fake_bench)
+    selector = GlobalFmhaSelector(
+        cache_path=cache_file,
+        enable_live_tuning=True,
+        live_tuner=tuner,
+        env_fingerprint="sm103:GB300:dual-grid",
+    )
+
+    attn = FakeAttention()
+    monkeypatch.setenv(fmha_manager._FMHA_CACHE_SANITY_CHECK_ENV, "1")
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["safe_lib", "fast_bounded"],
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    # B=17, 20, 23, 30 are 4 distinct fine-grid cache cells, all mapping to coarse bucket 32.
+    def _run_batch(batch_size: int):
+        q = torch.empty((batch_size, 128), dtype=torch.bfloat16)
+        meta = _make_metadata(
+            num_contexts=0,
+            num_generations=batch_size,
+            kv_lens=torch.full((batch_size,), 4096, dtype=torch.int32),
+        )
+        return manager.select(attn, q, None, None, meta, fwd)
+
+    # First miss at B=17 runs live autotune once for coarse bucket 32 and picks fast_bounded.
+    assert type(_run_batch(17)).__name__ == "BoundedFastFmha"
+    assert bench_calls == [17]
+
+    # B=20 hits fine cache miss, checks can_support, and reuses coarse bucket 32 without re-tuning.
+    assert type(_run_batch(20)).__name__ == "BoundedFastFmha"
+    assert bench_calls == [17]
+
+    # B=23 is still in coarse bucket 32, but fine-grid can_support rejects fast_bounded -> safe_lib.
+    assert type(_run_batch(23)).__name__ == "SafeAllBatchFmha"
+    assert bench_calls == [17]
+
+    # B=30 also stays in coarse bucket 32 with zero extra autotune calls.
+    assert type(_run_batch(30)).__name__ == "SafeAllBatchFmha"
+    assert bench_calls == [17]
+    assert len(manager._cache) == 4
+
+    # Custom coarse batch buckets inject (b-1, b) boundaries into FmhaManager's fine grid.
+    custom_selector = GlobalFmhaSelector(
+        batch_size_buckets=(1, 50, 100),
+        kv_len_buckets=(1024, 4096, 16384),
+        cache_path=cache_file,
+        enable_live_tuning=False,
+        env_fingerprint="sm103:GB300:dual-grid",
+    )
+    custom_mgr = FmhaManager(
+        attn,
+        fmha_libs=["safe_lib", "fast_bounded"],
+        use_fmha_libs_env=False,
+        fmha_selector=custom_selector,
+    )
+    for boundary in (49, 50, 99, 100):
+        assert boundary in custom_mgr._batch_size_grid
+
+    # Persisted cache preserves batch_size_buckets and kv_len_buckets across reload.
+    reloaded = FmhaLatencyCache.load(cache_file, expected_env_fingerprint="sm103:GB300:dual-grid")
+    assert reloaded.batch_size_buckets == selector.batch_size_buckets
+    assert reloaded.kv_len_buckets == selector.kv_len_buckets
+    assert len(reloaded) == 1
+    assert (cache_file.stat().st_mode & 0o444) == 0o444
+
+
+def test_global_selector_nearest_neighbor_avoids_extrapolating_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nearest-neighbor lookup must not extrapolate catch-all 'fallback' over a specialized lib."""
+    events: list[tuple] = []
+    fallback_cls = _make_perf_gated_phased_cls(
+        "FallbackLikeFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    specialized_cls = _make_perf_gated_phased_cls(
+        "SpecializedMlaFmha",
+        {FmhaPhase.GENERATION},
+        events,
+        capable=True,
+        perf_favorable=True,
+    )
+    _patch_registry(monkeypatch, {"trtllm_gen": fallback_cls, "specialized_mla": specialized_cls})
+
+    attn = FakeAttention()
+    attn.is_mla_enable = True
+    attn.num_heads = 128
+    attn.head_dim = 576
+    attn.v_head_dim = 512
+    fwd = AttentionForwardArgs(attention_input_type=AttentionInputType.generation_only)
+
+    cache = FmhaLatencyCache(env_fingerprint="sm103:GB300:nearest-guard")
+    # Record a measurement at B=1 where fallback-group trtllm_gen beat specialized_mla.
+    q1 = torch.empty((1, 576), dtype=torch.bfloat16)
+    m1 = _make_metadata(
+        num_contexts=0, num_generations=1, kv_lens=torch.tensor([16384], dtype=torch.int32)
+    )
+    ctx1 = FmhaSelectionContext.from_request(attn, q1, m1, fwd, phase=FmhaPhase.GENERATION)
+    key1 = FmhaProfileKey.from_context(ctx1)
+    cache.record_many(key1, {"trtllm_gen": 22.8, "specialized_mla": 27.7})
+
+    selector = GlobalFmhaSelector(
+        latency_cache=cache,
+        enable_live_tuning=False,
+        env_fingerprint="sm103:GB300:nearest-guard",
+    )
+    manager = FmhaManager(
+        attn,
+        fmha_libs=["trtllm_gen", "specialized_mla"],
+        use_fmha_libs_env=False,
+        fmha_selector=selector,
+    )
+
+    # At exact measured bucket (B=1), trtllm_gen is verified runnable and may win.
+    assert type(manager.select(attn, q1, None, None, m1, fwd)).__name__ == "FallbackLikeFmha"
+
+    # At unmeasured neighbor (B=2), cache_nearest prefers specialized_mla rather than
+    # extrapolating a fallback-group library across batch sizes.
+    q2 = torch.empty((2, 576), dtype=torch.bfloat16)
+    m2 = _make_metadata(
+        num_contexts=0,
+        num_generations=2,
+        kv_lens=torch.tensor([16384, 16384], dtype=torch.int32),
+    )
+    trace2 = manager.explain_selection(attn, q2, None, None, m2, fwd)
+    assert trace2.selection_tier == "cache_nearest"
+    assert trace2.selected == "specialized_mla"

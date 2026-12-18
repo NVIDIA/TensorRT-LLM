@@ -25,6 +25,7 @@ from .fmha_v2 import FmhaV2Fmha
 from .fp4_mla import Fp4MlaFmha
 from .global_selector import (
     FMHA_GLOBAL_AUTOTUNE_ENV,
+    FMHA_GLOBAL_BATCH_SIZE_BUCKETS,
     FMHA_GLOBAL_CACHE_PATH_ENV,
     FMHA_GLOBAL_CACHE_SCHEMA_VERSION,
     FMHA_GLOBAL_KV_LEN_BUCKETS,
@@ -36,6 +37,8 @@ from .global_selector import (
     FmhaProfileKey,
     GlobalFmhaSelector,
     default_env_fingerprint,
+    is_fmha_global_autotune_enabled,
+    normalize_batch_size_bucket,
     normalize_kv_len_bucket,
 )
 from .gqa_decode import GqaDecodeFmha
@@ -82,6 +85,7 @@ __all__ = [
     "DEFAULT_FMHA_LIBS",
     "FMHA_BYPASS_PERF_GATE_ENV",
     "FMHA_GLOBAL_AUTOTUNE_ENV",
+    "FMHA_GLOBAL_BATCH_SIZE_BUCKETS",
     "FMHA_GLOBAL_CACHE_PATH_ENV",
     "FMHA_GLOBAL_CACHE_SCHEMA_VERSION",
     "FMHA_GLOBAL_KV_LEN_BUCKETS",
@@ -130,6 +134,8 @@ __all__ = [
     "fmha_lib",
     "fmha_lib_name",
     "get_enabled_fmha_lib_classes",
+    "is_fmha_global_autotune_enabled",
     "is_fmha_perf_gate_bypassed",
+    "normalize_batch_size_bucket",
     "normalize_kv_len_bucket",
 ]

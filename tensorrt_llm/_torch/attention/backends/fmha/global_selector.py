@@ -62,6 +62,30 @@ FMHA_GLOBAL_SELECTOR_ENV = "TRTLLM_FMHA_GLOBAL_SELECTOR"
 FMHA_GLOBAL_AUTOTUNE_ENV = "TRTLLM_FMHA_GLOBAL_AUTOTUNE"
 FMHA_GLOBAL_CACHE_PATH_ENV = "TRTLLM_FMHA_GLOBAL_CACHE_PATH"
 
+
+def _env_flag_enabled(env_name: str) -> bool:
+    return os.environ.get(env_name, "").strip().lower() in ("1", "true", "yes")
+
+
+def is_fmha_global_autotune_enabled() -> bool:
+    """Return True only when ``TRTLLM_FMHA_GLOBAL_AUTOTUNE`` explicitly opts in."""
+    return _env_flag_enabled(FMHA_GLOBAL_AUTOTUNE_ENV)
+
+
+FMHA_GLOBAL_BATCH_SIZE_BUCKETS: tuple[int, ...] = (
+    1,
+    2,
+    4,
+    8,
+    16,
+    32,
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+)
 FMHA_GLOBAL_KV_LEN_BUCKETS: tuple[int, ...] = (
     1024,
     2048,
@@ -72,6 +96,19 @@ FMHA_GLOBAL_KV_LEN_BUCKETS: tuple[int, ...] = (
     65536,
     131072,
 )
+
+
+def normalize_batch_size_bucket(
+    batch_size: int,
+    buckets: Sequence[int] = FMHA_GLOBAL_BATCH_SIZE_BUCKETS,
+) -> int:
+    """Map a batch size to the smallest coarse ceiling bucket, preserving 0 as empty."""
+    if batch_size <= 0:
+        return 0
+    for bound in buckets:
+        if batch_size <= bound:
+            return bound
+    return batch_size
 
 
 def normalize_kv_len_bucket(
@@ -146,6 +183,7 @@ class FmhaProfileKey:
         cls,
         context: FmhaSelectionContext,
         *,
+        batch_size_buckets: Sequence[int] = FMHA_GLOBAL_BATCH_SIZE_BUCKETS,
         kv_len_buckets: Sequence[int] = FMHA_GLOBAL_KV_LEN_BUCKETS,
     ) -> FmhaProfileKey:
         phase = _phase_str(context.phase)
@@ -172,7 +210,7 @@ class FmhaProfileKey:
             tokens_per_block=int(context.tokens_per_block or 0),
             sparse_algorithm=context.sparse_algorithm or "",
             phase=phase,
-            batch_size=int(batch_size),
+            batch_size=normalize_batch_size_bucket(int(batch_size), batch_size_buckets),
             seq_len_q=int(seq_len_q),
             kv_len_bucket=normalize_kv_len_bucket(context.max_kv_len, kv_len_buckets),
         )
@@ -248,10 +286,12 @@ class FmhaLatencyCache:
         self,
         *,
         env_fingerprint: str = "",
+        batch_size_buckets: Sequence[int] = FMHA_GLOBAL_BATCH_SIZE_BUCKETS,
         kv_len_buckets: Sequence[int] = FMHA_GLOBAL_KV_LEN_BUCKETS,
     ) -> None:
         self.env_fingerprint = env_fingerprint
-        self.kv_len_buckets = tuple(kv_len_buckets)
+        self.batch_size_buckets = tuple(sorted(set(int(v) for v in batch_size_buckets if v > 0)))
+        self.kv_len_buckets = tuple(sorted(set(int(v) for v in kv_len_buckets if v > 0)))
         self._entries: dict[str, tuple[FmhaProfileKey, dict[str, float]]] = {}
 
     def __len__(self) -> int:
@@ -343,6 +383,7 @@ class FmhaLatencyCache:
         return {
             "schema_version": FMHA_GLOBAL_CACHE_SCHEMA_VERSION,
             "env_fingerprint": self.env_fingerprint,
+            "batch_size_buckets": list(self.batch_size_buckets),
             "kv_len_buckets": list(self.kv_len_buckets),
             "entries": [
                 {"profile": key.to_dict(), "latencies_us": dict(sorted(latencies.items()))}
@@ -359,6 +400,7 @@ class FmhaLatencyCache:
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(payload)
+            os.chmod(tmp_name, 0o644)
             os.replace(tmp_name, target)
         except Exception:
             if os.path.exists(tmp_name):
@@ -379,8 +421,15 @@ class FmhaLatencyCache:
                 f"expected {FMHA_GLOBAL_CACHE_SCHEMA_VERSION}."
             )
         file_fp = str(data.get("env_fingerprint", ""))
+        batch_buckets = tuple(
+            int(v) for v in data.get("batch_size_buckets", FMHA_GLOBAL_BATCH_SIZE_BUCKETS)
+        )
         buckets = tuple(int(v) for v in data.get("kv_len_buckets", FMHA_GLOBAL_KV_LEN_BUCKETS))
-        cache = cls(env_fingerprint=file_fp, kv_len_buckets=buckets)
+        cache = cls(
+            env_fingerprint=file_fp,
+            batch_size_buckets=batch_buckets,
+            kv_len_buckets=buckets,
+        )
         if expected_env_fingerprint and file_fp and file_fp != expected_env_fingerprint:
             logger.warning(
                 f"Ignoring FMHA latency cache entries for env {file_fp!r}; "
@@ -440,7 +489,10 @@ class FmhaLatencyCache:
                 tokens_per_block=int(rec.get("tokens_per_block", 0) or 0),
                 sparse_algorithm=str(rec.get("sparse_algorithm") or ""),
                 phase=phase,
-                batch_size=int(rec.get("batch_size", 0) or 0),
+                batch_size=normalize_batch_size_bucket(
+                    int(rec.get("batch_size", 0) or 0),
+                    self.batch_size_buckets,
+                ),
                 seq_len_q=int(rec.get("seq_len_q", 0) or 0),
                 kv_len_bucket=normalize_kv_len_bucket(kv_len, self.kv_len_buckets),
             )
@@ -628,20 +680,44 @@ class GlobalFmhaSelector:
         prior_policy: FmhaSelectionPolicy | None = None,
         latency_cache: FmhaLatencyCache | None = None,
         cache_path: str | Path | None = None,
-        enable_live_tuning: bool = False,
+        enable_live_tuning: bool | None = None,
         live_tuner: FmhaLiveTuner | None = None,
         max_compile_cost: FmhaCompileCost = FmhaCompileCost.FAST_JIT,
         allow_nearest_prior: bool = True,
-        kv_len_buckets: Sequence[int] = FMHA_GLOBAL_KV_LEN_BUCKETS,
+        batch_size_buckets: Sequence[int] | None = None,
+        kv_len_buckets: Sequence[int] | None = None,
         fmha_libs: Sequence[str] | None = None,
         env_fingerprint: str | None = None,
     ) -> None:
         self.prior_policy = prior_policy
         self.cache_path = Path(cache_path) if cache_path is not None else None
-        self.enable_live_tuning = enable_live_tuning
+        self.enable_live_tuning = (
+            is_fmha_global_autotune_enabled()
+            if enable_live_tuning is None
+            else bool(enable_live_tuning)
+        )
         self.max_compile_cost = max_compile_cost
         self.allow_nearest_prior = allow_nearest_prior
-        self.kv_len_buckets = tuple(sorted(set(int(v) for v in kv_len_buckets if v > 0)))
+        resolved_batch_buckets = (
+            tuple(sorted(set(int(v) for v in batch_size_buckets if v > 0)))
+            if batch_size_buckets is not None
+            else (
+                latency_cache.batch_size_buckets
+                if latency_cache is not None
+                else FMHA_GLOBAL_BATCH_SIZE_BUCKETS
+            )
+        )
+        resolved_kv_buckets = (
+            tuple(sorted(set(int(v) for v in kv_len_buckets if v > 0)))
+            if kv_len_buckets is not None
+            else (
+                latency_cache.kv_len_buckets
+                if latency_cache is not None
+                else FMHA_GLOBAL_KV_LEN_BUCKETS
+            )
+        )
+        self.batch_size_buckets = resolved_batch_buckets
+        self.kv_len_buckets = resolved_kv_buckets
         self.fmha_libs = (
             tuple(fmha_libs)
             if fmha_libs is not None
@@ -658,15 +734,21 @@ class GlobalFmhaSelector:
                     self.cache_path,
                     expected_env_fingerprint=self.env_fingerprint,
                 )
+                if batch_size_buckets is None:
+                    self.batch_size_buckets = self.latency_cache.batch_size_buckets
+                if kv_len_buckets is None:
+                    self.kv_len_buckets = self.latency_cache.kv_len_buckets
             except Exception as exc:
                 logger.warning(f"Failed to load FMHA global latency cache {self.cache_path}: {exc}")
                 self.latency_cache = FmhaLatencyCache(
                     env_fingerprint=self.env_fingerprint,
+                    batch_size_buckets=self.batch_size_buckets,
                     kv_len_buckets=self.kv_len_buckets,
                 )
         else:
             self.latency_cache = FmhaLatencyCache(
                 env_fingerprint=self.env_fingerprint,
+                batch_size_buckets=self.batch_size_buckets,
                 kv_len_buckets=self.kv_len_buckets,
             )
 
@@ -681,7 +763,7 @@ class GlobalFmhaSelector:
         *,
         sm_version: int | None = None,
         prior_policy: FmhaSelectionPolicy | None = None,
-        enable_live_tuning: bool = False,
+        enable_live_tuning: bool | None = None,
         cache_path: str | Path | None = None,
         max_compile_cost: FmhaCompileCost = FmhaCompileCost.FAST_JIT,
     ) -> GlobalFmhaSelector:
@@ -704,29 +786,24 @@ class GlobalFmhaSelector:
         prior_policy: FmhaSelectionPolicy | None = None,
     ) -> GlobalFmhaSelector | None:
         """Construct a global selector when ``TRTLLM_FMHA_GLOBAL_SELECTOR=1``."""
-        enabled = os.environ.get(FMHA_GLOBAL_SELECTOR_ENV, "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        )
-        if not enabled:
+        if not _env_flag_enabled(FMHA_GLOBAL_SELECTOR_ENV):
             return None
-        auto_tune = os.environ.get(FMHA_GLOBAL_AUTOTUNE_ENV, "").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-        )
         cache_path = os.environ.get(FMHA_GLOBAL_CACHE_PATH_ENV, "").strip() or None
         return cls(
             prior_policy=prior_policy,
             cache_path=cache_path,
-            enable_live_tuning=auto_tune,
+            enable_live_tuning=is_fmha_global_autotune_enabled(),
         )
 
     def batch_size_boundaries(self) -> tuple[int, ...]:
-        if self.prior_policy is None:
-            return ()
-        return self.prior_policy.batch_size_boundaries()
+        bounds: set[int] = set()
+        for bound in self.batch_size_buckets:
+            if bound > 1:
+                bounds.add(bound - 1)
+            bounds.add(bound)
+        if self.prior_policy is not None:
+            bounds.update(self.prior_policy.batch_size_boundaries())
+        return tuple(sorted(bounds))
 
     def seq_len_q_boundaries(self) -> tuple[int, ...]:
         if self.prior_policy is None:
@@ -767,7 +844,11 @@ class GlobalFmhaSelector:
         if len(allowed) <= 1:
             return allowed
 
-        profile_key = FmhaProfileKey.from_context(context, kv_len_buckets=self.kv_len_buckets)
+        profile_key = FmhaProfileKey.from_context(
+            context,
+            batch_size_buckets=self.batch_size_buckets,
+            kv_len_buckets=self.kv_len_buckets,
+        )
         exact = self.latency_cache.get(profile_key)
         scores = exact
         if not scores and self.allow_nearest_prior:
@@ -869,7 +950,11 @@ class GlobalFmhaSelector:
                 matched_rule_ids=matched_ids,
             )
 
-        profile_key = FmhaProfileKey.from_context(context, kv_len_buckets=self.kv_len_buckets)
+        profile_key = FmhaProfileKey.from_context(
+            context,
+            batch_size_buckets=self.batch_size_buckets,
+            kv_len_buckets=self.kv_len_buckets,
+        )
         exact_scores = {
             name: lat
             for name, lat in self.latency_cache.get(profile_key).items()
@@ -920,8 +1005,23 @@ class GlobalFmhaSelector:
                 )
 
         # Tier 3a: nearest measured offline prior.
+        # Avoid extrapolating catch-all fallback libraries across unmeasured shapes when a
+        # specialized feasible library has a measured neighbor: fallback backends may not
+        # validate exact compiled-cubin availability in is_supported().
         if self.allow_nearest_prior:
-            nearest_scores = self.latency_cache.lookup_nearest(profile_key, feasible_names)
+            from . import registry
+
+            fallback_names = frozenset(
+                {"fallback", *getattr(registry, "FMHA_LIB_GROUPS", {}).get("fallback", ())}
+            )
+            specialized_names = tuple(name for name in feasible_names if name not in fallback_names)
+            nearest_scores = (
+                self.latency_cache.lookup_nearest(profile_key, specialized_names)
+                if specialized_names
+                else None
+            )
+            if not nearest_scores:
+                nearest_scores = self.latency_cache.lookup_nearest(profile_key, feasible_names)
             if nearest_scores:
                 best = self._pick_by_latency(feasible, nearest_scores)
                 if best is not None:
@@ -980,6 +1080,7 @@ class GlobalFmhaSelector:
 
 __all__ = [
     "FMHA_GLOBAL_AUTOTUNE_ENV",
+    "FMHA_GLOBAL_BATCH_SIZE_BUCKETS",
     "FMHA_GLOBAL_CACHE_PATH_ENV",
     "FMHA_GLOBAL_CACHE_SCHEMA_VERSION",
     "FMHA_GLOBAL_KV_LEN_BUCKETS",
@@ -991,5 +1092,7 @@ __all__ = [
     "FmhaProfileKey",
     "GlobalFmhaSelector",
     "default_env_fingerprint",
+    "is_fmha_global_autotune_enabled",
+    "normalize_batch_size_bucket",
     "normalize_kv_len_bucket",
 ]
