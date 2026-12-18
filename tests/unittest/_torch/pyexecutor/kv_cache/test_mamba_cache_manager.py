@@ -2449,7 +2449,9 @@ def test_v2_hybrid_fused_replay_promotion_matches_unfused_path():
             SimpleNamespace(
                 num_seqs=batch_size,
                 num_contexts=0,
-                mamba_metadata=SimpleNamespace(replay_state_indices=replay_slots),
+                mamba_metadata=SimpleNamespace(
+                    replay_state_indices=replay_slots, replay_active_width=4
+                ),
             ),
             num_accepted,
             state_indices=slots,
@@ -8864,6 +8866,7 @@ def test_v2_gdn_replay_commits_before_advancing_bookkeeping(monkeypatch):
             num_contexts=0,
             mamba_metadata=SimpleNamespace(
                 replay_num_decodes=batch_size,
+                replay_active_width=4,
                 replay_work_items=torch.empty((batch_size, 4), dtype=torch.int32),
                 replay_n_writes=torch.empty(1, dtype=torch.int32),
             ),
@@ -10747,7 +10750,9 @@ def test_v2_gdn_private_replay_update_advances_replay_rows(manager_cls):
         metadata = SimpleNamespace(
             num_seqs=2,
             num_contexts=0,
-            mamba_metadata=SimpleNamespace(replay_state_indices=replay_slots),
+            mamba_metadata=SimpleNamespace(
+                replay_state_indices=replay_slots, replay_active_width=4
+            ),
         )
 
         mgr.update_mamba_states(metadata, accepted, state_indices=state_slots)
