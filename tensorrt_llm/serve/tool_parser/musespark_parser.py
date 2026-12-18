@@ -49,8 +49,8 @@ def _declared_schema(
     return None, None
 
 
-def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]) -> bool:
-    """Whether a JSON schema accepts `null`: `Optional[str]` and its kin.
+def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]) -> bool | None:
+    """Return whether the schema accepts `null`, or None for an unresolved reference.
 
     A schema without constraints accepts `null`. Check each restriction,
     including local references, with the same reference limit as type inference.
@@ -68,22 +68,40 @@ def _admits_null(schema: Any, root: Optional[dict], refs_followed: Iterator[int]
     if schema.get("const") is not None:
         return False
 
-    def admits_null(branch: Any) -> bool:
+    def admits_null(branch: Any) -> bool | None:
         return _admits_null(branch, root, refs_followed)
 
     if "$ref" in schema:
         if next(refs_followed) >= _MAX_REFS_FOLLOWED:
+            return None
+        target = _resolve_local_ref(schema["$ref"], root)
+        if target is None:
+            return None
+        result = admits_null(target)
+        if result is not True:
+            return result
+    if "not" in schema:
+        excluded = admits_null(schema["not"])
+        if excluded is None:
+            return None
+        if excluded:
             return False
-        if not admits_null(_resolve_local_ref(schema["$ref"], root)):
+    if isinstance(schema.get("allOf"), list):
+        matches = [admits_null(branch) for branch in schema["allOf"]]
+        if False in matches:
             return False
-    if "not" in schema and admits_null(schema["not"]):
-        return False
-    if isinstance(schema.get("allOf"), list) and not all(map(admits_null, schema["allOf"])):
-        return False
-    if isinstance(schema.get("anyOf"), list) and not any(map(admits_null, schema["anyOf"])):
-        return False
+        if None in matches:
+            return None
+    if isinstance(schema.get("anyOf"), list):
+        matches = [admits_null(branch) for branch in schema["anyOf"]]
+        if True not in matches:
+            return None if None in matches else False
     if isinstance(schema.get("oneOf"), list):
-        return sum(map(admits_null, schema["oneOf"])) == 1
+        matches = [admits_null(branch) for branch in schema["oneOf"]]
+        count = matches.count(True)
+        if count > 1:
+            return False
+        return None if None in matches else count == 1
     return True
 
 
@@ -103,7 +121,7 @@ def _parse_param_value(raw: str, schema: Optional[dict], root: Optional[dict]) -
     how the model says "no value".
     """
     if schema is not None and infer_type_from_json_schema(schema, root=root) == "string":
-        if raw.strip() == "null" and _admits_null(schema, root, itertools.count()):
+        if raw.strip() == "null" and _admits_null(schema, root, itertools.count()) is True:
             return None
         return raw
     try:
