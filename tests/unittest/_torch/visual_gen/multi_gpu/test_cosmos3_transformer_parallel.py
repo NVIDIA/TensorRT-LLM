@@ -37,6 +37,13 @@ from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_multiview im
     Cosmos3MultiviewPipeline,
     MultiviewTextInputs,
 )
+from tensorrt_llm._torch.visual_gen.models.cosmos3.pipeline_cosmos3_sim_auto import (
+    Cosmos3SimAutoPipeline,
+)
+from tensorrt_llm._torch.visual_gen.models.cosmos3.sim_auto import (
+    SIM_AUTO_CONFIG_KEY,
+    sim_auto_multiview_block,
+)
 from tensorrt_llm._torch.visual_gen.models.cosmos3.transformer_cosmos3 import (
     COSMOS3_EDGE_BACKBONE_TYPE,
     COSMOS3_MULTIVIEW_BACKBONE_TYPE,
@@ -56,6 +63,7 @@ from ._worker_pool import run_distributed
 __extra_import_path__ = [".."]
 
 from cosmos3_multiview_test_weights import checkpoint_like_multiview_weights
+from cosmos3_sim_auto_test_config import sim_auto_block
 from feature_parity_test_utils import RELAXED, STRICT, ParityTolerance, assert_feature_parity
 
 # Attention2D (attn2d) wraps the compute backend in Attention2DAttention, which
@@ -912,6 +920,15 @@ def _build_multiview_model(
     return model
 
 
+def _weights_config(pretrained_dict: dict) -> SimpleNamespace:
+    """The config the checkpoint-like weights read; a causal config declares its rig in its
+    ``cosmos3_nano_sim_auto`` block."""
+    config = dict(pretrained_dict)
+    if SIM_AUTO_CONFIG_KEY in config:
+        config["multiview"] = sim_auto_multiview_block(config[SIM_AUTO_CONFIG_KEY])
+    return SimpleNamespace(**config)
+
+
 def _build_multiview_ref_and_parallel(
     *,
     cfg_size: int = 1,
@@ -922,7 +939,7 @@ def _build_multiview_ref_and_parallel(
     device = torch.device(f"cuda:{dist.get_rank() % torch.cuda.device_count()}")
     ref_model = _build_multiview_model(_make_model_config(pretrained_dict, backend=backend), device)
     ref_model.load_weights(
-        checkpoint_like_multiview_weights(SimpleNamespace(**pretrained_dict), seed=SEED_WEIGHTS)
+        checkpoint_like_multiview_weights(_weights_config(pretrained_dict), seed=SEED_WEIGHTS)
     )
     parallel_model = _build_multiview_model(
         _make_model_config(
@@ -1414,6 +1431,124 @@ def _logic_cosmos3_cfg_ulysses_vs_single_gpu(rank, world_size):
         ref_out,
         msg=f"Rank {rank}: CFG+Ulysses output differs from single-GPU reference",
     )
+
+
+# Cosmos3-Nano-Sim-Auto: the multiview transformer with the causal config block in place of the
+# multiview block. 10 latent frames per camera = chunks [0], [1-3], [4-6], [7-9]: the last chunk
+# reads a memory where chunk [4-6] has replaced chunk [1-3].
+_COSMOS3_SIM_AUTO_CONFIG = {
+    **{key: value for key, value in _COSMOS3_MULTIVIEW_CONFIG.items() if key != "multiview"},
+    SIM_AUTO_CONFIG_KEY: sim_auto_block(),
+}
+_SIM_AUTO_FRAMES_PER_VIEW = 10
+
+
+def _sim_auto_rollout(
+    model: Cosmos3VFMTransformer, device: torch.device
+) -> Tuple[torch.Tensor, list]:
+    """``Cosmos3SimAutoPipeline._rollout`` of a three-camera sample on ``model``: the final
+    latent and the velocity of every forward, in call order."""
+    pipeline = object.__new__(Cosmos3SimAutoPipeline)
+    # BasePipeline is an nn.Module: set up its registries before assigning the transformer.
+    torch.nn.Module.__init__(pipeline)
+    pipeline.pipeline_config = SimpleNamespace(torch_dtype=torch.bfloat16)
+    pipeline._device = device
+    pipeline.offloader = SimpleNamespace(context_if_requested=lambda name: contextlib.nullcontext())
+    pipeline.transformer = model
+    velocities = []
+
+    def chunk_velocity(*args, **kwargs):
+        velocity = Cosmos3SimAutoPipeline._chunk_velocity(pipeline, *args, **kwargs)
+        velocities.append(velocity.clone())
+        return velocity
+
+    pipeline._chunk_velocity = chunk_velocity
+    num_views, frames = len(_MV_VIEW_IDS), _SIM_AUTO_FRAMES_PER_VIEW
+    torch.manual_seed(SEED_INPUT)
+    control = torch.randn(1, 48, num_views * frames, 2, 2, device=device)
+    target = torch.randn_like(control)  # the rollout reads frame 0 of every camera only
+    torch.manual_seed(SEED_COND_TEXT)
+    text_ids = torch.randint(1, 64, (num_views, max(_MV_CAPTION_LENS)), device=device)
+    text_mask = torch.zeros_like(text_ids)
+    for row, length in enumerate(_MV_CAPTION_LENS):
+        text_mask[row, :length] = 1
+    model.reset_cache()
+    with torch.inference_mode():
+        latent = pipeline._rollout(
+            SimpleNamespace(seed=SEED_INPUT, fps=30.0),
+            control,
+            target,
+            MultiviewTextInputs(text_ids, text_mask, _MV_CAPTION_LENS),
+            view_ids=torch.tensor(_MV_VIEW_IDS, device=device),
+            num_views=num_views,
+            frames_per_view=frames,
+            latent_hw=(2, 2),
+        )
+    model.reset_cache()
+    return latent, velocities
+
+
+def _logic_cosmos3_sim_auto_ulysses_vs_single_gpu(rank: int, world_size: int) -> None:
+    ref_model, parallel_model, device = _build_multiview_ref_and_parallel(
+        ulysses_size=world_size, pretrained_dict=_COSMOS3_SIM_AUTO_CONFIG
+    )
+    assert parallel_model.sim_auto is not None
+    _assert_multiview_ulysses_active(parallel_model, world_size)
+    caches = []
+
+    def recording(begin_rolling):
+        def begin(*args, **kwargs):
+            caches.append(begin_rolling(*args, **kwargs))
+            return caches[-1]
+
+        return begin
+
+    ref_model.begin_rolling = recording(ref_model.begin_rolling)
+    parallel_model.begin_rolling = recording(parallel_model.begin_rolling)
+    ref_latent, ref_velocities = _sim_auto_rollout(ref_model, device)
+    latent, velocities = _sim_auto_rollout(parallel_model, device)
+    del ref_model.begin_rolling, parallel_model.begin_rolling
+    # Each rank's memory holds only its block of key/value heads.
+    ref_cache, cache = caches
+    kv_heads = ref_model.num_kv_heads
+    for (ref_k, ref_v), (k, v) in zip(ref_cache.layers, cache.layers):
+        assert ref_k.shape[2] == ref_v.shape[2] == kv_heads
+        assert k.shape[2] == v.shape[2] == kv_heads // world_size
+        assert k.shape[:2] == ref_k.shape[:2] and k.shape[3] == ref_k.shape[3]
+    # 4 chunks: a refresh, then three times 4 steps and (except after the last) a refresh.
+    assert len(velocities) == len(ref_velocities) == 15
+
+    # Negative control: without the memory write, every chunk after the first must lose parity,
+    # so the tolerance can tell a missing or misplaced memory write from bf16 noise.
+    ulysses_attention = Cosmos3CrossAttention._multiview_ulysses_attention
+
+    def without_memory(self, *args):
+        return ulysses_attention(self, *args[:6])
+
+    Cosmos3CrossAttention._multiview_ulysses_attention = without_memory
+    try:
+        wrong_latent, _ = _sim_auto_rollout(parallel_model, device)
+    finally:
+        Cosmos3CrossAttention._multiview_ulysses_attention = ulysses_attention
+
+    if rank == 0:
+        diff = (latent - ref_latent).abs()
+        wrong_diff = (wrong_latent - ref_latent).abs()
+        print(
+            f"[sim-auto ulysses={world_size}] latent max_abs_diff={diff.max().item():.6e}, "
+            f"mean_abs_diff={diff.mean().item():.6e}, "
+            f"without_memory_max_abs_diff={wrong_diff.max().item():.6e}",
+            flush=True,
+        )
+    for index, (velocity, ref_velocity) in enumerate(zip(velocities, ref_velocities)):
+        _assert_multiview_ulysses_parity(
+            rank, velocity, ref_velocity, label=f"sim-auto forward {index}"
+        )
+    _assert_multiview_ulysses_parity(rank, latent, ref_latent, label="sim-auto latent")
+    with pytest.raises(AssertionError):
+        _assert_multiview_ulysses_parity(
+            rank, wrong_latent, ref_latent, label="sim-auto latent without memory"
+        )
 
 
 def _logic_cosmos3_multiview_ulysses_vs_single_gpu(rank: int, world_size: int) -> None:
@@ -1990,6 +2125,10 @@ class TestCosmos3TransformerParallel:
         run_test_in_distributed(
             world_size=2, test_fn=_logic_cosmos3_multiview_ulysses_vs_single_gpu
         )
+
+    def test_sim_auto_ulysses2_vs_single_gpu(self) -> None:
+        """Causal rollout over four chunks: the memory each rank writes is its block of heads."""
+        run_test_in_distributed(world_size=2, test_fn=_logic_cosmos3_sim_auto_ulysses_vs_single_gpu)
 
     @pytest.mark.gpu4
     def test_multiview_ulysses4_vs_single_gpu(self) -> None:

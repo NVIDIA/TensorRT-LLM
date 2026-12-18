@@ -556,6 +556,8 @@ python cosmos3_multiview.py --model /path/to/Cosmos3-Nano-Sim-Auto \
     --output_dir sim_auto_output
 ```
 
-The Cosmos3-Nano-Sim-Auto pipeline runs on 1 GPU, eager: it rejects CFG and Ulysses parallelism,
+The Cosmos3-Nano-Sim-Auto pipeline runs eager, on 1 GPU or with Ulysses parallelism
+(`parallel_config.ulysses_size: 2`; every rank keeps only its own attention heads of the rolling
+memory). It rejects CFG parallelism (there is no unconditional branch), `ulysses_size` above 2,
 CUDA graphs, `quant_config.ignore_steps` / `quant_attention_config.ignore_steps`, and
 `pipeline_config` `enable_torch_compile: true` when `torch_compile_config.enable` is on (its default).

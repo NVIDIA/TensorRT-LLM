@@ -595,10 +595,10 @@ def test_request_spec_accepts_the_causal_request(overrides):
     validate_sim_auto_extra_param(_block(**overrides))
 
 
-def _load_config(*, cfg_size=1, seq_size=1, linear_steps=(), attention_steps=()):
+def _load_config(*, cfg_size=1, ulysses_size=1, linear_steps=(), attention_steps=()):
     recipe = SimpleNamespace(ignore_steps=list(attention_steps)) if attention_steps else None
     return SimpleNamespace(
-        visual_gen_mapping=SimpleNamespace(cfg_size=cfg_size, seq_size=seq_size),
+        visual_gen_mapping=SimpleNamespace(cfg_size=cfg_size, ulysses_size=ulysses_size),
         model_configs={
             "transformer": SimpleNamespace(
                 quant_config=SimpleNamespace(ignore_steps=list(linear_steps)),
@@ -614,12 +614,13 @@ def _load_config(*, cfg_size=1, seq_size=1, linear_steps=(), attention_steps=())
     [
         ({"linear_steps": (0,)}, NotImplementedError, r"quant_config\.ignore_steps"),
         ({"attention_steps": (3,)}, NotImplementedError, r"quant_attention_config\.ignore_steps"),
-        ({"cfg_size": 2}, NotImplementedError, "one GPU"),
-        ({"seq_size": 2}, NotImplementedError, "one GPU"),
+        ({"cfg_size": 2}, NotImplementedError, "no unconditional branch"),
+        ({"ulysses_size": 4}, NotImplementedError, "ulysses_size 1 or 2, got 4"),
     ],
 )
 def test_unsupported_load_options_are_refused_before_the_model_is_built(overrides, error, match):
     check_sim_auto_pipeline_config(_load_config())
+    check_sim_auto_pipeline_config(_load_config(ulysses_size=2))
     check_sim_auto_pipeline_config(SimpleNamespace())
     with pytest.raises(error, match=match):
         check_sim_auto_pipeline_config(_load_config(**overrides))

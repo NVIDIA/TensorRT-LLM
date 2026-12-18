@@ -1205,13 +1205,17 @@ class Cosmos3CrossAttention(Attention):
         k_und: torch.Tensor,
         v_und: torch.Tensor,
         plan: Cosmos3MultiviewAttentionPlan,
+        kv_destination: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         """Ulysses multiview attention: ``[1, S/P, H, D]`` local tokens -> ``[1, S/P, H*D]``.
 
         The sequence all-to-all gives every rank all tokens of its block of heads; the
         unchanged multiview attention runs there on the real tokens with the rank's slice of
-        the replicated caption K/V, and the inverse all-to-all returns the local tokens.
+        the caption K/V (replicated, or a causal rollout's memory that holds only the rank's
+        heads), and the inverse all-to-all returns the local tokens.
         The sequence group is the Ulysses group (``validate_multiview_parallelism``).
+        With ``kv_destination`` (the rank's ``[1, S_gen, H_kv / P, D]`` rows of a causal
+        rollout's memory), the rank writes the keys and values of its block of heads.
         """
         group = self._visual_gen_mapping.ulysses_group
         q, k, v = (
@@ -1230,6 +1234,12 @@ class Cosmos3CrossAttention(Attention):
             world_size=torch.distributed.get_world_size(group=group),
             attend=self._multiview_attend,
         )
+        if kv_destination is not None:
+            # After the attention: the destination may lie inside the k_und/v_und buffer.
+            num_gen = plan.num_gen_tokens
+            k_destination, v_destination = kv_destination
+            k_destination.copy_(k[:, :num_gen])
+            v_destination.copy_(v[:, :num_gen])
         out = all_to_all_4d(out, scatter_dim=1, gather_dim=2, process_group=group)
         return out.flatten(-2)
 
@@ -1346,20 +1356,18 @@ class Cosmos3CrossAttention(Attention):
             # The passes are merged by log-sum-exp, so they run on the LSE-returning kernel
             # chosen at construction (multiview_attention_kernel).
             if self._sequence_parallel:
-                if kv_destination is not None:
-                    raise NotImplementedError(
-                        "Cosmos3 causal multiview rollouts do not support sequence parallelism."
-                    )
-                out = self._multiview_ulysses_attention(q, k, v, k_und, v_und, multiview_plan)
+                out = self._multiview_ulysses_attention(
+                    q, k, v, k_und, v_und, multiview_plan, kv_destination
+                )
             else:
                 out = multiview_attention(
                     q, k, v, k_und, v_und, multiview_plan, self._multiview_attend
                 )
-            if kv_destination is not None:
-                # After the attention: the destination may lie inside the k_und/v_und buffer.
-                k_destination, v_destination = kv_destination
-                k_destination.copy_(k)
-                v_destination.copy_(v)
+                if kv_destination is not None:
+                    # After the attention: the destination may lie inside the k_und/v_und buffer.
+                    k_destination, v_destination = kv_destination
+                    k_destination.copy_(k)
+                    v_destination.copy_(v)
             return self.to_out[0](out)
         if kv_destination is not None:
             raise ValueError("Cosmos3 kv_destination requires a multiview attention plan.")
@@ -2637,10 +2645,6 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
         """
         if self.sim_auto is None:
             raise ValueError("Cosmos3 causal rollouts need a checkpoint with causal settings.")
-        if self.sharder.is_active:
-            raise NotImplementedError(
-                "Cosmos3 causal multiview rollouts do not support sequence parallelism."
-            )
         if text_ids.dim() != 2 or text_mask.shape != text_ids.shape:
             raise ValueError(
                 f"Cosmos3 causal rollout expects [V, S] caption ids and mask, got "
@@ -2671,6 +2675,13 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
             return torch.cat(rows, dim=0).unsqueeze(0)
 
         caption_kv = [(with_sink(k), with_sink(v)) for k, v in per_view_kv]
+        if self.sharder.is_active:
+            # Each Ulysses rank reads and writes only its block of key/value heads.
+            group = self.model_config.visual_gen_mapping.ulysses_group
+            rank = torch.distributed.get_rank(group=group)
+            heads = caption_kv[0][0].shape[2] // torch.distributed.get_world_size(group=group)
+            block = slice(rank * heads, (rank + 1) * heads)
+            caption_kv = [(k[:, :, block], v[:, :, block]) for k, v in caption_kv]
         cache = Cosmos3RollingKVCache(
             caption_kv,
             sink_lens,
@@ -3077,10 +3088,6 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         kv_destination=None if kv_destinations is None else kv_destinations[i],
                     )
                 else:
-                    if kv_destinations is not None:
-                        raise NotImplementedError(
-                            "Cosmos3 causal multiview rollouts do not support sequence parallelism."
-                        )
                     hidden_gen = layer(
                         hidden_gen,
                         k_und,
@@ -3090,6 +3097,7 @@ class Cosmos3VFMTransformer(BaseDiffusionModel):
                         real_text_lens=layer_text_lens,
                         global_generated_seq_len=S_gen,
                         multiview_plan=self.cached_multiview_plan,
+                        kv_destination=None if kv_destinations is None else kv_destinations[i],
                     )
 
         hidden_gen = self.sharder.gather(hidden_gen, dim=1, unpad_to=S_gen)
