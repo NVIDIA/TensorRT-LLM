@@ -163,23 +163,41 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     fp32_strided[2, ::2] = float("-inf")
     fp32_strided[3].fill_(float("-inf"))
     fp32_strided[3, 0] = 0.0
+    # Near-tie row: 1e-8 collapses to a tie after FP32 log_softmax normalization.
+    fp32_near_tie = torch.zeros((1, vocab), device="cuda", dtype=torch.float32)
+    fp32_near_tie[0, 1] = 1e-8
     tokens = [3, 10, 0, 0, 4098]
     bf16_contig = fp32_strided.to(torch.bfloat16).contiguous()
     bf16_norm = torch.log_softmax(fp32_strided, dim=-1).to(torch.bfloat16).contiguous()
 
-    # Representative scenarios covering every distinct branch (5 cases instead of a 48x grid):
+    # Prevent silent CPU fallback from masking failures in the streaming CUDA checks.
+    orig_cpu_fallback = logprobs_mod._reduce_prompt_logprobs_cpu_chunked
+
+    def _forbid_cpu_fallback(*args, **kwargs):
+        raise AssertionError("Unexpected CPU fallback during streaming CUDA prompt logprobs")
+
+    monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cpu_chunked", _forbid_cpu_fallback)
+
+    # Representative scenarios covering every distinct branch:
     # - strided fp32 raw + targets + top_k>0 (torch.topk fallback + multi-tile LSE)
     # - contiguous bf16 raw + targets + top_k>0 (FlashInfer radix_topk fast path + bf16 load)
-    # - contiguous bf16 raw + targets + top_k=0 (pure 1-pass streaming kernel)
+    # - contiguous bf16 raw + targets + top_k=0 (pure streaming kernel)
     # - contiguous bf16 normalized + targets + top_k>0 (NORMALIZED=True skip-LSE path)
     # - contiguous bf16 normalized + no targets + top_k>0 (skip Triton launch entirely)
-    for src, token_arg, top_k, normalized in (
+    # - fp32 near-tie raw + target + top_k=0 (preserve FP32 normalization ties in rank)
+    cases = [
         (fp32_strided, tokens, 5, False),
         (bf16_contig, tokens, 5, False),
         (bf16_contig, tokens, 0, False),
         (bf16_norm, tokens, 5, True),
         (bf16_norm, None, 5, True),
-    ):
+        (fp32_near_tie, [0], 0, False),
+    ]
+    if hasattr(torch, "float8_e4m3fn"):
+        fp8_norm = bf16_norm[:1].to(torch.float8_e4m3fn).contiguous()
+        cases.append((fp8_norm, None, 1, True))
+
+    for src, token_arg, top_k, normalized in cases:
         actual = logprobs_mod.reduce_prompt_logprobs(src, token_arg, top_k, normalized=normalized)
         expected = logprobs_mod.reduce_prompt_logprobs(
             src.cpu(), token_arg, top_k, normalized=normalized
@@ -211,6 +229,9 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
     assert streaming_out.shape == (17, 2)
     assert peak_delta < 4 * 1024 * 1024, f"Unexpected scratch memory: {peak_delta} bytes"
 
+    # Restore CPU fallback before the intentional OOM recovery tests.
+    monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cpu_chunked", orig_cpu_fallback)
+
     original = torch.nn.functional.log_softmax
     expected_oom = original(logits.cpu(), dim=-1)[torch.arange(17), oom_tokens].tolist()
     cuda_calls = []
@@ -224,12 +245,31 @@ def test_prompt_reduction_oom_falls_back_to_cpu(monkeypatch) -> None:
         cpu_calls.append((input.device.type, input.shape[0]))
         return original(input, *args, **kwargs)
 
+    orig_cuda_streaming = logprobs_mod._reduce_prompt_logprobs_cuda_streaming
     monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cuda_streaming", fail_cuda_streaming)
     monkeypatch.setattr(torch.nn.functional, "log_softmax", record_cpu_log_softmax)
     result = compute_prompt_logprobs(0, logits, oom_tokens, True)
     assert cuda_calls == [("cuda", 17)]
     assert cpu_calls == [("cpu", 16), ("cpu", 1)]
     assert_logprobs_equal(result.prompt, expected_oom)
+
+    # Cross the 4096-row CUDA chunk boundary: first chunk succeeds on CUDA, second OOMs to CPU.
+    chunked_logits = torch.randn(4097, 3, device="cuda")
+    chunked_tokens = [i % 3 for i in range(4097)]
+    chunked_cuda_sizes: list[int] = []
+
+    def fail_second_chunk(chunk, *args, **kwargs):
+        chunked_cuda_sizes.append(chunk.shape[0])
+        if len(chunked_cuda_sizes) == 2:
+            raise torch.OutOfMemoryError("injected second-chunk OOM")
+        return orig_cuda_streaming(chunk, *args, **kwargs)
+
+    monkeypatch.setattr(logprobs_mod, "_reduce_prompt_logprobs_cuda_streaming", fail_second_chunk)
+    monkeypatch.setattr(torch.nn.functional, "log_softmax", original)
+    mixed_actual = logprobs_mod.reduce_prompt_logprobs(chunked_logits, chunked_tokens, 1)
+    mixed_expected = logprobs_mod.reduce_prompt_logprobs(chunked_logits.cpu(), chunked_tokens, 1)
+    assert chunked_cuda_sizes == [4096, 1]
+    torch.testing.assert_close(mixed_actual, mixed_expected, atol=2e-6, rtol=1e-6)
 
 
 def make_model_and_mapping() -> tuple[torch.nn.Module, SimpleNamespace]:
