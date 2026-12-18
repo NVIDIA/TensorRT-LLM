@@ -1015,6 +1015,7 @@ class TestDecodeGraphMetadataPreparation(unittest.TestCase):
         observed = []
 
         def prepare(*args: object, **kwargs: object) -> PreparedInputs:
+            self.assertIs(kwargs["trtllm_gen_jit_warmup"], metadata.trtllm_gen_jit_warmup)
             observed.append(metadata.trtllm_gen_jit_warmup)
             return prepared
 

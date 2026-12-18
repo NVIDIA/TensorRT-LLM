@@ -14,6 +14,7 @@ from torch.utils._pytree import tree_flatten, tree_unflatten
 from tensorrt_llm.logger import logger
 
 from ..attention.backends.interface import AttentionMetadata
+from ..attention.metadata.core import TrtllmCoreMetadata
 from ..models.modeling_utils import timing_metric
 from ..nccl_window_graph import (
     abandon_nccl_window_graph_owner,
@@ -80,7 +81,9 @@ def _find_input_mismatch(
         )
     elif isinstance(destination, (str, int, float, bool, type(None))):
         return None if destination == source else path
-    elif isinstance(destination, (AttentionMetadata, SpecMetadata, ResourceManager)):
+    elif isinstance(
+        destination, (AttentionMetadata, TrtllmCoreMetadata, SpecMetadata, ResourceManager)
+    ):
         # These engine-owned objects refresh their tensor state at the eager
         # execution boundaries.
         return None if destination is source else path

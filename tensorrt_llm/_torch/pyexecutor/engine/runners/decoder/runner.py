@@ -18,6 +18,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionRuntimeFeatures,
 )
 from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
+from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
 from tensorrt_llm._torch.distributed import Distributed
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.hostfunc import drain_captured_hostfuncs
@@ -1001,6 +1002,7 @@ class DecoderRunner(ScheduledModelRunner):
                     enable_spec_decode=enable_spec_decode,
                     runtime_draft_len=runtime_draft_len,
                     is_dummy=is_dummy,
+                    trtllm_gen_jit_warmup=self._trtllm_gen_jit_warmup,
                     gather_context_logits=gather_context_logits,
                 )
             observe_step_contexts = getattr(moe_load_balancer, "observe_step_contexts", None)
@@ -1211,7 +1213,7 @@ class DecoderRunner(ScheduledModelRunner):
             reclaimer.forward(metadata)
             if reclaimer is not None
             and not is_dummy
-            and isinstance(metadata, TrtllmAttentionMetadata)
+            and isinstance(metadata, (TrtllmAttentionMetadata, TrtllmCoreMetadata))
             else contextlib.nullcontext()
         )
         moe_reclaimer = self._moe_workspace_reclaimer

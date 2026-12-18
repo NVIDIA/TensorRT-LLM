@@ -1392,5 +1392,335 @@ def test_llama_eagle3_dynamic_tree(
         assert_meaningful_text(text_spec)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("shared_kv_cache", [False, True],
+                         ids=["separate_kv_cache", "shared_kv_cache"])
+def test_metadata_v2_draft_loop_restores_binding_and_transitions(
+    monkeypatch: pytest.MonkeyPatch,
+    shared_kv_cache: bool,
+) -> None:
+    """Metadata v2 draft loop hooks, step transitions, and weakref restore."""
+    import weakref
+
+    from tensorrt_llm._torch.attention.backends import \
+        interface as interface_module
+    from tensorrt_llm._torch.attention.metadata import core as core_module
+    from tensorrt_llm._torch.attention.metadata import \
+        mla_context as mla_context_module
+    from tensorrt_llm._torch.attention.metadata.base import build_metadata
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import (
+        BatchInputs, MetadataConfig, SpecStepInputs)
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.dense_linear import \
+        DenseLinearDraftMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.linear_lengths import \
+        LinearDraftLengthsMetadata
+    from tensorrt_llm._torch.attention.metadata.draft.shared_kv_cache_dense_linear import \
+        SharedKVCacheDenseLinearDraftMetadata
+    from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
+    from tensorrt_llm._torch.attention.metadata.spec_decoding import \
+        SpecDecodingMetadata
+    from tensorrt_llm._torch.speculative.eagle3 import Eagle3OneModelWorker
+    from tensorrt_llm._torch.speculative.interface import \
+        SpeculativeDecodingMode
+    from tensorrt_llm._torch.utils import (get_model_extra_attrs,
+                                           model_extra_attrs)
+
+    monkeypatch.setattr(
+        interface_module.AttentionMetadata,
+        "get_empty",
+        staticmethod(
+            lambda buffers, tensor_shape, dtype, cache_name, capture_graph=
+            False: torch.zeros(tensor_shape, dtype=dtype)),
+    )
+    orig_empty = torch.empty
+
+    def cpu_empty(*args, **kwargs):
+        if kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(core_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(mla_context_module, "prefer_pinned", lambda: False)
+
+    def fake_kv_manager() -> SimpleNamespace:
+        return SimpleNamespace(
+            num_pools=1,
+            max_blocks_per_seq=4,
+            max_seq_len=64,
+            tokens_per_block=16,
+            host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 4),
+                                                    dtype=torch.int32),
+            copy_batch_block_offsets=lambda *args, **kwargs: None,
+        )
+
+    hook_events: list[tuple[str, ...]] = []
+
+    class _HookRecorder(DraftMetadata):
+        requires = (LinearDraftLengthsMetadata, )
+
+        def begin_draft_loop(self, num_accepted: torch.Tensor) -> None:
+            hook_events.append(("begin_draft_loop", ))
+
+        def begin_draft_step(self, step: int) -> None:
+            hook_events.append(("begin_draft_step", str(step)))
+
+        def end_draft_step(self, step: int) -> None:
+            hook_events.append(("end_draft_step", str(step)))
+
+        def end_draft_loop(self) -> None:
+            hook_events.append(("end_draft_loop", ))
+
+    target_mgr = fake_kv_manager()
+    draft_mgr = target_mgr if shared_kv_cache else fake_kv_manager()
+    draft_cls = (SharedKVCacheDenseLinearDraftMetadata
+                 if shared_kv_cache else DenseLinearDraftMetadata)
+
+    num_contexts = 1
+    batch_size = 3
+    runtime_draft_len = 3
+    seq_lens = torch.tensor([5, 4, 4], dtype=torch.int32)
+    cached_tokens = [0, 10, 20]
+    num_accepted = torch.tensor([1, 2, 3], dtype=torch.int32)
+
+    cfg = MetadataConfig(
+        max_num_requests=batch_size,
+        max_num_tokens=16,
+        max_num_sequences=batch_size,
+        kv_cache_manager=target_mgr,
+        draft_kv_cache_manager=draft_mgr,
+    )
+    core = build_metadata(
+        [
+            TrtllmCoreMetadata,
+            SpecDecodingMetadata,
+            SparseMetadata,
+            draft_cls,
+            LinearDraftLengthsMetadata,
+            _HookRecorder,
+        ],
+        cfg,
+    )
+    draft_meta = core.get_metadata(draft_cls)
+    assert draft_meta is not None
+    draft_metadata = draft_meta.draft_metadata
+
+    step_inputs = BatchInputs(
+        seq_lens=seq_lens,
+        num_contexts=num_contexts,
+        request_ids=[101, 102, 103],
+        prompt_lens=[5, 10, 20],
+        kv_cache_params=KVCacheParams(
+            use_cache=True,
+            num_cached_tokens_per_seq=cached_tokens,
+        ),
+        spec=SpecStepInputs(
+            spec_dec_mode=SpeculativeDecodingMode.EAGLE3_ONE_MODEL,
+            runtime_draft_len=runtime_draft_len,
+            max_total_draft_tokens=runtime_draft_len,
+            tokens_per_gen_step=runtime_draft_len + 1,
+        ),
+    )
+    core.prepare_all(step_inputs)
+    draft_metadata.prepare_all(step_inputs)
+    assert core.inputs is draft_metadata.inputs is step_inputs
+    assert core.kv_cache_manager is target_mgr
+    assert draft_metadata.kv_cache_manager is draft_mgr
+
+    target_seq_lens_before = core.seq_lens.clone()
+    target_seq_lens_cuda_before = core.seq_lens_cuda.clone()
+    target_kv_lens_cuda_before = core.kv_lens_cuda.clone()
+    target_req_types_before = core.host_request_types[:batch_size].clone()
+
+    class _InjectedDraftError(RuntimeError):
+        pass
+
+    step_snapshots: list[dict[str, object]] = []
+    fail_on_step: int | None = None
+
+    def run_draft_forward(draft_model, inputs, spec_metadata, step_idx: int):
+        extra = get_model_extra_attrs()
+        assert extra is not None
+        assert extra["attention_metadata"]() is draft_metadata
+        assert inputs["attn_metadata"] is draft_metadata
+        step_snapshots.append({
+            "step":
+            step_idx,
+            "num_contexts":
+            draft_metadata.num_contexts,
+            "seq_lens":
+            draft_metadata.seq_lens.tolist(),
+            "seq_lens_cuda":
+            draft_metadata.seq_lens_cuda.tolist(),
+            "kv_lens_cuda":
+            draft_metadata.kv_lens_cuda[:batch_size].tolist(),
+            "host_request_types":
+            draft_metadata.host_request_types[:batch_size].tolist(),
+        })
+        if fail_on_step is not None and step_idx == fail_on_step:
+            raise _InjectedDraftError(f"injected failure at step {step_idx}")
+        num_tokens = inputs["input_ids"].shape[0]
+        hidden = torch.zeros((num_tokens, 4), dtype=torch.float32)
+        return hidden, hidden
+
+    worker = SimpleNamespace(
+        is_mtp_eagle=False,
+        spec_decode_fast_paths=False,
+        guided_decoder=None,
+        _d2t=None,
+        draft_head=None,
+        sa_enhancer=None,
+        model_config=None,
+        _draft_takes_kept_rows=False,
+        _step0_draft_layer_picks_rows=lambda draft_model, use_epilogue: False,
+        _run_draft_forward=run_draft_forward,
+        _fused_draft_head_for=lambda *args, **kwargs: None,
+        _draft_head_shards=lambda *args, **kwargs: False,
+        sample_draft_tokens=lambda logits, spec_metadata, bs, **kwargs: torch.
+        full((bs, ), 10 + kwargs["draft_step"], dtype=torch.int32),
+    )
+    worker._step0_gather_ids = Eagle3OneModelWorker._step0_gather_ids
+
+    draft_model = SimpleNamespace(
+        lm_head=object(),
+        logits_processor=lambda h, lm_head, attn_md, gather: h,
+    )
+    spec_metadata = SimpleNamespace(
+        runtime_draft_len=runtime_draft_len,
+        wants_advanced_draft_sampling=False,
+        all_rank_num_tokens=None,
+        subseq_all_rank_num_tokens=None,
+        max_num_requests=batch_size,
+        batch_indices_cuda=torch.arange(batch_size, dtype=torch.int32),
+    )
+
+    def make_inputs() -> dict[str, object]:
+        total_tokens = int(seq_lens.sum().item())
+        return {
+            "input_ids": torch.arange(total_tokens, dtype=torch.int32),
+            "position_ids": torch.arange(total_tokens, dtype=torch.int32),
+            "hidden_states": torch.zeros((total_tokens, 4),
+                                         dtype=torch.float32),
+            "attn_metadata": core,
+            "spec_metadata": spec_metadata,
+        }
+
+    attrs = {"attention_metadata": weakref.ref(core)}
+
+    # (a) 3 normal draft steps: hooks, mixed->single width, acceptance KV endpoints, target unchanged, weakref restored.
+    with model_extra_attrs(attrs):
+        next_draft_tokens, _ = Eagle3OneModelWorker._forward_linear_draft_loop(
+            worker,
+            make_inputs(),
+            core,
+            spec_metadata,
+            draft_model=draft_model,
+            draft_kv_cache_manager=draft_mgr,
+            num_contexts=num_contexts,
+            batch_size=batch_size,
+            num_accepted_tokens=num_accepted,
+            original_all_rank_num_tokens=None,
+        )
+        assert attrs["attention_metadata"]() is core
+
+    assert len(next_draft_tokens) == runtime_draft_len
+    assert hook_events == [
+        ("begin_draft_loop", ),
+        ("begin_draft_step", "0"),
+        ("end_draft_step", "0"),
+        ("begin_draft_step", "1"),
+        ("end_draft_step", "1"),
+        ("begin_draft_step", "2"),
+        ("end_draft_step", "2"),
+        ("end_draft_loop", ),
+    ]
+    expected_snapshots = [
+        {
+            "step": 0,
+            "num_contexts": 1,
+            "seq_lens": [5, 4, 4],
+            "seq_lens_cuda": [5, 4, 4],
+            "kv_lens_cuda": [5, 14, 24],
+            "host_request_types": [0, 1, 1],
+        },
+        {
+            "step": 1,
+            "num_contexts": 0,
+            "seq_lens": [1, 1, 1],
+            "seq_lens_cuda": [1, 1, 1],
+            "kv_lens_cuda": [6, 13, 24],
+            "host_request_types": [1, 1, 1],
+        },
+        {
+            "step": 2,
+            "num_contexts": 0,
+            "seq_lens": [1, 1, 1],
+            "seq_lens_cuda": [1, 1, 1],
+            "kv_lens_cuda": [7, 14, 25],
+            "host_request_types": [1, 1, 1],
+        },
+    ]
+    assert step_snapshots == expected_snapshots
+    assert core.num_contexts == num_contexts
+    assert torch.equal(core.seq_lens, target_seq_lens_before)
+    assert torch.equal(core.seq_lens_cuda, target_seq_lens_cuda_before)
+    assert torch.equal(core.kv_lens_cuda, target_kv_lens_cuda_before)
+    assert torch.equal(core.host_request_types[:batch_size],
+                       target_req_types_before)
+
+    # (b) Inject exception on step 1 (2nd step): propagates and restores target weakref + runs end_draft_loop.
+    hook_events.clear()
+    step_snapshots.clear()
+    fail_on_step = 1
+    with model_extra_attrs(attrs):
+        with pytest.raises(_InjectedDraftError, match="step 1"):
+            Eagle3OneModelWorker._forward_linear_draft_loop(
+                worker,
+                make_inputs(),
+                core,
+                spec_metadata,
+                draft_model=draft_model,
+                draft_kv_cache_manager=draft_mgr,
+                num_contexts=num_contexts,
+                batch_size=batch_size,
+                num_accepted_tokens=num_accepted,
+                original_all_rank_num_tokens=None,
+            )
+        assert attrs["attention_metadata"]() is core
+
+    assert hook_events == [
+        ("begin_draft_loop", ),
+        ("begin_draft_step", "0"),
+        ("end_draft_step", "0"),
+        ("begin_draft_step", "1"),
+        ("end_draft_loop", ),
+    ]
+
+    # (c) Subsequent normal call succeeds cleanly.
+    hook_events.clear()
+    step_snapshots.clear()
+    fail_on_step = None
+    with model_extra_attrs(attrs):
+        next_draft_tokens_retry, _ = Eagle3OneModelWorker._forward_linear_draft_loop(
+            worker,
+            make_inputs(),
+            core,
+            spec_metadata,
+            draft_model=draft_model,
+            draft_kv_cache_manager=draft_mgr,
+            num_contexts=num_contexts,
+            batch_size=batch_size,
+            num_accepted_tokens=num_accepted,
+            original_all_rank_num_tokens=None,
+        )
+        assert attrs["attention_metadata"]() is core
+
+    assert len(next_draft_tokens_retry) == runtime_draft_len
+    assert step_snapshots == expected_snapshots
+    assert hook_events[-1] == ("end_draft_loop", )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -124,7 +124,12 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
         self.assertEqual(self.metadata.workspace.untyped_storage().nbytes(), 4096)
 
     def test_cuda_graph_metadata_does_not_retain_eager_workspace(self) -> None:
-        """Graph metadata shallow-copied from eager metadata must drop eager workspace refs."""
+        """Cached v1 and v2 graphs must let the reclaimer release eager storage."""
+        from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
+        from tensorrt_llm._torch.attention.metadata.base import build_metadata
+        from tensorrt_llm._torch.attention.metadata.batch_inputs import MetadataConfig
+        from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+
         orig_empty = torch.empty
 
         def _cpu_empty(*args, **kwargs):
@@ -133,7 +138,7 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
 
         with (
             patch.object(
-                TrtllmAttentionMetadata,
+                AttentionMetadata,
                 "get_empty",
                 side_effect=lambda _b, shape, **kw: orig_empty(
                     shape, dtype=kw.get("dtype", torch.int32)
@@ -149,6 +154,7 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
             patch(
                 "tensorrt_llm._torch.attention.backends.trtllm.prefer_pinned", return_value=False
             ),
+            patch("tensorrt_llm._torch.attention.metadata.core.prefer_pinned", return_value=False),
             patch(
                 "tensorrt_llm._torch.attention.backends.interface.maybe_pin_memory",
                 side_effect=lambda tensor: tensor,
@@ -179,6 +185,26 @@ class TestEagerWorkspaceReclaimer(unittest.TestCase):
             eager_md.workspace.resize_(32768)
 
             graph_md = eager_md.create_cuda_graph_metadata(max_batch_size=2)
+
+            config = MetadataConfig(
+                max_num_requests=2,
+                max_num_tokens=2,
+                max_num_sequences=2,
+                kv_cache_manager=SimpleNamespace(
+                    num_pools=1, max_blocks_per_seq=1, host_kv_cache_block_offsets=None
+                ),
+            )
+            core = build_metadata([TrtllmCoreMetadata], config)
+            assert isinstance(core, TrtllmCoreMetadata)
+            core.workspace = orig_empty(16384, dtype=torch.int8)
+            graph_core = core.create_cuda_graph_metadata(max_batch_size=2)
+
+        self.assertIsNone(graph_core.workspace)
+        self.assertIs(graph_core.cuda_graph_workspace, core.cuda_graph_workspace)
+        self.assertIs(graph_core.effective_workspace, core.cuda_graph_workspace)
+        old_core_ws = weakref.ref(core.workspace)
+        core.workspace = torch.empty(4096, dtype=torch.int8)
+        self.assertIsNone(old_core_ws())
 
         self.assertIsNone(graph_md.workspace)
         self.assertIsNone(graph_md.locality_domain_workspaces)
@@ -403,6 +429,53 @@ class TestEagerWorkspaceEngine(unittest.TestCase):
         self.metadata.workspace = torch.empty(0, dtype=torch.int8)
         self.freeze()
         self.assertIsNone(self.engine._eager_workspace_reclaimer)
+
+    def test_core_metadata_reclamation_eligibility_and_workspace_replacement(self) -> None:
+        from tensorrt_llm._torch.attention.metadata.base import _Registry
+        from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+        from tensorrt_llm._torch.attention.metadata.draft.base import DraftMetadata
+
+        def _make_core(*, with_draft: bool) -> TrtllmCoreMetadata:
+            core = object.__new__(TrtllmCoreMetadata)
+            object.__setattr__(core, "_registry", _Registry())
+            core.workspace = torch.empty(4096, dtype=torch.int8)
+            core.workspace_reclaimable = True
+            core.is_cuda_graph = False
+            object.__setattr__(
+                core,
+                "get_metadata",
+                lambda cls: object() if (with_draft and cls is DraftMetadata) else None,
+            )
+            return core
+
+        core_without_draft = _make_core(with_draft=False)
+        self.warmup._metadata.attn_metadata = core_without_draft
+        with patch.dict(os.environ, {"TRTLLM_RECLAIM_WORKSPACE": "1"}):
+            self.freeze()
+        self.reclaimer_class.assert_called_once_with(core_without_draft)
+        self.assertIs(self.engine._eager_workspace_reclaimer, self.reclaimer_class.return_value)
+
+        core_with_draft = _make_core(with_draft=True)
+        self.warmup._metadata.attn_metadata = core_with_draft
+        with patch.dict(os.environ, {"TRTLLM_RECLAIM_WORKSPACE": "1"}):
+            self.freeze()
+        self.assertIsNone(self.engine._eager_workspace_reclaimer)
+
+        with (
+            patch("torch.cuda.is_current_stream_capturing", return_value=False),
+            patch("torch.cuda.current_device", return_value=0),
+            patch("torch.cuda.current_stream", return_value=object()),
+            patch.object(torch.Tensor, "record_stream"),
+        ):
+            reclaimer = EagerWorkspaceReclaimer(core_without_draft)
+            with reclaimer.forward(core_without_draft):
+                core_without_draft.workspace.resize_(16384)
+            old_workspace = core_without_draft.workspace
+            for _ in range(3):
+                with reclaimer.forward(core_without_draft):
+                    core_without_draft.workspace.resize_(8192)
+            self.assertIsNot(core_without_draft.workspace, old_workspace)
+            self.assertEqual(core_without_draft.workspace.untyped_storage().nbytes(), 8192)
 
 
 if __name__ == "__main__":

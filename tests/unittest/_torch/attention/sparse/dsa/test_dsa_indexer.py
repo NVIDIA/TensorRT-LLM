@@ -6261,3 +6261,176 @@ def test_mtp_shared_rows_are_the_inline_statements(
 
     assert torch.equal(seam_buffer, buffer)
     assert torch.equal(got.shared_topk_indices, expected.shared_topk_indices)
+
+
+@pytest.mark.cpu_only
+def test_dsa_metadata_active_width_ratio_slot_mapping_and_dsl_block_table_expansion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify active gen width, ratio-4 slot preservation vs ratio-1 write, and DSL row expansion."""
+    from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
+    from tensorrt_llm._torch.attention.metadata.dsa import DSAMetadata
+
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.attention.backends.sparse.dsa.indexer.use_cute_dsl_paged_mqa_logits",
+        lambda requested: requested,
+    )
+    meta = DSAMetadata.__new__(DSAMetadata)
+    Metadata.__init__(meta, _Registry(), SimpleNamespace())
+    meta.max_draft_tokens = 3
+    meta.has_indexer = True
+    meta.sparse_metadata_params = SimpleNamespace(use_cute_dsl_paged_mqa_logits=True)
+    meta._tokens_per_block = 64
+    meta._group_remap_batched = {}
+    meta._cached_pool_view = None
+    meta._pool_view_cache_valid = False
+    meta.indexer_quant_block_size = 128
+    meta.use_fp8_ds_mla = False
+    meta.skip_indexer_for_ctx_reqs = False
+    meta.skip_indexer_for_gen_reqs = False
+    meta.is_cuda_graph = False
+    meta.use_fused_decode_metadata = False
+    meta.expand_for_dsl = True
+    meta.dsl_kernel_atoms = 1
+    meta.dsl_expand_factor = 2
+    meta.num_sms = 1
+    meta.indexer_k_cache_block_offsets = torch.tensor(
+        [[10, 11], [20, 21], [30, 31]], dtype=torch.int32
+    )
+    meta.slot_mapping_fp8 = torch.full((8,), -99, dtype=torch.int64)
+    meta.slot_mapping_scale = torch.full((8,), -88, dtype=torch.int64)
+    meta.gen_kv_indptr = torch.zeros(4, dtype=torch.int64)
+    meta.gen_past_kv_indptr = torch.zeros(4, dtype=torch.int64)
+    meta.gen_cached_token_indptr = torch.zeros(4, dtype=torch.int64)
+    meta.kv_lens_expanded_cuda = torch.zeros(8, dtype=torch.int32)
+    meta.block_table_expanded = torch.zeros((8, 2), dtype=torch.int32)
+    meta.scheduler_metadata_buffer = torch.zeros((2, 2), dtype=torch.int32)
+    meta.req_idx_per_token = torch.tensor([0, 0, 0, 1, 1, 2, 2], dtype=torch.int32)
+    meta.kv_lens_cuda_2d = torch.full((2, 4), -1, dtype=torch.int32)
+    meta._schedule_expanded_rows = lambda num_rows: None
+    meta._compute_kv_lens_row_reorder = lambda: None
+    meta.prepare_dense_topk_indices = lambda kv_lens, device=False: None
+    meta.ragged_row_kv_lens = lambda num_tokens: None
+    meta._invalidate_pool_view_cache = lambda: None
+
+    manager = SimpleNamespace(index_head_dim=128, use_fp4=False)
+    # Mixed batch: 1 context (len 3) + 2 generations (active width 2 -> 4 gen tokens).
+    core = SimpleNamespace(
+        kv_cache_manager=manager,
+        num_contexts=1,
+        num_generations=2,
+        num_seqs=3,
+        num_ctx_tokens=3,
+        num_tokens=7,
+        seq_lens_cuda=torch.tensor([3, 2, 2], dtype=torch.int32),
+        kv_lens_cuda=torch.tensor([3, 10, 12], dtype=torch.int32),
+    )
+    meta._core = core
+
+    # Active width 2 and 1 under max_draft_tokens=3.
+    assert meta.gen_token_stride == 2
+    assert meta.gen_token_repeat_list() == [2, 2]
+    assert meta.update_indexer_kv_lens_2d(core.kv_lens_cuda[1:]).tolist() == [[10, 10], [12, 12]]
+    assert meta.kv_lens_cuda_2d.tolist() == [[10, 10, -1, -1], [12, 12, -1, -1]]
+    core.num_tokens = 5  # 3 ctx + 2 * 1 gen
+    assert meta.gen_token_stride == 1
+    assert meta.gen_token_repeat_list() == [1, 1]
+    assert meta.update_indexer_kv_lens_2d(core.kv_lens_cuda[1:] + 1).tolist() == [[11], [13]]
+    assert meta.kv_lens_cuda_2d.tolist() == [[11, 10, -1, -1], [13, 12, -1, -1]]
+    core.num_tokens = 7
+
+    # Ratio-4 preserves staged slot mappings; ratio-1 overwrites them.
+    with patch(
+        "tensorrt_llm._torch.attention.metadata.dsa.get_paged_mqa_logits_metadata",
+        return_value=torch.zeros((2, 2), dtype=torch.int32),
+    ):
+        meta._indexer_compress_ratio = 4
+        meta.derive_from_lengths()
+        assert meta.slot_mapping_fp8[:7].tolist() == [-99] * 7
+        assert meta.slot_mapping_scale[:7].tolist() == [-88] * 7
+
+        meta._indexer_compress_ratio = 1
+        meta.derive_from_lengths()
+        # Each block stores 64 FP8 keys of 128 bytes followed by 64 FP32 scales.
+        slots = [(10, 0), (10, 1), (10, 2), (20, 8), (20, 9), (30, 10), (30, 11)]
+        block_bytes = 64 * (128 + 4)
+        assert meta.slot_mapping_fp8[:7].tolist() == [
+            block * block_bytes + row * 128 for block, row in slots
+        ]
+        assert meta.slot_mapping_scale[:7].tolist() == [
+            block * block_bytes + 64 * 128 + row * 4 for block, row in slots
+        ]
+
+        # Mixed batch + dsl_expand_factor=2 duplicates generation block-table rows.
+        expected_bt = torch.tensor([[20, 21], [20, 21], [30, 31], [30, 31]], dtype=torch.int32)
+        assert torch.equal(meta.block_table_expanded[:4], expected_bt)
+        assert meta.kv_lens_expanded_cuda[:4].tolist() == [10, 10, 12, 12]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    (
+        "num_contexts",
+        "num_generations",
+        "kv_lens",
+        "num_extra_kv_tokens",
+        "compress_ratio",
+        "enable_indexer_skip",
+        "expected_ctx",
+        "expected_gen",
+    ),
+    [
+        pytest.param(1, 0, [16], 0, 1, True, True, False, id="ctx_at_limit"),
+        pytest.param(0, 1, [16], 0, 1, True, False, True, id="gen_at_limit"),
+        pytest.param(0, 1, [17], 0, 1, True, False, False, id="gen_over_limit"),
+        pytest.param(1, 1, [12, 13], 4, 1, True, True, False, id="mixed_with_extra_kv"),
+        pytest.param(1, 1, [8, 8], 0, 4, True, False, False, id="ratio_4_disables_skip"),
+        pytest.param(1, 1, [8, 8], 0, 1, False, False, False, id="skip_disabled"),
+    ],
+)
+def test_dsa_metadata_prepare_for_skip_indexer_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    num_contexts: int,
+    num_generations: int,
+    kv_lens: list[int],
+    num_extra_kv_tokens: int,
+    compress_ratio: int,
+    enable_indexer_skip: bool,
+    expected_ctx: bool,
+    expected_gen: bool,
+) -> None:
+    """Check dense top-k allocation and per-phase skipping at the top-k boundary."""
+    from tensorrt_llm._torch.attention.metadata.base import Metadata, _Registry
+    from tensorrt_llm._torch.attention.metadata.dsa import DSAMetadata
+
+    monkeypatch.setattr("tensorrt_llm._torch.attention.metadata.dsa.prefer_pinned", lambda: False)
+    config = SimpleNamespace(max_num_requests=2, max_num_sequences=2, max_num_tokens=2)
+    meta = DSAMetadata.__new__(DSAMetadata)
+    Metadata.__init__(meta, _Registry(), config)
+    meta.get_buffer = lambda shape, dtype, name: torch.zeros(shape, dtype=dtype)
+    meta.sparse_metadata_params = SimpleNamespace(has_shared_indexer_layers=False)
+    meta.max_draft_tokens = 0
+    meta.has_indexer = True
+    meta.num_sms = 1
+    meta.needs_gvr_prior = False
+    meta.enable_indexer_skip = enable_indexer_skip
+    meta._indexer_compress_ratio = compress_ratio
+    meta.num_sparse_topk = 16
+    meta._core = SimpleNamespace(
+        num_contexts=num_contexts,
+        num_generations=num_generations,
+        num_seqs=num_contexts + num_generations,
+        kv_cache_params=SimpleNamespace(num_extra_kv_tokens=num_extra_kv_tokens),
+    )
+
+    meta._create_buffers(SimpleNamespace(max_blocks_per_seq=1))
+    for name in ("topk_indices_buffer", "host_topk_indices_buffer"):
+        buffer = getattr(meta, name, None)
+        if enable_indexer_skip and compress_ratio == 1:
+            assert buffer.shape == (config.max_num_tokens, meta.num_sparse_topk)
+        else:
+            assert buffer is None
+
+    meta.prepare_for_skip_indexer(torch.tensor(kv_lens, dtype=torch.int32))
+    assert meta.skip_indexer_for_ctx_reqs is expected_ctx
+    assert meta.skip_indexer_for_gen_reqs is expected_gen

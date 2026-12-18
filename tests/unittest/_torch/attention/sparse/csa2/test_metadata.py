@@ -3522,6 +3522,242 @@ def test_selected_decode_prepare_controls_indexer_dispatch(
     assert calls == [True, False, False]
 
 
+@pytest.mark.cpu_only
+def test_metadata_v2_replay_preserves_live_speculative_kv_lifecycle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from tensorrt_llm._torch.attention.backends import interface as interface_module
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.decoder_replay import DecoderReplayPlan
+    from tensorrt_llm._torch.attention.backends.sparse.csa2.params import (
+        CSA2Layout,
+        CSA2MetadataParams,
+    )
+    from tensorrt_llm._torch.attention.metadata import core as core_module
+    from tensorrt_llm._torch.attention.metadata import csa2 as csa2_module
+    from tensorrt_llm._torch.attention.metadata.base import build_metadata
+    from tensorrt_llm._torch.attention.metadata.batch_inputs import BatchInputs, MetadataConfig
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+    from tensorrt_llm._torch.attention.metadata.sparse import SparseMetadata
+    from tensorrt_llm._torch.metadata import KVCacheParams
+
+    orig_empty = torch.empty
+
+    def cpu_empty(*args: object, **kwargs: object) -> torch.Tensor:
+        if kwargs.get("device") == "cuda":
+            kwargs = {**kwargs, "device": "cpu"}
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(
+        interface_module.AttentionMetadata,
+        "get_empty",
+        staticmethod(
+            lambda buffers, tensor_shape, dtype, cache_name, capture_graph=False: torch.zeros(
+                tensor_shape, dtype=dtype
+            )
+        ),
+    )
+    monkeypatch.setattr(torch, "empty", cpu_empty)
+    monkeypatch.setattr(core_module, "prefer_pinned", lambda: False)
+    monkeypatch.setattr(csa2_module, "apply_decoder_swa_floor", lambda meta, starts: None)
+
+    kv_mgr = SimpleNamespace(
+        num_pools=1,
+        max_blocks_per_seq=16,
+        max_seq_len=1024,
+        tokens_per_block=128,
+        host_kv_cache_block_offsets=torch.zeros((1, 4, 2, 16), dtype=torch.int32),
+        copy_batch_block_offsets=lambda *args, **kwargs: None,
+        swa_publication_token=object(),
+        open_swa_publication=lambda: object(),
+    )
+    cfg = MetadataConfig(
+        max_num_requests=4,
+        max_num_tokens=512,
+        max_num_sequences=4,
+        kv_cache_manager=kv_mgr,
+        sparse_metadata_params=CSA2MetadataParams(
+            layout=CSA2Layout((0, 1), (1,), (1,), window_size=128)
+        ),
+    )
+    root = build_metadata([TrtllmCoreMetadata, SparseMetadata, CSA2Metadata], cfg)
+    core = root.get_metadata(TrtllmCoreMetadata)
+    csa2 = root.get_metadata(CSA2Metadata)
+    assert core is not None and csa2 is not None
+    graph = core.create_cuda_graph_metadata(1).get_metadata(CSA2Metadata)
+    assert graph is not None
+    assert graph._csa2_query_tiles is csa2._csa2_query_tiles
+    assert graph._csa2_family_workspaces is csa2._csa2_family_workspaces
+    assert graph._csa2_prims_ts_arenas is csa2._csa2_prims_ts_arenas
+
+    def stub_prepare_csa2(*, swa_publication=None) -> None:
+        csa2._csa2_forward_serial = getattr(csa2, "_csa2_forward_serial", 0) + 1
+        csa2.csa2_indices = {}
+        csa2.csa2_candidates = {}
+        csa2.csa2_candidate_blocks = {}
+        csa2.csa2_candidate_counts = {}
+        csa2._csa2_last_layer = None
+
+    waited = []
+    stream = SimpleNamespace(wait_event=waited.append)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    object.__setattr__(csa2, "prepare_csa2", stub_prepare_csa2)
+    object.__setattr__(csa2, "_copy_csa2_tensor", lambda name, tensor: tensor)
+    object.__setattr__(csa2, "set_decoder_query_boundary", lambda layer: None)
+
+    # Sequence lengths [400, 7, 6], 2 contexts, window 128 -> first context keeps last 128 rows.
+    seq_lens = torch.tensor([400, 7, 6], dtype=torch.int)
+    kv_offsets = torch.tensor([-2], dtype=torch.int32)
+    step = BatchInputs(
+        seq_lens=seq_lens,
+        num_contexts=2,
+        request_ids=[1, 2, 3],
+        prompt_lens=[400, 7, 10],
+        kv_cache_params=KVCacheParams(use_cache=True, num_cached_tokens_per_seq=[0, 0, 10]),
+        kv_lens_offsets=kv_offsets,
+        stage_host=True,
+    )
+    root.prepare_all(step)
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert core.inputs is step
+
+    total_rows = 400 + 7 + 6
+    csa2.csa2_indices = {0: torch.arange(total_rows, dtype=torch.int32).unsqueeze(1)}
+    csa2.csa2_candidates = {0: torch.arange(total_rows, dtype=torch.int32).unsqueeze(1)}
+    csa2.csa2_candidate_blocks = {0: torch.arange(total_rows, dtype=torch.int32).unsqueeze(1)}
+    csa2.csa2_candidate_counts = {0: torch.arange(total_rows, dtype=torch.int32)}
+    published = object()
+    csa2.publish_candidates_event(0, published)
+    csa2.csa2_precomputed_kv_layers = {0}
+    csa2._csa2_last_layer = 5
+
+    replay_rows = torch.cat(
+        [
+            torch.arange(400 - 128, 400, dtype=torch.int64),
+            torch.arange(400, 407, dtype=torch.int64),
+            torch.arange(407, 413, dtype=torch.int64),
+        ]
+    )
+    plan = DecoderReplayPlan(
+        rows=replay_rows,
+        replay_seq_lens=torch.tensor([128, 7, 6], dtype=torch.int),
+        replay_num_cached=[272, 0, 10],
+        saved_seq_lens=seq_lens.clone(),
+        saved_num_cached=[0, 0, 10],
+        replay_prompt_lens=[128, 7, 10],
+        saved_prompt_lens=[400, 7, 10],
+        num_encoder_tokens=total_rows,
+        swa_floors=[272, 0, 0],
+    )
+
+    enter_decoder_replay(root, plan, first_layer=1)
+    assert waited == [published]
+    assert core.seq_lens_cuda.tolist() == [128, 7, 6]
+
+    # Narrowed publications and live speculative KV endpoint (10 + 6 - 2 = 14) are preserved.
+    assert csa2.csa2_indices[0].squeeze(1).tolist() == replay_rows.tolist()
+    assert csa2.csa2_candidates[0].squeeze(1).tolist() == replay_rows.tolist()
+    assert csa2.csa2_candidate_blocks[0].squeeze(1).tolist() == replay_rows.tolist()
+    assert csa2.csa2_candidate_counts[0].tolist() == replay_rows.tolist()
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert core.num_tokens == 141
+    assert csa2.kv_cache_params.num_cached_tokens_per_seq == [272, 0, 10]
+    assert csa2.prompt_lens == [128, 7, 10]
+
+    exit_decoder_replay(root, plan)
+    assert core.seq_lens_cuda.tolist() == seq_lens.tolist()
+    assert core.base_seq_lens_cuda[:3].tolist() == seq_lens.tolist()
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert core.inputs is step
+    assert core.num_tokens == total_rows
+    assert csa2.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 10]
+    assert csa2.prompt_lens == [400, 7, 10]
+    assert csa2.csa2_replay_query_rows is None
+
+    # Zero-replay-token branch: begin_decoder_replay returns None and exit restores state cleanly.
+    zero_plan = replace(
+        plan,
+        rows=torch.empty((0,), dtype=torch.int64),
+        replay_seq_lens=torch.tensor([0, 0, 0], dtype=torch.int),
+        replay_num_cached=[400, 7, 16],
+        replay_prompt_lens=[0, 0, 10],
+    )
+    assert csa2.begin_decoder_replay(zero_plan, first_layer=1) is None
+    assert core.num_tokens == 0
+    assert csa2.csa2_replay_query_rows.numel() == 0
+    csa2.exit_decoder_replay(zero_plan)
+    assert core.inputs is step
+    assert core.num_tokens == total_rows
+    assert core.kv_lens_cuda_runtime.tolist() == [400, 7, 14]
+    assert csa2.kv_cache_params.num_cached_tokens_per_seq == [0, 0, 10]
+    assert csa2.prompt_lens == [400, 7, 10]
+
+
+@pytest.mark.cpu_only
+def test_metadata_v2_owner_staging_epoch_and_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    from tensorrt_llm._torch.attention.metadata.base import _Registry
+    from tensorrt_llm._torch.attention.metadata.core import TrtllmCoreMetadata
+    from tensorrt_llm._torch.attention.metadata.csa2 import CSA2Metadata
+
+    registry = _Registry()
+    root = object.__new__(TrtllmCoreMetadata)
+    object.__setattr__(root, "_registry", registry)
+    owner = object.__new__(CSA2Metadata)
+    object.__setattr__(owner, "_registry", registry)
+    registry.add(root)
+    registry.add(owner)
+
+    root.kv_cache_manager = object()
+    root.is_cuda_graph = False
+    owner._csa2_stage_epoch = 1
+    registry.sealed = True
+
+    tile = object.__new__(CSA2TrtllmMetadata)
+    tile.prepared_lens = torch.zeros(4, dtype=torch.int32)
+    tile.num_sparse_topk = 16
+    tile.is_cuda_graph = False
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+
+    entry1, compact1 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    entry2, compact2 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    entry3, scale1 = tile._stage_scratch(root, "g_eager", 4, "scale_serial")
+    entry4, scale2 = tile._stage_scratch(root, "g_eager", 4, "scale_serial")
+    assert compact1 is True and compact2 is False
+    assert scale1 is True and scale2 is False
+    assert entry1 is entry2 is entry3 is entry4
+
+    # Advancing only the owner's epoch invalidates both serial and scale_serial.
+    owner._csa2_stage_epoch = 2
+    _, compact3 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    _, scale3 = tile._stage_scratch(root, "g_eager", 4, "scale_serial")
+    assert compact3 is True and scale3 is True
+
+    # A fresh set of selections also invalidates scratch within the same epoch.
+    owner.csa2_indices = {}
+    _, compact4 = tile._stage_scratch(root, "g_eager", 4, "serial")
+    assert compact4 is True
+
+    # Add a graph-reserved group, then release the eager context tile.
+    tile.is_cuda_graph = True
+    tile._stage_scratch(root, "g_graph", 4, "serial")
+    assert ("g_eager", 4, 16) in owner._csa2_stage_groups
+    assert ("g_graph", 4, 16) in owner._csa2_stage_groups
+    assert owner._csa2_stage_groups[("g_eager", 4, 16)]["graph_reserved"] is False
+    assert owner._csa2_stage_groups[("g_graph", 4, 16)]["graph_reserved"] is True
+
+    eager_tile = SimpleNamespace(
+        _csa2_graph_reserved=False, num_sparse_topk=16, workspace=torch.empty(1)
+    )
+    owner._csa2_query_tiles = {(0, 0, 4, 0, True, 0, 0, 0, 0): eager_tile}
+    owner._release_context_tiles()
+    assert ("g_eager", 4, 16) not in owner._csa2_stage_groups
+    assert ("g_graph", 4, 16) in owner._csa2_stage_groups
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 @torch.inference_mode()
 def test_prims_ts_metadata_main_bank_rows() -> None:
