@@ -48,13 +48,17 @@ def test_fused_queue_finalizer_skips_debug_hook(monkeypatch: pytest.MonkeyPatch)
     debug.assert_not_called()
 
 
-def test_fused_queue_explicit_close_reports_stats(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_fused_queue_explicit_close_before_finalization(monkeypatch: pytest.MonkeyPatch) -> None:
     queue = ipc_module.FusedIpcQueue(address=("inproc://explicit-close", None), is_server=True)
     monkeypatch.setattr(ipc_module, "enable_llm_debug", lambda: True)
+    close = Mock(wraps=queue.queue.close)
+    monkeypatch.setattr(queue.queue, "close", close)
     stats = Mock()
     monkeypatch.setattr(queue, "print_fuse_stats", stats)
 
     queue.close()
+    queue.__del__()
+    close.assert_called_once_with()
     stats.assert_called_once()
     assert queue.queue.socket is None
     assert queue.queue.context is None

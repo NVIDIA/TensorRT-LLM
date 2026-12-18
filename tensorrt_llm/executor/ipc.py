@@ -1184,5 +1184,6 @@ class FusedIpcQueue:
 
     def close(self):
         self._close_resources()
+        self._skip_del_close = True
         if enable_llm_debug():
             self.print_fuse_stats()
