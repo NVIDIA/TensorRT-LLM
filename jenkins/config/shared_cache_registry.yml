@@ -1,0 +1,47 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Declarative registry for cross-job shared CI caches on Enroot Slurm clusters.
+# Read and validated by jenkins/scripts/shared_cache_registry.py.
+#
+# Keys:
+#   root_subdir      Relative path under ${cluster.scratchPath} that owns all app caches.
+#   apps             List of registered cache applications.
+#     name             Unique application identifier ([a-z0-9][a-z0-9_-]*).
+#     owner            Maintainer handle responsible for cache key and client correctness.
+#     version          Active store directory version (bump to cut over to a clean store).
+#     mount_path       Absolute container mount path under /ci-cache/.
+#     local_dir        Optional node-local staging directory under /tmp/.
+#     host_mode        Expected host directory mode ("0700" or "0755"; no group/other write).
+#     pre_merge_mode   Mount mode for pre-merge runs ("ro" or "none").
+#     post_merge_mode  Mount mode for post-merge runs ("rw", "ro", or "none").
+#     enabled_clusters Enroot Slurm cluster names where this app is active.
+#     quota_gb         Logical soft quota in GiB used for maintenance alerting.
+#     max_files        Logical soft file count cap used for maintenance alerting.
+#     max_ttl_days     Maximum retention in days (hard cap: 30 days for MARS stale policy).
+#     load_timeout_s   Timeout in seconds for stage startup load.
+#     store_timeout_s  Timeout in seconds for post-merge store.
+#     gc               Maintenance garbage-collection configuration (mode: ttl | custom).
+
+root_subdir: users/svc_tensorrt/ci_cache
+
+apps:
+  - name: kernel_cache
+    owner: "@chenfeiz0326"
+    version: test
+    mount_path: /ci-cache/kernel_cache
+    local_dir: /tmp/trtllm_kernel_cache
+    host_mode: "0700"
+    pre_merge_mode: ro
+    post_merge_mode: rw
+    enabled_clusters:
+      - nsc-lhr
+      - nsc-svg
+    quota_gb: 30
+    max_files: 300000
+    max_ttl_days: 10
+    load_timeout_s: 900
+    store_timeout_s: 1500
+    gc:
+      mode: custom
+      command: "python3 -I tensorrt_llm/kernel_cache.py prune --store {dir}"

@@ -114,6 +114,11 @@ env | sort | sed -E 's/^([^=]*(TOKEN|SECRET|PASSWORD|CREDENTIALS)[^=]*)=.*/\1=<r
 
 echo "Full Command: $pytestCommand"
 
+if [ -f "$llmSrcNode/jenkins/scripts/slurm_shared_cache.sh" ]; then
+    source "$llmSrcNode/jenkins/scripts/slurm_shared_cache.sh"
+    shared_cache_init
+fi
+
 # For single-node test runs or disaggregated benchmark/server runs, clear all
 # environment variables related to Slurm and MPI. This prevents test processes
 # (e.g., pytest) from incorrectly initializing MPI when running under a
@@ -188,6 +193,9 @@ slurm_wait_all_ranks
 if [ "$_sync_ntasks" -gt 1 ]; then
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"rank_sync\",\"start_ms\":${_sync_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"ntasks\":${_sync_ntasks}}}"
 fi
+if declare -F shared_cache_export >/dev/null 2>&1; then
+    shared_cache_export
+fi
 
 # The MPI launcher strips SLURM_* before it starts pytest. Keep the allocation
 # size available to the CBTS coordinator without exposing MPI runtime state.
@@ -232,6 +240,9 @@ if [ "${SLURM_PROCID:-0}" -eq 0 ]; then
     python3 "$llmSrcNode/tests/test_common/s3_output.py" \
         --drain-spool "$jobWorkspace" || true
     _emit_run_phase_line "{\"v\":1,\"layer\":\"L3\",\"kind\":\"phase\",\"phase_id\":\"post_pytest_drain\",\"start_ms\":${_drain_start_ms},\"end_ms\":$(_run_phase_now_ms),\"meta\":{\"pytest_exit_code\":${pytest_exit_code}}}"
+fi
+if declare -F shared_cache_finish >/dev/null 2>&1; then
+    shared_cache_finish "$pytest_exit_code"
 fi
 
 # Only single-task pytest failures are eligible for a TOT waive check. The refresh
