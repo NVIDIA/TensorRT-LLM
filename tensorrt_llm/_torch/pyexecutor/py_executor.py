@@ -3889,6 +3889,7 @@ class PyExecutor:
             self._release_torch_mem_fraction()
         self._closed = True
         _LIVE_EXECUTORS.discard(self)
+        self._mm_encoder_reuse_cache = None
         # The snapshot above keeps the model owners reachable for the outer
         # worker's collective terminal cleanup.
         del self.model_engine

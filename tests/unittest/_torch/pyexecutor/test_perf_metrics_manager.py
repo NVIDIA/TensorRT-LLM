@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, call
 
 import pytest
 import torch
+from _torch.pyexecutor.executor_test_utils import make_partial_executor
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
@@ -90,6 +91,22 @@ def test_encoder_stats_carry_the_reuse_cache_totals(encoder_cache_max_bytes: int
     assert PyExecutor._take_mm_encoder_stats(executor) == (
         expected if encoder_cache_max_bytes else None
     )
+
+
+def test_shutdown_releases_encoder_stats_cache() -> None:
+    executor = make_partial_executor(
+        _closed=False,
+        model_engine=object(),
+        _resources_released=False,
+        _release_execution_resources=MagicMock(return_value=True),
+        _mm_encoder_reuse_cache=TensorLRUCache(64),
+        perf_manager=PerfMetricsManager(enabled=False),
+    )
+
+    executor.shutdown()
+    assert executor._mm_encoder_reuse_cache is None
+    executor.shutdown()
+    assert executor._take_mm_encoder_stats() is None
 
 
 class _FakeEvent:
