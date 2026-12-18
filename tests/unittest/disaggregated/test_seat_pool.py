@@ -356,6 +356,14 @@ def test_routing_key_carries_the_conversation_id_with_shortest_previous_turn():
     assert router.routing_key(request)["conversation_id"] == "c1"
     assert "conversation_id" not in router.routing_key(CompletionRequest(model="m", prompt="x"))
     assert "conversation_id" not in _router().routing_key(request)
+    child = CompletionRequest(
+        model="m",
+        prompt="x",
+        conversation_params=ConversationParams(
+            conversation_id="child", subagent_affinity_id="parent"
+        ),
+    )
+    assert router.routing_key(child)["conversation_id"] == "parent"
 
 
 @pytest.mark.asyncio
@@ -536,6 +544,26 @@ async def test_cancellation_releases_queue_place_and_seat():
     with pytest.raises(asyncio.CancelledError):
         await late
     assert router._get_server_load("s0") == 0 and router._req_routing_table == {}
+
+
+@pytest.mark.asyncio
+async def test_cancelled_placement_keeps_the_conversation_size():
+    """A placement whose only caller was cancelled frees its seat without resizing."""
+    clock = _Clock()
+    router = _router(servers=("s0",), seats=1, order="shortest_previous_turn")
+    router._pool._clock = clock
+    await router.get_next_server_by_key({"conversation_id": "c"}, req_id=1)
+    clock.now += 2.0
+    await router.finish_request_by_id(1)
+    await router.get_next_server_by_key({}, req_id=2)
+    late = asyncio.create_task(router.get_next_server_by_key({"conversation_id": "c"}, req_id=3))
+    await _settle()
+    await router.finish_request_by_id(2)
+    clock.now += 50.0
+    late.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await late
+    assert router._get_server_load("s0") == 0 and router._pool._sizes == {"c": 2.0}
 
 
 @pytest.mark.asyncio
