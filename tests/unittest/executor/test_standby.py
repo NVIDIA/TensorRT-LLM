@@ -273,11 +273,20 @@ def test_late_memory_completion_fails_closed(
     monkeypatch.setattr(standby, "time", SimpleNamespace(monotonic=clock))
     kill = Mock()
     monkeypatch.setattr(hang_detector, "propagate_hard_kill", kill)
+
+    class DeferredTimer(threading.Timer):
+        def start(self) -> None:
+            # Defer dispatch until join, keeping Timer.run's cancellation check.
+            self.interval = 0
+
+        def join(self, timeout: float | None = None) -> None:
+            self.run()
+
+    monkeypatch.setattr(threading, "Timer", DeferredTimer)
     sleep = worker.sleep
 
     def late_mutation(tags: list[str]) -> None:
         owner.begin_mutation()
-        # Advance the command clock ahead of the real watchdog thread.
         clock.return_value = 2.0
         if action == "wake":
             queue.begin_wakeup_transition(tags)
@@ -286,7 +295,7 @@ def test_late_memory_completion_fails_closed(
         sleep(tags)
 
     setattr(worker, "wakeup" if action == "wake" else "sleep", late_mutation)
-    result = cmd(action, tags=["model"], timeout_seconds=0.05)
+    result = cmd(action, tags=["model"], timeout_seconds=1)
     assert result["phase"] == result["memory_state"].upper() == "FAILED"
     assert "deadline expired" in result["last_error"]
     assert not queue.can_enqueue_request()
