@@ -824,6 +824,7 @@ def _assert_handles_are_different(x: dict | None, y: dict | None) -> None:
     # the tensor's contents), while others should actually differ (those pertaining to the underlying
     # storage).
     matching_keys = [
+        "device_uuid",
         "dtype",
         "event_sync_required",
         "method_key",
@@ -836,6 +837,9 @@ def _assert_handles_are_different(x: dict | None, y: dict | None) -> None:
         "tensor_size",
         "tensor_stride",
     ]
+    optional_matching_keys = [
+        "host_id",
+    ]
 
     different_keys = [
         "event_handle",
@@ -845,10 +849,16 @@ def _assert_handles_are_different(x: dict | None, y: dict | None) -> None:
         "storage_offset_bytes",
     ]
 
-    assert set(matching_keys + different_keys) == x.keys() == y.keys()
+    required_keys = set(matching_keys + different_keys)
+    assert x.keys() == y.keys()
+    assert required_keys <= x.keys(
+    ) <= required_keys | set(optional_matching_keys)
 
     for key in matching_keys:
         assert x[key] == y[key]
+    for key in optional_matching_keys:
+        if key in x:
+            assert x[key] == y[key]
     for key in different_keys:
         assert x[key] != y[key]
 

@@ -77,9 +77,15 @@ def uses_static_fp8(model_config: DiffusionModelConfig) -> bool:
 
 
 def _cosmos3_cute_dsl_backend(quant_attention_config: Optional[Any]) -> str:
-    """The generation attention runs DeCo-Attention unquantized on VANILLA."""
-    if get_quant_algorithm(quant_attention_config) == "deco_attention":
-        return "VANILLA"
+    """Return CUTEDSL; DeCo-Attention with NVFP4 PV (SM120 only) raises."""
+    if (
+        get_quant_algorithm(quant_attention_config) == "deco_attention"
+        and quant_attention_config.v_dtype == "nvfp4"
+    ):
+        raise ValueError(
+            "Cosmos3 with DeCo-Attention does not support v_dtype nvfp4. Use v_dtype fp8 or "
+            "attention backend VANILLA."
+        )
     return "CUTEDSL"
 
 
@@ -838,6 +844,10 @@ class Cosmos3CrossAttention(Attention):
                 num_key_value_heads=num_key_value_heads,
                 head_dim=head_dim,
                 qkv_mode=QKVMode.SEPARATE_QKV if static_fp8 else QKVMode.FUSE_QKV,
+                # Q, K and V project the generated tokens; forward prepends the text K/V afterwards
+                separate_qkv_is_self_attention=True,
+                # Bidirectional generation prepends the understanding K/V after projection.
+                fused_qkv_is_cross_attention=not is_sim,
                 qk_norm=False,
                 qk_norm_mode="per_head",
                 bias=False,
