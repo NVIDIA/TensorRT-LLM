@@ -164,6 +164,33 @@ CONTRACTS = (
         ),
     ),
     Contract(
+        name="serve/_supervised stdlib supervisor core has no heavy runtime imports",
+        importers=(
+            "tensorrt_llm.serve._supervised.protocol",
+            "tensorrt_llm.serve._supervised.proc_manager",
+            "tensorrt_llm.serve._supervised._supervisor_main",
+        ),
+        forbidden=(
+            "torch",
+            "fastapi",
+            "starlette",
+            "uvicorn",
+            "uvloop",
+            "zmq",
+            "mpi4py",
+            "click",
+            "pydantic",
+            "tensorrt_llm.executor",
+            "tensorrt_llm.llmapi",
+            "tensorrt_llm.serve.openai_server",
+        ),
+        fix=(
+            "Keep protocol.py, proc_manager.py, and _supervisor_main.py strictly Python "
+            "stdlib-only so _supervisor_main.py runs via os.execv without importing torch, "
+            "MPI, or HTTP frameworks."
+        ),
+    ),
+    Contract(
         name="serve/_base depends on no server or endpoint module",
         importers=("tensorrt_llm.serve._base",),
         forbidden=(

@@ -16,13 +16,16 @@
 import gc
 import os
 import pickle  # nosec B403
+import socket
 import sys
 import threading
 import time
 import traceback
 from collections.abc import Iterator
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import ExitStack, closing
 from pathlib import Path
+from queue import Empty
 from typing import List, Optional
 
 import zmq
@@ -46,7 +49,7 @@ from .request import (CancellingRequest, GenerationRequest, StartProfileRequest,
                       StopProfileRequest)
 from .rpc_worker_mixin import RpcWorkerMixin
 from .utils import (ErrorResponse, IntraProcessQueue, PostprocWorkerConfig,
-                    RequestError, WorkerCommIpcAddrs,
+                    RequestError, SupervisedWorkerConfig, WorkerCommIpcAddrs,
                     _check_collective_rpc_guard)
 from .worker_process_monitor import capture_worker_process_identity
 from .zmq_wire.transport import StrictProtoWireError, get_zmq_wire_mode
@@ -147,8 +150,24 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
             return
         thread.start()
 
+    supervised_config: Optional[SupervisedWorkerConfig] = None
+    publisher_failure: Optional[Future] = None
+    _publisher_stop_timed_out = False
+    _tokenizer_dir: Optional[str] = None
+
     def await_response_task(self) -> bool:
-        return self._await_response_helper()
+        if self.publisher_failure is None:
+            return self._await_response_helper()
+        try:
+            if self._await_response_helper():
+                return True
+            error = getattr(self.engine, "_event_loop_error", None)
+            raise RuntimeError(
+                "Supervised publisher stopped unexpectedly") from error
+        except Exception as exc:
+            # Return False so ManagedThread cannot retry a failed publication.
+            self.publisher_failure.set_exception(exc)
+            return False
 
     def start(self):
         # Stats and KV events are now fetched on-demand via RPC,
@@ -186,6 +205,9 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                     try:
                         thread = getattr(self, "await_response_thread", None)
                         if thread is not None and thread.is_alive():
+                            if self._publisher_stop_timed_out:
+                                raise RuntimeError(
+                                    "Response publisher is still running")
                             thread.stop()
                             thread.join()
 
@@ -309,6 +331,8 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
         if self.engine is not None:
             thread = getattr(self, "await_response_thread", None)
             if thread is not None and thread.is_alive():
+                if self._publisher_stop_timed_out:
+                    raise RuntimeError("Response publisher is still running")
                 thread.stop()
                 thread.join()
 
@@ -369,6 +393,66 @@ class GenerationExecutorWorker(RpcWorkerMixin, BaseWorker):
                 ScheduledEncoderExecutor
             if isinstance(self.engine, (PyExecutor, ScheduledEncoderExecutor)):
                 self.engine.wait_shutdown()
+
+
+def _supervised_requests(request_queue: IpcQueue, owner_queue: IpcQueue,
+                         worker: GenerationExecutorWorker) -> Iterator[object]:
+    """Wake intake on publisher failure even if both ZMQ sockets stay idle."""
+    failure = worker.publisher_failure
+    assert failure is not None
+    reader, writer = socket.socketpair()
+    with reader, writer:
+        # Closing the writer makes the reader ready without sharing a ZMQ socket.
+        failure.add_done_callback(lambda _: writer.close())
+        yield from _poll_supervised_requests(request_queue, owner_queue, worker,
+                                             reader.fileno(), failure)
+
+
+def _poll_supervised_requests(request_queue: IpcQueue, owner_queue: IpcQueue,
+                              worker: GenerationExecutorWorker, wake_fd: int,
+                              failure: Future) -> Iterator[object]:
+    from .zmq_wire.transport import (ChannelTag, FrameFormatError,
+                                     unpack_raw_frame)
+    from .zmq_wire.worker_bridge import (FrontendPermissionError,
+                                         worker_decode_raw_frame)
+
+    poller = zmq.Poller()
+    poller.register(wake_fd, zmq.POLLIN)
+    poller.register(request_queue.socket, zmq.POLLIN)
+    poller.register(owner_queue.socket, zmq.POLLIN)
+    while True:
+        ready = dict(poller.poll())
+        if failure.done():
+            failure.result()
+        try:
+            if owner_queue.socket in ready:
+                frame = owner_queue.get(timeout=0)
+                tag, sub_tag, payload = unpack_raw_frame(frame.data,
+                                                         owner_queue.hmac_key,
+                                                         verify_hmac=False)
+                if (tag, sub_tag, payload) == (ChannelTag.SHUTDOWN_SENTINEL, 0,
+                                               b""):
+                    return
+            if request_queue.socket not in ready:
+                continue
+            frame = request_queue.get(timeout=0)
+            items = worker_decode_raw_frame(frame.data,
+                                            request_queue.hmac_key,
+                                            worker=worker,
+                                            strict=True,
+                                            verify_hmac=False)
+        except Empty:
+            continue
+        except (FrameFormatError, StrictProtoWireError,
+                FrontendPermissionError) as exc:
+            logger.warning(str(exc))
+            continue
+        for item in items:
+            if failure.done():
+                failure.result()
+            if item is None:
+                return
+            yield item
 
 
 def _incoming_requests(
@@ -433,6 +517,7 @@ def worker_main(
     rpc_addr: Optional[str] = None,
     hmac_key: bytes = b"",
     control_addr: Optional[str] = None,
+    tokenizer_dir: Optional[Path] = None,
 ) -> None:
 
     launch_queues = os.environ.get(LAUNCH_QUEUES_ENV)
@@ -503,7 +588,23 @@ def worker_main(
 
     set_mpi_session_cpp(mpi_comm())
 
-    serve_engine_wire_mode = get_zmq_wire_mode()
+    raw_supervised = getattr(worker_queues, "supervised_config", None)
+    supervised = (raw_supervised if isinstance(
+        raw_supervised, SupervisedWorkerConfig) else None)
+    owner_queue = None
+    if supervised is not None:
+        if postproc_worker_config.enabled:
+            raise StrictProtoWireError(
+                "Supervised workers cannot use postprocess workers")
+        if (not multi_frontend_addrs or worker_process_identities_signal is None
+                or not hmac_key or not control_addr
+                or worker_queues.result_queue_addr != multi_frontend_addrs[0]
+                or worker_queues.resource_governor_queue_addr is not None):
+            raise ValueError("Invalid supervised worker queue mapping")
+        # The general pickle RPC server exposes shutdown. Use only the typed control RPCs.
+        rpc_addr = None
+    serve_engine_wire_mode = "strict" if supervised is not None else get_zmq_wire_mode(
+    )
     if (is_leader and serve_engine_wire_mode == "strict"
             and postproc_worker_config.enabled):
         raise StrictProtoWireError(
@@ -554,6 +655,7 @@ def worker_main(
         # Only set the log level for the leader process, the other processes will
         # inherit the log level from "TLLM_LOG_LEVEL" environment variable
         logger.set_level(log_level)
+    if is_leader and supervised is None:
         request_queue = IpcQueue(
             worker_queues.request_queue_addr,
             is_server=multi_frontend_addrs is not None,
@@ -604,6 +706,45 @@ def worker_main(
     response_shm_token: Optional[str] = None
     worker_publisher_stopped = False
     all_result_lanes_failed = False
+    owner_stopped = False
+
+    def close_supervised_queues(*, publisher_stopped: bool) -> None:
+        if owner_queue is None:
+            return
+        with closing(owner_queue):
+            try:
+                owner_identity = getattr(
+                    getattr(owner_queue, "queue", owner_queue),
+                    "_last_identity", None)
+                if owner_stopped and publisher_stopped and owner_identity is not None:
+                    from .zmq_wire.worker_bridge import send_shutdown_sentinel
+                    if not send_shutdown_sentinel(
+                            owner_queue, sub_tag=1, strict=True):
+                        logger.warning("Owner shutdown ACK delivery failed")
+            finally:
+                try:
+                    request_queue.close()
+                finally:
+                    try:
+                        worker_init_status_queue.close()
+                    finally:
+                        if frontend_result_queues is not None:
+                            if publisher_stopped:
+                                first_err: Optional[BaseException] = None
+                                for lane in frontend_result_queues:
+                                    try:
+                                        lane.close()
+                                    except Exception as exc:
+                                        if first_err is None:
+                                            first_err = exc
+                                if first_err is not None:
+                                    raise first_err
+                            else:
+                                for lane in frontend_result_queues:
+                                    abandon = getattr(lane, "abandon_on_del",
+                                                      None)
+                                    if callable(abandon):
+                                        abandon()
 
     def notify_proxy_threads_to_quit(raise_on_failure: bool = True) -> None:
         nonlocal notified_proxy_threads, worker_publisher_stopped, all_result_lanes_failed
@@ -635,6 +776,8 @@ def worker_main(
                                                  reset_worker_wire_state,
                                                  send_shutdown_sentinel)
             if not publisher_stopped:
+                if worker is not None:
+                    worker._publisher_stop_timed_out = True
                 dump_wire_stats_if_configured()
                 msg = (
                     "await_response_thread did not stop within the shutdown "
@@ -645,6 +788,11 @@ def worker_main(
                 logger.error(msg)
                 if raise_on_failure:
                     raise RuntimeError(msg)
+                return
+            if supervised is not None:
+                # The owner drains and stops all frontends before shutdown.
+                dump_wire_stats_if_configured()
+                reset_worker_wire_state()
                 return
             strict = serve_engine_wire_mode == "strict"
             failed_lanes: list[str] = []
@@ -763,7 +911,54 @@ def worker_main(
     if is_leader and worker_process_identities_signal is not None:
         identities_msg = (worker_process_identities_signal, None,
                           worker_process_identities)
-        if not worker_init_status_queue.notify_with_retry(identities_msg):
+        if supervised is not None:
+            with ExitStack() as resources:
+                worker_init_status_queue = resources.enter_context(
+                    closing(
+                        IpcQueue(worker_queues.worker_init_status_queue_addr,
+                                 is_server=False,
+                                 socket_type=zmq.DEALER,
+                                 name="worker_init_status_queue")))
+                delivered, reply = worker_init_status_queue.notify_with_retry_reply(
+                    identities_msg,
+                    match=lambda ack: isinstance(ack, tuple) and len(
+                        ack) == 2 and ack[0] == "IDENTITIES_ACK" and isinstance(
+                            ack[1], tuple))
+                if not delivered:
+                    raise RuntimeError("Missing rank-zero owner credentials")
+                owner_queue = resources.enter_context(
+                    closing(
+                        IpcQueue(reply[1],
+                                 is_server=True,
+                                 socket_type=zmq.ROUTER,
+                                 name="worker_owner_shutdown_queue",
+                                 serve_engine_wire_strict=True)))
+                request_queue = resources.enter_context(
+                    closing(
+                        IpcQueue(worker_queues.request_queue_addr,
+                                 is_server=True,
+                                 socket_type=zmq.PULL,
+                                 name="worker_request_queue",
+                                 serve_engine_wire_strict=True,
+                                 socket_options={zmq.RCVHWM:
+                                                 supervised.rcvhwm})))
+                frontend_result_queues = [
+                    resources.enter_context(
+                        closing(
+                            FusedIpcQueue(addr,
+                                          is_server=False,
+                                          socket_type=zmq.PUSH,
+                                          name=f"worker_result_queue_{i}",
+                                          serve_engine_wire_strict=True,
+                                          socket_options={
+                                              zmq.SNDHWM: supervised.sndhwm,
+                                              zmq.IMMEDIATE: 1,
+                                              zmq.LINGER: 0
+                                          })))
+                    for i, addr in enumerate(multi_frontend_addrs)
+                ]
+                resources.pop_all()
+        elif not worker_init_status_queue.notify_with_retry(identities_msg):
             # The failed status queue cannot report its own failure. Let this
             # escape through the MPI future so the proxy can observe it.
             raise RuntimeError(
@@ -796,8 +991,17 @@ def worker_main(
                                             info) from None
         # Send error message with confirmation
         error_msg = (e, traceback.format_exc(), info)
-        if not worker_init_status_queue.notify_with_retry(error_msg):
-            logger.error("Failed to deliver error message to proxy")
+        try:
+            if supervised is not None:
+                delivered, _ = worker_init_status_queue.notify_with_retry_reply(
+                    error_msg, match=lambda ack: ack == "ERROR_ACK")
+            else:
+                delivered = worker_init_status_queue.notify_with_retry(
+                    error_msg)
+            if not delivered:
+                logger.error("Failed to deliver error message to proxy")
+        finally:
+            close_supervised_queues(publisher_stopped=True)
         return
 
     # The leader sends responses straight to the proxy unless it post-processes
@@ -841,6 +1045,10 @@ def worker_main(
                                 init_worker_response_shm_token
                             response_shm_token = init_worker_response_shm_token(
                             )
+                        if supervised is not None:
+                            worker.supervised_config = supervised
+                            worker._tokenizer_dir = tokenizer_dir
+                            worker.publisher_failure = Future()
                         worker.set_frontend_result_queues(
                             frontend_result_queues)
                         # Only these ZeroMQ IPC result queues carry serve_engine.v1 frames.
@@ -863,6 +1071,8 @@ def worker_main(
 
                         control_server = ZmqControlServer(
                             worker, control_addr, hmac_key)
+                        if supervised is not None:
+                            control_server.prepare_metadata()
                         control_server.start()
 
                     # Send ready signal with confirmation
@@ -873,7 +1083,13 @@ def worker_main(
                     else:
                         ready_msg = (ready_signal, None,
                                      worker_process_identities)
-                    if not worker_init_status_queue.notify_with_retry(
+                    if supervised is not None:
+                        delivered, _ = worker_init_status_queue.notify_with_retry_reply(
+                            ready_msg, match=lambda ack: ack == "READY_ACK")
+                        if not delivered:
+                            raise RuntimeError(
+                                "Controller did not acknowledge READY")
+                    elif not worker_init_status_queue.notify_with_retry(
                             ready_msg):
                         logger.warning(
                             "Failed to deliver ready signal to proxy, continuing anyway"
@@ -889,10 +1105,11 @@ def worker_main(
                         # Parse each received request while the executor waits on the GPU.
                         request_queue.parse_gate = worker.engine.wait_for_intake_window
 
-                    for req in _incoming_requests(
-                            request_queue,
-                            worker=worker,
-                            serve_engine_wire_mode=serve_engine_wire_mode):
+                    requests = (
+                        _supervised_requests(request_queue, owner_queue, worker)
+                        if owner_queue is not None else _incoming_requests(
+                            request_queue, worker, serve_engine_wire_mode))
+                    for req in requests:
                         if isinstance(req, CancellingRequest):
                             worker.abort_request(req.id)
                         elif isinstance(req, StartProfileRequest):
@@ -945,6 +1162,9 @@ def worker_main(
                                 f"Unknown request type: {type(req)}")
 
                     notify_proxy_threads_to_quit()
+                    if supervised is not None:
+                        if worker.publisher_failure.done():
+                            worker.publisher_failure.result()
 
             except GenerationExecutorWorker.WorkerExit as e:
                 # This will capture by the with-statement and exit normally.
@@ -960,18 +1180,21 @@ def worker_main(
                 if control_server is not None:
                     # Drain control RPCs while the worker context still owns the engine.
                     control_server.close()
+        if is_leader and supervised is not None:
+            owner_stopped = True
     finally:
+        resp_thread = getattr(worker, "await_response_thread", None)
+        publisher_stopped = worker_publisher_stopped or (
+            resp_thread is None or not resp_thread.is_alive())
+        close_supervised_queues(publisher_stopped=publisher_stopped)
         if is_leader and response_shm_token is not None:
-            resp_thread = getattr(worker, "await_response_thread", None)
-            publisher_stopped = worker_publisher_stopped or (
-                resp_thread is None or not resp_thread.is_alive())
             if publisher_stopped:
                 # Sweep rank 0's response SHM token only when no proxy consumer
                 # can still be draining buffered frames (all result lanes failed
                 # or worker exited before notifying proxy threads). Under normal
                 # TLLM_SPAWN_PROXY_PROCESS=1 shutdown the proxy may still be
                 # reading tail frames before the sentinel arrives.
-                if all_result_lanes_failed or not notified_proxy_threads:
+                if owner_stopped or all_result_lanes_failed or not notified_proxy_threads:
                     from .zmq_wire.worker_bridge import \
                         sweep_worker_response_shm
                     sweep_worker_response_shm(response_shm_token)
