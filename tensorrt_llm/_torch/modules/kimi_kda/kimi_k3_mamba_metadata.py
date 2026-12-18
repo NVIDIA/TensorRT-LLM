@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-prepared KDA metadata: packed FlashInfer prefill schedule and replay slots."""
 
+from enum import Enum
 from itertools import accumulate
 
 import torch
@@ -12,6 +13,15 @@ from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.modules.mamba.replay_metadata import ReplaySlotIndices
 from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, expect_landed
+
+
+class KDAVerifyMode(str, Enum):
+    """Speculative verification storage contract between a KDA cache manager and mixer."""
+
+    INTERMEDIATE = "intermediate"
+    FUSED_REPLAY = "fused_replay"
+    MTP_REPLAY = "mtp_replay"
+    CHECKPOINT = "checkpoint"
 
 
 class KimiK3MambaMetadata(Mamba2Metadata):
@@ -82,10 +92,9 @@ class KimiK3MambaMetadata(Mamba2Metadata):
             if request_ids is not None
             else self.state_indices
         )
-        if getattr(kv_cache_manager, "use_kda_replay_update", False) and batch_size > num_contexts:
-            if self._generation_slot_pairs is not None and getattr(
-                kv_cache_manager, "use_kda_mtp_replay", False
-            ):
+        verify_mode = getattr(kv_cache_manager, "kda_verify_mode", KDAVerifyMode.INTERMEDIATE)
+        if verify_mode is not KDAVerifyMode.INTERMEDIATE and batch_size > num_contexts:
+            if self._generation_slot_pairs is not None and verify_mode is KDAVerifyMode.MTP_REPLAY:
                 # The KDA MTP replay reads only the pairs, whatever the slices' alignment.
                 pairs = self._generation_slot_pairs[: batch_size - num_contexts]
                 if device_copy.CHECK_MODE:
