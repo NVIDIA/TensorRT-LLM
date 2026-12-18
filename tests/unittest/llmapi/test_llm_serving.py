@@ -32,23 +32,28 @@ def _stream_payloads_from_chunks(chunks):
 
 
 def test_chat_stream_post_processor_reuses_stream_metadata() -> None:
-    result = GenerationResultBase(123, SamplingParams())
-    output = result._outputs[0]
-    output.text = "x"
-    output.token_ids = [1]
+    def run_stream():
+        result = GenerationResultBase(123, SamplingParams())
+        output = result._outputs[0]
+        output.text = "x"
+        output.token_ids = [1]
 
-    args = ChatPostprocArgs(role="assistant", model="test-model")
-    chunks = chat_stream_post_processor(result, args)
+        args = ChatPostprocArgs(role="assistant", model="test-model")
+        chunks = chat_stream_post_processor(result, args)
 
-    output._last_text_len = len(output.text)
-    output._last_token_ids_len = len(output.token_ids)
-    output.text = "xy"
-    output.token_ids.append(2)
-    chunks += chat_stream_post_processor(result, args)
+        output._last_text_len = len(output.text)
+        output._last_token_ids_len = len(output.token_ids)
+        output.text = "xy"
+        output.token_ids.append(2)
+        chunks += chat_stream_post_processor(result, args)
+        return _stream_payloads_from_chunks(chunks)
 
-    payloads = _stream_payloads_from_chunks(chunks)
-
-    assert {payload["id"] for payload in payloads} == {"chatcmpl-123"}
+    payloads = run_stream()
+    other = run_stream()
+    stream_id = payloads[0]["id"]
+    assert stream_id.startswith("chatcmpl-")
+    assert {payload["id"] for payload in payloads} == {stream_id}
+    assert other[0]["id"] != stream_id
     assert len({payload["created"] for payload in payloads}) == 1
     assert payloads[0]["choices"][0]["delta"]["role"] == "assistant"
     assert payloads[-1]["choices"][0]["delta"]["content"] == "y"
@@ -249,7 +254,8 @@ def test_startup_metrics_by_server_info(
     assert executor.calls == 2
 
 
-def test_openai_completion_list_prompt_stream_reuses_stream_metadata() -> None:
+@pytest.mark.parametrize(("prompt", "expected_indexes"), [("A", {0}), (["A", "B"], {0, 1})])
+def test_openai_completion_stream_reuses_stream_metadata(prompt, expected_indexes) -> None:
     async def run_request():
         generator = _FakeCompletionGenerator()
         server = object.__new__(OpenAIServer)
@@ -262,22 +268,25 @@ def test_openai_completion_list_prompt_stream_reuses_stream_metadata() -> None:
         server._input_proc_executor = None
         server._adjusted_steady_clock = AdjustedSteadyClock()
 
-        request = CompletionRequest(model="test-model", prompt=["A", "B"], stream=True)
+        request = CompletionRequest(model="test-model", prompt=prompt, stream=True)
         response = await server.openai_completion(request, _FakeRawRequest())
         assert isinstance(response, StreamingResponse)
         chunks = [chunk async for chunk in response.body_iterator]
         return generator, _stream_payloads_from_chunks(chunks)
 
     generator, payloads = asyncio.run(run_request())
+    # A second worker starts its own executor ID sequence at 100.
+    _, other = asyncio.run(run_request())
 
     ids = {payload["id"] for payload in payloads}
     created = {payload["created"] for payload in payloads}
     choice_indexes = {payload["choices"][0]["index"] for payload in payloads if payload["choices"]}
 
-    assert len(payloads) == 2
+    assert len(payloads) == len(expected_indexes)
     assert len(ids) == 1
-    assert ids.isdisjoint({"cmpl-100", "cmpl-101"})
+    assert payloads[0]["id"].startswith("cmpl-")
+    assert ids.isdisjoint(payload["id"] for payload in other)
     assert len(created) == 1
-    assert choice_indexes == {0, 1}
+    assert choice_indexes == expected_indexes
     assert {args.stream_response_id for args in generator.postproc_args} == ids
     assert {args.stream_created for args in generator.postproc_args} == created
