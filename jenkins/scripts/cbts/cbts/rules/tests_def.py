@@ -103,10 +103,10 @@ _GLM_SM107_UNIT_DIR = (
 # These additive associations cover component tests in both category/ and
 # ops/category/. Function/class-scoped changes keep their precise AST anchors.
 MODELING_V2_TEST_GROUPS: dict[str, tuple[str, ...]] = {
-    # The H3 fixture uses the rank pool outside the multi_gpu directory.
     "tests/unittest/_torch/visual_gen/multi_gpu/_worker_pool.py": (
         "unittest/_torch/visual_gen/modeling_v2/models/minimax_h3/components/"
         "test_distributed_transformer_and_vae.py",
+        "unittest/_torch/visual_gen/test_wino_vae_kernels.py",
     ),
     "tests/unittest/_torch/modeling_v2/moe/_fp4_moe_test_utils.py": (
         "unittest/_torch/modeling_v2",

@@ -800,7 +800,7 @@ def _make_cohort_rule(
     return CbtsTestsDefRule(YAMLIndex.load(test_db), stages, tmp_path)
 
 
-def test_visual_gen_pool_keeps_h3_and_local_consumers(tmp_path: Path) -> None:
+def test_visual_gen_pool_keeps_distributed_and_cudnn_consumers(tmp_path: Path) -> None:
     vg = "unittest/_torch/visual_gen"
     components = f"{vg}/modeling_v2/models/minimax_h3/components"
     h3 = f"{components}/test_distributed_transformer_and_vae.py"
@@ -810,12 +810,13 @@ def test_visual_gen_pool_keeps_h3_and_local_consumers(tmp_path: Path) -> None:
         f"{h3}::test_h3_partial_vae_groups",
     }
     entries = consumers | {f"{components}/test_unrelated.py"}
-    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries})
+    wino = f"{vg}/test_wino_vae_kernels.py"
+    rule = _make_cohort_rule(tmp_path, {"l0_dgx_b200": entries, "l0_b200": {wino}})
 
     result = rule.apply(PRInputs(changed_files=[f"tests/{vg}/multi_gpu/_worker_pool.py"], diffs={}))
 
     assert result is not None
-    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers}
+    assert _selected_entries(result) == {("l0_dgx_b200", 0): consumers, ("l0_b200", 0): {wino}}
 
 
 @pytest.mark.parametrize("register_shared_module", [True, False])

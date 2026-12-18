@@ -21,7 +21,6 @@ import warnings
 from pathlib import Path
 from subprocess import CalledProcessError
 from types import SimpleNamespace
-from unittest.mock import Mock
 from xml.etree import ElementTree
 
 import pytest
@@ -691,189 +690,164 @@ def test_report_from_an_earlier_run_is_not_blamed_for_a_crash(
     assert not stale.exists()
 
 
-def _visual_gen_item(name, marker=None):
-    return Mock(
-        spec=pytest.Function,
-        originalname="test_unittests_v2",
-        callspec=SimpleNamespace(params={"case": f"unittest/_torch/visual_gen/{name}"}),
-        get_closest_marker=lambda key: key == marker,
-        stash=pytest.Stash(),
-        user_properties=[],
-    )
-
-
-def test_visual_gen_batch_uses_final_shard_and_respects_execution_boundaries(monkeypatch):
-    from test_common.visual_gen import unittest_batch
-
-    monkeypatch.delenv("LLM_TEST_PARALLEL_OVERRIDE", raising=False)
-    monkeypatch.delenv("CBTS_COVERAGE_CONFIG", raising=False)
-    previous = _visual_gen_item("test_quant_ops.py")
-    node = _visual_gen_item("test_cosmos3_action.py")
-    peer = _visual_gen_item("test_wan_dup_up3d.py")
-    items = [
-        previous,
-        node,
-        _visual_gen_item("test_warmup.py", "timeout"),
-        _visual_gen_item("test_offloading.py", "skip"),
-        _visual_gen_item("test_qwen_image_registry.py"),
-        _visual_gen_item("test_cosmos3_distilled.py::test_one"),
-        _visual_gen_item("test_flux3_transformer.py"),
-        peer,
-    ]
-    request = SimpleNamespace(
-        node=node, session=SimpleNamespace(items=items), config=SimpleNamespace()
-    )
-
-    def eligible(stage):
-        return unittest_batch.peers(
-            request,
-            node.callspec.params["case"],
-            stage,
-            lambda name: 4 if "registry" in name else 1,
-        )
-
-    stage = "DGX_B200-PyTorch-4"
-    assert eligible(stage) == [(peer, peer.callspec.params["case"])]
-    assert not eligible("DGX_B200-PyTorch-Post-Merge-4")
-    assert not eligible("DGX_B200-2_GPUs-PyTorch-1")
-    assert not eligible("CPU-Generic-x86-1")
-    request.config.workerinput = {}
-    assert not eligible(stage)
-    del request.config.workerinput
-    monkeypatch.setenv("CBTS_COVERAGE_CONFIG", "enabled")
-    assert not eligible(stage)
-    monkeypatch.delenv("CBTS_COVERAGE_CONFIG")
+@pytest.mark.parametrize("fault", ["interrupted", "missing", "entry", "attempt", "incomplete"])
+def test_visual_gen_serial_reports(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("LLM_TEST_PARALLEL_OVERRIDE", "1")
-    assert not eligible(stage)
-
-
-@pytest.mark.parametrize("upload", [False, True])
-def test_visual_gen_batch_keeps_case_filters_reports_and_retry(tmp_path, monkeypatch, upload):
-    import json
-
-    from test_common.visual_gen import unittest_batch
-
-    monkeypatch.delenv("LLM_TEST_PARALLEL_OVERRIDE", raising=False)
-    monkeypatch.delenv("CBTS_COVERAGE_CONFIG", raising=False)
-    nvml = SimpleNamespace(
-        nvmlInit=lambda: None,
-        nvmlDeviceGetHandleByIndex=lambda _: 0,
-        nvmlDeviceGetName=lambda _: "NVIDIA B200",
-    )
-    monkeypatch.setitem(sys.modules, "pynvml", nvml)
-    first = _visual_gen_item('multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"')
-    second = _visual_gen_item('multi_gpu/test_wan_token_sharded_tp.py -m "gpu8"')
-    session = SimpleNamespace(items=[first, second])
+    monkeypatch.setitem(sys.modules, "pynvml", _no_nvml())
+    output = tmp_path / "reports"
+    output.mkdir()
+    first = 'unittest/_torch/visual_gen/multi_gpu/test_token_sharded_tp_collectives.py -k "nccl and [8]"'
+    second = 'unittest/_torch/visual_gen/multi_gpu/test_wan_token_sharded_tp.py -m "gpu8"'
     options = {"--test-prefix": "DGX_B200-8_GPUs-PyTorch-2", "--unittest-markexpr": "not cpu_only"}
-    if upload:
-        options["--s3-upload-path"] = "stage"
-        monkeypatch.setattr(
-            "test_common.s3_output",
-            SimpleNamespace(drain_pending_uploads=Mock(return_value=True)),
-            raising=False,
-        )
     config = SimpleNamespace(getoption=lambda name, default=None: options.get(name, default))
-    calls = []
+    attempts = []
 
-    def launch(cmd, **kwargs):
-        calls.append(cmd)
-        if cmd[1] == "pytest":
-            assert second.callspec.params["case"] == kwargs["env"]["TRTLLM_UNITTEST_ENTRY"]
-            path = next(
-                s.partition("=")[2] for s in cmd if s.startswith("--periodic-junit-xmlpath=")
-            )
-            Path(path).write_text('<testsuite><testcase name="retry"/></testsuite>')
+    def launch(cmd: list[str], cwd: str, env: dict[str, str]) -> None:
+        assert Path(cwd) != tmp_path
+        assert cmd[:2] == ["-m", "pytest"]
+        path = Path(
+            next(s.split("=", 1)[1] for s in cmd if s.startswith("--periodic-junit-xmlpath="))
+        )
+        assert path.parent == output and not path.exists()
+        entry, report_id = env["TRTLLM_UNITTEST_ENTRY"], env["TRTLLM_UNITTEST_REPORT_ID"]
+        attempts.append((entry, report_id))
+        if entry == first:
+            assert cmd[cmd.index("-k") + 1] == "nccl and [8]"
+        else:
+            combined = cmd[cmd.index("-m", 2) + 1]
+            assert combined.startswith("(gpu8) and (") and "not cpu_only" in combined
+        error = fault if len(attempts) == 2 else None
+        if error == "interrupted":
+            _write_junit(str(path), {"interrupted": "failed"})
+            raise CalledProcessError(-15, cmd)
+        if error == "missing":
             return
-        assert cmd[1] == unittest_batch.__name__
-        jobs = json.loads(cmd[3])
-        if upload:
-            for name, _, _, args in jobs:
-                assert (
-                    args.pop(0) == f"--s3-upload-path=stage/inner/{_unittest_case_filename(name)}"
-                )
-        assert jobs[0][3][1:] == ["-k", "nccl and [8]", "-m", "(not cpu_only) and not post_merge"]
-        assert jobs[1][3][1:] == ["-m", "(gpu8) and ((not cpu_only) and not post_merge)"]
-        assert jobs[0][1] != jobs[1][1]
-        for (_, _, xml, _), outcome in zip(jobs, ("", "<failure/>")):
-            assert not Path(xml).exists()
-            Path(xml).write_text(
-                f'<testsuite><testcase name="inner">{outcome}</testcase></testsuite>'
-            )
-        Path(cmd[2]).write_text("[0,1]")
+        _write_junit(str(path), {"inner": "passed"})
+        tree = ElementTree.parse(path)
+        suite = tree.find("testsuite")
+        assert suite is not None
+        props = ElementTree.SubElement(suite, "properties")
+        for name, value in {
+            "unittest_entry": first if error == "entry" else entry,
+            "unittest_report_id": attempts[0][1] if error == "attempt" else report_id,
+            "pytest_session_complete": "false" if error == "incomplete" else "true",
+        }.items():
+            ElementTree.SubElement(props, "property", name=name, value=value)
+        tree.write(path)
 
-    def run(item):
-        request = SimpleNamespace(config=config, node=item, session=session)
+    def run(case: str) -> None:
+        request = SimpleNamespace(config=config, node=SimpleNamespace(user_properties=[]))
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="Cannot find parallel config entry")
             _TEST_UNITTESTS.test_unittests_v2(
-                str(tmp_path),
-                SimpleNamespace(run_cmd=launch),
-                item.callspec.params["case"],
-                str(tmp_path),
-                request,
+                str(tmp_path), SimpleNamespace(run_cmd=launch), case, "reports", request
             )
+        assert dict(request.node.user_properties)["unittest_report_id"] == attempts[-1][1]
 
     run(first)
-    with pytest.raises(AssertionError, match="inner"):
+    completed = output / f"results-sub-unittests-{_unittest_case_filename(first)}.xml"
+    saved = completed.read_bytes()
+    reason = {"interrupted": "interrupted", "missing": "Cannot read", "incomplete": "Incomplete"}
+    with pytest.raises(AssertionError, match=reason.get(fault, "Wrong unittest")):
         run(second)
-    assert len(calls) == 1
-    for item, job in zip(session.items, json.loads(calls[0][3])):
-        props = dict(item.user_properties)
-        assert props["unittest_report_id"] == job[1]
-        assert props["unittest_report"] == Path(job[2]).name
     run(second)
-    assert len(calls) == 2
+    assert [case for case, _ in attempts] == [first, second, second]
+    assert len({key for _, key in attempts}) == 3
+    assert completed.read_bytes() == saved
 
 
-def test_visual_gen_batch_stops_on_interruption_and_preserves_completed_report(tmp_path):
-    from test_common.visual_gen import unittest_batch
+@pytest.mark.parametrize("stage", ["DGX_B200-PyTorch-1", "DGX_B200-8_GPUs-PyTorch-1"])
+def test_visual_gen_single_entry(stage: str) -> None:
+    from unittest.mock import Mock
 
-    second = _visual_gen_item("test_wan_dup_up3d.py")
-    third = _visual_gen_item("test_warmup.py")
-    later = [(item, item.callspec.params["case"]) for item in (second, third)]
-    case = "unittest/_torch/visual_gen/test_quant_ops.py"
+    from test_common.visual_gen.unittest_batch import run
 
-    def interrupt(cmd):
-        Path(cmd[2]).write_text("[0]")
-        return -9
-
-    code = unittest_batch.run(
-        later,
-        ["-m", "pytest"],
-        case,
-        "first",
-        str(tmp_path / "first.xml"),
-        _unittest_case_filename,
-        lambda entry: [entry],
-        interrupt,
-    )
-    assert code == 0
-    assert second.stash[unittest_batch.RESULT][1] == -9
-    assert unittest_batch.RESULT not in third.stash
+    node = SimpleNamespace(callspec=SimpleNamespace(params={"case": "test_single.py"}))
+    session = SimpleNamespace(items=[node], stash=pytest.Stash(), addfinalizer=Mock())
+    req = SimpleNamespace(node=node, session=session, config=SimpleNamespace(pluginmanager=Mock()))
+    runner = Mock(return_value=None)
+    venv = SimpleNamespace(run_cmd=runner)
+    cmd = ["-m", "pytest", "test_single.py"]
+    assert run(req, stage, lambda _: 1, venv, cmd, ".", {}) == 0
+    runner.assert_called_once_with(cmd, cwd=".", env={})
 
 
-def test_visual_gen_batch_restores_environment_and_rejects_missing_report(tmp_path, monkeypatch):
-    from test_common.visual_gen import unittest_batch
+@pytest.mark.skipif(sys.platform != "linux", reason="uses Unix descriptor passing and prctl")
+@pytest.mark.parametrize("outcome", ["passed", "failed", "killed"])
+def test_visual_gen_worker_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    import os
+    from unittest.mock import Mock
 
-    monkeypatch.delenv("TLLM_DISABLE_MPI", raising=False)
-    seen = []
+    from test_common.visual_gen.unittest_batch import Worker
 
-    def run(args):
-        import os
+    def item(name: str) -> Mock:
+        case = f"unittest/_torch/visual_gen/multi_gpu/test_{name}.py"
+        return Mock(
+            spec=pytest.Function,
+            originalname="test_unittests_v2",
+            callspec=SimpleNamespace(params={"case": case}),
+            get_closest_marker=lambda _: None,
+        )
 
-        assert "TLLM_DISABLE_MPI" not in os.environ
-        assert "/test-path" not in sys.path
-        seen.append((os.environ["TRTLLM_UNITTEST_ENTRY"], os.environ["TRTLLM_UNITTEST_REPORT_ID"]))
-        os.environ["TLLM_DISABLE_MPI"] = "1"
-        sys.path.insert(0, "/test-path")
-        return pytest.ExitCode.OK
+    def launch(cmd, *, caller, env, **kwargs):
+        return caller([sys.executable, *cmd], env={**os.environ, **env}, **kwargs)
 
-    monkeypatch.setattr(pytest, "main", run)
-    status = tmp_path / "status.json"
-    jobs = [
-        (name, name + "-id", str(tmp_path / f"{name}.xml"), [name]) for name in ("first", "later")
-    ]
-    unittest_batch._main(str(status), jobs, [])
-    assert status.read_text() == f"[{int(pytest.ExitCode.INTERNAL_ERROR)}]"
-    assert seen == [("first", "first-id")]
-    assert "/test-path" not in sys.path
+    defs = types.ModuleType("defs")
+    defs.__path__ = [str(_MODULE_PATH.parent)]
+    monkeypatch.setitem(sys.modules, "defs", defs)
+    monkeypatch.delenv("JENKINS_HOME", raising=False)
+    monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
+    monkeypatch.setenv("PYTEST_ADDOPTS", "")
+    items = [item(name) for name in ("parallel_attention", "parallel_conv", "parallel_group_norm")]
+    venv = SimpleNamespace(run_cmd=launch)
+    worker = Worker()
+
+    def run(index: int, action: str) -> int:
+        path = str(tmp_path / f"path-{index}")
+        other_path = str(tmp_path / f"path-{1 - index}")
+        test = tmp_path / f"test_{index}.py"
+        test.write_text(
+            "import os, pathlib, sys\n"
+            "def test_run():\n"
+            f"    assert os.environ['ENTRY'] == '{index}'\n"
+            "    assert 'LEFTOVER' not in os.environ\n"
+            "    assert os.getsid(0) == os.getpid()\n"
+            f"    assert sys.path.count({path!r}) == 1\n"
+            f"    assert {other_path!r} not in sys.path\n"
+            "    os.environ['LEFTOVER'] = 'yes'\n"
+            f"    pathlib.Path('{index}').write_text(str(os.getpid()))\n"
+            f"    {action}\n"
+        )
+        env = {
+            "ENTRY": str(index),
+            "PYTHONPATH": os.pathsep.join(
+                [
+                    path,
+                    str(_REPO_ROOT / "tests"),
+                    os.environ.get("PYTHONPATH", ""),
+                ]
+            ),
+        }
+        req = SimpleNamespace(node=items[index], session=SimpleNamespace(items=items))
+        cmd = ["-m", "pytest", "-p", "no:cacheprovider", "-q", test.name]
+        return worker.call(req, 2, lambda _: 1, venv, cmd, tmp_path, env)
+
+    try:
+        assert run(0, "pass") == 0
+        assert not (tmp_path / "1").exists()
+        action, result = {
+            "passed": ("pass", 0),
+            "failed": ("assert False", 1),
+            "killed": ("os.kill(os.getpid(), 9)", -9),
+        }[outcome]
+        assert run(1, action) == result
+        assert (tmp_path / "0").read_text() == (tmp_path / "1").read_text()
+        assert (worker.proc is None) == (result != 0)
+        assert not (tmp_path / "2").exists()
+    finally:
+        worker.close()

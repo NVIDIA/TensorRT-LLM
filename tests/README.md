@@ -162,8 +162,14 @@ Mark a unit test that does not require a GPU to run with `@pytest.mark.cpu_only`
 For legacy and case management reason, the CI doesn't run unit tests directly. It uses a bridge to map multiple unit test cases into one integration test case, and manages these bridged cases.
 The bridge is implemented in `integration/defs/test_unittests.py` and `pytest_generate_tests` function in `tests/integration/defs/conftest.py`.
 
-In `integration/test_lists/test-db`, cases with prefix `unittest/` are treated as unit test bridges. Each of them generates an instance of `test_unittests_v2` which executes a `pytest` subprocess in the `tests` directory.
+In `integration/test_lists/test-db`, cases with prefix `unittest/` are treated as unit test bridges. Each generates a separate `test_unittests_v2` invocation. By default the bridge starts a fresh pytest subprocess in the `tests` directory for each invocation.
 The bridge passes the selected entry's arguments after test-list metadata preprocessing and combines any entry-level `-m` expression with the stage's unit-test marker filter.
+
+On Linux B200 PyTorch stages with one, two or four GPUs, [selected VisualGen files](test_common/visual_gen/unittest_batch.py) can share a child process across up to three adjacent serial entries.
+Each entry starts a pytest session only when the bridge reaches it, with its own timer, log capture, report ID and JUnit XML.
+An unsuccessful session or a failed cleanup check ends reuse.
+Imported modules, native libraries and CUDA state can persist between sessions. Keep tests that depend on a fresh process out of the allowlist.
+To reproduce an entry independently, pass a test list containing just that entry to the same bridge invocation, preserving its stage prefix and marker filters.
 
 For example, `unittest/trt/attention/test_gpt_attention.py -k "partition0"` is equivalent to `cd tests; pytest unittest/trt/attention/test_gpt_attention.py -k "partition0"`.
 

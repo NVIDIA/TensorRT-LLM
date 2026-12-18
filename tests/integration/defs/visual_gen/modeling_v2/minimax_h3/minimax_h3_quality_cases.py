@@ -15,7 +15,6 @@
 
 """Real-checkpoint release, quality and parallelism cases for MiniMax-H3 V2."""
 
-import os
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -25,8 +24,7 @@ import pytest
 import torch
 from diffusers import ModularPipeline
 from PIL import Image
-from test_common.llm_data import get_checkpoint
-from test_common.visual_gen.h3_loading import load_default_h3_visual_gen
+from test_common.visual_gen.h3_loading import load_default_h3_visual_gen, minimax_h3_checkpoint_path
 
 from defs.examples.visual_gen.visual_gen_test_utils import (
     _cleanup_cuda,
@@ -115,13 +113,6 @@ def _full_cuda_memory_budget() -> Iterator[None]:
         torch.cuda.set_per_process_memory_fraction(previous_fraction, device)
 
 
-def _minimax_h3_checkpoint_path() -> str:
-    override = os.environ.get("MINIMAX_H3_CHECKPOINT")
-    if override and not Path(override).is_dir():
-        raise FileNotFoundError(override)
-    return override or get_checkpoint("MiniMax-H3")
-
-
 def _generate_diffusers_reference(
     checkpoint_path: str,
     keyframes: list[Image.Image],
@@ -201,7 +192,7 @@ def _mean_lpips_distance(
 
 def check_released_transformer_loads_and_runs() -> None:
     """Load every released transformer tensor and compile all model layers."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     pipeline = PipelineLoader(
         VisualGenArgs(
@@ -273,7 +264,7 @@ def check_released_transformer_loads_and_runs() -> None:
 
 def check_released_transformer_dynamic_quant_compile_smoke(quant_algo: str) -> None:
     """Dynamically quantize the released BF16 weights and run compiled H3."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     pipeline = PipelineLoader(
         VisualGenArgs(
@@ -354,7 +345,7 @@ def check_released_transformer_dynamic_quant_compile_smoke(quant_algo: str) -> N
 
 def check_released_pipeline_smoke() -> None:
     """Load all components and execute both T2VA and first/last-frame FL2VA."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     pipeline = PipelineLoader(
         VisualGenArgs(
@@ -419,7 +410,7 @@ def check_released_pipeline_smoke() -> None:
 
 def check_public_visual_gen_api_smoke() -> None:
     """Generate joint video/audio through the public VisualGen executor API."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     visual_gen = load_default_h3_visual_gen(
         VisualGenArgs(
@@ -466,7 +457,7 @@ def check_diffusers_lpips_and_audio_reference(
     _full_cuda_memory_budget: None,
 ) -> None:
     """Gate both supported tasks against a fresh Diffusers reference."""
-    checkpoint_path = _minimax_h3_checkpoint_path()
+    checkpoint_path = minimax_h3_checkpoint_path()
     _disable_inductor_compile_worker_quiesce()
     keyframes = (
         [Image.new("RGB", (128, 128), "navy"), Image.new("RGB", (128, 128), "orange")]
@@ -557,7 +548,7 @@ def check_text_encoder_tp_lpips(tmp_path, monkeypatch, world_size):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size} CUDA GPUs")
     monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
-    checkpoint = _minimax_h3_checkpoint_path()
+    checkpoint = minimax_h3_checkpoint_path()
     videos, audios = [], []
     for encoder_tp in (1, 2):
         args = VisualGenArgs(
@@ -608,7 +599,7 @@ def check_ulysses_parallel_vae_lpips(tmp_path, ulysses_size, vae_size, backend):
     videos, audios = [], []
     for size, decode_size in ((1, 1), (ulysses_size, 1), (ulysses_size, vae_size)):
         args = VisualGenArgs(
-            model=_minimax_h3_checkpoint_path(),
+            model=minimax_h3_checkpoint_path(),
             parallel_config={"ulysses_size": size, "parallel_vae_size": decode_size},
             attention_config={"backend": backend},
             torch_compile_config={"enable": True},
@@ -675,7 +666,7 @@ def check_tp2_example_lpips(tmp_path):
     config_path = (
         Path(__file__).resolve().parents[6] / "examples/visual_gen/configs/minimax-h3-bf16-tp2.yaml"
     )
-    model = _minimax_h3_checkpoint_path()
+    model = minimax_h3_checkpoint_path()
     prompt = "A woman smiles and waves in a sunlit park, with birds chirping."
     videos, audios = [], []
     for tp_size in (1, 2):

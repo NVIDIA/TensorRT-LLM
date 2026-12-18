@@ -496,6 +496,8 @@ def _run_wan_t2v_example(llm_root, llm_venv, tmp_path: Path, num_frames: int | N
     with av.open(str(output_path)) as container:
         for frame in container.decode(video=0):
             assert (frame.width, frame.height) == (832, 480)
+            if decoded == expected_frames // 2:
+                assert frame.to_ndarray(format="rgb24").any(), "Black frame in Wan example"
             decoded += 1
     assert decoded == expected_frames, f"Decoded {decoded} frames, expected {expected_frames}"
 

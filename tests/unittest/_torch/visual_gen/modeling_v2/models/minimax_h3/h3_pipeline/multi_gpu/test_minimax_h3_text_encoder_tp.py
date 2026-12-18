@@ -3,7 +3,6 @@
 
 """Real Qwen3-VL layer-50 parity with full-world and subset text-encoder TP."""
 
-import os
 from datetime import timedelta
 
 import pytest
@@ -14,10 +13,10 @@ from _torch.visual_gen.modeling_v2.models.minimax_h3.components.test_minimax_h3_
     _initialize_weights,
     _make_model_config,
 )
+from test_common.visual_gen.h3_loading import minimax_h3_checkpoint_path
 from transformers import Qwen2TokenizerFast
 from transformers.models.qwen3_vl.configuration_qwen3_vl import Qwen3VLTextConfig
 from transformers.models.qwen3_vl.modeling_qwen3_vl import Qwen3VLTextModel
-from utils.llm_data import get_checkpoint
 
 from tensorrt_llm._torch.visual_gen.checkpoints import WeightLoader
 from tensorrt_llm._torch.visual_gen.mapping import VisualGenMapping
@@ -168,9 +167,9 @@ def _check_released_prompt(rank: int, device: torch.device, group: dist.ProcessG
 
     Check the Ulysses refiner's mask and row order at an odd sequence length.
     """
-    checkpoint = os.environ.get("MINIMAX_H3_CHECKPOINT") or get_checkpoint("MiniMax-H3")
+    checkpoint = minimax_h3_checkpoint_path()
     tokenizer = Qwen2TokenizerFast.from_pretrained(
-        checkpoint, subfolder=PipelineComponent.TOKENIZER
+        checkpoint, subfolder=PipelineComponent.TOKENIZER, local_files_only=True
     )
     ids = tokenizer(
         "A woman smiles and waves in a sunlit park, with birds chirping.",
@@ -222,7 +221,7 @@ def _check_released_prompt(rank: int, device: torch.device, group: dist.ProcessG
         _check_first_dit_step(restored, expected)
 
 
-def _worker(rank: int, rendezvous: str, world_size: int) -> None:
+def _worker(rank: int, rendezvous: str, world_size: int, released: bool) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group(
         "nccl",
@@ -239,7 +238,9 @@ def _worker(rank: int, rendezvous: str, world_size: int) -> None:
             if world_size == 2
             else dist.new_group(ranks=[0, 1], timeout=timedelta(seconds=180))
         )
-        if rank < 2:
+        if released:
+            _check_released_prompt(rank, torch.device("cuda", rank), group)
+        elif rank < 2:
             device = torch.device("cuda", rank)
             torch.manual_seed(19807)
             config = Qwen3VLTextConfig(
@@ -314,18 +315,25 @@ def _worker(rank: int, rendezvous: str, world_size: int) -> None:
                         actual.float() - expected.float()
                     ).norm() / expected.float().norm()
                     assert relative_error < 3e-2, relative_error.item()
-            if world_size == 2:
-                _check_released_prompt(rank, device, group)
         dist.barrier()
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("world_size", [2, 4], ids=["tp2_world2", "tp2_world4"])
+@pytest.mark.parametrize(
+    "world_size, released",
+    [
+        pytest.param(2, False, id="tp2_world2"),
+        pytest.param(4, False, id="tp2_world4"),
+        pytest.param(2, True, id="tp2_world2_checkpoint"),
+    ],
+)
 def test_minimax_h3_text_encoder_tp(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, world_size: int
+    tmp_path, monkeypatch: pytest.MonkeyPatch, world_size: int, released: bool
 ) -> None:
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"Requires {world_size} CUDA GPUs")
     monkeypatch.setenv("TLLM_DISABLE_MPI", "1")
-    mp.spawn(_worker, args=((tmp_path / "rendezvous").as_uri(), world_size), nprocs=world_size)
+    mp.spawn(
+        _worker, args=((tmp_path / "rendezvous").as_uri(), world_size, released), nprocs=world_size
+    )

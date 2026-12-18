@@ -1,12 +1,22 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import os
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import pytest
+
+from test_common.llm_data import get_checkpoint
+
+
+def minimax_h3_checkpoint_path() -> str:
+    override = os.environ.get("MINIMAX_H3_CHECKPOINT")
+    if override and not Path(override).is_dir():
+        raise FileNotFoundError(override)
+    return override or get_checkpoint("MiniMax-H3")
 
 
 def _record_worker_pipeline(directory: Path, **worker_args):

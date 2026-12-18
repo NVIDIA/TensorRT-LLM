@@ -395,7 +395,14 @@ def _logic_cfg2_ulysses2_vae_subgroup(rank: int, world_size: int) -> None:
     assert cfg["enabled"] and cfg["seq_parallel_size"] == 2
     torch.testing.assert_close(cfg["local_embeds"], pos if rank < 2 else neg)
 
-    def forward(x, extra_latents, step_index, t, local, extras) -> torch.Tensor:
+    def forward(
+        x: torch.Tensor,
+        extra_latents: dict[str, torch.Tensor],
+        step_index: int,
+        t: torch.Tensor,
+        local: torch.Tensor,
+        extras: dict[str, torch.Tensor],
+    ) -> torch.Tensor:
         return model(hidden_states=x, timestep=t, encoder_hidden_states=local)
 
     guided = pipeline._denoise_step_cfg_parallel(

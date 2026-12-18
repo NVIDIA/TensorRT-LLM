@@ -1,214 +1,261 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Share Python imports across small, serial VisualGen entries on one B200 shard.
+"""Reuse one child for adjacent compatible serial entries."""
 
-Keep a separate pytest session for each test-list entry. Combining command lines
-would apply the last -k or -m expression to every file. Separate sessions also
-preserve module teardown, rank-pool shutdown and each entry's JUnit report.
-"""
-
+import faulthandler
 import gc
 import json
+import logging
 import os
 import re
 import shlex
+import signal
+import socket
+import subprocess
 import sys
-import uuid
-from collections.abc import Callable
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
 _ROOT = "unittest/_torch/visual_gen/"
-# Never promote a new file into a shared interpreter implicitly.
-_SMALL = {
-    "quant_ops",
-    "wan_dup_up3d",
-    "attention_qkv_share",
-    "qwen_image_registry",
-    "qwen_image_layered_registry",
-    "cosmos3_step_precision_component",
-    "cosmos3_action",
-    "cosmos3_distilled",
-    "offloading",
-    "warmup",
-}
-_ATTENTION = {
-    "prims_dense_attention",
-    "flash_attention_4",
-    "flashinfer_prefill",
-    "deco_attention",
-    "cute_fmha",
-    "cudnn_sdpa",
-    "prims_routed_attention",
-    "block_sparse_attention",
-    "trtllm_context_attention",
-    "sol_attention",
-    "sol_predictor",
-}
-_DISTRIBUTED = {
+_GROUPS = {
+    1: ({"test_cosmos3_action.py", "test_cosmos3_step_precision_component.py"},),
     2: (
-        {
-            "parallel_vae",
-            "parallel_conv",
-            "parallel_attention",
-            "ltx2_parallel_vae",
-            "parallel_group_norm",
-        },
-        {"block_causal_attention_ulysses", "ulysses_sage_attention"},
-        {"wan_token_sharded_tp", "wan_tp"},
+        {"test_parallel_attention.py", "test_parallel_conv.py", "test_parallel_group_norm.py"},
+        {"test_wan_token_sharded_tp.py", "test_wan_tp.py"},
     ),
-    4: (
-        {"visual_gen_mapping", "ulysses_attention"},
-        {"wan_token_sharded_tp", "token_sharded_tp_collectives"},
-    ),
-    8: ({"token_sharded_tp_collectives", "wan_token_sharded_tp", "visual_gen_mapping"},),
+    4: ({"test_ulysses_attention.py", "test_visual_gen_mapping.py"},),
 }
-
-# Populated only for later items in the same pytest session. Consume once so a
-# retry always runs the failed entry again.
-RESULT = pytest.StashKey[tuple[str, int]]()
 
 
 def _group(case: str, gpus: int) -> set[str] | None:
-    args = shlex.split(case)
-    if not args or not args[0].startswith(_ROOT):
+    root = _ROOT if gpus == 1 else _ROOT + "multi_gpu/"
+    if not case.startswith(root):
         return None
-    path = args[0][len(_ROOT) :]
-    directory, _, filename = path.rpartition("/")
-    if not (filename.startswith("test_") and filename.endswith(".py")):
+    try:
+        args = shlex.split(case[len(root) :])
+    except ValueError:
+        # Leave errors in the next selector for its own bridge invocation.
         return None
-    name = filename[5:-3]
-    if gpus == 1 and len(args) == 1:
-        if not directory and name in _SMALL:
-            return _SMALL
-        if directory == "modeling_v2/catalog/attention" and name in _ATTENTION:
-            return _ATTENTION
-    if len(args) == 1 or (len(args) == 3 and args[1] in ("-k", "-m")):
-        for group in _DISTRIBUTED.get(gpus, ()):
-            if directory == "multi_gpu" and name in group:
-                return group
-    return None
+    if len(args) != 1 and not (gpus > 1 and len(args) == 3 and args[1] in ("-k", "-m")):
+        return None
+    return next((group for group in _GROUPS.get(gpus, ()) if args[0] in group), None)
 
 
-def peers(
-    request: pytest.FixtureRequest, case: str, stage: str | None, workers: Callable[[str], int]
-) -> list[tuple[pytest.Item, str]]:
-    """Only look ahead in the final, CBTS-filtered shard, never the raw list."""
-    if not case.startswith(_ROOT) or not stage or hasattr(request.config, "workerinput"):
-        return []
-    # A coverage collector attributes the entire child process to one outer ID.
-    if os.environ.get("CBTS_COVERAGE_CONFIG") or os.environ.get("LLM_TEST_PARALLEL_OVERRIDE"):
-        return []
-    match = re.fullmatch(r"DGX_B200(?:-([248])_GPUs)?-PyTorch-\d+", stage)
-    if not match:
-        return []
-    gpus = int(match[1] or 1)
-    group = _group(case, gpus)
-    if group is None:
-        return []
-    items = request.session.items
-    result = []
-    seen = set()
-    for item in items[items.index(request.node) :]:
-        if not isinstance(item, pytest.Function) or item.originalname != "test_unittests_v2":
-            continue
-        other = item.callspec.params["case"]
-        if not other.startswith(_ROOT) or _group(other, gpus) is not group:
-            continue
-        # Different filters of a single module may rely on a fresh import.
-        path = other.split()[0]
-        if path in seen:
-            continue
-        if (
-            RESULT in item.stash
-            or workers(other) != 1
-            or any(
-                item.get_closest_marker(name)
-                for name in ("skip", "skipif", "xfail", "timeout", "isolation")
-            )
+KEY = pytest.StashKey()
+ERROR = int(pytest.ExitCode.INTERNAL_ERROR)
+
+
+def _compatible(item, gpus, workers):
+    if not isinstance(item, pytest.Function) or item.originalname != "test_unittests_v2":
+        return None
+    name = item.callspec.params["case"]
+    if workers(name) != 1 or any(
+        item.get_closest_marker(m) for m in ("skip", "skipif", "xfail", "timeout", "isolation")
+    ):
+        return None
+    return _group(name, gpus)
+
+
+class Worker:
+    """Send each entry only when its own outer pytest timer is running."""
+
+    proc = None
+    expected = None
+
+    def pytest_runtest_setup(self, item):
+        if self.proc and self.expected is not item:
+            self.close()
+
+    @pytest.hookimpl(wrapper=True)
+    def pytest_runtest_makereport(self, item, call):
+        report = yield
+        if self.proc and (report.failed or (report.skipped and item is self.expected)):
+            self.close()
+        return report
+
+    def close(self, *, abort=False):
+        proc = self.proc
+        if not proc:
+            return 0
+        try:
+            self.sock.close()
+            if abort:
+                proc.terminate()
+            try:
+                return proc.wait(timeout=2 if abort else 15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                return proc.wait()
+        except BaseException:
+            proc.kill()
+            proc.wait()
+            raise
+        finally:
+            self.proc = self.expected = None
+            self.cleanup_process_tree(proc, has_session=True)
+
+    def call(self, request, gpus, workers, venv, cmd, cwd, env):
+        items, here = request.session.items, request.node
+        index = items.index(here) + 1
+        nxt = items[index] if index < len(items) else None
+        group = _compatible(here, gpus, workers)
+        if self.proc and (self.proc.poll() is not None or self.expected is not here or not group):
+            self.close()
+        if not self.proc:
+            self.seen = set()
+        self.seen.add(here.callspec.params["case"].split()[0])
+        if not (
+            group
+            and _compatible(nxt, gpus, workers) is group
+            and nxt.callspec.params["case"].split()[0] not in self.seen
         ):
-            if item is request.node:
-                return []
-            continue
-        seen.add(path)
-        result.append((item, other))
-        if len(result) == 4:
-            break
-    return result[1:]
+            nxt = None
+        if not self.proc:
+            if not nxt:
+                venv.run_cmd(cmd, cwd=cwd, env=env)
+                return 0
+            from defs.trt_test_alternative import cleanup_process_tree
+
+            self.cleanup_process_tree = cleanup_process_tree
+            self.sock, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+            with child:
+                fd = child.fileno()
+                self.proc = venv.run_cmd(
+                    ["-u", "-m", __name__, str(fd), str(os.getpid())],
+                    cwd=cwd,
+                    env=env,
+                    caller=subprocess.Popen,
+                    start_new_session=True,
+                    pass_fds=(fd,),
+                )
+        self.expected = nxt
+        try:
+            job_env = dict(env)
+            for key in ("PYTEST_CURRENT_TEST", "PYTEST_ADDOPTS"):
+                if key in os.environ:
+                    job_env[key] = os.environ[key]
+            data = json.dumps([cmd[2:], job_env, bool(nxt)]).encode()
+            socket.send_fds(self.sock, [data], [1, 2])
+            response = self.sock.recv(256)
+            if not response:
+                return self.close() or ERROR
+            code, reuse = json.loads(response)
+            if not reuse:
+                return self.close() or code
+            return code
+        except OSError:
+            return self.close(abort=True) or ERROR
+        except BaseException:
+            self.close(abort=True)
+            raise
 
 
-def run(
-    peers: list[tuple[pytest.Item, str]],
-    command: list[str],
-    case: str,
-    report_id: str,
-    output_xml: str,
-    filename: Callable[[str], str],
-    arguments: Callable[[str], list[str]],
-    run_command: Callable[[list[str]], int],
-) -> int:
-    """Leave the original outer items, report IDs, failure and skip handling intact."""
-    jobs = [(case, report_id, output_xml, arguments(case))]
-    for _, other in peers:
-        path = Path(output_xml).with_name(f"results-sub-unittests-{filename(other)}.xml")
-        path.unlink(missing_ok=True)
-        jobs.append((other, str(uuid.uuid4()), str(path), arguments(other)))
-    status = Path(output_xml).with_suffix(".batch.json")
-    status.unlink(missing_ok=True)
-    code = run_command(["-m", __name__, str(status), json.dumps(jobs), *command[2:]])
-    codes = json.loads(status.read_text()) if status.is_file() else []
-    status.unlink(missing_ok=True)
-    if code:
-        # An OOM or timeout can exit the process before pytest returns. Charge
-        # the interruption to the active entry, keeping earlier reports valid.
-        if len(codes) == len(jobs):
-            codes[-1] = code
-        else:
-            codes.append(code)
-    if not codes:
-        return int(pytest.ExitCode.INTERNAL_ERROR)
-    for (item, _), job, exit_code in zip(peers, jobs[1:], codes[1:]):
-        item.stash[RESULT] = (job[1], exit_code)
-    return codes[0]
+def run(request, stage, workers, venv, cmd, cwd, env):
+    match = re.fullmatch(r"DGX_B200(?:-([24])_GPUs)?-PyTorch-\d+", stage or "")
+    if (
+        not match
+        or not sys.platform.startswith("linux")
+        or hasattr(request.config, "workerinput")
+        or os.environ.get("CBTS_COVERAGE_CONFIG")
+        or os.environ.get("LLM_TEST_PARALLEL_OVERRIDE")
+    ):
+        venv.run_cmd(cmd, cwd=cwd, env=env)
+        return 0
+    session = request.session
+    if KEY not in session.stash:
+        session.stash[KEY] = worker = Worker()
+        request.config.pluginmanager.register(worker)
+        session.addfinalizer(lambda: request.config.pluginmanager.unregister(worker))
+        session.addfinalizer(worker.close)
+    return session.stash[KEY].call(request, int(match[1] or 1), workers, venv, cmd, cwd, env)
 
 
-def _main(status: str, jobs: list[tuple[str, str, str, list[str]]], options: list[str]) -> None:
-    codes = []
-    for case, report_id, xml, args in jobs:
-        print(f"Running {case}", flush=True)
-        env = {"TRTLLM_UNITTEST_ENTRY": case, "TRTLLM_UNITTEST_REPORT_ID": report_id}
-        argv = [*options, *args, "-p", "no:xdist", f"--periodic-junit-xmlpath={xml}"]
-        # Imports can change the MPI environment and pytest can change sys.path.
+def clean():
+    gc.collect()
+    if "torch" in sys.modules:
+        import torch
+
+        if torch.distributed.is_initialized():
+            return False
+        if torch.cuda.is_initialized():
+            torch.cuda.empty_cache()
+            if any(
+                torch.cuda.memory_allocated(i) > 1024**2 for i in range(torch.cuda.device_count())
+            ):
+                return False
+    if "JENKINS_HOME" in os.environ:
+        try:
+            import pynvml
+
+            pynvml.nvmlInit()
+            try:
+                return all(
+                    pynvml.nvmlDeviceGetMemoryInfo(pynvml.nvmlDeviceGetHandleByIndex(i)).used
+                    <= 1024**3
+                    for i in range(pynvml.nvmlDeviceGetCount())
+                )
+            finally:
+                pynvml.nvmlShutdown()
+        except Exception:
+            return False
+    return True
+
+
+def serve(sock):
+    """Run one session per request, replying only after its cleanup checks."""
+    from test_common import session_prefetcher as pf
+    from test_common import session_prefetcher_hooks as hooks
+
+    sock.set_inheritable(False)
+    original = {s: signal.getsignal(s) for s in (signal.SIGINT, signal.SIGTERM, signal.SIGALRM)}
+    cwd = os.getcwd()
+    inherited = set(os.environ.get("PYTHONPATH", "").split(os.pathsep))
+    base_path = [entry for entry in sys.path if entry not in inherited]
+    while True:
+        data, fds, flags, _ = socket.recv_fds(sock, 131072, 2, socket.MSG_CMSG_CLOEXEC)
+        if not data:
+            return
+        if len(fds) != 2 or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+            raise RuntimeError("incomplete request")
+        for n, fd in enumerate(fds, 1):
+            os.dup2(fd, n)
+            os.close(fd)
+        args, env, again = json.loads(data)
+        path = env["PYTHONPATH"].split(os.pathsep) + base_path
+        prefetch = pf.SessionPrefetcher()
         with (
+            patch.object(pf, "PREFETCHER", prefetch),
+            patch.object(hooks, "PREFETCHER", prefetch),
             patch.dict(os.environ, env),
-            patch.object(sys, "path", sys.path.copy()),
-            patch.object(sys, "argv", ["pytest", *argv]),
+            patch.object(sys, "path", path),
+            patch.object(sys, "argv", ["pytest", *args]),
         ):
-            code = pytest.main(argv)
-        codes.append(int(code))
-        if not code and not Path(xml).is_file():
-            codes[-1] = int(pytest.ExitCode.INTERNAL_ERROR)
-        progress = Path(status).with_suffix(".tmp")
-        progress.write_text(json.dumps(codes))
-        progress.replace(status)
-        # Stop on the first failure. Unattempted entries run normally in fresh processes.
-        if codes[-1] or len(codes) == len(jobs):
-            break
-        gc.collect()
-        if "torch" in sys.modules:
-            import torch
-
-            if torch.distributed.is_initialized():
-                break
-            if torch.cuda.is_initialized():
-                torch.cuda.empty_cache()
-                # Small helpers can retain seed tensors. Leave a fresh process
-                # to the next entry if more than 1 MiB of live tensors remains.
-                if torch.cuda.memory_allocated() > 1024**2:
-                    break
+            try:
+                code = int(pytest.main(args))
+            finally:
+                for sig, prev in original.items():
+                    faulthandler.unregister(sig)
+                    signal.signal(sig, prev)
+                os.chdir(cwd)
+                for h in logging.getLogger("TRT-LLM").handlers:
+                    if isinstance(h, logging.StreamHandler) and getattr(h.stream, "closed", False):
+                        h.stream = sys.stdout
+            reuse = again and code == 0 and not prefetch._patched and clean()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        sock.send(json.dumps([code, reuse]).encode())
+        if not reuse:
+            return
 
 
 if __name__ == "__main__":
-    _main(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3:])
+    import ctypes
+
+    # An outer timeout may kill pytest while the worker is inside a GPU test.
+    libc = ctypes.CDLL(None, use_errno=True)
+    PR_SET_PDEATHSIG = 1
+    parent_pid = int(sys.argv[2])
+    if libc.prctl(PR_SET_PDEATHSIG, signal.SIGKILL, 0, 0, 0) != 0 or os.getppid() != parent_pid:
+        sys.exit(1)
+    serve(socket.socket(fileno=int(sys.argv[1])))
