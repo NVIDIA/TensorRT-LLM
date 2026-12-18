@@ -714,7 +714,7 @@ class PrometheusExposure:
             labelnames=self.labels.keys())
 
         # Shared-prefix attention counters, registered by the first record
-        # that carries them (only when TLLM_FMHA_LIBS enables the library).
+        # that carries them.
         self.counters_shared_prefix_attn: Optional[Dict[str, Counter]] = None
         # Per counter: dp_rank -> last cumulative value seen.
         self._prev_shared_prefix_attn: Dict[str, Dict[str, int]] = {}

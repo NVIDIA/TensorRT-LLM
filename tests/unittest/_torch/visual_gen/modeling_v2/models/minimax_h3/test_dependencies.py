@@ -76,6 +76,7 @@ _H3_PROVIDERS = {
     "components/attention_adapters/fmha_registry.py": {
         f"{_TORCH}.attention.backends.fmha.registry.FMHA_LIB_GROUPS",
         f"{_TORCH}.attention.backends.fmha.registry.FMHA_LIBS",
+        f"{_TORCH}.attention.backends.fmha.registry.dense_prims_ts_requested",
         f"{_TORCH}.attention.backends.fmha.registry.get_enabled_fmha_lib_classes",
     },
     "components/linear_strategies.py": {

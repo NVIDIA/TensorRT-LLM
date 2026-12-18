@@ -492,7 +492,8 @@ def test_cross_attention_runs_on_cudnn_fp8(monkeypatch):
     # cuDNN FP8 does not take key_padding_mask; masked calls go to VANILLA.
     assert isinstance(attn._masked_attn, VanillaAttention)
     # PrimTS on or off, the FP8 producer runs on the dense FP8 kernels, so the routing holds.
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     assert isinstance(cross_attention().attn, CuDNNAttention)
     monkeypatch.setenv("TLLM_FMHA_LIBS", "-prims_ts")
     assert isinstance(cross_attention().attn, CuDNNAttention)

@@ -139,7 +139,8 @@ def test_dynamic_batching_quantized_attention_fallback(
     if torch.cuda.get_device_capability() not in ((10, 0), (10, 3)):
         pytest.skip("These quantized attention recipes require SM100/SM103")
     if backend == "TRTLLM":
-        monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+        monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+        monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     args = VisualGenArgs(
         attention_config={
             "backend": backend,

@@ -52,7 +52,7 @@ reading the op's own cos/sin table at the device position ``kv_len - q_len + j``
 NeoX-style rotation, no scaling or linear scaling and a full or partial rotary dim that is a power
 of two; every other rotary variant is declined and the regular kernel runs.
 
-Opt in with ``TLLM_FMHA_LIBS=+sampling_shared_prefix``.
+Dense Qwen text decoders opt in with ``TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX=1``.
 """
 
 from __future__ import annotations

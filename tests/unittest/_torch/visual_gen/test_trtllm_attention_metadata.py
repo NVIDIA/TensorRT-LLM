@@ -388,7 +388,8 @@ def test_vc_attention_eager_runs_keep_only_the_current_shape(monkeypatch) -> Non
     from tensorrt_llm._torch.attention.backends.prims_ts import VCAttentionPreprocessor
     from tensorrt_llm.visual_gen.args import VCQuantAttentionConfig
 
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     attention = visual_trtllm.TrtllmAttention(
         layer_idx=0,
         num_heads=2,

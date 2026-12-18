@@ -759,7 +759,14 @@ def _assert_beams_match(reference, candidate, beam_width, min_overlap=0.85):
                 assert abs(ref_lp - cand_lp) < 0.1 + 0.02 * abs(ref_lp)
 
 
-_E2E_BASE_ENV = {"TLLM_WORKER_USE_SINGLE_PROCESS": "1"}
+_E2E_BASE_ENV = {
+    "TLLM_WORKER_USE_SINGLE_PROCESS": "1",
+    "TLLM_FMHA_LIBS": "",
+    "TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA": "0",
+    "TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX": "0",
+    "TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION": "0",
+    "TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX": "0",
+}
 _E2E_BEAM_WIDTH = 16
 _E2E_PROMPT_LENGTHS = (300, 173)
 _E2E_MAX_TOKENS = 3
@@ -791,7 +798,7 @@ def _e2e_candidate(model_path, lengths, max_tokens, **extra_env):
     env = (
         _E2E_BASE_ENV
         | {
-            "TLLM_FMHA_LIBS": f"+{LIB_NAME}",
+            "TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX": "1",
             # Check mode validates the page table and prefix attention against dense references.
             "TLLM_BEAM_SHARED_PREFIX_CHECK": "1",
             "TLLM_BEAM_SHARED_PREFIX_MAX_TAIL": str(max_tokens - 1),
@@ -887,9 +894,8 @@ def test_beam_shared_prefix_matches_fallback_in_mixed_batches_e2e():
     beam_width, max_tokens = 16, 3
     max_num_tokens = 300 + 173 + 2 * beam_width
 
-    base_env = {"TLLM_WORKER_USE_SINGLE_PROCESS": "1"}
     reference = _run_beam_search(
-        model_path, prompts, beam_width, max_tokens, base_env, max_num_tokens=max_num_tokens
+        model_path, prompts, beam_width, max_tokens, _E2E_BASE_ENV, max_num_tokens=max_num_tokens
     )
     iterations = {}
     candidate = _run_beam_search(
@@ -897,9 +903,9 @@ def test_beam_shared_prefix_matches_fallback_in_mixed_batches_e2e():
         prompts,
         beam_width,
         max_tokens,
-        base_env
+        _E2E_BASE_ENV
         | {
-            "TLLM_FMHA_LIBS": f"+{LIB_NAME}",
+            "TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX": "1",
             "TLLM_BEAM_SHARED_PREFIX_CHECK": "1",
             "TLLM_BEAM_SHARED_PREFIX_MAX_TAIL": str(max_tokens - 1),
         },

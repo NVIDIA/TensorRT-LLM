@@ -31,6 +31,7 @@ import tensorrt_llm._torch.attention.backends.prims_ts.decode as prims_decode_mo
 import tensorrt_llm._torch.attention.backends.prims_ts.mla_decode as prims_mla_module
 from tensorrt_llm._torch.attention.backends.fmha.fallback import NATIVE_FMHA_LIBS
 from tensorrt_llm._torch.attention.backends.fmha.interface import FmhaPhase
+from tensorrt_llm._torch.attention.backends.fmha.manager import FmhaManager
 from tensorrt_llm._torch.attention.backends.fmha.phased import FmhaParams
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts import PrimsTSFmha
 from tensorrt_llm._torch.attention.backends.fmha.prims_ts_mla_warmup import _ScaleKind
@@ -848,31 +849,64 @@ def test_phase_support_check_preserves_whole_request_semantics(phase: FmhaPhase)
 
 
 @pytest.mark.cpu_only
+def test_dense_prims_policy_is_independent_of_layer_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tensorrt_llm._torch.attention.backends.fmha import registry
+
+    monkeypatch.setattr(registry, "INITIALIZED_FMHA_LIBS", set())
+    monkeypatch.setattr(PrimsTSFmha, "is_available", staticmethod(lambda attn: True))
+    attn = _Attention()
+    args = AttentionForwardArgs(attention_input_type=AttentionInputType.context_only)
+
+    def accepts_context() -> bool:
+        manager = FmhaManager(attn, fmha_libs=["prims_ts"], use_fmha_libs_env=False)
+        (library,) = manager.fmha_libs
+        assert isinstance(library, PrimsTSFmha)
+        return library._is_perf_favorable(args)[0]
+
+    monkeypatch.delenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback")
+    assert not accepts_context()
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "fallback, prims_ts")
+    assert accepts_context()
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-prims_ts")
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
+    assert accepts_context()
+    assert get_enabled_fmha_lib_classes(["prims_ts"]) == []
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    with pytest.raises(ValueError, match=r"no longer accepts \+name"):
+        accepts_context()
+
+
+@pytest.mark.cpu_only
 @pytest.mark.parametrize(
-    "selection,sm,is_mla,input_type,kernel_supported,expected",
+    "selection,flag,sm,is_mla,input_type,kernel_supported,expected",
     [
-        (None, 107, True, AttentionInputType.generation_only, True, True),
-        (None, 107, True, AttentionInputType.generation_only, False, False),
-        (None, 100, True, AttentionInputType.generation_only, True, False),
-        (None, 103, True, AttentionInputType.generation_only, True, False),
-        (None, 90, True, AttentionInputType.generation_only, True, False),
-        (None, 107, True, AttentionInputType.context_only, True, False),
-        (None, 107, True, AttentionInputType.mixed, True, False),
-        (None, 107, False, AttentionInputType.generation_only, True, False),
-        (" + prims_ts ", 100, False, AttentionInputType.context_only, True, True),
-        ("prims_ts", 103, True, AttentionInputType.context_only, True, True),
-        ("prims_ts,fallback", 107, True, AttentionInputType.generation_only, False, False),
+        (None, "0", 107, True, AttentionInputType.generation_only, True, True),
+        (None, "0", 107, True, AttentionInputType.generation_only, False, False),
+        (None, "0", 100, True, AttentionInputType.generation_only, True, False),
+        (None, "0", 103, True, AttentionInputType.generation_only, True, False),
+        (None, "0", 90, True, AttentionInputType.generation_only, True, False),
+        (None, "0", 107, True, AttentionInputType.context_only, True, False),
+        (None, "0", 107, True, AttentionInputType.mixed, True, False),
+        (None, "0", 107, False, AttentionInputType.generation_only, True, False),
+        (None, "1", 100, False, AttentionInputType.context_only, True, True),
+        ("prims_ts", "0", 103, True, AttentionInputType.context_only, True, True),
+        ("prims_ts,fallback", "0", 107, True, AttentionInputType.generation_only, False, False),
     ],
 )
 def test_is_supported_applies_perf_policy_and_forwards_phase(
     monkeypatch: pytest.MonkeyPatch,
     selection: str | None,
+    flag: str,
     sm: int,
     is_mla: bool,
     input_type: AttentionInputType,
     kernel_supported: bool,
     expected: bool,
 ) -> None:
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", flag)
     if selection is None:
         monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
     else:

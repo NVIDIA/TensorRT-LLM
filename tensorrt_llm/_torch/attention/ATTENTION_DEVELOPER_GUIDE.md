@@ -659,15 +659,19 @@ feature and kernel checks still apply.
 
 ##### 3.2.2.1 Selection order (`TLLM_FMHA_LIBS`)
 
-`TLLM_FMHA_LIBS` accepts an exact list of registered names in selection order
-or a list of `+name` and `-name` entries. An exact list replaces the base
-candidates, including any anonymous classes supplied through `fmha_libs`.
-In a signed list, `+name` moves or adds the class to the front of the base
-candidates in the order written, and `-name` removes it from those candidates.
-The last operation for a name determines whether it is included.
+TensorRT-LLM plans to retire `TLLM_FMHA_LIBS` in stages. New models should
+declare their kernel priorities through per-layer `fmha_libs` lists.
+The first stage removes `+name` entries, which now raise `ValueError`.
+Exact lists and `-name` exclusions remain supported for now.
+An exact list replaces the base candidates, including any anonymous classes
+supplied through `fmha_libs`.
+Exclusions remove the named candidates and preserve the order of the rest.
+Mixing exact names with exclusions raises `ValueError`.
 These overrides apply only to the base candidates. Legacy
 `prepended_fmha_lib_classes` remain first in either mode.
 Set `use_fmha_libs_env=False` to skip the candidate-list overrides for a layer.
+This setting affects only the candidate list. PrimTS still reads its performance
+policy at construction, including the exact environment list. Its parser also rejects `+name`.
 Managers register the classes they instantiate in a process-wide set that
 retains entries across manager rebuilds. Shared planning and statistics use
 this set, including classes
@@ -676,12 +680,32 @@ the six native libraries in their default relative order in both
 `fmha_libs` and `TLLM_FMHA_LIBS`. Each operation on the alias applies to all
 six members.
 
+Dense Qwen text decoders can enable three optional libraries.
+Set `TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX`, `TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION`
+or `TLLM_QWEN_ENABLE_BEAM_SHARED_PREFIX` to `1`. Sampling precedes FA4, and both
+precede the GQA decode group and `flashinfer_trtllm_gen`. Beam follows
+`flashinfer_trtllm_gen` and precedes the native fallback libraries. All three
+default to off.
+
+With one-engine EAGLE-3, sampling and FA4 can serve target verification.
+The Qwen beam flag has no effect in this mode.
+The target decoder can supply a separate list for the draft through
+`get_eagle3_draft_fmha_libs(target_config, draft_config)`. When the method is
+absent or returns `None`, dense draft attention uses its default candidates.
+Of the three Qwen options, only FA4 is added to a dense draft's list.
+Set `TLLM_FLASH_ATTN4_GENERATION_DRAFT=0` to keep the default draft candidates.
+An exact `TLLM_FMHA_LIBS` replaces the resulting list and `-name` removes entries.
+Other models can select these registered libraries explicitly through `fmha_libs` or an
+exact environment list. Hardware, layer and request support checks apply in every case.
+
 The default candidate list places dense PrimTS ahead of CuTe DSL MLA. Its
 default performance policy considers only supported MLA generation on SM107.
-On SM100 and SM103, MLA decode requires an explicit `TLLM_FMHA_LIBS` opt-in
+On SM100 and SM103, MLA decode requires an explicit opt-in
 because compiling decode kernels for a new configuration can take minutes on a
-cold cache. Use `TLLM_FMHA_LIBS=+prims_ts` to prioritize it and consider other
-supported requests, or `TLLM_FMHA_LIBS=-prims_ts` to remove it.
+cold cache. Use `TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1` to admit other supported
+requests at its normal priority. An exact environment list naming `prims_ts` also
+opts in. A per-layer list alone keeps the default performance policy.
+The flag cannot add an absent library. Use `TLLM_FMHA_LIBS=-prims_ts` to remove it.
 Generic block-sparse PrimTS remains enabled
 by default because a dense fallback cannot preserve its routing semantics.
 The PrimTS sparse MLA library (`prims_ts_sparse_mla`) is also enabled by default.
@@ -1003,8 +1027,9 @@ batches.
 
 ##### 3.2.2.8 Opt-in SM90 and SM100 generation libraries
 
-Two libraries are off by default and enabled together with
-`TLLM_FMHA_LIBS=+sampling_shared_prefix,+flash_attn4_generation`; see
+For dense Qwen text decoders, set `TLLM_QWEN_ENABLE_SAMPLING_SHARED_PREFIX=1` for grouped sampling and
+`TLLM_QWEN_ENABLE_FLASH_ATTN4_GENERATION=1` to serve the remaining eligible
+decode batches with FlashAttention-4. See
 [Shared-Prefix Attention for n-Sample Requests](../../../docs/source/features/sampling-shared-prefix-attention.md).
 
 - `flash_attn4_generation` (`fmha/flash_attn4_generation.py`): FlashAttention-4

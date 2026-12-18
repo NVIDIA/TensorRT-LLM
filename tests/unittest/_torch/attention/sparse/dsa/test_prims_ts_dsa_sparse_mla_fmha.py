@@ -84,7 +84,7 @@ def test_layer_skips_the_gather_only_when_the_library_serves():
     layer = _Layer()
     library = PrimsTSDsaSparseMlaFmha(layer)
     trtllm_gen = TrtllmGenFmha.__new__(TrtllmGenFmha)
-    # +trtllm_gen prioritizes native MLA while keeping PrimTS in the candidate list.
+    # The layer can prioritize native MLA and keep PrimTS as a later candidate.
     layer._fmha_manager = SimpleNamespace(fmha_libs=[trtllm_gen, library])
     assert not prims_ts_reads_nvfp4_mla_records(_metadata(), layer)
     layer._fmha_manager = SimpleNamespace(fmha_libs=[object(), library, trtllm_gen])

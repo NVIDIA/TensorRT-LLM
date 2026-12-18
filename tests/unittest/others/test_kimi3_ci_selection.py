@@ -56,7 +56,7 @@ class _RemoteWorkers:
     def __init__(self, n_workers: int) -> None:
         self.environments = [
             {} if value is None else {_FMHA_ENV: value}
-            for value in (None, "", "fallback", "+prims_ts") * (n_workers // 4)
+            for value in (None, "", "fallback", "-prims_ts") * (n_workers // 4)
         ]
         self.rank = 0
 

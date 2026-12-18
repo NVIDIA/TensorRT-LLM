@@ -117,13 +117,13 @@ def _count_prims_ts_phase_calls(mocker):
 def _enable_dense_prims_ts(monkeypatch: pytest.MonkeyPatch) -> None:
     """Run a multi-GPU MLA accuracy case on dense PrimTS attention.
 
-    Dense PrimTS MLA decode is opt-in on SM100 and SM103. The MPI workers read
-    TLLM_FMHA_LIBS from this process when the LLM starts them. Other GPUs never
-    select PrimTS, so the variable stays unset there: session reuse respawns
-    its cached MPI pool whenever the environment changes.
+    MPI workers inherit the dense PrimTS opt-in on the SM100 family.
+    Keep the default policy on other GPUs. Environment changes restart
+    the cached MPI pool.
     """
     if is_sm_100f():
-        monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+        monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+        monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
 
 
 # The only TestDeepSeekV3Lite four-GPU case on dense PrimTS MLA decode, with
@@ -239,7 +239,8 @@ class TestDeepSeekV3Lite(LlmapiAccuracyTestHarness):
 
         calls = _count_prims_ts_phase_calls(mocker)
         env = {
-            "TLLM_FMHA_LIBS": "+prims_ts",
+            "TLLM_FMHA_LIBS": "",
+            "TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA": "1",
             "TLLM_WORKER_USE_SINGLE_PROCESS": "1",
         }
         kv_cache_config = KvCacheConfig(

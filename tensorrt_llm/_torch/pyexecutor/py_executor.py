@@ -1045,8 +1045,7 @@ class PyExecutor:
     # Set in __init__; None on an executor built without it, which then has no
     # scheduler to report held-back context batches to.
     scheduler: Optional[RequestScheduler] = None
-    # Whether an FMHA library that keeps per-step counters is enabled
-    # (TLLM_FMHA_LIBS); read once at construction, False by default.
+    # Whether an initialized FMHA library keeps per-step counters.
     _fmha_step_stats_enabled = False
     # The model's executor events (RuntimeHooks.executor_events); read once at
     # construction.

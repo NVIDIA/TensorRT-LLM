@@ -22,6 +22,7 @@ from tensorrt_llm.quantization.mode import QuantAlgo
 from ...functional import PositionEmbeddingType
 from ..attention.attention import Attention
 from ..attention.backends import AttentionMetadata
+from ..attention.backends.fmha.registry import FmhaCls
 from ..attention.backends.interface import PositionalEmbeddingParams, RopeParams
 from ..attention.mla import MLA
 from ..model_config import ModelConfig, MoESelection, TConfig
@@ -604,6 +605,7 @@ class Eagle3Attention(Attention):
         model_config: ModelConfig[LlamaConfig],
         layer_idx: Optional[int] = None,
         next_layer_regular: bool = False,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         config = model_config.pretrained_config
         self._next_layer_regular = next_layer_regular
@@ -620,6 +622,7 @@ class Eagle3Attention(Attention):
             layer_idx=layer_idx,
             dtype=config.torch_dtype,
             config=model_config,
+            fmha_libs=fmha_libs,
         )
 
         tp_size = model_config.mapping.tp_size
@@ -724,6 +727,7 @@ class Eagle3DecoderLayer(DecoderLayer):
         is_first_layer: bool = True,
         use_mla: bool = False,
         aux_stream: Optional[torch.cuda.Stream] = None,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ) -> None:
         super().__init__()
         config = model_config.pretrained_config
@@ -743,8 +747,10 @@ class Eagle3DecoderLayer(DecoderLayer):
                 next_layer_regular=self._next_layer_regular,
             )
         else:
-            self.self_attn = Eagle3Attention(model_config, layer_idx,
-                                             self._next_layer_regular)
+            self.self_attn = Eagle3Attention(model_config,
+                                             layer_idx,
+                                             self._next_layer_regular,
+                                             fmha_libs=fmha_libs)
 
         if config.model_type == "llama4_text":
             inter_size = config.intermediate_size_mlp
@@ -831,6 +837,7 @@ class Eagle3DraftModel(DecoderModel):
         model_config: ModelConfig[PretrainedConfig],
         start_layer_idx: int = 0,
         use_mla: bool = False,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ) -> None:
         super().__init__(model_config)
 
@@ -897,6 +904,7 @@ class Eagle3DraftModel(DecoderModel):
                     is_first_layer=(i == 0),
                     use_mla=use_mla,
                     aux_stream=self.aux_stream,
+                    fmha_libs=fmha_libs,
                 ) for i in range(self.num_layers)
             ])
         else:
@@ -905,6 +913,7 @@ class Eagle3DraftModel(DecoderModel):
                 start_layer_idx,
                 use_mla=use_mla,
                 aux_stream=self.aux_stream,
+                fmha_libs=fmha_libs,
             )
         # forward takes ``pick_rows`` (see speculative.interface.
         # draft_layer_picks_rows) with one decoder layer: a later layer's
@@ -1046,6 +1055,7 @@ class Eagle3ForCausalLM(DecoderModelForCausalLM[Eagle3DraftModel,
         self,
         model_config: ModelConfig[PretrainedConfig],
         start_layer_idx: int = 0,
+        fmha_libs: list[str | FmhaCls] | None = None,
     ):
         config = model_config.pretrained_config
         _ensure_draft_vocab_size(config)
@@ -1059,6 +1069,7 @@ class Eagle3ForCausalLM(DecoderModelForCausalLM[Eagle3DraftModel,
             model_config,
             start_layer_idx,
             use_mla=self._use_mla,
+            fmha_libs=fmha_libs,
         )
 
         super().__init__(
@@ -1831,9 +1842,15 @@ def _build_eagle3_one_model_draft(model_config, draft_config, lm_head, model):
     """Build the EAGLE3 one-model drafter for the configured draft arch."""
     eagle3_model_arch = model_config.spec_config.eagle3_model_arch
     if eagle3_model_arch == "llama3":
-        # Eagle3ForCausalLM handles both Llama3 and DeepSeekV3 architectures
+        # The target decoder may supply candidates for the dense draft's generation layers.
+        select_fmha_libs = getattr(model, "get_eagle3_draft_fmha_libs", None)
+        fmha_libs = (select_fmha_libs(model_config, draft_config)
+                     if select_fmha_libs is not None else None)
         return Eagle3ForCausalLM(
-            draft_config, model_config.pretrained_config.num_hidden_layers)
+            draft_config,
+            model_config.pretrained_config.num_hidden_layers,
+            fmha_libs=fmha_libs,
+        )
     elif eagle3_model_arch == "mistral_large3":
         return MistralLarge3EagleForCausalLM(
             draft_config, model_config.pretrained_config.num_hidden_layers,

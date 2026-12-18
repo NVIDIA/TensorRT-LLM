@@ -1455,7 +1455,11 @@ def test_manager_without_prepended_libraries_builds_the_registry_list(declared: 
     [
         pytest.param(None, "", True, ["model", "first", "second"], id="prepend-before-defaults"),
         pytest.param(
-            None, "+second", True, ["model", "second", "first"], id="prepend-before-env-addition"
+            None,
+            "second,first",
+            True,
+            ["model", "second", "first"],
+            id="prepend-before-exact-order",
         ),
         pytest.param(
             ["model", "second"], "-model", True, ["model", "second"], id="env-removal-keeps-prepend"
@@ -1556,7 +1560,7 @@ def test_fmha_cache_keys_on_plans_of_model_selected_libraries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An anonymous planner participates in shared preparation and the layer cache."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+")
+    monkeypatch.setenv("TLLM_FMHA_LIBS", "-")
     monkeypatch.setattr(fmha_registry, "INITIALIZED_FMHA_LIBS", set())
     steady_metadata = cast(
         TrtllmAttentionMetadata,

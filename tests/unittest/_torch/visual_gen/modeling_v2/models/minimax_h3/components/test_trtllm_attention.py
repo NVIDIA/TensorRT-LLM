@@ -118,7 +118,8 @@ def test_h3_primts_unavailable_rejects_sage_smooth_v(monkeypatch):
     )
     from tensorrt_llm.bindings.internal import thop
 
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     # The PrimTS availability probe requires this binding. Native context attention uses run_context.
     monkeypatch.delattr(thop, "trtllm_gen_generation_preprocess", raising=False)
     recipe = SageQuantAttentionConfig(
@@ -170,7 +171,8 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
         PrimsRoutes,
     )
 
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     recipe = QuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8")
     v1, v2_dense = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe))
     assert isinstance(v2_dense, H3PrimsDenseAttention)
@@ -202,7 +204,8 @@ def test_h3_per_tensor_fp8_dense_and_routed(monkeypatch, qk_dtype):
 
 @pytest.mark.parametrize("qk_dtype", ["bf16", "fp8"])
 def test_h3_vc_repair_matches_v1(monkeypatch, qk_dtype):
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     recipe = VCQuantAttentionConfig(qk_dtype=qk_dtype, v_dtype="fp8", repair_budget=0.25)
     v1, v2 = _attention_pair(AttentionConfig(backend="TRTLLM", quant_attention_config=recipe), 2)
     for length in (256, 265):
@@ -265,6 +268,7 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     )
     from tensorrt_llm.visual_gen.sparse_attention import SolAttentionConfig
 
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
     sparse = SolAttentionConfig(tau=0.5, thresh_type="exact", disabled_until_timestep=0.6)
     config = DiffusionModelConfig(
         attention=AttentionConfig(backend="TRTLLM", sparse_attention_config=sparse),
@@ -346,7 +350,7 @@ def test_sol_trtllm_predictor_and_dense_prefix(monkeypatch):
     )
     assert torch.count_nonzero(padded_sparse[:, valid:]) == 0
 
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     fp8 = QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8")
     fp8_sol = create_h3_attention(
         DiffusionModelConfig(

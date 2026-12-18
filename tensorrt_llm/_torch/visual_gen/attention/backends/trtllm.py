@@ -396,8 +396,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
             if not any(fmha.supports_vc_attention for fmha in self._fmha_manager.fmha_libs):
                 raise RuntimeError(
                     "The VC-Attention recipe needs the PrimTS FMHA library "
-                    "(TLLM_FMHA_LIBS=+prims_ts), which is not enabled or not available on this "
-                    "platform."
+                    "on a supported platform. Set TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1 "
+                    "and include prims_ts in the layer's candidate list."
                 )
             if not quant_attention_config.repair_budget:
                 from ....attention.backends.prims_ts.vc_attention.quantization import (
@@ -419,8 +419,8 @@ class TrtllmAttention(BaseTrtllmAttention, AttentionBackend):
                 )
             raise RuntimeError(
                 "The per-tensor FP8 attention recipe needs the PrimTS FMHA library "
-                "(TLLM_FMHA_LIBS=+prims_ts), which is not enabled or not available on this "
-                "platform."
+                "on a supported platform. For dense attention, set TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA=1 "
+                "and include prims_ts. Block-sparse attention requires prims_ts_block_sparse."
             )
         # Compiled callers guard on this flag; testing layer_idx per call would specialize, and
         # recompile, the attention frames for every layer.

@@ -439,7 +439,8 @@ def test_vc_attention_matches_diffusers_reference(monkeypatch, flow_map, qk_dtyp
     """Every attention call runs VC-Attention, on the per-sample and batch-row paths alike. The
     joint blocks group each sample's image-side tokens, which lead the sequence (16 + 12 and
     20 + 12 here). The per-mode blocks group everything."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     model, reference, config = build(
         flow_map, head_dim=128, attention=vc_attention(qk_dtype, repair_budget)
     )
@@ -484,7 +485,8 @@ def test_cudnn_fp8_attention_matches_diffusers_reference(flow_map):
 @torch.inference_mode()
 def test_vc_attention_cuda_graphs_follow_the_smooth_phase(monkeypatch, qk_dtype, repair_budget):
     """Repair replays one graph that equals eager; tile means capture one graph per phase."""
-    monkeypatch.setenv("TLLM_FMHA_LIBS", "+prims_ts")
+    monkeypatch.delenv("TLLM_FMHA_LIBS", raising=False)
+    monkeypatch.setenv("TLLM_FMHA_ENABLE_PRIMS_TS_EXTRA", "1")
     model, _, config = build(False, head_dim=128, attention=vc_attention(qk_dtype, repair_budget))
     state = model.model_config.attention_metadata_state
     runner = CUDAGraphRunner(CUDAGraphRunnerConfig(use_cuda_graph=True))
