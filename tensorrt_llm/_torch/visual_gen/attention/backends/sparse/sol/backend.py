@@ -265,12 +265,11 @@ class SOLCuTeDSLAttention(AttentionBackend):
         costing those modules their configured backend.
         """
         # Cross-attention: K/V come from another sequence, and SOL's
-        # routing assumes one self-attending sequence. Unequal Q/K lengths are
-        # a heuristic for that, not a definition: a cross-attention call whose
-        # context happens to match the query length is not caught here. The
-        # `Attention` module knows the answer (`encoder_hidden_states`), but the
-        # backend `forward` kwargs carry no such flag yet; TRTLLM-16475 tracks
-        # threading an explicit signal through and retiring this check.
+        # routing assumes one self-attending sequence. The `Attention` module
+        # lists its cross-attention layers in this layer's `dense_layers`, so
+        # those never reach here; unequal Q/K lengths are the backstop for a
+        # backend built directly, without that module. TRTLLM-16475 tracks
+        # passing the attention kind per call instead.
         if k.shape[1] != q.shape[1]:
             return False
         # Masks: the sparse kernel is noncausal and takes no mask, so a masked
