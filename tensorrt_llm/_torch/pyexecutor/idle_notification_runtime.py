@@ -1415,17 +1415,18 @@ class IdleNotificationRuntime:
         self._rdma_cards: dict[int, str] = {}
         self.remote_info: dict[str, object] | None = None
         """On an RDMA follower, where its wake lands (``Channel.info``)."""
-        # Whether the leader has put a notice on its ZeroMqQueues that no idle vote completed
-        # since (vote_completed): a follower of those queues may still wait for it.
+        # Whether the leader has sent its remote followers a notice that no idle vote completed
+        # since (vote_completed): a remote follower may still wait for it.
         self._noticed = False
 
     def vote_completed(self) -> None:
         """Record that every rank completed an idle vote (:func:`can_park_idle_requests`).
 
         A rank enters the vote's allgather only after it took each notice sent
-        before it, so no follower of the leader's ZeroMqQueues still waits for
-        one of those: a completed loop's teardown counts their followers
-        unconfirmed only for a notice sent after the last vote.
+        before it, so no remote follower still waits for one of those: a
+        completed loop's teardown confirms the leader's last notices, on its
+        own links and on its ZeroMqQueues, only for a notice sent after the
+        last vote.
         """
         self._noticed = False
 
@@ -2185,7 +2186,7 @@ class IdleNotificationRuntime:
         # with RDMA or ZeroMqQueue followers, which every rank knows from the
         # agreed setups.
         meet = False
-        # No notice is on the leader's ZeroMqQueues yet (send, vote_completed).
+        # No notice has gone to a remote follower yet (send, vote_completed).
         self._noticed = False
 
         def check_owner() -> None:
@@ -2194,6 +2195,8 @@ class IdleNotificationRuntime:
 
         def send(notice: Notice) -> None:
             check_owner()
+            # Until an idle vote fences it, a remote follower may wait for this notice.
+            self._noticed = self._noticed or bool(direct) or bool(senders)
             # A group's remote followers use their own channels, so with a wake
             # group there are no ZeroMqQueue senders.
             value = 0 if node_group is None else _node_notice(*notice)
@@ -2206,7 +2209,6 @@ class IdleNotificationRuntime:
                 record = remote_wake.notice_record(*notice)
                 for _, channel, key in direct:
                     channel.send(remote_wake.seal(key, record))
-            self._noticed = self._noticed or bool(senders)
             for queue in senders:
                 queue.put(notice)
             if node_group is not None:
@@ -2519,8 +2521,12 @@ class IdleNotificationRuntime:
             # RDMA queue pair drops sends the NIC has not finished. A TCP
             # channel's flush only finishes a frame the kernel took in part,
             # since its close still delivers what was written. A failed
-            # loop closes at once.
-            if completed and direct:
+            # loop closes at once. A loop whose last notice a later idle vote
+            # fenced (vote_completed), or that sent none, has none to wait
+            # for, since each follower took them all before it entered that
+            # vote. Its flush could only fail where a follower has already
+            # closed (NIQL's flush marker), with nothing lost.
+            if completed and direct and self._noticed:
                 until = time.monotonic() + _REMOTE_FLUSH_S
                 unconfirmed = [
                     follower for follower, channel, _ in direct if not channel.flush(until)

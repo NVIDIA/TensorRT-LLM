@@ -5701,6 +5701,80 @@ def test_a_leader_that_cannot_confirm_its_last_notices_fails_only_if_a_rank_is_m
     )
 
 
+@pytest.mark.parametrize("notice", ["noticed", "fenced", "no_notice"])
+def test_an_rdma_follower_that_closed_first_ends_the_world_only_after_an_unfenced_notice(
+    monkeypatch, notice
+) -> None:
+    """A follower whose teardown meeting timed out closes its queue pair before the leader's last
+    flush, and the leader's meeting misses it too. NIQL's flush puts a marker behind the last send,
+    which fails once the peer has closed, so it cannot confirm even a delivered notice. That ends
+    the world only where the follower may still wait for a notice: one went out after the last idle
+    vote ("noticed": the one that carries the shutdown request). After a notice that a later vote
+    fenced ("fenced": the follower took it before it entered the vote, and the shutdown request came
+    in an ordinary count), or with no notice at all, the leader makes no flush and logs the missed
+    meeting. Fail-before: the leader flushed every link, so in all three cases the failed flush and
+    the missed meeting ended the world."""
+    from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+    from tensorrt_llm.logger import logger
+
+    fabric = _FakeNiql()
+    _use_fake_niql(monkeypatch, fabric)
+    monkeypatch.setattr(runtime, "_REMOTE_MEET_S", 0.05)
+    warning = Mock()
+    monkeypatch.setattr(logger, "warning", warning)
+    follower = fabric.channel(fabric.domain(None, receiver=True), receive=True)
+    key = remote_wake.new_key()
+    comm = SimpleNamespace(
+        gather=Mock(return_value=[None, (follower.blob(), key, "mlx5_0", 1, "ib", "", 1)]),
+        scatter=Mock(return_value=None),
+        allgather=Mock(return_value=[(None, {}), (None, {})]),
+        Ibarrier=Mock(return_value=SimpleNamespace(Test=Mock(return_value=False))),
+        Free=Mock(),
+    )
+    executor = _remote_executor(0, completed=False)
+    tiers = [runtime.WakeTier.REMOTE] * 2
+    notifier = IdleNotificationRuntime(comm, None, tiers, None, remote=("rdma",))
+
+    def serve() -> None:
+        with notifier.worker(executor):
+            notification = executor.request_broadcaster.idle_notification
+            if notice == "noticed":
+                notification.count(0, [], Mock(side_effect=[-1]), lambda: ["shutdown"])
+            elif notice == "fenced":
+                notification.count(0, [], Mock(side_effect=[-1]), lambda: ["request"])
+                # The follower took that notice, then entered the next vote, which a busy rank
+                # ended; the shutdown request comes in an ordinary count.
+                notifier.vote_completed()
+                taken = notification.count(
+                    0,
+                    ["shutdown"],
+                    Mock(side_effect=[1]),
+                    lambda: pytest.fail("an ordinary count's leader waited for a request"),
+                )
+                assert taken == (["shutdown"], 1)
+            # The follower's meeting timed out first, and it closed its queue pair.
+            follower.close()
+            executor._event_loop_completed = True
+
+    if notice == "noticed":
+        with pytest.raises(runtime.IdleNotificationUndelivered, match=r"followers \[1\]"):
+            serve()
+    else:
+        serve()
+    # The hello's flush at setup; after an unfenced notice also the last flush and the look after
+    # the meeting, both against the closed peer.
+    leader = fabric.channels[1]
+    assert leader.closed and leader.flushes == (3 if notice == "noticed" else 1)
+    assert fabric.peer_dead == (2 if notice == "noticed" else 0)
+    comm.Free.assert_not_called()
+    assert len(runtime._UNMET_MEETINGS) == 1
+    assert [call.args[0] for call in warning.call_args_list if "teardown" in call.args[0]] == [
+        "MPI idle notification: not every rank reached teardown within 0.05 s; "
+        "closing without waiting further"
+    ]
+
+
 def test_a_last_notice_that_lands_during_the_meeting_does_not_fail_the_leader(monkeypatch) -> None:
     from tensorrt_llm._torch.pyexecutor import idle_notification_runtime as runtime
     from tensorrt_llm._torch.pyexecutor import remote_wake
