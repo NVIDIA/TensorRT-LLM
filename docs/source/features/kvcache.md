@@ -77,7 +77,9 @@ The recipe leaves weight quantization unchanged. Each NVFP4 layer needs a QKV pr
 For NVFP4 KV with an unquantized attention output, use BF16 and the default 32 tokens per block.
 The PyTorch backend uses unit FP8 KV scales.
 
-Use dense Qwen3 with the TRTLLM attention backend, head dimension 128 and 32 or 64 tokens per block.
+The recipe works with full-context GQA and MQA decoders that use standard TRTLLM attention and independent KV per layer.
+Examples include compatible Llama, Qwen3 and Qwen3 MoE configurations.
+Each attention layer must use head dimension 128. Use 32 or 64 tokens per block.
 NVFP4 requires SM100 or SM103. Use one pipeline stage without speculative decoding, cache transfer or offload.
 
 ### How Much Memory is Allocated to KV Cache

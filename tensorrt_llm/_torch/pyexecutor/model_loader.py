@@ -68,8 +68,8 @@ from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
 from ..virtual_memory import RestoreMode
-from .config_utils import (is_hybrid_linear, is_minimax_m3, is_mla,
-                           resolve_auto_ssm_cache_dtype,
+from .config_utils import (get_layer_attention_window, is_hybrid_linear,
+                           is_minimax_m3, is_mla, resolve_auto_ssm_cache_dtype,
                            resolve_mamba_ssm_cache_dtype,
                            supports_fp4_mla_attention, uses_fp4_mla_attention)
 from .runtime_hooks import class_runtime_hooks
@@ -250,20 +250,22 @@ def _resolve_layerwise_kv_cache(model_config: ModelConfig,
 
     config = model_config.pretrained_config
     mapping = model_config.mapping
-    if (config.architectures != ["Qwen3ForCausalLM"]
+    if (not model_config.is_generation or model_config.is_encoder_decoder
             or model_config.modeling_v2_target is not None
             or model_config.attn_backend != "TRTLLM"
             or model_config.sparse_attention_config is not None
-            or getattr(config, "use_sliding_window", False)):
+            or is_mla(config) or getattr(config, "num_kv_shared_layers", 0)
+            or any(
+                get_layer_attention_window(config, i) is not None
+                for i in range(config.num_hidden_layers))):
         raise UnsupportedError(
-            "Layer-wise KV cache currently requires dense Qwen3 with TRTLLM attention."
-        )
+            "Layer-wise KV cache requires full-context TRTLLM decoder attention "
+            "with independent KV per layer.")
     if (cache.use_kv_cache_manager_v2 is not True
-            or cache.tokens_per_block not in (32, 64)
-            or getattr(config, "head_dim", None) != 128):
+            or cache.tokens_per_block not in (32, 64)):
         raise UnsupportedError(
-            "Layer-wise KV cache requires KVCacheManagerV2, 32 or 64 tokens per block "
-            "and head dimension 128.")
+            "Layer-wise KV cache requires KVCacheManagerV2 and 32 or 64 tokens per block."
+        )
     if (mapping.pp_size != 1 or mapping.cp_size != 1
             or mapping.enable_attention_dp or llm_args.max_beam_width != 1
             or llm_args.speculative_config is not None
