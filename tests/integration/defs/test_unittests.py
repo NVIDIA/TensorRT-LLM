@@ -528,16 +528,6 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 env['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
                 if gpu_name == "CPU":
                     env.update(_cpu_worker_thread_env(num_workers))
-            if (cmd is command and gpu_name == "NVIDIA B200" and not run_ray
-                    and case.startswith("unittest/_torch/visual_gen/")):
-                from test_common.visual_gen import unittest_batch
-
-                def workers(name):
-                    return parallel_dict.get(
-                        (gpu_name, _parallel_config_key(name)), 1)
-
-                return unittest_batch.run(request, my_test_prefix, workers,
-                                          llm_venv, cmd, test_root, env)
             llm_venv.run_cmd(
                 cmd,
                 cwd=test_root,
