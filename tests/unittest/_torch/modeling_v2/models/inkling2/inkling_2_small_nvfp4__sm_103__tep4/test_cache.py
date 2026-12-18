@@ -9,8 +9,10 @@ import re
 from types import SimpleNamespace
 
 import pytest
+import torch
 from _inkling2_cpu_manager import cpu_manager, give_slots, small_text_config, stub_pages
 
+from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.modeling_v2.models.inkling2.config import InklingDims
 from tensorrt_llm._torch.modeling_v2.models.inkling2.inkling_2_small_nvfp4__sm_103__tep4 import (
     cache,
@@ -25,8 +27,15 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _compute_index_mapper_capacity,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import (
+    ByHead,
+    PageTableSpec,
+    Replicated,
+    Sectioned,
+)
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig, MambaStateConfig
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.runtime.kv_cache_manager_v2 import LayerId
 
 pytestmark = pytest.mark.cpu_only
 
@@ -82,6 +91,53 @@ def test_a_twin_keeps_a_window_of_each_stream_for_this_ranks_channels(monkeypatc
     assert manager._state_anchor_role == cache.CONV_ROLES["k"]
     dims = InklingDims.from_config(small_text_config())
     assert cache.window_bytes_per_slot(dims, 4) == 2 * sum(b.size for b in buffers)
+
+
+def test_a_disaggregated_transfer_moves_each_stream_with_its_sharding(monkeypatch):
+    """The key and value windows split with the KV heads, row by row; the attention and MoE
+    outputs' windows are the same on every rank. The attention pages keep the base manager's
+    layout, and none of the SSM or convolution state `MambaHybridCacheManagerV2` lays out is
+    stated: the twins keep none."""
+    base_spec = PageTableSpec(role_layouts={"key": ByHead(), "value": ByHead()})
+    monkeypatch.setattr(KVCacheManagerV2, "page_table_spec", lambda self: base_spec)
+    manager = cpu_manager(monkeypatch, mapping=_TP4)
+    manager._attention_cache_layout_policy = None
+
+    # 4 KV heads of 16 over 4 ranks: a row of one rank's key window is 16 bf16 values.
+    rows = Sectioned((32, 32, 32), dtype=torch.bfloat16)
+    spec = manager.page_table_spec()
+    assert dict(spec.role_layouts) == {
+        "key": ByHead(),
+        "value": ByHead(),
+        cache.CONV_ROLES["k"]: rows,
+        cache.CONV_ROLES["v"]: rows,
+        cache.CONV_ROLES["attn"]: Replicated(),
+        cache.CONV_ROLES["mlp"]: Replicated(),
+    }
+    for roles in (spec.untransferred_roles, spec.derived_roles, spec.request_rebuilt_roles):
+        assert not roles & set(cache.CONV_ROLES.values())
+
+    # The native transfer's hooks say the same.
+    kinds = manager.get_disagg_role_mapper_kinds()
+    assert {role: kinds[cache.CONV_ROLES[role]] for role in cache.CONV_ROLES} == {
+        "k": MapperKind.SECTIONED,
+        "v": MapperKind.SECTIONED,
+        "attn": MapperKind.REPLICATED,
+        "mlp": MapperKind.REPLICATED,
+    }
+    for role, kind in KVCacheManagerV2.get_disagg_role_mapper_kinds(manager).items():
+        assert kinds[role] == kind, role
+    layouts = manager.get_disagg_role_layouts()
+    assert layouts == {
+        cache.CONV_ROLES["k"]: RoleLayout(section_bytes=rows.section_bytes),
+        cache.CONV_ROLES["v"]: RoleLayout(section_bytes=rows.section_bytes),
+    }
+    # The two windows share a pool (equal sizes) but not a view, whose sections are one window's.
+    partitions = {
+        name: manager.get_disagg_pool_view_partition(LayerId(2), cache.CONV_ROLES[name])
+        for name in ("k", "v")
+    }
+    assert partitions["k"] != partitions["v"]
 
 
 #: Deployments of 23 requests a step: the engine's keywords, the mapping, and the requests that

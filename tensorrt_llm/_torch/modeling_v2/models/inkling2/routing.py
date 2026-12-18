@@ -131,13 +131,44 @@ def _encoder_options_set(multimodal_config: Any) -> list[str]:
     ]
 
 
+def _transceiver_mismatch(transceiver: Any) -> Optional[str]:
+    """The backend and runtime of a cache transceiver that cannot move the convolution windows, or
+    None when there is no transceiver or it can.
+
+    Only the Python NIXL transceiver moves a KV cache manager's recurrent state with its pages.
+    `transceiver_runtime: auto` adopts the target's preferred runtime, PYTHON
+    (`get_preferred_transceiver_runtime`).
+    """
+    if transceiver is None or transceiver.backend is None:
+        return None
+    backend, _ = transceiver._resolve_default_backend()
+    runtime = transceiver.transceiver_runtime
+    if backend == "NIXL" and runtime in ("PYTHON", "auto"):
+        return None
+    return f"backend {backend}, transceiver_runtime {runtime}"
+
+
+def _block_reuse_behind_a_transceiver(llm_args: TorchLlmArgs) -> bool:
+    """Whether the deployment turns KV cache block reuse on in a server with a cache transceiver.
+
+    Left unset, `enable_block_reuse` reads true until the target's model defaults turn it off, so
+    only a value the deployment sets counts.
+    """
+    transceiver = llm_args.cache_transceiver_config
+    if transceiver is None or transceiver.backend is None:
+        return False
+    kv_cache_config = llm_args.kv_cache_config
+    return (
+        bool(kv_cache_config.enable_block_reuse)
+        and "enable_block_reuse" in kv_cache_config.model_fields_set
+    )
+
+
 @routes("Inkling2ForConditionalGeneration", has_builtin=False)
 def route(
     model_config: ModelConfig, llm_args: TorchLlmArgs, compute_capability: Tuple[int, int]
 ) -> type:
     """Return the target class for this deployment, or raise `NoTarget` saying why none fits."""
-    from tensorrt_llm._torch.pyexecutor._util import is_disagg_enabled
-
     cfg = model_config.pretrained_config
     text = text_config_of(cfg)
     mapping = model_config.mapping
@@ -148,6 +179,7 @@ def route(
     model_windows, cache_windows, small_windows, windows_error = _windows(
         model_config, llm_args, text
     )
+    transceiver_error = _transceiver_mismatch(llm_args.cache_transceiver_config)
     released_windows = small_windows is not None and model_windows == cache_windows == small_windows
     windows_fact = (
         "Inkling-2-Small's attention windows (1024 tokens, full context on layers 5, 11, ..., 47), "
@@ -195,9 +227,16 @@ def route(
         "no kv_cache_config.pool_ratio (the convolution windows take a pool group of their own)": (
             kv_cache_config.pool_ratio is None
         ),
-        # The context rank would hand over KV pages without the windows.
-        "no disaggregated serving (the convolution windows are not transferred)": not is_disagg_enabled(
-            llm_args.cache_transceiver_config
+        # Only the Python transceiver moves the KV cache manager's recurrent state, the
+        # convolution windows, with the KV pages.
+        "disaggregated serving only through the Python NIXL transceiver (cache_transceiver_config "
+        "backend NIXL, transceiver_runtime PYTHON or auto)"
+        + (f", got {transceiver_error}" if transceiver_error else ""): transceiver_error is None,
+        # Behind the disaggregated router, a server with block reuse answered a request with the
+        # image of an earlier request that has the same token ids.
+        "no KV cache block reuse in disaggregated serving (kv_cache_config.enable_block_reuse "
+        "off or unset with cache_transceiver_config)": not _block_reuse_behind_a_transceiver(
+            llm_args
         ),
         # A connector would load KV pages for a prefix whose convolution windows were never run.
         "no KV cache connector (kv_connector_config unset)": llm_args.kv_connector_config is None,

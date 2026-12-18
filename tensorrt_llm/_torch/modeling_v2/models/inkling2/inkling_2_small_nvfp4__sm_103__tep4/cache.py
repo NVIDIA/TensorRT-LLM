@@ -17,7 +17,8 @@ and one for every reserved dummy.
 
 Under block reuse the base manager saves a request's windows at its snapshot points
 (`kv_cache_config.mamba_state_config`), as any recurrent state: a reused prefix ends at one, and the
-request goes on from the windows saved there.
+request goes on from the windows saved there. Disaggregated serving moves the windows with the KV
+pages, as the twins' state (`page_table_spec` and the `get_disagg_*` hooks).
 
 The forward reads each step's rows from buffers at fixed addresses, which a captured CUDA graph
 keeps. `step_slots` holds each row's slot. `step_tables` holds each row's page table per window
@@ -29,11 +30,13 @@ pre-replay hook calls it.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Optional, Sequence
 
 import numpy as np
 import torch
 
+from tensorrt_llm._torch.disaggregation.resource.page import MapperKind, RoleLayout
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import Mamba2Metadata
 from tensorrt_llm._torch.pyexecutor.config_utils import MambaKVCacheParams
 from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import disagg_gen_prefetch_leases
@@ -46,6 +49,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     _mamba_regular_snapshot_interval,
 )
+from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec, Replicated, Sectioned
 from tensorrt_llm._utils import prefer_pinned
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
 
@@ -261,6 +265,52 @@ class Inkling2KVCacheManager(MambaHybridCacheManagerV2):
         if kv_cache_config.avg_seq_len is not None:
             return kv_cache_config.avg_seq_len
         return min(FALLBACK_TYPICAL_TOKENS, self.max_seq_len)
+
+    def page_table_spec(self) -> PageTableSpec:
+        """The attention pages as `KVCacheManagerV2` lays them out, and the twins' windows. Each of
+        the 3 rows of a key or value window holds this rank's KV heads, so a row is a section split
+        over the ranks with the heads; the attention and MoE outputs are all-reduced, so their
+        windows are the same on every rank. The twins keep none of the SSM or convolution state
+        `MambaHybridCacheManagerV2` lays out."""
+        spec = super(MambaHybridCacheManagerV2, self).page_table_spec()
+        rows = Sectioned((self._widths["k"] * _BYTES_PER_VALUE,) * WINDOW, dtype=torch.bfloat16)
+        return replace(
+            spec,
+            role_layouts={
+                **spec.role_layouts,
+                CONV_ROLES["k"]: rows,
+                CONV_ROLES["v"]: rows,
+                CONV_ROLES["attn"]: Replicated(),
+                CONV_ROLES["mlp"]: Replicated(),
+            },
+        )
+
+    def get_disagg_role_mapper_kinds(self) -> dict:
+        """How a twin's windows move between ranks, as `page_table_spec` lays them out."""
+        return {
+            **super().get_disagg_role_mapper_kinds(),
+            CONV_ROLES["k"]: MapperKind.SECTIONED,
+            CONV_ROLES["v"]: MapperKind.SECTIONED,
+            CONV_ROLES["attn"]: MapperKind.REPLICATED,
+            CONV_ROLES["mlp"]: MapperKind.REPLICATED,
+        }
+
+    def get_disagg_role_layouts(self) -> dict:
+        """The sections of the key and value windows, as `page_table_spec` lays them out: their 3
+        rows."""
+        row = (self._widths["k"] * _BYTES_PER_VALUE,) * WINDOW
+        return {
+            **super(MambaHybridCacheManagerV2, self).get_disagg_role_layouts(),
+            CONV_ROLES["k"]: RoleLayout(section_bytes=row),
+            CONV_ROLES["v"]: RoleLayout(section_bytes=row),
+        }
+
+    def get_disagg_pool_view_partition(self, layer_id, role):
+        """The key and value windows in transfer views of their own, though they share a pool:
+        a view's sections are the rows of one window."""
+        if role in (CONV_ROLES["k"], CONV_ROLES["v"]):
+            return str(role), 0
+        return super().get_disagg_pool_view_partition(layer_id, role)
 
     def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
         return [

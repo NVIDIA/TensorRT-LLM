@@ -32,14 +32,15 @@ The examples below serve the model by its Hub id. Replace it with a local checkp
 * **The validated deployment is attention TP4 with MoE EP4 on one GB300 tray** (`tensor_parallel_size: 4`, `moe_expert_parallel_size: 4`), with text and image input and a BF16 KV cache, on the default KV cache manager (v2). Decode steps run under CUDA graphs, and every step runs under the overlap scheduler. Steps that compute prompt tokens run eagerly. The exception is a final one-token context (a one-token prompt or last chunk), which runs as a decode row.
 * **TensorRT LLM builds the model only for that deployment.** Unless the configuration sets them, the model turns KV cache block reuse off and sets `max_seq_len` to 262,144. So the deployment needs no setting beyond its parallelism. The model refuses a `max_seq_len` above 262,144, and these changes to the defaults:
   * in `kv_cache_config`: `use_kv_cache_manager_v2: false`, a `dtype` other than `auto` (`bfloat16` included; the KV cache is BF16 already), `enable_swa_scratch_reuse: true`, a `max_attention_window` other than the model's windows, `enable_kv_pool_rebalance: true`, and a `pool_ratio`;
-  * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), a vision-encoder-only engine (`mm_encoder_only`), the `multimodal_config` options `encoder_data_parallel_size`, `encoder_cuda_graph`, `encoder_attention_backend`, `vision_gpu_normalize`, `encoder_side_stream_max_ahead` and `video_pruning_rate`, the encoder limits `encoder_max_batch_size` and `encoder_max_num_tokens`, speculative decoding, disaggregated serving, and pipeline, context or attention-data parallelism.
+  * an attention backend other than `TRTLLM`, beam search (`max_beam_width` above 1), LoRA, `torch_compile_config`, prefill CUDA graphs (`prefill_cuda_graph_backend`), a KV cache connector (`kv_connector_config`), routed experts in the output (`enable_return_routed_experts`), sparse attention (`sparse_attention_config`), a vision-encoder-only engine (`mm_encoder_only`), the `multimodal_config` options `encoder_data_parallel_size`, `encoder_cuda_graph`, `encoder_attention_backend`, `vision_gpu_normalize`, `encoder_side_stream_max_ahead` and `video_pruning_rate`, the encoder limits `encoder_max_batch_size` and `encoder_max_num_tokens`, speculative decoding, disaggregated serving through a cache transceiver other than the Python NIXL one, KV cache block reuse (`enable_block_reuse: true`) in a server with a cache transceiver, and pipeline, context or attention-data parallelism.
 
   Any other deployment fails at startup; see [Troubleshooting Tips](#troubleshooting-tips) for how to read the reason.
-* **Not supported yet:** beam search, speculative decoding (DSpark), disaggregated serving, GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
+* **Not supported yet:** beam search, speculative decoding (DSpark), GPUs other than `SM103`, and the MXFP8 variant of the checkpoint.
 * **KV cache block reuse is supported**, off unless the configuration turns it on; see [`kv_cache_config`](#kv_cache_config).
 * **Chunked prefill is supported.** With `enable_chunked_prefill: true`, as in the configuration below, a prompt longer than `max_num_tokens` is computed over several steps.
 * **Reasoning and tool calling are supported** with the `inkling` reasoning and tool parsers.
 * **Image input is supported**, one or more images per request; see [Image Input](#image-input). Each image costs one prompt token per 40x40-pixel tile, since images are never resized.
+* **Disaggregated serving is supported** with the Python cache transceiver over NIXL, the context and generation servers each on a GB300 tray at TP4/EP4; see [Disaggregated Serving](#disaggregated-serving).
 * **Performance:** decode steps run under CUDA graphs with the overlap scheduler; the attention and MoE kernels are functional, not yet tuned.
 
 ## Deployment Steps
@@ -118,6 +119,64 @@ The server is ready when the log shows:
 INFO:     Application startup complete.
 ```
 
+### Disaggregated Serving
+
+The context (prefill) and generation (decode) phases can run on two GB300 trays, each a TP4/EP4 server of its own, behind the disaggregated router. The context server hands each request over to the generation server with its KV cache and the windows of its short convolutions, which the Python cache transceiver moves over NIXL; give both servers the same `cache_transceiver_config`. On the context tray:
+
+```shell
+cat << EOF > ctx.yaml
+tensor_parallel_size: 4
+moe_expert_parallel_size: 4
+max_seq_len: 32768
+max_num_tokens: 8192
+max_batch_size: 64
+cuda_graph_config: null
+disable_overlap_scheduler: true
+enable_chunked_prefill: true
+cache_transceiver_config:
+  backend: NIXL
+  transceiver_runtime: PYTHON
+EOF
+trtllm-serve thinkingmachines/Inkling-2-Small --host 0.0.0.0 --port 8001 --config ctx.yaml \
+    --reasoning_parser inkling --tool_parser inkling
+```
+
+On the generation tray, the [configuration above](#configuration) with the same transceiver:
+
+```shell
+cp ${EXTRA_LLM_API_FILE} gen.yaml
+cat << EOF >> gen.yaml
+cache_transceiver_config:
+  backend: NIXL
+  transceiver_runtime: PYTHON
+EOF
+trtllm-serve thinkingmachines/Inkling-2-Small --host 0.0.0.0 --port 8002 --config gen.yaml \
+    --reasoning_parser inkling --tool_parser inkling
+```
+
+Then the router, on either tray, with the two servers' addresses:
+
+```shell
+cat << EOF > router.yaml
+hostname: 0.0.0.0
+port: 8000
+backend: pytorch
+context_servers:
+  num_instances: 1
+  urls:
+    - "<context tray>:8001"
+generation_servers:
+  num_instances: 1
+  urls:
+    - "<generation tray>:8002"
+EOF
+trtllm-serve disaggregated -c router.yaml --request_timeout 7200
+```
+
+Clients send their requests to the router (port 8000) as to a single server. The router gives up on a request after `--request_timeout` seconds (180 by default), and a request that reasons for thousands of tokens can take longer, so the command above raises it. See [Disaggregated Serving](../features/disagg-serving.md) for the transceiver's other settings.
+
+Image requests go through the router as they go to a single server. KV cache block reuse is not available in disaggregated serving: leave `enable_block_reuse` unset or off in both servers.
+
 ### Key YAML Options
 
 These options are set within the YAML file passed to `trtllm-serve` via the `--config` argument; see the [`TorchLlmArgs` class](https://nvidia.github.io/TensorRT-LLM/llm-api/reference.html#tensorrt_llm.llmapi.TorchLlmArgs) for the full reference.
@@ -128,7 +187,7 @@ Both must be 4. Each GPU runs 12 query and 2 KV heads of every attention layer a
 
 #### `max_batch_size`
 
-`max_batch_size` bounds the requests in one step. Set it to your expected concurrency; the YAML file sets 64. Every request that holds a KV cache keeps the windows of its short convolutions, about 2.7 MiB per GPU. Under the overlap scheduler, a request that completes keeps its KV cache while the request that replaces it starts. The KV cache thus keeps room for 2 × `max_batch_size` + 1 sets of windows, and more with GEN preemption. With `disable_overlap_scheduler: true`, it keeps `max_batch_size` + 1 sets. At the default `max_batch_size` of 2048 with the overlap scheduler, the windows take about 10.7 GiB per GPU from the KV cache.
+`max_batch_size` bounds the requests in one step. Set it to your expected concurrency; the YAML file sets 64. Every request that holds a KV cache keeps the windows of its short convolutions, about 2.7 MiB per GPU. Under the overlap scheduler, a request that completes keeps its KV cache while the request that replaces it starts. The KV cache thus keeps room for 2 × `max_batch_size` + 1 sets of windows, and more with GEN preemption. With `disable_overlap_scheduler: true`, it keeps `max_batch_size` + 1 sets. Each server of a disaggregated deployment keeps 2 × `max_batch_size` + 1 sets with either setting. At the default `max_batch_size` of 2048 with the overlap scheduler, the windows take about 10.7 GiB per GPU from the KV cache.
 
 #### `max_seq_len` / `max_num_tokens`
 

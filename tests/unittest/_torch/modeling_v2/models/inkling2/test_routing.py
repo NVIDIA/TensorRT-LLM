@@ -306,8 +306,29 @@ def test_admits_block_reuse(state_config: MambaStateConfig) -> None:
             "no kv_cache_config.pool_ratio",
         ),
         (
-            dict(cache_transceiver_config=CacheTransceiverConfig(backend="DEFAULT")),
-            "no disaggregated serving",
+            dict(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL", transceiver_runtime="CPP"
+                )
+            ),
+            "disaggregated serving only through the Python NIXL transceiver",
+        ),
+        (
+            dict(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="UCX", transceiver_runtime="PYTHON"
+                )
+            ),
+            "disaggregated serving only through the Python NIXL transceiver",
+        ),
+        (
+            dict(
+                cache_transceiver_config=CacheTransceiverConfig(
+                    backend="NIXL", transceiver_runtime="PYTHON"
+                ),
+                kv_cache_config=KvCacheConfig(enable_block_reuse=True),
+            ),
+            "no KV cache block reuse in disaggregated serving",
         ),
         (
             dict(
@@ -350,7 +371,9 @@ def test_admits_block_reuse(state_config: MambaStateConfig) -> None:
         "explicit_bfloat16_kv_cache",
         "kv_cache_manager_v1",
         "pool_ratio",
-        "disaggregated_serving",
+        "cpp_transceiver",
+        "ucx_transceiver",
+        "block_reuse_behind_a_transceiver",
         "kv_cache_connector",
         "flashinfer_attention",
         "prefill_cuda_graphs_piecewise",
@@ -367,6 +390,35 @@ def test_admits_block_reuse(state_config: MambaStateConfig) -> None:
 def test_refuses_each_other_deployment_naming_the_condition(kwargs: dict, condition: str) -> None:
     message = _refusal(**kwargs)
     assert _lacks(message, condition), message
+
+
+@pytest.mark.parametrize(
+    "transceiver",
+    [
+        CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON"),
+        # `auto` adopts the target's preferred runtime, PYTHON.
+        CacheTransceiverConfig(backend="NIXL", transceiver_runtime="auto"),
+        # DEFAULT resolves to NIXL, and PYTHON is the default runtime.
+        CacheTransceiverConfig(backend="DEFAULT"),
+    ],
+    ids=["nixl_python", "nixl_auto", "default"],
+)
+def test_admits_disaggregated_serving_through_the_python_nixl_transceiver(
+    transceiver: CacheTransceiverConfig,
+) -> None:
+    assert _route(cache_transceiver_config=transceiver).__name__ == _TARGET
+
+
+def test_admits_disaggregated_serving_that_leaves_block_reuse_unset() -> None:
+    # Unset, `enable_block_reuse` reads true until the model defaults turn it off.
+    transceiver = CacheTransceiverConfig(backend="NIXL", transceiver_runtime="PYTHON")
+    target = _route(cache_transceiver_config=transceiver, kv_cache_config=KvCacheConfig())
+    assert target.__name__ == _TARGET
+
+
+def test_the_target_prefers_the_python_transceiver() -> None:
+    target = _route()
+    assert target.get_preferred_transceiver_runtime() == "PYTHON"
 
 
 def test_admits_the_released_expert_formats(tmp_path: Path) -> None:
