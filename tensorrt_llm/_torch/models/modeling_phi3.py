@@ -61,6 +61,26 @@ class Phi3Attention(Attention):
             config=model_config,
         )
 
+        window = getattr(config, "sliding_window", None)
+        self.attention_window_size = (
+            window if window is not None
+            and 0 < window < config.max_position_embeddings else None)
+
+    def forward(
+        self,
+        position_ids: Optional[torch.IntTensor],
+        hidden_states: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+        **kwargs,
+    ) -> torch.Tensor:
+        kwargs.setdefault("attention_window_size", self.attention_window_size)
+        return super().forward(
+            position_ids=position_ids,
+            hidden_states=hidden_states,
+            attn_metadata=attn_metadata,
+            **kwargs,
+        )
+
 
 class Phi3DecoderLayer(DecoderLayer):
 
