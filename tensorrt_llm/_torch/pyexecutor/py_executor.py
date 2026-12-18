@@ -12373,7 +12373,11 @@ class PyExecutor:
         """
         if not self.canceled_req_ids:
             return
-        cancelled_ids = set(self.canceled_req_ids)
+        # A cancellation held across fetches (a deferred connector load) must
+        # not rescan the queue each fetch: walk it only when one is queued.
+        cancelled_ids = waiting_queue.queued_load.queued(self.canceled_req_ids)
+        if not cancelled_ids:
+            return
         cancelled_items = [
             item for item in waiting_queue
             if item.id in cancelled_ids and item.request is not None
