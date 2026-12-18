@@ -18,6 +18,7 @@ from tensorrt_llm._torch.distributed.ops import MNNVLAllReduce
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2 import _router_index
 from tensorrt_llm._torch.modeling_v2._router_index import NoTarget, modeling_v2_resolve
+from tensorrt_llm._utils import get_hf_rope_theta
 from tensorrt_llm.llmapi.llm_args import (
     ColdPageQuantizationCompressionConfig,
     DSparkDecodingConfig,
@@ -100,6 +101,7 @@ def _ergo_config(**overrides) -> ErgoConfig:
         num_attention_heads=64,
         num_key_value_heads=8,
         head_dim=128,
+        rope_theta=1000000.0,
         global_attention_every_n_layers=4,
         local_attention_window=512,
         num_dense_blocks=1,
@@ -549,6 +551,12 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
             r"rope \{.*'linear'.*\(no scaling",
         ),
         (dict(rope_parameters=dict(rope_type="default", factor=2.0)), r"rope \{.*'factor': 2\.0"),
+        # One base rotates every layer, so the settings of a layer type are checked too.
+        (
+            dict(rope_parameters=dict(sliding_attention=dict(rope_type="linear", factor=2.0))),
+            r"rope \{.*'sliding_attention'.*\(no scaling",
+        ),
+        (dict(rope_theta=None), r"rope_theta None \(a positive rope_theta"),
     ],
     ids=[
         "other-depth",
@@ -567,6 +575,8 @@ def test_an_engine_setting_the_modelcore_does_not_read_does_not_match(settings, 
         "linear-rope-scaling",
         "linear-rope-parameters",
         "default-rope-with-a-factor",
+        "linear-rope-for-a-layer-type",
+        "no-rope-base",
     ],
 )
 def test_another_shape_does_not_match(config_kwargs, missed):
@@ -574,16 +584,23 @@ def test_another_shape_does_not_match(config_kwargs, missed):
 
 
 @pytest.mark.parametrize(
-    "config_kwargs",
+    "config_kwargs, theta",
     [
-        dict(rope_parameters=dict(rope_type="default", rope_theta=10000.0)),
-        dict(rope_scaling=dict(rope_type="default", factor=1.0)),
+        (dict(), 1000000.0),
+        # Transformers 5 moves the base into `rope_parameters` once the config holds a rope dict.
+        (dict(rope_theta=500000, rope_scaling=dict(rope_type="default", factor=1.0)), 500000.0),
+        (
+            dict(rope_theta=None, rope_parameters=dict(rope_type="default", rope_theta=500000.0)),
+            500000.0,
+        ),
     ],
-    ids=["default-rope-parameters", "rope-scaling-of-one"],
+    ids=["rope-theta-alone", "rope-scaling-of-one", "base-in-rope-parameters"],
 )
-def test_a_rope_field_that_scales_nothing_matches(config_kwargs):
+def test_a_rope_field_that_scales_nothing_matches(config_kwargs, theta):
+    """The route takes the config, and the base the ModelCore reads from it is the declared one."""
     config = _model_config(_ergo_config(**config_kwargs))
     assert _qualified(modeling_v2_resolve(config, _llm_args())) == _TARGET
+    assert get_hf_rope_theta(config.pretrained_config) == theta
 
 
 @pytest.mark.parametrize(

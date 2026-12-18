@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 
+from tensorrt_llm._utils import get_hf_rope_theta
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..._router_index import NoTarget, engine_kv_cache_quant_algo, routes, tp_reaches_across_nodes
@@ -51,13 +52,23 @@ if TYPE_CHECKING:
     from tensorrt_llm.mapping import Mapping
 
 
-def _rope_is_unscaled(rope) -> bool:
-    """Whether a `rope_scaling` or `rope_parameters` value leaves the positions unscaled."""
+def _rope_is_unscaled(rope, theta: float) -> bool:
+    """Whether a `rope_scaling` or `rope_parameters` value rotates as `theta` alone does.
+
+    It does with the default type, a factor of 1 and no other base. The settings it holds for
+    a layer type are checked the same way: the ModelCore rotates every layer by one base.
+    """
     if not isinstance(rope, dict):
         return False
     kind = rope.get("rope_type", rope.get("type", "default"))
     factor = rope.get("factor")
-    return kind in (None, "default") and (factor is None or factor == 1)
+    if kind not in (None, "default") or not (factor is None or factor == 1):
+        return False
+    if rope.get("rope_theta", theta) != theta:
+        return False
+    return all(
+        _rope_is_unscaled(value, theta) for value in rope.values() if isinstance(value, dict)
+    )
 
 
 def _expert_quant_method(pretrained_config: PretrainedConfig) -> str | None:
@@ -241,14 +252,16 @@ def route(
     head_dim_served = isinstance(head_dim, int) and head_dim in (64, 128, 256)
     shape_served = all(isinstance(size, int) for size in shape) and shape == (64, 8192, 256)
     experts_per_token_served = isinstance(experts_per_token, int) and experts_per_token == 8
-    # The ModelCore rotates the positions by `rope_theta` alone, so a scaling in either field
-    # would run unscaled.
+    # The base the ModelCore rotates the positions by, read as it reads it: Transformers 5
+    # keeps it in `rope_parameters` once the config holds a rope dict. 0 stands for unset.
+    rope_theta = get_hf_rope_theta(pretrained_config, default=0.0)
+    # It rotates by that base alone, so a scaling in either field would run unscaled.
     ropes = {
         name: rope
         for name in ("rope_scaling", "rope_parameters")
         if (rope := getattr(pretrained_config, name, None)) is not None
     }
-    rope_unscaled = all(_rope_is_unscaled(rope) for rope in ropes.values())
+    rope_unscaled = all(_rope_is_unscaled(rope, rope_theta) for rope in ropes.values())
     expert_quant = _expert_quant_method(pretrained_config)
     # The architecture options the ModelCore implements, at the values the checkpoint leaves
     # unset: no scale on the global-attention layers, experts routed the DeepSeek way, each
@@ -345,8 +358,14 @@ def route(
             (f"num_experts_per_tok {experts_per_token}", "8 only", experts_per_token_served),
             (f"head_dim {head_dim}", "64, 128 or 256", head_dim_served),
             (
+                f"rope_theta {rope_theta or None}",
+                "a positive rope_theta, in the config or in rope_parameters",
+                rope_theta > 0,
+            ),
+            (
                 f"rope {ropes}",
-                "no scaling: the default rope type and a factor of 1",
+                "no scaling: the default rope type, a factor of 1 and the base of rope_theta, "
+                "for every layer type",
                 rope_unscaled,
             ),
             (

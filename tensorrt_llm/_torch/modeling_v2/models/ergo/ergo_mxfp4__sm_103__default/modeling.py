@@ -102,7 +102,7 @@ from tensorrt_llm._torch.models.modeling_speculative import (
     get_draft_model,
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModel, DecoderModelForCausalLM
-from tensorrt_llm._utils import mpi_disabled
+from tensorrt_llm._utils import get_hf_rope_theta, mpi_disabled
 from tensorrt_llm.functional import AllReduceFusionOp
 from tensorrt_llm.quantization.mode import QuantAlgo
 
@@ -391,7 +391,9 @@ class ErgoMxfp4DefaultModelingV2(DecoderModel):
             "normalized"
         )
 
-        self.theta = float(cfg.rope_theta)
+        # Where Transformers 5 keeps it: `rope_theta`, or `rope_parameters` once the config holds
+        # a rope dict. `route()` declines a config that declares none.
+        self.theta = get_hf_rope_theta(cfg)
         self.window = int(cfg.local_attention_window)
         every = int(cfg.global_attention_every_n_layers)
         self.is_local = [(i + 1) % every != 0 for i in range(cfg.num_hidden_layers)]
