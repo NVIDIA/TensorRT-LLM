@@ -39,20 +39,18 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 _LOG2E = math.log2(math.e)
-_POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32)
-_KV_TOTALS = torch.zeros(2, dtype=torch.int32)
+_POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32, device="cpu")
+_KV_TOTALS = torch.zeros(2, dtype=torch.int32, device="cpu")
 
 _FP8_BMM1_SCALES: Dict[Tuple[float, int], torch.Tensor] = {}
 _FP8_BMM2_SCALES: Dict[Tuple[float, int], torch.Tensor] = {}
 
 
 def _byte_workspace(workspace_buffer: torch.Tensor) -> torch.Tensor:
-    """Return a 1-D uint8 tensor backed by ``workspace_buffer``; pass it directly when already 1-D uint8.
+    """Return a flat byte workspace and preserve the original tensor when possible.
 
-    ``AttentionVariant::growWorkspace`` resizes ``FmhaParams.workspace`` in place when a warmup call
-    needs more bytes than the caller preallocated. Passing a fresh ``.view(torch.uint8).reshape(-1)``
-    would resize only the temporary view and leave ``workspace_buffer.numel()`` unchanged, causing a
-    subsequent CUDA-graph capture to hit ``checkNotCapturing("workspace growth")``.
+    Native warmup can resize this tensor in place. A temporary view would hide
+    the new size from the caller.
     """
     if (
         workspace_buffer.dtype == torch.uint8
@@ -73,11 +71,15 @@ def _sync_resized_workspace(workspace_buffer: torch.Tensor, workspace: torch.Ten
 
 
 def _device_index(device: torch.device) -> int:
+    if device.type != "cuda":
+        raise ValueError("Prepared decode requires a CUDA query.")
     return torch.cuda.current_device() if device.index is None else int(device.index)
 
 
 def _fp8_bmm1_scale_tensor(scale: Union[float, torch.Tensor], device_index: int) -> torch.Tensor:
     if isinstance(scale, torch.Tensor):
+        if scale.device != torch.device("cuda", device_index):
+            raise ValueError("bmm1_scale must be on the query's CUDA device.")
         s = scale.reshape(1).to(torch.float32)
         return torch.cat((s, s * _LOG2E))
     val = float(scale)
@@ -97,6 +99,8 @@ def _fp8_bmm1_scale_tensor(scale: Union[float, torch.Tensor], device_index: int)
 
 def _fp8_bmm2_scale_tensor(scale: Union[float, torch.Tensor], device_index: int) -> torch.Tensor:
     if isinstance(scale, torch.Tensor):
+        if scale.device != torch.device("cuda", device_index):
+            raise ValueError("bmm2_scale must be on the query's CUDA device.")
         return scale.reshape(1).to(torch.float32)
     val = float(scale)
     key = (val, device_index)
@@ -207,7 +211,21 @@ def _mla_attention(
     return attn, TrtllmGenFmha(attn)
 
 
+def _validate_kv_cache(query: torch.Tensor, cache: torch.Tensor) -> None:
+    if cache.shape[-1] != query.shape[-1]:
+        raise ValueError("The KV cache head dimension must match the query head dimension.")
+    if cache.dtype != query.dtype or cache.dtype not in (
+        torch.float16,
+        torch.bfloat16,
+        torch.float8_e4m3fn,
+    ):
+        raise ValueError("The KV cache and query must have the same FP16, BF16, or FP8 E4M3 dtype.")
+    if cache.device != query.device:
+        raise ValueError("The KV cache must be on the query device.")
+
+
 def _gqa_pool_layout(
+    query: torch.Tensor,
     kv_cache: Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]],
 ) -> Tuple[int, int, int, torch.dtype, int, int]:
     """Return ``(base_ptr, num_kv_heads, tokens_per_block, dtype, page_mult, v_offset)`` for an HND pool.
@@ -218,11 +236,17 @@ def _gqa_pool_layout(
     if isinstance(kv_cache, tuple):
         k_pool, v_pool = kv_cache
     else:
+        if kv_cache.ndim != 5 or kv_cache.shape[1] != 2:
+            raise ValueError(
+                "Expected a GQA KV cache of shape [pages, 2, heads, tokens, head_dim]."
+            )
         k_pool, v_pool = kv_cache[:, 0], kv_cache[:, 1]
-    if k_pool.dim() != 4 or v_pool.dim() != 4:
+    if k_pool.ndim != 4 or k_pool.shape != v_pool.shape or k_pool.numel() == 0:
         raise ValueError(
-            f"trtllm_gen_gqa_decode expects 4-D HND K/V views, got {k_pool.shape} and {v_pool.shape}."
+            f"Expected matching nonempty 4-D HND K/V views, got {k_pool.shape} and {v_pool.shape}."
         )
+    _validate_kv_cache(query, k_pool)
+    _validate_kv_cache(query, v_pool)
     sub = k_pool[0].numel()
     mult, rem = divmod(int(k_pool.stride(0)), sub)
     v_off, rem_v = divmod((v_pool.data_ptr() - k_pool.data_ptr()) // k_pool.element_size(), sub)
@@ -233,7 +257,6 @@ def _gqa_pool_layout(
         or v_off < 0
         or v_pool.untyped_storage().data_ptr() != k_pool.untyped_storage().data_ptr()
         or v_pool.stride() != k_pool.stride()
-        or k_pool.dtype != v_pool.dtype
         or not k_pool[0].is_contiguous()
         or not v_pool[0].is_contiguous()
     ):
@@ -252,7 +275,7 @@ def _gqa_pool_layout(
 
 def _mla_pool_page_mult(kv_cache: torch.Tensor) -> int:
     """Whole-page stride multiple of ``kv_cache``'s leading page dimension."""
-    if kv_cache.dim() < 3 or not kv_cache[0].is_contiguous():
+    if kv_cache.dim() < 3 or kv_cache.numel() == 0 or not kv_cache[0].is_contiguous():
         raise ValueError(
             f"trtllm_gen_mla_decode expects contiguous pages of shape [P, ..., page, D], got {kv_cache.shape}."
         )
@@ -299,10 +322,24 @@ def trtllm_gen_gqa_decode(
     An optional ``lse`` buffer must be contiguous FP32 [num_tokens, num_heads] on the query device.
     """
     kv_pool_ptr, num_kv_heads, tokens_per_block, kv_dtype, page_mult, v_offset = _gqa_pool_layout(
-        kv_cache
+        query, kv_cache
     )
 
     batch = int(seq_lens.shape[0])
+    if block_tables.dim() == 2 and uses_shared_paged_kv_idx:
+        kv_table = _expand_shared_gqa_block_table(block_tables, page_mult, v_offset)
+    else:
+        kv_table = block_tables.to(torch.int32).contiguous()
+    if (
+        kv_table.ndim != 3
+        or kv_table.shape[:2] != (batch, 2)
+        or kv_table.shape[2] == 0
+        or kv_table.device != query.device
+    ):
+        raise ValueError(
+            "The GQA page table must have shape [batch, 2, max_pages] on the query device."
+        )
+    built_metadata = kv_table is not block_tables
     num_tokens = batch * int(q_len_per_req)
     q_3d = query.reshape(num_tokens, -1, query.shape[-1]).contiguous()
     num_heads_q = int(q_3d.shape[1])
@@ -330,13 +367,6 @@ def trtllm_gen_gqa_decode(
         bmm2_scale_tensor = None
         q_scaling = 1.0 / (float(bmm1_scale) * math.sqrt(head_dim))
 
-    built_metadata = False
-    if block_tables.dim() == 2 and uses_shared_paged_kv_idx:
-        kv_table = _expand_shared_gqa_block_table(block_tables, page_mult, v_offset)
-        built_metadata = True
-    else:
-        kv_table = block_tables.to(torch.int32).contiguous()
-        built_metadata = kv_table is not block_tables
     seq_lens_i32 = seq_lens.to(torch.int32).contiguous()
     if seq_lens_i32 is not seq_lens:
         built_metadata = True
@@ -352,7 +382,9 @@ def trtllm_gen_gqa_decode(
         max_seq_len=max(int(max_seq_len), 1),
         max_context_length=int(q_len_per_req),
         kv_cache_block_offsets=kv_table,
-        host_kv_cache_pool_pointers=torch.tensor([[kv_pool_ptr, 0]], dtype=torch.int64),
+        host_kv_cache_pool_pointers=torch.tensor(
+            [[kv_pool_ptr, 0]], dtype=torch.int64, device="cpu"
+        ),
     )
 
     if return_lse and lse is None:
@@ -370,7 +402,12 @@ def trtllm_gen_gqa_decode(
     if built_metadata:
         pdl_wait_barrier(kv_table)
 
-    workspace = _byte_workspace(workspace_buffer)
+    # Allocate GQA scratch in the graph pool during capture. A larger eager batch can
+    # move the caller's workspace and invalidate the address that the graph recorded.
+    if torch.cuda.is_current_stream_capturing():
+        workspace = torch.empty(workspace_buffer.nbytes, dtype=torch.uint8, device=q_3d.device)
+    else:
+        workspace = _byte_workspace(workspace_buffer)
     fmha.run_generation(
         FmhaParams(
             attn=attn,
@@ -453,6 +490,11 @@ def trtllm_gen_mla_decode(
         raise ValueError(f"Expected 3D or 4D MLA query, got shape {tuple(query.shape)}.")
 
     page_mult = _mla_pool_page_mult(kv_cache)
+    _validate_kv_cache(query, kv_cache)
+    if head_dim != kv_lora_rank + qk_rope_head_dim:
+        raise ValueError(
+            "The MLA KV cache head dimension must equal kv_lora_rank + qk_rope_head_dim."
+        )
     num_tokens = batch * q_len_per_req
     q_3d = query.reshape(num_tokens, num_heads, head_dim).contiguous()
     device_index = _device_index(q_3d.device)
@@ -529,7 +571,9 @@ def trtllm_gen_mla_decode(
         max_seq_len=max(int(max_seq_len), 1),
         max_context_length=q_len_per_req,
         kv_cache_block_offsets=kv_table,
-        host_kv_cache_pool_pointers=torch.tensor([[kv_cache.data_ptr(), 0]], dtype=torch.int64),
+        host_kv_cache_pool_pointers=torch.tensor(
+            [[kv_cache.data_ptr(), 0]], dtype=torch.int64, device="cpu"
+        ),
         num_sparse_topk=int(sparse_mla_top_k),
     )
 

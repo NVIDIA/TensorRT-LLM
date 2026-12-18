@@ -379,7 +379,9 @@ def test_cuda_graph_replay_tracks_inputs():
                 workspace=workspace,
             )
 
-        run()  # grow the native workspace and counters before capture
+        # The pool pointer table must stay on the host when CUDA is the default.
+        with torch.device("cuda"):
+            run()
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
         stream = torch.cuda.Stream()
@@ -475,7 +477,8 @@ def test_cuda_graph_replay_survives_counter_and_workspace_growth():
             max_num_requests=2,
         )
 
-    run_small()
+    with torch.device("cuda"):
+        run_small()
     torch.cuda.synchronize()
     graphs = []
     for _ in range(2):

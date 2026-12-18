@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     )
 
 # The pool mapping of the one-pool view below: local layer 0 is layer 0 of pool 0.
-_POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32)
+_POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32, device="cpu")
 
 
 class _LayerKvPool:
@@ -62,7 +62,9 @@ class _LayerKvPool:
     def __init__(self, manager, kv_pool: torch.Tensor) -> None:
         self._manager = manager
         # [pool, (primary, secondary)]
-        self.kv_cache_pool_pointers = torch.tensor([[kv_pool.data_ptr(), 0]], dtype=torch.int64)
+        self.kv_cache_pool_pointers = torch.tensor(
+            [[kv_pool.data_ptr(), 0]], dtype=torch.int64, device="cpu"
+        )
 
     def __getattr__(self, name):
         manager = self.__dict__.get("_manager")

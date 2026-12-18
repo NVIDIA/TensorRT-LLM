@@ -44,11 +44,11 @@ if TYPE_CHECKING:
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttention
 
 # The pool mapping of the one-pool table below: local layer 0 is layer 0 of pool 0.
-_POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32)
+_POOL_MAPPING = torch.zeros((1, 2), dtype=torch.int32, device="cpu")
 # The [context, generation] KV totals of a call. Only context attention reads
 # them; given, they keep the op from reducing the host KV lengths, which these
 # callers do not have.
-_KV_TOTALS = torch.zeros(2, dtype=torch.int32)
+_KV_TOTALS = torch.zeros(2, dtype=torch.int32, device="cpu")
 
 
 @dataclass
@@ -290,7 +290,9 @@ def minimax_m3_trtllm_gen_dense_decode(
         max_context_length=int(decode_query_len),
         kv_cache_block_offsets=subpage_table,
         # [pool, (primary, secondary)]: the primary pool starts at this layer's K sub-page.
-        host_kv_cache_pool_pointers=torch.tensor([[kv_pool.data_ptr(), 0]], dtype=torch.int64),
+        host_kv_cache_pool_pointers=torch.tensor(
+            [[kv_pool.data_ptr(), 0]], dtype=torch.int64, device="cpu"
+        ),
     )
     capturing = torch.cuda.is_current_stream_capturing()
     workspace = _standalone_workspace(device_index)

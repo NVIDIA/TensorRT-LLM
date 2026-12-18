@@ -763,7 +763,9 @@ def test_trtllm_gen_prepared_strided_v1_pool_matches_packed() -> None:
         bmm1_scale=192**-0.5,
     )
     for decode, strided in ((decode_gqa, gqa_strided), (decode_mla, mla_strided)):
-        packed = decode()
+        # The native op reads the pool pointers on the host even when CUDA is the default.
+        with torch.device("cuda"):
+            packed = decode()
         assert isinstance(strided, torch.Tensor) and isinstance(packed, torch.Tensor)
         torch.testing.assert_close(strided, packed, rtol=1e-3, atol=1e-3)
 
