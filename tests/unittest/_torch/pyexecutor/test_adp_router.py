@@ -3781,6 +3781,32 @@ class TestDefaultADPRouterGraphBucket:
             assert warnings[0][1] == expected_key
             assert "enable_cuda_graph_bucket_routing" in warnings[0][0]
 
+    def test_factory_warns_when_work_aware_routing_overrides_bucket_routing(self, monkeypatch):
+        """Work-aware routing takes precedence over bucket routing, and says so once."""
+        from tensorrt_llm._torch.pyexecutor.scheduler import adp_router as adp_router_mod
+
+        warnings: list[tuple[str, str]] = []
+
+        def fake_warning_once(msg, *, key):
+            warnings.append((msg, key))
+
+        monkeypatch.setattr(adp_router_mod.logger, "warning_once", fake_warning_once)
+
+        router = ADPRouter.create(
+            dist=_mock_dist(tp_size=2),
+            has_seq_slot_headroom=False,
+            kv_cache_manager=None,
+            attention_dp_config=AttentionDpConfig(
+                enable_cuda_graph_bucket_routing=True, enable_work_aware_routing=True
+            ),
+            cuda_graph_batch_sizes=[8, 16],
+            kv_connector_manager=SimpleNamespace(shares_prefixes_across_ranks=True),
+        )
+
+        assert isinstance(router, WorkAwareADPRouter)
+        assert [key for _, key in warnings] == ["adp_router.bucket_routing.work_aware"]
+        assert "enable_work_aware_routing" in warnings[0][0]
+
     def test_bucket_first_returns_to_smaller_shared_bucket_after_busiest_rank_completes(self):
         """Keeping a second rank below the boundary lets the group drop from bucket 24 to 16."""
         buckets = [8, 16, 24, 32]

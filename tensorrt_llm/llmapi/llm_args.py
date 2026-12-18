@@ -3001,7 +3001,8 @@ class AttentionDpConfig(StrictBaseModel):
         "multi-return (child) requests, with "
         "kv_cache_routing_conversation_affinity, or when "
         "enable_kv_cache_aware_routing uses the KV cache-aware router (KV "
-        "cache block reuse on, no helix context parallelism).",
+        "cache block reuse on, no helix context parallelism). It also has no "
+        "effect when enable_work_aware_routing builds the work-aware router.",
         status="prototype")
     enable_kv_cache_aware_routing: bool = Field(
         default=False,

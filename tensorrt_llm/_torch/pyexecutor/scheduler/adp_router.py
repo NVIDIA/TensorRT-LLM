@@ -365,8 +365,8 @@ class ADPRouter(ABC):
                 size before token load (while the round stays within the largest
                 captured size and has no context-only or multi-return child
                 requests).  None when padded CUDA graphs or the opt-in flag are
-                disabled; ignored by ConversationAwareADPRouter and
-                KVCacheAwareADPRouter.
+                disabled; ignored by ConversationAwareADPRouter,
+                KVCacheAwareADPRouter and WorkAwareADPRouter.
             kv_connector_manager: The executor's KV cache connector manager (may
                 be None). WorkAwareADPRouter needs one that saves this server's
                 prompts to storage every rank loads from
@@ -470,6 +470,13 @@ class ADPRouter(ABC):
                 kv_connector_manager is not None
                 and kv_connector_manager.shares_prefixes_across_ranks
             ):
+                if bucket_routing_requested:
+                    logger.warning_once(
+                        "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                        "but inactive because enable_work_aware_routing takes "
+                        "precedence (using WorkAwareADPRouter).",
+                        key="adp_router.bucket_routing.work_aware",
+                    )
                 return WorkAwareADPRouter(dist=dist, has_seq_slot_headroom=has_seq_slot_headroom)
             # The KV-cache estimation executor is built without its connector
             # (create_py_executor); the final executor decides, so stay quiet here.
