@@ -790,20 +790,25 @@ def test_exclusive_pool_coalesced_loads_preserve_reeviction_ordering(monkeypatch
     """Coalesced loads cancel on a later re-put, but a load after a re-put still removes its copy."""
     monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 600.0)
     chain, store, _, _ = make_chain(exclusive=True)
-    # load1 -> load2 -> re-put: the re-put is newer than both loads, so the removal cancels.
+    clock = [100.0]
+    monkeypatch.setattr(chain_module.time, "monotonic", lambda: clock[0])
+    # load1 (100) -> load2 (101) -> re-put (102): re-put is newer than both loads, so it cancels.
     store.objects["pool/k_cancel"] = b"fresh"
     chain.on_loaded(["pool/k_cancel"])
+    clock[0] = 101.0
     chain.on_loaded(["pool/k_cancel"])
+    clock[0] = 102.0
     chain._note_put("pool/k_cancel")
-    # load1 -> re-put -> load2: load2 happened after the re-put, so the re-put copy is removed.
+    # load1 (200) -> re-put (201) -> load2 (202): re-put is strictly between load1 and load2;
+    # retaining load1's timestamp would wrongly cancel, while load2's timestamp removes the copy.
     store.objects["pool/k_remove"] = b"reloaded"
+    clock[0] = 200.0
     chain.on_loaded(["pool/k_remove"])
+    clock[0] = 201.0
     chain._note_put("pool/k_remove")
-    # Ensure a strictly newer monotonic timestamp for load2 when the clock ticks coarsely.
-    with chain._delete_lock:
-        chain._reput["pool/k_remove"] -= 1.0
+    clock[0] = 202.0
     chain.on_loaded(["pool/k_remove"])
-    assert chain._delete_step(time.monotonic() + 1000.0)
+    assert chain._delete_step(1000.0)
     make_chain.stop_all()
     assert removes(store) == [("pool/k_remove",)]
     assert "pool/k_cancel" in store.objects
@@ -820,6 +825,16 @@ def test_exclusive_pool_newer_load_supersedes_inflight_retry(monkeypatch, make_c
     monkeypatch.setattr(HostChain, "_DELETE_DELAY_S", 0.05)
     monkeypatch.setattr(HostChain, "_DELETE_RETRY_S", 0.05)
     chain, store, _, _ = make_chain(exclusive=True)
+    step_done = threading.Event()
+    real_delete_step = chain._delete_step
+
+    def tracked_delete_step(now: float) -> bool:
+        ran = real_delete_step(now)
+        if ran and store.remove_started.is_set():
+            step_done.set()
+        return ran
+
+    monkeypatch.setattr(chain, "_delete_step", tracked_delete_step)
     key = "pool/k_race"
     store.objects[key] = b"x"
     store.remove_codes[key] = [HostChain._OBJECT_HAS_LEASE, 0]
@@ -830,13 +845,17 @@ def test_exclusive_pool_newer_load_supersedes_inflight_retry(monkeypatch, make_c
     chain._delete_delay_s = 600.0
     chain.on_loaded([key])
     store.remove_gate.set()
-    assert wait_until(lambda: not chain._inflight_del)
+    # Wait until the background deletion step finishes retry bookkeeping, then stop the deleter.
+    assert step_done.wait(5)
+    chain._stop = True
+    chain._deleter.join(timeout=10)
+    assert not chain._deleter.is_alive()
     # The failed first try must not re-queue a stale retry behind the newer load.
     with chain._delete_lock:
         assert len(chain._pending_deletes) == 1
         assert chain._pending_count[key] == 1
     assert chain._stats["excl_delete_retry"] == 0
-    assert chain._delete_step(time.monotonic() + 1000.0)
+    assert real_delete_step(time.monotonic() + 1000.0)
     make_chain.stop_all()
     assert removes(store) == [(key,), (key,)]
     assert chain._stats["excl_deleted"] == 1
