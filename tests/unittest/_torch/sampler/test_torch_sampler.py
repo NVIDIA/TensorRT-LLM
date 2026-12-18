@@ -930,9 +930,10 @@ def test_greedy_occurrence_penalties_bypass_stable_path(penalty_name: str, penal
     assert new_tokens_host.reshape(-1)[0].item() == 2
 
 
+@pytest.mark.parametrize("prompt_ignore_length", [1, 2])
 @pytest.mark.parametrize("history", ["received", "paused", "recomputed"])
-def test_presence_penalty_counts_tokens_held_at_admission(history: str):
-    """A real request admitted holding a generated token counts it, but not its prompt.
+def test_presence_penalty_counts_tokens_held_at_admission(history: str, prompt_ignore_length: int):
+    """A real request admitted holding a generated token counts it, but not its ignored prompt.
 
     "received" appends the context server's token after admission, as
     ``_import_first_gen_tokens`` does; the others replay a request that generated it.
@@ -947,8 +948,10 @@ def test_presence_penalty_counts_tokens_held_at_admission(history: str):
             disable_overlap_scheduler=True,
         )
     )
-    # Ignoring two tokens covers more than the one-token prompt.
-    sampling_params = SamplingParams(presence_penalty=2.0, prompt_ignore_length=2)
+    # Ignoring one token covers the one-token prompt exactly; two cover more than it.
+    sampling_params = SamplingParams(
+        presence_penalty=2.0, prompt_ignore_length=prompt_ignore_length
+    )
     request = LlmRequest(
         request_id=0,
         max_new_tokens=4,
@@ -975,9 +978,10 @@ def test_presence_penalty_counts_tokens_held_at_admission(history: str):
 
     scheduled_requests = ScheduledRequests()
     scheduled_requests.generation_requests = [request]
-    # Token 2 wins unless its presence penalty applies. The shape matches the test above,
-    # so the compiled penalty op is reused.
-    logits = torch.tensor([[8.5, 0.0, 10.0]], device="cuda")
+    # Token 2 wins unless its presence penalty applies, and token 0 wins if the ignored
+    # prompt token 1 is penalized too. The shape matches the test above, so the compiled
+    # penalty op is reused.
+    logits = torch.tensor([[8.5, 9.5, 10.0]], device="cuda")
     *_, new_tokens_host, _, _ = sampler._process_requests(
         scheduled_requests,
         {"logits": logits},
@@ -986,7 +990,7 @@ def test_presence_penalty_counts_tokens_held_at_admission(history: str):
     )
     torch.cuda.synchronize()
 
-    assert new_tokens_host.reshape(-1)[0].item() == 0
+    assert new_tokens_host.reshape(-1)[0].item() == 1
 
 
 @pytest.mark.parametrize(
