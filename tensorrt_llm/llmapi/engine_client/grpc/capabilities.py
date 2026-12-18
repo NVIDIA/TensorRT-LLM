@@ -1560,6 +1560,13 @@ def validate_reconnect_compatibility(
     prev_supports_disagg = bool(p_tb and (p_ph & _DISAGG_PHASES))
     new_supports_disagg = bool(n_tb and (n_ph & _DISAGG_PHASES))
     if expected_role is None and not prev_supports_disagg:
+        agg_err: list[str] = []
+        if pb.common_pb2.PHASE_AGGREGATED not in n_ph:
+            agg_err.append("PHASE_AGGREGATED lost on reconnect")
+        if not bool(p_d and p_d.benchmark_gen_only) and bool(n_d and n_d.benchmark_gen_only):
+            agg_err.append("disagg.benchmark_gen_only enabled on reconnect")
+        if agg_err:
+            _fail_peer_startup("Incompatible capabilities after reconnect", agg_err)
         if new_supports_disagg:
             validate_disagg_integrity(new)
         return
