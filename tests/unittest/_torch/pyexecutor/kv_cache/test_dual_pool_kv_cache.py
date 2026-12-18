@@ -126,7 +126,7 @@ def _make_model_config(
 
 def _make_mock_model_engine(model_config: ModelConfig) -> Mock:
     """Mock ModelEngine shell; a real engine needs GPU + loaded weights."""
-    engine = Mock(spec=ModelEngine, model=Mock())
+    engine = Mock(spec=ModelEngine, model=Mock(runtime_hooks=None))
     engine.model.model_config = model_config
     engine.model.config.torch_dtype = model_config.torch_dtype
     engine.input_processor = SimpleNamespace(requires_encoder_features=False)
