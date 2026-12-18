@@ -63,6 +63,7 @@ ITERATIONS = 10
 MODEL_NAME_MAPPING = {
     "deepseek-ai/DeepSeek-R1-0528": "deepseek_r1_0528_fp8",
     "nvidia/DeepSeek-R1-0528-FP4-v2": "deepseek_r1_0528_fp4_v2",
+    "openai/gpt-oss-120b": "gpt_oss_120b_fp4",
 }
 
 
@@ -168,9 +169,6 @@ def filter_to_key_recipes(recipes: RecipeList) -> list[Recipe]:
     scenario_groups = group_recipes_by_scenario(recipes)
     key_recipes = []
     for scenario_recipes in scenario_groups.values():
-        # The database also contains deployment recipes excluded from performance tests.
-        if scenario_recipes[0].model == "openai/gpt-oss-120b":
-            continue
         for recipe, _ in select_key_recipes(scenario_recipes):
             key_recipes.append(recipe)
     return key_recipes
