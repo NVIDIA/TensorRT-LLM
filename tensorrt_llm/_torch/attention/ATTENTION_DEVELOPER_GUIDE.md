@@ -698,11 +698,17 @@ request checks. Create a new `AttentionForwardArgs` for each backend call.
 Its default factory creates a separate `SparseRuntimeParams` for that call.
 If you supply `sparse_runtime_params`, give each call its own instance.
 The backend can update both objects in place, even if the call fails.
-Read output fields after the call. Do not reuse the objects for another call.
+Copy any reusable template before the call, including its sparse parameters.
+Read fields back only when the backend writes them on the original arguments.
+For DeepSeek V4, use the returned output.
 
-The sparse hooks write predictions to `sparse_runtime_params`. It holds flat
-`AttentionOp` parameters and optional `BlockSparseForwardInputs` in
-`block_sparse_inputs`.
+The sparse hooks return predictions. `prepare_sparse_runtime_params` writes
+them to `sparse_runtime_params`, which holds flat `AttentionOp` parameters and
+optional `BlockSparseForwardInputs` in `block_sparse_inputs`.
+The tensors can still share storage with metadata. For example, RocketKV
+returns offsets that view a reusable buffer. Clone the offsets before the
+next step if you need to keep them.
+
 `Fmha.is_supported()` rejects a request that carries routes for every library
 that does not declare `supports_block_sparse_inputs`, so no dense kernel can
 silently drop the routing semantics. Likewise a generation call whose

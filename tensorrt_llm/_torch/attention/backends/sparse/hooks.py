@@ -267,8 +267,10 @@ def prepare_sparse_runtime_params(
     runtime_params.sparse_attn_indices_block_size = indices_block_size
     runtime_params.block_sparse_inputs = block_sparse_inputs
     if isinstance(sparse_params, SkipSoftmaxParams):
-        return sparse_params.scheduler.get_runtime_params(
-            runtime_params=runtime_params,
+        (
+            runtime_params.threshold_scale_factor_prefill,
+            runtime_params.threshold_scale_factor_decode,
+        ) = sparse_params.scheduler.resolve_thresholds(
             timestep=forward_args.timestep,
             graph_phase=forward_args.sparse_attn_phase,
         )
