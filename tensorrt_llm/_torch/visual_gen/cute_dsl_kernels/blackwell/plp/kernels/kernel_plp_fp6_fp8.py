@@ -275,9 +275,10 @@ class _BlackwellRotatedAttention:
     # The largest stored magnitude of a query element and of a key element.
     q_max: float
     k_max: float
-    # A key is stored as key * key_gain / extent. key_norm is the share of the keys in the
-    # normalization of the rotation.
+    # A key is stored as key * key_gain / extent. The rotation is not normalized: q_norm and
+    # key_norm are the shares of the queries and of the keys in its normalization.
     key_gain: float
+    q_norm: float
     key_norm: float
     # Rows whose scores could exceed this many octaves take the FP32 relative path.
     absolute_mode_octaves: float
@@ -449,7 +450,7 @@ class _BlackwellRotatedAttention:
             ]
 
         self.storage = SharedStorage
-        self.attention(
+        operands = (
             qk,
             pv,
             q_atom,
@@ -465,7 +466,8 @@ class _BlackwellRotatedAttention:
             output,
             out_tma,
             params,
-        ).launch(
+        )
+        self.attention(operands).launch(
             grid=grid,
             block=[self.threads_per_cta, 1, 1],
             **self.launch_clusters,
@@ -1729,6 +1731,8 @@ class BlackwellRotatedFp8Attention(_BlackwellRotatedAttention):
     q_max = 448.0
     k_max = 448.0
     key_gain = 28.0
+    # A 16-channel rotation: q.k = (Hq).(Hk) / 16.
+    q_norm = 4.0
     key_norm = 4.0
     absolute_mode_octaves = 262144.0
     poll_kv_slots = True
@@ -1736,41 +1740,8 @@ class BlackwellRotatedFp8Attention(_BlackwellRotatedAttention):
     follower_wait_ns = None
 
     @cute.kernel
-    def attention(
-        self,
-        qk,
-        pv,
-        q_atom,
-        q_tensor,
-        q_layout,
-        k_layout,
-        q_scale,
-        k_extent,
-        v_scale,
-        v_center,
-        packed_kv,
-        partials,
-        output,
-        out_tma,
-        params,
-    ):
-        self.attend(
-            qk,
-            pv,
-            q_atom,
-            q_tensor,
-            q_layout,
-            k_layout,
-            q_scale,
-            k_extent,
-            v_scale,
-            v_center,
-            packed_kv,
-            partials,
-            output,
-            out_tma,
-            params,
-        )
+    def attention(self, operands):
+        self.attend(*operands)
 
 
 class BlackwellRotatedFp6Attention(_BlackwellRotatedAttention):
@@ -1787,6 +1758,8 @@ class BlackwellRotatedFp6Attention(_BlackwellRotatedAttention):
     q_max = FP6_MAX[FP6_Q_FORMAT]
     k_max = FP6_MAX[FP6_K_FORMAT]
     key_gain = FP6_MAX[FP6_K_FORMAT]
+    # A 128-channel rotation: q.k = (Hq).(Hk) / 128.
+    q_norm = 8.0
     key_norm = 16.0
     absolute_mode_octaves = 8192.0
     poll_kv_slots = False
@@ -1794,44 +1767,13 @@ class BlackwellRotatedFp6Attention(_BlackwellRotatedAttention):
     follower_wait_ns = 10000000
 
     @cute.kernel
-    def attention(
-        self,
-        qk,
-        pv,
-        q_atom,
-        q_tensor,
-        q_layout,
-        k_layout,
-        q_scale,
-        k_extent,
-        v_scale,
-        v_center,
-        packed_kv,
-        partials,
-        output,
-        out_tma,
-        params,
-    ):
-        self.attend(
-            qk,
-            pv,
-            q_atom,
-            q_tensor,
-            q_layout,
-            k_layout,
-            q_scale,
-            k_extent,
-            v_scale,
-            v_center,
-            packed_kv,
-            partials,
-            output,
-            out_tma,
-            params,
-        )
+    def attention(self, operands):
+        self.attend(*operands)
 
 
-for _kernel_class in (BlackwellRotatedFp8Attention, BlackwellRotatedFp6Attention):
-    _kernel_class.attention.set_name_prefix(
-        _kernel_class.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
-    )
+BlackwellRotatedFp8Attention.attention.set_name_prefix(
+    BlackwellRotatedFp8Attention.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
+BlackwellRotatedFp6Attention.attention.set_name_prefix(
+    BlackwellRotatedFp6Attention.__name__, remove_cutlass_symbol=True, keep_mangled_name=False
+)
