@@ -1480,7 +1480,13 @@ if __name__ == "__main__":
     unittest.main()
 
 
-def test_shallow_patch_check_exports_collection_paths(tmp_path: Path) -> None:
+def test_shallow_patch_check_exports_collection_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Force Git to skip inexact matches unless the patch check overrides the limit.
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "diff.renameLimit")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "1")
     upstream = tmp_path / "upstream"
     upstream.mkdir()
     _git(upstream, "init")
@@ -1489,11 +1495,15 @@ def test_shallow_patch_check_exports_collection_paths(tmp_path: Path) -> None:
     config = upstream / "jenkins/scripts/cbts/cbts/coverage/collection/coveragerc.template"
     config.parent.mkdir(parents=True)
     config.write_text("[run]\ninclude = tensorrt_llm/*.py\n")
-    (upstream / "old.py").write_text("def run(): return 1\n")
+    (upstream / "old.py").write_text("def run():\n    value = 1\n    return value\n")
+    (upstream / "removed.py").write_text("REMOVED = True\n")
     _git(upstream, "add", ".")
     _git(upstream, "commit", "-sm", "Collect")
     commit = _git(upstream, "rev-parse", "HEAD")
     _git(upstream, "mv", "old.py", "new.py")
+    (upstream / "new.py").write_text("def run():\n    value = 2\n    return value\n")
+    _git(upstream, "rm", "removed.py")
+    _git(upstream, "add", "new.py")
     _git(upstream, "commit", "-sm", "Move")
     base = _git(upstream, "rev-parse", "HEAD")
     (upstream / "other.py").write_text("pass\n")
