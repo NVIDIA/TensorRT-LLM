@@ -114,10 +114,22 @@ def test_unsupported_deployments_decline(tmp_path, ckpt, monkeypatch):
     with pytest.raises(NoTarget, match="expected FP8"):
         TARGET.check_deployment(model_config, llm_args, "tp1", (10, 3))
 
-    llm_args, model_config = loaded(ckpt, "require")
-    model_config.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
-    with pytest.raises(NoTarget, match="KV cache"):
-        TARGET.check_deployment(model_config, llm_args, "tp1", (10, 3))
+    for kv_dtype in ("auto", "fp8"):
+        llm_args, model_config = loaded(ckpt, "require", kv_cache_config=dict(dtype=kv_dtype))
+        model_config.quant_config.kv_cache_quant_algo = QuantAlgo.FP8
+        with pytest.raises(NoTarget, match="KV cache"):
+            TARGET.check_deployment(model_config, llm_args, "tp1", (10, 3))
+
+    declined(ckpt, "load_format", options=dict(load_format="dummy"))
+    declined(ckpt, "max_num_tokens", options=dict(moe_config=dict(max_num_tokens=128)))
+    declined(
+        ckpt,
+        "ray_worker_extension_cls",
+        options=dict(
+            orchestrator_type="ray",
+            ray_worker_extension_cls="tensorrt_llm._torch.pyexecutor.rlhf_utils.Ext",
+        ),
+    )
 
     llm_args, model_config = loaded(ckpt, "require")
     llm_args.lora_config = LoraConfig()

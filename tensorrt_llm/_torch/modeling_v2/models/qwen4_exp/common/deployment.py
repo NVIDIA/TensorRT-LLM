@@ -25,7 +25,11 @@ from tensorrt_llm._torch.utils import (
     is_gdn_replay_enabled,
 )
 from tensorrt_llm.functional import AllReduceStrategy
-from tensorrt_llm.llmapi.llm_args import MultimodalEncoderSchedulingPolicy, PrefillCudaGraphBackend
+from tensorrt_llm.llmapi.llm_args import (
+    LoadFormat,
+    MultimodalEncoderSchedulingPolicy,
+    PrefillCudaGraphBackend,
+)
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from .. import archs
@@ -468,6 +472,17 @@ def check_deployment(
         raise NoTarget(
             f"max_beam_width={llm_args.max_beam_width}: the ModelCore implements no beam search"
         )
+    if llm_args.load_format != LoadFormat.AUTO:
+        load_format = getattr(llm_args.load_format, "name", llm_args.load_format)
+        raise NoTarget(
+            f"load_format={load_format}: the ModelCore builds its host-resident PLE table while "
+            "loading checkpoint weights and requires load_format=AUTO"
+        )
+    if getattr(llm_args, "ray_worker_extension_cls", None) is not None:
+        raise NoTarget(
+            f"ray_worker_extension_cls={llm_args.ray_worker_extension_cls!r}: the ModelCore "
+            "does not support partial weight reloads"
+        )
     if llm_args.lora_config is not None:
         raise NoTarget("lora_config: the ModelCore implements no LoRA adapters")
     if getattr(llm_args, "enable_return_routed_experts", False):
@@ -486,6 +501,11 @@ def check_deployment(
         raise NoTarget(
             f"moe_config.backend={model_config.moe_backend_requested!r}; the ModelCore runs the "
             f"routed experts on {', '.join(MOE_BACKENDS)}"
+        )
+    if llm_args.moe_config.max_num_tokens is not None:
+        raise NoTarget(
+            f"moe_config.max_num_tokens={llm_args.moe_config.max_num_tokens}: the ModelCore "
+            "uses its own per-call MoE row chunking and does not enforce moe_config.max_num_tokens"
         )
     if llm_args.moe_config.load_balancer is not None and mapping.moe_ep_size > 1:
         raise NoTarget(
