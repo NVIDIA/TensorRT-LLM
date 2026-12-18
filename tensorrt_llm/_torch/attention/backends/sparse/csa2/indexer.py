@@ -10,6 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_indexer_supported
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
@@ -122,6 +123,52 @@ def candidate_consumer_requirement(
     if not _sparse_block(candidate_block_size):
         return f"a candidate_block_size that is a multiple of 8 (the checkpoint has {candidate_block_size})"
     return None
+
+
+def try_fp4_paged_sparse_mqa_logits(
+    q: torch.Tensor,
+    scales: torch.Tensor,
+    pages: torch.Tensor,
+    weights: torch.Tensor,
+    schedule: torch.Tensor,
+    blocks: int,
+    sparse_block: int,
+) -> torch.Tensor | None:
+    """Return BF16 scores for packed int8 FP4 ``q`` of shape [rows, 32, 64],
+    int32 ``scales`` and BF16 ``weights`` of shape [rows, 32], and packed uint8
+    ``pages`` of shape [pages, 64, 1, 68]. The DeepGEMM ``schedule`` describes
+    up to ``blocks`` candidates of ``sparse_block`` tokens per row.
+    Return None when the caller should use the stock DeepGEMM scorer.
+    """
+    if torch.compiler.is_compiling():
+        return None  # Keep device and build checks outside compiled graphs.
+    op = getattr(torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_logits_sm103", None)
+    schedule_size = getattr(torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_schedule_bytes", None)
+    if (
+        op is None
+        or schedule_size is None
+        or sparse_block != 8
+        # Small schedules do not amortize the native tail cursor initialization and claims.
+        or blocks != 2048
+        # The full-width GB300 sweep showed a gain through 4096 rows.
+        or not 1024 <= q.shape[0] <= 4096
+        or q.shape[1:] != (32, 64)
+        or q.dtype != torch.int8
+        or pages.shape[1:] != (64, 1, 68)
+        or not 64 * 68 <= pages.stride(0) < 2**31
+        or pages.stride(0) % 16
+        or not sm103_indexer_supported(q.device)
+    ):
+        return None
+
+    from tensorrt_llm.deep_gemm import get_num_sms
+
+    with torch.cuda.device(q.device):
+        num_sms = get_num_sms()
+        schedule_bytes = schedule_size(q.shape[0], blocks, num_sms)
+    if not schedule_bytes or schedule_bytes != schedule.numel():
+        return None
+    return op(q, scales, pages, weights, schedule, blocks, num_sms, get_env_enable_pdl())
 
 
 class CSA2Indexer(Indexer):
@@ -1266,14 +1313,20 @@ class CSA2Indexer(Indexer):
                     q_data.dtype,
                     self.sparse_block,
                 )
-            logits = fp8_fp4_paged_sparse_mqa_logits(
-                (q_data.unsqueeze(1).contiguous(), q_scale.reshape(count, 1, self.n_heads)),
-                pages,
-                weights,
-                schedule,
-                num_blocks,
-                self.sparse_block,
+            q = q_data.contiguous()
+            scales = q_scale.reshape(count, self.n_heads)
+            logits = try_fp4_paged_sparse_mqa_logits(
+                q, scales, pages, weights, schedule, num_blocks, self.sparse_block
             )
+            if logits is None:
+                logits = fp8_fp4_paged_sparse_mqa_logits(
+                    (q.unsqueeze(1), scales.unsqueeze(1)),
+                    pages,
+                    weights,
+                    schedule,
+                    num_blocks,
+                    self.sparse_block,
+                )
             if self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX:
                 return logits
         return logits.to(torch.float32, memory_format=torch.contiguous_format)
@@ -1828,7 +1881,9 @@ class CSA2Indexer(Indexer):
                 )
         return True
 
-    def _block_select_applies(self, metadata, decode_count, prior, publish, publication) -> bool:
+    def _block_select_applies(
+        self, metadata, decode_count, prior, publish, publication, device: torch.device
+    ) -> bool:
         """Whether the split-row scorer writes block maxima for ``block_select_``."""
         return (
             getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads
@@ -1837,6 +1892,7 @@ class CSA2Indexer(Indexer):
                 metadata.csa2_indexer_max_seq_len,
                 self.index_topk,
                 self.layout.candidate_topk_blocks if publish is not None else 0,
+                device,
             )
             and prior is None
             and not self.top_k._gvr_emission_armed
@@ -1870,8 +1926,11 @@ class CSA2Indexer(Indexer):
             .reshape(decode_count, 1, self.n_heads)
         )
         block_max = None
-        if self._block_select_applies(metadata, decode_count, prior, publish, publication):
+        if self._block_select_applies(
+            metadata, decode_count, prior, publish, publication, q_data.device
+        ):
             aligned = -(-metadata.csa2_indexer_max_seq_len // 256) * 256
+            # Buffers isolates arenas by the worker's active CUDA device.
             block_max = get_memory_buffers().get_buffer(
                 [decode_count, aligned // 32],
                 torch.float32,

@@ -28,7 +28,7 @@ def test_candidate_fill_on_publish_and_aligned_blocks_match_plain(monkeypatch):
     options = CSA2Params(layout=batch.layout, enable_heuristic_topk=True)
     source, consumer = (CSA2Indexer(batch.layout, i, 32, 128, options) for i in (0, 1))
     # The source publishes from its masked logits' block maxima, not from a block selection.
-    monkeypatch.setattr(csa2_metadata, "BLOCK_SELECT_SOURCE_MIN_ROWS", 1 << 30)
+    monkeypatch.setattr(csa2_metadata, "block_select_backend", lambda *_: None)
     aligned = []
     block_max = csa2_indexer.candidate_block_max_
 

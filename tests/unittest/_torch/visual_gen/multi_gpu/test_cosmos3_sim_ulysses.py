@@ -213,16 +213,14 @@ def _setup_failure_worker(rank, world_size, where):
             )
         elif where == "pool construction":
             # The ranks have agreed on the pool size; one fails to allocate it.
-            class FailingOnce(pipeline_sim.BlockCausalKVCacheManager):
+            class FailingOnce(pipeline_sim.PagedRolloutKVCache):
                 def __init__(self, *args, **kwargs):
                     if rank == 1 and not failures:
                         failures.append(where)
                         raise MemoryError("injected out of memory")
                     super().__init__(*args, **kwargs)
 
-            patches.enter_context(
-                patch.object(pipeline_sim, "BlockCausalKVCacheManager", FailingOnce)
-            )
+            patches.enter_context(patch.object(pipeline_sim, "PagedRolloutKVCache", FailingOnce))
         elif where == "cache open":
             patches.enter_context(fail_cache("open"))
         elif where == "prompt write":
