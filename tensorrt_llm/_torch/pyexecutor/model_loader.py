@@ -2085,6 +2085,18 @@ class ModelLoader:
             resolved_config.extra_attrs.update(config.extra_attrs)
         config = resolved_config
         AutoModelForCausalLM._validate_encoder_attention_backend(config)
+        prepare_model_config = getattr(modeling_v2_target,
+                                       "prepare_model_config", None)
+        if prepare_model_config is not None:
+            # The target can set local layout metadata before meta initialization
+            # copies the config. It must preserve the executor's communicator key.
+            topology = hash(self.mapping)
+            prepare_model_config(config, self.llm_args)
+            if config.mapping is not self.mapping or hash(
+                    self.mapping) != topology:
+                raise ValueError(
+                    "prepare_model_config must preserve the executor mapping and its topology"
+                )
 
         self.llm_args._validate_dflash_target(config)
         disable_unused_separate_draft_kv_cache(config)
@@ -2095,7 +2107,8 @@ class ModelLoader:
             # (head count, block pattern) come from `speculative_model` and
             # have to reach the config the model is actually built from.
             update_spec_config_from_model_config(self.spec_config,
-                                                 config.pretrained_config)
+                                                 config.pretrained_config,
+                                                 config.modeling_v2_target)
 
         # Store nvfp4 config in extra_attrs for Linear layer access
         config.extra_attrs[
