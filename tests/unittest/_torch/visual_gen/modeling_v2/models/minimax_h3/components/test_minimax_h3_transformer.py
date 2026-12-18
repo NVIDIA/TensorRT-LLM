@@ -1681,9 +1681,11 @@ def test_pinned_diffusers_golden_matches_live_hf_reference() -> None:
 
 
 @requires_cuda
-def test_ref2va_bf16_matches_diffusers_rounding() -> None:
+def test_ref2va_bf16_matches_diffusers_rounding(monkeypatch: pytest.MonkeyPatch) -> None:
     from diffusers.models.transformers.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
 
+    # Different audio projection row counts can cause different TF32 rounding.
+    monkeypatch.setattr(torch.backends.cuda.matmul, "fp32_precision", "ieee")
     config = _make_model_config(num_layers=1, num_refiner_layers=1)
     config.extra_attrs["workflow"] = "ref2va"
     target = h3.MiniMaxH3Transformer3DModel(config).to("cuda")
