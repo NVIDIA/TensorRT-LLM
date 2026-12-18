@@ -20,6 +20,9 @@ from tensorrt_llm.quantization.utils.fp4_utils import NVFP4_PLUS_SF_VEC_SIZE
 
 from .....autotuner import AutoTuner
 from .....utils import ActivationType, EventType, Fp4QuantizedTensor
+from ....core.cutedsl.autotune.runners.nvfp4 import CuteDslFusedMoENvfp4Runner
+from ....core.cutedsl.experts.grouped_gemm.nvfp4_plus import grouped_gemm_nvfp4_plus_experts
+from ....core.cutedsl.routing import moe_sort
 from ...activation import ActivationParamShape, MoEActivationSupport
 from ...cutlass.eligibility import SmSupport
 from ...impl_contract import (
@@ -37,8 +40,7 @@ from ...impl_identity import MoEImplDescriptor, register_moe_impl
 from ...interface import MoESchedulerKind
 from ...quantization import NVFP4PlusCuteDslFusedMoEMethod
 from ..identity import grouped_gemm_identity
-from ..kernel_inputs import NvFp4WeightView, finalize_routing_scales
-from ..runners import CuteDslFusedMoENvfp4Runner
+from ..kernel_inputs import NvFp4WeightView, build_local_nvfp4_weight_view, finalize_routing_scales
 from .base import CuteDslFusedMoEBase
 from .eligibility import check_grouped_gemm_leaf
 
@@ -76,6 +78,7 @@ class TrtllmCutedslGroupedGemmNvfp4PlusImpl(CuteDslFusedMoEBase):
         # migrated experts take the same E8M0 -> UE5M3 load hooks and the same
         # gate16/up16 + swizzle preparation as the device weights.
         capabilities=MoEStaticCapability(
+            supports_graph_padding_trim=True,
             supports_eplb=True,
             supports_apply_router_weight_on_input=True,
         ),
@@ -127,18 +130,7 @@ class TrtllmCutedslGroupedGemmNvfp4PlusImpl(CuteDslFusedMoEBase):
 
         return nvfp4_plus_quantize(x, sf_swizzled=False)
 
-    def _build_local_weight_view(self) -> NvFp4WeightView:
-        """Build the weight view from this backend's per-layer weights."""
-        return NvFp4WeightView(
-            w3_w1_weight=self.w3_w1_weight,
-            fc1_weight_scale=self.quant_scales.fc1_weight_block,
-            fc1_global_scale=self.quant_scales.fc1_global,
-            w2_weight=self.w2_weight,
-            fc2_weight_scale=self.quant_scales.fc2_weight_block,
-            fc2_global_scale=self.quant_scales.fc2_global,
-            expert_size_per_partition=self.expert_size_per_partition,
-            slot_start=self.slot_start,
-        )
+    _build_local_weight_view = build_local_nvfp4_weight_view
 
     def run_moe(
         self,
@@ -212,14 +204,7 @@ class TrtllmCutedslGroupedGemmNvfp4PlusImpl(CuteDslFusedMoEBase):
         effective_top_k = token_selected_experts.size(1)
         esp = weight_view.expert_size_per_partition
         slot_start = weight_view.slot_start
-        (
-            tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit,
-            expanded_idx_to_permuted_idx,
-            permuted_idx_to_expanded_idx,
-            _total_num_padded_tokens,
-            num_non_exiting_tiles,
-        ) = torch.ops.trtllm.moe_sort(
+        tables = moe_sort(
             token_selected_experts=token_selected_experts,
             token_final_scales=token_final_scales,
             num_experts=self.num_slots,
@@ -228,79 +213,22 @@ class TrtllmCutedslGroupedGemmNvfp4PlusImpl(CuteDslFusedMoEBase):
             local_num_experts=esp,
             tile_tokens_dim=tile_size,
         )
-
-        def memset_moe_output() -> None:
-            torch.ops.trtllm.moe_output_memset_inplace(
-                input=moe_output,
-                tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-                expanded_idx_to_permuted_idx=expanded_idx_to_permuted_idx,
-                permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-                num_non_exiting_tiles=num_non_exiting_tiles,
-                tile_tokens_dim=tile_size,
-                top_k=effective_top_k,
-                ep_size=self.mapping.moe_ep_size,
-                enable_alltoall=enable_alltoall,
-            )
-
-        # The finalize kernel scatter-adds into moe_output, so clear the rows it
-        # touches; overlap that with FC1 when an aux stream is available.
-        has_aux_streams = self._has_moe_output_memset_aux_stream()
-        if has_aux_streams:
-            memset_stream = self._moe_output_memset_run_stream()
-            self.event_dict[EventType.Main].record()
-            moe_output.record_stream(memset_stream)
-            with torch.cuda.stream(memset_stream):
-                self.event_dict[EventType.Main].wait()
-                memset_moe_output()
-                self.event_dict[EventType.MoeOutputMemset].record()
-
-        # FC1: gather + grouped GEMM + SwiGLU + NVFP4_PLUS quantization of the
-        # FC2 input. NVFP4_PLUS has no global scale, so the per-expert alpha
-        # and the FC2 input scale the kernels take are the ones the weight
-        # loader leaves in place.
-        x, x_sf = torch.ops.trtllm.cute_dsl_nvfp4_plus_gather_grouped_gemm_act_fusion_rubin(
-            input=x.view(torch.float4_e2m1fn_x2),
-            weight=weight_view.w3_w1_weight.view(torch.float4_e2m1fn_x2),
-            input_scale=x_sf.view(torch.uint8),
-            weight_scale=weight_view.fc1_weight_scale.view(torch.uint8),
-            alpha=weight_view.fc1_global_scale,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            global_sf=self.fc2_input_scale,
+        has_aux = self._has_moe_output_memset_aux_stream()
+        return grouped_gemm_nvfp4_plus_experts(
+            x,
+            x_sf,
+            weight_view,
+            self.fc2_input_scale,
+            tables,
+            token_final_scales,
+            moe_output,
             num_experts=self.num_slots,
             top_k=effective_top_k,
-            num_local_experts=esp,
-            local_expert_offset=slot_start,
             tile_size=tile_size,
-            activation_type=int(self.activation_type),
-            swiglu_limit_scalar=self.act_clamp,
+            ep_size=self.mapping.moe_ep_size,
+            enable_alltoall=enable_alltoall,
+            swiglu_limit=self.act_clamp,
+            memset_stream=self._moe_output_memset_run_stream() if has_aux else None,
+            main_event=self.event_dict[EventType.Main] if has_aux else None,
+            memset_event=self.event_dict[EventType.MoeOutputMemset] if has_aux else None,
         )
-
-        if has_aux_streams:
-            self.event_dict[EventType.MoeOutputMemset].wait()
-        else:
-            memset_moe_output()
-
-        # FC2: grouped GEMM + finalize (scatter-add with the routing scales).
-        torch.ops.trtllm.cute_dsl_nvfp4_plus_grouped_gemm_finalize_inplace_rubin(
-            input=x.view(torch.float4_e2m1fn_x2),
-            weight=weight_view.w2_weight.view(torch.float4_e2m1fn_x2),
-            input_scale=x_sf.view(torch.uint8),
-            weight_scale=weight_view.fc2_weight_scale.view(torch.uint8),
-            alpha=weight_view.fc2_global_scale,
-            output=moe_output,
-            tile_idx_to_group_idx=tile_idx_to_expert_idx,
-            tile_idx_to_mn_limit=tile_idx_to_mn_limit,
-            permuted_idx_to_expanded_idx=permuted_idx_to_expanded_idx,
-            num_non_exiting_tiles=num_non_exiting_tiles,
-            token_final_scales=token_final_scales,
-            num_experts=self.num_slots,
-            top_k=effective_top_k,
-            num_local_experts=esp,
-            local_expert_offset=slot_start,
-            tile_size=tile_size,
-            output_dtype=moe_output.dtype,
-        )
-        return moe_output

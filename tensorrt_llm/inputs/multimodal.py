@@ -25,7 +25,8 @@ from blake3 import blake3
 from tensorrt_llm._utils import maybe_pin_memory
 from tensorrt_llm.inputs.multimodal_data import (MEDIA_MODALITIES,
                                                  BaseModalityData, VideoData,
-                                                 _hash_serialized_item)
+                                                 _hash_serialized_item,
+                                                 has_multimodal_input)
 from tensorrt_llm.logger import logger
 
 # Default hasher
@@ -1011,6 +1012,11 @@ class MultimodalParams:
                                                       repr=False,
                                                       compare=False)
 
+    _require_verified_handles: bool = field(default=False,
+                                            init=False,
+                                            repr=False,
+                                            compare=False)
+
     encoder_state: MultimodalEncoderRequestState | None = field(default=None,
                                                                 init=False,
                                                                 repr=False,
@@ -1085,6 +1091,11 @@ class MultimodalParams:
         return cls(multimodal_input=multimodal_input, multimodal_data=data)
 
     @property
+    def embeddings(self) -> Any:
+        """Read the precomputed payload from its canonical request data slot."""
+        return (self.multimodal_data or {}).get("multimodal_embedding")
+
+    @property
     def item_metadata(self) -> MultimodalItemMetadata | None:
         """The single item record stored in this request's processed data."""
         return get_multimodal_item_metadata(self.multimodal_data)
@@ -1113,6 +1124,12 @@ class MultimodalParams:
         if not isinstance(obj, dict):
             return False
 
+        if self._require_verified_handles:
+            from tensorrt_llm.executor.zmq_wire.tensor_handles import \
+                VerifiedTensorHandle
+
+            return isinstance(obj, VerifiedTensorHandle) and "method_key" in obj
+
         # Check for required keys that uniquely identify a shared tensor dict
         required_keys = {'method_key'}
         if not required_keys.issubset(obj.keys()):
@@ -1132,11 +1149,13 @@ class MultimodalParams:
             cpu_keys = {'tensor_size', 'storage_handle', 'manager_handle'}
             return cpu_keys.issubset(obj.keys())
 
+        elif method_key == _SharedTensorRebuildMethodRegistry.REBUILD_LOCAL:
+            return {"local_token", "producer_pid"}.issubset(obj)
+
         return False
 
-    def _apply_tensor_operation(
-            self, input_data: Union[torch.Tensor, List, dict, None],
-            operation: str, **kwargs) -> Union[torch.Tensor, List, dict, None]:
+    def _apply_tensor_operation(self, input_data: Any, operation: str,
+                                **kwargs) -> Any:
         """Apply tensor operations recursively to nested data structures.
 
         This method handles three types of operations:
@@ -1156,46 +1175,62 @@ class MultimodalParams:
         if input_data is None:
             return None
 
-        # Handle list case - recursively process each element
-        if isinstance(input_data, list):
-            return [
+        if isinstance(input_data, list) or type(input_data) is tuple:
+            values = [
                 self._apply_tensor_operation(item, operation, **kwargs)
                 for item in input_data
             ]
+            return tuple(values) if type(input_data) is tuple else values
 
-        # Handle dictionary case
         if isinstance(input_data, dict):
-            if operation in ("to_tensor", "release_handles"
+            if operation in ("to_tensor", "detach_handles", "release_handles"
                              ) and self._is_shared_tensor_dict(input_data):
-                # Convert shared tensor dict back to tensor
-                try:
-                    # Import here to avoid circular imports
-                    from tensorrt_llm._torch.shared_tensor import \
-                        SharedTensorContainer
+                key = id(input_data)
+                if operation == "detach_handles":
+                    seen = kwargs["seen"]
+                    if key not in seen:
+                        seen.add(key)
+                        kwargs["detached"].append(input_data)
+                    return None
+                from tensorrt_llm._torch.shared_tensor import \
+                    SharedTensorContainer
+                from tensorrt_llm._torch.shared_tensor.shared_tensor import \
+                    _SharedTensorRebuildMethodRegistry
 
-                    if operation == "release_handles":
-                        SharedTensorContainer.release_dict(input_data)
-                        return None
-                    return SharedTensorContainer.from_dict(
-                        input_data).get_local_view()
-                except Exception as e:
-                    raise RuntimeError(
-                        f"Failed to restore tensor from shared tensor dict: {e}"
-                    )
-            else:
-                # Regular dictionary - recursively process values.
-                if operation == "to_device":
-                    return {
-                        key: (value if key in _CPU_ONLY_MULTIMODAL_DATA_KEYS
-                              else self._apply_tensor_operation(
-                                  value, operation, **kwargs))
-                        for key, value in input_data.items()
-                    }
-                return {
-                    key: self._apply_tensor_operation(value, operation,
-                                                      **kwargs)
-                    for key, value in input_data.items()
-                }
+                # References to one embedding index alias a single one-shot export.
+                resolved = kwargs["resolved"]
+                if key not in resolved:
+                    try:
+                        if operation == "release_handles":
+                            resolved[key] = None
+                            SharedTensorContainer.release_dict(input_data)
+                        else:
+                            container = SharedTensorContainer.from_dict(
+                                input_data)
+                            if (container.method_key ==
+                                    _SharedTensorRebuildMethodRegistry.
+                                    REBUILD_CPU):
+                                resolved[key] = None
+                            resolved[key] = container.get_local_view()
+                    except (KeyError, OSError, RuntimeError, TypeError,
+                            ValueError) as exc:
+                        if operation == "release_handles" and kwargs.get(
+                                "best_effort"):
+                            logger.warning(
+                                "Could not release shared tensor handle: %s",
+                                exc)
+                        else:
+                            raise RuntimeError(
+                                f"Failed to restore tensor from shared tensor dict: {exc}"
+                            ) from exc
+                return resolved[key]
+
+            return {
+                key: (value if operation == "to_device"
+                      and key in _CPU_ONLY_MULTIMODAL_DATA_KEYS else
+                      self._apply_tensor_operation(value, operation, **kwargs))
+                for key, value in input_data.items()
+            }
 
         # Handle tensor case
         if isinstance(input_data, torch.Tensor):
@@ -1204,8 +1239,16 @@ class MultimodalParams:
                     # Import here to avoid circular imports
                     from tensorrt_llm._torch.shared_tensor import \
                         SharedTensorContainer
-                    return SharedTensorContainer.from_tensor(
+                    handle_dict = SharedTensorContainer.from_tensor(
                         input_data).dump_to_dict()
+                    created_handles = kwargs.get("created_handles")
+                    if created_handles is not None:
+                        created_handles.append(handle_dict)
+                    if self._require_verified_handles:
+                        from tensorrt_llm.executor.zmq_wire.tensor_handles import \
+                            VerifiedTensorHandle
+                        return VerifiedTensorHandle(handle_dict)
+                    return handle_dict
                 except Exception as e:
                     raise RuntimeError(
                         f"Failed to convert tensor to shared tensor: {e}")
@@ -1229,10 +1272,25 @@ class MultimodalParams:
         # For any other type, return as-is
         return input_data
 
+    def _detach_handles(self) -> list[dict[str, Any]]:
+        """Detach and return all shared-tensor handle dicts from ``multimodal_data``."""
+        detached: list[dict[str, Any]] = []
+        self.multimodal_data = self._apply_tensor_operation(
+            self.multimodal_data,
+            "detach_handles",
+            detached=detached,
+            seen=set())
+        return detached
+
     def release_handles(self) -> None:
         """Reclaim exports when preprocessed inputs will not be submitted."""
-        self.multimodal_data = self._apply_tensor_operation(
-            self.multimodal_data, "release_handles")
+        from tensorrt_llm._torch.shared_tensor import SharedTensorContainer
+
+        for handle in self._detach_handles():
+            try:
+                SharedTensorContainer.release_dict(handle)
+            except Exception as error:
+                logger.error(f"Failed to release multimodal handle: {error}")
 
     def to_handle(self, element: str) -> None:
         """Move specified multimodal data element to shared tensor.
@@ -1253,7 +1311,21 @@ class MultimodalParams:
         if data is None:
             return  # Nothing to convert
 
-        transformed_data = self._apply_tensor_operation(data, "to_handle")
+        created_handles: list[dict[str, Any]] = []
+        try:
+            transformed_data = self._apply_tensor_operation(
+                data, "to_handle", created_handles=created_handles)
+        except BaseException:
+            if created_handles:
+                from tensorrt_llm._torch.shared_tensor import \
+                    SharedTensorContainer
+                for handle in created_handles:
+                    try:
+                        SharedTensorContainer.release_dict(handle)
+                    except Exception as error:
+                        logger.error(
+                            f"Failed to release multimodal handle: {error}")
+            raise
         setattr(self, element, transformed_data)
 
     def to_tensor(self, element: str) -> None:
@@ -1275,7 +1347,19 @@ class MultimodalParams:
         if data is None:
             return  # Nothing to restore
 
-        restored_data = self._apply_tensor_operation(data, "to_tensor")
+        resolved: dict[int, torch.Tensor | None] = {}
+        try:
+            restored_data = self._apply_tensor_operation(data,
+                                                         "to_tensor",
+                                                         resolved=resolved)
+        except RuntimeError:
+            setattr(
+                self, element,
+                self._apply_tensor_operation(data,
+                                             "release_handles",
+                                             resolved=resolved,
+                                             best_effort=True))
+            raise
         setattr(self, element, restored_data)
 
     def to_device(self,
@@ -1393,17 +1477,42 @@ class MultimodalParams:
         return bool(self.multimodal_input or self.multimodal_data)
 
 
-def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping]) -> None:
-    """Check every modality before loading media or merging overrides."""
+def select_multimodal_inputs(
+        params: Sequence[MultimodalParams]) -> list[MultimodalParams]:
+    """Select forward inputs carrying media or embeddings, skipping position metadata alone."""
+    return [
+        param for param in params if has_multimodal_input(param.multimodal_data)
+    ]
+
+
+def _validate_media_io_kwargs(media_io_kwargs: Optional[_Mapping],
+                              *,
+                              from_server: bool = False) -> None:
+    """Check every modality before loading media or merging overrides.
+
+    Only the server's own configuration (`from_server`) can set
+    `video.enable_fast_seek`: the operator decides whether the inputs are
+    trusted enough to seek, not a request or a model's input processor.
+    """
     if not isinstance(media_io_kwargs, _Mapping):
         return
     for modality, options in media_io_kwargs.items():
         if isinstance(options, _Mapping):
-            for key in ("format", "device"):
+            for key in ("format", "device", "select_video_frames",
+                        "decoded_memory_reserver"):
                 if key in options:
                     raise ValueError(
                         f"media_io_kwargs.{modality}.{key} is unsupported. "
-                        "Remove this key to use the default media representation."
+                        "Remove this key.")
+            if modality == "video" and "enable_fast_seek" in options:
+                if not from_server:
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek can only be set "
+                        "by the server's --media_io_kwargs, not by a request or "
+                        "a model's input processor. Remove this key.")
+                if not isinstance(options["enable_fast_seek"], bool):
+                    raise ValueError(
+                        "media_io_kwargs.video.enable_fast_seek must be a boolean."
                     )
 
 
@@ -1412,7 +1521,7 @@ class MultimodalServerConfig():
     media_io_kwargs: Optional[dict] = None
 
     def __post_init__(self) -> None:
-        _validate_media_io_kwargs(self.media_io_kwargs)
+        _validate_media_io_kwargs(self.media_io_kwargs, from_server=True)
 
 
 def _update_hash(hasher, item: object) -> None:
@@ -1590,6 +1699,7 @@ def find_mm_token_lengths(
 
     mm_video_dict = (multimodal_data or {}).get("video") or {}
     video_grid_thw = mm_video_dict.get("video_grid_thw")
+    video_frame_counts = mm_video_dict.get("num_frames")
     if video_grid_thw is not None:
         video_grid_thw = torch.as_tensor(video_grid_thw)
         assert video_grid_thw.device.type == "cpu", (
@@ -1652,6 +1762,10 @@ def find_mm_token_lengths(
                     call_kwargs["video_grid_thw"] = (
                         video_grid_thw_for_items if len(items) == 1 else
                         video_grid_thw_for_items[idx:idx + 1])
+                elif isinstance(
+                        video_frame_counts,
+                    (list, tuple)) and len(video_frame_counts) == len(items):
+                    call_kwargs["num_frames"] = video_frame_counts[idx]
                 num_tokens = input_processor.get_num_tokens_per_video(
                     **call_kwargs)
                 modality_token_lengths.append(num_tokens)

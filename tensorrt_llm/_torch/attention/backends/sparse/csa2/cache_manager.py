@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 import time
 from collections.abc import Iterator, Sequence
@@ -18,8 +19,9 @@ import torch
 from cuda.bindings import runtime as cudart
 
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
-from tensorrt_llm._torch.host_staging import copy_host_to_device
+from tensorrt_llm._torch.host_staging import HostUploader, copy_host_to_device
 from tensorrt_llm._torch.modules.multi_stream_utils import private_stream
+from tensorrt_llm._torch.pyexecutor import device_copy
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     _RESERVED_REQUEST_IDS,
     GPU_LEVEL,
@@ -43,6 +45,7 @@ from tensorrt_llm._utils import (
     convert_to_torch_tensor,
     current_cuda_stream,
     is_blackwell_datacenter,
+    maybe_pin_memory,
     nvtx_range,
     prefer_pinned,
 )
@@ -65,16 +68,29 @@ from .....configs.deepseek_v41 import (
     decoder_bounded_replay_enabled,
     encoder_replay_enabled,
 )
+from ..params import get_indexer_mqa_logits_elem_budget
+from . import host_prep, sm103_support
 from .page_table_bounds import PageTableBounds
-from .params import CSA2Layout
+from .params import CSA2Layout, SwaCacheFormat, resolve_swa_cache_format, swa_fp8_scale_exponent
 from .quantization import (
     INDEX_DATA_BYTES,
     INDEX_PAGE_ROWS,
     INDEX_SCALE_BYTES,
+    row_bytes,
     store_index_rows,
     store_layer_rows,
     store_rows,
 )
+
+# Channels of CSA2's one latent KV head. An SWA row stores them as 528-byte UE8M0-scaled
+# records (``"swa"``) or 512-byte E4M3 rows (``"swa_fp8"``); see ``row_bytes``.
+_HEAD_DIM = 512
+# Serials must be unique across managers that can write to the same metadata bank.
+_table_write_serials = itertools.count(1)
+
+
+class _PageCopySite(device_copy.CopySiteEnum):
+    CHANGED_ROWS = ("csa2.changed_rows", device_copy.Direction.H2D)
 
 
 def _same_conversion_inputs(current, previous) -> bool:
@@ -111,38 +127,46 @@ def _same_conversion_inputs(current, previous) -> bool:
     return all(np.array_equal(a, b) for a, b in zip(scratch, previous_scratch))
 
 
-def _changed_rows(current, previous) -> np.ndarray | None:
-    """Rows of a generation batch whose conversion inputs differ from ``previous``, when the
-    other rows of the previous conversion still hold their tables: the same row count and
-    destination, and no scratch slots. None otherwise."""
+def _changed_rows(
+    current: tuple | None,
+    previous: tuple | None,
+    *,
+    allow_length_change: bool = False,
+    replaced: list[int] | None = None,
+) -> np.ndarray | None:
+    """Return changed generation rows, or None for scratch or incompatible destinations.
+    With allow_length_change, include appended rows. Reuse replacements from index lookup.
+    """
     if current is None or previous is None:
         return None
     rows, caches, versions, scratch, destination = current
-    previous_rows, previous_caches, previous_versions, previous_scratch, previous_destination = (
-        previous
-    )
+    old_rows, old_caches, old_versions, old_scratch, old_destination = previous
+    count, old_count = len(caches), len(old_caches)
     if (
         scratch is not None
-        or previous_scratch is not None
-        or len(caches) != len(previous_caches)
-        or (destination is None) != (previous_destination is None)
-        or (
-            destination is not None
-            and (destination.data_ptr(), destination.shape, destination.stride())
-            != (
-                previous_destination.data_ptr(),
-                previous_destination.shape,
-                previous_destination.stride(),
-            )
-        )
+        or old_scratch is not None
+        or (count != old_count and not allow_length_change)
+        or (destination is None) != (old_destination is None)
     ):
         return None
-    changed = (rows != previous_rows) | (np.asarray(versions) != np.asarray(previous_versions))
-    changed |= np.fromiter(
-        (cache is not other for cache, other in zip(caches, previous_caches)),
-        dtype=bool,
-        count=len(caches),
+    if destination is not None and (
+        destination.data_ptr() != old_destination.data_ptr()
+        or destination.stride() != old_destination.stride()
+        or destination.shape != (old_destination.shape[0], count, old_destination.shape[2])
+        or old_destination.shape[1] != old_count
+    ):
+        return None
+    # Growth must rewrite even rows that a previous shrink cleared as padding.
+    common = min(count, old_count)
+    changed = np.ones(count, dtype=bool)
+    changed[:common] = rows[:common] != old_rows[:common]
+    changed[:common] |= (
+        np.asarray(versions, dtype=np.uint64)[:common]
+        != np.asarray(old_versions, dtype=np.uint64)[:common]
     )
+    if replaced is None:
+        replaced = [i for i, (a, b) in enumerate(zip(caches, old_caches)) if a is not b]
+    changed[replaced] = True
     return np.flatnonzero(changed)
 
 
@@ -238,6 +262,7 @@ def _cache_size_layer_components(
     swa_layer_limit: int | None,
     *,
     remote_tail: bool = False,
+    swa_cache_format: SwaCacheFormat = "swa",
 ) -> tuple[list[int], list[int | None], list[int]]:
     """Match packed layer geometry and reuse-policy scratch groups for sizing."""
     owners = [layer for layer in layout.kv_source_layer_ids if layer in layers]
@@ -248,7 +273,7 @@ def _cache_size_layer_components(
     for layer in layers:
         decoder = bool(owners) and layer >= max(owners)
         if swa_layer_limit is None or layer < swa_layer_limit:
-            sizes.append(528)
+            sizes.append(row_bytes(_HEAD_DIM, swa_cache_format))
             windows.append(
                 _swa_cache_window(
                     layout.window_size,
@@ -321,6 +346,8 @@ class CSA2CacheManager(KVCacheManagerV2):
     SWA belongs to the uncompressed family regardless of the layer's GLOBAL ratio.
     """
 
+    _changed_uploader: HostUploader | None = None
+
     # Page-table conversions since take_page_table_stats, and the full builds' host time (s).
     _num_page_table_reuses = 0
     _num_page_table_row_updates = 0
@@ -334,6 +361,7 @@ class CSA2CacheManager(KVCacheManagerV2):
 
     _draft_layer_specs: tuple[KVCacheLayerSpec, ...] = ()
     requires_embedded_dspark_kv_match = True
+    describes_own_target_layers = True
 
     @classmethod
     def accepts_appended_draft_layers(cls) -> bool:
@@ -351,16 +379,20 @@ class CSA2CacheManager(KVCacheManagerV2):
         sparse_attention_config=None,
         layout: CSA2Layout | None = None,
         context_swa_layer_limit: int | None = None,
+        indexer_logits_budget: int | None = None,
         bounded_replay_on_generation: bool = False,
         encoder_replay: bool | None = None,
         num_kv_heads: int = 1,
-        head_dim: int = 512,
+        head_dim: int = _HEAD_DIM,
         **kwargs,
     ):
         _validate_context_swa_layer_limit(context_swa_layer_limit, num_layers)
         # Set only after the model has actually removed its decoder weights.
         # Keep logical model-layer IDs; only the physical SWA groups are pruned.
         self.context_swa_layer_limit = context_swa_layer_limit
+        if indexer_logits_budget is None:
+            indexer_logits_budget = get_indexer_mqa_logits_elem_budget()
+        self.indexer_logits_budget = indexer_logits_budget
         self.bounded_replay_on_generation = bounded_replay_on_generation
         spec_config = kwargs.get("spec_config")
         if spec_config is not None:
@@ -374,6 +406,8 @@ class CSA2CacheManager(KVCacheManagerV2):
                 raise NotImplementedError(
                     "CSA2 virtual draft layers require an explicit model-layer mapping"
                 )
+        self.swa_cache_format = resolve_swa_cache_format(kv_cache_config.dtype)
+        self.swa_row_bytes = row_bytes(head_dim, self.swa_cache_format)
         self._page_index_converters = {}
         self._swa_publication_token = None
         self._swa_publication = None
@@ -396,7 +430,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             raise ValueError("CSA2 layout must describe every active attention layer")
         if tokens_per_block not in (128, 256):
             raise ValueError("CSA2 cache requires tokens_per_block 128 or 256")
-        if kv_cache_type != CacheType.SELFKONLY or num_kv_heads != 1 or head_dim != 512:
+        if kv_cache_type != CacheType.SELFKONLY or num_kv_heads != 1 or head_dim != _HEAD_DIM:
             raise ValueError("CSA2 cache requires SELFKONLY with one 512-dimensional KV head")
         if mapping.pp_size != 1 or mapping.cp_size != 1:
             raise ValueError("CSA2 shared cache owners currently require PP=CP=1")
@@ -812,6 +846,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             self.max_draft_len + self.reuse_match_backoff,
             getattr(self, "context_swa_layer_limit", None),
             remote_tail=getattr(self, "bounded_replay_on_generation", False),
+            swa_cache_format=self.swa_cache_format,
         )
         specs = getattr(self, "_draft_layer_specs", ())
         sizes.extend(spec.bytes_per_token() for spec in specs)
@@ -982,7 +1017,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                     layer,
                     1,
                     [CSA2CacheRole.SWA],
-                    [528],
+                    [self.swa_row_bytes],
                     self._swa_retention(layer),
                 )
             if layer in self.layout.kv_source_layer_ids:
@@ -1072,7 +1107,7 @@ class CSA2CacheManager(KVCacheManagerV2):
                 DataType.UINT8,
             )
         elif role == CSA2CacheRole.SWA:
-            rows, width, dtype = self.tokens_per_block, 528, DataType.UINT8
+            rows, width, dtype = self.tokens_per_block, self.swa_row_bytes, DataType.UINT8
         else:
             rows, width, dtype = self.tokens_per_block, 512, DataType.FLOAT
         # Wrapping a pool costs a tensor construction, so equal views are reused.
@@ -1104,7 +1139,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         return known[first_layer]
 
     def get_swa_buffer(self, layer_idx: int) -> torch.Tensor:
-        return self.get_buffers(layer_idx, CSA2CacheRole.SWA).view(-1, 528)
+        return self.get_buffers(layer_idx, CSA2CacheRole.SWA).view(-1, self.swa_row_bytes)
 
     def get_main_buffer(self, layer_idx: int) -> torch.Tensor:
         """Contiguous ``[rows, 288]`` main records of the layer's KV source."""
@@ -1145,7 +1180,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         return rows // INDEX_PAGE_ROWS
 
     def write_swa(self, layer_idx, slots, values, transform=None) -> None:
-        store_rows(self.get_swa_buffer(layer_idx), slots, values, "swa", transform)
+        store_rows(self.get_swa_buffer(layer_idx), slots, values, self.swa_cache_format, transform)
 
     def write_global(
         self, layer_idx, slots, main, index, main_transform=None, index_transform=None
@@ -1187,6 +1222,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             slots,
             values,
             transform,
+            swa_cache_format=self.swa_cache_format,
             main=main,
             index=index,
             index_q=index_q,
@@ -1241,6 +1277,24 @@ class CSA2CacheManager(KVCacheManagerV2):
             scratch_slots,
         )
 
+    def _fast_copy_index(
+        self, request_ids: Sequence[int], caches: list
+    ) -> tuple[np.ndarray, list[int]]:
+        """A live single-beam cache keeps its mapper row until release."""
+        previous = self._batch_conversion_inputs
+        lookup = self.index_mapper.get_index
+        count = len(caches)
+        if previous is None:
+            return np.fromiter(map(lookup, request_ids), dtype=np.int32, count=count), []
+        old_rows, old_caches = previous[:2]
+        rows = np.empty(count, dtype=np.int32)
+        common = min(count, len(old_caches))
+        rows[:common] = old_rows[:common]
+        replaced = [i for i in range(common) if caches[i] is not old_caches[i]]
+        for i in itertools.chain(replaced, range(common, count)):
+            rows[i] = lookup(request_ids[i])
+        return rows, replaced
+
     def compute_batch_page_tables(
         self, request_ids, num_contexts, swa_out=None, page_versions=None, swa_live=None
     ) -> np.ndarray | None:
@@ -1288,12 +1342,15 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._batch_conversion_inputs = None
             if swa_out is not None:
                 # copy_batch_block_offsets can still clear a destination with no live rows.
-                self._base_rows_read[self._base_rows_slot].record(stream)
-                self._page_tables_stream = stream
+                self._record_page_table_use(stream)
             return np.zeros(0, dtype=np.int64)
-        rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1)
-        self._batch_rows = rows.numpy().copy()
         caches = [self.kv_cache_map[request_id] for request_id in request_ids]
+        replaced = None
+        if self._use_delta_tables and self.max_beam_width == 1 and not num_contexts:
+            self._batch_rows, replaced = self._fast_copy_index(request_ids, caches)
+        else:
+            rows = self.index_mapper.get_copy_index(list(request_ids), num_contexts, 1)
+            self._batch_rows = rows.numpy().copy()
         scratch = self._scratch_descriptors(caches)
         if scratch is not None:
             self._batch_scratch = scratch[0]
@@ -1307,7 +1364,15 @@ class CSA2CacheManager(KVCacheManagerV2):
                 self._batch_caches = batch_caches
                 self._num_page_table_reuses += 1
                 return None
-        changed = _changed_rows(inputs, self._batch_conversion_inputs)
+        changed = _changed_rows(
+            inputs,
+            self._batch_conversion_inputs,
+            allow_length_change=self._use_delta_tables,
+            replaced=replaced,
+        )
+        limit = max(1, count // (4 if self._use_delta_tables else 8))
+        if changed is not None and len(changed) > limit:
+            changed = None
         self._batch_conversion_inputs = None
         live = self._live_columns(caches, scratch)
         bound = np.maximum(live, self._table_live[:count])
@@ -1318,7 +1383,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         width = int(bound.max())
         if width:
             written = 0 if swa_out is None else min(width, swa_out.shape[-1])
-            if changed is not None and len(changed) <= max(1, count // 8):
+            if changed is not None and not len(changed):
+                self._num_page_table_reuses += 1
+            elif changed is not None:
                 # The other rows already hold this conversion; only the changed rows are converted.
                 self._convert_changed_rows(changed, bound[changed], swa_out, written)
                 self._num_page_table_row_updates += 1
@@ -1328,10 +1395,11 @@ class CSA2CacheManager(KVCacheManagerV2):
                     self._convert_all_rows(count, width, bound, scratch, swa_out, written)
                 self._page_table_full_build_s += time.perf_counter() - start
                 self._num_page_table_full_builds += 1
-        elif reset_swa:
-            self._base_rows_read[self._base_rows_slot].record(stream)
-        if width or reset_swa:
-            self._page_tables_stream = stream
+        # A shrink can clear padding on this stream even if no conversion kernel ran.
+        self._record_page_table_use(stream)
+        if self._use_delta_tables:
+            rows_written = slice(0, count) if changed is None else changed
+            self._table_writes[rows_written] = next(_table_write_serials)
         self._table_live[:count] = live
         if swa_out is None:
             self._swa_table_live[:count] = live
@@ -1350,17 +1418,27 @@ class CSA2CacheManager(KVCacheManagerV2):
     def _write_swa_page_tables(self, targets: tuple[torch.Tensor, ...]):
         """Serialize metadata writes that may alias previously published block offsets."""
         if not targets:
-            yield
+            with self.page_table_read():
+                yield
             return
         if self._block_offsets_live.invalidate_overlaps(targets):
             self._batch_conversion_inputs = None
             self._swa_publication = None
+        with self.page_table_read():
+            yield
+
+    def _record_page_table_use(self, stream: torch.cuda.Stream) -> None:
+        self._base_rows_read[self._base_rows_slot].record(stream)
+        self._page_tables_stream = stream
+
+    @contextmanager
+    def page_table_read(self) -> Iterator[None]:
+        """Order a metadata read after the previous conversion and before the next write."""
         stream = self._wait_for_page_table_conversion()
         try:
             yield
         finally:
-            self._base_rows_read[self._base_rows_slot].record(stream)
-            self._page_tables_stream = stream
+            self._record_page_table_use(stream)
 
     def take_page_table_stats(self) -> tuple[int, int, int, float]:
         stats = (
@@ -1400,21 +1478,44 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._batch_caches = (tuple(request_ids), caches, page_versions)
         return True
 
-    def _convert_changed_rows(self, changed, bound, swa_out, written) -> None:
-        """Convert rows ``changed`` over their ``bound`` columns from a pinned base-row snapshot."""
-        from . import kernel
+    def _upload_changed_rows(self, host: torch.Tensor) -> torch.Tensor:
+        """Upload the int32 base rows and bounds before the eager conversion reads them."""
+        site = _PageCopySite.CHANGED_ROWS
+        device = self._device_batch_rows.device
+        if device_copy.current() is not None:
+            staged = torch.empty_like(host, device=device)
+            device_copy.copy(site, staged, host, snapshot=maybe_pin_memory)
+            if device_copy.CHECK_MODE:
+                device_copy.expect_landed(site, staged)
+            return staged
+        if self._changed_uploader is None:
+            with torch.cuda.device(device):
+                self._changed_uploader = HostUploader()
+        return self._changed_uploader.upload(site.key, host)
 
+    def shutdown(self) -> None:
+        if self._changed_uploader is not None:
+            self._changed_uploader.synchronize()
+            self._changed_rows_read.synchronize()
+            self._changed_uploader = None
+        super().shutdown()
+
+    def _stage_changed_rows(
+        self, changed: np.ndarray, bound: np.ndarray, width: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         count = len(changed)
-        width = int(bound.max())
-        if not width:
-            return
-        stream = current_cuda_stream()
-        # The previous partial conversion may still read its buffers on another stream.
-        stream.wait_event(self._changed_rows_read)
         host = self.host_kv_cache_block_offsets.numpy()
-        snapshot = np.ascontiguousarray(
-            host[: self._batch_page_pool_count, self._batch_rows[changed], 0, :width]
-        )
+        base = host[: self._batch_page_pool_count, self._batch_rows[changed], 0, :width]
+        if self._use_delta_tables:
+            # Pack a private snapshot before the host can rewrite base rows.
+            snapshot = np.empty(base.size + 2 * count, dtype=np.int32)
+            snapshot[: base.size].reshape(base.shape)[:] = base
+            snapshot[base.size : base.size + count] = changed
+            snapshot[base.size + count :] = bound
+            staged = self._upload_changed_rows(torch.from_numpy(snapshot))
+            return staged[: base.size].view(base.shape), staged[base.size :]
+        # Keep the original staging for other devices and for the SM103 fallback.
+        snapshot = np.ascontiguousarray(base)
         buffer = self._device_changed_base
         if buffer is None or buffer.numel() < snapshot.size:
             buffer = self._device_changed_base = torch.empty(
@@ -1433,6 +1534,20 @@ class CSA2CacheManager(KVCacheManagerV2):
             rows_and_bounds,
             torch.from_numpy(np.concatenate((changed, bound)).astype(np.int32)),
         )
+        return device_base, rows_and_bounds
+
+    def _convert_changed_rows(self, changed, bound, swa_out, written) -> None:
+        """Convert rows ``changed`` over their ``bound`` columns from a pinned base-row snapshot."""
+        from . import kernel
+
+        count = len(changed)
+        width = int(bound.max())
+        if not width:
+            return
+        stream = current_cuda_stream()
+        # The previous partial conversion may still read its buffers on another stream.
+        stream.wait_event(self._changed_rows_read)
+        device_base, rows_and_bounds = self._stage_changed_rows(changed, bound, width)
         kernel.convert_page_tables(
             device_base,
             self._device_row_iota[:count],
@@ -1444,7 +1559,6 @@ class CSA2CacheManager(KVCacheManagerV2):
             row_columns=rows_and_bounds[count:] if is_blackwell_datacenter() else None,
         )
         self._changed_rows_read.record(stream)
-        self._base_rows_read[self._base_rows_slot].record(stream)
 
     def _convert_all_rows(self, count, width, bound, scratch, swa_out, written) -> None:
         """Convert every batch row over its ``bound`` columns from a device base-row snapshot."""
@@ -1512,7 +1626,6 @@ class CSA2CacheManager(KVCacheManagerV2):
             low_out=None if swa_out is None else swa_out[..., :written],
             row_columns=device_rows[count:] if is_blackwell_datacenter() else None,
         )
-        self._base_rows_read[slot].record(stream)
 
     def _live_columns(self, caches, scratch) -> np.ndarray:
         """Per batch row, the page-table columns that can map a page (blocks and scratch)."""
@@ -1586,8 +1699,7 @@ class CSA2CacheManager(KVCacheManagerV2):
         try:
             yield
         finally:
-            self._base_rows_read[self._base_rows_slot].record(stream)
-            self._page_tables_stream = stream
+            self._record_page_table_use(stream)
 
     def page_table_conversion_state(self) -> object | None:
         """Opaque generation snapshot, retained while all conversion inputs match.
@@ -1600,6 +1712,13 @@ class CSA2CacheManager(KVCacheManagerV2):
     def batch_page_table(self, spec, width: int) -> torch.Tensor:
         """Converted int32 ``[requests, width]`` table of ``spec`` for the last computed batch."""
         return self._batch_page_tables[self._batch_page_index[spec], :, :width]
+
+    def batch_table_writes(self) -> np.ndarray | None:
+        """Last conversion serial per row, for independent, shape-keyed owner table copies."""
+        inputs = self._batch_conversion_inputs
+        if not self._use_delta_tables or inputs is None or inputs[3] is not None:
+            return None
+        return self._table_writes[: len(inputs[0])].copy()
 
     def batch_table_live(self) -> np.ndarray:
         """Per row of the last batch, the columns past which every converted GLOBAL and
@@ -1618,6 +1737,150 @@ class CSA2CacheManager(KVCacheManagerV2):
         rows of the same pool with the same scale, offset and scratch geometry, so their converted
         tables are equal for every batch."""
         return tuple(int(v) for v in self._batch_page_params[self._batch_page_index[spec]])
+
+    def _host_block_offsets_np(self) -> np.ndarray | None:
+        """Cached CPU NumPy view of ``self.host_kv_cache_block_offsets``, or ``None``."""
+        host_offsets = self.host_kv_cache_block_offsets
+        cached = self.__dict__.get("_host_block_offsets_view")
+        if cached is not None and cached[0] is host_offsets:
+            return cached[1]
+        if not isinstance(host_offsets, torch.Tensor) or host_offsets.device.type != "cpu":
+            return None
+        base = host_offsets.numpy()
+        self._host_block_offsets_view = (host_offsets, base)
+        return base
+
+    def _native_pool_pair(self, specs) -> tuple[np.ndarray, np.ndarray]:
+        """Cached ``(host_pools, compact_pools)`` int64 arrays for ``specs``."""
+        cache = self.__dict__.get("_batch_native_pools")
+        if cache is None:
+            cache = self._batch_native_pools = {}
+        key = tuple(specs)
+        cached = cache.get(key)
+        if cached is None:
+            compact_pools, _ = self._batch_pools(specs)
+            host_pools = np.ascontiguousarray(self._scratch_pools[compact_pools], dtype=np.int64)
+            compact_arr = np.ascontiguousarray(compact_pools, dtype=np.int64)
+            cached = cache[key] = (host_pools, compact_arr)
+        return cached
+
+    def batch_intervals_mapped(
+        self,
+        specs,
+        begin: np.ndarray,
+        counts: np.ndarray,
+        width: int,
+        rows: np.ndarray | None = None,
+    ) -> bool:
+        """Whether every page in ``[begin[i], begin[i] + counts[i])`` is mapped for ``specs``.
+
+        Uses ``host_prep.intervals_mapped`` against this manager's host table and SWA
+        scratch ranges, falling back to ``batch_pages_allocated`` when native declines.
+        """
+        if host_prep.available():
+            base = self._host_block_offsets_np()
+            if base is not None:
+                host_pools, compact_pools = self._native_pool_pair(specs)
+                row_ids = np.arange(counts.size, dtype=np.int64) if rows is None else rows
+                if host_prep.intervals_mapped(
+                    host=base,
+                    host_pools=host_pools,
+                    scratch_pools=compact_pools,
+                    batch_rows=self._batch_rows,
+                    row_ids=row_ids,
+                    begin=begin,
+                    counts=counts,
+                    limit=min(width, base.shape[-1]),
+                    bad=BAD_PAGE_INDEX,
+                    scratch=self._batch_scratch,
+                ):
+                    return True
+        flat_rows = np.repeat(np.arange(counts.size), counts)
+        flat_cols = np.arange(flat_rows.size) - np.repeat(
+            np.cumsum(counts) - counts - begin, counts
+        )
+        if rows is not None:
+            flat_rows = rows[flat_rows]
+        return bool(np.all(self.batch_pages_allocated(specs, flat_rows, flat_cols, width)))
+
+    def batch_step_pages_mapped(
+        self,
+        swa_specs,
+        owners,
+        starts: np.ndarray,
+        lengths: np.ndarray,
+        floors: np.ndarray,
+        allocated_until: np.ndarray,
+        owner_starts: np.ndarray,
+        owner_ends: np.ndarray,
+        page_count: int,
+        rows: np.ndarray | None = None,
+    ) -> bool:
+        """Check SWA write pages and owner pages together in one native call when no scratch applies."""
+        if not host_prep.available() or self._batch_scratch is not None:
+            return False
+        base = self._host_block_offsets_np()
+        if base is None:
+            return False
+        plans = self.__dict__.get("_batch_step_page_plans")
+        if plans is None:
+            plans = self._batch_step_page_plans = {}
+        swa_key = tuple(swa_specs)
+        owners_key = tuple(owners)
+        plan_key = (swa_key, owners_key)
+        plan = plans.get(plan_key)
+        if plan is None:
+            by_ratio: dict[int, list[int]] = {}
+            for owner in owners_key:
+                by_ratio.setdefault(self.layout.compress_ratios[owner], []).append(owner)
+            ratios = np.array(list(by_ratio.keys()), dtype=np.int64)
+            swa_host_pools, _ = self._native_pool_pair(swa_key)
+            pool_parts = [swa_host_pools]
+            group_parts = [np.zeros(swa_host_pools.size, dtype=np.int64)]
+            for g, ratio_owners in enumerate(by_ratio.values()):
+                g_specs = [(owner, CSA2CacheRole.GLOBAL) for owner in ratio_owners]
+                g_host_pools, _ = self._native_pool_pair(g_specs)
+                pool_parts.append(g_host_pools)
+                group_parts.append(np.full(g_host_pools.size, 1 + g, dtype=np.int64))
+            if 2 in by_ratio:
+                s_specs = [
+                    (owner, role)
+                    for owner in by_ratio[2]
+                    for role in (CSA2CacheRole.COMPRESSOR_KV, CSA2CacheRole.COMPRESSOR_SCORE)
+                ]
+                s_host_pools, _ = self._native_pool_pair(s_specs)
+                pool_parts.append(s_host_pools)
+                group_parts.append(np.full(s_host_pools.size, 1 + ratios.size, dtype=np.int64))
+            plan = plans[plan_key] = (
+                ratios,
+                np.ascontiguousarray(np.concatenate(pool_parts), dtype=np.int64),
+                np.ascontiguousarray(np.concatenate(group_parts), dtype=np.int64),
+            )
+        ratios, group_pools, group_of = plan
+        selected_rows = (
+            self._batch_rows
+            if rows is None
+            else np.ascontiguousarray(self._batch_rows[rows], dtype=np.int64)
+        )
+        return (
+            host_prep.page_check(
+                starts,
+                lengths,
+                floors,
+                allocated_until,
+                owner_starts,
+                owner_ends,
+                ratios,
+                group_pools,
+                group_of,
+                selected_rows,
+                base,
+                page_count,
+                self.tokens_per_block,
+                BAD_PAGE_INDEX,
+            )
+            == 1
+        )
 
     def batch_pages_allocated(self, specs, rows, columns, width: int) -> np.ndarray:
         """Whether each batch ``(rows, columns)`` page of ``specs`` is mapped, as bool ``[specs, n]``.
@@ -1638,30 +1901,51 @@ class CSA2CacheManager(KVCacheManagerV2):
             self._scratch_pools[pools, None],
             self._batch_rows[rows][None],
             0,
-            np.minimum(columns, limit - 1)[None],
+            np.clip(columns, 0, limit - 1)[None],
         ]
         allocated = (pages != BAD_PAGE_INDEX) & (columns[None] < limit)
         if self._batch_scratch is not None:
             ranges = self._batch_scratch[pools[:, None], rows[None]]
             allocated |= (columns[None] >= ranges[..., 0]) & (columns[None] < ranges[..., 1])
+        allocated &= columns >= 0
         return allocated[inverse.reshape(-1)]
 
     def batch_last_pages(self, specs, count: int, width: int) -> np.ndarray:
         """One past the last mapped page of each of the first ``count`` batch rows, as int64
-        ``[specs, count]``: ``batch_pages_allocated`` over columns ``[0, width)``, reduced per row."""
-        base = self.host_kv_cache_block_offsets.numpy()
+        ``[specs, count]``: ``batch_pages_allocated`` over columns ``[0, width)``, reduced per row.
+
+        Each call returns a fresh, writable array that the caller may modify in place.
+        """
+        base = self._host_block_offsets_np()
+        if base is None:
+            base = self.host_kv_cache_block_offsets.numpy()
         limit = min(width, base.shape[-1])
         if not count or limit == 0:
             return np.zeros((len(specs), count), dtype=np.int64)
         pools, inverse = self._batch_pools(specs)
         rows = self._batch_rows[:count]
+        inverse = inverse.reshape(-1)
+        # The executor serializes updates to these host rows with metadata preparation.
+        # The native scan reads the page table and batch indices while the GIL is released.
+        last = host_prep.batch_last_pages(
+            base,
+            self._scratch_pools,
+            pools,
+            rows,
+            inverse,
+            width,
+            BAD_PAGE_INDEX,
+            self._batch_scratch,
+        )
+        if last is not None:
+            return last
         mapped = base[self._scratch_pools[pools][:, None], rows[None], 0, :limit] != BAD_PAGE_INDEX
         last = np.where(mapped.any(axis=-1), limit - np.argmax(mapped[..., ::-1], axis=-1), 0)
         if self._batch_scratch is not None:
             begin, end = np.moveaxis(self._batch_scratch[pools, :count], -1, 0)
             scratch = np.where((begin < end) & (begin < width), np.minimum(end, width), 0)
             last = np.maximum(last, scratch)
-        return last[inverse.reshape(-1)]
+        return last[inverse]
 
     def _batch_pools(self, specs) -> tuple:
         """The distinct pools of ``specs`` and the index of each spec's pool among them."""
@@ -1792,10 +2076,17 @@ class CSA2CacheManager(KVCacheManagerV2):
         if -(-self.max_seq_len // self.tokens_per_block) > self.max_blocks_per_seq:
             raise ValueError("CSA2 page tables must cover max_seq_len")
         device = torch.device("cuda", torch.cuda.current_device())
+        self._use_delta_tables = sm103_support.is_sm103_device(device)
         capacity = self.host_kv_cache_block_offsets.shape[1]
         self._batch_page_index = {spec: i for i, spec in enumerate(specs)}
         self._batch_page_params = params
         self._batch_page_pools = {}
+        self._batch_native_pools = {}
+        self._batch_step_page_plans = {}
+        self._host_block_offsets_view = (
+            self.host_kv_cache_block_offsets,
+            self.host_kv_cache_block_offsets.numpy(),
+        )
         # Initialize on the stream every consumer runs on: the manager is
         # built on the default stream while forwards run on the non-blocking
         # execution stream, which would not wait for this work.
@@ -1819,7 +2110,8 @@ class CSA2CacheManager(KVCacheManagerV2):
             ]
             # Batch (or changed) rows, then each row's column bound.
             self._device_batch_rows = torch.empty(2 * capacity, dtype=torch.int32, device=device)
-            self._device_changed_rows = torch.empty(2 * capacity, dtype=torch.int32, device=device)
+            if not self._use_delta_tables:
+                self._device_changed_rows = torch.empty_like(self._device_batch_rows)
             self._draft_page_table = (
                 None
                 if self._draft_page_table_index is None
@@ -1837,9 +2129,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._base_rows_stream = private_stream(device.index, "csa2_copy")
         self._device_scratch = {}
         self._batch_conversion_inputs = None
-        # Attention TP on SM100/SM103: a decode batch of the last conversion's caches at their
-        # page-storage versions keeps its tables.
-        self._unchanged_page_exit = (
+        self._table_writes = np.zeros(capacity, dtype=np.int64)
+        # SM103 also checks attention-DP generation batches for unchanged page storage.
+        self._unchanged_page_exit = self._use_delta_tables or (
             not self.mapping.enable_attention_dp and is_blackwell_datacenter()
         )
         # Per table row, the columns that may differ from BAD_PAGE_INDEX: of the
@@ -1848,7 +2140,9 @@ class CSA2CacheManager(KVCacheManagerV2):
         self._swa_table_live = np.zeros(capacity, dtype=np.int64)
         # SWA slot 0 holds BAD_PAGE_INDEX past each recorded row's live columns.
         # Rows beyond the recorded array are entirely BAD_PAGE_INDEX.
-        self._block_offsets_live = PageTableBounds(track_overlaps=True)
+        self._block_offsets_live = PageTableBounds(
+            track_overlaps=True, allow_same_view=self._use_delta_tables
+        )
 
     def batch_block_table_key(self, request_ids) -> None:
         """None: every steady decode step converts the tables again (copy_batch_block_offsets)."""
@@ -1914,6 +2208,13 @@ class CSA2CacheManager(KVCacheManagerV2):
                 width,
                 (dst_tensor.data_ptr(), dst_tensor.shape, dst_tensor.stride()),
             )
+
+    @property
+    def swa_fp8_scale_exponent(self) -> int | None:
+        """Storage-scale exponent ``e`` of this cache's swa_fp8 SWA rows, which hold
+        E4M3(x / 2**e) and carry no scale (``TRTLLM_CSA2_SWA_FP8_AMAX``), so every process that
+        reads them, such as a disaggregated peer, needs the same one; None for scaled records."""
+        return swa_fp8_scale_exponent() if self.swa_cache_format == "swa_fp8" else None
 
     @property
     def blocks_in_primary_pool(self):
@@ -2159,6 +2460,11 @@ class CSA2CacheManager(KVCacheManagerV2):
             replay_window,
             tokens_per_block,
         )
+        raw_dtype = (
+            kv_cache_config.dtype
+            if kv_cache_config is not None
+            else getattr(model_config, "extra_attrs", {}).get("kv_cache_dtype", "auto")
+        )
         sizes, windows, scratch_groups = _cache_size_layer_components(
             layout,
             range(num_layers),
@@ -2169,6 +2475,7 @@ class CSA2CacheManager(KVCacheManagerV2):
             remote_tail=bool(
                 getattr(model_config, "extra_attrs", {}).get("bounded_replay_on_generation", False)
             ),
+            swa_cache_format=resolve_swa_cache_format(raw_dtype),
         )
         draft_specs = layer_specs or ()
         sizes.extend(spec.bytes_per_token() for spec in draft_specs)

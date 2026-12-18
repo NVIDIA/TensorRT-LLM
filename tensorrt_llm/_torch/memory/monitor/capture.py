@@ -33,13 +33,13 @@ from . import settings, startup
 from .capability import NVML_UNAVAILABLE, Capability, nvml_process_usage, probe_capability
 from .checks import CheckResult, check_kv_pool_conservation, check_tag_coverage
 from .frame import DeviceReading, Frame, TorchReading, build_frame
-from .names import CUDA_GRAPHS, UNTAGGED, WEIGHTS
+from .names import ATTENTION_WORKSPACE, CUDA_GRAPHS, MEMORY_BUFFERS, UNTAGGED, WEIGHTS
 from .pools import pool_usage, released_tags_pinned
 from .providers import collect_all
 from .report import render
 from .schema import Basis, Category, Entry, Group, Placement, Source
 from .summary import GroupTotals, group_totals
-from .tagging import get_frozen_map, live_attribution
+from .tagging import TagSnapshot, get_frozen_map, live_attribution
 
 __all__ = [
     "MonitorCapture",
@@ -73,13 +73,18 @@ class MonitorCapture:
     headline: str = ""
     #: Group totals at the post-warmup baseline, when one was recorded.
     baseline: dict[Group, int | None] | None = None
+    #: Per-site untagged PyTorch bytes at the post-warmup baseline.
+    baseline_sites: dict[str, int] | None = None
     #: Advice that overrides the summary's own, when the cause is known.
     suggestion: str = ""
     #: The executor's tuning suggestions at capture time.
     advice: dict[Group, str] = field(default_factory=dict)
-    #: Untagged PyTorch memory by allocating code; empty unless stack
-    #: recording (``TLLM_MEM_MONITOR_STACKS=1``) is on.
+    #: Untagged PyTorch memory by allocating code for blocks carrying recorded
+    #: stacks (live startup allocations in full mode, or serving allocations
+    #: when ``TLLM_MEM_MONITOR_STACKS=1`` is on).
     unattributed_sites: dict[str, int] | None = None
+    #: Runtime-claimed buffer/workspace category bytes at the post-warmup baseline.
+    baseline_runtime_claimed: dict[Category, int] | None = None
 
 
 def read_device(device_index: int) -> DeviceReading:
@@ -144,17 +149,21 @@ def _segments(device_index: int) -> list[dict] | None:
     return device_segments(segments, device_index)[0]
 
 
-#: Labels attached during startup, by the category they report under.
-#: ``WEIGHTS`` comes from claiming the model; the rest are the executor's
-#: creation steps (``ExecutorMemoryType`` values), each of which tags what
-#: it allocates. A step whose allocations are temporary maps to the same
-#: category as its permanent counterpart, so anything it leaks lands there.
+#: Labels attached during startup or claimed at report time, by the category
+#: they report under. ``WEIGHTS`` comes from claiming the model;
+#: ``MEMORY_BUFFERS`` and ``ATTENTION_WORKSPACE`` come from report-time runtime
+#: claims; ``CUDA_GRAPHS`` comes from graph-pool classification; the rest are
+#: the executor's creation steps (``ExecutorMemoryType`` values), each of which
+#: tags what it allocates. A step whose allocations are temporary maps to the
+#: same category as its permanent counterpart, so anything it leaks lands there.
 #: A label with no mapping is still reported, under its own name, rather
 #: than dropped -- an unmapped label is a gap in this table, not absent
 #: memory.
 _TAG_CATEGORIES: dict[str, Category] = {
     WEIGHTS: Category.WEIGHTS,
     CUDA_GRAPHS: Category.CUDA_GRAPHS,
+    MEMORY_BUFFERS: Category.MEMORY_BUFFERS,
+    ATTENTION_WORKSPACE: Category.ATTENTION_WORKSPACE,
     "model": Category.MODEL_RUNTIME,
     "model_extra": Category.MODEL_RUNTIME,
     "sampler": Category.SAMPLER,
@@ -168,9 +177,15 @@ _TAG_CATEGORIES: dict[str, Category] = {
     "_no_capture_init_extra_resources": Category.EXECUTOR_RUNTIME,
 }
 
+_TAG_OWNERS: dict[str, str] = {
+    CUDA_GRAPHS: "in use by graphs",
+    MEMORY_BUFFERS: "reusable memory buffers",
+    ATTENTION_WORKSPACE: "attention workspace",
+}
+
 
 def _tag_entries(by_tag: dict[str, int]) -> list[Entry]:
-    """Monitor entries for the startup tags and claimed modules.
+    """Monitor entries for startup tags, claimed modules, and runtime claims.
 
     Returns nothing when nothing was attributed, so the torch-side rows stay
     absent rather than appearing as zeros.
@@ -189,7 +204,7 @@ def _tag_entries(by_tag: dict[str, int]) -> list[Entry]:
                 size_bytes=size,
                 source=Source.TAG,
                 basis=Basis.LOGICAL,
-                owner="in use by graphs" if label == CUDA_GRAPHS else startup.step_name(label),
+                owner=_TAG_OWNERS.get(label) or startup.step_name(label),
                 placement=(
                     Placement.TORCH_GRAPH_POOL if label == CUDA_GRAPHS else Placement.TORCH_DEFAULT
                 ),
@@ -246,6 +261,7 @@ def capture(
     startup_steps: bool = False,
     force: bool = False,
     segments: list[dict] | None = None,
+    tag_map: TagSnapshot | None = None,
 ) -> MonitorCapture | None:
     """Collect a snapshot, or ``None`` when the monitor is disabled.
 
@@ -281,13 +297,13 @@ def capture(
         torch_reading = read_torch(device_index, segments)
         # One tag reading feeds the entries, check B and the stack breakdown;
         # reading twice would let the allocator move between them.
-        tag_map = get_frozen_map()
-        by_tag, sites = live_attribution(tag_map, segments)
+        resolved_tag_map = tag_map if tag_map is not None else get_frozen_map()
+        by_tag, sites = live_attribution(resolved_tag_map, segments, device_index=device_index)
         pool_rows: dict[str, list[dict]] = {}
         entries = collect_all(pool_rows=pool_rows, device_index=device_index) + _tag_entries(by_tag)
     if (
         tag in ("startup_complete", "startup_failed")
-        and tag_map.supported
+        and resolved_tag_map.supported
         and not any(size for label, size in by_tag.items() if label != UNTAGGED)
     ):
         logger.warning("memory monitor: startup attributed no bytes")
@@ -296,8 +312,14 @@ def capture(
     frame = build_frame(read_device(device_index), torch_reading, entries)
     totals = group_totals(frame)
     baseline = None if record_baseline else startup.baseline()
+    baseline_sites = None if record_baseline else startup.baseline_sites()
+    baseline_runtime_claimed = None if record_baseline else startup.baseline_runtime_claimed()
     if record_baseline:
-        startup.record_baseline(totals.sizes)
+        runtime_claimed = {
+            Category.MEMORY_BUFFERS: by_tag.get(MEMORY_BUFFERS, 0),
+            Category.ATTENTION_WORKSPACE: by_tag.get(ATTENTION_WORKSPACE, 0),
+        }
+        startup.record_baseline(totals.sizes, sites, runtime_claimed)
 
     return MonitorCapture(
         frame=frame,
@@ -310,11 +332,13 @@ def capture(
         device_index=device_index,
         timestamp_ns=timestamp_ns,
         totals=totals,
-        startup_tagging_supported=tag_map.supported,
+        startup_tagging_supported=resolved_tag_map.supported,
         startup_report=startup.StartupReport.capture(startup_steps, tag == "startup_failed"),
         checks=checks,
         headline=headline,
         baseline=baseline,
+        baseline_sites=baseline_sites,
+        baseline_runtime_claimed=baseline_runtime_claimed,
         suggestion=suggestion,
         advice=_advice() if advise else {},
         unattributed_sites=sites or None,
@@ -392,6 +416,8 @@ def render_capture(snapshot: MonitorCapture) -> str:
         checks=list(snapshot.checks),
         headline=snapshot.headline,
         baseline=snapshot.baseline,
+        baseline_sites=snapshot.baseline_sites,
+        baseline_runtime_claimed=snapshot.baseline_runtime_claimed,
         advice=snapshot.advice,
         suggestion=snapshot.suggestion,
         startup_report=snapshot.startup_report,

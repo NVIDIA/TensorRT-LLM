@@ -19,12 +19,13 @@ The touch DB is produced by the post-merge collection under
 `cbts/coverage/collection/`; see `cbts/coverage/collection/COLLECTION.md`
 for what it does and does not record.
 
-Tier 2 is evaluated for every eligible CBTS run (`/bot run` and
-`/bot run --post-merge`). Coverage decisions for authors outside
-`CBTS_COVERAGE_PILOT_USERS` are shadow-only: their candidate scope, stages,
-case counts, and skip rate are reported, and the baseline filter chain remains
-active. The candidate decision and narrowed test DB are saved as an artifact.
-Tier 1 decisions continue to apply to all users.
+Tier 1 applies to all PR authors on eligible CBTS runs (`/bot run` and
+`/bot run --post-merge`). Tier 2 applies only to PRs targeting `main`.
+An unknown target branch disables Tier 2. Coverage builds must record `branch=main` in `build_info.txt`.
+Jenkins prepares and audits the touch DB for Tier-2
+residuals, and successful coverage decisions narrow the actual test run.
+If coverage is unavailable or cannot safely narrow the changes, CI keeps the
+command-selected stages. `/bot run --disable-cbts` still disables CBTS.
 
 ## Consumption layers
 
@@ -133,7 +134,6 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 │       ├── dryrun.py       `dryrun` — replay CBTS over historical commits → per-PR summary.txt + filtered YAMLs + INDEX.md (debug only)
 │       ├── report_decision.py  `report-decision` — post the decision (hit-stage count, case-level skip rate, fallback) to OpenSearch for CI-health monitoring
 │       └── coverage/
-│           ├── pilot.py        `coverage pilot` — resolve the PR author for the coverage pilot policy
 │           ├── selection/
 │           │   ├── artifact.py `coverage selection artifact` — resolve and merge the x86/SBSA post-merge touch DBs
 │           │   ├── audit.py    `coverage selection audit` — report a touch DB's format, scale, untrusted rate and HEAD coverage gap
@@ -148,31 +148,16 @@ jenkins/scripts/cbts/                  outer vendor dir — put on PYTHONPATH fo
 
 ## Lookup algorithms
 
-`YAMLIndex.find_match_for_waive` (waive ids): walks the pytest tree from
-the waive id toward the root; the first level whose YAML has a matching
-entry becomes the filter prefix for that block. Prefixes remember their
-originating waive id(s) so `write_filtered_test_db` can apply the `-k`
-keyword guard.
+`YAMLIndex.find_matches_for_waive` walks the pytest tree from the test ID
+through its parents. For a waiver change, the first matching level in each
+test-db context becomes the filter prefix for that context's matching blocks.
+Test-list additions use the first matching level across the entire index.
+An ID is recorded as a miss when no level matches.
 
-```
-waive id (raw)
-   ↓ normalize     strip SKIP/TIMEOUT/full:gpu/comments
-   ↓ strip [params] if present
-target_lookup     (function/class/file/dir level)
-   ↓ try YAML at this level
-       hit  → filter prefix = level (with originating waive ids)
-       miss → strip one level up and retry
-   ↓ all levels miss → recorded as miss; rule decides noop or partial-narrow
-```
-
-An entry matches a level when its canonical target (with `SKIP`/`TIMEOUT`/
-`full:gpu`/`-k`/`-m`/`[params]` stripped) equals the level AND any `-k`
-keyword filter on the entry contains an identifier from the waive id. `-m`
-markers always pass (unverifiable from string).
-
-The `-k` keyword guard runs twice: once at lookup, once when writing
-`cbts_test_db/` (drops sibling entries whose `-k` doesn't match the waived
-test).
+The lookup strips annotations, pytest options, and parameter suffixes to
+compare targets. The original test IDs are retained so the lookup and
+`write_filtered_test_db` can apply the `--ignore` path and `-k` keyword
+checks. `-m` markers depend on runtime metadata.
 
 `YAMLIndex.find_match_for_path` (testdef anchors): bidirectional pytest-
 tree lineage. For an anchor `path::Class::method`, matches YAML entries
@@ -194,13 +179,21 @@ integration conftest, helper modules in dirs no YAML mentions).
 CBTS activates for `/bot run` with any stage-selection or orthogonal flags.
 The command first determines the eligible stage scope (`--stage-list`,
 `--extra-stage`, GPU/backend filters, multi-GPU flags, and `--skip-test`).
-CBTS then selects affected cases and stages within that scope. Sanity and
-coverage-tier multi-GPU stages are retained only if they are in that scope.
+CBTS then selects affected cases and stages within that scope. Stages named
+by `--extra-stage` run with the source test-db, their original stage names,
+and their original shard assignments. Other stages in the scope still use
+CBTS. Sanity and coverage-tier multi-GPU stages are retained only if they
+are in that scope.
 Explicitly selected OnDemand and Post-Merge stages are eligible as well.
 
-`--disable-cbts` remains the explicit kill switch. Official post-merge jobs
-and infrastructure dry runs retain their existing bypasses. Coverage rollout
-and auto-trigger retention policies remain in effect within the selected scope.
+`/bot run --disable-cbts` disables both tiers for one run.
+To disable only Tier 2 for new runs, set `CBTS_DISABLE_COVERAGE_SELECTION=true`
+in the Jenkins job environment. Jenkins skips coverage DB preparation.
+Tier 1 and post-merge coverage collection remain active. Unset the variable
+to restore normal Tier 2 selection.
+
+Official post-merge jobs and infrastructure dry runs bypass CBTS selection. Auto-trigger
+retention policies remain in effect within the selected scope.
 
 A null decision or selector failure runs the full command-selected scope.
 Fallback never expands to stages outside that scope. Narrowed test-db artifact
@@ -208,10 +201,11 @@ failures likewise use the source test-db within the selected stages.
 
 Stage patterns match original stage names even when narrowed stages have a
 `-cbts` suffix. With `--stage-list` or `--extra-stage`, stages retain their
-original shard IDs and split counts. Pytest collects and splits the full source
-test list using the original durations, then intersects each shard with CBTS's
-selected cases. A successful collection that removes every case from a nonempty
-original shard is a successful no-op. The ordinary/agent runner records a skipped
+original shard IDs and split counts. For stages still subject to CBTS, pytest
+collects and splits the full source test list using the original durations,
+then intersects each shard with CBTS's selected cases. A successful collection
+that removes every case from a nonempty original shard is a successful no-op.
+The ordinary/agent runner records a skipped
 CBTS control testcase so normal JUnit reporting still has a result; unexpected
 empty collections and collection failures remain errors. Cases never move
 from an unselected shard into a selected shard.
@@ -320,16 +314,6 @@ If the upload, the read, or the extraction fails, the override directory is
 absent and `renderTestDB` falls back to the source test-db. Layer 2 still
 applies. For applied decisions, the tarball carries only the narrowed YAMLs,
 so no PR diff text travels between jobs.
-
-Shadow coverage decisions use the same `cbts/cbts_test_db.tar.gz` upload path,
-then return `null` to the baseline filter chain. The archive contains the final
-`cbts_shadow_decision.json` and, when present, the narrowed `cbts_test_db/`.
-Downstream stages use the archive only when the CBTS result is applied, so
-neither Layer 2 stage filtering nor Layer 3 test-db narrowing affects a shadow
-run.
-OpenSearch records the artifact path in `s_shadow_selection_artifact_path` after
-a successful upload. `s_scope=coverage` with `b_cbts_applied=false` identifies
-a successful shadow candidate.
 
 ## Split-resize heuristic (Layer 2.5)
 

@@ -168,11 +168,13 @@ config-parse time rather than silently falling through to the default client.
 - Tunables are passed through `client_env_var` (`AGENTX_MAX_CTX`, `AGENTX_DURATION`,
   `AGENTX_WARMUP_PER_LANE`). Artifacts land in
   `{test_output_dir}/agentx.{server_idx}.{client_idx}/concurrency_{N}/`.
-- `al` (Mean Avg Decoded Tokens per Iter) is exempt from the spec-decoding hard-fail for
-  agentx lanes: it derives from a TRT-LLM-specific per-response field that `aiperf` does
-  not propagate. This loses no signal as long as the lane pins the accepted length with
-  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` (set per-yaml), which makes `al` a
-  restatement of a configured constant rather than a measurement.
+- The agentx lanes skip the hard check on `al` (Mean Avg Decoded Tokens per Iter).
+  `aiperf` omits the per-response field that TensorRT-LLM uses for this metric.
+  `TLLM_SPEC_DECODE_FORCE_NUM_ACCEPTED_TOKENS` sets the expected draft count on eligible rows.
+  Placeholder rows keep their natural counts in the engine. The measured average can be lower
+  after parallel prefill or a disaggregated handoff with missing drafts.
+  With forced acceptance, every rejection sampling step uses an extra full-vocabulary tensor
+  to select proposal probabilities and bypasses the slot-indexed rejection override.
 
 ## Overview
 
@@ -496,12 +498,12 @@ The official post-merge pipeline runs every perf-sanity stage once every N build
 
 | Cases | N |
 |-------|---|
-| Key models: DeepSeek-V4.1-Flash, Kimi-K3, MiniMax-M3, GLM-5.3-Flash and Mistral Large 4 (all modes) | 2 |
-| Every other perf-sanity case | 4 |
+| Key models: DeepSeek-V4.1-Flash, Mistral Large 4, Kimi-K3 modeling_v2, and MiniMax-M3 modeling_v2 | 2 |
+| Every other perf-sanity case (including V1 cases of MiniMax-M3, Kimi-K3, and GLM-5.3-Flash) | 4 |
 
 The cadence is encoded in the stage name: `Stage-k_of_N` runs when the parent `BUILD_NUMBER % N == k % N`. For example, `-1_of_4` runs at remainder 1, `-2_of_4` at remainder 2, and `-4_of_4` at remainder 0. Stages without this suffix are not filtered by build number.
 
-`buildStageConfigs()` accepts a name template such as `Stage-{split}_of_4`. With three actual pytest splits, it generates only `-1_of_4`, `-2_of_4`, and `-3_of_4`; the fourth slot launches no stage of that list. Shard IDs larger than N wrap modulo N, so `-3_of_2` runs with `-1_of_2`. A stage with a single split is a literal stage entry that names its slot `k`, chosen so that every build carries a similar GPU load; each DeepSeek-V4-Pro `e2e` stage takes the slot of the `gen_only_no_context` stage of the same config. A test list holds cases of one frequency: where key-model and other cases share a topology, the key-model cases are in a `_key_models` list with a `-KeyModels-` stage.
+`buildStageConfigs()` accepts a name template such as `Stage-{split}_of_4`. With three actual pytest splits, it generates only `-1_of_4`, `-2_of_4`, and `-3_of_4`; the fourth slot launches no stage of that list. Shard IDs larger than N wrap modulo N, so `-3_of_2` runs with `-1_of_2`. A stage with a single split is a literal stage entry that names its slot `k`, chosen so that every build carries a similar GPU load. A test list holds cases of one frequency: where key-model and other cases share a topology, the key-model cases are in a `_key_models` list with a `-KeyModels-` stage.
 
 Post-merge perf-sanity stages (stages whose names contain both `PerfSanity` and `Post-Merge`) run automatically only in the official post-merge pipeline. In any other pipeline, including a PR's `/bot run --post-merge`, such a stage runs only when `--stage-list` or `--extra-stage` names it. A PR's `/bot run --post-merge` still runs the pre-merge perf-sanity stages, as a plain `/bot run` does.
 

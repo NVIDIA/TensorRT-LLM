@@ -573,6 +573,10 @@ atomic, read without any lock by `StorageManager::anyRemoteLevelFailed()` /
 probes' check for newly failed levels, which then take the lock exclusively to
 unlink their pages before matching.
 
+The host-drop ring adds a third: `StorageManager::mHostDropMutex` guards its
+state. `drain_host_drops`, `release_host_drop_slots` and `host_drop_stats` take
+only that mutex, so a consumer thread never waits for the API lock.
+
 **What the lock does and does not cover.** It protects state *shared between*
 `KvCache`s, not the fields of an individual one, and it is a guarantee about the
 bound (Python-visible) API only -- see "Where the guarantee applies" below.

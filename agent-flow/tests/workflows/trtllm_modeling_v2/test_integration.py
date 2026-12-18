@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import sys
 import threading
 from pathlib import Path
 from types import SimpleNamespace
@@ -14,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
-from agent_flow.workflows.trtllm_modeling_v2.checks import boot as boot_checks
 from agent_flow.workflows.trtllm_modeling_v2.checks import verdict as check_result
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.commands import CommandResult
 from agent_flow.workflows.trtllm_modeling_v2.infra.compute.environment import RunEnvironment
@@ -261,7 +261,7 @@ class _receipts_Stage(ExecutionStage):
                 workspace=workspace,
                 _tls=threading.local(),
                 journal=_journal(workspace),
-                _git=git_output,
+                git=git_output,
             )
         )
         self._integration = integration
@@ -343,8 +343,7 @@ def test_a_dependent_starts_with_the_receipt(tmp_path, task_file, monkeypatch):
     workflow = _workflow(tmp_path)
     script = Script(None, planner=planner, assembler=assembler)
     _install(monkeypatch, workflow, script)
-    with workflow:
-        workflow.run(task_file)
+    workflow.run(task_file)
 
     ws = tmp_path / "ws"
     receipt = r.read(ws / "tasks", "core")
@@ -395,25 +394,25 @@ def test_a_check_measures_one_commit_while_integrations_move_the_checkout(
             f"origin={root}/tensorrt_llm/__init__.py\n",
         )
 
-    def two_legs(environment, **kwargs):
+    def two_legs(runner):
         for leg in ("A", "B"):
-            kwargs["runner"](f"leg {leg}", None, 10)
+            runner(f"leg {leg}", None, 10)
         return check_result.GateResult(name="boot", member="tp1", passed=True, detail="legs agree")
 
-    monkeypatch.setattr(boot_checks, "run_boot_gate", two_legs)
-    monkeypatch.setattr(boot_checks, "resolve_boot_spec", lambda *args: None)
+    monkeypatch.setattr(CheckRunner, "_gate_call", lambda self, check: two_legs)
     workflow = _workflow(tmp_path, shell_runner=shell, git_runner=None)
     workflow.task_data = {"trtllm_repo_path": str(repo)}
     workflow.environment = RunEnvironment(kind="local", python="/py", world_size=1)
-    workflow._snapshots = snapshots_mod.Snapshots(repo, workflow.workspace / "snapshots")
-    marker = workflow._target_marker()
-    check = contract_mod.Check("core", "boot", "tp1", contract_mod.TIER_INNER)
+    workflow.snapshots = snapshots_mod.Snapshots(repo, workflow.workspace / "snapshots")
+    marker = workflow.target_marker()
+    check = contract_mod.Check("core", "boot", "tp1", contract_mod.STAGE_LANDING)
 
     result = CheckRunner(workflow)._run_contract_check(check, None)
     status = contract_mod.ContractStatus.load(workflow.workspace)
     verdict = status.record("core", result, marker="the target when the check was queued")
 
-    snapshot = workflow._snapshots.tree(head)
+    snapshot = workflow.snapshots.tree(head)
+    assert result.requested_commit == head
     assert seen and all(command.startswith(f"cd {snapshot} && ") for command in seen)
     assert verdict.marker == result.marker == marker and verdict.tree_state == head[:7]
     assert not snapshot.exists()  # the checkout moved on and nothing holds it
@@ -476,13 +475,13 @@ def _workflow_marker_commit(repo: Path, name: str, text: str) -> None:
 )
 def test_only_a_commit_a_gate_can_see_changes_the_marker(checkout, name, seen):
     workflow = _workflow_marker_workflow(checkout)
-    before = workflow._target_marker()
+    before = workflow.target_marker()
     assert before.startswith("tree:")
     _workflow_marker_commit(checkout, name, "edited\n")
-    assert (workflow._target_marker() != before) is seen
+    assert (workflow.target_marker() != before) is seen
 
 
-def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout):
+def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout, monkeypatch):
     """A rebuild under the same commit changes what every check ran, though no commit moved."""
     with (checkout / ".git" / "info" / "exclude").open("a") as exclude:
         exclude.write("*.so\n")
@@ -497,18 +496,27 @@ def test_a_verdict_stops_holding_once_the_native_libraries_are_rebuilt(checkout)
         passed=True,
         detail="",
         tree_state=commit[:10],
-        marker=workflow._target_marker(),
+        marker=workflow.target_marker(),
         imported=(commit,),
         reads=("tensorrt_llm/models/target.py",),
     )
     status = contract_mod.ContractStatus.load(workflow.workspace)
-    verdict = status.record("core", boot, reads=workflow._narrowed(boot))
+    verdict = status.record("core", boot, reads=workflow.narrowed(boot))
     # A Python file the check never imported: the verdict holds on the new head.
     _workflow_marker_commit(checkout, "tensorrt_llm/models/other.py", "O = 1\n")
-    assert workflow._verdict_holds(verdict)
+    assert workflow.verdict_holds(verdict)
 
     library.write_bytes(b"\x7fELF, rebuilt")
-    assert not workflow._verdict_holds(verdict)
+    assert not workflow.verdict_holds(verdict)
+
+    # A generated binding a rebuild removes while it is read leaves the verdict unknown.
+    def removed(repo):
+        raise FileNotFoundError(repo)
+
+    monkeypatch.setattr(
+        sys.modules[TrtllmModelingV2Workflow.__module__], "native_libraries", removed
+    )
+    assert not workflow.verdict_holds(verdict)
 
 
 def _planned_writer(tmp_path, monkeypatch, decision="LANDED"):
@@ -577,3 +585,252 @@ def test_the_planner_hears_why_an_assembler_blocked_and_a_macros_rows(tmp_path):
         )
     )
     assert "`gemm/a` (tier 1); `norm/b` (tier 2)" in rows
+
+
+def test_snapshot_spec_preserves_host_paths_and_pins_repository_inputs(tmp_path: Path) -> None:
+    repo, snapshot = tmp_path / "repo", tmp_path / "snapshot"
+    python = repo / ".venv/bin/python"
+    environment = {
+        "python": str(python),
+        "spool": str(repo / "spool"),
+        "sessions": [{"name": "gate", "spool": str(repo / "gate-spool")}],
+        "env": {
+            key: str(repo / key) for key in ("TMPDIR", "CLAUDE_CODE_TMPDIR", "TRITON_CACHE_DIR")
+        },
+    }
+    spec = {
+        "trtllm_repo_path": str(repo),
+        "checkpoint_path": str(repo / "model"),
+        "environment": environment,
+        "accuracy": {"llm_api_options": str(repo / "configs/options.yaml")},
+    }
+    pinned = snapshots_mod.CheckTree(commit="a" * 40, tree=snapshot).spec(spec)
+    assert pinned["environment"] == environment
+    assert pinned["environment"]["python"] == str(python)
+    assert pinned["checkpoint_path"] == str(repo / "model")
+    assert pinned["accuracy"] == {"llm_api_options": str(snapshot / "configs/options.yaml")}
+    assert spec["accuracy"]["llm_api_options"] == str(repo / "configs/options.yaml")
+
+
+def test_gate_cli_pins_before_sizing_and_rejects_checkout_only_inputs(
+    tmp_path: Path, snapshot_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import gate_cli
+    from agent_flow.workflows.trtllm_modeling_v2.spec.task_schema import TaskSchemaError
+
+    repo = snapshot_repo
+    paths = {k: repo / "configs" / f"{k}.yaml" for k in ("config", "context", "generation")}
+    _snapshots_commit(
+        repo,
+        "configs/config.yaml",
+        "context_servers: {num_instances: 1}\ngeneration_servers: {num_instances: 1}\n",
+    )
+    for role in ("context", "generation"):
+        commit = _snapshots_commit(repo, f"configs/{role}.yaml", "tensor_parallel_size: 4\n")
+    for role in ("context", "generation"):
+        _snapshots_commit(repo, f"configs/{role}.yaml", "tensor_parallel_size: 1\n")
+
+    checkpoint = repo / "checkpoint"
+    checkpoint.mkdir()
+    spool = repo / "spool"
+    spool.mkdir()
+    python = repo / ".venv" / "bin" / "python"
+    python.parent.mkdir(parents=True)
+    python.symlink_to(sys.executable)
+    task = {
+        "trtllm_repo_path": str(repo),
+        "checkpoint_path": str(checkpoint),
+        "arch": "sm_100",
+        "parallel": "tp1",
+        "features": ["disagg"],
+        "target": {"family": "local"},
+        "verification": {"disagg": {"e2e": {"deployment": {k: str(v) for k, v in paths.items()}}}},
+        "accuracy": {"model_key": "local/model"},
+        "environment": {
+            "kind": "session_spool",
+            "spool": str(spool),
+            "python": str(python),
+            "gpus_per_node": 4,
+            "env": {"TMPDIR": "/scratch/tmp", "CLAUDE_CODE_TMPDIR": "/scratch/tmp"},
+        },
+    }
+    path = tmp_path / "task.yaml"
+    path.write_text(yaml.safe_dump(task))
+    args = gate_cli._parse(
+        [
+            "e2e",
+            "--task",
+            str(path),
+            "--unit",
+            "disagg",
+            "--commit",
+            commit,
+            "--workdir",
+            str(tmp_path / "run"),
+        ]
+    )
+    placement = []
+
+    def capture(executor):
+        placement.append((executor.gpus, executor.nodes, executor.lead))
+        return lambda *_: pytest.fail("this test only inspects the scheduled deployment")
+
+    monkeypatch.setattr(gate_cli, "shell_runner_for", capture)
+
+    def inspect(self, test, spec, member, features):
+        assert self.environment.python == str(python)
+        assert Path(self.environment.python).is_file()
+        assert spec["checkpoint_path"] == str(checkpoint)
+        assert spec["environment"]["spool"] == str(spool)
+        generation = Path(test.deployment["generation"])
+        assert repo not in generation.parents
+        assert yaml.safe_load(generation.read_text())["tensor_parallel_size"] == 4
+        return check_result.GateResult(name="e2e", member=member, passed=True, detail="checked")
+
+    monkeypatch.setattr(gate_cli.Run, "check", inspect)
+    result = gate_cli.run_gate(args)
+    assert placement == [("all", 2, True)] and result.requested_commit == commit
+
+    task["environment"]["gpus_per_node"] = 8
+    path.write_text(yaml.safe_dump(task))
+    gate_cli.run_gate(args)
+    assert placement[-1] == ("8", 1, False)
+    checkout_only = repo / "configs/new.yaml"
+    checkout_only.write_text("tensor_parallel_size: 1\n")
+    task["verification"]["disagg"]["e2e"]["deployment"]["generation"] = str(checkout_only)
+    path.write_text(yaml.safe_dump(task))
+    with pytest.raises(TaskSchemaError, match="file not found: .*snapshots/.*configs/new.yaml"):
+        gate_cli.run_gate(args)
+    assert len(placement) == 2
+    _snapshots_commit(repo, "configs/new.yaml", checkout_only.read_text())
+    with pytest.raises(TaskSchemaError, match="file not found: .*snapshots/.*configs/new.yaml"):
+        gate_cli.run_gate(args)
+    outside = tmp_path / "external-options.yaml"
+    outside.write_text("tensor_parallel_size: 1\n")
+    link = repo / "configs/live-link.yaml"
+    link.symlink_to(outside)
+    task["verification"]["disagg"]["e2e"]["deployment"]["generation"] = str(
+        link.relative_to(tmp_path)
+    )
+    path.write_text(yaml.safe_dump(task))
+    with pytest.raises(
+        TaskSchemaError, match="file not found: .*snapshots/.*configs/live-link.yaml"
+    ):
+        gate_cli.run_gate(args)
+
+
+def test_snapshot_failure_with_extra_checks_stays_failed_on_requested_commit(
+    tmp_path: Path, snapshot_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import e2e
+    from agent_flow.workflows.trtllm_modeling_v2.run.orchestrator import GraphOrchestrator, Services
+
+    repo = snapshot_repo
+    family, target = "local", "target"
+    _, shared = e2e.extra_check_files(family, target)
+    head = _snapshots_commit(repo, shared, "def judge(result): return 'ok'\n")
+    workflow = _workflow(tmp_path, git_runner=None)
+    workflow.task_data = {"trtllm_repo_path": str(repo)}
+    workflow.preflight = SimpleNamespace(family=family, target_rel=target)
+    workflow.environment = RunEnvironment(kind="local", python="/py", world_size=1)
+    snapshots = snapshots_mod.Snapshots(repo, workflow.workspace / "snapshots")
+
+    def failed_lease(commit):
+        raise snapshots_mod.SnapshotError(f"cannot create snapshot for {commit}")
+
+    monkeypatch.setattr(snapshots, "lease", failed_lease)
+    check = contract_mod.Check(
+        "core", "boot", "tp1", contract_mod.STAGE_LANDING, extra_checks=("judge",)
+    )
+    result = CheckRunner(workflow)._gate_on_snapshot(snapshots, check, None)
+    assert result.void and result.requested_commit == head
+    contract = contract_mod.Contract(checks=(check,), confirm=check.key)
+    for invalid in ("unknown", str(repo)):
+        assert e2e.extra_checks_digest(
+            repo, family, target, check.extra_checks, commit=invalid
+        ) == workflow.judge_digest(check, head)
+    status = contract_mod.ContractStatus.load(workflow.workspace)
+    services = Services(
+        plan=lambda _: None,
+        work=lambda _: "",
+        check=lambda _: result,
+        free_gpus=lambda: 1,
+        marker=lambda: result.marker,
+        judge_digest=workflow.judge_digest,
+    )
+    orchestrator = GraphOrchestrator(services, contract, status, workflow.workspace)
+    assert not orchestrator._run_check_once(check)
+    evaluation = contract_mod.evaluate(
+        contract, status, result.marker, judge_digest=workflow.judge_digest
+    )
+    assert not evaluation.missing and evaluation.failed[0][0] == check
+
+
+def test_extra_check_digest_follows_only_its_judge_and_imported_helpers(
+    snapshot_repo: Path,
+) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import e2e
+
+    repo = snapshot_repo
+    private, shared = e2e.extra_check_files("family", "target")
+    _, manifest = e2e.generated_paths("family", "target")
+    _snapshots_commit(repo, private, "def own(result): return 1\n")
+    _snapshots_commit(
+        repo, shared, "from helpers.judge import expected\ndef shared(result): return expected\n"
+    )
+    _snapshots_commit(repo, "helpers/judge.py", "expected = 1\n")
+    document = {
+        "cases": [
+            {"id": "shared", "extra_checks": [{"check": shared + "::shared"}]},
+            {"id": "own", "extra_checks": [{"check": private + "::own"}]},
+        ]
+    }
+    a = _snapshots_commit(repo, manifest, yaml.safe_dump(document))
+
+    def digest(name: str, commit: str) -> str:
+        return e2e.extra_checks_digest(repo, "family", "target", [name], commit=commit, case=name)
+
+    b = _snapshots_commit(repo, private, "def own(result): return 2\n")
+    assert digest("shared", a) == digest("shared", b)
+    assert digest("own", a) != digest("own", b)
+    c = _snapshots_commit(repo, "helpers/judge.py", "expected = 2\n")
+    assert digest("shared", b) != digest("shared", c)
+    assert digest("own", b) == digest("own", c)
+
+
+def test_judge_audit_starts_at_run_base_and_journals_a_within_task_revert(tmp_path: Path) -> None:
+    from agent_flow.workflows.trtllm_modeling_v2.checks import e2e
+    from agent_flow.workflows.trtllm_modeling_v2.run.records import state
+    from agent_flow.workflows.trtllm_modeling_v2.run.validation import completion
+
+    repo = _integration_repo(tmp_path)
+    private, shared = e2e.extra_check_files("family", "target")
+    for rel in (private, shared):
+        _snapshots_commit(repo, rel, "def judge(result): return 1\n")
+    ws = tmp_path / "ws"
+    start = _integration_git(repo, "rev-parse", "HEAD")
+    state.save_state(
+        ws / state.STATE_FILENAME, state.WorkflowState("task.yaml", starting_commit=start)
+    )
+
+    def audit():
+        return completion.extra_checks_audit_check(repo, "family", "target", workspace=ws)
+
+    assert audit() is None
+    integration = Integration(repo, ws, "mv2/run", _integration_ENV)
+
+    def worker(_turn):
+        tree = integration.tree("judge")
+        _integration_commit(tree, shared, "def judge(result): return 2\n", "change the assertion")
+        _integration_commit(tree, shared, "def judge(result): return 1\n", "restore the assertion")
+        return "UNIT_READY"
+
+    stage = _integration_Stage(ws, integration, worker)
+    stage.workflow.preflight = SimpleNamespace(family="family", target_rel="target")
+    task = Task(id="judge", kind="feature", ref="core", goal="inspect assertion", touches=[shared])
+    assert stage._work_task_turn(task).decision == "UNIT_READY"
+    entry = json.loads((ws / completion.JUDGE_EDITS_FILENAME).read_text())
+    assert entry["task_id"] == "judge" and entry["files"] == [shared]
+    report = audit()
+    assert report is not None and f"reverted before HEAD: {shared}" in report.detail
+    assert private not in report.detail

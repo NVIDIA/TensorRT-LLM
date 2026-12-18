@@ -61,6 +61,25 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         self._draft_updates_device = None
         self._draft_indices_device = None
 
+    def prepare_vocab_sharded_sampling(self, lm_head: torch.nn.Module) -> None:
+        """Prepare native greedy keys for a replicated or group-sharded V4.1 target head.
+
+        Args:
+            lm_head: Loaded target projection with a BF16 [vocab, hidden] weight.
+        """
+        from ..modules.bf16_argmax_head import prepare_bf16_head
+
+        super().prepare_vocab_sharded_sampling(lm_head)
+        if not self._supports_replicated_bf16_head(lm_head):
+            return
+        group = self.group_verify
+        if group is not None:
+            group.sm103_argmax_rows = prepare_bf16_head(
+                group.weight, group.local_vocab, group.vocab_offset, group_size=group.group_size
+            )
+        else:
+            self._sm103_argmax_rows = prepare_bf16_head(lm_head.weight, lm_head.num_embeddings)
+
     def _allocate_context_storage(self, rows: int, stages: int, window: int, head_dim: int) -> None:
         return None
 
@@ -173,18 +192,20 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         from ..custom_ops.dspark_attention_custom_op import warmup_paged_dspark
 
         heads = set()
+        tp_heads = set()
         if not self._context_kv_only and self._win == 128:
             inner = draft_model.dspark_model
             heads.add(int(params["n_heads"]))
             if inner._tp_attention_ready:
-                heads.update(stage.self_attn.num_heads_tp for stage in inner.mtp_layers)
+                tp_heads.update(stage.self_attn.num_heads_tp for stage in inner.mtp_layers)
         warmup_paged_dspark(
             self._ctx_len.device,
             manager.tokens_per_block,
             draft_model.num_stages,
             float(params["eps"]),
             self.max_draft_len,
-            heads,
+            heads | tp_heads,
+            tp_heads=tp_heads,
         )
 
     def _page_indices(self, cache, is_context: bool) -> tuple[int, tuple[int, ...]]:
@@ -641,6 +662,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
         all_rank_num_tokens: list[int] | None = None,
         return_tokens: bool = False,
         prepared: tuple | None = None,
+        next_tokens: bool = False,
     ) -> torch.Tensor | None:
         """CUDA-graph-safe batched gen draft (all gen requests in one forward).
 
@@ -765,6 +787,7 @@ class DSv41DSparkWorker(DSv4DSparkWorker):
             return_logits=not return_tokens,
             all_rank_num_tokens=all_rank_num_tokens,
             main_x=bonus_x,
+            next_tokens=next_tokens and return_tokens,
             windows_ready=windows_ready,
             main_kv_written=main_kv_written,
             main_x_rows=main_x_rows,

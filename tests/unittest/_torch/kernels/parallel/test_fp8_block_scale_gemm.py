@@ -20,14 +20,14 @@ from unittest import mock
 
 import pytest
 import torch
-from _torch.helpers import (calc_diff, per_block_cast_to_fp8,
-                            per_block_cast_to_fp8_e8m0)
-from utils.util import getSMVersion, isSM100Family, isSM120Family
+from _torch.helpers import (assert_autotuned, assert_autotuner_cache_hit,
+                            calc_diff, isolate_autotuner_cache,
+                            per_block_cast_to_fp8, per_block_cast_to_fp8_e8m0)
+from utils.util import (getSMVersion, isSM100Family, isSM120Family,
+                        stage_headerless_trtllm_package)
 
 import tensorrt_llm.quantization.utils.fp8_utils as fp8_utils
-from tensorrt_llm._torch.autotuner import (AutoTuner, AutoTunerProfilingCache,
-                                           AutoTunerStatistics, NvMMHConfig,
-                                           autotune)
+from tensorrt_llm._torch.autotuner import AutoTuner, NvMMHConfig, autotune
 from tensorrt_llm._torch.custom_ops import cute_dsl_custom_ops
 from tensorrt_llm._torch.cute_dsl_utils import (IS_CUTLASS_DSL_AVAILABLE,
                                                 IS_CUTLASS_DSL_RUBIN_AVAILABLE)
@@ -161,24 +161,6 @@ def _assert_fp8_close(output: torch.Tensor,
             f"{tile_max_diff:.3e}")
 
 
-def _isolate_autotuner_cache(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
-    """Replace the singleton AutoTuner's mutable state for the current test."""
-    tuner = AutoTuner.get()
-    monkeypatch.setattr(tuner, "profiling_cache", AutoTunerProfilingCache())
-    monkeypatch.setattr(tuner, "_keys_profiled_in_process", set())
-    monkeypatch.setattr(tuner, "_primed_cached_tactics", set())
-    if hasattr(tuner, "_pool_build_keys"):
-        monkeypatch.setattr(tuner, "_pool_build_keys", set())
-    monkeypatch.setattr(tuner, "stats", AutoTunerStatistics())
-    monkeypatch.setattr(tuner, "nvmmh_config", None)
-    return tuner
-
-
-def _assert_autotuned(tuner: AutoTuner) -> None:
-    assert len(tuner.profiling_cache) > 0
-    assert not any(tuner.stats.failed_profiling_count.values())
-
-
 def _cap_valid_tactics(monkeypatch: pytest.MonkeyPatch,
                        runner_cls: type,
                        max_tactics: int = 2) -> None:
@@ -279,11 +261,25 @@ def test_fp8_block_scale_small_m_matches_reference(m, k, n, monkeypatch):
                                rtol=1e-2,
                                atol=1e-2)
 
-    tuner = _isolate_autotuner_cache(monkeypatch)
+    from tensorrt_llm._torch.custom_ops.torch_custom_ops import \
+        _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP
+
+    tuner = isolate_autotuner_cache(monkeypatch)
+    seen_ops = []
+    orig_choose_one = tuner.choose_one
+
+    def spy_choose_one(custom_op, *args, **kwargs):
+        seen_ops.append(custom_op)
+        return orig_choose_one(custom_op, *args, **kwargs)
+
+    monkeypatch.setattr(tuner, "choose_one", spy_choose_one)
     with autotune(skip_dynamic_tuning_buckets=True):
         tuned = fp8_block_scale_gemm_autotuned(*inputs)
-    _assert_autotuned(tuner)
-    served = fp8_block_scale_gemm_autotuned(*inputs)
+    assert _FP8_BLOCK_SCALE_GEMM_AUTOTUNED_OP in seen_ops, (
+        f"Expected outer small-M race op in choose_one calls, got {seen_ops}")
+    assert_autotuned(tuner)
+    served = assert_autotuner_cache_hit(
+        tuner, lambda: fp8_block_scale_gemm_autotuned(*inputs))
     torch.testing.assert_close(served, tuned, rtol=0, atol=0)
     _assert_fp8_close(served, reference, max_diff=1e-2)
 
@@ -303,11 +299,14 @@ def test_fp8_block_scale_deep_gemm(m, k, n, run_autotune, monkeypatch):
     output_expected = a.float() @ b.float().t()
 
     if run_autotune:
-        tuner = _isolate_autotuner_cache(monkeypatch)
+        tuner = isolate_autotuner_cache(monkeypatch)
         with autotune(skip_dynamic_tuning_buckets=True):
             tuned = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
-        _assert_autotuned(tuner)
-        output = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
+        assert_autotuned(tuner)
+        output = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf),
+        )
         torch.testing.assert_close(output, tuned, rtol=0, atol=0)
     else:
         output = torch.ops.trtllm.fp8_swap_ab_gemm(a, act_b_fp8, act_b_sf)
@@ -360,7 +359,7 @@ def test_cute_dsl_fp8_block_scale_gemm(m, k, n, use_tvm_ffi, run_autotune,
     output_expected = a.float() @ b.float().t()
 
     if run_autotune:
-        tuner = _isolate_autotuner_cache(monkeypatch)
+        tuner = isolate_autotuner_cache(monkeypatch)
         _cap_valid_tactics(monkeypatch,
                            cute_dsl_custom_ops.CuteDSLFp8BlackwellRunner)
         with autotune(skip_dynamic_tuning_buckets=True):
@@ -370,9 +369,16 @@ def test_cute_dsl_fp8_block_scale_gemm(m, k, n, use_tvm_ffi, run_autotune,
                 act_a_sf,
                 act_b_sf,
                 use_tvm_ffi=use_tvm_ffi)
-        _assert_autotuned(tuner)
-        cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(
-            act_a_fp8, act_b_fp8, act_a_sf, act_b_sf, use_tvm_ffi=use_tvm_ffi)
+        assert_autotuned(tuner)
+        cute_dsl_output = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(act_a_fp8,
+                                                                 act_b_fp8,
+                                                                 act_a_sf,
+                                                                 act_b_sf,
+                                                                 use_tvm_ffi=
+                                                                 use_tvm_ffi),
+        )
         torch.testing.assert_close(cute_dsl_output, tuned, rtol=0, atol=0)
     else:
         cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_blackwell(
@@ -493,7 +499,7 @@ def test_cute_dsl_fp8_block_scale_bmm(m, k, n, num_groups, use_tvm_ffi,
                          dtype=torch.bfloat16)
 
     if run_autotune:
-        tuner = _isolate_autotuner_cache(monkeypatch)
+        tuner = isolate_autotuner_cache(monkeypatch)
         _cap_valid_tactics(monkeypatch,
                            cute_dsl_custom_ops.CuteDSLFp8BlackwellBmmRunner)
         with autotune(skip_dynamic_tuning_buckets=True):
@@ -503,15 +509,19 @@ def test_cute_dsl_fp8_block_scale_bmm(m, k, n, num_groups, use_tvm_ffi,
                                                         b_scales,
                                                         output,
                                                         use_tvm_ffi=use_tvm_ffi)
-        _assert_autotuned(tuner)
+        assert_autotuned(tuner)
         tuned = output.clone()
         output.fill_(float("nan"))
-        torch.ops.trtllm.cute_dsl_fp8_bmm_blackwell(a_fp8,
-                                                    b_fp8,
-                                                    a_scales,
-                                                    b_scales,
-                                                    output,
-                                                    use_tvm_ffi=use_tvm_ffi)
+        assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.cute_dsl_fp8_bmm_blackwell(a_fp8,
+                                                                b_fp8,
+                                                                a_scales,
+                                                                b_scales,
+                                                                output,
+                                                                use_tvm_ffi=
+                                                                use_tvm_ffi),
+        )
         torch.testing.assert_close(output, tuned, rtol=0, atol=0)
     else:
         torch.ops.trtllm.cute_dsl_fp8_bmm_blackwell(a_fp8,
@@ -708,7 +718,7 @@ def test_cute_dsl_fp8_block_scale_gemm_rubin(m, k, n, use_tvm_ffi, run_autotune,
     output_expected = a.float() @ b.float().t()
 
     if run_autotune:
-        tuner = _isolate_autotuner_cache(monkeypatch)
+        tuner = isolate_autotuner_cache(monkeypatch)
         _cap_valid_tactics(monkeypatch,
                            cute_dsl_custom_ops.CuteDSLFp8RubinGemmRunner)
         with autotune(skip_dynamic_tuning_buckets=True):
@@ -718,9 +728,16 @@ def test_cute_dsl_fp8_block_scale_gemm_rubin(m, k, n, use_tvm_ffi, run_autotune,
                 act_a_sf,
                 act_b_sf,
                 use_tvm_ffi=use_tvm_ffi)
-        _assert_autotuned(tuner)
-        cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_rubin(
-            act_a_fp8, act_b_fp8, act_a_sf, act_b_sf, use_tvm_ffi=use_tvm_ffi)
+        assert_autotuned(tuner)
+        cute_dsl_output = assert_autotuner_cache_hit(
+            tuner,
+            lambda: torch.ops.trtllm.cute_dsl_fp8_gemm_rubin(act_a_fp8,
+                                                             act_b_fp8,
+                                                             act_a_sf,
+                                                             act_b_sf,
+                                                             use_tvm_ffi=
+                                                             use_tvm_ffi),
+        )
         torch.testing.assert_close(cute_dsl_output, tuned, rtol=0, atol=0)
     else:
         cute_dsl_output = torch.ops.trtllm.cute_dsl_fp8_gemm_rubin(
@@ -736,7 +753,7 @@ def test_cute_dsl_mxfp8_gemm_rubin_k128_replicated_scales(monkeypatch):
     a, b, a_fp8, b_fp8, a_sf, b_sf, _ = _make_rubin_mxfp8_k128_inputs(
         m, n, k, seed=0, b_scale=1.0 / (k**0.5))
 
-    tuner = _isolate_autotuner_cache(monkeypatch)
+    tuner = isolate_autotuner_cache(monkeypatch)
     _cap_valid_tactics(monkeypatch,
                        cute_dsl_custom_ops.CuteDSLBlockScaledRubinLinear)
     with autotune(skip_dynamic_tuning_buckets=True):
@@ -748,10 +765,13 @@ def test_cute_dsl_mxfp8_gemm_rubin_k128_replicated_scales(monkeypatch):
     with autotune(skip_dynamic_tuning_buckets=True):
         torch.ops.trtllm.cute_dsl_mxfp8_gemm_inplace_rubin(
             a_fp8, b_fp8, a_sf, b_sf, inplace_output)
-    _assert_autotuned(tuner)
+    assert_autotuned(tuner)
     inplace_output.fill_(float("nan"))
-    torch.ops.trtllm.cute_dsl_mxfp8_gemm_inplace_rubin(a_fp8, b_fp8, a_sf, b_sf,
-                                                       inplace_output)
+    assert_autotuner_cache_hit(
+        tuner,
+        lambda: torch.ops.trtllm.cute_dsl_mxfp8_gemm_inplace_rubin(
+            a_fp8, b_fp8, a_sf, b_sf, inplace_output),
+    )
 
     expected = a.float() @ b.float().t()
     alpha = cute_dsl_custom_ops._get_mxfp8_gemm_alpha(a.device)
@@ -939,7 +959,7 @@ def test_cute_dsl_dsv4_qb_gemm_fused_rmsnorm_rope_quant(m, monkeypatch):
         check_output(runner(tactic_inputs, tactic=tactic, eps=eps))
 
     if m == 128:
-        tuner = _isolate_autotuner_cache(monkeypatch)
+        tuner = isolate_autotuner_cache(monkeypatch)
         custom_op = "trtllm::cute_dsl_dsv4_qb_gemm_fused_rmsnorm_rope_quant"
         with autotune():
             run_fusion()
@@ -1538,3 +1558,265 @@ def test_deep_gemm_in_subprocess(env):
 
     exit_code = run_test_in_subprocess(env, test_file)
     assert exit_code == 0, f"Test for env {env} failed with exit code {exit_code}"
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_jit_without_pip(tmp_path):
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_pip = fake_bin / "pip"
+    fake_pip.write_text("#!/bin/sh\nexit 1\n")
+    fake_pip.chmod(0o755)
+
+    current_dir = os.path.dirname(os.path.abspath(__file__))
+    test_target = os.path.join(
+        current_dir,
+        "deep_gemm_tests.py::test_fp8_block_scale_gemm[7-7168-2112]",
+    )
+    env = {
+        "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}",
+        "TRTLLM_DG_CACHE_DIR": str(tmp_path / "dg_cache"),
+        "TRTLLM_DG_JIT_USE_NVCC": "0",
+    }
+    exit_code = run_test_in_subprocess(env, test_target)
+    assert exit_code == 0, (
+        "DeepGEMM NVRTC JIT failed when pip on PATH cannot locate tensorrt_llm")
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_seeded_cache_hit_without_headers(tmp_path):
+    cache_dir = tmp_path / "dg_cache"
+    seed_code = (
+        "import torch, tensorrt_llm\n"
+        "torch.manual_seed(0)\n"
+        "a = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq, asf = torch.ops.trtllm.fp8_quantize_1x128(a)\n"
+        "bq = b.to(torch.float8_e4m3fn)\n"
+        "bsf = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "out = torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "torch.cuda.synchronize()\n"
+        "assert tuple(out.shape) == (16, 256)\n")
+    seed_env = os.environ.copy()
+    seed_env["TRTLLM_DG_JIT_DUMP_CUBIN"] = "1"
+    seed_env["TRTLLM_DG_JIT_USE_NVCC"] = "0"
+    seed_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+    seed_res = subprocess.run(
+        [sys.executable, "-c", seed_code],
+        capture_output=True,
+        text=True,
+        env=seed_env,
+        timeout=600,
+    )
+    assert seed_res.returncode == 0, seed_res.stdout + seed_res.stderr
+
+    # Build a shadow package tree omitting include/ without mutating the install.
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(
+        tmp_path)
+
+    expected_missing = str(shadow_pkg / "include" / "deep_gemm")
+    check_code = (
+        "import pathlib, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "expected_missing = sys.argv[2]\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "torch.manual_seed(0)\n"
+        "a1 = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b1 = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq1, asf1 = torch.ops.trtllm.fp8_quantize_1x128(a1)\n"
+        "bq1 = b1.to(torch.float8_e4m3fn)\n"
+        "bsf1 = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "out1 = torch.ops.trtllm.fp8_block_scaling_gemm(aq1, bq1, asf1, bsf1)\n"
+        "torch.cuda.synchronize()\n"
+        "assert tuple(out1.shape) == (16, 256)\n"
+        "a2 = torch.randn((32, 512), device='cuda', dtype=torch.bfloat16) / 512\n"
+        "b2 = torch.randn((512, 512), device='cuda', dtype=torch.bfloat16) / 512\n"
+        "aq2, asf2 = torch.ops.trtllm.fp8_quantize_1x128(a2)\n"
+        "bq2 = b2.to(torch.float8_e4m3fn)\n"
+        "bsf2 = torch.ones((4, 4), device='cuda', dtype=torch.float32)\n"
+        "try:\n"
+        "    torch.ops.trtllm.fp8_block_scaling_gemm(aq2, bq2, asf2, bsf2)\n"
+        "except RuntimeError as exc:\n"
+        "    msg = str(exc)\n"
+        "    assert 'NVRTC compilation failed' in msg, msg\n"
+        "    assert expected_missing in msg, msg\n"
+        "else:\n"
+        "    raise AssertionError('Expected RuntimeError on cold miss without headers')\n"
+    )
+    check_env["TRTLLM_DG_JIT_USE_NVCC"] = "0"
+    check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+    check_res = subprocess.run(
+        [sys.executable, "-c", check_code,
+         str(shadow_pkg), expected_missing],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=600,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_nvrtc_recovers_after_restoring_cuda_headers(tmp_path):
+    import json
+    import pathlib
+
+    import tensorrt_llm
+
+    real_pkg = pathlib.Path(tensorrt_llm.__file__).resolve().parent
+    real_include = real_pkg / "include"
+    real_deep_gemm = real_include / "deep_gemm"
+    cuda_headers = ("cuda_bf16.h", "cuda_bf16.hpp", "cuda_fp16.h",
+                    "cuda_fp16.hpp", "cuda_fp8.h", "cuda_fp8.hpp")
+    # Match resolveDeepGemmIncludeDirs() search order (include/ before
+    # include/cuda/include) and restore via relative forwarding headers backed
+    # by fixed directory symlinks ("flat" / "nested") so arbitrary installation
+    # paths (including non-ASCII, quotes, or backslashes) work and each header
+    # keeps its source directory for quoted sibling includes.
+    cuda_header_roots = (("flat", real_include),
+                         ("nested", real_include / "cuda" / "include"))
+    cuda_header_sources = {
+        name:
+        next(
+            (alias
+             for alias, root in cuda_header_roots if (root / name).is_file()),
+            None,
+        )
+        for name in cuda_headers
+    }
+    if not real_deep_gemm.is_dir() or any(
+            path is None for path in cuda_header_sources.values()):
+        pytest.skip("Packaged DeepGEMM or CUDA NVRTC headers are not present")
+
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(
+        tmp_path)
+    shadow_include = shadow_pkg / "include"
+    shadow_include.mkdir()
+    (shadow_include / "deep_gemm").symlink_to(real_deep_gemm)
+    # Leave shadow_include/cuda/include absent for the first cold NVRTC compile,
+    # then populate it inside the same process after the first failure.
+    cache_dir = tmp_path / "dg_cache"
+    check_env["TRTLLM_DG_JIT_USE_NVCC"] = "0"
+    check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+
+    check_code = (
+        "import json, pathlib, re, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "real_include = pathlib.Path(sys.argv[2]).resolve()\n"
+        "header_sources = json.loads(sys.argv[3])\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "torch.manual_seed(0)\n"
+        "a = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq, asf = torch.ops.trtllm.fp8_quantize_1x128(a)\n"
+        "bq = b.to(torch.float8_e4m3fn)\n"
+        "bsf = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "try:\n"
+        "    torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "except RuntimeError as exc:\n"
+        "    msg = str(exc)\n"
+        "    assert 'NVRTC compilation failed' in msg, msg\n"
+        "    assert re.search(r'kernel\\.cu\\(\\d+\\):[^\\n]*error:[^\\n]*cuda_bf16\\.h', msg), msg\n"
+        "else:\n"
+        "    raise AssertionError('Expected NVRTC failure while packaged CUDA headers are absent')\n"
+        "cuda_dst = shadow_pkg / 'include' / 'cuda' / 'include'\n"
+        "cuda_dst.mkdir(parents=True)\n"
+        "alias_dirs = {'flat': real_include, 'nested': real_include / 'cuda' / 'include'}\n"
+        "for alias in sorted(set(header_sources.values())):\n"
+        "    (cuda_dst / alias).symlink_to(alias_dirs[alias])\n"
+        "for name, alias in header_sources.items():\n"
+        "    (cuda_dst / name).write_text(f'#include \"{alias}/{name}\"\\n', encoding='utf-8')\n"
+        "out = torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "torch.cuda.synchronize()\n"
+        "assert tuple(out.shape) == (16, 256) and torch.isfinite(out).all()\n")
+    check_res = subprocess.run(
+        [
+            sys.executable, "-c", check_code,
+            str(shadow_pkg),
+            str(real_include),
+            json.dumps(cuda_header_sources)
+        ],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=600,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr
+
+
+@pytest.mark.skipif(
+    getSMVersion() != 90,
+    reason="The test is for Hopper only. Current SM is %d." % getSMVersion(),
+)
+def test_deep_gemm_nvcc_failure_propagates_diagnostics_and_cleans_tmp(tmp_path):
+    import pathlib
+    import shutil
+
+    import tensorrt_llm
+
+    real_pkg = pathlib.Path(tensorrt_llm.__file__).resolve().parent
+    real_deep_gemm = real_pkg / "include" / "deep_gemm"
+    if not real_deep_gemm.is_dir() or shutil.which("nvcc") is None:
+        pytest.skip("Packaged DeepGEMM headers or nvcc are not available")
+
+    shadow_site, shadow_pkg, check_env = stage_headerless_trtllm_package(
+        tmp_path)
+    shadow_dg = shadow_pkg / "include" / "deep_gemm"
+    shadow_dg.mkdir(parents=True)
+    for entry in real_deep_gemm.iterdir():
+        if entry.name == "fp8_gemm_impl.cuh":
+            continue
+        (shadow_dg / entry.name).symlink_to(entry)
+    (shadow_dg /
+     "fp8_gemm_impl.cuh").write_text('#error "SYNTHETIC_NVCC_BROKEN_HEADER"\n')
+
+    cache_dir = tmp_path / "dg_cache"
+    check_env["TRTLLM_DG_JIT_USE_NVCC"] = "1"
+    check_env["TRTLLM_DG_CACHE_DIR"] = str(cache_dir)
+
+    check_code = (
+        "import pathlib, sys, torch, tensorrt_llm\n"
+        "shadow_pkg = pathlib.Path(sys.argv[1]).resolve()\n"
+        "cache_dir = pathlib.Path(sys.argv[2]).resolve()\n"
+        "assert pathlib.Path(tensorrt_llm.__file__).parent.resolve() == shadow_pkg\n"
+        "torch.manual_seed(0)\n"
+        "a = torch.randn((16, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "b = torch.randn((256, 256), device='cuda', dtype=torch.bfloat16) / 256\n"
+        "aq, asf = torch.ops.trtllm.fp8_quantize_1x128(a)\n"
+        "bq = b.to(torch.float8_e4m3fn)\n"
+        "bsf = torch.ones((2, 2), device='cuda', dtype=torch.float32)\n"
+        "for attempt in range(2):\n"
+        "    try:\n"
+        "        torch.ops.trtllm.fp8_block_scaling_gemm(aq, bq, asf, bsf)\n"
+        "    except RuntimeError as exc:\n"
+        "        msg = str(exc)\n"
+        "        assert 'NVCC compilation failed' in msg, msg\n"
+        "        assert 'SYNTHETIC_NVCC_BROKEN_HEADER' in msg, msg\n"
+        "    else:\n"
+        "        raise AssertionError(f'Expected NVCC failure on attempt {attempt}')\n"
+        "    tmp_dir = cache_dir / 'tmp'\n"
+        "    leftovers = list(tmp_dir.iterdir()) if tmp_dir.exists() else []\n"
+        "    assert leftovers == [], f'Leftover tmp entries after attempt {attempt}: {leftovers}'\n"
+    )
+    check_res = subprocess.run(
+        [sys.executable, "-c", check_code,
+         str(shadow_pkg),
+         str(cache_dir)],
+        capture_output=True,
+        text=True,
+        cwd=str(shadow_site),
+        env=check_env,
+        timeout=600,
+    )
+    assert check_res.returncode == 0, check_res.stdout + check_res.stderr

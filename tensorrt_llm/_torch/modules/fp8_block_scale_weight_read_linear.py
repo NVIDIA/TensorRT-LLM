@@ -98,6 +98,11 @@ class Fp8BlockScaleWeightReadLinear(nn.Module):
         self._nvfp4_out_max_m = 0
 
     @property
+    def fp8_low_m_gemm(self) -> Fp8BlockScaleLowMGemmRange:
+        """Expose the low-M GEMM row range to the decoder warmup."""
+        return self._low_m
+
+    @property
     def has_fp8_qdq(self) -> bool:
         """Match the ``Linear`` interface consumed by ``GatedMLP``."""
         return False

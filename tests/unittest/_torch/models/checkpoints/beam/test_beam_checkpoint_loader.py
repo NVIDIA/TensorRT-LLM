@@ -94,12 +94,16 @@ def test_missing_preload_interface_clears_previous_success(model):
     assert not loader.is_weights_preloaded()
 
 
+class _CustomConfigLoader(HfConfigLoader):
+    test_setting: str
+
+
 @pytest.mark.parametrize("custom", [False, True])
 def test_worker_pickle_preserves_options_but_not_preloaded_state(custom):
     options = {}
     if custom:
         weight_loader = HfWeightLoader(partial_model_loading=True)
-        config_loader = HfConfigLoader()
+        config_loader = _CustomConfigLoader()
         weight_mapper = HfWeightMapper()
         weight_mapper._skip_modules = ["custom-module"]
         config_loader.test_setting = "custom-config-setting"
@@ -112,13 +116,14 @@ def test_worker_pickle_preserves_options_but_not_preloaded_state(custom):
     assert loader.is_weights_preloaded()
     assert not restored.is_weights_preloaded()
     assert type(restored.weight_loader) is HfWeightLoader
-    assert type(restored.config_loader) is HfConfigLoader
     if custom:
+        assert isinstance(restored.config_loader, _CustomConfigLoader)
         assert restored.weight_loader._partial_model_loading is True
         assert type(restored.weight_mapper) is HfWeightMapper
         assert restored.weight_mapper._skip_modules == ["custom-module"]
         assert restored.config_loader.test_setting == "custom-config-setting"
     else:
+        assert type(restored.config_loader) is HfConfigLoader
         assert restored.weight_mapper is None
 
 
