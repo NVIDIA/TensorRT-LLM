@@ -144,7 +144,7 @@ def _ray_executor(ray, per_layer_dynamic=True):
     cls = _extract_class(
         _ROOT / "tensorrt_llm/llmapi/engine_client/ray_executor.py",
         "RayExecutor",
-        {"shutdown", "_shutdown_workers_collectively"},
+        {"shutdown", "_shutdown_ready", "_stop_mainloop", "_shutdown_workers_collectively"},
         {
             "ray": ray,
             "uses_collective_shutdown": _uses_collective_shutdown,
@@ -156,6 +156,11 @@ def _ray_executor(ray, per_layer_dynamic=True):
         },
     )
     executor = cls()
+    executor._vote_monitor_stop = None
+    executor._vote_leases = None
+    executor._owns_pg = False
+    executor._shutdown_lock = threading.RLock()
+    executor._setup_state = "ready"
     executor.worker_kwargs = {"llm_args": _llm_args(per_layer_dynamic)}
     executor._shutdown_event = threading.Event()
     executor.main_loop = None

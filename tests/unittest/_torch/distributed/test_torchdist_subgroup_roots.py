@@ -68,6 +68,7 @@ def _check_subgroups(rank, rendezvous):
         comm = TorchDist.__new__(TorchDist)
         _check_cuda_object_roots(comm, cols, col_ranks[1])
         comm._cuda_obj_pgs = {}
+        comm._cuda_obj_sm_free = {}
         comm.mapping = SimpleNamespace(tp_group_pg=rows, pp_group_pg=cols)
 
         for root in (0, 1):

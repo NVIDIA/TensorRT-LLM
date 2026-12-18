@@ -1105,6 +1105,7 @@ def _load_ray_executor(monkeypatch: pytest.MonkeyPatch) -> type:
             "tensorrt_llm.executor.ray.gpu_worker",
         )
     }
+    dependencies["ray"].remote = MagicMock()
     placement = dependencies["ray.util.placement_group"]
     placement.get_current_placement_group = MagicMock()
     placement.placement_group = MagicMock()

@@ -5653,7 +5653,7 @@ class KVCacheManagerV2(BaseResourceManager):
         if self.mapping.world_size > 1:
             dist = Distributed.get(self.mapping)
             max_tokens = self._max_tokens_for_gpu_quota(quota, max_util_for_resume)
-            max_tokens = dist.allreduce(max_tokens, op=ReduceOp.MIN)
+            max_tokens = dist.allreduce(float(max_tokens), op=ReduceOp.MIN)
             # inf max_tokens means all layers are SWA and every rank quota can
             # fit all SWA fixed cache.
             if not math.isinf(max_tokens):

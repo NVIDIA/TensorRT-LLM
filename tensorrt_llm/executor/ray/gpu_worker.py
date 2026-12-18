@@ -123,7 +123,8 @@ class RayWorkerWrapper:
         self.store = self._create_tcp_store()
         return self.store.port
 
-    def setup_distributed_env_and_worker(self, port: int):
+    def setup_distributed_env_and_worker(self, port: int) -> bool:
+        """Initialize the rank and return whether the driver should watch the CPU store."""
         # Imported here so that importing the Ray executor in the driver
         # does not load the torch.distributed communication modules.
         from tensorrt_llm._torch.distributed.initialization import \
@@ -142,9 +143,27 @@ class RayWorkerWrapper:
             f"[Rank {self.rank}] Finished PG init. Global GPU ID: {self.gpu}, local GPU ID: {self.local_gpu}"
         )
 
+        args = self.worker_kwargs.get("llm_args")
+        self.vote_setup = None
+        if self.world_size > 1 and getattr(args, "backend", None) == "pytorch":
+            from tensorrt_llm._torch.distributed.communicator import Distributed
+            from tensorrt_llm.executor.ray.vote_monitor import VoteSetup
+
+            # PP pipelines microbatches even with the overlap scheduler off.
+            if not args.disable_overlap_scheduler or args.pipeline_parallel_size > 1:
+                self.vote_setup = VoteSetup(self.store, self.rank)
+            Distributed.vote_setup = self.vote_setup
+
         self.worker = self.worker_cls(device_id=self.local_gpu,
                                       **self.worker_kwargs)
         self._has_setup_distributed_env_and_worker = True
+
+        return self.vote_setup is not None and self.vote_setup.requested
+
+    def setup_engine(self, gate):
+        if self.vote_setup is not None:
+            self.vote_setup.gate = gate
+        self.worker.setup_engine()
 
     @property
     def has_setup_distributed_env_and_worker(self) -> bool:
@@ -186,6 +205,9 @@ class RayWorkerWrapper:
         if hasattr(self.worker, method_name):
             method = getattr(self.worker, method_name)
             if callable(method):
+                if method_name in ("sleep",
+                                   "wakeup") and self.vote_setup is not None:
+                    self.vote_setup.drain()
                 return method(*args, **kwargs)
             else:
                 raise AttributeError(
@@ -199,8 +221,13 @@ class RayWorkerWrapper:
         """Complete after earlier calls on this serial actor have returned."""
 
     def shutdown(self):
+        votes = getattr(self, 'vote_setup', None)
+        if votes is not None:
+            votes.drain()
         if hasattr(self, 'worker'):
             self.worker.shutdown()
+        if votes is not None:
+            votes.shutdown()
 
     def __repr__(self) -> str:
         """Customizes the actor's prefix in the Ray logs.

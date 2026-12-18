@@ -37,6 +37,7 @@ except ImportError:
 
 from tensorrt_llm._utils import nvtx_range_debug
 from tensorrt_llm.executor.ray.utils import unwrap_ray_errors
+from tensorrt_llm.executor.ray.vote_monitor import VOTE_TIMEOUT_S, VoteLeases
 from tensorrt_llm.logger import logger
 
 from ...executor._load_balance_env import uses_collective_shutdown
@@ -56,7 +57,48 @@ __all__ = [
 _MEMORY_OPERATION_TIMEOUT_S = 300.0
 
 
+class _VoteGate:
+    """One-shot rendezvous. The driver also watches the setup RPCs for actor loss."""
+
+    def __init__(self, size):
+        self.size = size
+        self.modes = {}
+        self.preparing = asyncio.Event()
+        self.complete = asyncio.Event()
+        self.ready = asyncio.Event()
+
+    async def begin(self):
+        self.preparing.set()
+
+    async def wait_for_begin(self):
+        await self.preparing.wait()
+
+    async def report(self, rank, active):
+        self.modes[rank] = active
+        if len(self.modes) == self.size:
+            self.complete.set()
+        await self.ready.wait()
+
+    async def verdict(self):
+        await self.complete.wait()
+        if len(set(self.modes.values())) != 1:
+            raise RuntimeError("Inconsistent vote transport across ranks")
+        return self.modes[0]
+
+    async def acknowledge(self):
+        self.ready.set()
+
+
+_RemoteVoteGate = ray.remote(num_cpus=0)(_VoteGate)
+
+
 class RayExecutor(RpcExecutorMixin, GenerationExecutor):
+
+    _vote_monitor_stop: Optional[threading.Event] = None
+    _vote_leases = None
+    _group_failed = False
+    _setup_state = "ready"
+    _gate = None
 
     def __init__(self,
                  worker_kwargs: Dict,
@@ -71,6 +113,15 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                          is_llm_executor)
 
         self._memory_control_lock = threading.Lock()
+        # Response delivery must not wait for an unrelated RPC send. When
+        # both locks are needed, take the admission lock before publication.
+        self._publish_lock = threading.Lock()
+        self._shutdown_lock = threading.RLock()
+        self._shutdown_event = threading.Event()
+        self._setup_state = "new"
+        self._owns_pg = False
+        self.workers = []
+        self._mainloop_started = False
         self._memory_control_failed = False
         self._memory_operation_active: str | None = None
         self._memory_parked_tags: set[str] = set()
@@ -89,6 +140,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         }
 
         try:
+            borrowed_runtime = ray.is_initialized()
             if os.environ.get("TLLM_RAY_FORCE_LOCAL_CLUSTER", "0") != "1":
                 try:
                     ray.init(address="auto", **ray_init_args)
@@ -101,7 +153,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                     self.has_start_local_cluser = True
             else:
                 ray.init(address="local", **ray_init_args)
-                self.has_start_local_cluser = True
+                self.has_start_local_cluser = not borrowed_runtime
 
             self.world_size = model_world_size
             self.tp_size = tp_size
@@ -131,13 +183,12 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 # inside a coroutine still has to create its workers here.
                 self.init_workers_sync()
                 self.setup_engine_remote()
-                self.setup_mainloop(tasks=[self._fetch_responses_loop_async],
-                                    thread_name="ray_executor_main_loop")
 
         except Exception as e:
-            self.shutdown()
+            if self._setup_state != "failed":
+                self._abort_setup(e)
             logger.error(f"Failed to initialize RayExecutor: {e}")
-            raise e
+            raise
 
     def create_workers(self, worker_cls, worker_kwargs):
         llm_args = worker_kwargs.get("llm_args")
@@ -194,33 +245,230 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 )).remote(worker_cls, worker_kwargs, self.world_size, rank)
             self.workers.append(worker)
 
-    def init_workers_sync(self):
-        self.create_workers(RayGPUWorker, self.worker_kwargs)
+    def _transition(self, expected, next_state):
+        with self._memory_control_lock:
+            if self._setup_state != expected:
+                raise RuntimeError(
+                    f"Cannot start {next_state} from {self._setup_state}")
+            self._setup_state = next_state
+
+    def _wait_setup(self, refs, verdict=None):
+        # Process the first completed RPC, even when rank zero is blocked
+        # inside a collective. Keep a deadline outside all worker processes.
+        pending = list(refs)
+        if verdict is not None:
+            begin = self._gate.wait_for_begin.remote()
+            pending.extend((begin, verdict))
+        else:
+            begin = None
+        deadline = float("inf")
+        results = {}
+        while pending:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Ray vote transport setup timed out")
+            if self._setup_state == "failed":
+                raise RuntimeError("Ray worker setup was cancelled")
+            done, pending = ray.wait(pending,
+                                     num_returns=1,
+                                     timeout=min(remaining, 1.0))
+            if not done:
+                continue
+            ref = done[0]
+            value = ray.get(ref)
+            if ref == begin:
+                # The worker itself may wedge during native mapping or host
+                # enqueue. Bound that phase separately from loading weights.
+                if verdict in pending:
+                    deadline = time.monotonic() + VOTE_TIMEOUT_S
+            elif ref == verdict:
+                deadline = float("inf")
+                if value:
+                    self._start_vote_failure_monitor(self._vote_port)
+                pending.append(self._gate.acknowledge.remote())
+            else:
+                results[ref] = value
+        return [results[ref] for ref in refs]
+
+    def _init_workers(self):
+        with self._shutdown_lock:
+            if self._setup_state != "starting":
+                raise RuntimeError("Ray worker setup was cancelled")
+            self.create_workers(RayGPUWorker, self.worker_kwargs)
+        self._wait_setup(self._get_worker_ready_futures())
+        self._vote_port = self._wait_setup(
+            self.call_all_ray_workers("setup_tcp_store",
+                                      leader_only=True,
+                                      async_call=True))[0]
+        requested = self._wait_setup(
+            self.call_all_ray_workers("setup_distributed_env_and_worker",
+                                      leader_only=False,
+                                      async_call=True,
+                                      port=self._vote_port))
+        with self._shutdown_lock:
+            self._transition("starting", "workers")
+            if any(requested):
+                self._gate = _RemoteVoteGate.remote(len(self.workers))
+
+    def _setup_engine(self):
+        gate = self._gate
+        verdict = gate.verdict.remote() if gate is not None else None
+        refs = self.call_all_ray_workers("setup_engine", False, True, gate)
+        results = self._wait_setup(refs, verdict)
+        with self._shutdown_lock:
+            if self._setup_state != "engine" or self._fatal_error is not None:
+                raise RuntimeError("Ray worker setup failed or was cancelled")
+            if gate is not None:
+                ray.kill(gate, no_restart=True)
+                self._gate = None
+            self.setup_mainloop(tasks=[self._fetch_responses_loop_async],
+                                thread_name="ray_executor_main_loop")
+            self._mainloop_started = True
+            self._transition("engine", "ready")
+        return results
+
+    def _run_setup(self, operation):
         try:
-            ray.get(self._get_worker_ready_futures())
-        except ray.exceptions.ActorDiedError as e:
-            raise RuntimeError("RayGPUWorker died during initialization") from e
-        port = self.call_all_ray_workers("setup_tcp_store",
-                                         leader_only=True,
-                                         async_call=False)[0]
-        self.call_all_ray_workers("setup_distributed_env_and_worker",
-                                  leader_only=False,
-                                  async_call=False,
-                                  port=port)
+            with unwrap_ray_errors():
+                return operation()
+        except BaseException as error:
+            self._abort_setup(error)
+            raise
+
+    async def _run_setup_async(self, operation):
+        try:
+            with unwrap_ray_errors():
+                return await asyncio.to_thread(operation)
+        except BaseException as error:
+            await asyncio.shield(asyncio.to_thread(self._abort_setup, error))
+            raise
+
+    def init_workers_sync(self):
+        self._transition("new", "starting")
+        self._run_setup(self._init_workers)
 
     async def init_workers_async(self):
-        self.create_workers(RayGPUWorker, self.worker_kwargs)
-        try:
-            await asyncio.gather(*self._get_worker_ready_futures())
-        except ray.exceptions.ActorDiedError as e:
-            raise RuntimeError("RayGPUWorker died during initialization") from e
-        port = (await asyncio.gather(*self.call_all_ray_workers(
-            "setup_tcp_store", leader_only=True, async_call=True)))[0]
-        await asyncio.gather(
-            *self.call_all_ray_workers("setup_distributed_env_and_worker",
-                                       leader_only=False,
-                                       async_call=True,
-                                       port=port))
+        self._transition("new", "starting")
+        await self._run_setup_async(self._init_workers)
+
+    def setup_engine_remote(self):
+        self._transition("workers", "engine")
+        return self._run_setup(self._setup_engine)
+
+    async def setup_engine_remote_async(self):
+        self._transition("workers", "engine")
+        return await self._run_setup_async(self._setup_engine)
+
+    def _abort_setup(self, error):
+        # This executor is single-use. Leave unconfirmed handles attached so
+        # explicit shutdown can retry without ever reallocating the group.
+        with self._shutdown_lock:
+            with self._memory_control_lock:
+                self._setup_state = "failed"
+                self._set_fatal_error(error)
+            try:
+                self._release_failed_setup()
+            except Exception as cleanup_error:
+                logger.error(f"Failed to release Ray setup: {cleanup_error}")
+
+    def _stop_mainloop(self, timeout):
+        if hasattr(self, 'main_loop') and self.main_loop and hasattr(
+                self, 'main_loop_task_obj') and self.main_loop_task_obj:
+            logger_debug("Cancelling main loop task.", color="yellow")
+            try:
+                self.main_loop.call_soon_threadsafe(
+                    self.main_loop_task_obj.cancel)
+            except Exception as e:
+                logger_debug(f"Error cancelling main loop task: {e}",
+                             color="yellow")
+
+            if hasattr(self, 'main_loop_thread'):
+                self.main_loop_thread.join(timeout=timeout)
+
+    def _release_failed_setup(self):
+        deadline = time.monotonic() + 30
+        if self._vote_monitor_stop is not None:
+            self._vote_monitor_stop.set()
+        self._stop_mainloop(timeout=max(0, deadline - time.monotonic()))
+        if getattr(self, "rpc_client", None) is not None:
+            try:
+                self.rpc_client.close()
+                self.rpc_client = None
+            except Exception as error:
+                logger.warning(f"Failed to close setup RPC client: {error}")
+        actors = list(self.workers or [])
+        if self._gate is not None:
+            actors.append(self._gate)
+        for actor in actors:
+            try:
+                ray.kill(actor, no_restart=True)
+            except Exception as error:
+                logger.warning(f"Failed to stop Ray actor: {error}")
+        for actor in actors:
+            try:
+                while time.monotonic() < deadline:
+                    ray.get(actor.__ray_ready__.remote(),
+                            timeout=max(0.0, deadline - time.monotonic()))
+                    time.sleep(0.05)
+            except ray.exceptions.RayActorError:
+                if actor is self._gate:
+                    self._gate = None
+                else:
+                    self.workers.remove(actor)
+            except ray.exceptions.GetTimeoutError:
+                break
+        if self._owns_pg and self.placement_group is not None:
+            from ray.util import placement_group_table
+            ray.util.remove_placement_group(self.placement_group)
+            while time.monotonic() < deadline:
+                info = placement_group_table(self.placement_group)
+                if not info or info.get("state") == "REMOVED":
+                    self.placement_group = None
+                    break
+                time.sleep(0.05)
+        if getattr(
+                self, "rpc_client",
+                None) is not None or self.workers or self._gate is not None or (
+                    self._owns_pg and self.placement_group is not None):
+            raise RuntimeError(
+                "Ray setup cleanup remains pending. Retry shutdown().")
+        if self.has_start_local_cluser and ray.is_initialized():
+            ray.shutdown()
+        self._shutdown_event.set()
+
+    def _start_vote_failure_monitor(self, port: int) -> None:
+        from datetime import timedelta
+
+        from torch.distributed import TCPStore
+
+        store = TCPStore(self.master_address,
+                         port,
+                         None,
+                         False,
+                         timeout=timedelta(seconds=10))
+
+        with self._memory_control_lock:
+            if self._setup_state not in ("engine", "ready"):
+                raise RuntimeError("Ray setup was cancelled")
+            leases = self._vote_leases = VoteLeases(store, len(self.workers))
+            stop = self._vote_monitor_stop = threading.Event()
+
+        def monitor():
+            while not stop.wait(1):
+                try:
+                    reason = leases.failure()
+                    if reason is None:
+                        continue
+                except RuntimeError as error:
+                    reason = f"lost the vote control store: {error}"
+                if not stop.is_set():
+                    self._fail_worker_group(
+                        RuntimeError(f"SM-free vote failure: {reason}"))
+                return
+
+        threading.Thread(target=monitor,
+                         name="ray_sm_free_vote_monitor",
+                         daemon=True).start()
 
     @unwrap_ray_errors()
     def call_all_ray_workers(self, func: str, leader_only: bool,
@@ -333,6 +581,10 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             if self._memory_control_failed:
                 raise RuntimeError(
                     "Ray sleep/wakeup failed; restart the entire worker group.")
+            if self._fatal_error is not None:
+                raise EngineDeadError(self._fatal_error)
+            if require_running and self._setup_state != "ready":
+                raise RuntimeError("Ray workers are not ready")
             if require_running and self._memory_parked_tags:
                 raise RuntimeError(
                     "Cannot enqueue requests while runtime memory is parked.")
@@ -357,6 +609,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             if not self.workers:
                 raise RuntimeError(
                     "Workers must be initialized before sleep/wakeup.")
+            if self._setup_state != "ready":
+                raise RuntimeError("Ray workers are not ready")
             self._memory_operation_active = "parking" if method == "sleep" else "waking"
         try:
             yield
@@ -370,14 +624,26 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         Actor termination is asynchronous. Keep the latch set even when a kill
         request fails; only a new executor can admit requests again.
         """
+        self._fail_worker_group(RuntimeError(
+            "Ray sleep/wakeup failed; restart the entire worker group."),
+                                memory_failure=True)
+
+    def _fail_worker_group(self,
+                           error: BaseException,
+                           *,
+                           memory_failure: bool = False) -> None:
         with self._memory_control_lock:
-            if self._memory_control_failed:
+            stop = self._vote_monitor_stop
+            if memory_failure:
+                self._memory_control_failed = True
+            if self._group_failed:
                 return
-            self._memory_control_failed = True
-            error = RuntimeError(
-                "Ray sleep/wakeup failed; restart the entire worker group.")
-            self._set_fatal_error(error)
-            pending = list(self._results.values())
+            self._group_failed = True
+            if stop is not None:
+                stop.set()
+            with self._publish_lock:
+                self._set_fatal_error(error)
+                pending = list(self._results.values())
             workers = list(self.workers or [])
         try:
             for result in pending:
@@ -395,8 +661,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                     ray.kill(worker, no_restart=True)
                 except (ray.exceptions.RayError, RuntimeError) as kill_error:
                     logger.error(
-                        f"Could not stop a failed sleep/wakeup worker: {kill_error}"
-                    )
+                        f"Could not stop a failed worker: {kill_error}")
 
     def _wait_for_pending_calls(self) -> None:
         """Wait for earlier actor calls without charging the validation deadline."""
@@ -715,7 +980,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 try:
                     self.rpc_client.submit(request).remote(need_response=False)
                 except Exception:
-                    self._results.pop(request.id, None)
+                    with self._publish_lock:
+                        self._results.pop(request.id, None)
                     raise
 
         return result
@@ -723,28 +989,29 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
     def start(self):
         pass
 
-    def setup_engine_remote(self):
-        return self.collective_rpc("setup_engine", non_block=False)
+    def handle_responses(self, responses):
+        # Enqueue and retirement are one publication with respect to both
+        # the fatal snapshot and the iterator's final readiness scan.
+        with self._publish_lock:
+            return super().handle_responses(responses)
 
-    async def setup_engine_remote_async(self):
-        """Async version of setup_engine_remote for use after async worker initialization."""
-        if not self.workers or len(self.workers) == 0:
-            raise RuntimeError(
-                "Workers must be initialized before calling setup_engine_remote_async"
-            )
-
-        # Setup engine on all workers
-        result = await self.collective_rpc_async("setup_engine")
-        logger.info("setup_engine_remote_async finished")
-
-        # Now that engine is set up, start the mainloop for fetching responses
-        if hasattr(self, '_mainloop_started') and not self._mainloop_started:
-            logger.info("Starting mainloop after engine setup")
-            self.setup_mainloop(tasks=[self._fetch_responses_loop_async],
-                                thread_name="ray_executor_main_loop")
-            self._mainloop_started = True
-
-        return result
+    def wait_first_completed(self, futures):
+        remaining = dict.fromkeys(futures)
+        while remaining:
+            with self._publish_lock:
+                fatal = self._fatal_error
+                ready = [
+                    f for f in remaining
+                    if f._done or f.request_id not in self._results
+                ]
+            if ready:
+                for result in ready:
+                    del remaining[result]
+                    yield result
+            elif fatal is not None:
+                raise EngineDeadError(fatal)
+            else:
+                time.sleep(0.001)
 
     def report_device_ids(self) -> list[str]:
         gpu_ids = self.call_all_ray_workers("report_device_id",
@@ -764,6 +1031,15 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             result.abort()
 
     def shutdown(self):
+        with self._shutdown_lock:
+            if self._setup_state not in ("ready", "closed"):
+                if not self._shutdown_event.is_set():
+                    self._setup_state = "failed"
+                    self._release_failed_setup()
+                return
+            self._shutdown_ready()
+
+    def _shutdown_ready(self):
         if hasattr(self, '_shutdown_event') and self._shutdown_event.is_set():
             return
         if hasattr(self, '_shutdown_event'):
@@ -771,18 +1047,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
 
         logger_debug(f"Shutting down RayExecutor", color="yellow")
 
-        if hasattr(self, 'main_loop') and self.main_loop and hasattr(
-                self, 'main_loop_task_obj') and self.main_loop_task_obj:
-            logger_debug("Cancelling main loop task.", color="yellow")
-            try:
-                self.main_loop.call_soon_threadsafe(
-                    self.main_loop_task_obj.cancel)
-            except Exception as e:
-                logger_debug(f"Error cancelling main loop task: {e}",
-                             color="yellow")
-
-            if hasattr(self, 'main_loop_thread'):
-                self.main_loop_thread.join()
+        self._stop_mainloop(timeout=30)
 
         # Then, shutdown the workers
         if hasattr(self, 'workers') and self.workers is not None:
@@ -795,7 +1060,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                         worker.shutdown.remote() for worker in self.workers
                     ]
                     # Add timeout to prevent indefinite hanging
-                    ray.get(shutdown_refs, timeout=30.0)
+                    self._wait_for_shutdown(shutdown_refs)
                 except ray.exceptions.GetTimeoutError:
                     logger.warning(
                         "Timeout waiting for workers to shutdown after 30 seconds"
@@ -803,6 +1068,9 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 except Exception as e:
                     logger.warning(f"Error shutting down: {e}")
 
+            stop = self._vote_monitor_stop
+            if stop is not None:
+                stop.set()
             # The engines are already stopped by the shutdown RPC above, so
             # kill the actor processes explicitly instead of relying on
             # handle garbage collection. ray.kill() only *initiates* an
@@ -821,8 +1089,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 logger_debug(f"Suppressed error during RPC client close: {e}")
 
         self.workers = None
-        if hasattr(self,
-                   "placement_group") and self.placement_group is not None:
+        if self._owns_pg and self.placement_group is not None:
             # Only remove placement group if Ray is still initialized
             # to avoid triggering auto_init_ray() during program exit
             if ray.is_initialized():
@@ -838,6 +1105,22 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
         if self.has_start_local_cluser and ray.is_initialized():
             logger.debug("Shutting down Ray cluster")
             ray.shutdown()
+
+        self._setup_state = "closed"
+
+    def _wait_for_shutdown(self, refs):
+        deadline = time.monotonic() + 30
+        pending = list(refs)
+        while pending:
+            done, pending = ray.wait(pending,
+                                     timeout=max(0,
+                                                 deadline - time.monotonic()))
+            if not done:
+                raise ray.exceptions.GetTimeoutError()
+            for ref in done:
+                ray.get(ref)
+                if self._vote_leases is not None:
+                    self._vote_leases.retire(refs.index(ref))
 
     def _shutdown_workers_collectively(self):
         """Shut down workers that must release EP resources collectively.
@@ -865,6 +1148,8 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
             try:
                 ray.get(shutdown_ref,
                         timeout=max(0.0, deadline - time.monotonic()))
+                if self._vote_leases is not None:
+                    self._vote_leases.retire(rank)
             except ray.exceptions.GetTimeoutError as error:
                 timed_out = True
                 shutdown_errors.append((rank, error))
@@ -1019,6 +1304,7 @@ class RayExecutor(RpcExecutorMixin, GenerationExecutor):
                 f"[Strategy={strategy}] Bundles: {bundles} for tp_size: {tp_size} and world_size: {self.world_size}"
             )
             pg = placement_group(bundles, strategy=strategy)
+            self._owns_pg = True
 
             return pg, bundle_indices
 

@@ -298,6 +298,7 @@ def _make_executor() -> RayExecutor:
     executor._fatal_error = None
     executor._results = {}
     executor._memory_control_lock = threading.Lock()
+    executor._publish_lock = threading.Lock()
     executor._memory_control_failed = False
     executor._memory_operation_active = None
     executor._memory_parked_tags = set()
@@ -417,6 +418,33 @@ def test_submit_publishes_result_before_rpc_dispatch() -> None:
     executor.rpc_client.submit.return_value.remote.side_effect = dispatch
     result = executor.submit(request)
     assert executor._results[17] is result
+
+
+def test_response_delivery_does_not_wait_for_an_unrelated_submit() -> None:
+    executor = _make_executor()
+    executor.rpc_client = MagicMock()
+    executor._get_logprob_params = MagicMock()
+    previous = SimpleNamespace(queue=Queue())
+    executor._results[16] = previous
+    request = GenerationRequest([1], SamplingParams(max_tokens=1))
+    request.set_id(17)
+    response = SimpleNamespace(client_id=16, result=SimpleNamespace(is_final=True))
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as pool,
+        patch(
+            "tensorrt_llm.llmapi.engine_client.rpc_proxy_mixin.is_llm_response", return_value=True
+        ),
+    ):
+
+        def dispatch(*, need_response: bool) -> None:
+            pool.submit(executor.handle_responses, [response]).result(timeout=5)
+            assert previous.queue.get_nowait() is response
+            assert 16 not in executor._results
+
+        executor.rpc_client.submit.return_value.remote.side_effect = dispatch
+        result = executor.submit(request)
+        assert executor._results == {17: result}
 
 
 def test_active_worker_wakeup_does_not_drain() -> None:
