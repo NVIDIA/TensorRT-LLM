@@ -135,33 +135,25 @@ def make_aligned_tensor(pointer, dtype, space, size: int) -> cute.Tensor:
     return cute.make_tensor(aligned, cute.make_layout(size))
 
 
-def tcgen05_mma_f8f6f4_swB32(
-    d_tmem: Int32, a_tmem: Int32, b_desc_lo: Int32, idesc: int, accumulate: Int32
+def tcgen05_mma_f8f6f4(
+    d_tmem: Int32, a_tmem: Int32, b_desc: Int64, idesc: int, accumulate: Int32
 ) -> None:
     """D = A @ B, or D += A @ B when `accumulate` is not zero.
 
-    D and A are tensor-memory addresses. B is in shared memory in the 32-byte swizzle layout
-    with a stride byte offset of 256 bytes; `b_desc_lo` is the low word of its descriptor.
-    `idesc` gives the operand formats and the matrix sizes. The calling thread issues the
-    multiply.
+    D and A are tensor-memory addresses. B is in shared memory; `b_desc` is its descriptor
+    (`tcgen05.make_umma_smem_desc`) as an integer. `idesc` gives the operand formats and the
+    matrix sizes. The calling thread issues the multiply.
     """
-    # High word of the descriptor of B: stride byte offset / 16, descriptor version 1,
-    # 32-byte swizzle.
-    b_desc_hi = (256 >> 4) | (1 << 14) | (6 << 29)
     cute.arch.inline_ptx(
         "{\n"
         "  .reg .pred acc;\n"
-        "  .reg .b32 hi, id;\n"
-        "  .reg .b64 desc;\n"
-        # The 64-bit descriptor of B from its two words.
-        f"  mov.b32 hi, {b_desc_hi};\n"
-        "  mov.b64 desc, {{$r2}, hi};\n"
+        "  .reg .b32 id;\n"
         f"  mov.b32 id, {idesc};\n"
         # The multiply adds to D when `acc` is set and overwrites D when it is not.
         "  setp.ne.b32 acc, {$r3}, 0;\n"
         # One CTA, 8/6/4-bit float operands; A is not kept for a following multiply.
         "  tcgen05.mma.cta_group::1.kind::f8f6f4.collector::a::discard"
-        " [{$r0}], [{$r1}], desc, id, acc;\n"
+        " [{$r0}], [{$r1}], {$r2}, id, acc;\n"
         "}",
-        read_only_args=[d_tmem, a_tmem, b_desc_lo, accumulate],
+        read_only_args=[d_tmem, a_tmem, b_desc, accumulate],
     )
