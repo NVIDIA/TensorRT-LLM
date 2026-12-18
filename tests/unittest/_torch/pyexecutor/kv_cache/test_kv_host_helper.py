@@ -470,12 +470,17 @@ def _prefetch_manager(limit):
     return manager, helper
 
 
-def test_prefetch_charges_partial_pages_after_connector_alignment() -> None:
-    manager, _ = _prefetch_manager(limit=2)
+@pytest.mark.parametrize("partial_reuse", [False, True])
+def test_prefetch_charges_partial_pages_after_connector_alignment(partial_reuse) -> None:
+    manager, _ = _prefetch_manager(limit=1)
     manager.tokens_per_block = manager._ledger_tokens_per_block = 64
-    manager.kv_cache_manager_py_config = SimpleNamespace(enable_partial_reuse=True)
+    # A 66-token continuation can match an entire 65-token single-beam commit.
+    manager.kv_cache_manager_py_config = SimpleNamespace(
+        enable_partial_reuse=partial_reuse, enable_partial_commit=not partial_reuse
+    )
     req = _context_request(5, num_tokens=65)
     assert manager.context_prefetch_blocks_for(req) == 2
+    assert manager.offer_context_prefetch([req]) == 0
     manager.kv_connector_manager = SimpleNamespace(requires_block_aligned_reuse=True)
     assert manager.context_prefetch_blocks_for(req) == 1
     manager.context_reuse_claim_limit = lambda req: 0

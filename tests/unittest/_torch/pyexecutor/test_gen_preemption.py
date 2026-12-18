@@ -188,6 +188,36 @@ def test_admission_pause_and_resume(settings):
     assert p.stats["forced"] == 1
 
 
+@pytest.mark.parametrize("receiving", [False, True])
+def test_resume_uses_forward_capacity_with_a_handoff_seat(receiving):
+    executor = SimpleNamespace(
+        scheduler=SimpleNamespace(set_gen_paused_ids=Mock(), max_num_requests=1),
+        max_num_active_requests=2,
+        _gen_admission=AUTO,
+        dist=SimpleNamespace(rank=0),
+        resource_manager=SimpleNamespace(resource_managers={}),
+        kv_cache_manager=None,
+        draft_kv_cache_manager=None,
+    )
+    p = create_gen_preemption(executor, ON)
+    paused, decoding = request(0), request(1)
+    transfer = request(2, state=LlmRequestState.DISAGG_GENERATION_TRANS_IN_PROGRESS)
+    p.observe([paused, decoding, transfer], 100.0)
+    p._pause(paused)
+    # Cancelling the decode leaves room to resume alongside the transfer.
+    if receiving:
+        assert p.step([paused, transfer], 100.1, 2, 2, queue()) == 2
+        assert p.resumed_ids == {0} and not p.forced_resumed_ids
+        return
+
+    # Cancelling the transfer frees only the handoff seat.
+    assert p.step([paused, decoding], 100.1, 2, 2, queue()) == 1
+    assert p.paused_ids == {0}
+    # At the deadline the resume must count as forced so the executor tracks displacement.
+    assert p.step([paused, decoding], 100.0 + p.max_pause_s, 2, 2, queue()) == 2
+    assert p.forced_resumed_ids == {0}
+
+
 @pytest.mark.parametrize(
     "ages,guard,slack,expected",
     [
@@ -352,7 +382,7 @@ def test_startup(failure):
     target = object.__new__(KVCacheManagerV2)
     target.max_admissible_sequences = 352
     ex = SimpleNamespace(
-        scheduler=Mock(spec=["set_gen_paused_ids"]),
+        scheduler=Mock(spec=["set_gen_paused_ids"], max_num_requests=128),
         _gen_admission=AUTO,
         enable_attention_dp=False,
         dist=SimpleNamespace(has_pp=False, rank=0),

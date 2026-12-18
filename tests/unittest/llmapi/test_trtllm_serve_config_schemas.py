@@ -3541,6 +3541,7 @@ def test_host_helper_rules_match_runtime(
         (64, None, None, False, None, False),
         (64, 0, 4096, True, True, False),
         (64, 4, None, True, True, False),
+        (64, 4, -1, True, True, False),
         (64, 4, 4096, False, True, False),
         (64, 4, 4096, True, False, False),
         (64, 4, 4096, True, True, True),

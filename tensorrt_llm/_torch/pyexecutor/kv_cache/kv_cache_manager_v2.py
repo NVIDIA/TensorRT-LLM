@@ -12339,6 +12339,9 @@ class KVCacheManagerV2(BaseResourceManager):
         py_cfg = getattr(self, "kv_cache_manager_py_config", None)
         partial_ok = bool(
             getattr(py_cfg, "enable_partial_reuse", False)
+            # An exact match can include a short committed block even when
+            # matching inside a longer block is disabled.
+            or getattr(py_cfg, "enable_partial_commit", False)
             or getattr(py_cfg, "commit_min_snapshot", False)
             or (
                 py_cfg is None

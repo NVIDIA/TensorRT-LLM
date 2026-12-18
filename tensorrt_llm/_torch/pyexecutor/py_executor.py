@@ -11401,6 +11401,9 @@ class PyExecutor:
         if idle:
             # The fetch below may block until a request arrives.
             self._flush_staged_responses()
+            # Loop-head transfer failures can queue closes after the last tail drain.
+            if getattr(self, "_defer_generation_only_release", False):
+                self.kv_cache_manager.flush_deferred_closes()
             # In Ray path (TLLM_DISABLE_MPI=1), use a periodic heartbeat timeout so rank 0
             # reaches the broadcast path regularly to prevent trtllm-serve timeout when idle.
             timeout = datetime.timedelta(

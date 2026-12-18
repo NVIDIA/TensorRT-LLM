@@ -79,7 +79,8 @@ class ScheduleAction(enum.Enum):
     SKIP = "skip"  # skip this request, continue the loop
     STOP = "stop"  # stop the scheduling loop
     INSUFFICIENT_TOKENS = "insufficient_tokens"  # receive-only admissions can still run
-    DEFER = "defer"  # retry this request after the rest of this iteration's context order
+    KV_BLOCKED = "kv_blocked"  # try existing requests, but do not admit new transfers
+    DEFER = "defer"  # retry in arrival order among the demoted prefills
 
 
 class _RecomputePauseState:
@@ -637,8 +638,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         # above the threshold is checked once against the radix tree
         # (read-only probe, one walk per request), a request whose cache this
         # pool already holds is judged by its exact remainder, and a request
-        # ordered as short whose first prepare shows a long remainder goes
-        # behind the rest of the iteration.
+        # ordered as short whose first prepare shows a long remainder joins
+        # the demoted requests in arrival order.
         self._ctx_demote_exact = self._ctx_demote_uncached_tokens > 0 and exact_context_demotion
         # First-chunk requests ordered as short on the estimate alone this iteration.
         self._ctx_unverified_short: set[int] = set()
@@ -649,9 +650,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
             context_demotion_probe
         )
-        # Request ids whose uncached-prefill estimate came from our demotion probe
-        # rather than from a conversation router.
-        self._ctx_demote_probed_ids: set[int] = set()
         if self._ctx_demote_uncached_tokens:
             logger.info(
                 f"KVCacheV2Scheduler: demoting context requests with more than "
@@ -1511,6 +1509,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                         req_it += 1
                         continue
                     break
+                if action is ScheduleAction.KV_BLOCKED:
+                    pause_gen_init = True
+                    req_it += 1
+                    continue
                 if action is ScheduleAction.SKIP:
                     req_it += 1
                     continue
@@ -1706,8 +1708,8 @@ class KVCacheV2Scheduler(RequestScheduler):
                 budget.release(held, len(starved_ctx))
                 if ctx_stopped:
                     break
-            # A DEFER re-appends its request to the tail of this pass, so the
-            # pass iterates over its own copy.
+            # A DEFER reinserts its request later in this pass, so the pass
+            # iterates over its own copy.
             ctx_requests = list(ctx_requests)
             for idx, req in enumerate(ctx_requests):
                 token_cap = None
@@ -1818,15 +1820,22 @@ class KVCacheV2Scheduler(RequestScheduler):
                     if action is ScheduleAction.SKIP:
                         continue
                     if action is ScheduleAction.DEFER:
-                        # Ordered as short, prepared, found long: it goes behind
-                        # the rest of this pass and counts as demoted for aging.
-                        # Starved requests carry a token cap and are never deferred.
+                        # Rejoin the demoted group in arrival order. Starting a younger
+                        # long prefill first would reverse their order next pass and
+                        # could strand both with their pages held in a tiered cache.
                         demoted_ids.add(req.py_request_id)
                         if eligible_left is not None and req.py_request_id in uncounted_ids:
                             # Its revisit is counted again.
                             uncounted_ids.discard(req.py_request_id)
                             eligible_left += 1
-                        ctx_requests.append(req)
+                        arrival = pending_ctx_index[req.py_request_id]
+                        insert_at = len(ctx_requests)
+                        for pos in range(idx + 1, len(ctx_requests)):
+                            other_id = ctx_requests[pos].py_request_id
+                            if other_id in demoted_ids and pending_ctx_index[other_id] > arrival:
+                                insert_at = pos
+                                break
+                        ctx_requests.insert(insert_at, req)
                         continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
@@ -1906,8 +1915,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             }
             live_ids = {req.py_request_id for req in active_requests}
             self._ctx_demote_released.intersection_update(live_ids)
-            if self._ctx_demote_probed_ids:
-                self._ctx_demote_probed_ids.intersection_update(live_ids)
             if self._ctx_prompt_records is not None:
                 self._ctx_prompt_records.prune_proofs(live_ids)
 
@@ -1942,7 +1949,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         req.py_uncached_prefill_probed = True
         estimate = self._demote_probe(req)
         req.py_uncached_prefill_tokens = estimate
-        self._ctx_demote_probed_ids.add(req.py_request_id)
+        req.py_uncached_prefill_from_probe = True
         return estimate
 
     def _is_long_context(self, req: LlmRequest) -> bool:
@@ -1954,16 +1961,10 @@ class KVCacheV2Scheduler(RequestScheduler):
             return False
         estimate = req.py_uncached_prefill_tokens
         threshold = self._ctx_demote_uncached_tokens
-        rid = req.py_request_id
-        if self._ctx_demote_probe:
-            if rid in self._ctx_demote_probed_ids and self._started_context(req):
+        if self._ctx_demote_probe and (estimate is None or req.py_uncached_prefill_from_probe):
+            if self._started_context(req):
                 return req.context_remaining_length > threshold
-            if estimate is None:
-                if self._started_context(req):
-                    return req.context_remaining_length > threshold
-                if not req.py_uncached_prefill_probed:
-                    estimate = self._probe_uncached_prefill(req)
-            elif rid in self._ctx_demote_probed_ids and not req.py_uncached_prefill_probed:
+            if not req.py_uncached_prefill_probed:
                 estimate = self._probe_uncached_prefill(req)
         if estimate is None:
             return False
@@ -2013,7 +2014,10 @@ class KVCacheV2Scheduler(RequestScheduler):
                 and req.py_uncached_prefill_tokens is not None
                 and req.context_current_position == 0
                 and not self._holds_context_cache(req)
-                and (self._ctx_demote_exact or rid in self._ctx_demote_probed_ids)
+                and (
+                    self._ctx_demote_exact
+                    or (self._ctx_demote_probe and req.py_uncached_prefill_from_probe)
+                )
             ):
                 self._ctx_unverified_short.add(req.py_request_id)
             keep.append(req)
@@ -3888,6 +3892,7 @@ class KVCacheV2Scheduler(RequestScheduler):
         if failed_allocation_tokens is not None:
             # Prefix admission already checked the budget and attempted allocation.
             # Preserve the manager and any lost-KV error for the recovery steps below.
+            beam_width = 1  # Native prefix admission is single-beam only.
             req_tokens = failed_allocation_tokens
         else:
             beam_width = (
@@ -3898,14 +3903,12 @@ class KVCacheV2Scheduler(RequestScheduler):
             if not budget.can_fit_tokens(req_tokens):
                 return ScheduleAction.INSUFFICIENT_TOKENS, 0, scheduled_beam_width, req_it_end
 
-            if scheduled_beam_width == 0:
-                scheduled_beam_width = beam_width
-            elif scheduled_beam_width != beam_width:
+            if scheduled_beam_width and scheduled_beam_width != beam_width:
                 return ScheduleAction.SKIP, 0, scheduled_beam_width, req_it_end
 
             self._lost_kv_error = None
             if self._try_allocate_generation(req):
-                return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+                return ScheduleAction.SCHEDULED, req_tokens, beam_width, req_it_end
 
         if self._lost_kv_error is not None:
             lost = self._on_lost_kv_cache(req, inflight_request_ids, recompute_paused)
@@ -3949,6 +3952,16 @@ class KVCacheV2Scheduler(RequestScheduler):
                 f"per-rank), or reduce concurrency."
             )
 
+        if (
+            not success
+            and not self.enable_recompute_pause
+            and not self._short_manager.has_cache_tier_below_gpu
+        ):
+            # Suspension cannot free held pages in a GPU-only pool. Keep scanning so a
+            # request that fits its existing pages can finish and release them.
+            self._clear_request_runtime_state(req)
+            return ScheduleAction.KV_BLOCKED, 0, scheduled_beam_width, req_it_end
+
         if not success:
             # Under helix without a tier below GPU, a suspended request's pages
             # have nowhere to go, so recompute-pause is the only way to make
@@ -3976,7 +3989,7 @@ class KVCacheV2Scheduler(RequestScheduler):
             return lost, 0, scheduled_beam_width, req_it_end
 
         if success:
-            return ScheduleAction.SCHEDULED, req_tokens, scheduled_beam_width, req_it_end
+            return ScheduleAction.SCHEDULED, req_tokens, beam_width, req_it_end
 
         # Self-eviction: suspend this gen request to free its
         # GPU pages so other requests can resume().

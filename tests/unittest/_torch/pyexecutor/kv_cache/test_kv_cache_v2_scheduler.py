@@ -300,6 +300,7 @@ def make_ctx_request(
     req.request_id = request_id
     req.py_request_id = request_id
     req.state_value = CONTEXT_INIT
+    req.py_uncached_prefill_from_probe = False
     req.context_remaining_length = context_remaining_length
     req.prompt_len = prompt_len or context_remaining_length
     req.context_current_position = 0
@@ -4825,6 +4826,45 @@ class TestGenHandoffSeat:
             mgr.try_allocate_generation.assert_not_called()
             assert ids(out.fitting_disagg_gen_init_requests) == [1]
 
+    @pytest.mark.parametrize(
+        "received_first, handoff_seat", [(True, True), (False, True), (False, False)]
+    )
+    def test_gpu_only_blocked_decode_leaves_received_request_runnable(
+        self, received_first, handoff_seat
+    ):
+        # Four GPU pages are occupied. Only the receiver can decode without a new page.
+        decode, received = make_gen_request(0), self._received(1)
+        lengths = {0: 128, 1: 80}
+
+        def allocate(req):
+            rid = req.py_request_id
+            if lengths[rid] % 64 == 0 and sum((n + 63) // 64 for n in lengths.values()) == 4:
+                return False
+            lengths[rid] += 1
+            return True
+
+        mgr = make_kv_cache_manager(
+            tokens_per_block=64, has_cache_tier_below_gpu=False, try_allocate_generation_fn=allocate
+        )
+        sched = make_scheduler(
+            mgr, max_batch_size=2, gen_handoff_seat=handoff_seat, enable_recompute_pause=False
+        )
+        requests = [received, decode] if received_first else [decode, received]
+        out = sched.schedule_request(requests, set())
+        assert ids(out.generation_requests) == [1]
+        mgr.suspend_request.assert_not_called()
+
+        # While the receiver's close is pending, a new transfer must not take its place.
+        out = sched.schedule_request([decode, make_disagg_request(2)], set())
+        assert not out.generation_requests and not out.paused_requests
+        mgr.prepare_disagg_gen_init.assert_not_called()
+        assert sched._stalled_schedules == 1
+
+        # Once the receiver finishes, the same decode can grow into a freed page.
+        del lengths[1]
+        assert ids(sched.schedule_request([decode], set()).generation_requests) == [0]
+        assert sched._stalled_schedules == 0
+
     def test_decoding_requests_go_first(self):
         """A request whose transfer landed first does not take a decoding one's place."""
         sched = make_scheduler(make_kv_cache_manager(), max_batch_size=3, gen_handoff_seat=True)
@@ -7079,8 +7119,8 @@ class TestLongContextDemotionExact:
         mgr.probe_context_reuse.assert_not_called()
 
     def test_first_prepare_defers_a_request_found_long(self):
-        """Deferred to the tail of the iteration's context order; its released
-        first-chunk admission is prepared again there."""
+        """A newly demoted request releases its first-chunk admission and
+        prepares again after the short request."""
         sched, mgr = self._make(prepared_remaining={0: 10_000})
         lost, short = self._req(0, 10_000, 256), self._req(1, 256, 256)
         out = sched.schedule_request([lost, short], set())
@@ -7240,17 +7280,16 @@ class TestLongContextDemotionExact:
         last_older = max(i for i, scheduled in enumerate(order) if 0 in scheduled)
         assert order[:last_older] == [[0]] * last_older, order
 
-    @pytest.mark.parametrize("mode", ["cached_probe", "no_walk", "mid_pass_evict"])
-    def test_prepare_catches_stale_short_estimate_behind_started_prefill(self, mode):
-        """An apparently short cached probe or no-walk record must be rechecked
-        before bypassing the started-prefill guard (and caught post-prepare if
-        evicted mid-pass), so a second cold prefill cannot overtake a started
-        demoted prefill and deadlock a pool sized to run them serially."""
-        reused_live = {1: 7_800 if mode == "mid_pass_evict" else 0}
+    @pytest.mark.parametrize("mode", ["cached_probe", "no_walk", "mid_pass_evict", "stale_older"])
+    def test_stale_short_estimate_preserves_demoted_prefill_order(self, mode):
+        """A cold prefill found long at prepare must keep its arrival order among
+        demoted requests. Starting the younger one first can strand both prefills
+        in a tiered pool sized to run them serially."""
+        reused_live = {1: 7_992 if mode == "mid_pass_evict" else 0}
         mgr = make_kv_cache_manager(tokens_per_block=64, enable_block_reuse=True)
         mgr.committed_prompt_depth.side_effect = lambda prompt_len: prompt_len - 200
         mgr.probe_context_reuse.side_effect = lambda req: reused_live.get(req.py_request_id, 0)
-        capacity, held = 12_000, {}
+        capacity, held = 8_960, {}
 
         def resize(req, num_tokens):
             if sum(held.values()) + num_tokens > capacity:
@@ -7282,8 +7321,8 @@ class TestLongContextDemotionExact:
             enable_recompute_pause=False,
         )
 
-        older = self._req(0, 8_000, 8_000)
-        newer = self._req(1, 8_000, None)
+        older = self._req(0, 8_192, 8_192)
+        newer = self._req(1, 8_192, None)
         newer.is_dummy_request = False
         newer.multimodal_hashes = None
         newer.cache_salt = None
@@ -7291,22 +7330,34 @@ class TestLongContextDemotionExact:
         newer.py_prompt_embeds = None
         newer.prompt_embedding_table = None
         newer.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
-        newer.get_tokens_view.return_value = list(range(8_000))
+        newer.get_tokens_view.return_value = list(range(8_192))
         for req in (older, newer):
             req.is_last_context_chunk = False
 
         if mode == "no_walk":
-            # Prior conversation turn recorded a 7_800-token committed prefix,
+            # Prior conversation turn recorded a 7_992-token committed prefix,
             # which has since aged out of the live reuse tree (reused_live[1] == 0).
-            prior = self._req(99, 8_000, None)
+            prior = self._req(99, 8_192, None)
             prior.is_dummy_request = False
             prior.cache_salt = None
             prior.lora_task_id = None
             prior.py_prompt_embeds = None
             prior.prompt_embedding_table = None
             prior.py_conversation_params = SimpleNamespace(conversation_id="conv-1")
-            sched._ctx_prompt_records.record(prior, list(range(8_000)), 7_800)
+            sched._ctx_prompt_records.record(prior, list(range(8_192)), 7_992)
 
+        if mode == "stale_older":
+            reused_live[0] = 7_992
+            older.py_uncached_prefill_tokens = None
+            newer.py_uncached_prefill_tokens = 8_192
+        elif mode == "cached_probe":
+            # A LoRA cancellation can filter this waiter out for an entire pass.
+            reused_live[1] = 7_992
+            short = self._req(2, 1024, 1024)
+            assert ids(sched.schedule_request([short, newer], set()).context_requests) == [2]
+            assert newer.py_uncached_prefill_tokens == 200
+            free(short)
+            reused_live[1] = 0
         active = [older]
 
         def run_iteration():
@@ -7321,30 +7372,14 @@ class TestLongContextDemotionExact:
                     free(req)
             return ids(out.context_requests)
 
-        # `older` starts while demoted.
-        assert run_iteration() == [0]
+        if mode != "stale_older":
+            assert run_iteration() == [0]
         active.append(newer)
-        if mode == "cached_probe":
-            # Cached probe from an earlier pass before the prefix aged out.
-            newer.py_uncached_prefill_tokens = 200
-            newer.py_uncached_prefill_probed = True
-            sched._ctx_demote_probed_ids.add(1)
         mgr.probe_context_reuse.reset_mock()
-        first_shared = run_iteration()
-        calls = [c.args[0].py_request_id for c in mgr.probe_context_reuse.call_args_list]
-        assert calls.count(1) == int(mode == "mid_pass_evict")
-        if mode == "mid_pass_evict":
-            # Probe sees 7_800 at _defer_long_context on pass 1, while prepare_context
-            # finds no reuse (context_remaining_length stays 8_000); after that pass
-            # live probe reflects the eviction as well.
-            order = [first_shared]
-            for _ in range(64):
-                if not active:
-                    break
-                order.append(run_iteration())
-                reused_live[1] = 0
-        else:
-            order = [first_shared] + [run_iteration() for _ in range(64) if active]
+        order = [run_iteration()]
+        assert mgr.probe_context_reuse.call_count == int(mode in ("mid_pass_evict", "stale_older"))
+        reused_live.clear()
+        order.extend(run_iteration() for _ in range(15) if active)
         assert not active, f"both prefills should finish serially; order {order}"
         if mode == "no_walk":
             assert sched._ctx_prompt_records.stats["no_walk"] == 1
@@ -7549,9 +7584,6 @@ class TestContextDemoteProbe:
         assert long_req.context_chunk_size == 1024
         assert self._probes_of(mgr, 0) == 1
         assert 0 in sched._ctx_demote_released
-        # A request that leaves the active list leaves no probe tracking behind.
-        sched.schedule_request([], set())
-        assert sched._ctx_demote_probed_ids == set()
 
     def test_started_prefill_is_judged_by_its_exact_remainder(self):
         sched, mgr = self._make()
@@ -7570,7 +7602,6 @@ class TestContextDemoteProbe:
         long_req = self._req(0, 10_000)
         assert ids(sched.schedule_request([long_req], set()).context_requests) == [0]
         assert long_req.py_uncached_prefill_tokens == 10_000
-        assert 0 in sched._ctx_demote_probed_ids
         long_req.context_current_position = 9_600
         long_req.context_remaining_length = 400
         long_req.is_first_context_chunk = False

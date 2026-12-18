@@ -8078,14 +8078,15 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
             raise ValueError(
                 "kv_cache_config.disk_write_through requires disk_io_threads > 0"
             )
-        if self.disk_write_behind_mib > 0 and self.disk_io_threads == 0:
-            raise ValueError(
-                "kv_cache_config.disk_write_behind_mib requires disk_io_threads > 0"
-            )
-        if self.disk_write_behind_mib > 0 and self.host_cache_size is None:
-            raise ValueError(
-                "kv_cache_config.disk_write_behind_mib requires an explicit host_cache_size "
-                "(0 disables the host tier)")
+        if self.disk_write_behind_mib > 0:
+            if self.disk_io_threads == 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires disk_io_threads > 0"
+                )
+            if self.host_cache_size is None or self.host_cache_size < 0:
+                raise ValueError(
+                    "kv_cache_config.disk_write_behind_mib requires an explicit host_cache_size >= 0 "
+                    "(0 disables the host tier)")
         disk_options = [
             name for name, value in (
                 ("disk_io_threads", self.disk_io_threads > 0),
