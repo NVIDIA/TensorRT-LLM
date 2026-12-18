@@ -22,14 +22,18 @@ shared prefix index. The cache manager lays each region out as a native
 from the life cycles the manager derives from its layer configs, even when the
 two have equal parameters.
 
-Only per-request regions that are never handed off are supported: one slot per
-living KV cache and beam, released when the cache closes. Such a region may
-supply a fixed slot count; its buffers then get a pool group of exactly that
-many GPU slots, which the manager's ratio-based sizing leaves alone.
+A per-request region holds one slot per living cache and beam. A private slot
+is released when the cache closes. A required slot is snapshotted at declared
+commit points and restored on a prefix hit. A request region can reserve a
+fixed number of GPU slots.
+
+A token-block region commits pages to the prefix index at block boundaries.
+Its window selects the pages a match needs. The pool is sized by ratio.
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import (
     TYPE_CHECKING,
@@ -60,6 +64,8 @@ from tensorrt_llm.runtime.kv_cache_manager_v2 import (
 )
 
 if TYPE_CHECKING:
+    import torch
+
     from tensorrt_llm.runtime.kv_cache_manager_v2 import KVCacheManager
 
 LayerConfig = Union[AttentionLayerConfig, SsmLayerConfig]
@@ -101,10 +107,14 @@ class RegionLifeCycle:
     Attributes:
         allocation: How the region's memory grows.
         hand_off: When committed memory passes to the prefix index.
+        window: Tokens of history a token-block region keeps; the blocks before
+            the window are stale. ``None`` keeps every block. A per-request
+            region has no window.
     """
 
     allocation: AllocationUnit
     hand_off: HandOff
+    window: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.hand_off not in _ALLOWED_HAND_OFF[self.allocation]:
@@ -112,6 +122,11 @@ class RegionLifeCycle:
                 f"A {self.allocation} region cannot hand off at {self.hand_off}; "
                 f"allowed: {[str(h) for h in _ALLOWED_HAND_OFF[self.allocation]]}"
             )
+        if self.window is not None:
+            if self.allocation != AllocationUnit.TOKEN_BLOCK:
+                raise ValueError(f"A {self.allocation} region has no window")
+            if self.window <= 0:
+                raise ValueError(f"A region window must be positive, got {self.window}")
 
     @property
     def reuse_policy(self) -> ReusePolicy:
@@ -126,7 +141,7 @@ class Plane:
     Attributes:
         role: The buffer role the plane is stored and addressed under.
         page_bytes: Bytes of this plane in one slot: one request's worth for a
-            per-request region.
+            per-request region, one token block's worth for a token-block region.
         coalescing_group: Planes may share a physical pool only when their
             groups and sizes match.
     """
@@ -144,6 +159,26 @@ class Plane:
 
 
 @dataclass(frozen=True)
+class TensorPlane:
+    """A dense tensor in one slot on this rank. The provider resolves its local storage shape."""
+
+    role: DataRole
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    coalescing_group: int = 0
+
+    def __post_init__(self) -> None:
+        if any(dim <= 0 for dim in self.shape):
+            raise ValueError(f"Plane {self.role} requires positive dimensions, got {self.shape}")
+
+    @property
+    def page_bytes(self) -> int:
+        """The native copy kernel moves each physical page in 16-byte units."""
+        size = math.prod(self.shape) * self.dtype.itemsize
+        return (size + 15) // 16 * 16
+
+
+@dataclass(frozen=True)
 class RegionLayer:
     """The planes a region stores for one rank-local model layer.
 
@@ -154,7 +189,7 @@ class RegionLayer:
     """
 
     model_layer: int
-    planes: Tuple[Plane, ...]
+    planes: Tuple[Plane | TensorPlane, ...]
 
     def __post_init__(self) -> None:
         if not self.planes:
@@ -172,11 +207,12 @@ class Region:
         name: Identifies the region; unique per manager.
         life_cycle: How the region's memory is allocated and handed off.
         layers: The model layers the region covers, each with its planes.
-        fixed_slot_count: GPU slots of the region's pool group, which the
-            manager then keeps at exactly this size. The declaring code computes
-            it for every owner it supports, including the headroom
+        fixed_slot_count: GPU slots of a per-request region's pool group,
+            which the manager then keeps at exactly this size. The declaring
+            code computes it for every owner it supports, including the headroom
             ``KvCache.resume`` needs below ``max_util_for_resume``. ``None``
-            sizes the region by ratio like the manager's other groups.
+            sizes the region by ratio like the manager's other groups; a
+            token-block region is always sized by ratio.
     """
 
     name: str
@@ -193,6 +229,15 @@ class Region:
                 f"Region {self.name!r} must have a positive fixed_slot_count, "
                 f"got {self.fixed_slot_count}"
             )
+        if (
+            self.fixed_slot_count is not None
+            and self.life_cycle.allocation == AllocationUnit.TOKEN_BLOCK
+        ):
+            raise ValueError(f"Token-block region {self.name!r} cannot have a fixed_slot_count")
+
+    def declare_regions(self) -> tuple[Region, ...]:
+        """A resolved region can serve as its own provider."""
+        return (self,)
 
     def bytes_per_slot(self) -> int:
         """Bytes of one slot across the region's layers."""
@@ -235,6 +280,30 @@ class RegionLayout:
         """Whether a region named ``name`` is declared."""
         return any(region.name == name for region in self.regions)
 
+    def checkpoint_regions(self) -> tuple[Region, ...]:
+        """Return the regions that can publish a request snapshot."""
+        return tuple(
+            region
+            for region in self.regions
+            if region.life_cycle.hand_off == HandOff.DECLARED_POINTS
+        )
+
+    def variable_checkpoints(self) -> tuple[Region, ...]:
+        """Return checkpoint regions whose slots come from the variable part of the quota."""
+        return tuple(
+            region for region in self.checkpoint_regions() if region.fixed_slot_count is None
+        )
+
+    def request_planes(self) -> dict[tuple[int, DataRole], Plane | TensorPlane]:
+        """Index request planes before native storage assigns group IDs."""
+        return {
+            (layer.model_layer, plane.role): plane
+            for region in self.regions
+            if region.life_cycle.allocation == AllocationUnit.REQUEST
+            for layer in region.layers
+            for plane in layer.planes
+        }
+
     def fixed_bytes(self) -> int:
         """GPU bytes of the declared regions' fixed pools."""
         return sum(region.fixed_bytes() for region in self.regions)
@@ -245,6 +314,17 @@ class RegionLayout:
             if region.name == name:
                 return region
         raise KeyError(f"No region named {name!r}")
+
+    def storing(self, role: DataRole) -> Tuple[Region, ...]:
+        """The declared regions with a ``role`` plane on any layer, in declaration order.
+
+        Reads the declarations, so it answers before the regions are laid out.
+        """
+        return tuple(
+            region
+            for region in self.regions
+            if any(plane.role == role for layer in region.layers for plane in layer.planes)
+        )
 
     def owner(self, layer_id: int, role: DataRole) -> Optional[Region]:
         """Return the region storing ``role`` on ``layer_id``; None for a layer-config buffer."""
@@ -303,6 +383,14 @@ class RegionLayout:
         return RegionLayout(regions=regions, owners=owners)
 
 
+# The (allocation, hand-off) pairs native regions support, and their native allocation unit.
+_NATIVE_ALLOCATION_UNITS = {
+    (AllocationUnit.REQUEST, HandOff.NEVER): RegionAllocationUnit.REQUEST,
+    (AllocationUnit.REQUEST, HandOff.DECLARED_POINTS): RegionAllocationUnit.REQUEST,
+    (AllocationUnit.TOKEN_BLOCK, HandOff.BLOCK_BOUNDARIES): RegionAllocationUnit.TOKEN_BLOCK,
+}
+
+
 def lay_out_regions(
     regions: Iterable[Region], model_layers: Sequence[LayerConfig]
 ) -> Tuple[List[RegionConfig], RegionLayout]:
@@ -320,7 +408,7 @@ def lay_out_regions(
     Raises:
         ValueError: If region names repeat, a region covers a layer this rank
             does not have, a region stores a role the layer's config already
-            stores, or a region's life cycle has no native region yet.
+            stores, or a region's life cycle has no native region.
     """
     regions = tuple(regions)
     names = [region.name for region in regions]
@@ -333,11 +421,11 @@ def lay_out_regions(
     owners: Dict[Tuple[int, DataRole], str] = {}
     for region in regions:
         life_cycle = region.life_cycle
-        if (life_cycle.allocation, life_cycle.hand_off) != (AllocationUnit.REQUEST, HandOff.NEVER):
+        allocation_unit = _NATIVE_ALLOCATION_UNITS.get((life_cycle.allocation, life_cycle.hand_off))
+        if allocation_unit is None:
             raise ValueError(
                 f"Region {region.name!r} is a {life_cycle.allocation} region handed off at "
-                f"{life_cycle.hand_off}; only request regions that are never handed off are "
-                "supported"
+                f"{life_cycle.hand_off}; token-block regions require block-boundary handoff"
             )
         buffers = []
         for region_layer in region.layers:
@@ -367,9 +455,10 @@ def lay_out_regions(
             RegionConfig(
                 name=region.name,
                 buffers=buffers,
-                allocation_unit=RegionAllocationUnit.REQUEST,
+                allocation_unit=allocation_unit,
                 reuse_policy=life_cycle.reuse_policy,
                 fixed_slot_count=region.fixed_slot_count,
+                window_size=life_cycle.window,
             )
         )
     return configs, RegionLayout(regions=regions, owners=owners)
@@ -385,5 +474,6 @@ __all__ = [
     "RegionLayout",
     "RegionLifeCycle",
     "RegionProvider",
+    "TensorPlane",
     "lay_out_regions",
 ]

@@ -256,14 +256,6 @@ def _global_layer_ids(manager: "KVCacheManagerV2", local_layer_ids) -> List[int]
     return [int(pp_layers[int(lid)]) for lid in local_layer_ids]
 
 
-def _window_size(init_config, local_layer_id: int) -> Optional[int]:
-    layers = init_config.layers
-    if local_layer_id >= len(layers):
-        raise ValueError(f"no layer config for internal layer {local_layer_id}")
-    window = getattr(layers[local_layer_id], "window_size", None)
-    return None if window is None else int(window)
-
-
 def has_state_layers(manager: "KVCacheManagerV2") -> bool:
     """Whether any layer keeps per-request state instead of per-token blocks.
 
@@ -279,12 +271,12 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
     so the addresses are device addresses only because tiers below GPU are
     rejected while a connector is attached
     (``PyExecutor._reject_non_gpu_cache_tiers``). Reads only the manager's
-    public layout API -- ``layer_grouping``, ``all_buffer_ids``,
-    ``get_aggregated_pages``, ``pool_group_descs`` -- so it assumes nothing
+    public layout API -- ``buffer_grouping``,
+    ``get_aggregated_pages``, ``pool_group_descs``, ``get_group_life_cycle``
+    -- so it assumes nothing
     about dimension order, kv factor, or pool count.
     """
     impl = manager.impl
-    init_config = impl.init_config
 
     # A pool group's slot count applies to every layer group drawn from it.
     # Note LayerGroupId and PoolGroupIndex are distinct index spaces; the
@@ -294,20 +286,14 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
         for variant in pool_group.slot_desc.variants:
             slots_by_group[int(variant.layer_group_id)] = int(pool_group.num_slots)
 
-    buffers_by_layer: Dict[int, List] = {}
-    for buffer_id in impl.all_buffer_ids:
-        buffers_by_layer.setdefault(int(buffer_id.layer_id), []).append(buffer_id)
-
     groups: List[KvCacheLayerGroupLayout] = []
-    for layer_group_id, local_layer_ids in enumerate(impl.layer_grouping):
-        local_layer_ids = [int(lid) for lid in local_layer_ids]
+    for layer_group_id, buffer_ids in enumerate(impl.buffer_grouping):
+        local_layer_ids = list(dict.fromkeys(int(buffer.layer_id) for buffer in buffer_ids))
         if not local_layer_ids:
             continue
 
         num_slots = slots_by_group[layer_group_id]
         global_by_local = dict(zip(local_layer_ids, _global_layer_ids(manager, local_layer_ids)))
-
-        buffer_ids = [b for lid in local_layer_ids for b in buffers_by_layer.get(lid, ())]
 
         regions: List[KvCacheRegion] = []
         for desc in impl.get_aggregated_pages(buffer_ids):
@@ -334,7 +320,7 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
             KvCacheLayerGroupLayout(
                 layer_group_id=layer_group_id,
                 layer_ids=tuple(global_by_local[lid] for lid in local_layer_ids),
-                window_size=_window_size(init_config, local_layer_ids[0]),
+                window_size=manager.layer_group_window_size(layer_group_id),
                 regions=tuple(regions),
             )
         )
@@ -348,7 +334,7 @@ def build_kv_cache_layout_v2(manager: "KVCacheManagerV2") -> KvCacheLayout:
 
     # The codec is the cache's own instance and need not be reentrant, so it is
     # offered only while no cache level below the hot level runs it for migrations.
-    runs_own_cold_tier = len(init_config.cache_tiers) > 1
+    runs_own_cold_tier = len(impl.init_config.cache_tiers) > 1
     page_codec = None
     if not runs_own_cold_tier:
         page_codec = KvCachePageCodec.from_manager(

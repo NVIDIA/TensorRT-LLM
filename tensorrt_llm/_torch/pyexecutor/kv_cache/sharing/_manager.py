@@ -166,7 +166,19 @@ def layer_configs(manager: KVCacheManagerV2) -> dict[int, object]:
 
 def layer_group_layer_ids(manager: KVCacheManagerV2) -> list[list[int]]:
     """Internal layer ids per runtime layer group, in layer-group order."""
-    return [[int(layer_id) for layer_id in group] for group in manager.impl.layer_grouping]
+    from ..page_table import layer_groups
+
+    return layer_groups(manager)
+
+
+def attention_group_window(manager: KVCacheManagerV2, group: int) -> tuple[int | None, int]:
+    """Window in tokens and sink blocks of an attention group."""
+    from tensorrt_llm.runtime.kv_cache_manager_v2 import AttnLifeCycle
+
+    life_cycle = manager.group_life_cycles[group]
+    if not isinstance(life_cycle, AttnLifeCycle):
+        raise ValueError(f"layer group {group} holds recurrent state")
+    return life_cycle.window_size, life_cycle.num_sink_blocks
 
 
 def pool_group_descriptors(manager: KVCacheManagerV2) -> Sequence[PoolGroupDesc]:
@@ -174,20 +186,10 @@ def pool_group_descriptors(manager: KVCacheManagerV2) -> Sequence[PoolGroupDesc]
     return manager.impl.pool_group_descs
 
 
-def declared_global_layer_ids(manager: KVCacheManagerV2) -> dict[int, int] | None:
-    """Internal-to-global layer ids, or ``None`` without the manager's declaration."""
+def declared_global_layer_ids(manager: KVCacheManagerV2, group: int) -> list[int] | None:
+    """Transfer IDs in the group's layer order, when the manager provides them."""
     getter = getattr(manager, "get_disagg_global_layer_ids", None)
-    if getter is None:
-        return None
-    table: dict[int, int] = {}
-    for layer_group, layer_ids in enumerate(manager.impl.layer_grouping):
-        ids = [int(value) for value in getter(layer_group)]
-        if len(ids) != len(layer_ids):
-            raise ValueError(
-                f"layer group {layer_group}: {len(ids)} declared global ids for {len(layer_ids)} layers"
-            )
-        table.update(zip((int(layer_id) for layer_id in layer_ids), ids))
-    return table
+    return [int(value) for value in getter(group)] if getter is not None else None
 
 
 def disagg_declaration(manager: KVCacheManagerV2, name: str) -> dict[str, object]:

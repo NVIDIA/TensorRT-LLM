@@ -330,12 +330,12 @@ class TestBuildKvCacheLayoutColdTierCodecGuard(unittest.TestCase):
         impl = SimpleNamespace(
             init_config=init_config,
             pool_group_descs=[pool_group],
-            all_buffer_ids=[buf],
-            layer_grouping=[[0]],
+            buffer_grouping=[[buf]],
             get_aggregated_pages=lambda _ids: [desc],
         )
         return SimpleNamespace(
             impl=impl,
+            layer_group_window_size=lambda group: None,
             tokens_per_block=16,
             dtype=None,
             pp_layers=[0],

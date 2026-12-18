@@ -23,10 +23,10 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
 from tensorrt_llm._torch.pyexecutor.kv_cache.regions import (
     AllocationUnit,
     HandOff,
-    Plane,
     Region,
     RegionLayer,
     RegionLifeCycle,
+    TensorPlane,
 )
 from tensorrt_llm.mapping import Mapping as ParallelMapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
@@ -73,7 +73,7 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
                     RegionLayer(
                         model_layer=layer_offsets[layer],
                         planes=tuple(
-                            Plane(role, dtype.itemsize * math.prod(shape))
+                            TensorPlane(role, tuple(shape), dtype)
                             for role, (dtype, shape) in layout.items()
                         ),
                     )
@@ -85,7 +85,7 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
             )
 
     def shared_buffers(self, global_layer: int) -> list[BufferConfig]:
-        """Buffers addressed by the recurrent slot in draft-records mode."""
+        """Return the layer's replay planes when they share its recurrent slot."""
         if not self.state.replay_shares_state_slot:
             return []
         return [
@@ -127,17 +127,13 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
         """Bytes of the fixed replay pool, as the manager will allocate it.
 
         The pool holds ``replay_slot_count`` slots, the same count the region declares,
-        times the bytes of one slot. Beam width is 1 for KDA; beam search would scale the
-        count, and so this estimate, by the beam width.
+        times the bytes of one slot, whose layout follows ``kda_draft_records`` as the
+        manager's does. Beam width is 1 for KDA; beam search would scale the count, and so
+        this estimate, by the beam width.
         """
-        from .cache_manager import KDAReplayState, _resolve_kda_draft_records
+        from .cache_manager import KDAReplayState
 
-        draft_records = _resolve_kda_draft_records(kwargs)
-        if draft_records:
-            return 0
-        bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(
-            model_config, mapping, **{**kwargs, "kda_draft_records": draft_records}
-        )
+        bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(model_config, mapping, **kwargs)
         if not bytes_per_slot:
             return 0
         return bytes_per_slot * KDAReplayRegion.estimate_slot_count(

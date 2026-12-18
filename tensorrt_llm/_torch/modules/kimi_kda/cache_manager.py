@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import math
 import sys
+from collections import Counter
 from collections.abc import Sequence
 from contextlib import contextmanager
+from copy import copy
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -25,10 +27,14 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.fp4_mla_layout_hooks import Fp4MlaL
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     KVCacheLayerOwner,
     KVCacheLayerSpec,
+    Role,
+    _gpu_alloc_granularity,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
     MambaAcceptanceBatch,
+    MambaBaseGeometry,
     MambaLayerCache,
+    MambaRole,
     MambaStateLayout,
     _get_local_mamba_cache_layout,
     _host_slots_to_device,
@@ -46,22 +52,28 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.mamba_cache_man
     MambaHybridCacheManagerV2,
 )
 from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
-from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
+from tensorrt_llm._torch.pyexecutor.kv_cache.regions import Region, RegionProvider, TensorPlane
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp, DataType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
+from tensorrt_llm.math_utils import ceil_div
 from tensorrt_llm.runtime.kv_cache_manager_v2 import (
     AttnLifeCycle,
     BufferConfig,
     DataRole,
     KVCacheManagerConfig,
+    RegionAllocationUnit,
+    RegionConfig,
+    RemoteCacheTierConfig,
+    ReusePolicy,
     SsmLayerConfig,
 )
 
 from .kimi_k3_mamba_metadata import KDAVerifyMode
+from .recurrent_region import RECURRENT_STATE_REGION, KDARecurrentRegion
 from .replay_region import REPLAY_STATE_REGION, KDAReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
@@ -212,7 +224,10 @@ def _kda_replay_bytes_per_slot(
     """Replay bytes one replay slot holds across local layers."""
     if not layout or num_local_layers == 0:
         return 0
-    layer_bytes = sum(dtype.itemsize * math.prod(shape) for dtype, shape in layout.values())
+    layer_bytes = sum(
+        TensorPlane(DataRole(name), tuple(shape), dtype).page_bytes
+        for name, (dtype, shape) in layout.items()
+    )
     return num_local_layers * layer_bytes + _KDA_REPLAY_COUNT_BYTES
 
 
@@ -457,7 +472,10 @@ class KDAReplayState:
         *,
         stochastic_rounding: bool = False,
         draft_records: bool = False,
+        replay_shares_state_slot: bool = False,
     ) -> None:
+        """Use the recurrent index for replay buffers when ``replay_shares_state_slot`` is set."""
+        self._replay_shares_state_slot = replay_shares_state_slot
         self._stochastic_rounding = stochastic_rounding
         self.draft_records = draft_records
         # Kernel-facing per-layer views of the manager's replay buffers, by role
@@ -491,6 +509,11 @@ class KDAReplayState:
         # _stack_state_views); None otherwise.
         self._stacked_seed_conv: torch.Tensor | None = None
         self._stacked_seed_replay: dict[str, torch.Tensor] | None = None
+
+    @property
+    def replay_shares_state_slot(self) -> bool:
+        """Whether the verify kernels address replay buffers by the recurrent-state slot."""
+        return self._replay_shares_state_slot
 
     def validate(self, context: MambaStateLayout) -> None:
         if context.spec_config is None:
@@ -527,18 +550,6 @@ class KDAReplayState:
             context.conv_state_shape[1],
             draft_records=self.draft_records,
         )
-
-    @property
-    def replay_shares_state_slot(self) -> bool:
-        """Whether the replay buffers live in the recurrent-state slot.
-
-        Without the drafts' records the replay buffers have replay slots of
-        their own. The kernels that read and write the records (the
-        experimental Kimi K3 engine's ``k3_kda_verify`` and ``k3_kda_attn``)
-        address the replay caches by the recurrent-state slot, so with the
-        records they share it.
-        """
-        return self.draft_records
 
     @staticmethod
     def replay_slot_count(max_living_caches: int, max_util_for_resume: float) -> int:
@@ -682,14 +693,18 @@ class KDAReplayState:
             getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
             and ssm_cache_dtype == torch.float16,
         )
-        kda_mtp_replay = kwargs.get("kda_mtp_replay")
-        if kda_mtp_replay is None:
-            model = kwargs.get("model")
-            kda_mtp_replay = bool(
-                spec_config is not None and model is not None and uses_kda_mtp_replay(model)
-            )
-        state = cls(num_spec, draft_records=_resolve_kda_draft_records(kwargs))
-        if kda_mtp_replay:
+        draft_records, kda_mtp_replay = resolve_kda_spec_options(
+            spec_config,
+            kwargs.get("model"),
+            kda_draft_records=kwargs.get("kda_draft_records"),
+            kda_mtp_replay=kwargs.get("kda_mtp_replay"),
+        )
+        state = cls(
+            num_spec,
+            draft_records=draft_records,
+            replay_shares_state_slot=kwargs.get("replay_shares_state_slot", False),
+        )
+        if kda_mtp_replay and not state.replay_shares_state_slot:
             reason = kda_mtp_replay_unsupported_reason(
                 tokens_per_gen_step=num_spec + 1,
                 decoding_type=getattr(spec_config, "decoding_type", None),
@@ -1465,9 +1480,10 @@ def create_kda_replay_state(
     kda_mtp_replay: bool,
     stochastic_rounding: bool = False,
     draft_records: bool = False,
+    replay_shares_state_slot: bool = False,
 ) -> KDAReplayState:
     """The KDA MTP replay when the model and configuration allow it, else the fused verify."""
-    if kda_mtp_replay:
+    if kda_mtp_replay and not replay_shares_state_slot:
         num_heads, head_v_dim, head_k_dim = layout.ssm_state_shape
         reason = kda_mtp_replay_unsupported_reason(
             tokens_per_gen_step=num_spec + 1,
@@ -1486,7 +1502,10 @@ def create_kda_replay_state(
             return KDAMtpReplayState(num_spec)
         logger.info(f"KDA MTP replay {reason}; using the fused verify")
     return KDAReplayState(
-        num_spec, stochastic_rounding=stochastic_rounding, draft_records=draft_records
+        num_spec,
+        stochastic_rounding=stochastic_rounding,
+        draft_records=draft_records,
+        replay_shares_state_slot=replay_shares_state_slot,
     )
 
 
@@ -1586,6 +1605,115 @@ def _insert_draft_pool_ratio(
     return ratio
 
 
+def _split_kda_pool_weight(
+    combined_weight: float,
+    config: KVCacheManagerConfig,
+    replay: RegionConfig,
+    recurrent_slot_bytes: int,
+) -> tuple[float, float]:
+    """Split the KDA byte budget between the recurrent state and its fixed replay pools."""
+    gpu_tier = config.cache_tiers[0]
+    grain = _gpu_alloc_granularity(gpu_tier.quota)
+    # Native storage coalesces equal-sized buffers in the same group and rounds each pool separately.
+    buffers = Counter(
+        (entry.buffer.coalescing_group, entry.buffer.size) for entry in replay.buffers
+    )
+    slot_sizes = [size * count for (_, size), count in buffers.items()]
+    assert replay.fixed_slot_count is not None
+    replay_grains = sum(ceil_div(replay.fixed_slot_count * size, grain) for size in slot_sizes)
+    replay_bytes = replay_grains * grain
+    quota = ceil_div(gpu_tier.quota, grain) * grain
+    # Keep a positive recurrent weight even when replay exhausts the KDA budget.
+    # Storage enforces the live recurrent-slot floor when it allocates the pools.
+    recurrent_bytes = max(recurrent_slot_bytes, combined_weight * quota - replay_bytes)
+    weight_per_byte = combined_weight / (recurrent_bytes + replay_bytes)
+    return recurrent_bytes * weight_per_byte, replay_bytes * weight_per_byte
+
+
+_PoolKey = str | tuple[str, ReusePolicy] | tuple[int | None, int, ReusePolicy]
+
+
+@dataclass
+class _KimiPoolLayout:
+    """The operator's layer order and the native allocation order for this rank."""
+
+    configured_order: list[_PoolKey]
+    block_bytes: dict[_PoolKey, int]
+    full_history: set[_PoolKey]
+    draft_key: _PoolKey | None
+    replay: RegionConfig | None
+    combined_kda: bool
+
+    def name(self, key: _PoolKey) -> str:
+        if isinstance(key, str):
+            return key
+        if len(key) == 2:
+            return f"ssm({key[1].name})"
+        window, sinks, policy = key
+        kind = "drafter" if key == self.draft_key else "attention"
+        return f"{kind}(window={window},sinks={sinks},{policy.name})"
+
+    def resolve(
+        self, ratio: list[float], config: KVCacheManagerConfig, *, remote: bool
+    ) -> list[float]:
+        field = "remote_cache_config.level.pool_ratio" if remote else "kv_cache_config.pool_ratio"
+        size = len(self.configured_order)
+        # A remote list has always specified every target and drafter group.
+        infer_draft = (
+            not remote
+            and self.draft_key is not None
+            and any(key != self.draft_key for key in self.full_history)
+        )
+        minimum = size - int(infer_draft) - int(self.combined_kda)
+        if not minimum <= len(ratio) <= size:
+            lengths = ", ".join(str(count) for count in range(minimum, size + 1))
+            names = ", ".join(self.name(key) for key in self.configured_order)
+            raise ValueError(
+                f"{field} has {len(ratio)} entries. Accepted lengths: {lengths}. Groups: {names}"
+            )
+
+        order = self.configured_order.copy()
+        readings = []
+        combine_replay = self.combined_kda and len(ratio) < size
+        if combine_replay:
+            order.remove(REPLAY_STATE_REGION)
+            readings.append("combined recurrent and replay weight")
+        if len(ratio) < len(order):
+            assert self.draft_key is not None
+            ratio = _insert_draft_pool_ratio(
+                ratio,
+                [self.block_bytes[key] for key in order],
+                [key in self.full_history for key in order],
+                order.index(self.draft_key),
+            )
+            readings.append("inferred drafter weight")
+        weights = dict(zip(order, ratio, strict=True))
+        if combine_replay:
+            combined = weights[RECURRENT_STATE_REGION]
+            state_bytes = self.block_bytes[RECURRENT_STATE_REGION]
+            if remote:
+                # The former shared slot stored one copy of both payloads in the remote tier.
+                replay_bytes = self.block_bytes[REPLAY_STATE_REGION]
+                weight_per_byte = combined / (state_bytes + replay_bytes)
+                weights[REPLAY_STATE_REGION] = weight_per_byte * replay_bytes
+                weights[RECURRENT_STATE_REGION] = weight_per_byte * state_bytes
+            else:
+                assert self.replay is not None
+                weights[RECURRENT_STATE_REGION], weights[REPLAY_STATE_REGION] = (
+                    _split_kda_pool_weight(combined, config, self.replay, state_bytes)
+                )
+        assignments = []
+        for group, key in enumerate(self.block_bytes):
+            value = f"weight={weights[key]:.6g}"
+            if key == REPLAY_STATE_REGION and self.replay is not None and not remote:
+                value += f", fixed_slots={self.replay.fixed_slot_count}"
+            assignments.append(f"{group} {self.name(key)} ({value})")
+        reading = ", ".join(readings) or "explicit weights"
+        message = f"Kimi {field} ({reading}): " + ", ".join(assignments)
+        logger.info_once(message, key=message)
+        return [weights[key] for key in self.block_bytes]
+
+
 if TYPE_CHECKING:
     _KDAReplayHostBase = MambaHybridCacheManagerV2
 else:
@@ -1603,6 +1731,12 @@ class KDAReplayHost(_KDAReplayHostBase):
     _requested_num_spec: int | None = None
     _mamba_ssm_stochastic_rounding: bool = False
     _requested_draft_records: bool = False
+    _replay_shares_state_slot = False
+
+    @classmethod
+    def _uses_shared_replay_slots(cls, draft_records: bool) -> bool:
+        """Select the same replay placement for allocation and memory estimates."""
+        return cls._replay_shares_state_slot
 
     def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
         num_spec = self._requested_num_spec
@@ -1634,6 +1768,9 @@ class KDAReplayHost(_KDAReplayHostBase):
                 kda_mtp_replay=self._kda_mtp_replay,
                 stochastic_rounding=self._mamba_ssm_stochastic_rounding,
                 draft_records=self._requested_draft_records,
+                replay_shares_state_slot=self._uses_shared_replay_slots(
+                    self._requested_draft_records
+                ),
             )
             self._kda_replay.validate(self._state_layout)
             return self._kda_replay
@@ -1931,6 +2068,10 @@ class KDAReplayHost(_KDAReplayHostBase):
         kv_cache_config: KvCacheConfig,
         **kwargs,
     ) -> int:
+        draft_records = _resolve_kda_draft_records(kwargs)
+        if cls._uses_shared_replay_slots(draft_records):
+            return 0
+        kwargs["kda_draft_records"] = draft_records
         return KDAReplayRegion.estimate_fixed_bytes(
             model_config, mapping, max_batch_size, kv_cache_config.max_util_for_resume, **kwargs
         )
@@ -1938,15 +2079,13 @@ class KDAReplayHost(_KDAReplayHostBase):
     @classmethod
     def _extra_state_bytes_per_rank(cls, model_config, mapping: Mapping, **kwargs) -> int:
         draft_records = _resolve_kda_draft_records(kwargs)
-        resolved_kwargs = {**kwargs, "kda_draft_records": draft_records}
-        seed_bytes = KDAReplayState.estimate_seed_bytes_per_slot(
-            model_config, mapping, **resolved_kwargs
-        )
-        if draft_records:
-            # With the records, the replay state shares every recurrent-state slot
-            # (KDAReplayState.replay_shares_state_slot).
+        shared = cls._uses_shared_replay_slots(draft_records)
+        kwargs["kda_draft_records"] = draft_records
+        kwargs["replay_shares_state_slot"] = shared
+        seed_bytes = KDAReplayState.estimate_seed_bytes_per_slot(model_config, mapping, **kwargs)
+        if shared:
             return seed_bytes + KDAReplayState.estimate_bytes_per_slot(
-                model_config, mapping, **resolved_kwargs
+                model_config, mapping, **kwargs
             )
         return seed_bytes
 
@@ -2083,9 +2222,7 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         Args:
             kda_replay_num_spec: Draft tokens per KDA fused-verify replay step;
                 taken from the speculative configuration when ``None``.
-            kda_draft_records: Whether the replay state keeps the drafts'
-                records in the recurrent-state slots; resolved from ``model``
-                when ``None``.
+            kda_draft_records: Keep per-draft records for K3 verification. Read the model setting when omitted.
             use_replay_state_update: Mamba2 replay; rejected for KDA.
             layer_specs: Draft-owned attention layers a standalone drafter
                 keeps in this manager, appended after the target layers that
@@ -2249,6 +2386,8 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         draft_scratch_tokens = kwargs.pop("draft_scratch_tokens", 0)
         if draft_layer_specs and spec_config is not None:
             draft_scratch_tokens = spec_config.max_draft_len + 1
+        if not cls._replay_shares_state_slot:
+            kwargs["checkpoint_provider"] = cls._checkpoint_regions
         slope, intercept = super().get_cache_size_per_token(
             model_config, mapping, draft_scratch_tokens=draft_scratch_tokens, **kwargs
         )
@@ -2316,27 +2455,94 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
         return attention_slope, attention_intercept, attention_page_bytes
 
     @override
-    def _build_cache_config(self, config):
-        return self._with_draft_pool_ratio(super()._build_cache_config(config))
+    def _setup_states(self) -> None:
+        if RECURRENT_STATE_REGION not in self.region_layout:
+            super()._setup_states()
+            return
+        layers = self.region_layout.region(RECURRENT_STATE_REGION).layers
+        self.all_ssm_states = [
+            self.get_region_buffer(RECURRENT_STATE_REGION, layer.model_layer, MambaRole.SSM_STATE)
+            for layer in layers
+        ]
+        self.all_conv_states = [
+            self.get_region_buffer(RECURRENT_STATE_REGION, layer.model_layer, MambaRole.CONV_STATE)
+            for layer in layers
+        ]
+
+    @staticmethod
+    def _checkpoint_regions(
+        geometry: MambaBaseGeometry | MambaStateLayout, offsets: dict[int, int]
+    ) -> tuple[Region, ...]:
+        """Declare the same rank-local checkpoint for estimation and allocation."""
+        if not offsets:
+            return ()
+        return KDARecurrentRegion(tuple(offsets), offsets, geometry).declare_regions()
+
+    @override
+    def _region_providers(self) -> Sequence[RegionProvider]:
+        """Declare recurrent state before MLA and replay so its ID is stable across worker roles."""
+        providers = super()._region_providers()
+        if self.fp4_mla_layout is not None:
+            providers = (self.fp4_mla_layout, *providers)
+        if not self.mamba_pp_layers:
+            return providers
+        if (
+            self._kda_replay is not None
+            and self._kda_replay.replay_shares_state_slot != self._replay_shares_state_slot
+        ):
+            raise ValueError(
+                f"{type(self).__name__}._replay_shares_state_slot={self._replay_shares_state_slot} "
+                f"conflicts with {type(self._kda_replay).__name__}.replay_shares_state_slot="
+                f"{self._kda_replay.replay_shares_state_slot}."
+            )
+        if not self._replay_shares_state_slot:
+            offsets = {layer: self.layer_offsets[layer] for layer in self.mamba_pp_layers}
+            providers = (*self._checkpoint_regions(self._state_layout, offsets), *providers)
+        return providers
+
+    @override
+    def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
+        if RECURRENT_STATE_REGION in self.region_layout:
+            return []
+        return super()._get_recurrent_buffer_configs(global_layer_id)
+
+    @override
+    def _lay_out_regions(self, config: KVCacheManagerConfig) -> KVCacheManagerConfig:
+        return self._with_draft_pool_ratio(super()._lay_out_regions(config))
 
     def _with_draft_pool_ratio(self, config: KVCacheManagerConfig) -> KVCacheManagerConfig:
-        """Give appended draft layers of their own lifecycle a pool share.
-
-        A configured ``pool_ratio`` lists the target's lifecycles; the draft
-        lifecycle's share is inserted for token parity (see
-        ``_insert_draft_pool_ratio``). Native lifecycles are registered in
-        layer and buffer order.
-        """
+        """Map Kimi pool weights to native groups, inserting an omitted draft share for token parity."""
         ratio = config.initial_pool_ratio
-        if ratio is None or not self._appended_draft_layer_specs:
+        remote_levels = [
+            (level, tier)
+            for level, tier in enumerate(config.cache_tiers)
+            if isinstance(tier, RemoteCacheTierConfig) and tier.pool_ratio
+        ]
+        if ratio is None and not remote_levels:
             return config
-        keys: list[tuple] = []
-        block_bytes: list[int] = []
-        draft_keys = set()
-        target_keys = set()
+
+        block_bytes: dict[_PoolKey, int] = {}
+        full_history: set[_PoolKey] = set()
+        draft_keys: set[_PoolKey] = set()
+        target_keys: set[_PoolKey] = set()
+        # The configured order follows model layers, then the HP tail and replay pools.
+        # Native group ids enumerate layer-backed buffers first and regions last.
+        primary_regions = {
+            entry.layer_id: region.name
+            for region in config.regions
+            for entry in region.buffers
+            if entry.buffer.role in (Role.KEY, MambaRole.SSM_STATE)
+        }
+        configured_keys: dict[_PoolKey, None] = {}
+        draft_layer_ids = {
+            self.layer_offsets[spec.global_layer_id]
+            for spec in self._draft_layer_specs
+            if spec.global_layer_id in self.layer_offsets
+        }
         for layer in config.layers:
-            # Empty buffers are dropped before the native manager sees them.
-            for buffer in (buffer for buffer in layer.buffers if buffer.size):
+            if layer.layer_id in primary_regions:
+                configured_keys[primary_regions[layer.layer_id]] = None
+            for buffer in layer.buffers:
                 policy = (
                     buffer.reuse_policy if buffer.reuse_policy is not None else layer.reuse_policy
                 )
@@ -2350,28 +2556,46 @@ class KimiK3HybridCacheManager(Fp4MlaLayoutHooks, KDAReplayHost, MambaHybridCach
                         policy,
                     )
                     key = (life_cycle.window_size, life_cycle.num_sink_blocks, policy)
-                if key not in keys:
-                    keys.append(key)
-                    block_bytes.append(0)
-                block_bytes[keys.index(key)] += buffer.size
-                is_draft = int(layer.layer_id) in self._appended_draft_layer_specs
-                (draft_keys if is_draft else target_keys).add(key)
-        if len(ratio) == len(keys):
-            return config
-        if len(draft_keys) != 1 or draft_keys & target_keys or len(ratio) != len(keys) - 1:
-            raise ValueError(
-                f"kv_cache_config.pool_ratio has {len(ratio)} entries; give one per target "
-                f"layer group ({len(keys) - 1}) or one per layer group ({len(keys)})"
-            )
-        full_history = [
-            key[0] != "ssm" and (key[0] is None or key[0] >= self.max_seq_len) for key in keys
-        ]
-        return replace(
-            config,
-            initial_pool_ratio=_insert_draft_pool_ratio(
-                ratio, block_bytes, full_history, keys.index(draft_keys.pop())
+                    if life_cycle.window_size is None or life_cycle.window_size >= self.max_seq_len:
+                        full_history.add(key)
+                configured_keys[key] = None
+                block_bytes[key] = block_bytes.get(key, 0) + buffer.size
+                (draft_keys if layer.layer_id in draft_layer_ids else target_keys).add(key)
+        for region in config.regions:
+            block_bytes[region.name] = sum(entry.buffer.size for entry in region.buffers)
+
+            configured_keys[region.name] = None
+            if (
+                region.allocation_unit == RegionAllocationUnit.TOKEN_BLOCK
+                and region.window_size is None
+            ):
+                full_history.add(region.name)
+
+        replay = next((r for r in config.regions if r.name == REPLAY_STATE_REGION), None)
+        layout = _KimiPoolLayout(
+            configured_order=list(configured_keys),
+            block_bytes=block_bytes,
+            full_history=full_history,
+            draft_key=next(iter(draft_keys))
+            if len(draft_keys) == 1 and draft_keys.isdisjoint(target_keys)
+            else None,
+            replay=replay,
+            combined_kda=(
+                replay is not None
+                and RECURRENT_STATE_REGION in block_bytes
+                and self._kda_replay is not None
+                and self._kda_replay.draft_records
             ),
         )
+        hot = layout.resolve(ratio, config, remote=False) if ratio is not None else None
+        tiers = list(config.cache_tiers)
+        for level, tier in remote_levels:
+            resolved = copy(tier)
+            resolved.pool_ratio = layout.resolve(tier.pool_ratio, config, remote=True)
+            tiers[level] = resolved
+        if hot == ratio and not remote_levels:
+            return config
+        return replace(config, initial_pool_ratio=hot, cache_tiers=tiers)
 
 
 def get_kimi_state_dtype(

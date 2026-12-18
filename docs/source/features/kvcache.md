@@ -329,6 +329,34 @@ boundary, so the executor uses the `FORCE_CHUNK` chunking policy. The option
 requires V2 and block reuse. It has no effect on models without SWA layers or on
 SWA layers with joint target/draft KV cache reuse.
 
+### KV Cache Regions
+
+A region groups buffers that KV Cache Manager V2 allocates and releases together.
+The model or attention backend declares the regions for each rank.
+The serving configuration controls reuse and memory budgets.
+
+| Region type | Storage | Prefix reuse |
+|---|---|---|
+| Private request state | One working slot per live cache and beam | Each request initializes its own state. |
+| Required request state | A working slot and retained checkpoints | Every required request group needs a checkpoint at the same token position. |
+| Token blocks | One page per block of history | The reader needs the full prefix or the region's trailing window. |
+
+For example, Kimi K3 can keep its recurrent matrix and convolution history in `recurrent_state`.
+On targets with independent replay slots, draft records stay in the private `replay_state` region.
+A prefix hit restores the checkpoint and starts fresh replay state.
+For NVFP4 MLA, the reader also needs both local latent histories when FP8 fallback layers exist.
+The high-precision ring must cover the trailing window.
+
+Suppose two required regions save checkpoints every 32 and 64 tokens.
+A request matching 96 tokens can resume at 64 if the required attention pages remain available.
+Evicting either checkpoint at 64 prevents that hit.
+
+Use `kvCacheLifeCycles` in the iteration statistics to find each region's `poolGroupId`.
+Read the pool's capacity from `kvCacheIterationStatsByPoolGroup`.
+Count a shared pool once, even if several regions use it.
+Model authors can follow the
+[region declaration guide](https://github.com/NVIDIA/TensorRT-LLM/blob/main/tensorrt_llm/_torch/pyexecutor/kv_cache/REGIONS_DEVELOPER_GUIDE.md#adding-a-region).
+
 ### Mamba Snapshot Boundaries
 
 Hybrid Mamba models must retain the recurrent Mamba state together with the
@@ -366,7 +394,23 @@ and before the final 32 prompt tokens. Positions outside a particular prompt
 are ignored. Set `avg_seq_len` to the workload's average total sequence length
 so V2 can size the attention KV and Mamba state pools in the right proportion.
 `pool_ratio` contains one positive, normalized cache-tier quota weight per
-layer group in layer-group ID order.
+layer group in layer-group ID order. The Kimi K3 hybrid manager preserves
+model-layer order for both hot and explicit remote weights. Each group takes
+the position of its first local model layer, including a separate group for
+an appended drafter when present. The MLA HP ring and then the private replay
+pool follow. A group absent from a rank takes no entry.
+One positional list applies to every pipeline stage only when their configured groups line up.
+
+A hot list may omit a distinct drafter group to infer its weight from the
+limiting full-history target. When draft records occupy a separate replay pool,
+the first omitted weight combines recurrent state and replay. If both a
+distinct drafter and that replay pool exist, one missing entry means combined
+KDA with an explicit drafter. Two missing entries mean combined KDA and an
+inferred drafter. To set replay independently in this layout, supply the full
+list. An explicit remote list supplies the drafter weight whenever there is a
+drafter group and may give the former combined KDA weight. Startup logs show
+the input interpretation and the weights in native group order.
+
 If neither `avg_seq_len` nor an explicit `pool_ratio` is configured, hybrid
 Mamba models warn and fall back to half of `max_seq_len`, which can produce a
 suboptimal pool split. Exact explicit boundaries currently require
