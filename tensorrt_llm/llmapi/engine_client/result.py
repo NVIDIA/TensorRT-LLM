@@ -36,6 +36,7 @@ from ...metrics.perf import (FINISH_REASON_LABEL, PerfMetricsCollector,
 from ...metrics.perf_utils import \
     process_req_perf_metrics as _process_req_perf_metrics
 from ...sampling_params import LogprobParams, SamplingParams
+from ...tokenizer import TransformersTokenizer
 from ..tracer import global_tracer
 from ..utils import AsyncQueue, print_traceback_on_error
 from .postprocessor_hook import (PostProcessorHook, apply_post_processor_hook,
@@ -99,6 +100,7 @@ class CompletionOutput:
         logprobs_diff (TokenLogprobs | SimpleTokenLogprobs): Logprobs of newly generated tokens.
         text_diff (str): Newly generated tokens.
         routed_experts (Optional[torch.Tensor]): Per-token pre-EPLB logical top-k MoE expert ids (Router Replay / R3), or None when not requested.
+        postprocess_result (Any): What the post-processor returned for this output when post-processing ran in a postproc worker; None otherwise.
     """
     index: int
     text: str = ""
@@ -199,6 +201,14 @@ class CompletionOutput:
     def logprobs_diff(self) -> TokenLogprobs | SimpleTokenLogprobs:
         return self.logprobs[self._last_logprobs_len:]
 
+    @property
+    def postprocess_result(self) -> Any:
+        """The post-processor's return value stored by a postproc worker.
+
+        None when post-processing did not run in a postproc worker.
+        """
+        return self._postprocess_result
+
 
 def _apply_completion_delta(
     target: CompletionOutput,
@@ -262,6 +272,7 @@ class GenerationResultBase:
         # is permanently failed: result()/aresult()/_exception() re-raise it on
         # every subsequent call instead of looking successful.
         self._terminal_error: Optional[BaseException] = None
+        self._prompt_logprob_tail_id: int | None = None
         self._aborted = False
         # Per-output string stop reasons matched during detokenization.
         self._str_stopped_outputs: Dict[int, str] = {}
@@ -358,6 +369,11 @@ class GenerationResultBase:
     def error(self) -> Optional[str]:
         """Return the error message if this result completed with an error."""
         return self._error_msg
+
+    @property
+    def finished(self) -> bool:
+        """Whether the whole request has finished. A read-only view of ``_done``."""
+        return self._done
 
     def _maybe_fill_spec_dec_perf_metrics(
             self, perf_metrics: "tllm.RequestPerfMetrics") -> None:
@@ -496,6 +512,13 @@ class GenerationResultBase:
         # prompt logprobs handling
         if logprobs_result and logprobs_result.prompt is not None:
             output.prompt_logprobs = logprobs_result.prompt
+        # The last prompt row targets the first generated token, even when
+        # a stop sequence later hides it from the visible completion.
+        if (seq_idx == 0 and output.prompt_logprobs
+                and self._prompt_logprob_tail_id is None):
+            idx = output._wire_prompt_len + len(decoder_output_prefix)
+            if idx < len(output.token_ids):
+                self._prompt_logprob_tail_id = output.token_ids[idx]
         # Generation logprobs are computed by the sampler.
         if has_sampler_outputs and (log_probs :=
                                     response_tensors.log_probs) is not None:
@@ -1017,12 +1040,16 @@ class GenerationResultBase:
             if output.prompt_logprobs and prompt_token_ids:
                 try:
                     prompt_lps = []
-                    for i, entry in enumerate(output.prompt_logprobs):
-                        if i >= len(prompt_token_ids):
+                    # Each row predicts the next token. The last row
+                    # predicts the first token that the engine generates.
+                    for pos, entry in enumerate(output.prompt_logprobs, 1):
+                        if pos > len(prompt_token_ids):
                             break
-                        token_id = prompt_token_ids[i]
                         if isinstance(entry, dict):
-                            if token_id in entry:
+                            token_id = (prompt_token_ids[pos]
+                                        if pos < len(prompt_token_ids) else
+                                        self._prompt_logprob_tail_id)
+                            if token_id is not None and token_id in entry:
                                 lp_obj = entry[token_id]
                                 lp = lp_obj.logprob if hasattr(
                                     lp_obj, 'logprob') else float(lp_obj)
@@ -1034,7 +1061,7 @@ class GenerationResultBase:
                         ppl = math.exp(-mean_lp)
                         if math.isfinite(ppl):
                             metrics_stats[MetricNames.PREFILL_PERPLEXITY] = ppl
-                except (ValueError, TypeError):
+                except (ValueError, TypeError, OverflowError):
                     logger.debug("Failed to compute prefill perplexity:\n"
                                  f"{traceback.format_exc()}")
 
@@ -1268,6 +1295,28 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                 hasattr(self.tokenizer, 'decode_incrementally')
                 and self._streaming and not self.sampling_params.use_beam_search
                 and not self._logprobs_reported_cumulatively)
+            hold_trailing_ws = self.__dict__.get('_hold_trailing_whitespace')
+            if hold_trailing_ws is None:
+                # Hold whitespace-only tokens when an excluded stop string starts
+                # with whitespace, so streaming deltas do not leak its prefix.
+                stop_opt = self.sampling_params.stop
+                stops = ([stop_opt] if isinstance(stop_opt, str) else
+                         (stop_opt or ()))
+                tok_cls = type(self.tokenizer)
+                hold_trailing_ws = (
+                    can_decode_incrementally
+                    and not self.sampling_params.include_stop_str_in_output
+                    and any(
+                        isinstance(s, str) and bool(s) and s[0].isspace()
+                        for s in stops)
+                    and getattr(tok_cls, 'decode_incrementally', None)
+                    is TransformersTokenizer.decode_incrementally
+                    and getattr(tok_cls, 'trtllm_decode_incrementally', None)
+                    is TransformersTokenizer.trtllm_decode_incrementally)
+                self.__dict__['_hold_trailing_whitespace'] = hold_trailing_ws
+            incremental_kwargs = ({
+                **kwargs, 'hold_trailing_whitespace': True
+            } if hold_trailing_ws else kwargs)
             for seq_idx, beam_output in enumerate(self._outputs):
                 output_key = id(beam_output)
                 if (not self.sampling_params.use_beam_search
@@ -1289,7 +1338,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                                 flush=True,
                                 stream_interval=self.sampling_params.
                                 _stream_interval,
-                                **kwargs))
+                                **incremental_kwargs))
                     continue
                 # A stop word matched by token id is trimmed from token_ids in
                 # _handle_sequence. If some of its ids came in earlier streamed
@@ -1319,7 +1368,7 @@ class DetokenizedGenerationResultBase(GenerationResultBase):
                         flush=(self._done
                                or beam_output.finish_reason is not None),
                         stream_interval=self.sampling_params._stream_interval,
-                        **kwargs)
+                        **incremental_kwargs)
                     beam_output._text_append_only = True
                 else:
                     beam_output.text = self.tokenizer.decode(
@@ -1475,10 +1524,6 @@ class GenerationResult(GenerationResultBase):
         assert self._executor is not None, "The executor is not set for this result."
         self._executor().abort_request(self.request_id)
         super().abort()
-
-    @property
-    def finished(self) -> bool:
-        return self._done
 
     def clear_logprob_params(self) -> None:
         # Remove temporary attribute used in executor

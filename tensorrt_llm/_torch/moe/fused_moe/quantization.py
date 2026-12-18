@@ -30,6 +30,7 @@ from tensorrt_llm._torch.mmap_utils import advise_tensor_pageout
 from tensorrt_llm._torch.modules.gated_mlp import GatedMLP
 from tensorrt_llm._torch.modules.linear import (TensorParallelMode,
                                                 load_weight_shard)
+from tensorrt_llm._torch.moe.core.cutedsl import weights as cutedsl_weights
 from tensorrt_llm._torch.moe.core.trtllm_gen import nvfp4 as trtllm_gen_nvfp4
 from tensorrt_llm._torch.moe.core.trtllm_gen.row_permutation import (
     trtllmgen_maybe_get_cached_w2_permute_indices,
@@ -219,39 +220,8 @@ def _slice_logical_tp_shard(module: torch.nn.Module, tensor: torch.Tensor,
     return _pad_tensor_to_shape(shard, tuple(dst_shape)).to(device)
 
 
-def interleave_linear_and_gate(x: torch.Tensor,
-                               group_size: int = 64,
-                               dim: int = -1) -> torch.Tensor:
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
-
-
-def interleave_gate_and_linear(x: torch.Tensor,
-                               group_size: int = 16,
-                               dim: int = -1) -> torch.Tensor:
-    """Interleave a ``[linear | gate]`` FC1 tensor into ``[gate, linear]`` groups.
-
-    Same input contract as ``interleave_linear_and_gate`` (the two halves of
-    ``dim`` are the linear/up and gate projections), but every group of
-    ``group_size`` rows leads with the gate half. ``group_size=16`` is the FC1
-    B / block-scale row order the Rubin (SM107) NVFP4 CuTe DSL kernels read.
-    """
-    sizes = x.size()
-    dim = dim % x.dim()
-    assert sizes[dim] % (group_size * 2) == 0
-    prev_sizes = sizes[:dim]
-    post_sizes = sizes[dim + 1:]
-    x = x.view(*prev_sizes, 2, sizes[dim] // (group_size * 2), group_size,
-               *post_sizes)
-    x = x.flip(dim).transpose(dim, dim + 1).contiguous().view(*sizes)
-    return x
+interleave_linear_and_gate = cutedsl_weights.interleave_linear_and_gate
+interleave_gate_and_linear = cutedsl_weights.interleave_gate_and_linear
 
 
 class EplbSupportStatus(Enum):
@@ -439,6 +409,7 @@ class FusedMoEMethodBase(ABC):
         for local_slot_id, expert_id in enumerate(load_expert_ids):
             # expert_idx is the local slot index of current rank
             expert_idx = local_slot_id
+            w1_bias = w3_bias = w2_bias = None
 
             if weight_loading_mode in [
                     MoEWeightLoadingMode.VANILLA,
@@ -565,6 +536,7 @@ class FusedMoEMethodBase(ABC):
                     device='cpu')
                 setattr(module, 'local_shared_w2_tensors',
                         local_shared_w2_tensors)
+            local_shared_w3_w1_bias_tensors = local_shared_w2_bias_tensors = None
             if module.bias:
                 if getattr(module, 'local_shared_w3_w1_bias_tensors',
                            None) is not None:
@@ -2077,6 +2049,7 @@ class WInt4AFP8FusedMoEMethod(FusedMoEMethodBase):
         assert self.device.type == "cuda"
 
         # fc31 scales
+        all_w3_w1_weight_scale_2_greater = all_w2_weight_scale_2 = None
         w4a8_custom = module.weight_loading_mode == MoEWeightLoadingMode.W4A8_CUSTOM
         has_pre_quant_scale = (module.sm_version != 90
                                or module.quant_config.pre_quant_scale
@@ -4118,9 +4091,7 @@ class NVFP4CuteDslFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         Blackwell kernels consume ``[up64, gate64]`` groups. Weights and their
         block scales go through the same permutation.
         """
-        if get_sm_version() == 107:
-            return interleave_gate_and_linear(x, group_size=16, dim=0)
-        return interleave_linear_and_gate(x, group_size=64, dim=0)
+        return cutedsl_weights.pack_nvfp4_fc1_rows(x, sm=get_sm_version())
 
     @staticmethod
     def _interleave_w3_w1_weight(dst_w3_w1_weight: torch.Tensor):
@@ -4415,7 +4386,7 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # CUDA-graph workspace must match the stored tensors.
         b12x_intermediate_size = w2_in_dim
 
-        module.b12x_wrapper = B12xMoEWrapper(
+        wrapper = B12xMoEWrapper(
             num_experts=module.num_experts,
             top_k=module.routing_method.experts_per_token,
             hidden_size=module.hidden_size,
@@ -4426,7 +4397,9 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
             quant_mode="w4a16" if is_w4a16_nvfp4 else "nvfp4",
         )
 
-        # Replace the wrapper's per-instance output buffer with a shared one.
+        # Replace the wrapper's per-instance output buffer with a shared one
+        # before overwriting ``module.b12x_wrapper`` so a same-layer refit
+        # keeps the existing weak-pool entry and output address alive.
         # Layers run sequentially on a single stream, and a multi-chunk forward
         # copies every chunk but the last out of it, the trailing ``torch.cat``
         # the last (the backend declares ``run_moe_reuses_buffers``), so a
@@ -4434,15 +4407,15 @@ class NVFP4CuteDslB12xFusedMoEMethod(NVFP4CutlassFusedMoEMethod):
         # ``(num_moe_layers - 1) * max_num_tokens * hidden_size * 2`` bytes —
         # ~2.5 GB on Nemotron-Super-120B with ``max_num_tokens=2048``,
         # ``hidden=8192``, bf16, 80 MoE layers.
-        if module.b12x_wrapper._moe_output is not None:
-            buf = module.b12x_wrapper._moe_output
+        if wrapper._moe_output is not None:
+            buf = wrapper._moe_output
             key = (buf.shape[0], buf.shape[1], buf.dtype, str(buf.device))
-            shared = _SHARED_MOE_OUTPUT_BUF.get(key)
-            if shared is None:
-                _SHARED_MOE_OUTPUT_BUF[key] = buf
-            else:
+            shared = _SHARED_MOE_OUTPUT_BUF.setdefault(key, buf)
+            if shared is not buf:
                 # Free the freshly allocated buffer; reuse the existing one.
-                module.b12x_wrapper._moe_output = shared
+                wrapper._moe_output = shared
+
+        module.b12x_wrapper = wrapper
 
         logger.info_once(
             f"NVFP4CuteDslB12xFusedMoEMethod active: hidden={module.hidden_size}, "

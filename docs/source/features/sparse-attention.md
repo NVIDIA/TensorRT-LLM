@@ -364,6 +364,9 @@ DeepSeek-V4.1 selects `CSA2SparseAttentionConfig` from its checkpoint. Keep
 checkpoint compression ratios, KV/index source ownership, window and Top-K
 geometry intact; CSA2 is model-native rather than a switch for arbitrary MLA models.
 
+CSA2 automatically checks for page changes on the CPU during steady decode.
+It uses NumPy when the native check is unavailable or the inputs are unsupported.
+
 ```yaml
 sparse_attention_config:
   algorithm: csa2
@@ -396,6 +399,11 @@ the default provider for any dtype; PrimTS reads both SWA records. Context and
 generation instances of a disaggregated deployment must use the same dtype, and with
 `fp8` the same `TRTLLM_CSA2_SWA_FP8_AMAX` storage scale: a peer whose SWA records differ
 is rejected when it registers.
+
+CSA2 context preparation uses the main Python bindings to pack shared KV staging
+offsets and scan mapped page-table bounds on the CPU. Small shared plans are
+packed in Python. Packing and page scanning fall back independently when their
+native helper is unavailable or declines the input.
 
 Candidate-consumer layers (index-source layers after the checkpoint's
 `candidate_source_layer_id`; the released checkpoint has them) score their

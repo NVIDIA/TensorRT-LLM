@@ -2657,11 +2657,17 @@ def test_trtllm_gen_moe_balanced_dummy_topk_balances_across_pure_ep_ranks(
             1.5,
             use_dp=False)
 
+    if ep_size >= top_k:
+        ranks = (ids // local_num_experts).tolist()
+        assert all(len(set(row)) == top_k for row in ranks)
     counts = torch.bincount(ids.reshape(-1), minlength=num_experts)
     assert int(counts.max().item()) - int(counts.min().item()) <= 1
     per_rank = counts.view(ep_size, local_num_experts).sum(dim=1)
-    assert int(per_rank.max().item()) - int(
-        per_rank.min().item()) <= local_num_experts
+    if (num_tokens * top_k) % num_experts == 0:
+        assert int(per_rank.max().item()) == int(per_rank.min().item())
+    else:
+        assert int(per_rank.max().item()) - int(
+            per_rank.min().item()) <= local_num_experts
 
 
 def test_fp4_moe_tunes_on_dummy_topk_and_runs_on_runtime_topk(monkeypatch):
@@ -3628,7 +3634,8 @@ def test_deep_gemm_jit_share_builds_each_kernel_once(tmp_path, monkeypatch):
                               argv,
                               env=dict(env, **extra_env),
                               capture_output=True,
-                              text=True)
+                              text=True,
+                              timeout=60)
 
     def builds() -> int:
         return calls.read_text().count("--cubin") if calls.exists() else 0
@@ -3697,7 +3704,8 @@ def test_deep_gemm_jit_share_builds_here_when_the_directory_fails(
                          argv,
                          env=env,
                          capture_output=True,
-                         text=True)
+                         text=True,
+                         timeout=60)
     assert run.returncode == 0, run.stderr
     assert output.read_text() == "eno lenrek"
     assert calls.read_text().count("--cubin") == 1

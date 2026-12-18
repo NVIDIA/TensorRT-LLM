@@ -4,6 +4,7 @@
 
 import gc
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -15,11 +16,13 @@ from tensorrt_llm import LLM, SamplingParams
 from tensorrt_llm._torch.speculative.mtp import MTPSpecMetadata
 from tensorrt_llm._torch.speculative.target_logprobs import (
     OUTPUT_KEY,
+    UNAVAILABLE_KEY,
     combine_shard_stats,
     publish_target_logprobs,
     shard_stats,
     target_logprobs,
 )
+from tensorrt_llm._torch.speculative.vocab_parallel import VocabShardedLogits
 from tensorrt_llm.llmapi import Eagle3DecodingConfig, KvCacheConfig, MTPDecodingConfig
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
@@ -180,10 +183,13 @@ def test_batch_shapes_do_not_compile_new_kernels():
 
 
 @needs_gpu
-def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
+def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Through a real metadata object: steps that cannot hold a request publish nothing; a graph captured while no
     request asks (every divisor 0) still scores, at replay, the requests that ask afterwards, because the divisors
-    are device buffers updated in place and the capture step publishes."""
+    are device buffers updated in place and the capture step publishes. A step whose logits are vocabulary shards
+    (DFlash and DSpark sampling on the shard) is scored through the per-rank statistics and one all-gather."""
     torch.manual_seed(4)
     batch, width, vocab = 2, 3, 151936
     config = MTPDecodingConfig(num_nextn_predict_layers=width)
@@ -226,6 +232,39 @@ def test_a_captured_graph_scores_whatever_its_divisors_hold_at_replay():
             logits.cpu(), tokens.cpu(), lens.cpu(), torch.tensor(values), 0, width
         )
         torch.testing.assert_close(scores.cpu().double(), expected, atol=2e-4, rtol=1e-5)
+
+    # Rank 0 of a tensor-parallel pair; the patched all-gather adds rank 1's statistics.
+    half = vocab // 2
+    divisors.copy_(torch.tensor([1.0, 0.7]))
+    mapping = SimpleNamespace(tp_size=2, enable_attention_dp=False)
+    head = SimpleNamespace(col_base=0, vocab_size=vocab, lm_head=SimpleNamespace(mapping=mapping))
+    other_rank = shard_stats(
+        logits[:, half:].contiguous(), tokens, lens, divisors, num_contexts=0, width=width,
+        col_base=half, vocab_size=vocab,
+    )  # fmt: skip
+    monkeypatch.setattr(
+        "tensorrt_llm._torch.distributed.allgather",
+        lambda stats, mapping, dim: torch.cat([stats, other_rank]),
+    )
+    shard = VocabShardedLogits(head, logits[:, :half].contiguous())
+    sharded = {"new_tokens": tokens, "new_tokens_lens": lens}
+    publish_target_logprobs(sharded, shard, meta, 0)
+    expected = _reference(
+        logits.cpu(), tokens.cpu(), lens.cpu(), torch.tensor([1.0, 0.7]), 0, width
+    )
+    torch.testing.assert_close(sharded[OUTPUT_KEY].cpu().double(), expected, atol=2e-4, rtol=1e-5)
+    # Shards are not scored under attention DP, nor without the head that says which columns they hold.
+    mapping.enable_attention_dp = True
+    refused = {"new_tokens": tokens, "new_tokens_lens": lens}
+    publish_target_logprobs(refused, shard, meta, 0)
+    headless = {"new_tokens": tokens, "new_tokens_lens": lens, "logits_vocab_shard": True}
+    publish_target_logprobs(headless, logits, meta, 0)
+    # Neither is a logits tensor the scorer can read: an absent input, and an object that is no tensor.
+    absent, foreign = ({"new_tokens": tokens, "new_tokens_lens": lens} for _ in range(2))
+    publish_target_logprobs(absent, None, meta, 0)
+    publish_target_logprobs(foreign, object(), meta, 0)
+    for out in (refused, headless, absent, foreign):
+        assert OUTPUT_KEY not in out and UNAVAILABLE_KEY in out
 
 
 @needs_gpu
@@ -342,8 +381,6 @@ def test_greedy_request_decodes_the_same_tokens_with_and_without_logprobs(tmp_pa
 @pytest.mark.cpu_only
 def test_first_token_scalar_logprob_converts_to_dict_with_unknown_rank():
     """A scalar score from a speculative context worker keeps its value; its rank is unknown, not 1."""
-    from types import SimpleNamespace
-
     from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
 
     params = SimpleNamespace(first_gen_log_probs=[-1.2], first_gen_tokens=[7])

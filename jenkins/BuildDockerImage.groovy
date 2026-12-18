@@ -22,6 +22,8 @@ import groovy.transform.Field
 // Docker image registry
 IMAGE_NAME = "artifactory.nvidia.com/sw-tensorrt-llm-docker-local/tensorrt-llm-staging"
 NGC_IMAGE_NAME = "${IMAGE_NAME}/ngc"
+// Proxy for nvcr.io on artifactory.nvidia.com. Its "docker" repository does not proxy nvcr.io.
+NVCR_PROXY_PREFIX = "artifactory.nvidia.com/nvcr-remote/"
 // K8s secret in namespace sw-tensorrt for pulling from artifactory.nvidia.com
 ARTIFACTORY_IMAGE_PULL_SECRET = "trtllm-artifactory"
 
@@ -536,7 +538,7 @@ def buildImage(config, imageKeyToTag, versionOverride)
         customImageWithTag = "${NGC_IMAGE_NAME}:${customTag}"
     }
 
-    args += " GITHUB_MIRROR=https://urm.nvidia.com/artifactory/github-go-remote"
+    args += " GITHUB_MIRROR=https://artifactory.nvidia.com/artifactory/github-go-remote"
     // Also reaches the dependent ngc-devel build (it shares `args`), where install_base.sh runs.
     if (target == "ngc-release") {
         args += " IS_NGC_RELEASE=1"
@@ -622,8 +624,8 @@ def buildImage(config, imageKeyToTag, versionOverride)
         }
 
         // Replace the base image and triton image with the internal mirror
-        BASE_IMAGE = BASE_IMAGE.replace("nvcr.io/", "urm.nvidia.com/docker/")
-        TRITON_IMAGE = TRITON_IMAGE.replace("nvcr.io/", "urm.nvidia.com/docker/")
+        BASE_IMAGE = BASE_IMAGE.replace("nvcr.io/", NVCR_PROXY_PREFIX)
+        TRITON_IMAGE = TRITON_IMAGE.replace("nvcr.io/", NVCR_PROXY_PREFIX)
 
         // Gated by BOLT_OVERLAY_ENABLED: when the overlay is enabled the
         // raw build is published to <tag>-noprofiles and the CANONICAL <tag> is
@@ -787,6 +789,7 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
         ciImageRockyPy312:   "Build CI Image (RockyLinux8 Python312)",
         ciImageRockyPy314:   "Build CI Image (RockyLinux8 Python314)",
         ciImageSBSAUbuntu:   "Build CI Image (SBSA Ubuntu24.04 Python312)",
+        ciImageSBSAUbuntu26: "Build CI Image (SBSA Ubuntu26.04 Python314)",
         ngcReleaseX86:       "Build NGC devel And release (x86_64)",
         ngcReleaseSBSA:      "Build NGC devel And release (SBSA)",
     ]
@@ -825,6 +828,12 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
             target: "ubuntu24",
             args: "PYTHON_VERSION=3.12.3",
             postTag: "-py312",
+        ],
+        (stageNames.ciImageSBSAUbuntu26): [
+            arch: "arm64",
+            target: "ubuntu26",
+            args: "PYTHON_VERSION=3.14.3",
+            postTag: "-py314",
         ],
         (stageNames.ngcReleaseX86): [
             target: "ngc-release",
@@ -880,6 +889,7 @@ def launchBuildJobs(pipeline, globalVars, imageKeyToTag) {
     if (buildCiImage) {
         enabledStages += [
             stageNames.ciImageX86, stageNames.ciImageSBSA, stageNames.ciImageSBSAUbuntu,
+            stageNames.ciImageSBSAUbuntu26,
             stageNames.ciImageRockyPy312, stageNames.ciImageRockyPy314,
         ]
     }
