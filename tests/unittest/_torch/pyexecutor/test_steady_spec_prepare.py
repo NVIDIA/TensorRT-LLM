@@ -204,9 +204,12 @@ def test_staged_rng_matches_uploaded_rng(b, t, host_slab, mode):
 
 def _rng_meta():
     """Just enough of SpecMetadata to run _populate_request_rng_state."""
-    from tensorrt_llm._torch.speculative.interface import SpecMetadata
+    from tensorrt_llm._torch.pyexecutor.sampler.seed_manager import (
+        DEFAULT_SAMPLING_SEED,
+        _SeedManager,
+    )
 
-    meta = types.SimpleNamespace(
+    return types.SimpleNamespace(
         is_all_greedy_sample=False,
         max_num_requests=BATCH,
         request_seeds=None,
@@ -215,12 +218,9 @@ def _rng_meta():
         offsets=None,
         temperatures=None,
         pack_rng_uploads=False,
-        _rng_window_counter={},
-        _rng_slot_owner={},
+        _rng_state=_SeedManager(global_seed=DEFAULT_SAMPLING_SEED),
         rng_accept_slot=3,
     )
-    meta._take_rng_window_offsets = lambda *args: SpecMetadata._take_rng_window_offsets(meta, *args)
-    return meta
 
 
 @pytest.mark.parametrize("uniform", [True, False], ids=["deferred", "uploaded"])
@@ -302,7 +302,7 @@ def test_populate_before_stage_matches_the_upload(uniform):
             ("offsets", sum(rows)),
         ):
             assert torch.equal(getattr(staged, name)[:n], getattr(uploaded, name)[:n]), (step, name)
-        assert staged._rng_window_counter == uploaded._rng_window_counter
+        assert staged._rng_state.snapshot_state() == uploaded._rng_state.snapshot_state()
 
 
 def _manager(pools=2, rows=4, max_blocks=16):
