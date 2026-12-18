@@ -13,13 +13,18 @@ from tensorrt_llm._torch.pyexecutor.disagg_gen_prefetch import (
     DISAGG_GEN_PREFETCH_REQUESTS_ENV,
     PRIORITIZE_FIRST_TOKEN_ENV,
     disagg_gen_prefetch_leases,
+    overlap_prefetch_slots,
+    resolve_disagg_gen_prefetch_requests,
     set_model_default,
 )
 from tensorrt_llm._torch.pyexecutor.executor_request_queue import RequestQueueItem
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
+    KVCacheManagerV2,
     _compute_index_mapper_capacity,
 )
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
 from tensorrt_llm._torch.pyexecutor.py_executor import PyExecutor
+from tensorrt_llm._torch.pyexecutor.scheduler.scheduler_v2 import KVCacheV2Scheduler
 from tensorrt_llm._torch.pyexecutor.scheduler.waiting_queue import FCFSWaitingQueue
 from tensorrt_llm.bindings.executor import RequestType
 from tensorrt_llm.executor.request import DEFAULT_REQUEST_PRIORITY
@@ -81,7 +86,7 @@ def _pop(ex, items, num_active):
     queue = FCFSWaitingQueue()
     queue.add_requests(items)
     popped, placement = ex._pop_from_waiting_queue(queue, num_active)
-    assert placement == {}
+    assert placement is None
     return [i.id for i in popped], [i.id for i in queue]
 
 
@@ -95,3 +100,153 @@ def test_prefetch_admits_one_more_generation_request():
     assert _pop(ex, items, 0) == (list(range(1, mbs + 2)), [mbs + 2])
     # Full including the prefetch slot.
     assert _pop(ex, [_item(1, GEN)], mbs + 1) == ([], [1])
+
+
+def test_overlap_prefetch_never_widens_pools(monkeypatch: pytest.MonkeyPatch) -> None:
+    mapping = Mapping(world_size=2, tp_size=2)
+    set_model_default(4, use_overlap_headroom=True)
+    assert overlap_prefetch_slots(4, False) == 4
+    assert overlap_prefetch_slots(4, True) == 3
+    assert overlap_prefetch_slots(1, True) == 0
+    monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "8")
+    assert overlap_prefetch_slots(32, True) == 4
+    assert (
+        resolve_disagg_gen_prefetch_requests(
+            is_disagg=True, enable_attention_dp=False, has_pp=False
+        )
+        == 0
+    )
+    assert disagg_gen_prefetch_leases(is_disagg=True, mapping=mapping) == 0
+    monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "1")
+    assert overlap_prefetch_slots(32, True) == 1
+    monkeypatch.setenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV, "0")
+    assert overlap_prefetch_slots(32, False) == 0
+    monkeypatch.delenv(DISAGG_GEN_PREFETCH_REQUESTS_ENV)
+    monkeypatch.setenv(DISABLE_ENV, "1")
+    assert overlap_prefetch_slots(4, False) == 0
+    monkeypatch.delenv(DISABLE_ENV)
+    # The next model uses the original dedicated prefetch slots.
+    set_model_default(1)
+    assert disagg_gen_prefetch_leases(is_disagg=True, mapping=mapping) == 1
+    assert (
+        resolve_disagg_gen_prefetch_requests(is_disagg=True, enable_attention_dp=True, has_pp=False)
+        == 0
+    )
+
+
+def _overlap_executor():
+    set_model_default(4, use_overlap_headroom=True)
+    ex = _executor(2, 0)
+    ex.scheduler = Mock(spec=KVCacheV2Scheduler)
+    ex.scheduler.prioritizes_first_token_gen = False
+    ex.dist.pp_size = ex.dist.cp_size = 1
+    ex._gen_preemption = None
+    ex.model_engine = Mock(enable_overlap_headroom=True)
+    ex.kv_cache_transceiver = Mock(consumes_transfer_buffer=False)
+    ex._is_kv_manager_v2 = True
+    return ex
+
+
+@pytest.mark.parametrize(
+    "gate",
+    [
+        "scheduler",
+        "first",
+        "benchmark",
+        "cp",
+        "pp",
+        "preemption",
+        "headroom",
+        "buffer",
+        "sync",
+        "v1",
+    ],
+)
+def test_overlap_prefetch_gates(gate: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    ex = _overlap_executor()
+    if gate == "scheduler":
+        ex.scheduler = Mock()
+    elif gate == "first":
+        ex.scheduler.prioritizes_first_token_gen = True
+    elif gate == "benchmark":
+        ex.is_benchmark_disagg = True
+    elif gate == "cp":
+        ex.dist.cp_size = 2
+    elif gate == "pp":
+        ex.dist.pp_size = 2
+    elif gate == "preemption":
+        ex._gen_preemption = Mock()
+    elif gate == "headroom":
+        ex.model_engine.enable_overlap_headroom = False
+    elif gate == "buffer":
+        ex.kv_cache_transceiver.consumes_transfer_buffer = True
+    elif gate == "sync":
+        monkeypatch.setenv("TRTLLM_DISABLE_KV_CACHE_TRANSFER_OVERLAP", "1")
+    else:
+        ex._is_kv_manager_v2 = False
+    ex._configure_overlap_prefetch()
+    assert ex._get_request_admission_capacity() == 2
+    ex.scheduler.set_prefetch_batch_size.assert_not_called()
+
+
+def test_overlap_charges_retiring_requests_once() -> None:
+    ex = _overlap_executor()
+    ex._configure_overlap_prefetch()
+    assert ex._get_request_admission_capacity() == 4
+    ex.scheduler.set_prefetch_batch_size.assert_called_once_with(2)
+    ex.active_requests = [Mock(), Mock()]
+    assert _pop(ex, [_item(i, GEN) for i in range(3)], 1) == ([0, 1], [2])
+    blocker = _item(2, GEN)
+    blocker.child_req_ids = [12]
+    assert _pop(ex, [_item(1, GEN), blocker, _item(3, GEN)], 1) == ([1], [2, 3])
+
+
+def test_full_batch_poll_requires_resident_decodes_and_no_early_finish() -> None:
+    ex = _overlap_executor()
+    ex._configure_overlap_prefetch()
+    ex.kv_cache_manager = Mock()
+    ex.kv_cache_manager.is_request_active.return_value = True
+    ex.active_requests = [
+        SimpleNamespace(
+            state_value=LlmRequestState.GENERATION_IN_PROGRESS.value,
+            py_request_id=i,
+            is_disagg_generation_transmission_in_progress=False,
+        )
+        for i in range(2)
+    ]
+    assert ex._gen_transfer_batch_full()
+    for generation_only in (False, True):
+        incoming = SimpleNamespace(
+            is_disagg_generation_transmission_in_progress=True,
+            is_generation_only_request=generation_only,
+            context_phase_params=None,
+            py_max_new_tokens=2,
+        )
+        ex.active_requests.append(incoming)
+        assert not ex._gen_transfer_batch_full()
+        incoming.context_phase_params = SimpleNamespace(first_gen_tokens=[42])
+        assert not ex._gen_transfer_batch_full()
+        ex.active_requests.pop()
+    ex.kv_cache_manager.is_request_active.return_value = False
+    assert not ex._gen_transfer_batch_full()
+
+
+def test_prefetch_counts_shared_gpu_pool_slots() -> None:
+    manager = Mock()
+    manager._gpu_slots_per_block.return_value = {0: 2, 1: 1}
+    manager._get_storage_statistics.return_value = [Mock(available=5), Mock(available=3)]
+    assert KVCacheManagerV2.num_free_gpu_blocks(manager) == 2
+
+
+def test_gpu_only_prefetch_protects_multi_block_growth_and_speculative_lead() -> None:
+    manager = Mock(has_cache_tier_below_gpu=False, _reserves_completion=False, tokens_per_block=4)
+    manager.kv_cache_map = {0: SimpleNamespace(num_blocks=1), 1: SimpleNamespace(num_blocks=3)}
+    manager._completion_end.side_effect = lambda req: req.end
+    manager._completion_lead.return_value = 1
+    requests = [SimpleNamespace(py_request_id=0, end=8), SimpleNamespace(py_request_id=1, end=11)]
+    assert not KVCacheManagerV2.prefetch_growth_fits(manager, requests, 1)
+    assert KVCacheManagerV2.prefetch_growth_fits(manager, requests, 2)
+    requests[1].end += 1
+    assert not KVCacheManagerV2.prefetch_growth_fits(manager, requests, 2)
+    manager.has_cache_tier_below_gpu = True
+    assert KVCacheManagerV2.prefetch_growth_fits(manager, requests, 1)

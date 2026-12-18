@@ -560,6 +560,9 @@ class RuntimeHooks:
     # MV2-EXCEPTION(modelcore): engine scheduler - disagg_gen_prefetch_requests: extra generation-only admissions beyond
     # max_batch_size so KV lands while decoding; read before any pool is sized.
     disagg_gen_prefetch_requests: int = 0
+    # Use the overlap slots for prefetch, including on attention-DP workers.
+    # MV2-EXCEPTION(modelcore): engine scheduler - the engine sizes the pools before admission.
+    disagg_gen_prefetch_in_headroom: bool = field(default=False, kw_only=True)
     # A disaggregated generation worker's KV cache manager V2 with no tier below GPU reserves each admitted
     # generation-only request's completion headroom (and frees a failed admission's matched pages). The KV cache
     # creator passes it to the target manager; TRTLLM_DISAGG_GEN_COMPLETION_RESERVATION=1 / 0 overrides it either way.

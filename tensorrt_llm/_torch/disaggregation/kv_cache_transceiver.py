@@ -358,6 +358,10 @@ class KvCacheTransceiver(ABC):
     # timeout/cancellation sweeps. Implementations must set this attribute.
     kv_transfer_timeout_ms: Optional[int]
 
+    def gen_poll_idle(self) -> bool:
+        """Return true only when all receive ranks agreed that polling can wait."""
+        return False
+
     @property
     def pipeline_transfer_enabled(self) -> bool:
         """Whether pipelined prefill-transfer is enabled."""

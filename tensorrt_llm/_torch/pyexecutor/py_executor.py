@@ -18,8 +18,8 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from enum import IntEnum
 from queue import Queue
 from typing import (TYPE_CHECKING, Callable, Dict, Iterable, Iterator, List,
-                    Literal, NoReturn, Optional, Sequence, Set, Tuple, Union,
-                    cast, overload)
+                    Literal, NamedTuple, NoReturn, Optional, Sequence, Set,
+                    Tuple, Union, cast, overload)
 
 import numpy as np
 import torch
@@ -133,6 +133,7 @@ from .conversation_activity import ConversationActivityTracker
 from .cuda_graph_runner import (ADPShapeAgreement, CUDAGraphRunner,
                                 DSparkCUDAGraphRunner)
 from .disagg_adapter import PyExecutorEffects, PyExecutorRequestRegistry
+from .disagg_gen_prefetch import overlap_prefetch_slots
 from .dwdp import DwdpManager
 from .engine.model_setup import DYNAMO_RECOMPILE_LIMIT
 from .engine.multimodal import (_validate_multimodal_input,
@@ -484,6 +485,84 @@ _UNBOUNDED_PAUSE_MAX_INPUT_LEN = 0x7fffffff
 # there (2**128 - 2**103, exact in float64). The bound of an embedding bias value, which every
 # submission route narrows to float32 (read per bias entry).
 _FLOAT32_OVERFLOW = 2.0**128 - 2.0**103
+
+
+class _AdpRouting(NamedTuple):
+    """What ``ADPRouter.route_requests`` takes for one admission pass."""
+    rank_states: List[RankState]
+    rank_cap: int
+    # Request id -> rank the router planned; empty when none are planned.
+    placement: Dict[int, int]
+
+
+def _is_lone_generation_only(item: RequestQueueItem) -> bool:
+    """Whether a queued request is generation-only and has no child requests."""
+    return (item.request is not None and not item.child_req_ids
+            and item.request.request_type
+            == RequestType.REQUEST_TYPE_GENERATION_ONLY)
+
+
+class _GenerationOnlyRun(WaitingQueue):
+    """The lone generation-only requests at the head of a waiting queue.
+
+    Offers the part of ``WaitingQueue`` that ``ADPRouter.pop_requests`` uses;
+    peeking or popping past those requests raises.
+    """
+
+    def __init__(self, queue: WaitingQueue) -> None:
+        self._queue = queue
+        self.queued_load = queue.queued_load
+
+    def add_request(self, request: RequestQueueItem) -> None:
+        self._queue.add_request(request)
+
+    def add_requests(self, requests: Iterable[RequestQueueItem]) -> None:
+        self._queue.add_requests(requests)
+
+    def prepend_request(self, request: RequestQueueItem) -> None:
+        self._queue.prepend_request(request)
+
+    def _remove_queued(self, request_ids: set[int]) -> None:
+        # The inherited remove_by_ids updates our shared queued_load once.
+        self._queue._remove_queued(request_ids)
+
+    def __bool__(self) -> bool:
+        return bool(self._queue) and _is_lone_generation_only(
+            self._queue.peek_request())
+
+    def __len__(self) -> int:
+        return len(self.peek_requests(len(self._queue)))
+
+    def __iter__(self) -> Iterator[RequestQueueItem]:
+        return iter(self.peek_requests(len(self._queue)))
+
+    def peek_request(self) -> RequestQueueItem:
+        if not self:
+            raise IndexError("no generation-only request heads the queue")
+        return self._queue.peek_request()
+
+    def peek_requests(self, k: int) -> List[RequestQueueItem]:
+        run = []
+        for item in self._queue.peek_requests(k):
+            if not _is_lone_generation_only(item):
+                break
+            run.append(item)
+        return run
+
+    def pop_request(self) -> RequestQueueItem:
+        if not self:
+            raise IndexError("no generation-only request heads the queue")
+        return self._queue.pop_request()
+
+    def prepend_requests(self, requests: Iterable[RequestQueueItem]) -> None:
+        self._queue.prepend_requests(requests)
+
+    def admission_groups(self, requests: List[RequestQueueItem]) -> List[int]:
+        return self._queue.admission_groups(requests)
+
+    def mark_admitted(self, requests: Iterable[RequestQueueItem]) -> None:
+        self._queue.mark_admitted(requests)
+
 
 # Period of the native MPI progress thread that pipeline-parallel ranks run;
 # a value <= 0 disables the thread, and a value above the maximum is malformed.
@@ -1089,6 +1168,7 @@ class PyExecutor:
     # Generation-only requests admitted beyond max_num_active_requests; set at
     # construction.
     disagg_gen_prefetch_requests = 0
+    _prefetch_in_headroom = False
     # The executor-thread CPU pin's remask thread and its stop event; set by
     # host_stall.arm_executor_thread.
     _pin_remask_stop: Optional[threading.Event] = None
@@ -2156,6 +2236,8 @@ class PyExecutor:
                 self._disagg_transfer_admission_controller)
         self.is_benchmark_disagg = (self.benchmark_req_queues_size > 0
                                     and self.kv_cache_transceiver is not None)
+        if model_hooks.disagg_gen_prefetch_in_headroom:
+            self._configure_overlap_prefetch()
         # True while the benchmark disagg fill phase is in progress (waiting
         # for all benchmark requests to complete KV transfer before the first
         # forward pass).  Cleared by _check_benchmark_disagg_gate when the
@@ -7834,7 +7916,8 @@ class PyExecutor:
         new_requests = self._progress_context_cancellations(new_requests)
         new_requests = self._cancel_waiting_disagg_requests(new_requests)
         self.disagg.prepare_context_schedulable(new_requests)
-        self.disagg.poll_gen_transfers()
+        self.disagg.poll_gen_transfers(
+            batch_full=self._gen_transfer_batch_full())
         if self.disagg.needs_post_poll_gen_cancellation:
             # Apply same-iteration decisions without a second empty TP vote.
             new_requests = self._cancel_waiting_disagg_requests(new_requests)
@@ -11980,6 +12063,25 @@ class PyExecutor:
                         getattr(ifb, name)
                         for name in RankIterStatsPayload._QUEUED_FIELDS))
 
+    def _configure_overlap_prefetch(self) -> None:
+        """Use existing overlap slots only when running decodes keep their seats."""
+        self.disagg_gen_prefetch_requests = 0
+        self._prefetch_in_headroom = False
+        if (isinstance(self.scheduler, KVCacheV2Scheduler)
+                and not self.scheduler.prioritizes_first_token_gen
+                and not self.is_benchmark_disagg and self.dist.cp_size == 1
+                and self._gen_preemption is None
+                and self.model_engine.enable_overlap_headroom
+                and transfer_window_bypass_eligible(self.kv_cache_transceiver,
+                                                    self.dist,
+                                                    self._is_kv_manager_v2)):
+            self.disagg_gen_prefetch_requests = overlap_prefetch_slots(
+                self.max_num_active_requests, self.enable_attention_dp)
+            if self.disagg_gen_prefetch_requests:
+                self.scheduler.set_prefetch_batch_size(
+                    self.max_num_active_requests)
+                self._prefetch_in_headroom = True
+
     def _get_request_admission_capacity(self) -> int:
         """Return the maximum number of distinct requests admitted at once."""
         if self.enable_attention_dp:
@@ -12007,9 +12109,7 @@ class PyExecutor:
             used += 1 + len(item.child_req_ids or ())
             if used <= regular:
                 continue
-            request = item.request
-            if (item.child_req_ids or request is None or request.request_type
-                    != RequestType.REQUEST_TYPE_GENERATION_ONLY):
+            if not _is_lone_generation_only(item):
                 cut = idx
                 break
         if cut < len(new_requests):
@@ -12232,14 +12332,10 @@ class PyExecutor:
         waiting_queue: WaitingQueue,
         total_num_active_requests: int,
         all_rank_states: Optional[List[RankState]] = None
-    ) -> Tuple[List[RequestQueueItem], Dict[int, int]]:
-        """Pop requests from waiting_queue based on available capacity.
-
-        Returns the requests and, with attention DP, the ranks the router
-        planned for them (request id -> rank; empty when none are planned).
-        """
+    ) -> Tuple[List[RequestQueueItem], Optional[_AdpRouting]]:
+        """Pop requests and return the rank loads, cap and placement for ADP."""
         admission_capacity = self._get_request_admission_capacity()
-
+        prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
         max_new_requests = admission_capacity - total_num_active_requests
 
         # Benchmark disagg fill-phase admission throttle (slow-start ramp).
@@ -12266,14 +12362,46 @@ class PyExecutor:
             kv_balance = not (self.is_warmup or
                               (self.is_benchmark_disagg
                                and self._benchmark_fill_phase_active))
-            return self.adp_router.pop_requests(waiting_queue,
-                                                all_rank_states,
-                                                max_new_requests,
-                                                self.max_num_active_requests,
-                                                kv_balance=kv_balance)
+            assert all_rank_states is not None
+            queue = waiting_queue
+            rank_states = all_rank_states
+            rank_cap = self.max_num_active_requests
+            if prefetch:
+                # Raise the cap only for a leading run that needs extra slots.
+                # Retiring requests still own overlap slots on their ranks.
+                # An extra receive on one rank cannot consume another rank's seat.
+                max_new_requests = sum(
+                    max(0, rank_cap - state.num_active_requests)
+                    for state in rank_states)
+                room = max_new_requests
+                run = _GenerationOnlyRun(waiting_queue)
+                if not waiting_queue:
+                    rank_cap += prefetch
+                elif len(run.peek_requests(room + 1)) > room:
+                    queue = run
+                    rank_cap += prefetch
+                    rank_states = [
+                        dataclasses.replace(
+                            state,
+                            num_active_requests=state.num_active_requests +
+                            min(state.num_retiring_requests, prefetch))
+                        for state in all_rank_states
+                    ]
+                    max_new_requests = sum(
+                        max(0, rank_cap - state.num_active_requests)
+                        for state in rank_states)
+            new_requests, placement = self.adp_router.pop_requests(
+                queue,
+                rank_states,
+                max_new_requests,
+                rank_cap,
+                kv_balance=kv_balance)
+            return new_requests, _AdpRouting(rank_states, rank_cap, placement)
         mm_admission = getattr(self, "_mm_encoder_item_scheduling_enabled",
                                False)
-        prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
+        if prefetch and self._prefetch_in_headroom:
+            retiring = len(self.active_requests) - total_num_active_requests
+            max_new_requests -= min(prefetch, max(0, retiring))
         # The KV prefetch limit and the multimodal encoder admission may put
         # popped requests back, so they report admissions themselves.
         new_requests = get_from_waiting_queue(
@@ -12288,12 +12416,12 @@ class PyExecutor:
         if not mm_admission:
             if prefetch > 0:
                 waiting_queue.mark_admitted(new_requests)
-            return new_requests, {}
+            return new_requests, None
         # Deferred requests go back with their arrival order, so only the rest are admitted.
         admitted = (self._apply_mm_encoder_admission(
             waiting_queue, new_requests) if new_requests else [])
         waiting_queue.mark_admitted(admitted)
-        return admitted, {}
+        return admitted, None
 
     def _publish_adp_iter_stats(self, all_rank_states: List[RankState],
                                 idle_wait_follows: bool) -> None:
@@ -12331,6 +12459,21 @@ class PyExecutor:
                 # from it (see _plan_idle_heartbeat_wait).
                 self._publish_rank_observations(all_rank_states)
                 return
+
+    def _gen_transfer_batch_full(self) -> bool:
+        """Only a full resident decode batch can defer an idle receive poll."""
+        if not self._prefetch_in_headroom or self.enable_attention_dp:
+            return False
+        generating = LlmRequestState.GENERATION_IN_PROGRESS.value
+        resident = self.kv_cache_manager.is_request_active
+        # Connector loads share the transfer state and may have no context parameters.
+        # A generation-first receive can finish on arrival even without a free seat.
+        if any(req.is_disagg_generation_transmission_in_progress
+               for req in self.active_requests):
+            return False
+        return sum(
+            1 for req in self.active_requests if req.state_value == generating
+            and resident(req.py_request_id)) >= self.max_num_active_requests
 
     @nvtx_range("_fetch_new_requests")
     def _fetch_new_requests(
@@ -12493,7 +12636,7 @@ class PyExecutor:
                 preemption.maybe_log()
 
         # 3. Pop requests from waiting queue
-        new_requests, placement = self._pop_from_waiting_queue(
+        new_requests, routing = self._pop_from_waiting_queue(
             waiting_queue, total_num_active_requests, all_rank_states)
 
         # 4. Update performance metrics (before DP scheduling to clear all start_times)
@@ -12511,10 +12654,11 @@ class PyExecutor:
             if new_requests:
                 self.adp_router.gather_prefix_matches(new_requests)
 
+            assert routing is not None
             all_ranks_new_requests, self.expected_num_active_requests = \
                 self.adp_router.route_requests(
-                    all_rank_states, new_requests,
-                    self.max_num_active_requests, placement=placement)
+                    routing.rank_states, new_requests,
+                    routing.rank_cap, placement=routing.placement)
             self.request_broadcaster.deliver_prompts(all_ranks_new_requests)
             new_requests_cur_rank = all_ranks_new_requests[self.dist.tp_rank]
 
@@ -14028,13 +14172,18 @@ class PyExecutor:
             # test below, and a rank holding surplus requests needs no dummy,
             # so tolerate the surplus. Asserting here took down the executor
             # event loop on every affected rank at once, leaving the survivors
-            # to HangDetector-abort.
-            logger.warning(
-                f"routable active_requests "
-                f"({num_routable_active_requests}) exceeds "
-                f"expected_num_active_requests "
-                f"({expected_num_active_requests}); tolerating (a busy rank "
-                f"needs no attention-DP dummy).")
+            # to HangDetector-abort. With receive-ahead, a surplus of up to its
+            # slots is expected: the router's cap includes them only while the
+            # queue head is generation-only.
+            prefetch = getattr(self, "disagg_gen_prefetch_requests", 0)
+            if not (prefetch and num_routable_active_requests
+                    <= self.max_num_active_requests + prefetch):
+                logger.warning(
+                    f"routable active_requests "
+                    f"({num_routable_active_requests}) exceeds "
+                    f"expected_num_active_requests "
+                    f"({expected_num_active_requests}); tolerating (a busy "
+                    f"rank needs no attention-DP dummy).")
             expected_num_active_requests = num_routable_active_requests
 
         num_active_request = self._count_schedulable_active_requests()
@@ -14202,9 +14351,9 @@ class PyExecutor:
         # recovery while peers still need this owner to participate in forward.
         if self.expected_num_active_requests <= 0:
             return
-        # This path can still hold active requests, so respect the same cap
-        # that `_pad_attention_dp_dummy_request` asserts against.
-        if len(self.active_requests) >= self.max_num_active_requests:
+        # A rank can hold pending receives in addition to its regular batch.
+        if (len(self.active_requests) >= self.max_num_active_requests +
+                getattr(self, "disagg_gen_prefetch_requests", 0)):
             return
         # The fill gate suppresses forwards on purpose; dummies added then are
         # never terminated (termination follows a forward pass).

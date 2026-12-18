@@ -8201,6 +8201,39 @@ class KVCacheManagerV2(BaseResourceManager):
             counts[int(pool_id)] += 1
         return dict(counts)
 
+    def prefetch_growth_fits(self, requests: Iterable[LlmRequest], free_blocks: int) -> bool:
+        """Protect outstanding decode growth when suspended pages cannot leave the GPU."""
+        if self.has_cache_tier_below_gpu or self._reserves_completion:
+            return True
+        # Charge each future logical block against every life cycle in its pool.
+        # This also bounds windowed layers, which can recycle stale pages sooner.
+        for req in requests:
+            cache = self.kv_cache_map.get(req.py_request_id)
+            if cache is None:
+                continue
+            end = self._completion_end(req) + self._completion_lead(req)
+            needed = ceil_div(end, self.tokens_per_block)
+            free_blocks -= max(0, needed - cache.num_blocks)
+            if free_blocks < 0:
+                return False
+        return True
+
+    def num_free_gpu_blocks(self) -> int:
+        """Return the number of one-block sequences that fit across all GPU pools."""
+        # Each lifecycle needs one slot per block. Coalesced layers share a
+        # lifecycle, while separate lifecycles can compete for the same pool.
+        slots_per_block = self._gpu_slots_per_block()
+
+        # Available slots already exclude the guard's permanent reservation.
+        stats = self._get_storage_statistics(GPU_LEVEL)
+        return min(
+            (
+                int(stats[pool_id].available) // slot_count
+                for pool_id, slot_count in slots_per_block.items()
+            ),
+            default=0,
+        )
+
     def get_num_free_blocks(self) -> int:
         """Estimate warmup block capacity under the active hot-reload keep-cache budget."""
         blocks = self._get_num_free_blocks_unclamped()
@@ -8220,19 +8253,7 @@ class KVCacheManagerV2(BaseResourceManager):
             "get_num_free_blocks is only used when the kv cache manager is empty"
         )
         if self.layer_specs is not None:
-            # Each lifecycle needs one slot per block. Coalesced layers share a
-            # lifecycle, while separate lifecycles can compete for the same pool.
-            slots_per_block = self._gpu_slots_per_block()
-
-            # Available slots already exclude the guard's permanent reservation.
-            stats = self._get_storage_statistics(GPU_LEVEL)
-            return min(
-                (
-                    int(stats[pool_id].available) // slot_count
-                    for pool_id, slot_count in slots_per_block.items()
-                ),
-                default=0,
-            )
+            return self.num_free_gpu_blocks()
 
         # Legacy managers estimate primary-pool capacity from page indices.
         max_num_pages = max(

@@ -2486,6 +2486,10 @@ class KvCacheTransceiverV2(KvCacheTransceiver):
         failed.extend(owned_cancelled)
         return CtxTransferStatus(completed, failed, tuple(cancelled), tuple(sorted(backend_failed)))
 
+    def gen_poll_idle(self) -> bool:
+        # A local session count cannot prove that peer handshakes or cancellation votes ended.
+        return self._gen_idle_agreed and not self._agent_recovery
+
     def check_gen_transfer_status(self, at_least_request_num: Optional[int]) -> GenTransferStatus:
         self._drain_rank_info_replies()
         if not self._ever_had_recv_session and not self._gen_need_sync:
