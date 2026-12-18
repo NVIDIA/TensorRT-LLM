@@ -212,7 +212,7 @@ encoder_max_batch_size: 8
 encoder_max_num_tokens: 65536
 ```
 
-For Qwen4-35B-A3B on `sm_103`, the default ModelCore runs the vision tower inline during prefill, does not read `encoder_max_batch_size` or `encoder_max_num_tokens`, does not maintain a cross-request encoder cache, and rejects precomputed image/video embeddings. Set `modeling_v2: off` to use the built-in path instead; setting `encoder_cuda_graph`, `encoder_side_stream_max_ahead`, or `encoder_scheduling_policy: EAGER` selects the built-in model under `auto` (and fails at routing under `require`).
+For Qwen4-35B-A3B on `sm_103`, the default ModelCore runs the vision tower inline during prefill, does not read `encoder_max_batch_size` or `encoder_max_num_tokens`, does not maintain a cross-request encoder cache, and rejects precomputed image/video embeddings. Set `modeling_v2: off` to use the built-in path instead; setting `multimodal_config.encoder_cuda_graph`, `multimodal_config.encoder_side_stream_max_ahead`, or `multimodal_config.encoder_scheduling_policy: EAGER` selects the built-in model under `auto` (and fails at routing under `require`).
 
 Image and video input is supported in aggregated serving with a local encoder. Disaggregated serving is text-only.
 
