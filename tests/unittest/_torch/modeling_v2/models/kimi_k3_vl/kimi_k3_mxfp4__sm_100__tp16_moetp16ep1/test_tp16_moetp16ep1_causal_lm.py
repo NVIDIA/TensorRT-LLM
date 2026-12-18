@@ -8,6 +8,7 @@ stubbed), meta-initialized parameters.
   class and the one-engine fast paths off.
 * It builds no drafter and no worker; its logits processor is this target's ``K3LogitsProcessor``; its forward runs
   the text model, drops the padded rows and calls the logits processor.
+* It serves text only on the config it keeps, a copy of the loader's, which admission reads.
 """
 
 from types import SimpleNamespace
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from torch import nn
-from transformers import Qwen3Config
+from transformers import PretrainedConfig, Qwen3Config
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_100__tp16_moetp16ep1 import (  # noqa: E501
@@ -23,6 +24,7 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.kimi_k3_mxfp4__sm_100__tp
 )
 from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM, MetaInitMode
 from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+from tensorrt_llm._torch.pyexecutor.engine.multimodal import _validate_multimodal_input
 
 pytestmark = pytest.mark.cpu_only
 
@@ -54,12 +56,8 @@ class _Logits(nn.Module):
         return "logits"
 
 
-@pytest.fixture
-def model(monkeypatch):
-    """The target built by its own ``__init__`` around the tiny text model, its step contract already checked."""
-    monkeypatch.setattr(target_modeling, "_check_construction", lambda model_config: None)
-    monkeypatch.setattr(target_modeling, "_text_model_config", lambda model_config: model_config)
-    monkeypatch.setattr(target_modeling, "KimiLinearModel", lambda text: _TextModel())
+def _config():
+    """A tiny text config that is also its own ``text_config``."""
     cfg = Qwen3Config.from_dict(
         dict(
             architectures=["KimiLinearForCausalLM"],
@@ -76,8 +74,17 @@ def model(monkeypatch):
         )
     )
     cfg.text_config = cfg
+    return cfg
+
+
+@pytest.fixture
+def model(monkeypatch):
+    """The target built by its own ``__init__`` around the tiny text model, its step contract already checked."""
+    monkeypatch.setattr(target_modeling, "_check_construction", lambda model_config: None)
+    monkeypatch.setattr(target_modeling, "_text_model_config", lambda model_config: model_config)
+    monkeypatch.setattr(target_modeling, "KimiLinearModel", lambda text: _TextModel())
     with MetaInitMode():
-        built = TARGET(ModelConfig(pretrained_config=cfg))
+        built = TARGET(ModelConfig(pretrained_config=_config()))
     built._step_checked = True
     return built
 
@@ -112,3 +119,20 @@ def test_forward_without_speculation(model):
     # The text model's first 4 of its 6 rows.
     assert torch.equal(hidden, torch.arange(4 * HIDDEN, dtype=torch.float32).view(4, HIDDEN))
     assert head is model.lm_head and ctx is True
+
+
+def test_admission_refuses_media_on_the_config_the_target_keeps(monkeypatch):
+    """The target keeps its own copy of the config (``_text_model_config``), and admission reads that copy."""
+    monkeypatch.setattr(target_modeling, "_check_construction", lambda model_config: None)
+    monkeypatch.setattr(target_modeling, "KimiLinearModel", lambda text: _TextModel())
+    checkpoint = PretrainedConfig(
+        architectures=["KimiK3ForConditionalGeneration"],
+        text_config=_config(),
+        vision_config=PretrainedConfig(),
+    )
+    config = ModelConfig(pretrained_config=checkpoint, modeling_v2_target=TARGET)
+    with MetaInitMode():
+        built = TARGET(config)
+    assert built.model_config is not config
+    with pytest.raises(ValueError, match="no local multimodal encoder for image"):
+        _validate_multimodal_input(built, {"image": {}})

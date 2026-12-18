@@ -753,7 +753,7 @@ def test_pixel_metrics_cli_real_videos(tmp_path, monkeypatch, metric, generate):
     candidates.mkdir()
 
     def write(path, value):
-        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 24, (16, 16))
+        writer = cv2.VideoWriter(str(path), cv2.VideoWriter.fourcc(*"mp4v"), 24, (16, 16))
         assert writer.isOpened()
         try:
             for _ in range(2):
@@ -817,10 +817,10 @@ def test_pixel_metrics_cli_real_videos(tmp_path, monkeypatch, metric, generate):
             for folder in (candidates, references)
         ]
         try:
-            frames = [cap.read()[1] for cap in captures]
-            expected.append(
-                score_frame(*[cv2.cvtColor(f, cv2.COLOR_BGR2RGB) for f in frames], metric)
+            generated, reference = (
+                cv2.cvtColor(cap.read()[1], cv2.COLOR_BGR2RGB) for cap in captures
             )
+            expected.append(score_frame(generated, reference, metric))
         finally:
             for cap in captures:
                 cap.release()

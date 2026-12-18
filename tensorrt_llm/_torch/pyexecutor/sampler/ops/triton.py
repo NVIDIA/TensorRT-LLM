@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Triton kernels for finish reasons, compact stop words, and selected logprobs."""
+"""Triton kernels for finish reasons, compact stop words, embedding bias, beam history gather, and selected logprobs."""
 
 import functools
+from typing import Optional
 
 import torch
 import triton
@@ -13,6 +14,8 @@ __all__ = [
     "fused_write_finish_reasons",
     "compact_stop_words",
     "reorder_compact_stop_word_history",
+    "sparse_embedding_bias_add",
+    "gather_beam_histories",
     "selected_raw_logprobs",
     "store_selected_logprobs",
 ]
@@ -274,6 +277,7 @@ def compact_stop_words(
     result = torch.empty(tokens.shape, device=tokens.device, dtype=torch.bool)
     if requests == 0:
         return result
+    step_stride, request_stride, beam_stride = tokens.stride()
     if not single_token_only:
         _compact_stop_history_kernel[(requests, beams)](
             metadata,
@@ -281,7 +285,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),
@@ -293,7 +299,9 @@ def compact_stop_words(
         slots,
         tokens,
         result,
-        *tokens.stride(),
+        step_stride,
+        request_stride,
+        beam_stride,
         requests,
         steps,
         beams,
@@ -306,7 +314,9 @@ def compact_stop_words(
             tokens,
             accepted,
             slots,
-            *tokens.stride(),
+            step_stride,
+            request_stride,
+            beam_stride,
             0,
             steps,
             isinstance(accepted, torch.Tensor),
@@ -861,3 +871,222 @@ def store_selected_logprobs(
         top_k,
         triton.next_power_of_2(max(32, top_k)),
     )
+
+
+@triton.jit
+def _sparse_embedding_bias_add_kernel(
+    output_ptr,
+    output_rows_ptr,
+    entry_addrs_ptr,
+    entry_counts_ptr,
+    stride_output_row,
+    BLOCK: tl.constexpr,
+):
+    pair = tl.program_id(0)
+    tile = tl.program_id(1)
+    count = tl.load(entry_counts_ptr + pair).to(tl.int64)
+    tile_start = tile * BLOCK
+    if tile_start < count:
+        dst_row = tl.load(output_rows_ptr + pair).to(tl.int64)
+        offset = tile_start + tl.arange(0, BLOCK)
+        mask = offset < count
+        base_addr = tl.load(entry_addrs_ptr + pair)
+        token_ids_ptr = base_addr.to(tl.pointer_type(tl.int32))
+        # Values immediately follow token IDs in the packed 4-byte-aligned buffer.
+        values_ptr = (base_addr + count * 4).to(tl.pointer_type(tl.float32))
+        tok = tl.load(token_ids_ptr + offset, mask=mask, other=0).to(tl.int64)
+        bias = tl.load(values_ptr + offset, mask=mask, other=0.0)
+        out_ptrs = output_ptr + dst_row * stride_output_row + tok
+        val = tl.load(out_ptrs, mask=mask, other=0.0)
+        tl.store(out_ptrs, (val.to(tl.float32) + bias).to(val.dtype), mask=mask)
+
+
+def sparse_embedding_bias_add(
+    *,
+    output_cuda: torch.Tensor,
+    output_rows_cuda: torch.Tensor,
+    entry_addrs_cuda: torch.Tensor,
+    entry_counts_cuda: torch.Tensor,
+    max_entries: int,
+) -> None:
+    """Add per-row packed sparse biases into ``output_cuda`` in place.
+
+    Each entry in ``entry_addrs_cuda`` points to a device allocation holding
+    ``count`` int32 token IDs immediately followed by ``count`` float32 bias
+    values. The caller must keep those allocations alive and record their use
+    on the current CUDA stream.
+
+    Args:
+        output_cuda: Target logits ``[total_rows, vocab]`` with unit last stride, modified in place.
+        output_rows_cuda: Contiguous 1-D int32/int64 destination row indices ``[num_rows]``,
+            all distinct.
+        entry_addrs_cuda: Contiguous 1-D int64 device pointers ``[num_rows]``.
+        entry_counts_cuda: Contiguous 1-D int32/int64 entry counts ``[num_rows]``.
+        max_entries: Host upper bound on ``entry_counts_cuda`` for grid sizing.
+    """
+    num_rows = output_rows_cuda.numel()
+    if num_rows == 0 or max_entries <= 0:
+        return
+    assert output_cuda.stride(1) == 1, "output_cuda must have unit last stride"
+    assert output_rows_cuda.is_contiguous()
+    assert entry_addrs_cuda.is_contiguous()
+    assert entry_counts_cuda.is_contiguous()
+    assert entry_addrs_cuda.numel() == num_rows
+    assert entry_counts_cuda.numel() == num_rows
+    block = 1024 if max_entries >= 1024 else max(32, triton.next_power_of_2(max_entries))
+    tiles = triton.cdiv(max_entries, block)
+    _sparse_embedding_bias_add_kernel[(num_rows, tiles)](
+        output_cuda,
+        output_rows_cuda,
+        entry_addrs_cuda,
+        entry_counts_cuda,
+        output_cuda.stride(0),
+        BLOCK=block,
+    )
+
+
+@triton.jit(
+    do_not_specialize=(
+        "stride_ci_slot",
+        "stride_ci_beam",
+        "stride_tok_slot",
+        "stride_tok_beam",
+        "stride_lp_slot",
+        "stride_lp_beam",
+        "max_beam_width",
+        "max_seq_len",
+        "max_generated",
+        "out_beams",
+    )
+)
+def _gather_beam_histories_kernel(
+    cache_indirection_ptr,
+    original_tokens_ptr,
+    original_log_probs_ptr,
+    slots_ptr,
+    prompt_lens_ptr,
+    out_tokens_ptr,
+    out_log_probs_ptr,
+    stride_ci_slot,
+    stride_ci_beam,
+    stride_tok_slot,
+    stride_tok_beam,
+    stride_lp_slot,
+    stride_lp_beam,
+    max_beam_width,
+    max_seq_len,
+    max_generated,
+    out_beams,
+    HAS_LOG_PROBS: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    req = tl.program_id(0)
+    beam = tl.program_id(1)
+    tile = tl.program_id(2)
+    slot = tl.load(slots_ptr + req).to(tl.int64)
+    prompt_len = tl.load(prompt_lens_ptr + req).to(tl.int64)
+    offsets = tile * BLOCK + tl.arange(0, BLOCK)
+    mask = offsets < max_generated
+    positions = tl.maximum(tl.minimum(prompt_len + offsets, max_seq_len - 1), 0)
+    ci_ptrs = cache_indirection_ptr + slot * stride_ci_slot + beam * stride_ci_beam + positions
+    src_beam = tl.load(ci_ptrs, mask=mask, other=0).to(tl.int64)
+    src_beam = tl.maximum(tl.minimum(src_beam, max_beam_width - 1), 0)
+    tok = tl.load(
+        original_tokens_ptr + slot * stride_tok_slot + src_beam * stride_tok_beam + positions,
+        mask=mask,
+        other=0,
+    )
+    out_base = (req.to(tl.int64) * out_beams + beam) * max_generated + offsets.to(tl.int64)
+    tl.store(out_tokens_ptr + out_base, tok, mask=mask)
+    if HAS_LOG_PROBS:
+        lp = tl.load(
+            original_log_probs_ptr + slot * stride_lp_slot + src_beam * stride_lp_beam + positions,
+            mask=mask,
+            other=0.0,
+        )
+        tl.store(out_log_probs_ptr + out_base, lp, mask=mask)
+
+
+def gather_beam_histories(
+    *,
+    cache_indirection: torch.Tensor,
+    original_tokens: torch.Tensor,
+    slots: torch.Tensor,
+    prompt_lens: torch.Tensor,
+    num_beams: int,
+    max_generated: int,
+    original_log_probs: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
+    """Gather each request's active-beam generated window through ``cache_indirection``.
+
+    Produces ``[requests, num_beams, max_generated]`` tensors where column ``t``
+    of row ``i`` is ``original_tokens[slots[i], src_beam, min(prompt_lens[i] + t,
+    max_seq_len - 1)]`` with ``src_beam = clamp(cache_indirection[slots[i], beam,
+    pos], 0, max_beam_width - 1)``. When ``original_log_probs`` is provided, the
+    matching log-probs are gathered in the same kernel launch.
+    """
+    num_requests = slots.numel()
+    device = original_tokens.device
+    max_generated = max(max_generated, 0)
+    out_tokens = torch.empty(
+        (num_requests, num_beams, max_generated),
+        dtype=original_tokens.dtype,
+        device=device,
+    )
+    out_log_probs: Optional[torch.Tensor] = None
+    if original_log_probs is not None:
+        out_log_probs = torch.empty(
+            (num_requests, num_beams, max_generated),
+            dtype=original_log_probs.dtype,
+            device=device,
+        )
+    if num_requests == 0 or num_beams == 0 or max_generated <= 0:
+        return out_tokens, out_log_probs
+
+    assert cache_indirection.stride(2) == 1, "cache_indirection must have unit last stride"
+    assert original_tokens.stride(2) == 1, "original_tokens must have unit last stride"
+    assert slots.is_contiguous() and prompt_lens.is_contiguous()
+    if original_log_probs is not None:
+        assert original_log_probs.stride(2) == 1, "original_log_probs must have unit last stride"
+
+    if device.type != "cuda":
+        # CPU fallback for cpu_only unit tests.
+        positions = prompt_lens[:, None] + torch.arange(max_generated, device=device)
+        positions.clamp_(min=0, max=original_tokens.size(2) - 1)
+        slot_index = slots[:, None, None]
+        position_index = positions[:, None, :]
+        beam_index = torch.arange(num_beams, device=device)[None, :, None]
+        ind = cache_indirection[slot_index, beam_index, position_index].long()
+        ind.clamp_(0, original_tokens.size(1) - 1)
+        out_tokens.copy_(original_tokens[slot_index, ind, position_index])
+        if original_log_probs is not None and out_log_probs is not None:
+            out_log_probs.copy_(original_log_probs[slot_index, ind, position_index])
+        return out_tokens, out_log_probs
+
+    # Fixed BLOCK with do_not_specialize compiles one binary across all
+    # generation lengths instead of triggering JIT stalls at each power-of-2
+    # or divisibility boundary mid-generation.
+    block = 256
+    tiles = triton.cdiv(max_generated, block)
+    _gather_beam_histories_kernel[(num_requests, num_beams, tiles)](
+        cache_indirection,
+        original_tokens,
+        original_log_probs if original_log_probs is not None else original_tokens,
+        slots,
+        prompt_lens,
+        out_tokens,
+        out_log_probs if out_log_probs is not None else out_tokens,
+        cache_indirection.stride(0),
+        cache_indirection.stride(1),
+        original_tokens.stride(0),
+        original_tokens.stride(1),
+        original_log_probs.stride(0) if original_log_probs is not None else 0,
+        original_log_probs.stride(1) if original_log_probs is not None else 0,
+        original_tokens.size(1),
+        original_tokens.size(2),
+        max_generated,
+        num_beams,
+        HAS_LOG_PROBS=original_log_probs is not None,
+        BLOCK=block,
+    )
+    return out_tokens, out_log_probs

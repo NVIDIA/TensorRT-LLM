@@ -235,20 +235,21 @@ def _parallel_config_key(case: str) -> str:
     return re.sub(r'\s+--ignore=\S+', '', case).strip()
 
 
-def _stage_unittest_markexpr(markexpr: Optional[str],
-                             stage_name: Optional[str]) -> Optional[str]:
-    """The unittest mark expression for a CI stage.
+_CPU_THREAD_BUDGET_VARS = ("OMP_NUM_THREADS", "MKL_NUM_THREADS")
 
-    Unit tests marked ``post_merge`` run only in Post-Merge stages, which
-    ``getMakoArgsFromStageName`` in ``jenkins/L0_Test.groovy`` recognizes by
-    "Post-Merge" in the stage name. Every other CI stage leaves them out. A run
-    without a stage name (a local run) keeps the expression unchanged.
+
+def _cpu_worker_thread_env(num_workers: int) -> dict:
+    """Give each pytest-xdist worker an equal share of a CPU-only stage's threads.
+
+    CPU-only stages export their whole-core budget in ``OMP_NUM_THREADS`` and
+    ``MKL_NUM_THREADS``. The workers of one entry share that budget, so each
+    gets ``budget // num_workers`` threads, and at least one.
     """
-    if not stage_name or "Post-Merge" in stage_name:
-        return markexpr
-    if markexpr:
-        return f"({markexpr}) and not post_merge"
-    return "not post_merge"
+    budget = os.environ.get(_CPU_THREAD_BUDGET_VARS[0])
+    if not budget:
+        return {}
+    per_worker = str(max(1, int(budget) // num_workers))
+    return {name: per_worker for name in _CPU_THREAD_BUDGET_VARS}
 
 
 def _unittest_case_filename(case: str) -> str:
@@ -300,8 +301,7 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
 
     waives_file = request.config.getoption("--waives-file")
     run_ray = request.config.getoption("--run-ray")
-    unittest_markexpr = _stage_unittest_markexpr(
-        request.config.getoption("--unittest-markexpr"), my_test_prefix)
+    unittest_markexpr = request.config.getoption("--unittest-markexpr")
 
     num_workers = 1
 
@@ -493,6 +493,8 @@ def test_unittests_v2(llm_root, llm_venv, case: str, output_dir, request):
                 env["S3_SECRET_KEY"] = s3_secret_key
             if num_workers > 1:
                 env['TORCHINDUCTOR_COMPILE_THREADS'] = '1'
+                if gpu_name == "CPU":
+                    env.update(_cpu_worker_thread_env(num_workers))
             llm_venv.run_cmd(
                 cmd,
                 cwd=test_root,

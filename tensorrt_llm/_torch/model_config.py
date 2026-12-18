@@ -33,9 +33,7 @@ from transformers.utils import HF_MODULES_CACHE
 
 from tensorrt_llm._errors import ModelLoadError
 from tensorrt_llm._torch.locality_domain.policy import LocalityDomainPolicy
-from tensorrt_llm._torch.pyexecutor.config_utils import (is_nemotron_hybrid,
-                                                         is_nemotron_shortcut,
-                                                         load_pretrained_config)
+from tensorrt_llm._torch.pyexecutor.config_utils import load_pretrained_config
 from tensorrt_llm._utils import (get_sm_version, is_sm_100f, is_sm_120f,
                                  torch_dtype_to_binding)
 from tensorrt_llm.bindings import LayerType as LayerTypeCpp
@@ -100,6 +98,58 @@ def _get_kv_cache_layer_specs(
     if not isinstance(layer_specs, Sequence):
         return None
     return layer_specs
+
+
+def _validate_encoder_attention_backend_support(
+        model_cls: type | None, mm_config: MultimodalConfig | None) -> None:
+    """Reject unsupported encoder selections before allocating model weights."""
+    if mm_config is None or not mm_config.encoder_attention_backend:
+        return
+    supported = getattr(model_cls, "supported_encoder_attention_backends", {})
+    model_name = model_cls.__name__ if model_cls is not None else "The model"
+    for encoder, backend in mm_config.encoder_attention_backend.items():
+        if not supported or encoder in supported and not supported[encoder]:
+            raise ValueError(
+                f"The {encoder} encoder's attention backend cannot be changed "
+                f"for {model_name}")
+        if encoder not in supported:
+            raise ValueError(f"Unknown encoder {encoder!r} for {model_name}; "
+                             f"available encoders: {sorted(supported)}")
+        if backend not in supported[encoder]:
+            raise ValueError(
+                f"The {encoder} encoder does not support attention backend {backend!r}; "
+                f"supported backends: {sorted(supported[encoder])}")
+        if backend == "FLASHINFER":
+            from .flashinfer_utils import IS_FLASHINFER_AVAILABLE
+
+            if not IS_FLASHINFER_AVAILABLE:
+                raise ValueError(
+                    f"The {encoder} encoder requested FLASHINFER, but FlashInfer is unavailable"
+                )
+
+
+def _validate_encoder_attention_backend_enabled(
+    mm_config: MultimodalConfig | None,
+    pretrained_config: object,
+    *,
+    disable_mm_encoder: bool = False,
+    declared_encoders=()) -> None:
+    """Reject selections for encoders that the effective model config omits."""
+    if mm_config is None or not mm_config.encoder_attention_backend:
+        return
+    if disable_mm_encoder:
+        # Text-only runs, such as trtllm-bench without --modality, reuse
+        # serving configs. A skipped encoder never applies the selection, and
+        # models that ignore disable_mm_encoder still build it with the setting.
+        logger.info(
+            "multimodal_config.encoder_attention_backend is not applied "
+            "to encoders skipped by disable_mm_encoder=True")
+        return
+    for encoder in mm_config.encoder_attention_backend:
+        default = pretrained_config if encoder in declared_encoders else None
+        if getattr(pretrained_config, f"{encoder}_config", default) is None:
+            raise ValueError(
+                f"The {encoder} encoder is not enabled in the model config")
 
 
 _DEEPSEEK_V4_ARCHITECTURES = {"DeepseekV4ForCausalLM"}
@@ -556,11 +606,10 @@ class ModelConfig(Generic[TConfig]):
     # If true, ONLY the vision encoder part of the full model is loaded/executed.
     mm_encoder_only: bool = False
 
-    # If true, the multimodal encoder of a multimodal checkpoint is NOT
-    # instantiated/loaded and the model serves text-only requests. This is
-    # opt-in per model: each model implementation must honor this flag when
-    # building its encoder (currently Mistral3 and the Qwen3-VL / Qwen3.5-VL
-    # models); a model that does not check it simply ignores the flag (no-op).
+    # If true, this worker runs no local multimodal encoder: prefill requests
+    # with raw media are rejected, and models that honor the flag do not
+    # build their encoder. TLLM_MULTIMODAL_DISAGGREGATED=1 sets it on every
+    # worker but the encoder worker (TorchLlmArgs.validate_encoder_modes).
     disable_mm_encoder: bool = False
 
     # Video pruning rate for VLM models (None = EVS disabled)
@@ -643,6 +692,7 @@ class ModelConfig(Generic[TConfig]):
         and 'pretrained_config' attributes for mutimodal models.
         'quant_config' is allowed to be modified to set different quantization for VLM.
         '_kv_cache_layer_specs' is set by models that publish per-layer KV geometry.
+        'disable_mm_encoder' is set by text-only Modeling V2 targets once built.
         '_preserve_kv_cache_quant_algo' scopes an explicit draft KV precision override.
         All the other attributes are frozen.
         This can be bypassed by manually setting '_frozen' to False. The design is
@@ -651,7 +701,7 @@ class ModelConfig(Generic[TConfig]):
         if self._frozen:
             if key not in ('_frozen', 'extra_attrs', 'pretrained_config',
                            'quant_config', '_kv_cache_layer_specs',
-                           '_mm_encoder_parallel_layout',
+                           'disable_mm_encoder', '_mm_encoder_parallel_layout',
                            '_preserve_kv_cache_quant_algo'):
                 raise AttributeError(
                     f"Cannot modify ModelConfig.'{key}' - instance is frozen")
@@ -2041,7 +2091,8 @@ class ModelConfig(Generic[TConfig]):
                 # 1024) whenever the user did not set it. Mirror the window_size
                 # handling below and consult model_fields_set. (index_n_heads /
                 # index_head_dim stay on `or` since their defaults are None.)
-                if 'index_topk' in sparse_attention_config.model_fields_set:
+                if ('index_topk' in sparse_attention_config.model_fields_set
+                        and sparse_attention_config.index_topk is not None):
                     index_topk = sparse_attention_config.index_topk
                 else:
                     index_topk = pretrained_config.index_topk
@@ -2117,24 +2168,32 @@ class ModelConfig(Generic[TConfig]):
                 # derive its hash multipliers) has no other way to find it.
                 if not getattr(pretrained_config, '_name_or_path', None):
                     pretrained_config._name_or_path = str(checkpoint_dir)
-                if pretrained_config.architectures[0] in [
-                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
-                        "MistralLarge4ForCausalLM"
-                ]:
-                    sparse_attention_config = kwargs.get(
-                        'sparse_attention_config')
+
+                def build_dsa_sparse_attention_config(
+                    dsa_config,
+                    sparse_attention_config,
+                    *,
+                    allow_rope_interleave_override: bool,
+                ):
                     indexer_rope_interleave = getattr(
-                        pretrained_config, 'indexer_rope_interleave', False)
+                        dsa_config, 'indexer_rope_interleave', False)
+                    if (sparse_attention_config
+                            and allow_rope_interleave_override
+                            and 'indexer_rope_interleave'
+                            in sparse_attention_config.model_fields_set):
+                        indexer_rope_interleave = sparse_attention_config.indexer_rope_interleave
                     if sparse_attention_config:
-                        index_n_heads = sparse_attention_config.index_n_heads or pretrained_config.index_n_heads
-                        index_head_dim = sparse_attention_config.index_head_dim or pretrained_config.index_head_dim
+                        index_n_heads = sparse_attention_config.index_n_heads or dsa_config.index_n_heads
+                        index_head_dim = sparse_attention_config.index_head_dim or dsa_config.index_head_dim
                         # Explicit-set check (see V4 path above): only honor a
                         # user-provided index_topk; otherwise take the
                         # checkpoint value rather than a truthy subclass default.
-                        if 'index_topk' in sparse_attention_config.model_fields_set:
+                        if ('index_topk'
+                                in sparse_attention_config.model_fields_set and
+                                sparse_attention_config.index_topk is not None):
                             index_topk = sparse_attention_config.index_topk
                         else:
-                            index_topk = pretrained_config.index_topk
+                            index_topk = dsa_config.index_topk
                         indexer_max_chunk_size = sparse_attention_config.indexer_max_chunk_size
                         skip_indexer_for_short_seqs = sparse_attention_config.skip_indexer_for_short_seqs
                         use_cute_dsl_topk = sparse_attention_config.use_cute_dsl_topk
@@ -2153,9 +2212,9 @@ class ModelConfig(Generic[TConfig]):
                             sparse_attention_config.kv_cache_offload_config,
                         }
                     else:
-                        index_n_heads = pretrained_config.index_n_heads
-                        index_head_dim = pretrained_config.index_head_dim
-                        index_topk = pretrained_config.index_topk
+                        index_n_heads = dsa_config.index_n_heads
+                        index_head_dim = dsa_config.index_head_dim
+                        index_topk = dsa_config.index_topk
                         indexer_max_chunk_size = None
                         skip_indexer_for_short_seqs = True
                         use_cute_dsl_topk = False
@@ -2169,27 +2228,34 @@ class ModelConfig(Generic[TConfig]):
                         indexer_k_dtype = "fp8"
                         index_share_for_mtp_iteration = None
                         offload_kwargs = {}
+                    return DeepSeekSparseAttentionConfig(
+                        index_n_heads=index_n_heads,
+                        index_head_dim=index_head_dim,
+                        index_topk=index_topk,
+                        indexer_max_chunk_size=indexer_max_chunk_size,
+                        skip_indexer_for_short_seqs=skip_indexer_for_short_seqs,
+                        use_cute_dsl_topk=use_cute_dsl_topk,
+                        use_cute_dsl_paged_mqa_logits=
+                        use_cute_dsl_paged_mqa_logits,
+                        q_split_threshold=q_split_threshold,
+                        indexer_rope_interleave=indexer_rope_interleave,
+                        enable_heuristic_topk=enable_heuristic_topk,
+                        use_self_sampling_topk=use_self_sampling_topk,
+                        use_gvr_emission=use_gvr_emission,
+                        gvr_deterministic_topk=gvr_deterministic_topk,
+                        indexer_k_dtype=indexer_k_dtype,
+                        index_share_for_mtp_iteration=
+                        index_share_for_mtp_iteration,
+                        **offload_kwargs)
+
+                if pretrained_config.architectures[0] in (
+                        "DeepseekV32ForCausalLM", "GlmMoeDsaForCausalLM",
+                        "MistralLarge4ForCausalLM"):
                     kwargs[
-                        'sparse_attention_config'] = DeepSeekSparseAttentionConfig(
-                            index_n_heads=index_n_heads,
-                            index_head_dim=index_head_dim,
-                            index_topk=index_topk,
-                            indexer_max_chunk_size=indexer_max_chunk_size,
-                            skip_indexer_for_short_seqs=
-                            skip_indexer_for_short_seqs,
-                            use_cute_dsl_topk=use_cute_dsl_topk,
-                            use_cute_dsl_paged_mqa_logits=
-                            use_cute_dsl_paged_mqa_logits,
-                            q_split_threshold=q_split_threshold,
-                            indexer_rope_interleave=indexer_rope_interleave,
-                            enable_heuristic_topk=enable_heuristic_topk,
-                            use_self_sampling_topk=use_self_sampling_topk,
-                            use_gvr_emission=use_gvr_emission,
-                            gvr_deterministic_topk=gvr_deterministic_topk,
-                            indexer_k_dtype=indexer_k_dtype,
-                            index_share_for_mtp_iteration=
-                            index_share_for_mtp_iteration,
-                            **offload_kwargs)
+                        'sparse_attention_config'] = build_dsa_sparse_attention_config(
+                            pretrained_config,
+                            kwargs.get('sparse_attention_config'),
+                            allow_rope_interleave_override=False)
                 elif pretrained_config.architectures[
                         0] in _DEEPSEEK_V41_ARCHITECTURES:
                     sparse_config = kwargs.get('sparse_attention_config')
@@ -2296,6 +2362,14 @@ class ModelConfig(Generic[TConfig]):
                     kwargs[
                         'sparse_attention_config'] = DeepSeekV4SparseAttentionConfig(
                             **resolved_sparse_config)
+                elif (dsa_config :=
+                      getattr(pretrained_config, "dsa_indexer_config",
+                              None)) is not None:
+                    kwargs[
+                        'sparse_attention_config'] = build_dsa_sparse_attention_config(
+                            dsa_config,
+                            kwargs.get('sparse_attention_config'),
+                            allow_rope_interleave_override=True)
             else:
                 raise ValueError(
                     "checkpoint_dir is None. Cannot load model config without a valid checkpoint directory."
@@ -2489,6 +2563,7 @@ class ModelConfig(Generic[TConfig]):
         if moe_tactic is None:
             moe_backend = moe_selection.resolve_backend(architecture,
                                                         quant_config)
+            kwargs['moe_backend'] = moe_backend
             moe_request = MoESelection(backend=moe_backend).request()
         else:
             # A tactic is the whole request; its literal is settled below,
@@ -2524,9 +2599,8 @@ class ModelConfig(Generic[TConfig]):
                 # experts do not narrow it.
                 tactic_layer_quant_config = cls._without_mtp_layers(
                     layer_quant_config, pretrained_config.num_hidden_layers)
-            moe_backend = moe_selection.resolve_backend(
+            kwargs['moe_backend'] = moe_selection.resolve_backend(
                 architecture, quant_config, tactic_layer_quant_config)
-        kwargs['moe_backend'] = moe_backend
         kwargs['moe_backend_requested'] = requested_moe_backend
 
         model_config = cls(pretrained_config=pretrained_config,
@@ -2613,11 +2687,10 @@ class ModelConfig(Generic[TConfig]):
                                     attn_tp_size * attn_cp_size)
             model_config_cpp.set_num_kv_heads(num_kv_heads)
 
-        # For hybrid models (e.g., Nemotron-H with Mamba + Attention), LoRA can be applied
-        # to non-attention layers (e.g., Mamba in_proj/out_proj). Set num_lora_layers to
-        # total layers so the C++ LoRA validation accepts all layer indices.
-        if is_nemotron_hybrid(self.pretrained_config) or is_nemotron_shortcut(
-                self.pretrained_config):
+        # Hybrid models whose decoder includes non-attention layers still index
+        # LoRA modules by global layer index. Set num_lora_layers to total
+        # layers so C++ LoRA validation accepts every layer index.
+        if num_attention_layers < num_layers:
             model_config_cpp.set_num_lora_layers(num_layers)
 
         mlp_hidden_size = None
@@ -2737,8 +2810,9 @@ class ModelConfig(Generic[TConfig]):
 
         Resolved lazily with ``self.quant_config`` and ``self.modeling_v2_target``,
         and invalidated whenever ``pretrained_config``, ``quant_config``,
-        ``modeling_v2_target``, a resolved declaration provider, or any field
-        tracked by ``_recurrent_spec_cache_fingerprint`` changes.
+        ``modeling_v2_target``, a declaration or dtype policy on the outer or
+        nested configs, or any tracked field changes. These fields include
+        the SSM cache dtype and the stochastic rounding flag.
         """
         # Imported lazily: the model registry imports this module.
         from tensorrt_llm._torch.models.modeling_utils import \
@@ -2818,8 +2892,9 @@ def _recurrent_spec_cache_fingerprint(
     modeling_v2_target: Optional[type] = None,
 ) -> tuple:
     """Value fingerprint for in-place mutations on the same config objects."""
-    from tensorrt_llm._torch.models.modeling_utils import \
-        _resolve_recurrent_state_spec_provider
+    from tensorrt_llm._torch.models.modeling_utils import (
+        _resolve_recurrent_state_dtype_provider,
+        _resolve_recurrent_state_spec_provider)
 
     text_cfg = getattr(pretrained_config, "text_config", None)
     llm_cfg = getattr(pretrained_config, "llm_config", None)
@@ -2827,13 +2902,14 @@ def _recurrent_spec_cache_fingerprint(
     def _config_fields(cfg: Any) -> Optional[tuple]:
         if cfg is None:
             return None
-        return (_resolve_recurrent_state_spec_provider(cfg), ) + tuple(
-            _freeze_fingerprint_value(getattr(cfg, field_name, None))
-            for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
+        return (_resolve_recurrent_state_spec_provider(cfg),
+                _resolve_recurrent_state_dtype_provider(cfg)) + tuple(
+                    _freeze_fingerprint_value(getattr(cfg, field_name, None))
+                    for field_name in _RECURRENT_SPEC_FINGERPRINT_FIELDS)
 
     return (
-        getattr(quant_config, "mamba_ssm_cache_dtype", None)
-        if quant_config is not None else None,
+        getattr(quant_config, "mamba_ssm_cache_dtype", None),
+        getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
         _config_fields(pretrained_config),
         _config_fields(text_cfg),
         _config_fields(llm_cfg),

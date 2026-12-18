@@ -82,6 +82,7 @@ def test_response_metrics_are_deserialized_only_when_requested(
         assert wrapped is response
         deserialize.assert_not_called()
     else:
+        assert isinstance(wrapped, base_worker.ResponseWrapper)
         assert wrapped.request_perf_metrics is metrics
         deserialize.assert_called_once_with()
 
@@ -269,7 +270,7 @@ def test_cancelled_stream_keeps_cached_prompt_logprobs() -> None:
     generation_result = GenerationResult(
         generation_request, logprob_params=LogprobParams(prompt_logprobs=0))
     cached = [{11: "cached prompt logprob"}]
-    generation_result._cached_prompt_logprobs = cached
+    setattr(generation_result, "_cached_prompt_logprobs", cached)
     worker = SimpleNamespace(_results={7: generation_result})
     request = LlmRequest(request_id=1,
                          client_id=7,
@@ -448,37 +449,80 @@ def test_enqueue_request_wraps_lora_load_error():
         worker._enqueue_request(request)
 
 
-@pytest.mark.cpu_only
-def test_helix_v2_generation_budget_at_sequence_limit():
-    """A Helix prompt on KVCacheManagerV2 counts whole against max_seq_len."""
-    worker = object.__new__(BaseWorker)
-    worker.doing_shutdown = True
+@pytest.fixture
+def cp_worker(monkeypatch: pytest.MonkeyPatch) -> BaseWorker:
+    worker = BaseWorker()
+    monkeypatch.setattr(worker, "start", lambda: None)
+    worker.rank = 0
     worker._lora_manager = None
-    worker.max_seq_len = 1024
-    worker.mapping = Mapping(world_size=8,
-                             cp_size=8,
-                             cp_config={"cp_type": "HELIX"})
-    worker.engine = SimpleNamespace(
-        is_generation_model=True,
-        kv_cache_manager=Mock(spec=KVCacheManagerV2),
-        enqueue_request=Mock(return_value=1),
-    )
+    worker.max_seq_len = 16
+    worker.engine = Mock(is_generation_model=True)
+    worker.engine.enqueue_request.return_value = 1
+    worker.doing_shutdown = True
+    return worker
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "cp_type,use_v2,prompt_len,max_tokens,expected",
+    [
+        ("HELIX", True, 15, 8, 1),
+        ("HELIX", True, 16, 1, 0),
+        ("HELIX", False, 30, 8, 1),
+        ("ULYSSES", False, 15, None, 1),
+        ("ULYSSES", True, 17, 1, 0),
+        ("ULYSSES", True, 10, 3, 3),
+    ],
+)
+def test_cp_generation_budget_at_sequence_limit(cp_worker: BaseWorker,
+                                                cp_type: str, use_v2: bool,
+                                                prompt_len: int,
+                                                max_tokens: int | None,
+                                                expected: int) -> None:
+    worker = cp_worker
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={"cp_type": cp_type})
+    worker.engine.kv_cache_manager = Mock(
+        spec=KVCacheManagerV2) if use_v2 else None
     request = GenerationRequest(
-        prompt_token_ids=[1] * 1024,
-        sampling_params=SamplingParams(max_tokens=1)).set_id(3)
+        prompt_token_ids=[1] * prompt_len,
+        sampling_params=SamplingParams(max_tokens=max_tokens))
+    if expected == 0:
+        with pytest.raises(RequestError) as error:
+            worker.submit(request)
+        assert str(error.value) == context_length_exceeded_message(
+            16, prompt_len)
+        worker.engine.enqueue_request.assert_not_called()
+        return
 
-    with pytest.raises(RequestError) as error:
-        worker._enqueue_request(request)
+    worker.submit(request)
+    admitted = worker.engine.enqueue_request.call_args.args[0]
+    assert admitted.max_tokens == expected
+    assert admitted.num_input_tokens == prompt_len
 
-    assert str(error.value) == context_length_exceeded_message(1024, 1024)
-    worker.engine.enqueue_request.assert_not_called()
 
-    request = GenerationRequest(
-        prompt_token_ids=[1] * 1023,
-        sampling_params=SamplingParams(max_tokens=8)).set_id(4)
-    assert worker._enqueue_request(request) == 1
-    worker.engine.enqueue_request.assert_called_once()
-    assert worker.engine.enqueue_request.call_args.args[0].max_tokens == 1
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("chunked,prompt_len", [(False, 8), (False, 9),
+                                                (True, 9)])
+def test_ulysses_prefill_budget(cp_worker: BaseWorker, chunked: bool,
+                                prompt_len: int) -> None:
+    """Every rank must fit the full prompt in one step unless prefill can split it."""
+    worker = cp_worker
+    worker.mapping = Mapping(world_size=2,
+                             cp_size=2,
+                             cp_config={"cp_type": "ULYSSES"})
+    worker.llm_args = SimpleNamespace(enable_chunked_prefill=chunked,
+                                      max_num_tokens=8)
+    request = GenerationRequest(prompt_token_ids=[1] * prompt_len,
+                                sampling_params=SamplingParams(max_tokens=1))
+    if prompt_len == 9 and not chunked:
+        with pytest.raises(RequestError, match=r"max_num_tokens \(8\)"):
+            worker.submit(request)
+        worker.engine.enqueue_request.assert_not_called()
+    else:
+        worker.submit(request)
+        worker.engine.enqueue_request.assert_called_once()
 
 
 def test_lora_request_does_not_probe_filesystem_on_init(tmp_path):
@@ -1406,6 +1450,8 @@ def _prompt_embeds_worker(torch_dtype: str,
         ("attention_dp", "with attention data parallelism"),
         ("context_parallel", "with context parallelism"),
         ("model_refusal", "by SimpleNamespace: it reads token ids"),
+        # An encoder-only executor has no model_engine.
+        ("no_model_engine", "requires a decoder-only generation model"),
         ("hidden_size",
          r"hidden size \(3\) does not match the model hidden size \(4\)"),
         ("past_prompt", "positions exceed the prompt length"),
@@ -1435,6 +1481,8 @@ def test_prompt_embeds_admission(case: str, match: str | None) -> None:
     elif case == "model_refusal":
         worker.engine.model_engine.model.prompt_embeds_config_unsupported_reason = (
             lambda: "it reads token ids")
+    elif case == "no_model_engine":
+        worker.engine = SimpleNamespace()
     elif case == "hidden_size":
         rows = torch.ones(2, 3)
     elif case == "past_prompt":

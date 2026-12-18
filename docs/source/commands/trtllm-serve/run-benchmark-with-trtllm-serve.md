@@ -215,7 +215,7 @@ To get more detailed metrics besides the key metrics above, there is an [experim
 
 > **Beta.** Applies to the PyTorch executor (`PyExecutor`).
 
-`trtllm-serve` exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime — no restart and no env vars required:
+`trtllm-serve` exposes two HTTP endpoints that control iteration-scoped profiling of the backend engine at runtime without restarting the server (set `TLLM_TORCH_PROFILER_DIR`, or enable runtime-control request signing, when passing an explicit `output_dir`):
 
 * `POST /start_profile` — start a window, optionally bounded by `num_steps`.
 * `POST /stop_profile` — flush the window. Only needed if `/start_profile` was called without `num_steps`.
@@ -226,7 +226,7 @@ For the full request body schema and response codes (including the `409` for dou
 
 ### Typical workflow: capture steady-state decode
 
-1. **Start the server** as usual (e.g. `trtllm-serve $MODEL --tp_size 2 ...`). The endpoints are registered automatically.
+1. **Start the server** with `TLLM_TORCH_PROFILER_DIR=/tmp/traces trtllm-serve $MODEL --tp_size 2 ...` to use `/tmp/traces` as the default trace directory. The endpoints are registered automatically.
 2. **Warm up and ramp to steady state** — send enough concurrent requests that the engine is consistently at or near `max_batch_size`. A short burst from `benchmark_serving.py` works well:
 
    ```bash
@@ -290,10 +290,12 @@ curl -s -X POST http://127.0.0.1:8000/start_profile \
 
 ### Troubleshooting
 
+> `output_dir` is a server-side filesystem path created and written by every rank. For multi-node jobs, use a shared directory visible to all ranks. Without runtime-control request signing, an explicit `output_dir` requires a nonempty `TLLM_TORCH_PROFILER_DIR`, must be written under `TLLM_TORCH_PROFILER_DIR` or its real path, and must resolve within it (relative paths resolve from `TLLM_TORCH_PROFILER_DIR`; the server forwards the configured-root spelling so each rank resolves `TLLM_TORCH_PROFILER_DIR` through its own mounts). If you omit `output_dir`, the server uses `TLLM_TORCH_PROFILER_DIR` when configured. Otherwise rank 0 creates a temporary directory, and peers use a local temporary directory if the rank 0 path is inaccessible. When `TRTLLM_RUNTIME_CONTROL_API_KEY` (or the server's `runtime_control_api_key`) is configured, both profiling endpoints require signed requests, and `/start_profile` may specify any server-side path (signed relative paths resolve from the worker's current working directory).
+
 | Symptom | Cause / fix |
 | --- | --- |
 | `/start_profile` returns **409** | A profile window is already active or pending. Call `/stop_profile` first or wait for `num_steps` to elapse. |
-| `/stop_profile` returns 200 but takes up to ~30 s | The engine was idle and the wake had to cycle the executor loop to reach the flush point. Send any small completion to keep the loop warm, or pass `num_steps` so the engine self-terminates. |
+| `/stop_profile` returns **504** | The profile window did not finish flushing within the 30 s budget (for example, an idle engine or a large `with_stack`/`profile_memory` trace). Traces may still finish writing on disk; retry `/stop_profile`, and consider passing a smaller `num_steps` for subsequent captures. |
 | Trace file missing on non-zero ranks | The engine is not running the PyTorch backend, or you built the server with `--disable-overlap-scheduler` against an older code path that lacks the broadcast plumbing. Verify with `POST /version` and with the server log line `_apply_profile_start_config[rank=N]:` appearing on every rank when `TLLM_LOG_LEVEL=info`. |
 
 ## About `--config`

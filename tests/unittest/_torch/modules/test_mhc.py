@@ -6,7 +6,8 @@ import json
 import os
 from collections import defaultdict
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TypedDict
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -173,6 +174,18 @@ def sum_all_kernel_times(timings):
 # ---------------------------------------------------------------------------
 
 
+class _PreData(TypedDict):
+    residual: torch.Tensor
+    fn: torch.Tensor
+    hc_scale: torch.Tensor
+    hc_base: torch.Tensor
+    rms_eps: float
+    hc_pre_eps: float
+    hc_sinkhorn_eps: float
+    hc_post_mult_value: float
+    sinkhorn_repeat: int
+
+
 def generate_pre_data(
     n: int,
     hc_mult: int,
@@ -182,7 +195,7 @@ def generate_pre_data(
     hc_sinkhorn_eps: float = 1e-6,
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate test data for big fuse operator."""
     torch.random.manual_seed(42)
 
@@ -229,7 +242,7 @@ def generate_realistic_pre_data(
     hc_post_mult_value: float = 1.0,
     sinkhorn_repeat: int = 20,
     seed: int = 123,
-) -> dict[str, torch.Tensor | float]:
+) -> _PreData:
     """Generate real-scale mHC data to catch RMS denominator regressions."""
     torch.random.manual_seed(seed)
 
@@ -1755,6 +1768,126 @@ def test_mhc_fused_hc_force_deterministic(
         torch.testing.assert_close(actual, reference, rtol=0, atol=0)
 
 
+@pytest.mark.cpu_only
+@pytest.mark.parametrize(
+    "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
+)
+@pytest.mark.parametrize("num_rows", [1, 16, 17, 1024])
+def test_mhc_pre_mapping_force_deterministic_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+    deterministic_env: str,
+    num_rows: int,
+) -> None:
+    """Deterministic mhc_pre_mapping_fused must bypass autotuning and pin one FMA+BigFuse tactic."""
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    monkeypatch.setenv(deterministic_env, "1")
+
+    def unexpected_choose_one(*args: object, **kwargs: object) -> None:
+        raise AssertionError("Deterministic mHC pre_mapping dispatch must bypass autotuning")
+
+    seen: list[object] = []
+
+    def fake_runner(*, inputs, tactic, **kwargs):
+        seen.append(tactic)
+        return ("ok",)
+
+    monkeypatch.setattr(mhc_cuda.AutoTuner, "get", unexpected_choose_one)
+    monkeypatch.setattr(mhc_cuda, "_get_pre_mapping_runner", lambda **kwargs: fake_runner)
+
+    x = torch.zeros(num_rows, 16, dtype=torch.bfloat16)
+    w_t = torch.zeros(24, 16, dtype=torch.float32)
+    residual = torch.zeros(num_rows, 4, 4, dtype=torch.bfloat16)
+    hc_scale = torch.ones(3, dtype=torch.float32)
+    hc_base = torch.zeros(24, dtype=torch.float32)
+
+    out = mhc_cuda.mhc_pre_mapping_fused(
+        x,
+        w_t,
+        residual,
+        n=4,
+        hc_scale=hc_scale,
+        hc_base=hc_base,
+        hidden_size=4,
+        rms_eps=1e-6,
+        hc_pre_eps=1e-6,
+        hc_sinkhorn_eps=1e-6,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=4,
+    )
+    assert out == ("ok",)
+    assert seen == [("fma", 6, 1, 256)]
+    assert [mhc_cuda._pre_mapping_deterministic_tactic(n)[1] for n in (24, 8, 15, 10, 7)] == [
+        6,
+        4,
+        3,
+        2,
+        1,
+    ]
+    from tensorrt_llm._torch.modules.mhc import mhc_lowm
+
+    monkeypatch.setattr(mhc_lowm, "_device_supported", lambda: True)
+    monkeypatch.setattr(mhc_lowm, "split_max_tokens", lambda mega_mhc=True: 16)
+    assert not mhc_lowm.mhc_split_enabled(1, 4096, 4)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
+@pytest.mark.parametrize(
+    "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
+)
+def test_mhc_pre_mapping_force_deterministic_row_independent(
+    monkeypatch: pytest.MonkeyPatch, deterministic_env: str
+) -> None:
+    """Under either deterministic flag, row 0 of mhc_pre_mapping_fused is bitwise identical at M=1 and M=129."""
+    from tensorrt_llm._torch.modules.mhc import mhc_cuda
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    monkeypatch.setenv(deterministic_env, "1")
+
+    torch.manual_seed(7)
+    n, hidden = 4, 256
+    n_out = n + n + n * n
+    residual = torch.randn(129, n, hidden, device="cuda", dtype=torch.bfloat16)
+    x = residual.reshape(129, n * hidden)
+    w_t = torch.randn(n_out, n * hidden, device="cuda", dtype=torch.float32) * 0.02
+    hc_scale = torch.tensor([0.1, 0.1, 0.1], device="cuda", dtype=torch.float32)
+    hc_base = torch.randn(n_out, device="cuda", dtype=torch.float32) * 0.1
+
+    out_full = mhc_cuda.mhc_pre_mapping_fused(
+        x,
+        w_t,
+        residual,
+        n=n,
+        hc_scale=hc_scale,
+        hc_base=hc_base,
+        hidden_size=hidden,
+        rms_eps=1e-6,
+        hc_pre_eps=1e-6,
+        hc_sinkhorn_eps=1e-6,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=4,
+    )
+    out_one = mhc_cuda.mhc_pre_mapping_fused(
+        x[:1].contiguous(),
+        w_t,
+        residual[:1].contiguous(),
+        n=n,
+        hc_scale=hc_scale,
+        hc_base=hc_base,
+        hidden_size=hidden,
+        rms_eps=1e-6,
+        hc_pre_eps=1e-6,
+        hc_sinkhorn_eps=1e-6,
+        hc_post_mult_value=2.0,
+        sinkhorn_repeat=4,
+    )
+    for full_t, one_t in zip(out_full, out_one):
+        torch.testing.assert_close(full_t[:1], one_t, rtol=0, atol=0)
+
+
 @pytest.mark.parametrize(
     "backend,num_k_splits,tile_m,expected_shapes",
     [
@@ -2477,6 +2610,29 @@ _MID_ROWS, _HI_ROWS, _CTX_ROWS = 150, 1280, 32768
 
 @skip_pre_blackwell
 @requires_cuda
+def test_hi768_sinkhorn_capture_isolation(monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
+    if module._boundary_weight is None:
+        pytest.skip("requires the CuTe DSL mHC boundary")
+    residual = _residual(768, module.hidden_size)
+    x_prev = residual[:, 0, :].contiguous()
+    pre, post, comb = module.hc_coeffs(residual)
+    norm_w = torch.ones(module.hidden_size, dtype=torch.bfloat16, device=residual.device)
+    expected_post = module.post_mapping(x_prev, residual, post, comb)
+    with with_multi_stream(True):
+        module.pre_mapping_lagged(residual, pre, norm_weight=norm_w)
+    independent = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(independent), monkeypatch.context() as capture_patch:
+        capture_patch.setattr(torch.cuda.Stream, "wait_stream", Mock(side_effect=AssertionError()))
+        captured_post = module.post_mapping(x_prev, residual, post, comb)
+    independent.replay()
+    assert torch.equal(captured_post, expected_post)
+
+
+@skip_pre_blackwell
+@requires_cuda
 # On SM100/SM103, (128, 5120) runs the single-pass CuTe DSL boundary, (384, 5120) its stream and
 # finalize kernels and (1024, 1024) DeepGEMM's mega_mhc; the rest keep the in-tree kernels. At 5120
 # the mid rows run the single-pass boundary on small tiles, the hi rows mega_mhc with fewer K splits
@@ -2566,8 +2722,6 @@ def _check_delivered_boundary(
         *outputs, (values, scales) = module.fused_hc_lagged(
             *args, norm_weight=norm_w, norm_eps=1e-6, mxfp8=True
         )
-        # Joins the side-stream Sinkhorn that writes comb under multi-stream.
-        hyper_connection._join_sinkhorn()
         # The single-pass boundary leaves the scales of the last tile's padding rows unwritten.
         scales = scales.view(-1)[index] if single_pass else scales.view(-1)
         return (*outputs, values.view(torch.uint8), scales)
@@ -2660,6 +2814,7 @@ def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatc
 
     # The deterministic fallback skips the prewarm and these kernels alike.
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
     # A Sinkhorn count no other test builds, so the prewarm itself compiles the tile kernels.
     sinkhorn_iters = V41_SINKHORN_ITERS + 1
     module = _build_mhc(
@@ -2687,10 +2842,17 @@ def test_prewarm_boundary_covers_every_eager_size(monkeypatch: pytest.MonkeyPatc
 
 @skip_pre_blackwell
 @requires_cuda
-def test_fused_hc_lagged_force_deterministic_row_independent(monkeypatch: pytest.MonkeyPatch):
-    """Under FORCE_DETERMINISTIC a row's lagged boundary is bitwise the same in a 1024-token batch
-    and alone, whichever boundary kernels the device has."""
-    monkeypatch.setenv("FORCE_DETERMINISTIC", "1")
+@pytest.mark.parametrize(
+    "deterministic_env", ["FORCE_DETERMINISTIC", "FORCE_MHC_KERNEL_DETERMINISTIC"]
+)
+def test_fused_hc_lagged_force_deterministic_row_independent(
+    monkeypatch: pytest.MonkeyPatch, deterministic_env: str
+):
+    """Under either deterministic flag a row's lagged boundary is bitwise the same in a 1024-token
+    batch and alone, whichever boundary kernels the device has."""
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
+    monkeypatch.setenv(deterministic_env, "1")
     hidden = V41_REAL_HIDDEN_SIZE
     module_prev = _build_mhc(hidden, seed=0)
     module = _build_mhc(hidden, seed=2, single_pass=True)
@@ -2711,9 +2873,17 @@ def test_fused_hc_lagged_force_deterministic_row_independent(monkeypatch: pytest
 
 @skip_pre_blackwell
 @requires_cuda
-def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph():
-    """Captured with multi-stream, the boundary's Sinkhorn iterations run on a side stream that
-    ``post_mapping`` joins; the replay matches the eager in-kernel results bit for bit."""
+@pytest.mark.parametrize("breakable", [False, True], ids=["ordinary", "breakable"])
+def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph(monkeypatch, breakable):
+    from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import (
+        BreakableCUDAGraph,
+        BreakableCUDAGraphCapture,
+        break_graph,
+        enable_breakable_cuda_graph,
+    )
+
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    monkeypatch.setenv("FORCE_MHC_KERNEL_DETERMINISTIC", "0")
     module = _build_mhc(V41_REAL_HIDDEN_SIZE, seed=2, single_pass=True)
     if module._boundary_weight is None:
         pytest.skip("the single-pass mHC boundary needs SM100/SM103 and the CuTe DSL")
@@ -2722,19 +2892,41 @@ def test_single_pass_boundary_side_stream_sinkhorn_cuda_graph():
     x_prev = _residual(num_tokens, V41_REAL_HIDDEN_SIZE, seed=4)[:, 0, :].contiguous()
     pre_prev, post_prev, comb_prev = module.hc_coeffs(residual_prev)
     norm_w = torch.ones(V41_REAL_HIDDEN_SIZE, device="cuda", dtype=torch.bfloat16)
+    sinkhorn_stream = torch.cuda.Stream()
 
-    def boundary_then_post_mapping():
-        residual, _, post, comb, layer_input = module.fused_hc_lagged(
-            x_prev, residual_prev, post_prev, comb_prev, pre_prev, norm_weight=norm_w, norm_eps=1e-6
+    def boundary_then_post_mapping(cross_segment=False):
+        residual, _, post, comb, layer_input, done = module.fused_hc_lagged(
+            x_prev,
+            residual_prev,
+            post_prev,
+            comb_prev,
+            pre_prev,
+            norm_weight=norm_w,
+            norm_eps=1e-6,
+            sinkhorn_stream=sinkhorn_stream,
+            return_coeff_event=True,
         )
+        assert (done is not None) == (torch.cuda.is_current_stream_capturing() and not breakable)
+        if done is not None:
+            torch.cuda.current_stream().wait_event(done)
+        if cross_segment:
+            break_graph()
         return comb, module.post_mapping(layer_input, residual, post, comb)
 
     expected = boundary_then_post_mapping()
-    graph = torch.cuda.CUDAGraph()
     with with_multi_stream(True):
         boundary_then_post_mapping()
-        with torch.cuda.graph(graph):
-            captured = boundary_then_post_mapping()
+        if breakable:
+            graph = BreakableCUDAGraph()
+            stream = torch.cuda.Stream()
+            stream.wait_stream(torch.cuda.current_stream())
+            with enable_breakable_cuda_graph(), BreakableCUDAGraphCapture(graph, stream=stream):
+                captured = boundary_then_post_mapping(cross_segment=True)
+            assert graph.num_segments == 2
+        else:
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                captured = boundary_then_post_mapping()
     graph.replay()
     torch.cuda.synchronize()
     for replayed, eager in zip(captured, expected):
@@ -4047,18 +4239,121 @@ def _call_pcn_sm103(
 def test_sm103_fail_closed_on_non_sm103(monkeypatch: pytest.MonkeyPatch):
     """Non-SM103 devices fail closed and never dispatch into SM103-only kernels."""
     from tensorrt_llm._torch.attention.backends.sparse.csa2 import projection as csa2_proj
+    from tensorrt_llm._torch.attention.backends.sparse.csa2 import sm103_support
     from tensorrt_llm._torch.modules.mhc import mhc_lowm
 
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (10, 0))
     mhc_lowm._sm103_mhc_supported.cache_clear()
-    csa2_proj._sm103_norm_quant_supported.cache_clear()
+    monkeypatch.setattr(sm103_support, "_SM103_DEVICE_CACHE", {})
     try:
         assert not mhc_lowm._sm103_mhc_supported()
-        assert not csa2_proj._sm103_norm_quant_supported()
+        assert not csa2_proj._sm103_norm_quant_supported(torch.device("cuda:0"))
     finally:
         mhc_lowm._sm103_mhc_supported.cache_clear()
-        csa2_proj._sm103_norm_quant_supported.cache_clear()
+
+
+@requires_cuda
+def test_sm103_mhc_coef_v2(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Both grids and changed-input graph replay must preserve every FP32 coefficient."""
+    if torch.cuda.get_device_capability() != (10, 3):
+        pytest.skip("tcgen05 mHC V2 targets SM103")
+    from tensorrt_llm._torch.autotuner import AutoTuner, autotune
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc as tc
+    from tensorrt_llm._torch.kernels.blackwell.mhc import mhc_coefficient_tc_v2 as v2
+
+    # Nine tiles need 36 work items, so only the smaller grid loops. The last warp is partial.
+    m = 1025
+    monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
+    module = _build_mhc(V41_REAL_HIDDEN_SIZE, single_pass=True)
+    tuner = AutoTuner()
+    monkeypatch.setattr(AutoTuner, "_instance", tuner)
+    assert not module._use_tc_v2(511) and module._use_tc_v2(512)
+    assert module._use_tc_v2(2048) and not module._use_tc_v2(2049)
+    with monkeypatch.context() as guard:
+        guard.setenv("FORCE_DETERMINISTIC", "1")
+        assert not module._use_tc_v2(m)
+    with monkeypatch.context() as guard:
+        guard.setattr(torch.cuda, "get_device_capability", lambda *args: (10, 0))
+        assert not module._use_tc_v2(m)
+    with autotune(), monkeypatch.context() as guard:
+        module.tune_split_coefficients(1024)
+        guard.setattr(module, "replicated", True)
+        assert not module._use_tc_v2(m)
+        module.tune_split_coefficients(2048)
+        assert not tuner.profiling_cache.get_specific_custom_op(v2._OP)
+    assert module.coefficient_kernel_ready(m)
+    assert module._tc_weight is not None and module._tc_counters is not None
+    residual = _residual(m, V41_REAL_HIDDEN_SIZE)
+    args = (
+        residual,
+        module._tc_weight,
+        module.scale,
+        module.base,
+        module.norm_eps,
+        module.eps,
+        module.sinkhorn_eps,
+        module.post_mult_value,
+        module.sinkhorn_iters,
+        module._tc_counters,
+    )
+    expected = tc.mhc_coefficients_tc(*args)
+    # Independently round the mixer to TF32, including the bits below the BF16 high part.
+    tf32 = ((module.fn.view(torch.int32) + 0x1000) & -0x2000).view(torch.float32)
+    flat = residual.flatten(1).double()
+    mixes = (flat @ tf32.double().T) * torch.rsqrt(
+        flat.square().mean(1, keepdim=True) + module.norm_eps
+    )
+    for got, want in zip(expected, module.split_sinkhorn(mixes)):
+        torch.testing.assert_close(got.double(), want.view_as(got), rtol=1e-5, atol=1e-6)
+    for cap, deferred in ((32, False), (64, False), (64, True)):
+        actual = v2.mhc_coefficients_tc_v2(*args, max_ctas=cap, deferred_sinkhorn=deferred)
+        for got, want in zip(actual, expected):
+            torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+    # A partial cache can hit the first bucket while a later bucket still needs profiling.
+    cache = tuner.profiling_cache
+    with with_multi_stream(False), autotune():
+        module.tune_split_coefficients(2048)
+        entries = cache.get_specific_custom_op(v2._OP)
+        keys = {key[3][0][0]: key for key in entries}
+        assert set(keys) == {1152, 1536, 2048}
+        cache.drop_entry(keys[1536])
+        module.tune_split_coefficients(2048)
+        assert keys[1536] in cache.get_specific_custom_op(v2._OP)
+
+    # Force a non-default hit. Equal outputs alone cannot distinguish a cache miss.
+    key = keys[1152]
+    cache[key] = (0, 32, entries[key][2])
+    launch = tc.mhc_coefficients_tc
+    recorded = Mock(wraps=launch)
+    monkeypatch.setattr(tc, "mhc_coefficients_tc", recorded)
+    graph = torch.cuda.CUDAGraph()
+    with with_multi_stream(True):
+        module.lagged_coefficients(residual)
+        with torch.cuda.graph(graph):
+            # Hide readiness entries locally so prior JIT cache hits cannot mask a cold capture.
+            fused = (v2.MhcCoefficientTcV2Kernel, module.hidden_size, module.sinkhorn_iters)
+            with monkeypatch.context() as cold:
+                cold.setattr(tc, "_COMPILED", tc._COMPILED - {fused})
+                assert not module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    v2.mhc_coefficients_tc_v2(*args)
+            with monkeypatch.context() as partial:
+                partial.setattr(v2.mhc_boundary, "_COMPILED", set())
+                assert module.coefficient_kernel_ready(m)
+                with pytest.raises(RuntimeError, match="Warm up mHC coefficients"):
+                    v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
+            deferred_outputs = v2.mhc_coefficients_tc_v2(*args, deferred_sinkhorn=True)
+            outputs = module.lagged_coefficients(residual, release_after_wait=True)
+    assert [call.kwargs["max_ctas"] for call in recorded.call_args_list] == [32, 64, 32]
+    for _ in range(2):
+        residual.normal_()
+        graph.replay()
+        for got, deferred_got, want in zip(outputs, deferred_outputs, launch(*args)):
+            assert torch.equal(got.view_as(want), want)
+            assert torch.equal(deferred_got, want)
+        assert not module._tc_counters.any()
 
 
 @requires_cuda
@@ -4514,7 +4809,13 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     x_q_8k = torch.randn(8200, 1280, device="cuda", dtype=torch.bfloat16)
     rn8k_bf16, rn8k_q8, rn8k_sf8 = csa2_proj.rms_norm_mxfp8(x_q_8k, w_q, 1e-6, normalized=True)
     with monkeypatch.context() as mp:
-        mp.setattr(csa2_proj, "_sm103_norm_quant_supported", lambda: False)
+        mp.setenv("TRTLLM_CSA2_DISABLE_SM103_INDEXER", "1")
+        assert not csa2_proj._sm103_norm_quant_supported(x_q_8k.device)
+        mp.setattr(
+            torch.ops.trtllm,
+            "mhc_rms_norm_mxfp8_1280_sm103",
+            lambda *args: pytest.fail("SM103 RMSNorm must be disabled"),
+        )
         triton_q8, triton_sf8 = csa2_proj.mxfp8_quantize_rows(x_h)
         triton_rn_bf16, triton_rn_q8, triton_rn_sf8 = csa2_proj.rms_norm_mxfp8(
             x_q, w_q, 1e-6, normalized=True
@@ -4537,6 +4838,12 @@ def test_sm103_v256_quant_and_fused_qnorm_swa_exact(monkeypatch):
     assert torch.equal(rn8k_bf16.view(torch.uint8), triton_8k_bf16.view(torch.uint8))
     assert torch.equal(rn8k_q8.view(torch.uint8), triton_8k_q8.view(torch.uint8))
     assert torch.equal(rn8k_sf8.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
+
+    for source in (x_q_8k, _offset_16b_contiguous(x_q_8k)):
+        omitted, values, scales = csa2_proj.rms_norm_mxfp8(source, w_q, 1e-6, normalized=False)
+        assert omitted is None and values is not None and scales is not None
+        assert torch.equal(values.view(torch.uint8), triton_8k_q8.view(torch.uint8))
+        assert torch.equal(scales.view(torch.uint8), triton_8k_sf8.view(torch.uint8))
 
     # 4. Misaligned / undersized direct-op checks and fallback routing.
     x_mis = torch.randn(128, 256 + 8, device="cuda", dtype=torch.bfloat16)[:, 8:]

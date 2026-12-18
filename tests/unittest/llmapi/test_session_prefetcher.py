@@ -56,7 +56,12 @@ def prefetcher(monkeypatch):
     # These pure-logic tests may themselves run under xdist; pin the worker
     # marker off so the prefetcher's xdist guard does not disable it here.
     monkeypatch.delenv("PYTEST_XDIST_WORKER", raising=False)
-    p = SessionPrefetcher()
+
+    class RecordingPrefetcher(SessionPrefetcher):
+        built: list[int]
+        warmed: list[str]
+
+    p = RecordingPrefetcher()
     # Record build/warm triggers instead of spawning MPI pools/reading weights.
     built, warmed = [], []
 

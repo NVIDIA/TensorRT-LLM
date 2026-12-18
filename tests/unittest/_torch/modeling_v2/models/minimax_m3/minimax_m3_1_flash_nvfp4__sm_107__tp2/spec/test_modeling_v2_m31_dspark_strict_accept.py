@@ -112,6 +112,7 @@ def test_forced_acceptance_alternating_steps_matches_in_tree(monkeypatch):
     counts and the RNG counter follow the all-in-tree run step for step."""
     gen = torch.Generator(device="cuda").manual_seed(5)
     w, ref = _worker(force=1.6), _worker(force=1.6)
+    assert w._tfv_prebuild(torch.device("cuda"))
     served = 0
     for step in range(12):
         logits, draft, tokens = _step(8, 3, gen)
@@ -126,6 +127,7 @@ def test_forced_acceptance_alternating_steps_matches_in_tree(monkeypatch):
             dspark.M3DSparkWorker, "_sample_tokens_for_batch", _fixed_sampler(tokens)
         )
         md = _metadata(graph=(step == 4))
+        md.real_draft_rows = (torch.arange(8, device="cuda") + step) % 2 == 0
         eligible = w._n3a_eligible(logits, draft, num_contexts, batch_size, md)
         assert eligible == (num_contexts == 0), step
         served += int(eligible)

@@ -33,7 +33,9 @@ from tensorrt_llm._torch.attention.backends.vanilla import VanillaAttention
 from tensorrt_llm._torch.host_staging import HostUploader
 from tensorrt_llm._torch.models.modeling_multimodal_mixin import MultimodalModelMixin
 from tensorrt_llm._torch.models.modeling_multimodal_utils import get_multimodal_embeddings
+from tensorrt_llm._torch.models.modeling_utils import DecoderModelForCausalLM
 from tensorrt_llm._torch.pyexecutor import step_inputs
+from tensorrt_llm._torch.pyexecutor.engine.runners.decoder import DecoderRunner
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
     _NO_EXTRA_INPUTS,
     DecoderInputBuffers,
@@ -45,6 +47,7 @@ from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.inputs import (
 )
 from tensorrt_llm._torch.pyexecutor.engine.runners.decoder.metadata import DecoderMetadata
 from tensorrt_llm._torch.pyexecutor.engine.runners.interface import PreparedInputs
+from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
 from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest
 from tensorrt_llm._torch.pyexecutor.resource_manager import ResourceManager, ResourceManagerType
 from tensorrt_llm._torch.pyexecutor.scheduler import ScheduledRequests
@@ -344,25 +347,38 @@ class TestCachedKvTokenLogging(unittest.TestCase):
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("stages_inputs", [False, True])
-@pytest.mark.parametrize("multimodal", [False, True])
-def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
-    stages_inputs: bool, multimodal: bool
+@pytest.mark.parametrize(
+    "multimodal_params, delta_read_slots, decoder_model, requires_staging",
+    [
+        pytest.param([], [], False, False, id="text"),
+        pytest.param([object()], [], False, True, id="multimodal-params"),
+        pytest.param([], [1], False, True, id="cached-mrope-delta"),
+        pytest.param([], [1], True, False, id="cached-mrope-delta-decoder-model"),
+    ],
+)
+def test_breakable_prefill_replays_multimodal_or_mrope_delta_batches_only_with_staged_inputs(
+    stages_inputs: bool,
+    multimodal_params: list[object],
+    delta_read_slots: list[int],
+    decoder_model: bool,
+    requires_staging: bool,
 ) -> None:
-    """Multimodal batches replay a breakable prefill graph only when replay refreshes the
-    body inputs; a runner on the plain text body keeps them eager, as before."""
+    """Multimodal parameters require fresh inputs on replay, and so do cached mRoPE deltas
+    when a wrapper builds them outside the text body it replays."""
+    body = object.__new__(DecoderModelForCausalLM)
     preparer = object.__new__(DecoderInputPreparer)
     preparer._config = SimpleNamespace(
         enable_attention_dp=False,
         prefill_cuda_graph_backend=PrefillCudaGraphBackend.BREAKABLE,
         prefill_cuda_graph_num_tokens=[8],
-        use_mrope=False,
+        use_mrope=True,
     )
-    preparer.model = None
+    preparer.model = body if decoder_model else SimpleNamespace(llm=body)
     preparer.mapping = None
     preparer.dist = None
     preparer._buffers = SimpleNamespace(
         input_ids_cuda=torch.ones(16, dtype=torch.int),
-        position_ids_cuda=torch.ones(16, dtype=torch.int),
+        mrope_position_ids_cuda=torch.ones(3, 1, 16, dtype=torch.int),
     )
     preparer.breakable_cuda_graph_runner = SimpleNamespace(
         is_capturing=False,
@@ -377,7 +393,8 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
         num_ctx_requests=1,
         remote_tail_modes=set(),
         lists=SimpleNamespace(
-            multimodal_params_list=[object()] if multimodal else [],
+            multimodal_params_list=multimodal_params,
+            mrope_delta_read_seq_slots=delta_read_slots,
             prompt_embeds_src_rows=[],
         ),
     )
@@ -392,7 +409,7 @@ def test_breakable_prefill_replays_multimodal_batches_only_with_staged_inputs(
             False,
             is_dummy=False,
         )
-        replays = stages_inputs or not multimodal
+        replays = stages_inputs or not requires_staging
         assert host.virtual_num_tokens == (8 if replays else 5)
         assert attn_metadata.padded_num_tokens == (8 if replays else None)
         assert get_per_request_prefill_cuda_graph_flag() is replays
@@ -438,11 +455,52 @@ def test_zero_fill_row_spans_without_spans_is_noop() -> None:
     assert buffer.tolist() == [0, 1, 2, 3]
 
 
+def test_recurrent_chunk_size_reaches_graph_metadata_on_attention_only_rank() -> None:
+    config = decoder_config(attention_backend=VanillaAttention, max_batch_size=1, max_num_tokens=64)
+    model = DummyModel(config.dtype)
+    model.config.chunk_size = 64
+    manager = object.__new__(MambaHybridCacheManagerV2)
+    manager.local_num_mamba_layers = 0
+    manager.get_batch_cache_indices = Mock(return_value=[[0]])
+    mapping = Mapping(world_size=2, tp_size=1, pp_size=2, rank=1)
+    buffers = DecoderInputBuffers.for_config(config, False)
+    decoder = DecoderMetadata(
+        config=config,
+        mapping=mapping,
+        model=model,
+        buffers=buffers,
+        attention_runtime_features=AttentionRuntimeFeatures(),
+    )
+
+    metadata = decoder.setup_attention(manager)
+    graph = metadata.create_cuda_graph_metadata(max_batch_size=1)
+    assert graph.is_cuda_graph and graph is not metadata
+    request = _create_request_with_tokens([1, 2], 1)
+    request.py_seq_slot = 0
+    batch = ScheduledRequests()
+    batch.generation_requests = [request]
+    preparer = input_preparer(config, model=model, mapping=mapping, buffers=buffers)
+    preparer.prepare_inputs(
+        batch,
+        manager,
+        graph,
+        maybe_graph=True,
+        enable_spec_decode=False,
+        runtime_draft_len=0,
+        is_dummy=False,
+    )
+    metadata.seq_lens = torch.ones(1, dtype=torch.int)
+    metadata._prepare_mamba_metadata()
+
+    assert graph.mamba_metadata.chunk_size == metadata.mamba_metadata.chunk_size == 64
+    assert decoder.setup_attention(manager) is metadata
+
+
 class DecoderInputPreparerTestCase(unittest.TestCase):
     def test_prepare_inputs_returns_steady_gen_fast_inputs(self) -> None:
         for backend in PrefillCudaGraphBackend:
             for maybe_graph in (False, True):
-                with self.subTest(backend=backend, maybe_graph=maybe_graph):
+                with self.subTest(backend=backend.name, maybe_graph=maybe_graph):
                     inputs = _input_preparer(prefill_cuda_graph_backend=backend)
                     inputs.guided_decoder = Mock()
                     inputs._can_use_steady_gen_fast_prepare = Mock(return_value=True)
@@ -473,7 +531,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
 
     def test_prepare_inputs_single_cp_rank_ignores_cp_type(self) -> None:
         for cp_type in (CpType.ULYSSES, CpType.RING):
-            with self.subTest(cp_type=cp_type):
+            with self.subTest(cp_type=cp_type.name):
                 inputs = _input_preparer()
                 inputs.mapping = Mapping(world_size=1, cp_size=1, cp_config={"cp_type": cp_type})
                 inputs._config = SimpleNamespace(spec_config=None)
@@ -785,7 +843,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
         model_engine, kv_cache_manager = self.enterContext(
             create_model_engine_and_kvcache(spec_config=SADecodingConfig(max_draft_len=3))
         )
-        preparer = model_engine._runner._inputs
+        runner = model_engine._runner
+        assert isinstance(runner, DecoderRunner)
+        preparer = runner._inputs
         buffers = preparer._buffers
         resource_manager = ResourceManager({ResourceManagerType.KV_CACHE_MANAGER: kv_cache_manager})
         tokens_per_step = 4
@@ -1811,7 +1871,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 preparer, manager, metadata = self._setup_mrope_inputs(
                     1024, use_mrope=False, disable_overlap_scheduler=True
                 )
-                manager.has_private_swa_suffix = Mock(return_value=True)
+                self.enterContext(
+                    patch.object(manager, "has_private_swa_suffix", return_value=True, create=True)
+                )
                 preparer.model.model_config.pretrained_config.rope_scaling = None
                 preparer.model.model = SimpleNamespace(
                     ced_kv_precompute=True, decoder_replay_split=20
@@ -1847,7 +1909,9 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
                 preparer, manager, metadata = self._setup_mrope_inputs(
                     5001, use_mrope=False, disable_overlap_scheduler=not overlap
                 )
-                manager.has_private_swa_suffix = Mock(return_value=True)
+                self.enterContext(
+                    patch.object(manager, "has_private_swa_suffix", return_value=True, create=True)
+                )
                 preparer.model.model_config.pretrained_config.rope_scaling = None
                 preparer.model.model = SimpleNamespace(
                     ced_kv_precompute=True, decoder_replay_split=20
