@@ -13,7 +13,8 @@ Each layer ends in a row-parallel projection (attention `o_proj`, Gated-DeltaNet
 `down`) whose partial sums are all-reduced across the TP group, then fused with the residual add
 and the next RMSNorm (`gemma_add_rmsnorm`, applied as `1 + w` in fp32).
 
-The weights are loaded per rank by `weights.py`; options (`options.py`) are on by default, except `ba_kernel`.
+The weights are loaded per rank by `weights.py`. The options (`options.py`) are on by default, except
+`ba_kernel` and `reduced_draft_head`.
 """
 
 from __future__ import annotations

@@ -259,7 +259,10 @@ def test_options_reach_route_through_the_checkpoint_config():
 
 
 def test_no_options_key_means_the_defaults():
-    """No key: the loader reads defaults (all on but the BA kernel), and route sees no explicit request."""
+    """No key: the loader reads defaults (all on but the BA kernel and the reduced draft head).
+
+    Route sees no explicit request.
+    """
     assert options_of(_fp8_config()) is None
     defaults = Sm120Tp4Options()
     assert defaults.any_enabled and not defaults.ba_kernel

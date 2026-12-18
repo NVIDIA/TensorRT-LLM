@@ -424,15 +424,23 @@ TestQwen4_35B_A3B::test_fp8_mtp3:
   ref_al: 2.888
   min_al: 2.744
 # Read by TestModelingV2Qwen3527BFp8Sm120Tp4::test_mtp3_gsm8k_and_acceptance: three drafts of the
-# checkpoint's single MTP module, so acceptance length lives in [1.0, 4.0]. Measured on this target
-# on 4x RTX PRO 4500 (TP4), full 1319-sample GSM8K under the harness protocol. min_al is 95% of ref_al.
+# checkpoint's single MTP module, so acceptance length lives in [1.0, 4.0]. The values below were
+# measured on this target on 4x RTX PRO 4500 (TP4), full 1319-sample GSM8K under the harness
+# protocol, before the options were turned on by default. They are not measured again for the
+# default options (replay_value_tile 32, keep_fp8_qkvz on, host_allreduce on; ba_kernel and
+# reduced_draft_head off). RTX PRO 6000 is not in scope. min_al is 95% of ref_al.
+# PENDING: measure again on 4x RTX PRO 4500 with modeling_v2="require" and
+# TRTLLM_POPULATE_ACCEPTANCE_LENGTH=1, replace ref_al and min_al, and delete this line.
 ModelingV2Qwen3527BFp8Sm120Tp4::mtp3:
   ref_al: 3.633
   min_al: 3.452
 # Read by the DFlash test of the same class (seven drafts with the Qwen3.6-27B-DFlash drafter, so
-# acceptance length lives in [1.0, 8.0]). Measured on this target on 4x RTX PRO 6000 (TP4), default
-# options (no sm120_tp4_options), full 1319-sample GSM8K under the harness protocol (GSM8K 89.08 against
-# the 89.39 reference). min_al is 95% of ref_al.
+# acceptance length lives in [1.0, 8.0]). The values below were measured on this target on
+# 4x RTX PRO 6000 (TP4) with every option off, before the options were turned on by default, full
+# 1319-sample GSM8K under the harness protocol (GSM8K 89.08 against the 89.39 reference). They are
+# not measured again for the default options. RTX PRO 6000 is not in scope. min_al is 95% of ref_al.
+# PENDING: measure again on 4x RTX PRO 4500 with modeling_v2="require" and
+# TRTLLM_POPULATE_ACCEPTANCE_LENGTH=1, replace ref_al and min_al, and delete this line.
 ModelingV2Qwen3527BFp8Sm120Tp4::dflash7:
   ref_al: 5.408
   min_al: 5.1376

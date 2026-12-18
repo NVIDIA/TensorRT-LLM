@@ -75,7 +75,7 @@ def use_flashinfer_gdn_prefill() -> bool:
 def describe_active(
     options: Sm120Tp4Options, runtime: Sm120Tp4Runtime, *, speculative: bool
 ) -> str:
-    """One line naming which opt-in options are active in the built target, for the server log.
+    """One line naming which options are active in the built target, for the server log.
 
     Each entry is read from the built objects, not from the request, so a run's log shows what the
     forward will launch: ``host_allreduce`` is the mailbox kernel (NCCL above its row limit),

@@ -14,7 +14,9 @@
 # limitations under the License.
 """Whole-model gates for the qwen3_5 modeling_v2 target qwen3_5_27b_fp8__sm_120__tp4.
 
-Qwen3.6-27B-FP8 on sm_120, four ranks (tp4), without speculative decoding and with MTP.
+Qwen3.6-27B-FP8 on sm_120, four ranks (tp4), without speculative decoding and with MTP or DFlash.
+
+Hardware scope: RTX PRO 4500 is the supported GPU. RTX PRO 6000 is not in scope.
 
 Every test passes ``modeling_v2="require"``: under ``"auto"`` a configuration that missed
 the target's routing would fall back to the built-in model, pass, and report the
@@ -47,7 +49,8 @@ from ....accuracy_core import (
 from ..._env import scoped_env_overrides
 
 skip_not_sm120 = pytest.mark.skipif(
-    get_sm_version() != 120, reason="the qwen3_5 fp8 tp4 target is certified on sm_120 only"
+    get_sm_version() != 120,
+    reason="the qwen3_5 fp8 tp4 target runs on sm_120 only (RTX PRO 4500 is the supported GPU)",
 )
 
 # Check the target's step contract on the first forward; the flag has to reach the worker.
@@ -136,9 +139,8 @@ class TestModelingV2Qwen3527BFp8Sm120Tp4(LlmapiAccuracyTestHarness):
 
     MTP3 = MTPDecodingConfig(max_draft_len=3)
 
-    # The acceptance anchors name the target and variant, not a test function. Their values
-    # were measured on the built-in model (modeling_v2="off") under the same
-    # speculative_config.
+    # The acceptance anchors name the target and variant, not a test function. The comment of
+    # each entry in acceptance_length.yaml says what its value was measured on.
     MTP3_ACCEPTANCE_KEY = "ModelingV2Qwen3527BFp8Sm120Tp4::mtp3"
     DFLASH7_ACCEPTANCE_KEY = "ModelingV2Qwen3527BFp8Sm120Tp4::dflash7"
 

@@ -1,10 +1,18 @@
 # `qwen3_5_27b_fp8__sm_120__tp4`
 
 Qwen3.5/3.6-27B (family `qwen3_5`, architecture `Qwen3_5ForConditionalGeneration`), the FP8
-block-scale checkpoint (128x128) on four RTX PRO 6000 Blackwell GPUs (tensor parallel 4, no
+block-scale checkpoint (128x128) on four RTX PRO 4500 Blackwell GPUs (tensor parallel 4, no
 attention DP, pp=cp=1), with or without speculative decoding (MTP or DFlash, linear draft
-chains up to 7 tokens). It serves text only. Enable it with `modeling_v2: require` (or `auto`,
-which falls back to the built-in model when the target does not claim the deployment).
+chains up to 7 tokens). It serves text only.
+
+Hardware scope: RTX PRO 4500 (sm_120) is the supported GPU. RTX PRO 6000 is not in scope.
+The target is tuned for RTX PRO 4500 only. The routing checks the compute capability
+(sm_120), not the GPU model, so the target also loads on other sm_120 GPUs, but nothing here
+states that it is tuned or accurate for them.
+
+The target is off while `modeling_v2` is left at its default: the built-in model serves. Set
+`modeling_v2: require` to build the target, or `modeling_v2: auto` to build it when it claims the
+deployment and fall back to the built-in model when it does not.
 
 ## Routing declines
 
@@ -74,7 +82,8 @@ The loader treats an option you set and an option left at its default differentl
   `reduced_draft_head: true` without speculative decoding raises.
 
 At load the target logs one INFO line, `qwen3_5 fp8 sm120 tp4 options (optimized|default
-path): ...`, that lists which options are active.
+path): ...`, that lists which options are active. The label is `optimized` when at least one option
+is active and `default` when all of them are off.
 
 ## Example
 
