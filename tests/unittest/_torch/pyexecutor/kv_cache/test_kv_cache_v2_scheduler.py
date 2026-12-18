@@ -934,25 +934,18 @@ def test_generation_prefix_resumes_at_context(monkeypatch, enabled: bool) -> Non
 @pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
 def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, enabled: bool) -> None:
     monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
-    room = False
-
-    def flush():
-        nonlocal room
-        assert not room
-        room = True
-        return True
-
     target = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
     target.max_beam_width = 1
-    target.flush_deferred_closes.side_effect = flush
-    draft = make_kv_cache_manager(
-        try_allocate_generation_fn=lambda request: request.py_request_id != 3 or room
+    draft = make_kv_cache_manager()
+    # Only freeing a draft page can make the rolled-back allocation succeed.
+    draft.try_allocate_generation.side_effect = lambda req: (
+        req.py_request_id != 3 or draft.suspend_request.called
     )
     calls = Mock()
     calls.attach_mock(target.try_allocate_generation, "target")
     calls.attach_mock(draft.try_allocate_generation, "draft")
     calls.attach_mock(target.revert_allocate_generation, "rollback")
-    calls.attach_mock(target.flush_deferred_closes, "flush")
+    calls.attach_mock(draft.suspend_request, "suspend_draft")
     scheduler = make_scheduler(
         target, max_batch_size=6, max_num_tokens=10, draft_kv_cache_manager=draft
     )
@@ -963,7 +956,8 @@ def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, ena
 
     assert results == ([(2, 4, 2)] if enabled else [])
     assert ids(output.generation_requests) == [0, 1, 2, 3, 4]
-    assert not output.paused_requests
+    assert ids(output.paused_requests) == [5]
+    target.flush_deferred_closes.assert_not_called()
     assert calls.mock_calls == [
         call.target(requests[0]),
         call.draft(requests[0]),
@@ -974,7 +968,7 @@ def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, ena
         call.target(requests[3]),
         call.draft(requests[3]),
         call.rollback(requests[3]),
-        call.flush(),
+        call.suspend_draft(requests[5]),
         call.target(requests[3]),
         call.draft(requests[3]),
         call.target(requests[4]),

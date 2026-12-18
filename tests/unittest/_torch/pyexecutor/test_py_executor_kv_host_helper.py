@@ -231,9 +231,12 @@ def test_only_known_scheduler_wrappers_are_unwrapped() -> None:
             assert ex._inner_v2_scheduler() is expected
 
 
-@pytest.mark.parametrize(("owned", "terminal"), [(True, True), (False, True), (True, False)])
+@pytest.mark.parametrize(
+    ("owned", "terminal", "recompute"),
+    [(True, True, False), (False, True, False), (True, False, False), (True, True, True)],
+)
 def test_only_detaching_a_generation_cache_pauses_the_next_pass(
-    owned: bool, terminal: bool
+    owned: bool, terminal: bool, recompute: bool
 ) -> None:
     ex = _executor()
     ex.scheduler = object.__new__(MultimodalScheduler)
@@ -253,8 +256,8 @@ def test_only_detaching_a_generation_cache_pauses_the_next_pass(
     req.py_request_resources_released = False
     req.py_request_termination_requested = terminal
     req.is_context_only_request = False
-    ex._free_request_resources(req)
-    assert inner._gen_release_pending is (owned and terminal)
+    ex._free_request_resources(req, for_recompute=recompute)
+    assert inner._gen_release_pending is (owned and terminal and not recompute)
     inner._gen_release_pending = False
     ex._free_request_resources(req)
     assert not inner._gen_release_pending

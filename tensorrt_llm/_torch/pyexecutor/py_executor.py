@@ -15737,8 +15737,8 @@ class PyExecutor:
             self._kv_connector_fail(
                 f"Attempted to release request {request.request_id} with pending DMA"
             )
-        scheduler = (self._inner_v2_scheduler()
-                     if request.py_request_termination_requested
+        scheduler = (self._inner_v2_scheduler() if not for_recompute
+                     and request.py_request_termination_requested
                      and request.is_generation_only_request
                      and not request.is_dummy_request else None)
         track_release = (scheduler is not None
