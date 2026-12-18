@@ -666,7 +666,7 @@ def test_streamed_responses_use_wire_field_names():
         token_ids=[1],
         disaggregated_params=None,
     )
-    result = SimpleNamespace(outputs=[output], _done=True, prompt_token_ids=[1], cached_tokens=0)
+    result = SimpleNamespace(outputs=[output], finished=True, prompt_token_ids=[1], cached_tokens=0)
     frames = processor.get_initial_responses() + processor.process_single_output(result)
     frames.append(processor.get_final_response_non_store(result))
 
@@ -692,7 +692,7 @@ def _step(text, diff, done):
         disaggregated_params=None,
     )
     return SimpleNamespace(
-        id=1, outputs=[output], _done=done, prompt_token_ids=[1], cached_tokens=0, finished=done
+        id=1, outputs=[output], finished=done, prompt_token_ids=[1], cached_tokens=0
     )
 
 
@@ -716,7 +716,7 @@ def _server_frames(steps, processor=None, fail=None, produced=None):
             text += diff
             result = _step(text, diff, done=fail is None and i == len(steps) - 1)
             step_frames = processor.process_single_output(result)
-            if result._done:
+            if result.finished:
                 step_frames.append(processor.get_final_response_non_store(result))
             for frame in step_frames:
                 produced.append(frame)
@@ -1147,7 +1147,7 @@ async def test_the_environment_sets_the_interval_of_a_stream(monkeypatch):
             result = _step(text, diff, done=i == 1)
             for frame in processor.process_single_output(result):
                 yield frame
-            if result._done:
+            if result.finished:
                 yield processor.get_final_response_non_store(result)
 
     sent = []
@@ -1294,13 +1294,13 @@ def _server_streaming(monkeypatch, steps, yielded_at=None):
             self._take(_step("", "", done=not steps))
 
         def _take(self, step):
-            self.outputs, self._done, self.finished = step.outputs, step._done, step.finished
+            self.outputs, self.finished = step.outputs, step.finished
 
         def __aiter__(self):
             return self
 
         async def __anext__(self):
-            if self._done:
+            if self.finished:
                 raise StopAsyncIteration
             i, (pause, diff) = self._pending.pop(0)
             await asyncio.sleep(pause)
@@ -1430,7 +1430,7 @@ async def test_a_single_result_from_a_postprocessing_worker_is_streamed(monkeypa
             streaming_processor=worker,
         ),
     )
-    first = SimpleNamespace(outputs=[SimpleNamespace(_postprocess_result=frames)])
+    first = SimpleNamespace(outputs=[SimpleNamespace(postprocess_result=frames)])
 
     class Generation:
         request_id = result.id

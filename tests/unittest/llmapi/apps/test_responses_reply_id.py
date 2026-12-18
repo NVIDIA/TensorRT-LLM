@@ -53,7 +53,7 @@ class _FinishedGeneration:
         self.outputs = [
             CompletionOutput(index=0, text="Four.", token_ids=[4, 5], finish_reason="stop")
         ]
-        self.finished = self._done = True
+        self.finished = True
         self.error = None
         self._steps = [self]
         self._worker_params = None
@@ -96,8 +96,10 @@ def _responses_client(tmp_path, request_ids=(42,), postprocessing_workers=False)
     server._extract_metrics = AsyncMock()
     if postprocessing_workers:
         setattr(server.generator.args, "num_postprocess_workers", 1)
-        # The constructor turns storage off when there are postprocessing workers.
+        # The constructor turns storage off and selects the worker postproc
+        # strategy when there are postprocessing workers.
         server.enable_store = False
+        del server._postproc
     app = FastAPI()
     app.add_api_route("/v1/responses", server.openai_responses, methods=["POST"])
     return TestClient(app)

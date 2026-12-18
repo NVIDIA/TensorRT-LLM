@@ -85,7 +85,9 @@ def _generation(accumulated, diff, done):
         token_ids=[1, 2, 3],
         disaggregated_params=None,
     )
-    return SimpleNamespace(outputs=[output], _done=done, prompt_token_ids=[1, 2], cached_tokens=0)
+    return SimpleNamespace(
+        outputs=[output], finished=done, prompt_token_ids=[1, 2], cached_tokens=0
+    )
 
 
 def _streamed_turn(request, chunks):
