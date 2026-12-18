@@ -458,6 +458,8 @@ def publish_target_logprobs(
     divisors = spec_metadata.request_logprob_divisors
     if spec_metadata.is_ragged_verify:
         return _unavailable(outputs, "ragged verification windows are not supported")
+    # DFlash and DSpark hand over vocabulary shards when they sample on the shard
+    # (``VocabParallelSelection.samples``). A logprob request does not clear that flag.
     view = _shard_view(logits)
     col_base = vocab_size = mapping = None
     if view is not None:

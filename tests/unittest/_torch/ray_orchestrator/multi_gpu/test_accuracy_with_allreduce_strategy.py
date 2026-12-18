@@ -124,6 +124,7 @@ def compare_logprobs(logprobs_list, ref_new_token_logprobs_list):
     )
 
 
+@pytest.mark.post_merge
 @pytest.mark.gpu4
 @pytest.mark.parametrize("model_dir", ["Qwen3/Qwen3-8B"])
 @pytest.mark.parametrize("allreduce_strategy", ["NCCL", "AUTO"])

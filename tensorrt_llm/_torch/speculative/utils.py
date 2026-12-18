@@ -469,6 +469,8 @@ def _build_spec_metadata(spec_config,
             spec_dec_mode=spec_config.spec_dec_mode,
             max_num_requests=max_num_requests,
             layers_to_capture=target_layer_ids,
+            project_captures=(spec_config.spec_dec_mode.is_dspark()
+                              and spec_config.context_kv_only),
             hidden_size=model_config.hidden_size,
             max_num_tokens=max_num_tokens,
             dtype=model_config.torch_dtype,
@@ -948,7 +950,7 @@ def get_spec_worker(spec_config,
             key_exchange=key_exchange,
             spec_decode_fast_paths=spec_decode_fast_paths)
     if issubclass(worker_cls, SAWorker):
-        return SAWorker(spec_config, model_config)
+        return SAWorker(spec_config, model_config, mapping)
     if (spec_config.spec_dec_mode.is_dspark()
             and spec_config.draft_is_embedded_in_target
             and spec_config.use_ancestral_draft_sampling):

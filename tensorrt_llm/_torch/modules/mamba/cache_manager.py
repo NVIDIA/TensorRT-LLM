@@ -10,7 +10,7 @@ import os
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
 import torch
 
@@ -44,7 +44,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import DataRole
 
-from .replay_metadata import ReplayMamba2Metadata
+from .replay_metadata import Mamba2VerifyMode, ReplayMamba2Metadata
 from .replay_region import REPLAY_STATE_REGION, Mamba2ReplayRegion, ReplayLayout
 
 if TYPE_CHECKING:
@@ -98,10 +98,30 @@ def _advance_replay_state(
     replay_metadata.cache_buf_idx[slots] = next_cache_buffer
 
 
+def uses_mamba_ssm_stochastic_rounding(
+    requested: bool, ssm_cache_dtype: torch.dtype | None
+) -> bool:
+    """Single Philox stochastic-rounding predicate shared by Mamba2 cache managers and mixer."""
+    return bool(requested and ssm_cache_dtype == torch.float16)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _PlainMamba2LayerCache(MambaLayerCache):
+    """Non-speculative two-tensor Mamba2 layer view."""
+
+    @property
+    def mamba2_verify_mode(self) -> Mamba2VerifyMode:
+        return Mamba2VerifyMode.INTERMEDIATE
+
+
 @dataclass(frozen=True, kw_only=True)
 class Mamba2LayerCache(MambaLayerCache):
     """Per-layer Mamba2 intermediate or replay views consumed by its mixer."""
 
+    verify_mode: Mamba2VerifyMode = field(
+        default=Mamba2VerifyMode.INTERMEDIATE,
+        metadata={"slot_shared": True},
+    )
     intermediate_conv_window: torch.Tensor | None = None
     intermediate_ssm: torch.Tensor | None = None
     mamba_ssm_rand_seed: torch.Tensor | None = field(
@@ -121,6 +141,10 @@ class Mamba2LayerCache(MambaLayerCache):
     old_dt: torch.Tensor | None = None
     old_dA_cumsum: torch.Tensor | None = None
 
+    @property
+    def mamba2_verify_mode(self) -> Mamba2VerifyMode:
+        return self.verify_mode
+
 
 def mamba_seed_rank_offset(mapping: Mapping) -> int:
     """Return a distinct deterministic seed offset for this parallel rank."""
@@ -131,6 +155,7 @@ class Mamba2State:
     """Intermediate promotion plus Mamba2 stochastic-rounding seeds."""
 
     uses_replay = False
+    verify_mode: ClassVar[Mamba2VerifyMode] = Mamba2VerifyMode.INTERMEDIATE
 
     def __init__(self, *, stochastic_rounding: bool = False) -> None:
         self._stochastic_rounding = stochastic_rounding
@@ -235,14 +260,19 @@ class Mamba2State:
 
     def make_layer_cache(
         self, layer_offset: int, conv: torch.Tensor, temporal: torch.Tensor
-    ) -> MambaLayerCache:
+    ) -> Mamba2LayerCache:
         return Mamba2LayerCache(
-            conv=conv, temporal=temporal, **self._layer_cache_fields(layer_offset)
+            conv=conv,
+            temporal=temporal,
+            verify_mode=self.verify_mode,
+            **self._layer_cache_fields(layer_offset),
         )
 
 
 class ReplayHistory:
     """Own Mamba2 replay history, seeds, bookkeeping, and conv promotion."""
+
+    verify_mode: ClassVar[Mamba2VerifyMode] = Mamba2VerifyMode.REPLAY
 
     @property
     def intermediate_ssm(self) -> torch.Tensor | None:
@@ -408,10 +438,11 @@ class ReplayHistory:
         layer_offset: int,
         conv: torch.Tensor,
         temporal: torch.Tensor,
-    ) -> MambaLayerCache:
+    ) -> Mamba2LayerCache:
         return Mamba2LayerCache(
             conv=conv,
             temporal=temporal,
+            verify_mode=self.verify_mode,
             **self._layer_cache_fields(layer_offset),
         )
 
@@ -583,12 +614,9 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
                     ssm_cache_dtype = state_layout.ssm_state_dtype
                 else:
                     ssm_cache_dtype = None
-                # The manager keeps the rounding seeds whenever rounding can fire on the fp16 SSM
-                # cache, which is the condition the mixer applies (`_stochastic_rounding_for_flashinfer`
-                # and `_stochastic_rounding_for_replay` of `Mamba2Mixer`).
-                mamba_ssm_stochastic_rounding = (
-                    getattr(model_config.quant_config, "mamba_ssm_stochastic_rounding", False)
-                    and ssm_cache_dtype == torch.float16
+                mamba_ssm_stochastic_rounding = uses_mamba_ssm_stochastic_rounding(
+                    getattr(model_config.quant_config, "mamba_ssm_stochastic_rounding", False),
+                    ssm_cache_dtype,
                 )
             else:
                 mamba_ssm_stochastic_rounding = False
@@ -797,8 +825,10 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
         quant_config = getattr(model_config, "quant_config", None)
         stochastic_rounding = kwargs.get(
             "mamba_ssm_stochastic_rounding",
-            getattr(quant_config, "mamba_ssm_stochastic_rounding", False)
-            and ssm_cache_dtype == torch.float16,
+            uses_mamba_ssm_stochastic_rounding(
+                getattr(quant_config, "mamba_ssm_stochastic_rounding", False),
+                ssm_cache_dtype,
+            ),
         )
         use_replay, _ = _mamba2_replay_gate(spec_config, ssm_cache_dtype, stochastic_rounding)
         if not use_replay:
@@ -814,6 +844,25 @@ class NemotronHybridCacheManager(MambaHybridCacheManagerV2):
             dtype.itemsize * math.prod(shape)
             for layer_id in context.mamba_pp_layers
             for dtype, shape in state.replay_layout(context, layer_id).values()
+        )
+
+    @property
+    def mamba2_verify_mode(self) -> Mamba2VerifyMode | None:
+        if self.spec_config is None or self._speculative_state is None:
+            return None
+        return self._speculative_state.verify_mode
+
+    @override
+    def mamba_layer_cache(self, layer_idx: int) -> MambaLayerCache:
+        if self._speculative_state is not None and self.spec_config is not None:
+            return self._speculative_state.make_layer_cache(
+                self.mamba_layer_offsets[layer_idx],
+                self.get_conv_states(layer_idx),
+                self.get_ssm_states(layer_idx),
+            )
+        return _PlainMamba2LayerCache(
+            conv=self.get_conv_states(layer_idx),
+            temporal=self.get_ssm_states(layer_idx),
         )
 
     def get_replay_state_update_metadata(self) -> ReplayStateUpdateMetadata | None:
@@ -846,10 +895,12 @@ def get_nemotron_cache_params(config, *, spec_config=None, quant_config=None):
 __all__ = [
     "Mamba2LayerCache",
     "Mamba2State",
+    "Mamba2VerifyMode",
     "ReplayHistory",
     "NemotronHybridCacheManager",
     "create_mamba2_state",
     "select_mamba2_state",
+    "uses_mamba_ssm_stochastic_rounding",
     "get_nemotron_cache_params",
     "mamba_seed_rank_offset",
 ]

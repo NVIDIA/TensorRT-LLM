@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Sequence
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import torch
@@ -30,18 +29,13 @@ else:
 
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.kimi_kda.cache_manager import (
-    KDAIntermediateState,
-    KDAMtpReplayState,
     KDAReplayHost,
     KDAReplayState,
     _is_disagg_context_server,
-    create_kda_replay_state,
-    get_kda_replay_num_spec,
     resolve_kda_spec_options,
     validate_kda_ngram_replay_state,
-    validate_kda_replay_sleep,
 )
-from tensorrt_llm._torch.modules.kimi_kda.replay_region import REPLAY_STATE_REGION, KDAReplayRegion
+from tensorrt_llm._torch.modules.kimi_kda.replay_region import KDAReplayRegion
 from tensorrt_llm._torch.pyexecutor.config_utils import unwrap_glm5_next_text_config
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import Role
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManagerV2
@@ -50,14 +44,9 @@ from tensorrt_llm._torch.speculative.interface import SpeculativeDecodingMode
 if TYPE_CHECKING:
     from tensorrt_llm.llmapi.llm_args import DecodingBaseConfig
 from tensorrt_llm._torch.pyexecutor.kv_cache.mamba_cache_manager.common import (
-    MambaAcceptanceBatch,
     _get_local_mamba_cache_layout,
-    _host_slots_to_device,
 )
-from tensorrt_llm._torch.pyexecutor.kv_cache.page_table import PageTableSpec
-from tensorrt_llm._torch.pyexecutor.kv_cache.regions import RegionProvider
 from tensorrt_llm._torch.pyexecutor.resource_manager import CacheTypeCpp
-from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.llmapi.llm_args import KvCacheConfig
 from tensorrt_llm.mapping import Mapping
 from tensorrt_llm.runtime.kv_cache_manager_v2 import BufferConfig, DataRole
@@ -88,8 +77,6 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
     release and disaggregated transfer with the base manager.
     """
 
-    kda_context_only = False
-    _kda_mtp_replay = False
     # Its sparse MLA backend does not write or read mixed-precision high layers.
     _supports_mixed_precision_kv = False
     supported_host_drafter_modes = frozenset({SpeculativeDecodingMode.NGRAM})
@@ -194,304 +181,6 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
         super().__init__(**pool_args)
 
     @override
-    def _initialize_spec_state(self) -> KDAIntermediateState | KDAReplayState | None:
-        num_spec = self._requested_num_spec
-        if num_spec is None:
-            num_spec = get_kda_replay_num_spec(self.spec_config, manager_supports_replay=True)
-        self.kda_context_only = self.kda_context_only and num_spec is not None
-        if self.kda_context_only:
-            return None
-        if num_spec is not None:
-            self._kda_replay = create_kda_replay_state(
-                num_spec,
-                self._state_layout,
-                kda_mtp_replay=self._kda_mtp_replay,
-                stochastic_rounding=self._mamba_ssm_stochastic_rounding,
-                draft_records=self._requested_draft_records,
-            )
-            self._kda_replay.validate(self._state_layout)
-            return self._kda_replay
-        return KDAIntermediateState()
-
-    @property
-    def use_kda_replay_update(self) -> bool:
-        return self._kda_replay is not None
-
-    def get_replay_dummy_request_mask(self) -> torch.Tensor | None:
-        """The batch-ordered dummy-request mask of the last state-index setup.
-
-        The KDA MTP replay skips dummy rows; the buffer address stays fixed.
-        """
-        return self._dummy_request_mask
-
-    @property
-    def use_kda_mtp_replay(self) -> bool:
-        return isinstance(self._kda_replay, KDAMtpReplayState)
-
-    @override
-    def validate_sleep_config(self, mode: RestoreMode) -> None:
-        validate_kda_replay_sleep(self._kda_replay)
-        super().validate_sleep_config(mode)
-
-    @property
-    @override
-    def commits_every_generation_step(self) -> bool:
-        """Whether every generation step, drafts or not, needs ``update_mamba_states``.
-
-        The KDA MTP replay verifies one-token steps too and commits them after sampling.
-        """
-        return self.use_kda_mtp_replay
-
-    @override
-    def _region_providers(self) -> Sequence[RegionProvider]:
-        providers = super()._region_providers()
-        if self._kda_replay is None or not self.mamba_pp_layers:
-            return providers
-        self._kda_replay_region = KDAReplayRegion(
-            self._kda_replay,
-            self._state_layout,
-            self.layer_offsets,
-            self._index_mapper_capacity,
-            self.kv_cache_config.max_util_for_resume,
-        )
-        return (*providers, self._kda_replay_region)
-
-    @override
-    def _get_recurrent_buffer_configs(self, global_layer_id: int) -> list[BufferConfig]:
-        buffers = super()._get_recurrent_buffer_configs(global_layer_id)
-        if self._kda_replay_region is not None:
-            buffers += self._kda_replay_region.shared_buffers(global_layer_id)
-        return buffers
-
-    @override
-    def page_table_spec(self) -> PageTableSpec:
-        """The KDA replay caches are generation-local and never move."""
-        spec = super().page_table_spec()
-        if self._kda_replay_region is None:
-            return spec
-        return replace(
-            spec,
-            untransferred_roles=spec.untransferred_roles | self._kda_replay_region.roles,
-        )
-
-    @override
-    def get_disagg_ignored_roles(self) -> frozenset[DataRole]:
-        roles = super().get_disagg_ignored_roles()
-        if self._kda_replay_region is not None:
-            roles |= self._kda_replay_region.roles
-        return roles
-
-    @override
-    def _setup_model_state(self) -> None:
-        region = self._kda_replay_region
-        if region is not None:
-            region.bind(
-                self._get_state_buffer,
-                self.layer_offsets,
-                self.get_region_group_ids(REPLAY_STATE_REGION),
-                self._host_state_indices.shape[0],
-                self.cuda_state_indices.device,
-            )
-        super()._setup_model_state()
-
-    @override
-    def _restore_memory_bindings(self) -> None:
-        super()._restore_memory_bindings()
-        if self._kda_replay_region is not None and self.local_num_mamba_layers:
-            self._kda_replay_region.restore_indices(self.kv_cache_map)
-
-    @override
-    def _reset_context_mamba_slots(self, num_contexts: int) -> None:
-        if self._kda_replay_region is None:
-            super()._reset_context_mamba_slots(num_contexts)
-        else:
-            self._kda_replay_region.reset_context(
-                num_contexts, self.cuda_state_indices, self._host_state_indices
-            )
-
-    @override
-    def _update_model_state(self, batch: MambaAcceptanceBatch) -> None:
-        if self._kda_replay_region is None:
-            super()._update_model_state(batch)
-        else:
-            self._kda_replay_region.update(batch, self.cuda_state_indices)
-
-    @override
-    def shutdown(self) -> None:
-        if self._kda_replay_region is not None:
-            self._kda_replay_region.shutdown()
-        super().shutdown()
-
-    @override
-    def _build_cache_config(self, config):
-        if (
-            self._kda_replay is not None
-            and self.local_num_mamba_layers > 0
-            and self.kv_cache_config.enable_kv_pool_rebalance
-        ):
-            raise ValueError(
-                "KDA replay state binds its pool views and per-slot buffers once, "
-                "and a rebalance can resize the pools past them: set "
-                "kv_cache_config.enable_kv_pool_rebalance=False."
-            )
-        return super()._build_cache_config(config)
-
-    @override
-    def _setup_state_indices(self, requests, num_contexts: int = 0) -> None:
-        super()._setup_state_indices(requests, num_contexts)
-        if self._kda_replay_region is not None:
-            self._kda_replay_region.prepare(
-                requests,
-                self.kv_cache_map,
-                self.cuda_state_indices,
-                self._host_state_indices,
-                num_contexts,
-                self._skips_steady_state_index_upload,
-            )
-        replay = self._kda_replay
-        if replay is None or self.local_num_mamba_layers == 0:
-            return
-        replay.seed_on_resume.difference_update(
-            request.py_request_id for request in requests[:num_contexts]
-        )
-        resumed = [
-            request.py_request_id
-            for request in requests[num_contexts:]
-            if request.py_request_id in replay.seed_on_resume
-        ]
-        if resumed:
-            replay.seed_on_resume.difference_update(resumed)
-            with replay.on_cache_stream(self._stream):
-                self._seed_kda_replay_slots(resumed)
-
-    def _seed_kda_replay_slots(self, request_ids: list[int]) -> None:
-        """Seed the replay state of requests whose recurrent state was transferred."""
-        replay = self._kda_replay
-        # Each request once, in state-slot order.
-        request_ids = sorted(
-            {
-                request_id
-                for request_id in request_ids
-                if request_id in self._request_id_to_state_index
-            },
-            key=self._request_id_to_state_index.__getitem__,
-        )
-        if not request_ids:
-            return
-        device = replay.prev_num_accepted_tokens.device
-        replay.seed_transferred_slots(
-            _host_slots_to_device(
-                [self._request_id_to_state_index[request_id] for request_id in request_ids],
-                device,
-            ),
-            _host_slots_to_device(self.get_replay_state_indices(request_ids), device),
-        )
-
-    @override
-    def prepare_resources(self, scheduled_batch) -> None:
-        super().prepare_resources(scheduled_batch)
-        replay = self._kda_replay
-        if replay is None or self.local_num_mamba_layers == 0:
-            return
-        replay.unseeded_requests.update(
-            request.py_request_id
-            for request in scheduled_batch.context_requests
-            if request.is_disagg_generation_init_state
-        )
-        if getattr(self.spec_config, "decoding_type", None) == "NGram":
-            replay.acceptance_pending.update(
-                request.py_request_id
-                for request in scheduled_batch.generation_requests
-                if not request.is_dummy
-            )
-
-    @override
-    def _undo_generation_step(self, request) -> None:
-        if self._kda_replay is not None:
-            self._kda_replay.acceptance_pending.discard(request.py_request_id)
-        super()._undo_generation_step(request)
-
-    @override
-    def free_resources(self, request, pin_on_release: bool = False) -> None:
-        if self._kda_replay is not None:
-            self._kda_replay.seed_on_resume.discard(request.py_request_id)
-            self._kda_replay.acceptance_pending.discard(request.py_request_id)
-            self._kda_replay.unseeded_requests.discard(request.py_request_id)
-        if self._kda_replay_region is not None:
-            self._kda_replay_region.release(request.py_request_id)
-        super().free_resources(request, pin_on_release)
-
-    @override
-    def _extra_scratch_bytes_per_slot(self) -> int:
-        if self._kda_replay is None or not self._kda_replay._stochastic_rounding:
-            return 0
-        return torch.int64.itemsize
-
-    @override
-    def _get_external_cache_bytes(self, cache) -> int:
-        external = super()._get_external_cache_bytes(cache)
-        if self._kda_replay is not None:
-            external += self._kda_replay.external_gpu_bytes(self._state_layout)
-        return external
-
-    @classmethod
-    @override
-    def _extra_state_bytes_per_rank(cls, model_config, mapping: Mapping, **kwargs) -> int:
-        seed_bytes = KDAReplayState.estimate_seed_bytes_per_slot(model_config, mapping, **kwargs)
-        if kwargs.get("kda_draft_records", False):
-            # With the records, the replay state shares every recurrent-state slot
-            # (KDAReplayState.replay_shares_state_slot).
-            return seed_bytes + KDAReplayState.estimate_bytes_per_slot(
-                model_config, mapping, **kwargs
-            )
-        return seed_bytes
-
-    @override
-    def _on_state_slots_relocated(self, old_slots: list[int], new_slots: list[int]) -> None:
-        if self._kda_replay is None:
-            return
-        self._kda_replay.relocate_slots(old_slots, new_slots)
-        self._kda_replay.refresh_seeds([new for old, new in zip(old_slots, new_slots) if old < 0])
-
-    @override
-    def update_mamba_states(
-        self, attn_metadata, num_accepted_tokens, state_indices=None, accepted_leaf_positions=None
-    ) -> None:
-        if self.kda_context_only:
-            return
-        if state_indices is not None and self.replay_layer_group_id is not None:
-            metadata = getattr(attn_metadata, "mamba_metadata", None)
-            if getattr(metadata, "replay_state_indices", None) is None:
-                raise RuntimeError("PRIVATE replay state needs mamba_metadata.replay_state_indices")
-        super().update_mamba_states(
-            attn_metadata, num_accepted_tokens, state_indices, accepted_leaf_positions
-        )
-
-    @override
-    def update_resources(
-        self, scheduled_batch, attn_metadata=None, kv_cache_dtype_byte_size=None
-    ) -> None:
-        super().update_resources(scheduled_batch, attn_metadata, kv_cache_dtype_byte_size)
-        if (
-            self.local_num_mamba_layers
-            and self._kda_replay is not None
-            and getattr(self.spec_config, "decoding_type", None) == "NGram"
-        ):
-            self._record_replay_request_acceptance(scheduled_batch)
-
-    @override
-    def on_state_transfer_complete(self, request_ids: list[int]) -> None:
-        replay = self._kda_replay
-        if replay is None or replay.prev_num_accepted_tokens is None:
-            return
-        replay.unseeded_requests.difference_update(request_ids)
-        self._seed_kda_replay_slots(request_ids)
-
-    def seed_kda_replay_caches_for_disagg_gen(self, request_ids: list[int]) -> None:
-        """Compatibility entry point; the executor uses the generic transfer hook."""
-        self.on_state_transfer_complete(request_ids)
-
-    @override
     def _extra_buffers_per_layer(self, *, tokens_per_block: int) -> dict[int, list[BufferConfig]]:
         """One ``Role.INDEX_KEY`` buffer per sparse layer, keyed by local id."""
         return {
@@ -583,21 +272,6 @@ class Glm5NextCacheManager(KDAReplayHost, MambaHybridCacheManagerV2):
                 max_batch_size * mapping.pp_size * tokens_per_block * index_bytes_per_token
             )
         return slope + index_bytes_per_token, fixed_cost
-
-    @classmethod
-    @override
-    def _estimate_fixed_region_bytes(
-        cls,
-        model_config,
-        mapping: Mapping,
-        *,
-        max_batch_size: int,
-        kv_cache_config: KvCacheConfig,
-        **kwargs,
-    ) -> int:
-        return KDAReplayRegion.estimate_fixed_bytes(
-            model_config, mapping, max_batch_size, kv_cache_config.max_util_for_resume, **kwargs
-        )
 
     def get_index_state_buffer(self, layer_idx: int) -> torch.Tensor | None:
         """Paged indexer state for ``layer_idx``, NHD-shaped."""

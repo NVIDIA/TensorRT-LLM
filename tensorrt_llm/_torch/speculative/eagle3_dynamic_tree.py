@@ -25,6 +25,7 @@ from tensorrt_llm._utils import get_sm_version, is_sm_100f, nvtx_range
 
 from ..attention.backends import AttentionMetadata
 from .eagle3 import Eagle3OneModelWorker
+from .interface import _real_draft_rows
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import EagleDecodingConfig
@@ -811,6 +812,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
         accepted_tokens[:num_contexts, 0].copy_(target_tokens[:num_contexts])
 
         # Generation requests: tree verification
+        tree_valid = None
         if num_gens > 0:
             spec_tree_manager = self.spec_tree_manager
 
@@ -861,6 +863,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             num_contexts,
             self.max_draft_len,
             spec_metadata=spec_metadata,
+            tree_valid=tree_valid,
         )
 
         return accepted_tokens, num_accepted_tokens
@@ -906,6 +909,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             )
             accepted_tokens[:num_contexts, 0].copy_(sampled_ctx)
 
+        tree_valid = None
         if num_gens > 0:
             spec_tree_manager = self.spec_tree_manager
 
@@ -970,11 +974,16 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
                 # We fill at most max_path_len-1 positions, taking the first ones from draft.
                 # All shapes are static Python ints: CUDA-graph-safe.
                 n_fill = accept_token.shape[1] - 1  # max_path_len - 1
-                accept_token[:, 1 : n_fill + 1].copy_(
-                    spec_metadata.draft_tokens.reshape(num_gens, N - 1)[:, :n_fill].to(
-                        accept_token.dtype
-                    )
+                fill = spec_metadata.draft_tokens.reshape(num_gens, N - 1)[:, :n_fill].to(
+                    accept_token.dtype
                 )
+                # Rows the override does not force keep their accepted path.
+                real_rows = _real_draft_rows(spec_metadata, num_gens, tree_valid)
+                if real_rows is not None:
+                    fill = torch.where(
+                        real_rows.unsqueeze(1), fill, accept_token[:, 1 : n_fill + 1]
+                    )
+                accept_token[:, 1 : n_fill + 1].copy_(fill)
 
             self._finalize_dynamic_tree_verify_outputs(
                 accept_index=accept_index,
@@ -993,6 +1002,7 @@ class Eagle3OneModelDynamicTreeWorker(Eagle3OneModelWorker):
             num_contexts,
             self.max_draft_len,
             spec_metadata=spec_metadata,
+            tree_valid=tree_valid,
         )
 
         return accepted_tokens, num_accepted_tokens

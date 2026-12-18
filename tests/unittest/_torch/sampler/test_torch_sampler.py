@@ -3590,6 +3590,7 @@ def test_embedding_bias():
             py_seq_slot=seq_slot,
             py_embedding_bias=bias,
             py_request_id=request_id,
+            is_finished=False,
         )
 
     requests = [
@@ -3602,9 +3603,7 @@ def test_embedding_bias():
     )
 
     cache = EmbeddingBiasCache(
-        logit_dtype=logits_cuda.dtype,
         vocab_size=vocab_size,
-        max_seq_slots=128,
         device=logits_cuda.device,
     )
 
@@ -3658,3 +3657,190 @@ def test_embedding_bias():
 
     _validate_bias_application([True, True, True])
     assert hit_count == 1
+
+    # Steady-state batch hit must perform zero host-device synchronizations.
+    torch.cuda.synchronize()
+    with assert_no_cuda_sync(sync_timeout_s=0.25):
+        cache.apply_bias(logits_cuda, requests, req_num_steps)
+
+    # Release a slot, verify its allocation is dropped, and reuse the same slot
+    # with a new request carrying a different bias (including duplicate token IDs
+    # with last-write-wins semantics and a >1024-entry multi-tile payload).
+    released_req = requests[0]
+    cache.release_request(released_req)
+    assert released_req.py_seq_slot not in cache._slot_allocations
+    # Releasing an unrelated request on the same slot must not clobber the active owner.
+    stale_req = _mock_request(seq_slot=requests[1].py_seq_slot, bias=None, request_id=999)
+    cache.release_request(stale_req)
+    assert requests[1].py_seq_slot in cache._slot_allocations
+
+    multi_tile_bias = tuple((i, 0.25) for i in range(0, vocab_size, 1)) + ((42, -3.5),)
+    reused_req = _mock_request(
+        seq_slot=released_req.py_seq_slot,
+        bias=multi_tile_bias,
+        request_id=100,
+    )
+    bf16_logits = torch.testing.make_tensor(
+        (int(req_num_steps.sum().item()), vocab_size), dtype=torch.bfloat16, device="cuda"
+    )
+    bf16_in = bf16_logits.clone()
+    updated_requests = [reused_req, requests[1], requests[2]]
+    # Warm up the bfloat16/BLOCK=1024 Triton specialization before timing sync-freedom.
+    cache.apply_bias(bf16_logits, updated_requests, req_num_steps)
+    bf16_logits[...] = bf16_in
+    torch.cuda.synchronize()
+    with assert_no_cuda_sync(sync_timeout_s=0.25):
+        cache.apply_bias(bf16_logits, updated_requests, req_num_steps)
+
+    expected_bf16 = bf16_in.float()
+    expected_bf16[:2, :] += 0.25
+    expected_bf16[:2, 42] = bf16_in[:2, 42].float() - 3.5
+    expected_bf16[2:3, 1] += -1.27
+    torch.testing.assert_close(bf16_logits, expected_bf16.to(torch.bfloat16))
+
+    # Out-of-range bias entries (including a request whose entries are all OOB, yielding count=0)
+    # are skipped without failing the batch or corrupting logits.
+    oob_only_req = _mock_request(seq_slot=10, bias=((vocab_size, 5.0), (-1, 2.0)), request_id=200)
+    oob_mixed_req = _mock_request(
+        seq_slot=11, bias=((-1, 2.0), (vocab_size, 5.0), (7, 1.5)), request_id=201
+    )
+    oob_logits = torch.zeros((2, vocab_size), dtype=torch.float32, device="cuda")
+    cache.apply_bias(
+        oob_logits, [oob_only_req, oob_mixed_req], torch.tensor([1, 1], dtype=torch.int32)
+    )
+    assert cache._slot_allocations[10].count == 0
+    assert cache._slot_allocations[11].count == 1
+    expected_oob = torch.zeros_like(oob_logits)
+    expected_oob[1, 7] = 1.5
+    torch.testing.assert_close(oob_logits, expected_oob)
+
+    # A finished request already released by the executor must not be re-cached.
+    requests[1].is_finished = True
+    cache.release_request(requests[1])
+    cache.apply_bias(logits_cuda[:1], [requests[1]], torch.tensor([1], dtype=torch.int32))
+    assert requests[1].py_seq_slot not in cache._slot_allocations
+
+
+@pytest.mark.cpu_only
+def test_embedding_bias_cpu_lifecycle_and_validation() -> None:
+    vocab_size = 64
+    cache = EmbeddingBiasCache(
+        vocab_size=vocab_size,
+        device=torch.device("cpu"),
+    )
+    shared_bias: EmbeddingBias = ((3, 2.0), (10, -1.5), (3, 0.5))
+    req_a = SimpleNamespace(py_seq_slot=1, py_embedding_bias=shared_bias, py_request_id=10)
+    req_b = SimpleNamespace(py_seq_slot=2, py_embedding_bias=shared_bias, py_request_id=11)
+    req_empty = SimpleNamespace(py_seq_slot=3, py_embedding_bias=(), py_request_id=12)
+
+    cache._update([req_a, req_b, req_empty])
+    # Duplicate token 3 uses last-write-wins and identical tuples share one packed allocation.
+    alloc_1 = cache._slot_allocations[1]
+    assert alloc_1.count == 2
+    assert alloc_1.tensor[:2].tolist() == [3, 10]
+    assert alloc_1.tensor[2:].view(torch.float32).tolist() == pytest.approx([0.5, -1.5])
+    assert alloc_1.tensor is cache._slot_allocations[2].tensor
+    assert 3 not in cache._slot_allocations
+    del alloc_1
+
+    # An equal but distinct tuple admitted in a later _update call aliases the same buffer.
+    equal_bias = tuple(list(shared_bias))
+    assert equal_bias is not shared_bias
+    req_c = SimpleNamespace(py_seq_slot=6, py_embedding_bias=equal_bias, py_request_id=15)
+    cache._update([req_c])
+    assert cache._slot_allocations[6].tensor is cache._slot_allocations[2].tensor
+
+    # Out-of-range token IDs are skipped (count=0 when none are in range; mixed keeps valid IDs).
+    oob_only_req = SimpleNamespace(
+        py_seq_slot=4, py_embedding_bias=((-1, 1.0), (vocab_size, 2.0)), py_request_id=13
+    )
+    oob_mixed_req = SimpleNamespace(
+        py_seq_slot=5, py_embedding_bias=((-1, 1.0), (vocab_size, 2.0), (7, 3.0)), py_request_id=14
+    )
+    cache._update([oob_only_req, oob_mixed_req])
+    assert cache._slot_allocations[4].count == 0
+    assert cache._slot_allocations[5].count == 1
+    assert cache._slot_allocations[5].tensor[:1].tolist() == [7]
+    assert cache._slot_allocations[5].tensor[1:].view(torch.float32).tolist() == pytest.approx(
+        [3.0]
+    )
+
+    # release_request drops only the matching request_id; once all slots release, the
+    # cache-wide weak deduplication map becomes empty.
+    cache.release_request(SimpleNamespace(py_seq_slot=1, py_request_id=999))
+    assert 1 in cache._slot_allocations
+    for req in (req_a, req_b, req_c, oob_only_req, oob_mixed_req):
+        cache.release_request(req)
+    assert cache._slot_allocations == {}
+    assert len(cache._bias_allocations) == 0
+
+
+@force_ampere
+def test_embedding_bias_beam_search_applies_to_all_beam_rows() -> None:
+    """Embedding bias must cover all ``steps * beam_width`` rows under beam search."""
+    vocab_size = 64
+    beam_width = 3
+    sampler = TorchSampler(
+        TorchSampler.Args(
+            max_seq_len=32,
+            max_draft_len=0,
+            max_beam_width=beam_width,
+            max_num_sequences=4,
+            max_total_draft_tokens=0,
+        )
+    )
+    sp = SamplingParams(use_beam_search=True, best_of=beam_width, max_tokens=4)
+    sc = SamplingConfig(sp._get_sampling_config())
+    # Give token 50 a large positive bias on req 0 (slot 0) and leave req 1 (slot 1) unbiased.
+    req0 = LlmRequest(
+        request_id=0,
+        max_new_tokens=4,
+        input_tokens=[1, 2],
+        sampling_config=sc,
+        seq_slot=0,
+        is_streaming=False,
+        embedding_bias=((50, 100.0),),
+    )
+    req1 = LlmRequest(
+        request_id=1,
+        max_new_tokens=4,
+        input_tokens=[3, 4],
+        sampling_config=sc,
+        seq_slot=1,
+        is_streaming=False,
+        embedding_bias=None,
+    )
+
+    # Context step: 1 logits row per request.
+    ctx = ScheduledRequests()
+    ctx.context_requests_last_chunk = [req0, req1]
+    ctx_logits = torch.zeros((2, vocab_size), dtype=torch.float32, device="cuda")
+    ctx_logits[:, 10] = 5.0
+    st = sampler.sample_async(
+        ctx, model_outputs={"logits": ctx_logits}, num_context_logits_prefix_sum=[0, 1, 2]
+    )
+    sampler.update_requests(st)
+    req0.state = LlmRequestState.GENERATION_IN_PROGRESS
+    req1.state = LlmRequestState.GENERATION_IN_PROGRESS
+
+    # Generation step: beam_width rows per request (rows 0..2 for req0, 3..5 for req1).
+    gen = ScheduledRequests()
+    gen.generation_requests = [req0, req1]
+    gen_logits = torch.zeros((2 * beam_width, vocab_size), dtype=torch.float32, device="cuda")
+    gen_logits[:, 10] = 5.0
+    st = sampler.sample_async(
+        gen, model_outputs={"logits": gen_logits}, num_context_logits_prefix_sum=[0]
+    )
+    st.sampler_event.synchronize()
+
+    # All 3 beam rows of req0 must receive +100.0 at token 50; req1 rows must stay untouched.
+    torch.testing.assert_close(
+        gen_logits[:beam_width, 50], torch.full((beam_width,), 100.0, device="cuda")
+    )
+    torch.testing.assert_close(
+        gen_logits[beam_width:, 50], torch.zeros((beam_width,), device="cuda")
+    )
+
+    sampler.release_request(req0)
+    assert sampler._embedding_bias_cache is not None
+    assert 0 not in sampler._embedding_bias_cache._slot_allocations
