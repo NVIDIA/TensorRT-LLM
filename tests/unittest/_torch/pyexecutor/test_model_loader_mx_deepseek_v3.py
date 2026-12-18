@@ -309,6 +309,7 @@ def _runtime_config(**overrides: object) -> PostTransformRuntimeConfig:
         "sliding_window": None,
         "first_k_dense_replace": 1,
         "moe_layer_freq": 1,
+        "layerwise_quant_algorithm": "none",
     }
     values.update(overrides)
     return PostTransformRuntimeConfig(**values)
