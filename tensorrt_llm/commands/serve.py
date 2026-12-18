@@ -82,7 +82,8 @@ from tensorrt_llm.llmapi.llm_utils import update_llm_args_with_extra_dict
 from tensorrt_llm.llmapi.reasoning_parser import (
     DEEPSEEK_R1_ONLY_MODEL_TYPES, MODEL_TYPE_TO_REASONING_PARSER,
     ReasoningParserFactory, detect_auto_reasoning_parser)
-from tensorrt_llm.llmapi.worker_profiles import (ExecutionProfile,
+from tensorrt_llm.llmapi.worker_profiles import (ATTENTION_LAYOUT_START,
+                                                 ExecutionProfile,
                                                  WorkerProfiles,
                                                  pop_worker_profiles)
 from tensorrt_llm.logger import logger, severity_map
@@ -457,11 +458,12 @@ def _resolve_worker_profiles(profiles: WorkerProfiles, role: ServerRole,
         except (ValueError, TypeError) as exc:
             raise ValueError(
                 f"Invalid LLM arguments for profile {alt.name}") from exc
-        # Only the scheduler batch cap is mutable on the current resident engine.
+        # A layout pair shares the physical EP group, token budget and KV storage.
         # Comparing normalized values also catches differences caused by defaults.
-        conflicts = sorted(key for key in TorchLlmArgs.model_fields
-                           if key not in ("max_batch_size", "tokenizer")
-                           and getattr(candidate, key) != getattr(primary, key))
+        conflicts = sorted(
+            key for key in TorchLlmArgs.model_fields
+            if key not in ("max_batch_size", "tokenizer", "enable_attention_dp")
+            and getattr(candidate, key) != getattr(primary, key))
         # TorchLlmArgs materializes independent tokenizer wrappers. Compare
         # their declared sources, keeping mode, revision and class checks above.
         if ((candidate_args.get("tokenizer") or candidate_args["model"])
@@ -474,6 +476,33 @@ def _resolve_worker_profiles(profiles: WorkerProfiles, role: ServerRole,
                 f"Profile {alt.name} needs unprepared execution resources: "
                 f"{', '.join(conflicts)}")
         resolved.append(describe(alt.name, alt.role or role.name, candidate))
+    if any(p.enable_attention_dp != primary.enable_attention_dp
+           for p in resolved):
+        kv = primary.kv_cache_config
+        xfer = primary.cache_transceiver_config
+        if (primary.tensor_parallel_size != 2
+                or primary.moe_expert_parallel_size != 2
+                or primary.pipeline_parallel_size != 1
+                or primary.context_parallel_size != 1
+                or primary.enable_lm_head_tp_in_adp
+                or primary.modeling_v2 != "off"
+                or primary.speculative_config is not None
+                or primary.lora_config is not None
+                or primary.enable_in_graph_sampling
+                or primary.torch_compile_config is not None
+                or primary.prefill_cuda_graph_backend != "disabled"
+                or kv is None or not kv.use_kv_cache_manager_v2
+                or kv.enable_block_reuse or xfer is None
+                or xfer.backend != "NIXL"
+                or xfer.transceiver_runtime != "PYTHON"):
+            raise ValueError(
+                "Changing enable_attention_dp requires native DSV4.1 TP2/EP2, PP1/CP1, "
+                "a replicated LM head, Python NIXL and KVCacheV2 without block reuse, "
+                "speculation, LoRA, in-graph sampling, torch.compile or prefill graphs"
+            )
+    elif not primary.enable_attention_dp:
+        raise ValueError(
+            "A TEP2 worker needs a DEP2 alternative to prepare both layouts")
     return resolved
 
 
@@ -792,6 +821,16 @@ def launch_server(
                 "Worker profiles require TRTLLM_RUNTIME_CONTROL_API_KEY")
         prepared_profiles = _resolve_worker_profiles(worker_profiles,
                                                      server_role, llm_args)
+        if any(not profile.enable_attention_dp
+               for profile in prepared_profiles):
+            # Always load the full-head weights. If the initial profile is TP,
+            # select its prepared runner before the frontend opens admission.
+            llm_args["enable_attention_dp"] = True
+            llm_args["env_overrides"] = {
+                **(llm_args.get("env_overrides") or {}),
+                ATTENTION_LAYOUT_START:
+                "DEP2" if prepared_profiles[0].enable_attention_dp else "TEP2",
+            }
 
     # Publish an explicit serving role before constructing/spawning the model.
     # Remote-tail context workers use it to omit generation-only weights.

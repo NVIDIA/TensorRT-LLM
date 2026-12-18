@@ -479,13 +479,20 @@ class ExecutorRequestQueue:
             return any(not item.is_canceled_request
                        for item in self.request_queue.queue)
 
-    def set_initial_role(self, role: str, worker_id: str) -> None:
+    def set_initial_role(self,
+                         role: str,
+                         worker_id: str,
+                         *,
+                         pending_initial_layout: bool = False) -> None:
         with self.enqueue_lock:
             if self._role_request_type is not None or not self.request_queue.empty(
             ):
                 raise RuntimeError("Worker must be configured before serving.")
             self._role_request_type = self._request_type_for_role(role)
             self._profile_worker_id = worker_id
+            if pending_initial_layout:
+                # The first all-rank activation publishes epoch zero.
+                self._role_epoch = -1
 
     @staticmethod
     def _request_type_for_role(role: str) -> RequestType:

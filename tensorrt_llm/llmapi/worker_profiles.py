@@ -10,6 +10,10 @@ from pathlib import Path
 
 import yaml
 
+# Forwarded to every MPI child through LlmArgs.env_overrides. Both initial
+# layouts load the full-head checkpoint and prepare the TP2 shards from it.
+ATTENTION_LAYOUT_START = "TRTLLM_WORKER_INITIAL_ATTENTION_LAYOUT"
+
 # Captured when converting the HTTP request into the internal request envelope.
 worker_assignment: ContextVar[str | None] = ContextVar("worker_assignment", default=None)
 

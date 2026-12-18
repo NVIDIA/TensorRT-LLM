@@ -27,7 +27,7 @@ import weakref
 from collections import OrderedDict, defaultdict
 from collections.abc import Generator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import (
     TYPE_CHECKING,
@@ -5592,6 +5592,12 @@ class Receiver(ReceiverBase):
                         f"{registration_error} Retry the request and see context worker logs."
                     )
                 self._incompatible_peers.pop(info_endpoint, None)
+                if sender_info.layout_epoch:
+                    for endpoint, old in list(self._sender_ep_instance_map.items()):
+                        if old.instance_name == sender_info.instance_name:
+                            if old.layout_epoch > sender_info.layout_epoch:
+                                raise PeerRegistrationError("Stale context attention layout")
+                            del self._sender_ep_instance_map[endpoint]
                 self._sender_ep_instance_map[info_endpoint] = sender_info
                 return sender_info
 
@@ -7216,6 +7222,44 @@ class TransferWorker:
         watchdog = getattr(self, "_retirement_watchdog", None)
         if watchdog is not None:
             watchdog.request_shutdown()
+
+    def change_attention_layout(self, adp: bool, epoch: int) -> str | None:
+        """Change only logical CSA2 ownership. Keep agent, page table and registrations."""
+        sender, receiver = self._sender, self._receiver
+        previous = self._rank_info_server
+        with sender._loaded_remote_agents_lock, sender._agent_operation_gate.metadata():
+            with receiver._sessions_lock:
+                if (
+                    receiver._sessions
+                    or receiver._registrations
+                    or sender._sessions
+                    or sender._pending_session_quiescence
+                    or sender._unreleased_statuses
+                    or sender._agent_failed
+                ):
+                    raise RuntimeError("Native transfer worker has not drained")
+                old = self._rank_info
+                if old.attention is None or epoch <= old.layout_epoch:
+                    raise ValueError("Invalid attention layout epoch")
+                info = replace(
+                    old,
+                    attention=replace(old.attention, enable_attention_dp=adp),
+                    dp_size=old.tp_size if adp else 1,
+                    dp_rank=old.tp_rank if adp else 0,
+                    layout_epoch=epoch,
+                )
+                # Receivers cache by discovery endpoint. Rotate that small server
+                # so a future context request always triggers a fresh handshake.
+                if previous is not None:
+                    self._rank_info_server = RankInfoServer(
+                        info, rank_info_auth_key=self._rank_info_auth_key
+                    )
+                self._rank_info = info
+                self._peer_registrar.change_local_layout(info)
+                receiver._sender_ep_instance_map.clear()
+        if previous is not None:
+            previous.shutdown()
+        return self.rank_info_server_endpoint
 
     def populate_instance_and_rank_info(self, endpoints: list[str], layer_num_per_pp: list[int]):
         assert self._rank_info is not None

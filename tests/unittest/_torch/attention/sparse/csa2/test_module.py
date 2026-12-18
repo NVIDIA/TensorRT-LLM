@@ -30,7 +30,10 @@ from tensorrt_llm._torch.attention.backends.sparse.csa2.quantization import (
     read_index_rows,
     row_bytes,
 )
-from tensorrt_llm._torch.attention.backends.sparse.csa2.weights import load_attention_weights
+from tensorrt_llm._torch.attention.backends.sparse.csa2.weights import (
+    bind_tp_attention_weights,
+    load_attention_weights,
+)
 from tensorrt_llm._torch.attention.backends.sparse.registry import get_sparse_attn_kv_cache_manager
 from tensorrt_llm._torch.utils import MxFp8QuantizedTensor
 from tensorrt_llm.llmapi.llm_args import CSA2SparseAttentionConfig, SparseAttentionConfig
@@ -2370,7 +2373,22 @@ def test_two_rank_module_projection_parity(monkeypatch, quantization):
         mapping=Mapping(),
         projection_quantization=quantization,
     )
+    # Use distinct tiles so that selecting the wrong half of a packed scale
+    # buffer cannot pass just because the checkpoint uses a constant exponent.
+    if quantization == "mxfp8":
+        for key in ("wq_b.weight_scale_inv", "wo_b.weight_scale_inv"):
+            checkpoint[key].random_(121, 125)
+        model.load_hf_weights(checkpoint)
     reference.load_hf_weights(checkpoint)
+    expected_params = dict(model.named_parameters())
+    bind_tp_attention_weights(model, reference)
+    for name, param in model.named_parameters():
+        assert torch.equal(param.view(torch.uint8), expected_params[name].view(torch.uint8)), name
+    for name in ("wq_b.weight", "o_a_proj", "attn_sink", "wkv.weight"):
+        assert (
+            model.get_parameter(name).untyped_storage().data_ptr()
+            == reference.get_parameter(name).untyped_storage().data_ptr()
+        )
     assert model.wq_b.out_features * 2 == reference.wq_b.out_features
     assert model.o_b_proj.in_features * 2 == reference.o_b_proj.in_features
     assert model.o_b_proj.all_reduce is not None

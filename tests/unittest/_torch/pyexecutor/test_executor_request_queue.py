@@ -191,12 +191,19 @@ def test_enqueue_requests(executor_queue):
         assert executor_queue.start_times[req_id] == 1234.5
 
 
+@pytest.mark.parametrize("initial_dep", [True, False])
 def test_role_switch_orders_admission_and_preserves_cancellation(
-        executor_queue):
+        executor_queue, initial_dep):
     q = executor_queue
     target = ExecutionProfile("gen", "GENERATION", True, 8, 1024)
-    source = ExecutionProfile("ctx", "CONTEXT", True, 8, 1024)
-    q.set_initial_role(source.role, "worker-a")
+    source = ExecutionProfile("ctx", "CONTEXT", initial_dep, 8, 1024)
+    q.set_initial_role(source.role,
+                       "worker-a",
+                       pending_initial_layout=not initial_dep)
+    if not initial_dep:
+        q.begin_role_switch(source, 0)
+        assert q.request_queue.get_nowait().role_switch == (source, 0, False)
+        q.finish_role_switch(source.role, 0)
     context = Mock(request_type=RequestType.REQUEST_TYPE_CONTEXT_ONLY)
     generation = Mock(request_type=RequestType.REQUEST_TYPE_GENERATION_ONLY)
     context.py_disaggregated_params.worker_assignment = "worker-a/0"

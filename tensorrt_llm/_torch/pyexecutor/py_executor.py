@@ -9300,9 +9300,22 @@ class PyExecutor:
             raise RuntimeError(
                 "Worker profiles require a resident DSV4.1 DEP2 transceiver.")
         initial = profiles[0]
+        if any(not p.enable_attention_dp for p in profiles):
+            from ..attention.backends.sparse.csa2.cache_manager import \
+                CSA2CacheManager
+            from ..disaggregation.transceiver import KvCacheTransceiverV2
+            if (self.model_engine._layout_runners is None
+                    or not isinstance(self.kv_cache_manager, CSA2CacheManager)
+                    or not isinstance(self.kv_cache_transceiver,
+                                      KvCacheTransceiverV2)
+                    or self.enable_kv_cache_reuse
+                    or self._kv_load_tracker.enabled
+                    or self.kv_cache_transceiver.pipeline_transfer_enabled):
+                raise ValueError(
+                    "TEP2 requires both runners, replicated CSA2 KV, "
+                    "no reuse or KV load routing, and non-pipelined NIXL")
         for profile in profiles:
-            if (profile.enable_attention_dp != self.enable_attention_dp
-                    or profile.max_num_tokens != initial.max_num_tokens or
+            if (profile.max_num_tokens != initial.max_num_tokens or
                     not 0 < profile.max_batch_size <= initial.max_batch_size):
                 raise ValueError(
                     f"Profile {profile.name} exceeds resident resources")
@@ -9311,10 +9324,18 @@ class PyExecutor:
                  or self.scheduler.max_num_requests != initial.max_batch_size)):
                 raise ValueError(
                     "Batch cap profiles require a matching KVCacheV2Scheduler")
-        self.executor_request_queue.set_initial_role(initial.role, worker_id)
+        self.executor_request_queue.set_initial_role(
+            initial.role,
+            worker_id,
+            pending_initial_layout=not initial.enable_attention_dp)
         self._worker_profiles = {profile.name: profile for profile in profiles}
         self._switch_batch_cap = any(p.max_batch_size != initial.max_batch_size
                                      for p in profiles)
+
+        if not initial.enable_attention_dp:
+            if self.switch_worker_profile(initial.name, 0, 30.0) is None:
+                raise RuntimeError(
+                    "Could not activate the initial TEP2 profile")
 
     def switch_worker_profile(self, name: str, epoch: int, timeout: float):
         if type(epoch) is not int or not math.isfinite(timeout) or timeout <= 0:
@@ -9339,6 +9360,30 @@ class PyExecutor:
                 target.role if receipts is not None else None, epoch)
             self._role_switch_result = None
             return receipts
+
+    def _change_attention_layout(self, adp: bool, epoch: int) -> dict:
+        from ..disaggregation.transceiver import KvCacheTransceiverV2
+        assert isinstance(self.kv_cache_transceiver, KvCacheTransceiverV2)
+        self._adp_clear_packed_sync_state()
+        engine = self.model_engine
+        heads = engine.select_attention_layout(adp)
+        mapping = engine.mapping
+        self.kv_cache_manager.mapping = mapping
+        endpoint = self.kv_cache_transceiver.change_attention_layout(
+            mapping, epoch + 1)
+        self.enable_attention_dp = adp
+        self.disagg.set_attention_layout(adp)
+        self._packed_sync_enabled = self._resolve_packed_sync_enabled()
+        self._fetch_hint_enabled = adp and not self.request_broadcaster.sync_clock
+        self.request_broadcaster.prompts_to_owners = (
+            adp and runtime_hooks_of(engine.model).prompts_to_owners
+            and not self._disable_mpi
+            and not self.adp_router.reads_prompt_tokens)
+        self._init_postlaunch_admit()
+        return dict(attention_heads=heads,
+                    attention_tp=mapping.tp_size // mapping.dp_size,
+                    attention_dp_rank=mapping.tp_rank if adp else 0,
+                    context_endpoint=endpoint)
 
     def _progress_role_switch(self, target, epoch: int,
                               update_cap: bool) -> None:
@@ -9376,10 +9421,20 @@ class PyExecutor:
                        profile_name=target.name,
                        epoch=epoch,
                        pid=os.getpid())
+        change_layout = target.enable_attention_dp != self.enable_attention_dp
         try:
-            if target.enable_attention_dp != self.enable_attention_dp:
-                raise RuntimeError("Attention layout is not resident")
+            # A padded decode can leave an Engram row for the resident
+            # graph dummy. It never goes through normal request retirement.
+            graphs = self.model_engine.cuda_graph_runner
+            if graphs is not None and self.model_engine._layout_runners is not None:
+                for dummy in graphs.padding_dummy_requests.values():
+                    model.release_request_state(dummy.py_request_id)
             receipt.update(model.prepare_role_switch())
+            if change_layout:
+                receipt.update(
+                    self._change_attention_layout(target.enable_attention_dp,
+                                                  epoch))
+            receipt["enable_attention_dp"] = self.enable_attention_dp
             if update_cap:
                 if not isinstance(self.scheduler, KVCacheV2Scheduler):
                     raise RuntimeError("Missing KVCacheV2Scheduler")
@@ -9393,6 +9448,26 @@ class PyExecutor:
         except Exception as exc:
             receipt["error"] = str(exc)
         receipts = self.dist.tp_allgather(receipt)
+        if change_layout or any("attention_tp" in r for r in receipts):
+            # Once the executor changes collective order, all ranks must either
+            # use the new layout or fail together before another iteration.
+            if (len(receipts) != self.dist.world_size
+                    or not receipts[0].get("context_endpoint")
+                    or len({r.get("attention_heads")
+                            for r in receipts}) != 1
+                    or any("error" in r or r.get("rank") != rank or r.get(
+                        "enable_attention_dp") != target.enable_attention_dp
+                           or r.get("attention_tp") !=
+                           (1 if target.enable_attention_dp else 2)
+                           or r.get("attention_dp_rank") !=
+                           (rank if target.enable_attention_dp else 0)
+                           for rank, r in enumerate(receipts))):
+                raise RuntimeError(
+                    f"Inconsistent attention activation: {receipts}")
+            from ..disaggregation.transceiver import KvCacheTransceiverV2
+            assert isinstance(self.kv_cache_transceiver, KvCacheTransceiverV2)
+            self.kv_cache_transceiver.publish_attention_endpoint(
+                receipts[0]["context_endpoint"])
         self.control_requests.pop(0)
         if self.dist.rank == 0:
             if (len(receipts) != self.dist.world_size

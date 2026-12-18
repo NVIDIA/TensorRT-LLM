@@ -181,6 +181,33 @@ def test_resolve_native_worker_args(monkeypatch):
     with pytest.raises(ValueError, match="enable_attention_dp"):
         _resolve_worker_profiles(profiles, ServerRole.CONTEXT, initial)
 
+    args.update(
+        modeling_v2="off",
+        disable_mm_encoder=True,
+        kv_cache_config=dict(use_kv_cache_manager_v2=True, enable_block_reuse=False),
+        cache_transceiver_config=dict(backend="NIXL", transceiver_runtime="PYTHON"),
+    )
+    for dep in (True, False):
+        initial = _build_llm_args_from_disagg_server_cfg(
+            dict(model="/tmp/test", **dict(args, enable_attention_dp=dep))
+        )
+        profiles = pop_worker_profiles(
+            dict(
+                profile_name="first",
+                alternative=[
+                    dict(profile_name="second", llm_args=dict(args, enable_attention_dp=not dep))
+                ],
+            )
+        )
+        pair = _resolve_worker_profiles(profiles, ServerRole.CONTEXT, initial)
+        assert [(p.role, p.enable_attention_dp) for p in pair] == [
+            ("CONTEXT", dep),
+            ("CONTEXT", not dep),
+        ]
+        profiles.alternatives[0].llm_args["max_num_tokens"] = 2048
+        with pytest.raises(ValueError, match="max_num_tokens"):
+            _resolve_worker_profiles(profiles, ServerRole.CONTEXT, initial)
+
 
 @pytest.mark.asyncio
 async def test_coordinator_refreshes_selected_worker_only():
@@ -189,7 +216,7 @@ async def test_coordinator_refreshes_selected_worker_only():
     worker = WorkerProfileServing(
         [
             ExecutionProfile("a", "CONTEXT", True, 32, 1024),
-            ExecutionProfile("b", "CONTEXT", True, 8, 1024),
+            ExecutionProfile("b", "CONTEXT", False, 8, 1024),
             ExecutionProfile("c", "GENERATION", True, 32, 1024),
         ],
         lambda *_: [{"rank": 0}, {"rank": 1}],
@@ -219,7 +246,9 @@ async def test_coordinator_refreshes_selected_worker_only():
         assert result["profile_epoch"] == epoch + 1
         assert ctx.server_infos()["two"] == {"untouched": True}
         active = ctx if name == "b" else gen
-        assert active.server_infos()["one"]["worker_profiles"]["active_profile"] == name
+        refreshed = active.server_infos()["one"]["worker_profiles"]
+        assert refreshed["active_profile"] == name
+        assert refreshed["enable_attention_dp"] == (name == "c")
     assert coordinator._send.await_count == 2
     assert ctx.servers == ["two"] and gen.servers == ["three", "one"]
 

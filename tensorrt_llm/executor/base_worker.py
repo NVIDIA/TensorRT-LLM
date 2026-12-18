@@ -856,6 +856,8 @@ class BaseWorker(GenerationExecutor):
 
         if not isinstance(self.engine, PyExecutor) or self.rank != 0:
             raise RuntimeError("Worker profiles require the PyExecutor leader.")
+        if not profiles[0].enable_attention_dp:
+            self.start()
         self.engine.configure_worker_profiles(profiles, worker_id)
 
     def switch_worker_profile(self, name: str, epoch: int, timeout: float):

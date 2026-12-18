@@ -372,6 +372,49 @@ def test_tp_overlap():
     assert all(isinstance(r, int) for r in overlap.ranks)
 
 
+def test_attention_layout_change_invalidates_rank_overlap():
+    # Replicated latent KV has one head on both layouts, with no recurrent state.
+    def info(name, **kw):
+        return make_rankinfo(
+            name,
+            is_mla=True,
+            kv_heads_per_rank=1,
+            tokens_per_block=2,
+            dims_per_head=2,
+            page_table=_make_per_view_page_table([1, 1], MapperKind.INDEXED),
+            **kw,
+        )
+
+    local = info("local", tp_rank=1)
+    peer = info("peer")
+    reg = _make_peer_registrar(local)
+    reg.register("peer", 0, peer)
+    assert reg.get_peer_overlap(peer, 0).ranks == [1]
+
+    dep = info("peer", enable_attention_dp=True, dp_size=2)
+    dep.layout_epoch = 1
+    reg.register("peer", 0, RankInfo.from_bytes(dep.to_bytes()))
+    assert reg.get_peer_overlap(dep, 0).ranks == [0]
+    with pytest.raises(ValueError, match="Stale"):
+        reg.register("peer", 0, peer)
+    assert reg.get_peer_rank_info("peer", 0).layout_epoch == 1
+
+    peer.layout_epoch = 2
+    reg.register("peer", 0, peer)
+    assert reg.get_peer_overlap(peer, 0).ranks == [1]
+    local_dp = info("local", tp_rank=1, enable_attention_dp=True, dp_size=2, dp_rank=1)
+    reg.change_local_layout(local_dp)
+    assert reg.get_peer_overlap(peer, 0).ranks == [0, 1]
+
+    # A receiver uses the new context endpoint's RankInfo directly. It must
+    # wait for only the DP owner, even though the previous TEP used both ranks.
+    dep.layout_epoch = 3
+    assert reg.get_peer_overlap(dep, 0).ranks == [0]
+    assert reg.get_peer_overlap(dep, 1).ranks == [1]
+    peer.layout_epoch = 4
+    assert reg.get_peer_overlap(peer, 0).ranks == [0, 1]
+
+
 def test_cp_overlap():
     self_ri = make_rankinfo(
         "self", cp_size=2, cp_rank=1, pp_size=1, pp_rank=0, tp_size=1, tp_rank=0

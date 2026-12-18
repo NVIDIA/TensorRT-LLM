@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 A profile names a configuration that one worker can activate without reloading the model.
 A worker includes all the ranks behind one HTTP endpoint.
-The coordinator can change that worker's scheduler batch limit or move it between the context and generation pools.
+The coordinator can switch that worker's attention layout, change its scheduler batch limit or move it between the context and generation pools.
 
 For example, start with one context worker and two generation workers.
 Move one generation worker to context when more requests need prefill.
@@ -16,9 +16,8 @@ The other generation worker can continue to serve requests during the switch.
 ## Requirements
 
 - Use the [native disaggregated server](disagg-serving.md) with static worker addresses and one HTTP frontend per worker.
-- Use DeepSeek-V4.1 with two ranks, attention data parallelism, a complete decoder and a KV cache transceiver.
-- Keep the model, tokenizer, parallel layout, token budget, KV configuration and CUDA graph settings identical across profiles.
-  The current implementation cannot switch between attention tensor parallelism and data parallelism.
+- Use DeepSeek-V4.1 with two ranks, a complete decoder and a KV cache transceiver.
+- Keep the model, tokenizer, physical ranks, expert placement, token budget, KV configuration and CUDA graph settings identical across profiles.
 - Use the KV cache V2 scheduler to change `max_batch_size`. The initial limit sets the upper bound.
 - Keep checkpoint mode, strict ZMQ wire mode and dynamic discovery disabled.
 
@@ -55,6 +54,39 @@ Keep the model path, network settings, credentials and profile declarations outs
 
 The optional `role` accepts `CONTEXT` or `GENERATION`. If you omit it, the worker uses its startup role.
 The initial profile remains available for the return switch.
+
+## Switch attention layouts without changing roles
+
+For a two-rank expert-parallel worker, DEP2 routes requests independently to each rank.
+TEP2 runs the same requests on both ranks, splits the attention heads and reduces the output projection across ranks.
+To switch a generation worker between these modes, use the following configuration in place of the example above.
+
+```python
+worker = {
+    **base,
+    "enable_attention_dp": True,
+    "profile_name": "gen-dep2",
+    "alternative": [
+        {"profile_name": "gen-tep2", "llm_args": {**base, "enable_attention_dp": False}},
+    ],
+}
+Path("gen.yaml").write_text(yaml.safe_dump(worker))
+```
+
+Call `switch("gen-tep2")` and then `switch("gen-dep2")` using the client below.
+Both profiles keep the startup role. You can also start with TEP2 by reversing the flags and names.
+To change role and layout together, include `role` on the alternative.
+Check `enable_attention_dp` on the selected worker and the head count and DP rank in each layout change receipt.
+
+Use the native decoder (`modeling_v2: "off"`), TP2/EP2, PP1/CP1, a replicated LM head, KV cache V2 without block reuse and the Python NIXL transceiver without pipelined transfers.
+Disable KV load routing, speculative decoding, LoRA, in-graph sampling, torch.compile and prefill graphs.
+Run the same software revision on both sides of the KV transfer.
+
+Startup prepares both attention runners and warms both sets of decode graphs before serving.
+Allow memory for the extra graphs and packed output projection shards.
+The runners share the KV allocation, Engram tables and resident expert weights.
+The current TEP2 path presents the same token rows to the expert dispatcher on both ranks, which can increase MoE work.
+A switch drains the worker and refreshes KV peer metadata. It does not migrate active requests.
 
 ## Start the workers and coordinator
 

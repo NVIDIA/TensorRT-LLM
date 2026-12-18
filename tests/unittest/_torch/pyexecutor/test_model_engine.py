@@ -1403,6 +1403,32 @@ class TestWarmupCleanup(unittest.TestCase):
             engine._warmup_impl(Mock(spec=ResourceManager))
         self.assertEqual(events, ["configure", "warmup"])
 
+        dep = engine._runner = Mock(spec=DecoderRunner)
+        dep.warmup.side_effect = lambda *args: events.append("warmup")
+        dep.cuda_graph_runner.padding_dummy_requests = {0: object()}
+        dep.cuda_graph_runner.release_padding_dummies.side_effect = lambda _: events.append("free")
+        tp = Mock(spec=DecoderRunner)
+        tp.cuda_graph_runner.padding_dummy_requests = {0: object()}
+        tp.warmup.side_effect = lambda *args: events.append("tp")
+        engine._layout_runners = {True: ("dep", dep), False: ("tp", tp)}
+        engine._select_attention = Mock()
+        events.clear()
+        with (
+            patch.object(engine, "_configure_allreduce_tuning"),
+            patch.object(torch.cuda, "synchronize", side_effect=lambda: events.append("sync")),
+        ):
+            engine._warmup_impl(Mock(spec=ResourceManager))
+        self.assertEqual(events, ["warmup", "sync", "free", "tp"])
+        self.assertIs(
+            dep.cuda_graph_runner.padding_dummy_requests,
+            tp.cuda_graph_runner.padding_dummy_requests,
+        )
+        self.assertIs(engine._runner, dep)
+        self.assertTrue(engine.enable_attention_dp)
+        self.assertEqual(
+            [c.args for c in engine._select_attention.call_args_list], [(False,), (True,)]
+        )
+
     @pytest.mark.cpu_only
     def test_allreduce_forward_routes_tuning_and_inference(self) -> None:
         """Select Python profiling or native dispatch without executing a collective."""

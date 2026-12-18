@@ -146,6 +146,7 @@ class _PendingLoadsConnector:
 class _ControlExecutor:
     """Stand-in for PyExecutor around _handle_control_request."""
 
+    model_engine: SimpleNamespace
     _handle_control_request = PyExecutor._handle_control_request
     _control_drain_ready = PyExecutor._control_drain_ready
     _progress_role_switch = PyExecutor._progress_role_switch
@@ -236,7 +237,20 @@ class TestHandleControlRequest:
         ex.scheduler = object.__new__(KVCacheV2Scheduler)
         ex.scheduler.max_num_requests = 64
         ex.enable_attention_dp = True
-        ex.model_engine = SimpleNamespace(model=SimpleNamespace(prepare_role_switch=lambda: {}))
+        dummy = SimpleNamespace(py_request_id=(1 << 64) - 1)
+        history = {dummy.py_request_id}
+
+        def prepare_role_switch():
+            assert not history
+            return {}
+
+        ex.model_engine = SimpleNamespace(
+            model=SimpleNamespace(
+                prepare_role_switch=prepare_role_switch, release_request_state=history.remove
+            ),
+            cuda_graph_runner=SimpleNamespace(padding_dummy_requests={0: dummy}),
+            _layout_runners={True: object(), False: object()},
+        )
         monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
         monkeypatch.setattr(
             torch.cuda, "get_device_properties", lambda _: SimpleNamespace(uuid="gpu")

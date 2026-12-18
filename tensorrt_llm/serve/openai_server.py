@@ -1280,6 +1280,10 @@ class OpenAIServer(_VideoRoutesMixin):
                 return receipts
 
             def publish(target):
+                # Invalidate the generation-first endpoint on the serving
+                # event loop before opening admission for the new layout.
+                if isinstance(generator, LLM):
+                    generator._disaggregated_params = None
                 self.server_role = ServerRole[target.role]
 
             self.worker_profiles = WorkerProfileServing(worker_profiles,
@@ -1288,6 +1292,9 @@ class OpenAIServer(_VideoRoutesMixin):
             generator._collective_rpc(
                 "configure_worker_profiles",
                 (worker_profiles, self.worker_profiles.worker_id))
+            if isinstance(generator,
+                          LLM) and not worker_profiles[0].enable_attention_dp:
+                generator._disaggregated_params = None
             self.app.state.ops_serving_worker_profiles = self.worker_profiles
             self.app.state.profile_admission = self.worker_profiles
             self.app.state.profile_auth = self._require_runtime_control_auth
@@ -5133,6 +5140,8 @@ class OpenAIServer(_VideoRoutesMixin):
         if profiles is not None:
             content["worker_profiles"] = profiles.info()
             content["max_batch_size"] = profiles.current.max_batch_size
+            content[
+                "enable_attention_dp"] = profiles.current.enable_attention_dp
         return JSONResponse(content=content)
 
     async def openai_image_generation(self, request: ImageGenerationRequest,

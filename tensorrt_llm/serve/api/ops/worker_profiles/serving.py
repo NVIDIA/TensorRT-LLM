@@ -40,6 +40,7 @@ class WorkerProfileServing:
             "worker_id": self.worker_id,
             "profile_epoch": self.epoch,
             "active_profile": self.current.name,
+            "enable_attention_dp": self.current.enable_attention_dp,
             "role": self.current.role,
             "state": self.state,
             "profiles": [asdict(p) for p in self.profiles.values()],

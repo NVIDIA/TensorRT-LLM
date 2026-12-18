@@ -1293,6 +1293,7 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
     """
 
     attention_cls = DeepseekV41Attention
+    _profile_tp_attention = False
 
     def _make_mhc(self) -> mHC:
         """Use hc_eps for sigmoid/Sinkhorn and rms_norm_eps for mixer statistics.
@@ -1964,6 +1965,11 @@ class DeepseekV41DecoderLayer(DeepseekV4DecoderLayer):
         )
         x_ffn = self.forward_MoE(
             hidden_states=layer_input,
+            # The resident EP dispatcher sees the same rows on both ranks
+            # after the O-B all-reduce. Keep TP attention metadata unchanged.
+            moe_rank_num_tokens=[num_rows] * self.mapping.tp_size
+            if self._profile_tp_attention
+            else None,
             attn_metadata=attn_metadata,
             spec_metadata=spec_metadata,
             input_ids=input_ids,
@@ -4839,6 +4845,64 @@ class DeepseekV41ForCausalLM(DeepseekV4ForCausalLM):
                 padded_num_tokens=input_ids.numel(),
                 refresh=True,
             )
+
+    @torch.no_grad()
+    def prepare_attention_layouts(self, tp_mapping):
+        """Prepare TP attention beside the full-head decoder before either graph is captured."""
+        from ..attention.backends.sparse.csa2.weights import bind_tp_attention_weights
+        from ..utils import model_extra_attrs
+
+        core = self.model
+        mapping = self.model_config.mapping
+        if (
+            not mapping.enable_attention_dp
+            or mapping.enable_lm_head_tp_in_adp
+            or mapping.moe_ep_size != 2
+            or core.disagg_context_only
+            or core.disagg_remote_tail_replay
+            or not core.use_engram
+        ):
+            raise ValueError("Layout profiles require a complete DEP2 decoder with a full LM head")
+        tp_config = self.model_config.copy_with(mapping=tp_mapping)
+        layers = tuple(self._post_load_decoder_layers())
+        dep = tuple(layer.self_attn for layer in layers)
+        engrams = tuple(layer.engram for layer in layers if layer.engram is not None)
+        if not engrams or any(
+            not e.multi_head_embedding.shard_heads
+            or e.exchange_size != mapping.tp_size
+            or e.exchange_start != 0
+            or e.tp_rank != mapping.tp_rank
+            for e in engrams
+        ):
+            raise ValueError("TEP2 requires the same Engram head ownership on both layouts")
+        tp = []
+        # Reuse the model's RoPE cache. YaRN constructs constants via NumPy
+        # on a cache miss, so leave the default construction device on CPU.
+        with model_extra_attrs(tp_config.extra_attrs):
+            for index, full in enumerate(dep):
+                attention = DeepseekV41Attention(
+                    tp_config, index, {AuxStreamType.MlaCompressor: full.aux_stream}
+                ).to(full.attn_sink.device)
+                bind_tp_attention_weights(attention, full)
+                tp.append(attention.eval())
+        exchange, overlap = core._engram_adp_exchange, core._engram_context_overlap
+        row_exchange = tuple(e.exchanges_token_rows for e in engrams)
+
+        def select(adp: bool):
+            core._engram_adp_exchange = exchange if adp else None
+            core._engram_context_overlap = adp and overlap
+            for engram, exchanges in zip(engrams, row_exchange, strict=True):
+                engram.enable_attention_dp = adp
+                engram.exchanges_token_rows = adp and exchanges
+                engram.mapping = mapping if adp else tp_mapping
+            for layer, attention in zip(layers, dep if adp else tp, strict=True):
+                layer.self_attn = attention
+                layer.disable_attn_allreduce = adp
+                layer.hc_attn.replicated = layer.hc_ffn.replicated = not adp
+                layer._profile_tp_attention = not adp
+            return layers[0].self_attn.num_heads_tp
+
+        return select
 
     def prepare_role_switch(self) -> dict:
         """Keep the full decoder and the host embedding tables resident across roles."""
