@@ -337,10 +337,12 @@ class LogitEditState:
             self.ban_valid.index_copy_(0, slots, upload(ban_valid, torch.bool))
         if tail_slots:
             self.tail.index_copy_(0, upload(tail_slots, torch.int64), upload(tails, torch.int32))
-        # A few bytes per slot, uploaded whole whenever a slot gets a new occupant. A flag change
-        # alone is not enough: a merged copy whose step is discarded does not always report it.
-        # An in-graph flush releases its drop callbacks before the replay. The requests of a
-        # failed step leave their slots, so the next step uploads the flags again.
+        # A few bytes per slot, uploaded whole whenever a slot gets a new occupant, not only when
+        # a flag changes. The device copy then does not depend on a discarded copy reporting it.
+        # A merged copy reports a discard through on_drop. An in-graph flush holds that callback
+        # until the graph's replay is queued. A discard before then calls it, and queueing the
+        # replay, which issues the copy, releases it uncalled. The requests of a failed step
+        # leave their slots, so the next step uploads the flags again.
         if loaded or self._shift_rows_stale:
             device_copy.copy(
                 CopySite.SPEC_LOGIT_SHIFT_ROWS,

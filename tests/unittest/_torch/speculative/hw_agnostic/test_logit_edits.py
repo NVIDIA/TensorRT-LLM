@@ -20,7 +20,7 @@ the result with a sequential decode that applies the same edits one token at a t
 """
 
 import types
-from typing import Optional
+from typing import Callable, Optional
 
 import pytest
 import torch
@@ -121,7 +121,9 @@ def _banned(logits: torch.Tensor) -> list[list[int]]:
 @pytest.mark.parametrize(
     "form", [_bias, _dense_half, _sparse], ids=["dense", "dense_half", "sparse"]
 )
-def test_embedding_bias_is_added_to_the_rows_of_its_slot(form):
+def test_embedding_bias_is_added_to_the_rows_of_its_slot(
+    form: Callable[[dict[int, float]], torch.Tensor | tuple[tuple[int, float], ...]],
+) -> None:
     state = _state()
     entries = {0: 1.5, 5: -2.0, VOCAB - 1: 4.0}
     bias = _bias(entries)
@@ -149,7 +151,11 @@ def test_embedding_bias_is_added_to_the_rows_of_its_slot(form):
     ],
     ids=["dense_outside", "sparse_outside", "sparse_repeated"],
 )
-def test_embedding_bias_keeps_the_entries_that_address_the_vocabulary(bias, outside, monkeypatch):
+def test_embedding_bias_keeps_the_entries_that_address_the_vocabulary(
+    bias: torch.Tensor | tuple[tuple[int, float], ...],
+    outside: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     warnings = []
     monkeypatch.setattr(
         logit_edits.logger, "warning_once", lambda message, key: warnings.append(key)
@@ -182,8 +188,11 @@ _FLOAT32_MAX = torch.finfo(torch.float32).max
     ids=["force_and_ban", "float32_max_over_half", "adjacent", "all_banned"],
 )
 def test_worker_edits_stay_finite_and_ordered_after_temperature_scaling(
-    entries: dict[int, float], expected: list[int], temperature: float, monkeypatch
-):
+    entries: dict[int, float],
+    expected: list[int],
+    temperature: float,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     # Admission accepts any finite float32 bias; the samplers divide the edited logits by the
     # temperature before normalizing. No request here has an occurrence penalty.
     monkeypatch.setattr(penalty_ops, "apply_penalties", lambda *args: None)
@@ -221,8 +230,8 @@ _LAYOUTS = {"context": (1, 1, 1), "uniform": (1, 2, 2), "ragged": (1, 1, 3)}
     ],
 )
 def test_worker_edits_keep_each_rows_softmax_at_its_temperature(
-    temperatures: tuple[float, float, float], layout: str, monkeypatch
-):
+    temperatures: tuple[float, float, float], layout: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(penalty_ops, "apply_penalties", lambda *args: None)
     state = _state()
     slots = (1, 2, 3)
@@ -293,7 +302,7 @@ def test_worker_edits_keep_each_rows_softmax_at_its_temperature(
     ],
     ids=["default_greedy", "zero", "below_one", "one", "above_one_top_k", "above_one_top_k_1"],
 )
-def test_slot_shift_follows_the_normalized_temperature(sampling: dict, shift: bool):
+def test_slot_shift_follows_the_normalized_temperature(sampling: dict, shift: bool) -> None:
     request = LlmRequest(
         request_id=1,
         max_new_tokens=4,
@@ -312,12 +321,14 @@ def test_slot_shift_follows_the_normalized_temperature(sampling: dict, shift: bo
     assert state.shift_rows[:, 0].tolist() == [True, True, shift, True, True]
 
 
-def test_slot_shifts_are_uploaded_only_when_a_slot_changes_occupant(monkeypatch):
+def test_slot_shifts_are_uploaded_only_when_a_slot_changes_occupant(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = _state()
     copy = device_copy.copy
     sites = []
 
-    def recording_copy(site, *args, **kwargs):
+    def recording_copy(site: CopySite, *args: object, **kwargs: object) -> bool:
         sites.append(site)
         return copy(site, *args, **kwargs)
 
@@ -341,12 +352,14 @@ def test_slot_shifts_are_uploaded_only_when_a_slot_changes_occupant(monkeypatch)
         assert state.shift_rows[:, 0].tolist() == [True, False, False, True, True]
 
 
-def test_slot_shifts_are_uploaded_again_after_a_failed_or_dropped_copy(monkeypatch):
+def test_slot_shifts_are_uploaded_again_after_a_failed_or_dropped_copy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state = _state()
     copy = device_copy.copy
     dropped = []
 
-    def failing_copy(*args, **kwargs):
+    def failing_copy(*args: object, **kwargs: object) -> bool:
         raise RuntimeError("upload failed")
 
     monkeypatch.setattr(device_copy, "copy", failing_copy)
@@ -358,7 +371,14 @@ def test_slot_shifts_are_uploaded_again_after_a_failed_or_dropped_copy(monkeypat
     assert state.shift_rows[:, 0].tolist() == [True, False, True, True, True]
 
     # A copy that is staged and then discarded, reported through its drop callback.
-    def dropped_copy(site, dst, src, *, on_drop=None, **kwargs):
+    def dropped_copy(
+        site: CopySite,
+        dst: torch.Tensor,
+        src: torch.Tensor,
+        *,
+        on_drop: Optional[Callable[[], None]] = None,
+        **kwargs: object,
+    ) -> bool:
         assert site is CopySite.SPEC_LOGIT_SHIFT_ROWS
         dropped.append(on_drop)
         return True
@@ -379,8 +399,14 @@ def test_slot_shifts_are_uploaded_again_after_a_failed_or_dropped_copy(monkeypat
     assert state.shift_rows[:, 0].tolist() == [False, False, True, False, True]
 
 
-def test_worker_shifts_every_row_without_edit_tables(monkeypatch):
-    def force_token(logits, spec_metadata, row_slots, intra_tokens, intra_valid):
+def test_worker_shifts_every_row_without_edit_tables(monkeypatch: pytest.MonkeyPatch) -> None:
+    def force_token(
+        logits: torch.Tensor,
+        spec_metadata: object,
+        row_slots: torch.Tensor,
+        intra_tokens: torch.Tensor,
+        intra_valid: torch.Tensor,
+    ) -> None:
         logits[:, 3] = _FLOAT32_MAX
 
     monkeypatch.setattr(penalty_ops, "apply_penalties", force_token)
@@ -399,7 +425,7 @@ def test_worker_shifts_every_row_without_edit_tables(monkeypatch):
     assert probs.tolist() == [1.0 if token == 3 else 0.0 for token in range(VOCAB)]
 
 
-def test_worker_leaves_a_fully_banned_row_without_nan(monkeypatch):
+def test_worker_leaves_a_fully_banned_row_without_nan(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(penalty_ops, "apply_penalties", lambda *args: None)
     state = _state()
     state.observe([_Request(1, [1], bad_words=[[token] for token in range(VOCAB)])])

@@ -130,7 +130,7 @@ class _StubSpecWorker(SpecWorkerBase):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-def test_logit_shift_flags_follow_the_sampler_temperatures(monkeypatch):
+def test_logit_shift_flags_follow_the_sampler_temperatures(monkeypatch: pytest.MonkeyPatch) -> None:
     """With enable_penalty, the slot flags that gate the edited-logits shift come from the
     temperatures this step's sampler buffers hold: shifted exactly below 1. The edit pass is
     captured once, as a decode step's graph is, and each replay reads the flags of that step,
