@@ -123,6 +123,9 @@ def test_damaged_replica(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Non
     monkeypatch.setattr(_fabric.FabricShard, "_read", staticmethod(damaged_first))
     assert next(shard.candidates(4095, 2, 0)) == (bytes(64), 4096, 4096)
     assert len(set(attempted)) == 2
+    del host
+    gc.collect()
+    assert not list(tmp_path.iterdir())
 
 
 @pytest.mark.cpu_only
@@ -160,11 +163,16 @@ def test_refuse_unsafe_handles(tmp_path: Path) -> None:
 def test_replica_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     shard = _fabric.FabricShard(str(tmp_path), "checkpoint", 0, 0, 100, 1)
     clock = Mock()
-    clock.monotonic.side_effect = [0, 0.9, 1.1]
+    clock.monotonic.return_value = 0.0
+
+    def advance(seconds: float) -> None:
+        clock.monotonic.return_value += seconds
+
+    clock.sleep.side_effect = advance
     monkeypatch.setattr(_fabric, "time", clock)
     with pytest.raises(TimeoutError):
-        next(shard.candidates(4096, 2, 1))
-    clock.sleep.assert_called_once_with(pytest.approx(0.1))
+        next(shard.candidates(4096, 2, 0.1))
+    clock.sleep.assert_called_once_with(0.1)
 
 
 @pytest.mark.cpu_only
