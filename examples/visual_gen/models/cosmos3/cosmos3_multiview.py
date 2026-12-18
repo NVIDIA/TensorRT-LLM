@@ -154,8 +154,9 @@ def main() -> None:
         default=1,
         help=(
             "Run the same request this many times and print each run's timing; the videos of "
-            "the last run are saved. Later runs exclude one-time first-request costs such as "
-            "torch.compile (when enabled) and kernel JIT."
+            "the last run are saved. Later runs repeat the identical request, so they exclude "
+            "first-request costs such as torch.compile (when enabled), kernel JIT and "
+            "CUDA-graph capture (when enabled)."
         ),
     )
     args = parser.parse_args()
