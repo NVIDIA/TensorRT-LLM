@@ -689,6 +689,110 @@ class TestInlineMediaDecoding:
             parse_visual_gen_params(request, self._generator())
 
 
+class TestInlineArrayDecoding:
+    """A pipeline that declares a ``numpy.ndarray`` extra param receives arrays.
+
+    JSON has no array type, so an HTTP client sends camera frames and state rows
+    as nested lists. Held as lists, they cost the engine about a second a call:
+    it walks every number to deep-copy, log and pickle its params.
+    """
+
+    def _generator(self):
+        return _StubVisualGen(
+            extra_param_specs={
+                "images": _StubExtraParamSpec(type="dict[str, numpy.ndarray | list]"),
+                "state": _StubExtraParamSpec(type="numpy.ndarray | list"),
+                "layers": _StubExtraParamSpec(type="list"),
+            }
+        )
+
+    def test_nested_lists_reach_the_pipeline_as_arrays(self):
+        frames = np.arange(2 * 3 * 3, dtype=np.uint8).reshape(1, 2, 3, 3)
+        request = VideoGenerationRequest(
+            prompt="pick",
+            extra_params={
+                "images": {"exterior": frames.tolist(), "wrist": (frames / 255.0).tolist()},
+                "state": [[0.5, 1.0, -2.0]],
+            },
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        images = params.extra_params["images"]
+        assert images["exterior"].dtype.kind == "i"
+        np.testing.assert_array_equal(images["exterior"], frames)
+        assert images["wrist"].dtype == np.float64
+        np.testing.assert_array_equal(images["wrist"], frames / 255.0)
+        assert params.extra_params["state"].dtype == np.float64
+        np.testing.assert_array_equal(params.extra_params["state"], [[0.5, 1.0, -2.0]])
+
+    @pytest.mark.parametrize(
+        "value",
+        [[[1, 2], [3]], [["a", "b"]], [[True, False]], [[1, None]], [[2**70]]],
+        ids=["ragged", "strings", "booleans", "nulls", "beyond-int64"],
+    )
+    def test_a_list_that_is_not_an_array_of_numbers_stays_a_list(self, value):
+        request = VideoGenerationRequest(
+            prompt="pick", extra_params={"images": {"exterior": value}, "state": value}
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        for kept in (params.extra_params["images"]["exterior"], params.extra_params["state"]):
+            assert isinstance(kept, list)
+            assert kept == value
+
+    def test_other_params_and_values_are_untouched(self):
+        request = VideoGenerationRequest(
+            prompt="pick",
+            extra_params={"layers": [[1, 2]], "images": {"exterior": "frame.png"}},
+        )
+        params = parse_visual_gen_params(request, self._generator())
+        assert params.extra_params["layers"] == [[1, 2]]
+        assert params.extra_params["images"] == {"exterior": "frame.png"}
+
+
+class TestLoggableParams:
+    """The request log line names the shape of an array-typed extra param, not its values.
+
+    An action policy's camera frames and robot state are data the client sent: written
+    whole, they would put the robot's observations in the server's INFO log.
+    """
+
+    SPECS = {
+        "images": _StubExtraParamSpec(type="dict[str, numpy.ndarray | list]"),
+        "state": _StubExtraParamSpec(type="numpy.ndarray | list"),
+        "layers": _StubExtraParamSpec(type="list"),
+    }
+
+    def test_arrays_and_their_dicts_are_written_as_dtype_and_shape(self):
+        frames = np.zeros((1, 4, 6, 3), dtype=np.uint8)
+        state = np.array([[0.123456, 0.5, 0.25, 1.0, 0.0, 0.0, 0.0, 0.75]])
+        params = VisualGenParams(
+            seed=3,
+            extra_params={"images": {"exterior": frames}, "state": state, "layers": [1, 2]},
+        )
+        logged = visual_gen_utils.loggable_params(params, self.SPECS)
+        assert logged.extra_params == {
+            "images": {"exterior": "<uint8 array (1, 4, 6, 3)>"},
+            "state": "<float64 array (1, 8)>",
+            "layers": [1, 2],
+        }
+        assert logged.seed == 3
+        assert "0.123456" not in str(logged)
+        # The request itself keeps its arrays.
+        assert params.extra_params["state"] is state
+        assert params.extra_params["images"]["exterior"] is frames
+
+    def test_a_list_that_stayed_a_list_is_written_as_its_length(self):
+        params = VisualGenParams(extra_params={"state": [[1, 2], [3]]})
+        logged = visual_gen_utils.loggable_params(params, self.SPECS)
+        assert logged.extra_params == {"state": "<list of 2 items>"}
+
+    def test_params_without_arrays_are_logged_as_they_are(self):
+        params = VisualGenParams(extra_params={"layers": [1, 2]})
+        assert visual_gen_utils.loggable_params(params, self.SPECS) is params
+        assert visual_gen_utils.loggable_params(params, None) is params
+        bare = VisualGenParams()
+        assert visual_gen_utils.loggable_params(bare, self.SPECS) is bare
+
+
 class TestPrepareReferenceSlots:
     """The engine choke point: every declared form resolves to raw bytes."""
 
