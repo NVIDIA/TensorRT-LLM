@@ -515,11 +515,14 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             self._qsa_prev_req_ids = [None, None]
         last = tuple(self._steady_block_table_keys)
         if replay_gap:
-            fused = self._copy_changed_block_offsets(last, kv_lens)
+            fused, precomputed = self._copy_changed_block_offsets(last, kv_lens)
         else:
             self._qsa_prev_req_ids = [None, None]
             fused = (False, False)
-        super().prepare_steady_decode_step(kv_lens, prompt_lens)
+            precomputed = (None, None)
+        super().prepare_steady_decode_step(
+            kv_lens, prompt_lens, precomputed_block_table_keys=precomputed
+        )
         if not self.qsa_has_local_layers:
             return
         new = tuple(self._steady_block_table_keys)
@@ -542,14 +545,14 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
 
     def _copy_changed_block_offsets(
         self, last: tuple, kv_lens: Optional[list[int]] = None
-    ) -> tuple[bool, bool]:
-        """Before the parent's steady step: for each manager whose ``batch_block_table_key`` changed (and is
-        not None), its block-offset copy and QSA unscale in one launch (``triton_qsa_copy_block_offsets``),
-        where its copy is ``KVCacheManagerV2``'s plain one. The key is then recorded, so the parent skips its
-        own copy of that table. Returns, per manager (target, draft), whether its table was taken here."""
+    ) -> tuple[tuple[bool, bool], tuple[object, object]]:
+        """Fuse the block-offset copy and QSA unscale for changed tables that support a plain copy.
+
+        Return the copy flags and the keys for the target and draft managers, in that order.
+        Record each copied key so the parent skips that copy.
+        """
         if getattr(self, "beam_width", 1) != 1:
-            self._precomputed_steady_block_table_keys = None
-            return False, False
+            return (False, False), (None, None)
         managers = (self.kv_cache_manager, self.draft_kv_cache_manager)
         offsets = (self.kv_cache_block_offsets, self.draft_kv_cache_block_offsets)
         tables = (
@@ -567,7 +570,6 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
         keys = list(last)
         taken = [False, False]
         precomputed: list = [None, None]
-        has_pre = False
         for i, (manager, block_offsets, table) in enumerate(zip(managers, offsets, tables)):
             if manager is None or table is None:
                 continue
@@ -575,7 +577,6 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
                 continue
             key = manager.batch_block_table_key(self.request_ids)
             precomputed[i] = key
-            has_pre = True
             if key is None or key == last[i]:
                 continue
             qsa_table, pool, scale = table
@@ -669,8 +670,7 @@ class QSAAttentionMetadata(TrtllmAttentionMetadata):
             keys[i] = key
             taken[i] = True
         self._steady_block_table_keys = tuple(keys)
-        self._precomputed_steady_block_table_keys = tuple(precomputed) if has_pre else None
-        return taken[0], taken[1]
+        return (taken[0], taken[1]), (precomputed[0], precomputed[1])
 
     def on_update_kv_lens(self) -> None:
         """Refresh row limits after speculative decoding advances KV lengths."""

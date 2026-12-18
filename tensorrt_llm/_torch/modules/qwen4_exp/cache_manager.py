@@ -28,6 +28,7 @@ from tensorrt_llm._torch.attention.backends.sparse.qsa.constants import (
 from tensorrt_llm._torch.attention.backends.sparse.qsa.params import QSASparseParams
 from tensorrt_llm._torch.disaggregation.resource.page import MapperKind
 from tensorrt_llm._torch.modules.fla.cache_manager import (
+    GDNCachedReplayState,
     GDNIntermediateState,
     GDNReplayManagerMixin,
     GDNReplayState,
@@ -1150,6 +1151,9 @@ class Qwen4ExpHybridCacheManager(
         state = create_gdn_state(self, self._requested_replay, allow_flashinfer_ring=True)
 
         validate_gdn_layout(self, state)
+        if isinstance(state, GDNCachedReplayState):
+            tune = os.environ.get("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", "1").strip().lower()
+            state.tune_small_batch_commit = tune not in ("0", "false", "no", "off")
         params = self._ple_params
         if self._is_ple_draft:
             params = None

@@ -279,17 +279,25 @@ def _prepare_model_layout(manager):
         manager.conv_state_dtype = torch.float32
 
 
-def test_qwen_managers_share_gdn_algorithm_not_model_inheritance():
-    states = []
-    for cls in (Qwen35HybridCacheManager, Qwen4ExpHybridCacheManager):
+def test_qwen_managers_share_gdn_algorithm_not_model_inheritance(monkeypatch):
+    def replay_state(cls) -> GDNCachedReplayState:
         manager = object.__new__(cls)
         manager._requested_replay = True
         manager.spec_config = SimpleNamespace(tokens_per_gen_step=3)
         _prepare_model_layout(manager)
-        manager._speculative_state = manager._initialize_spec_state()
-        states.append(manager._speculative_state)
-    assert all(type(state) is GDNCachedReplayState for state in states)
-    assert states[0] is not states[1]
+        state = manager._initialize_spec_state()
+        assert type(state) is GDNCachedReplayState
+        return state
+
+    monkeypatch.delenv("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", raising=False)
+    qwen35 = replay_state(Qwen35HybridCacheManager)
+    qwen4 = replay_state(Qwen4ExpHybridCacheManager)
+    assert qwen35 is not qwen4
+    assert not qwen35.tune_small_batch_commit
+    assert qwen4.tune_small_batch_commit
+
+    monkeypatch.setenv("TRTLLM_QWEN4_EXP_GDN_COMMIT_TUNE", "0")
+    assert not replay_state(Qwen4ExpHybridCacheManager).tune_small_batch_commit
 
 
 @pytest.mark.parametrize(

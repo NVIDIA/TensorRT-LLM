@@ -178,7 +178,7 @@ def _metadata(
 def _record_calls(monkeypatch, md, new_keys, fused=(False, False)):
     calls = []
 
-    def parent_step(self, kv_lens, prompt_lens=None):
+    def parent_step(self, kv_lens, prompt_lens=None, *, precomputed_block_table_keys=(None, None)):
         calls.append(
             ("parent", kv_lens) if prompt_lens is None else ("parent", kv_lens, prompt_lens)
         )
@@ -193,7 +193,9 @@ def _record_calls(monkeypatch, md, new_keys, fused=(False, False)):
     ):
         monkeypatch.setattr(md, name, lambda name=name: calls.append(name), raising=False)
     monkeypatch.setattr(
-        md, "_copy_changed_block_offsets", lambda last, kv_lens=None: calls.append("fused") or fused
+        md,
+        "_copy_changed_block_offsets",
+        lambda last, kv_lens=None: calls.append("fused") or (fused, new_keys),
     )
     return calls
 
@@ -378,18 +380,19 @@ def test_copy_changed_block_offsets_reuses_keys_and_guards_beam_width(monkeypatc
     monkeypatch.setattr(
         qsa_metadata, "triton_qsa_copy_block_offsets", lambda **kw: copies.append(kw)
     )
-    assert md._copy_changed_block_offsets(initial_keys) == (False, False)
+    assert md._copy_changed_block_offsets(initial_keys) == ((False, False), (None, None))
     assert not copies
     assert md._steady_block_table_keys == initial_keys
 
-    # beam_width == 1: computes batch_block_table_key once and stores it for parent step reuse
+    # beam_width == 1: compute the key once and return it to the parent.
     md.beam_width = 1
     key_calls = []
     md.kv_cache_manager.batch_block_table_key = lambda rids: key_calls.append(tuple(rids)) or "t0"
     monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda m, b: True)
-    assert md._copy_changed_block_offsets(("t0", None)) == (False, False)
+    taken, keys = md._copy_changed_block_offsets(("t0", None))
+    assert taken == (False, False)
     assert key_calls == [(3, 4)]
-    assert md._precomputed_steady_block_table_keys == ("t0", None)
+    assert keys == ("t0", None)
 
 
 @_CUDA
@@ -430,7 +433,8 @@ def test_row_diff_uva_ring_wrap_and_growth(monkeypatch):
             last = (tuple(keys[:size]), None)
             for row in changed:
                 keys[row] = (4, keys[row][1] + 1)
-            assert md._copy_changed_block_offsets(last) == (True, False)
+            taken, _ = md._copy_changed_block_offsets(last)
+            assert taken == (True, False)
 
         # Warm the JIT before delaying this non-default stream. Each row is
         # written once, so a late read of a recycled slot misses a unique row.
@@ -483,7 +487,8 @@ def test_row_diff_copy_grows_staging_buffer_past_512(monkeypatch):
     md.qsa_block_table = torch.zeros((num_seqs, 4), dtype=torch.int32)
     md._qsa_attention_pool_id = 0
     md._qsa_page_index_scale = 1
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (True, False)
     assert seen == [513]
 
 
@@ -546,11 +551,6 @@ def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
     md._qsa_draft_page_index_scale = 1
     monkeypatch.setattr(qsa_metadata, "_plain_block_offsets_copy", lambda *a: True)
 
-    taken = md._copy_changed_block_offsets(md._steady_block_table_keys)
-    assert taken == (False, False)
-    assert md._precomputed_steady_block_table_keys == (b"old0", None)
-    assert queries == ["target", "draft"]
-
     copies = []
     for manager, tag in ((md.kv_cache_manager, "target"), (md.draft_kv_cache_manager, "draft")):
         manager.max_seq_len = 128
@@ -569,7 +569,9 @@ def test_precomputed_steady_keys_handoff_through_parent(monkeypatch):
     monkeypatch.setattr(md, "_prepare_mamba_metadata", lambda: None)
     monkeypatch.setattr(md, "_bind_runtime_views", lambda **kwargs: None)
     monkeypatch.setattr(trtllm, "get_model_extra_attrs", lambda: object())
-    TrtllmAttentionMetadata.prepare_steady_decode_step(md, [8])
+    monkeypatch.setattr(md, "_refresh_qsa_speculative_snapshot_state", lambda: None)
+    monkeypatch.setattr(md, "_refresh_qsa_draft_block_table", lambda: None)
+    md.prepare_steady_decode_step([8])
     assert queries == ["target", "draft", "draft"]
     assert copies == ["draft"]
     md.kv_cache_manager.batch_block_table_key = lambda ids: queries.append("target") or b"new"
@@ -624,12 +626,14 @@ def test_prepare_clears_qsa_prev_req_ids(monkeypatch):
     md._qsa_page_index_scale = 1
 
     # First steady step after prepare(): full copy (col_start=0, live_width=None, changed_seqs=None).
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (True, False)
     assert calls[-1] == (0, None, None)
 
     # Next steady step with same request_ids: incremental copy engages.
     key_box[0] = newer_key
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (True, False)
     cs, lw, chg = calls[-1]
     assert cs == 29 and lw == 38 and chg is not None and chg.tolist() == [0]
 
@@ -663,18 +667,21 @@ def test_plain_copy_rechecks_manager_capability(monkeypatch):
     md._qsa_page_index_scale = 1
 
     # The manager permits the fused copy on its stream.
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (True, False)
     assert len(copy_calls) == 1
 
     # The manager declines after a stream switch.
     cur_stream[0] = 202
     key_box[0] = ((6, 4), (4, 2))
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (False, False)
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (False, False)
     assert len(copy_calls) == 1
 
     # Returning to the original stream permits fusion again.
     cur_stream[0] = 101
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (True, False)
     assert len(copy_calls) == 2
 
 
@@ -714,19 +721,15 @@ def test_truncation_respects_spec_full_width_and_key_block_counts(monkeypatch):
     # Speculative decoding requires full width (live_width=None).
     md.is_spec_decoding_enabled = True
     md._steady_block_table_keys = (((1, 0), (1, 0)), None)
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys, kv_lens=[32, 32]) == (
-        True,
-        False,
-    )
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys, kv_lens=[32, 32])
+    assert taken == (True, False)
     assert seen_lw[-1] is None
 
     # Non-speculative truncation must still cover key's max block count (200 -> rounded to 208).
     md.is_spec_decoding_enabled = False
     md._steady_block_table_keys = (((1, 0), (1, 0)), None)
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys, kv_lens=[32, 32]) == (
-        True,
-        False,
-    )
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys, kv_lens=[32, 32])
+    assert taken == (True, False)
     assert seen_lw[-1] == 208
 
 
@@ -781,7 +784,8 @@ def test_copy_block_offsets_rejects_pageable_changed_seqs_and_stages_on_cuda(mon
     md.qsa_block_table = torch.zeros((4, 16), dtype=torch.int32, device="cuda")
     md._qsa_attention_pool_id = 0
     md._qsa_page_index_scale = 1
-    assert md._copy_changed_block_offsets(md._steady_block_table_keys) == (True, False)
+    taken, _ = md._copy_changed_block_offsets(md._steady_block_table_keys)
+    assert taken == (True, False)
     torch.cuda.synchronize()
     assert len(seen_chg) == 1 and seen_chg[0] is not None
     assert seen_chg[0].is_cuda and seen_chg[0].device == dst.device and seen_chg[0].tolist() == [0]
@@ -835,9 +839,7 @@ def test_admission_with_same_block_table_key_invalidates_and_copies(monkeypatch,
     md._qsa_draft_page_index_scale = 1
 
     # Simulate parent's key comparison and copy loop directly.
-    def _parent_step(self, kv_lens, prompt_lens=None):
-        precomputed = getattr(self, "_precomputed_steady_block_table_keys", None)
-        self._precomputed_steady_block_table_keys = None
+    def _parent_step(self, kv_lens, prompt_lens=None, *, precomputed_block_table_keys=(None, None)):
         keys = []
         for idx, (mgr, last_key) in enumerate(
             zip(
@@ -847,9 +849,8 @@ def test_admission_with_same_block_table_key_invalidates_and_copies(monkeypatch,
         ):
             key = None
             if mgr is not None:
-                if precomputed is not None and precomputed[idx] is not None:
-                    key = precomputed[idx]
-                else:
+                key = precomputed_block_table_keys[idx]
+                if key is None:
                     key = mgr.batch_block_table_key(self.request_ids)
                 if key is None or key != last_key:
                     mgr.copy_batch_block_offsets()
