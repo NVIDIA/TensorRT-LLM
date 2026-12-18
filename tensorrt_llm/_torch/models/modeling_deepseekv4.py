@@ -4453,16 +4453,14 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
     def abort_update_weights(self) -> None:
         self._clear_partial_staging()
 
-    def post_load_weights(self):
-        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
-        if moe_staged:
-            leftover = [f"moe:{k}" for k in sorted(moe_staged)]
-            self._clear_partial_staging()
-            raise ValueError(
-                "DeepSeek-V4 partial weight update finished with incomplete staged "
-                f"weights: {leftover[:8]}"
-            )
-        super().post_load_weights()
+    def setup_aliases(self) -> None:
+        """Wire each decoder layer to the next layer's input norm and hyper-connection.
+
+        The wiring reads no tensor values. A staged ModelExpress receiver
+        therefore runs it before its weights arrive, and every load path gets
+        the same module tree. Repeated calls assign the same references.
+        """
+        super().setup_aliases()
         layers = self._post_load_decoder_layers()
         last_idx = len(layers) - 1
         for idx, layer in enumerate(layers):
@@ -4485,6 +4483,18 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
                     and next_layer.enable_fused_hc
                     and next_layer.engram is None
                 )
+
+    def post_load_weights(self):
+        moe_staged = self.__dict__.get("_v4_partial_moe_staging")
+        if moe_staged:
+            leftover = [f"moe:{k}" for k in sorted(moe_staged)]
+            self._clear_partial_staging()
+            raise ValueError(
+                "DeepSeek-V4 partial weight update finished with incomplete staged "
+                f"weights: {leftover[:8]}"
+            )
+        super().post_load_weights()
+        layers = self._post_load_decoder_layers()
         # MegaMoE shares workspaces only for matching layouts and combine formats. A DSpark draft
         # decided for its stages at its own load, which comes first; the target follows it.
         draft = getattr(self, "draft_model", None)
