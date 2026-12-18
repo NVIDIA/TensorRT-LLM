@@ -418,19 +418,16 @@ class ExecutorRequestQueue:
                     num_input_tokens=request.num_input_tokens)
                 if self._stamp_admission_times is not None:
                     self._stamp_admission_times(item, time.monotonic())
-                if waiter is None:
-                    self.request_queue.put(item)
-                else:
+                if waiter is not None:
                     # The consumer can finish the request before put returns.
                     channel, result_wait_queue = waiter
                     channel.register([req_id], result_wait_queue)
-                    queued = False
-                    try:
-                        self.request_queue.put(item)
-                        queued = True
-                    finally:
-                        if not queued:
-                            channel.release(req_id)
+                try:
+                    self.request_queue.put(item)
+                except BaseException:
+                    if waiter is not None:
+                        waiter[0].release(req_id)
+                    raise
                 req_ids.append(req_id)
         return req_ids
 
@@ -441,6 +438,8 @@ class ExecutorRequestQueue:
         waiter: "_ResultWaiter | None" = None,
     ) -> list[int]:
         """Queue requests and return their ids in order.
+
+        If an insertion fails, earlier requests stay queued and keep their registrations.
 
         Args:
             requests: Requests to admit.

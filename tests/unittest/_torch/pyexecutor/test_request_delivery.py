@@ -3,6 +3,7 @@
 
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -155,6 +156,23 @@ def test_forwards_rejection_before_enqueue_returns(
     assert response.error_msg == "rejected"
     assert wait_queue.received == [(70, response)]
     assert not channel.result_wait_queues
+
+
+def test_enqueue_does_not_wait_for_response_delivery() -> None:
+    executor = object.__new__(PyExecutor)
+    channel = executor._response_channel = ResponseChannel()
+    requests = executor.executor_request_queue = ExecutorRequestQueue(Mock(), 1, False, 0)
+    wait_queue = _WaitQueue()
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with channel.response_cv:
+            future = pool.submit(
+                executor.enqueue_request, _request(70), result_wait_queue=wait_queue
+            )
+            request_id = future.result(timeout=5)
+
+    assert requests.request_queue.get_nowait().id == request_id
+    assert channel.result_wait_queues == {request_id: wait_queue}
 
 
 def test_partial_batch_keeps_only_the_queued_waiter(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3415,10 +3415,10 @@ class PyExecutor:
         """
         for request in requests:
             self._check_benchmark_schedule_request(request)
-        if result_wait_queue is None:
-            return self.executor_request_queue.enqueue_requests(requests)
-        return self.executor_request_queue.enqueue_requests(
-            requests, waiter=(self._response_channel, result_wait_queue))
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_requests(requests,
+                                                            waiter=waiter)
 
     @staticmethod
     def _non_dummy_request_ids(requests: Iterable[LlmRequest]) -> List[int]:
@@ -4512,10 +4512,10 @@ class PyExecutor:
         Enqueue a new request.
         """
         self._check_benchmark_schedule_request(request)
-        if result_wait_queue is None:
-            return self.executor_request_queue.enqueue_request(request)
-        return self.executor_request_queue.enqueue_request(
-            request, waiter=(self._response_channel, result_wait_queue))
+        waiter = None if result_wait_queue is None else (self._response_channel,
+                                                         result_wait_queue)
+        return self.executor_request_queue.enqueue_request(request,
+                                                           waiter=waiter)
 
     def set_resource_governor_queue(self, queue):
         """Swap the queue used by ResourceGovernor.
