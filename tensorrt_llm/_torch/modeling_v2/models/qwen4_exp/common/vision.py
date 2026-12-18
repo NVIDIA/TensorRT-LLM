@@ -26,8 +26,8 @@ from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.ops.vision.patch_embed_con
 )
 from tensorrt_llm.inputs.multimodal import get_multimodal_item_metadata
 
-from ..common.vision_rope import apply_vision_rope_, check_prompt_mrope_positions
 from ..ops.vision.triton_pos_embed_interpolate import triton_pos_embed_interpolate
+from .vision_rope import apply_vision_rope_, check_prompt_mrope_positions
 
 #: Tower rope base (`vision_config` has no rope field); unrelated to the text 1e7.
 VISION_ROPE_THETA = 10000.0
