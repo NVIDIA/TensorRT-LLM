@@ -1830,7 +1830,8 @@ class PyExecutor:
         # DSA under aggregated Helix runs each prompt in one context chunk; see
         # _fail_split_helix_dsa_prompts.
         self._helix_dsa_whole_prompts = helix_agg_dsa_whole_prompts(
-            self.dist.mapping, self.model_engine.model)
+            self.dist.mapping, self.model_engine.model,
+            self.kv_cache_transceiver is not None)
         if check_requested and not self._check_helix_schedule:
             logger.warning(
                 "TLLM_HELIX_AGG_CHECK_SCHEDULE=1 is ignored: the schedule check "

@@ -108,14 +108,24 @@ def test_check_helix_plan_consistency():
     assert dist.calls == 0
 
 
-def test_whole_prompt_first_chunk_waits_for_budget():
-    """A second prompt that does not fit the budget left waits instead of being split."""
+def test_whole_prompt_waits_for_budget():
+    """A prompt that does not fit the budget left waits instead of being split; one longer than
+    max_num_tokens runs, and fails alone, instead of waiting for a budget it never gets."""
     init = LlmRequestState.CONTEXT_INIT.value
-    scheduler = SimpleNamespace(whole_prompt_context=True, _context_init_state_value=init)
-    req = SimpleNamespace(state_value=init, is_first_context_chunk=True, context_remaining_length=4160)
-    waits = KVCacheV2Scheduler._first_chunk_waits_for_budget
-    assert waits(scheduler, req, SimpleNamespace(remaining_tokens=4096))
-    assert not waits(scheduler, req, SimpleNamespace(remaining_tokens=4160))
+    scheduler = SimpleNamespace(_context_init_state_value=init, max_num_tokens=8192)
+    waits = KVCacheV2Scheduler._whole_prompt_waits
+    budget = SimpleNamespace(remaining_tokens=4096)
+
+    def req(length):
+        return SimpleNamespace(
+            state_value=init, is_first_context_chunk=True, context_remaining_length=length
+        )
+
+    assert waits(scheduler, req(4160), budget, held=0)
+    assert not waits(scheduler, req(4096), budget, held=0)
+    # A later starved request's share is still held.
+    assert waits(scheduler, req(4096), budget, held=64)
+    assert not waits(scheduler, req(9000), budget, held=0)
 
 
 class _Batch:

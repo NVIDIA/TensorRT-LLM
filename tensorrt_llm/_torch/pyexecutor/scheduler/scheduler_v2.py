@@ -600,7 +600,8 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_demote_probe = self._ctx_demote_uncached_tokens > 0 and bool(
             context_demotion_probe
         )
-        # A first chunk waits for a pass whose budget holds its whole prompt (see _first_chunk_waits_for_budget).
+        # Each prompt runs in one context chunk: a first chunk waits for a pass whose budget holds its
+        # whole prompt (_whole_prompt_waits), and a starved request's share is its whole prompt.
         self.whole_prompt_context = whole_prompt_context
         if self._ctx_demote_uncached_tokens:
             logger.info(
@@ -707,6 +708,15 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_request_chunk_cap = self._resolve_ctx_request_chunk_cap(
             os.environ.get("TLLM_CTX_REQUEST_CHUNK_CAP", "")
         )
+        if whole_prompt_context and (self._ctx_req_chunk_cap or self._ctx_request_chunk_cap):
+            # A capped first chunk would split a prompt that must run whole.
+            logger.warning(
+                "KVCacheV2Scheduler: scheduler_config.context_chunk_cap and "
+                "TLLM_CTX_REQUEST_CHUNK_CAP are ignored under TLLM_HELIX_AGG_ENABLE_DSA=1, "
+                "which runs each prompt in one context chunk"
+            )
+            self._ctx_req_chunk_cap = 0
+            self._ctx_request_chunk_cap = None
         self._ctx_chunk_cap_this_pass: Optional[int] = None
         # In-forward Mamba snapshots (the GDN cache manager's): staging rows
         # per batch, and those left in the batch being scheduled.
@@ -1649,7 +1659,13 @@ class KVCacheV2Scheduler(RequestScheduler):
                 ):
                     uncount(req)
                     continue
-                if scheduled_ctx and self._first_chunk_waits_for_budget(req, budget):
+                if self.whole_prompt_context:
+                    waits = bool(scheduled_ctx or any(starved_shares)) and (
+                        self._whole_prompt_waits(req, budget, held)
+                    )
+                else:
+                    waits = bool(scheduled_ctx) and self._first_chunk_waits_for_budget(req, budget)
+                if waits:
                     uncount(req)
                     continue
                 if req.py_request_id in preempted_ids:
@@ -2240,7 +2256,9 @@ class KVCacheV2Scheduler(RequestScheduler):
 
         A share is up to a quarter of max_num_tokens but at least one chunk unit, in whole chunk
         units unless it ends the prompt, so an older request is never left a share too small to
-        run a chunk while a younger one runs.
+        run a chunk while a younger one runs. Under whole_prompt_context a share is the whole
+        prompt; one that does not fit yet holds the rest of the budget, and one longer than
+        max_num_tokens holds nothing.
         """
         if not starved_ctx:
             return []
@@ -2252,9 +2270,19 @@ class KVCacheV2Scheduler(RequestScheduler):
             # The store estimate may cover all but a token, which would leave a share too
             # small to run a chunk.
             uncached = self._uncached_tokens(req, local_only=True)
-            share = max(0, min(uncached, cap, left))
-            if share < uncached:
-                share = share // unit * unit
+            if self.whole_prompt_context:
+                if uncached <= left:
+                    share = uncached
+                elif uncached <= self.max_num_tokens:
+                    # Decode rows leave too little: hold the rest so that no younger context takes
+                    # it, and the prompt runs whole once the decode rows shrink.
+                    share = max(left, 0)
+                else:
+                    share = 0
+            else:
+                share = max(0, min(uncached, cap, left))
+                if share < uncached:
+                    share = share // unit * unit
             shares.append(share)
             left -= share
         return shares
@@ -2713,16 +2741,9 @@ class KVCacheV2Scheduler(RequestScheduler):
         shortest-uncached-first the uncached remainder from the reuse probe
         (_uncached_tokens) must fit instead, and a first chunk that already
         holds a cache does not wait here: only preparation releases that claim.
-        Under whole_prompt_context a first chunk waits unless its whole remaining
-        prompt fits, whatever the chunking policy.
+        Under whole_prompt_context, _whole_prompt_waits decides instead.
         """
         remaining = budget.remaining_tokens
-        if (
-            self.whole_prompt_context
-            and req.state_value == self._context_init_state_value
-            and req.is_first_context_chunk
-        ):
-            return remaining is not None and req.context_remaining_length > remaining
         if not (
             self.chunking_policy == ContextChunkingPolicy.FORCE_CHUNK
             and req.state_value == self._context_init_state_value
@@ -2734,6 +2755,24 @@ class KVCacheV2Scheduler(RequestScheduler):
         if not self._ctx_shortest_first:
             return req.context_remaining_length > remaining
         return self._uncached_tokens(req) > remaining and not self._holds_context_cache(req)
+
+    def _whole_prompt_waits(self, req: LlmRequest, budget: BudgetTracker, held: int) -> bool:
+        """Under whole_prompt_context, whether a first chunk waits for a later pass.
+
+        Called once other context work (a scheduled chunk or a starved request's share) takes
+        budget this pass: that work ends with the pass, so the prompt gets the budget back. It
+        waits when its whole prompt does not fit the budget left after ``held``, the shares still
+        held for starved requests after it. A prompt longer than max_num_tokens never fits, so it
+        runs and fails alone instead of waiting.
+        """
+        remaining = budget.remaining_tokens
+        return (
+            req.state_value == self._context_init_state_value
+            and req.is_first_context_chunk
+            and remaining is not None
+            and req.context_remaining_length > remaining - held
+            and req.context_remaining_length <= self.max_num_tokens
+        )
 
     def _preempt_for_resume(
         self, req: LlmRequest, preempt_for_pages: Callable[[LlmRequest], bool]
