@@ -7,9 +7,11 @@ import gc
 import pickle
 import struct
 import weakref
+from contextlib import nullcontext
 from queue import Queue
 from threading import Event, RLock
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
@@ -70,6 +72,16 @@ def test_scan_is_atomic_and_checks_lane_and_length(native: bool) -> None:
     assert not clients.accepts(metadata, 1, 2)
 
 
+def test_large_native_scan_checks_the_last_client() -> None:
+    from tensorrt_llm import _postproc
+
+    clients = _postproc.StreamingClients()
+    clients.add(3)
+    metadata = struct.pack("<Q", 3) * 4095
+    assert clients.accepts(metadata + struct.pack("<Q", 3), 1, 2)
+    assert not clients.accepts(metadata + struct.pack("<Q", 5), 1, 2)
+
+
 def test_missing_extension_uses_python_scan(monkeypatch: pytest.MonkeyPatch) -> None:
     import sys
 
@@ -84,8 +96,59 @@ def test_export_and_error_remain_visible() -> None:
     exported = _response(5, 1)
     exported.result._py_result._mm_embeddings = [{"handle": "owned"}]
     error = LlmResponse(6, error_msg="aborted", client_id=5)
-    records = [(6, exported), (6, error)]
+    records = [(6, exported), (6, error), (8, _response(7, 1, final=True))]
     assert pack_postproc_responses(records, lanes=2) == records
+
+
+_OUTPUT_STORAGE = {
+    "context_logits": "_context_logits",
+    "context_prompt_logprob_rows": "context_prompt_logprob_rows",
+    "context_prompt_last_logprobs": "context_prompt_last_logprobs",
+    "generation_logits": "_generation_logits",
+    "log_probs": "_log_probs",
+    "cum_log_probs": "_log_probs",
+    "first_gen_log_probs": "_first_gen_log_probs",
+    "mm_embedding_handles": "_mm_embeddings",
+    "additional_context_outputs": "_additional_context_outputs",
+    "additional_generation_outputs": "_additional_generation_outputs",
+    "encoder_output": "_encoder_output",
+    "mrope_position_ids_handle": "_mrope_position_ids",
+    "mrope_position_deltas_handle": "_mrope_position_deltas",
+}
+
+
+@pytest.mark.parametrize("field", sorted(set(_OUTPUT_STORAGE.values())))
+def test_special_outputs_stay_visible(field: str) -> None:
+    assert _OUTPUT_STORAGE.keys() == LlmResult.py_result_properties
+    response = _response(3, 1)
+    assert response.result is not None
+    setattr(response.result._py_result, field, object())
+    assert pack_postproc_responses([(4, response)], lanes=2) == [(4, response)]
+
+
+def test_final_flushes_only_pending_updates_for_its_client() -> None:
+    first, other, last = _response(1, 1), _response(3, 2, True), _response(5, 3)
+    records = [(2, first), (4, other), (6, last)]
+    ordinary, (_, bucket) = pack_postproc_responses(records, lanes=2)
+    assert ordinary == (4, other)
+    assert isinstance(bucket, PackedPostprocBucket)
+    assert [r.client_id for r in bucket.delivery.responses()] == [1, 5]
+    final = _response(1, 4, True)
+    (_, bucket), ordinary = pack_postproc_responses([(2, first), (2, final)], lanes=2)
+    assert isinstance(bucket, PackedPostprocBucket)
+    assert ordinary == (2, final)
+
+
+def test_relay_uses_ordinary_routing() -> None:
+    worker = _worker([3])
+    worker.postproc_queues[0] = SimpleNamespace(relay=object())
+    clients = PythonStreamingClients()
+    clients.add(3)
+    ((_, bucket),) = pack_postproc_responses([(4, _response(3, 1))], lanes=2)
+    batches = [[], []]
+    records = list(AwaitResponseHelper(worker)._forward_packed_updates([bucket], batches, clients))
+    assert [record.client_id for record in records] == [3]
+    assert batches == [[], []]
 
 
 def test_group_error_inside_a_drain_suppresses_subsequent_packed_updates() -> None:
@@ -200,8 +263,10 @@ def test_mixed_stream_round_trip_and_retirement() -> None:
     proc._pull_pipe = SimpleNamespace(get_async=AsyncMock(side_effect=[batch, None]))
     seen = []
 
-    def capture(inp, client_id):
+    def capture(inp: PostprocWorker.Input, client_id: int) -> None:
+        assert isinstance(inp.rsp, LlmResponse)
         result = inp.rsp.result
+        assert result is not None
         assert inp.streaming and result.cached_tokens == 37 and result.spec_dec_totals == (3, 8)
         seen.append((client_id, result._result[0], inp.sampling_params is not None))
 
@@ -223,45 +288,56 @@ def test_mixed_stream_round_trip_and_retirement() -> None:
     ]
 
 
-def test_shutdown_delivers_in_flight_batch_before_sentinel(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("stalled", [False, True])
+def test_shutdown_delivers_in_flight_batch_before_sentinel(
+    monkeypatch: pytest.MonkeyPatch, stalled: bool
+) -> None:
+    release_lane = Event()
     entered = Event()
     resumed = Event()
     events = []
     errors = Queue()
 
     class Engine:
-        def __init__(self):
+        def __init__(self) -> None:
             self._r0_io_gate = self
+            self.peer_response_packer = None
+            self.enable_attention_dp = True
+            self._response_channel = ResponseChannel()
+            self.wait_for_intake_window = Mock()
 
-        def wait_for_r0_io_window(self):
+        def wait_for_r0_io_window(self) -> None:
             entered.set()
             assert resumed.wait(5)
 
-        def resume(self, *, shutdown):
+        def resume(self, *, shutdown: bool) -> None:
             assert shutdown
             resumed.set()
 
     class Worker:
-        def __init__(self):
+        def __init__(self) -> None:
             self.engine = Engine()
+            self._streaming_clients = None
             self._await_response_helper = SimpleNamespace(io_gate=None)
             self.await_response_thread = ManagedThread(self.publish, errors)
 
-        def publish(self):
+        def publish(self) -> bool:
             self._await_response_helper.io_gate()
+            if stalled:
+                assert release_lane.wait(5)
             self.out.put("last batch")
             return False
 
-        def set_postproc_queues(self, queues):
+        def set_postproc_queues(self, queues: list[Any]) -> None:
             (self.out,) = queues
 
-        def block_subordinates(self):
+        def block_subordinates(self) -> None:
             pass
 
-        def __enter__(self):
+        def __enter__(self) -> "Worker":
             return self
 
-        def __exit__(self, *_):
+        def __exit__(self, *_: object) -> None:
             self.engine = None
 
     worker = Worker()
@@ -272,9 +348,12 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(monkeypatch: pytest.M
         queue=SimpleNamespace(transfer_thread_ownership=lambda: events.append("handoff")),
     )
 
-    def request_shutdown():
+    def request_shutdown() -> None:
         assert intake.authenticated_parse_gate == worker.engine.wait_for_r0_io_window
         assert intake.parse_gate is None
+        assert worker.engine._response_channel.ordered_postproc
+        assert worker.engine.peer_response_packer.func is pack_postproc_responses
+        assert worker._streaming_clients is not None
         worker.await_response_thread.start()
         assert entered.wait(5)
         return None
@@ -289,26 +368,35 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(monkeypatch: pytest.M
     monkeypatch.setattr(worker_module, "IpcQueue", lambda *args, **kwargs: intake)
     monkeypatch.setattr(worker_module, "FusedIpcQueue", lambda **kwargs: output)
     monkeypatch.setattr(worker_module, "ProcessPoolExecutor", Mock())
-    monkeypatch.setattr(worker_module, "_AWAIT_RESPONSE_STOP_TIMEOUT_S", 2)
+    monkeypatch.setattr(worker_module, "_AWAIT_RESPONSE_STOP_TIMEOUT_S", 0 if stalled else 2)
     args = TorchLlmArgs.model_construct(
-        executor_runtime_config=ExecutorRuntimeConfig(rank0_io_gate_ms=10)
+        enable_client_io_during_gpu_wait=True,
+        executor_runtime_config=ExecutorRuntimeConfig(rank0_io_gate_ms=10, packed_postproc=True),
     )
     queues = Mock(frontend_result_queue_addrs=None, resource_governor_queue_addr=None)
     try:
-        worker_module.worker_main(
-            worker_queues=queues,
-            log_level=worker_module.logger.level,
-            worker_cls=Mock(return_value=worker),
-            postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
-            llm_args=args,
-        )
+        with (
+            pytest.raises(
+                RuntimeError, match="shutdown sentinels for all postprocessing and result queues"
+            )
+            if stalled
+            else nullcontext()
+        ):
+            worker_module.worker_main(
+                worker_queues=queues,
+                log_level=worker_module.logger.level,
+                worker_cls=Mock(return_value=worker),
+                postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
+                llm_args=args,
+            )
     finally:
         resumed.set()
+        release_lane.set()
         if worker.await_response_thread.is_alive():
             worker.await_response_thread.stop()
             worker.await_response_thread.join(timeout=5)
     assert errors.empty()
-    assert events == ["last batch", "handoff", None]
+    assert events == (["last batch"] if stalled else ["last batch", "handoff", None])
     assert intake.authenticated_parse_gate is None and worker._await_response_helper.io_gate is None
     gc.collect()
     assert engine_ref() is None

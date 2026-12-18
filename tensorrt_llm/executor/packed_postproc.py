@@ -6,10 +6,10 @@ from __future__ import annotations
 
 import pickle  # nosec B403 - only trusted MPI peers and their postprocessing workers
 import struct
-from typing import TYPE_CHECKING, NamedTuple, Protocol
+from typing import NamedTuple, Protocol, cast
 
-if TYPE_CHECKING:
-    from .._torch.pyexecutor.llm_request import LlmResponse
+from .._torch.pyexecutor.llm_request import LlmResponse, LlmResult, PyResult
+from ..logger import logger
 
 _ID = struct.Struct("<Q")
 
@@ -17,9 +17,31 @@ _ID = struct.Struct("<Q")
 class StreamingClients(Protocol):
     """Streams with parameters on their postprocessing lane and no rank-zero transforms."""
 
-    def add(self, client: int) -> None: ...
-    def discard(self, client: int) -> None: ...
-    def accepts(self, metadata: bytes, lane: int, lanes: int) -> bool: ...
+    def add(self, client: int) -> None:
+        """Register ``client`` when its lane receives the initial parameters."""
+        ...
+
+    def discard(self, client: int) -> None:
+        """Remove ``client`` when the stream ends."""
+        ...
+
+    def accepts(self, metadata: bytes, lane: int, lanes: int) -> bool:
+        """Check that every ID in ``metadata`` is registered and maps to ``lane`` of ``lanes``."""
+        ...
+
+
+def is_wire_id(value: int | None) -> bool:
+    """Return whether ``value`` fits the unsigned 64-bit wire format."""
+    return value is not None and 0 <= value < 1 << 64
+
+
+def postproc_lane(client: int, lanes: int) -> int:
+    """Route ``client`` to one of ``lanes`` workers."""
+    return client % lanes
+
+
+def _pack_ids(values: list[int]) -> bytes:
+    return struct.pack(f"<{len(values)}Q", *values)
 
 
 class PythonStreamingClients:
@@ -38,7 +60,7 @@ class PythonStreamingClients:
         if not metadata or len(metadata) % _ID.size or not 0 <= lane < lanes:
             return False
         return all(
-            client % lanes == lane and client in self._clients
+            postproc_lane(client, lanes) == lane and client in self._clients
             for (client,) in _ID.iter_unpack(metadata)
         )
 
@@ -47,7 +69,10 @@ def streaming_clients() -> StreamingClients:
     """Load the CPU extension only for a worker that uses packed responses."""
     try:
         from .. import _postproc
-    except ImportError:
+    except ImportError as exc:
+        logger.warning_once(
+            f"Cannot load _postproc. Using the Python streaming scan: {exc}", key="postproc_import"
+        )
         return PythonStreamingClients()
     return _postproc.StreamingClients()
 
@@ -76,15 +101,11 @@ class PackedPostprocBucket(NamedTuple):
 
 
 def _can_pack(response: LlmResponse) -> bool:
-    from .._torch.pyexecutor.llm_request import LlmResponse, LlmResult, PyResult
-
     if (
-        type(response) is not LlmResponse
-        or response.has_error()
+        response.has_error()
         or response.ends_sequence_group
-        or not 0 <= response.request_id < 1 << 64
-        or response.client_id is None
-        or not 0 <= response.client_id < 1 << 64
+        or not is_wire_id(response.request_id)
+        or not is_wire_id(response.client_id)
     ):
         return False
     result = response.result
@@ -96,22 +117,9 @@ def _can_pack(response: LlmResponse) -> bool:
         or type(result._result) is not bytes
     ):
         return False
-    # Keep tensor ownership and exported handles visible to the normal cleanup path.
-    snapshot = result._py_result
     return (
-        type(snapshot) is PyResult
-        and snapshot._streaming
-        and snapshot._context_logits is None
-        and snapshot._generation_logits is None
-        and snapshot._log_probs is None
-        and snapshot.context_prompt_logprob_rows is None
-        and snapshot.context_prompt_last_logprobs is None
-        and snapshot._mm_embeddings is None
-        and snapshot._mrope_position_ids is None
-        and snapshot._mrope_position_deltas is None
-        and snapshot._additional_context_outputs is None
-        and snapshot._additional_generation_outputs is None
-        and snapshot._encoder_output is None
+        type(result._py_result) is PyResult
+        and result._py_result.can_pack_stream_update()
         and "generation_logits" not in vars(result)
     )
 
@@ -119,24 +127,38 @@ def _can_pack(response: LlmResponse) -> bool:
 def pack_postproc_responses(
     responses: list[tuple[int, LlmResponse]], *, lanes: int
 ) -> list[tuple[int, LlmResponse | PackedPostprocBucket]]:
-    """Pack runs of stream updates. An ordinary record is an ordering barrier."""
+    """Group updates by lane without reordering a client's responses.
+
+    Args:
+        responses: Request keys and responses in peer delivery order.
+        lanes: Number of IPC postprocessing workers.
+    """
     output: list[tuple[int, LlmResponse | PackedPostprocBucket]] = []
     buckets: dict[int, list[LlmResponse]] = {}
+    pending: set[int] = set()
 
-    def flush() -> None:
-        for lane, batch in buckets.items():
-            metadata = struct.pack(f"<{len(batch)}Q", *(r.client_id for r in batch))
-            request_ids = struct.pack(f"<{len(batch)}Q", *(r.request_id for r in batch))
-            delivery = PackedPostprocDelivery(pickle.dumps(batch, protocol=pickle.HIGHEST_PROTOCOL))
-            output.append((-1, PackedPostprocBucket(lane, metadata, delivery, request_ids)))
-        buckets.clear()
+    def flush(lane: int) -> None:
+        batch = buckets.pop(lane)
+        clients = [cast(int, r.client_id) for r in batch]
+        pending.difference_update(clients)
+        metadata = _pack_ids(clients)
+        request_ids = _pack_ids([r.request_id for r in batch])
+        delivery = PackedPostprocDelivery(pickle.dumps(batch, protocol=pickle.HIGHEST_PROTOCOL))
+        output.append((-1, PackedPostprocBucket(lane, metadata, delivery, request_ids)))
 
     for key, response in responses:
-        if _can_pack(response) and response.client_id is not None:
-            buckets.setdefault(response.client_id % lanes, []).append(response)
-        else:
-            if buckets:
-                flush()
-            output.append((key, response))
-    flush()
+        client = response.client_id if type(response) is LlmResponse else None
+        if client is not None and _can_pack(response):
+            buckets.setdefault(postproc_lane(client, lanes), []).append(response)
+            pending.add(client)
+            continue
+        if client is None or response.ends_sequence_group:
+            # A group error can close a parent key shared by multiple responses.
+            for lane in list(buckets):
+                flush(lane)
+        elif client in pending:
+            flush(postproc_lane(client, lanes))
+        output.append((key, response))
+    for lane in list(buckets):
+        flush(lane)
     return output

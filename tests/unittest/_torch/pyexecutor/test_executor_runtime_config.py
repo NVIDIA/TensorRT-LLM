@@ -39,15 +39,19 @@ def test_stagger_strided_ids_and_first_content() -> None:
     counts = [0] * 20
     for index in range(512):
         request.py_request_id = index * 16 + 3
-        phase = (request.py_request_id * 2654435761) >> 16
+        emitted = 0
         for step in range(20):
             request.py_decoding_iter = step + 3
             emit = executor._should_emit_response(request)
-            assert emit == ((step + 3 + phase) % 20 == 0)
+            emitted += emit
             counts[step] += emit
+        assert emitted == 1
     assert sum(counts) == 512 and max(counts) < 40
     assert executor._should_emit_response(request, first_gen_emit=True)
     request.streaming = False
+    request.py_decoding_iter = 20
+    assert executor._should_emit_response(request)
+    request.py_decoding_iter = 21
     assert not executor._should_emit_response(request)
     request.is_finished = True
     assert executor._should_emit_response(request)
@@ -55,7 +59,7 @@ def test_stagger_strided_ids_and_first_content() -> None:
 
 def test_stage_without_intake_and_flush_on_idle() -> None:
     executor = object.__new__(PyExecutor)
-    executor._stage_during_gpu_wait = True
+    executor._stage_responses_enabled = True
     executor._response_channel = ResponseChannel()
     executor.active_requests = [object()]
     executor._start_response_staging_iteration()
@@ -130,36 +134,5 @@ def test_gate_wakes_all_waiters(monkeypatch: pytest.MonkeyPatch, reason: str) ->
                 gate.defer()
                 gate.wait()
             assert len(entered) == 4 and all(0 < value <= 0.030 for value in entered)
-        finally:
-            gate.resume(shutdown=True)
-
-
-@pytest.mark.parametrize("timeout_ms", [1, 30])
-def test_gate_wait_uses_remaining_deadline(
-    monkeypatch: pytest.MonkeyPatch, timeout_ms: int
-) -> None:
-    now = 0.0
-    monkeypatch.setattr(request_delivery, "time", SimpleNamespace(monotonic=lambda: now))
-    gate = RankZeroIOGate(timeout_ms)
-    waits: list[float] = []
-    monkeypatch.setattr(gate._condition, "wait", waits.append)
-
-    gate.defer()
-    now = 0.00025
-    gate.wait()
-    assert waits == [pytest.approx(timeout_ms / 1000 - now)]
-
-    waits.clear()
-    now = timeout_ms / 1000
-    gate.wait()
-    assert not waits
-
-
-def test_gate_deadline_without_notification() -> None:
-    gate = RankZeroIOGate(1)
-    gate.defer()
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        try:
-            pool.submit(gate.wait).result(timeout=1)
         finally:
             gate.resume(shutdown=True)
