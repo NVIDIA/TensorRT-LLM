@@ -699,6 +699,14 @@ class RequestBroadcaster:
                         vote=idle_vote,
                         take=idle_take,
                     )
+                    # The count's fetch can take requests after the strip above; one that the
+                    # strip already replaced passes through.
+                    if (
+                        self._gen_skip_min_bytes is not None
+                        and self.dist.rank == 0
+                        and new_requests
+                    ):
+                        new_requests = strip_for_gen_skip(new_requests, self._gen_skip_min_bytes)
                 else:
                     request_count = self._broadcast_request_count(
                         request_count, prefer_cpu=prefer_cpu

@@ -377,6 +377,56 @@ def test_request_broadcaster_defers_fetch_and_preserves_payload_path() -> None:
     send.assert_called_once_with((0, True, 1))
 
 
+@pytest.mark.parametrize("path", ["deferred", "ready", "busy"])
+def test_requests_the_idle_fetch_takes_skip_prompt_ids_as_others_do(monkeypatch, path) -> None:
+    """With the prompt-ID skip's threshold (TLLM_DISAGG_GEN_SKIP_PROMPT_TOKENS), rank 0 swaps each
+    eligible generation request for a copy without its prompt IDs (strip_for_gen_skip) before the
+    broadcast. The idle path takes its requests inside the count, after that step: its deferred
+    fetch, its fetch of what is already queued ("ready"), or its take after a busy vote. Rank 0
+    strips them there, once, and both the payload and rank 0's own list hold the stripped copies;
+    the count is unchanged. Fail-before: they went out with their prompt IDs."""
+    from tensorrt_llm._torch.pyexecutor import request_utils
+
+    stripped = []
+
+    def strip(items, threshold):
+        stripped.append((list(items), threshold))
+        return [f"{item} without prompt IDs" for item in items]
+
+    monkeypatch.setattr(request_utils, "strip_for_gen_skip", strip)
+    broadcaster = RequestBroadcaster(
+        SimpleNamespace(rank=0, world_size=2, has_pp=False, supports_single_round_broadcast=False),
+        SimpleNamespace(pause=nullcontext),
+    )
+    # The executor's threshold, set here: the constructor's check of the prompt's pickled form
+    # needs the real bindings.
+    broadcaster._gen_skip_min_bytes = 4096
+    send = Mock()
+    broadcaster.idle_notification = IdleRequestNotification(send, Mock(), 10)
+    broadcaster._broadcast_request_count = Mock(side_effect=lambda count, **kwargs: count)
+    broadcaster._broadcast_requests = Mock()
+    paths = {
+        "deferred": {},
+        "ready": {"idle_ready": lambda: True},
+        "busy": {"idle_vote": lambda: False, "idle_take": lambda: ["request"]},
+    }
+
+    result = broadcaster.broadcast(
+        [], prefer_cpu=True, idle_fetch=lambda: ["request"], **paths[path]
+    )
+
+    assert result == ["request without prompt IDs"]
+    assert stripped == [(["request"], 4096)]
+    broadcaster._broadcast_requests.assert_called_once_with(["request without prompt IDs"])
+    counts = [call.args[0] for call in broadcaster._broadcast_request_count.call_args_list]
+    assert counts == {"deferred": [-1], "ready": [1], "busy": [-1, 1]}[path]
+    # Only the deferred fetch waited: its notice carries the count.
+    if path == "deferred":
+        send.assert_called_once_with((0, True, 1))
+    else:
+        send.assert_not_called()
+
+
 @pytest.mark.parametrize("case", ["no_notification", "gpu_probe", "known_nonempty"])
 def test_a_deferred_fetch_is_refused_off_the_idle_notification_path(case) -> None:
     """Only the idle notification's count runs a deferred fetch: without a notification, with the
