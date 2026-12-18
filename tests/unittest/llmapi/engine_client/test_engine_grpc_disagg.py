@@ -232,6 +232,7 @@ class _MockDisaggState:
     kv_pull_batches: list[pb.stats_pb2.KvEventBatch] = dataclasses.field(default_factory=list)
     kv_pull_block_gate: threading.Event | None = None
     kv_pull_entered: threading.Event | None = None
+    kv_pull_abort_code: grpc.StatusCode | None = None
     kv_push_streams: list[list[pb.stats_pb2.KvEventBatch | Exception]] = dataclasses.field(
         default_factory=list
     )
@@ -391,7 +392,7 @@ class _MockDisaggEngine:
             async def GetKvEvents(
                 self, request: pb.control_pb2.GetKvEventsRequest, context: _ServicerCtx
             ) -> ProtoMessage:
-                del request, context
+                del request
                 st.kv_pull_count += 1
                 batch = (
                     st.kv_pull_batches.pop(0) if st.kv_pull_batches else pb.stats_pb2.KvEventBatch()
@@ -402,6 +403,10 @@ class _MockDisaggEngine:
                         st.kv_pull_entered.set()
                     while not gate.is_set() and not stop_evt.is_set():
                         await asyncio.sleep(0.01)
+                abort_code = st.kv_pull_abort_code
+                if abort_code is not None:
+                    st.kv_pull_abort_code = None
+                    await context.abort(abort_code, "simulated GetKvEvents failure")
                 return batch
 
             async def SubscribeKvEvents(
@@ -1676,6 +1681,70 @@ def test_c4_transceiver_state_and_c5_kv_events_push_pull_recovery() -> None:
         shut_gate.set()
         t_get.join(timeout=5.0)
         assert getter_out == [[]]
+
+        # Pull-mode loss recovery: session disconnect mid-pull and DEADLINE_EXCEEDED RPC failure
+        # both queue an all_cleared marker so KvCacheAwareServerState clears evicted blocks.
+        loss_state = _MockDisaggState(
+            caps=_make_caps(
+                phases=(_C.PHASE_CONTEXT_ONLY,),
+                instance_id="ctx-pull-loss",
+                kv_events_mode=_CAP.KV_EVENTS_MODE_PULL,
+            ),
+            kv_pull_batches=[
+                pb.stats_pb2.KvEventBatch(events=[_make_kv_stored_event(1, 6001)]),
+                pb.stats_pb2.KvEventBatch(events=[_make_kv_removed_event(2, 6001)]),
+                pb.stats_pb2.KvEventBatch(events=[_make_kv_stored_event(3, 6002)]),
+                pb.stats_pb2.KvEventBatch(events=[_make_kv_removed_event(4, 6002)]),
+            ],
+        )
+        loss_eng = stack.enter_context(_run_mock_engine(loss_state))
+        loss_proxy = _make_proxy(
+            loss_eng.endpoint,
+            server_role="context",
+            frontend_id=0,
+            start_health_watcher=True,
+            health_poll_interval=0.05,
+        )
+        stack.callback(loss_proxy.shutdown)
+
+        pull_router = KvCacheAwareServerState(
+            "http://ctx-pull:8000", use_tokens=False, tokens_per_block=16
+        )
+        pull_router.update_with_events(loss_proxy.get_kv_events(timeout=0.5))
+        assert 6001 in pull_router._block_table("sha256")
+
+        # 1) Same-engine disconnect cancels an in-flight pull after the host popped removed(6001).
+        disc_gate = threading.Event()
+        disc_entered = threading.Event()
+        loss_state.kv_pull_block_gate = disc_gate
+        loss_state.kv_pull_entered = disc_entered
+        gen_before = loss_proxy._session_gen
+        assert loss_proxy.get_kv_events(timeout=0.05) == []
+        assert disc_entered.wait(timeout=2.0)
+        loss_eng.drop_active_session()
+        deadline = time.monotonic() + 5.0
+        while loss_proxy._session_gen == gen_before and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert loss_proxy._session_gen > gen_before
+        loss_state.kv_pull_block_gate = None
+        disc_gate.set()
+        deadline = time.monotonic() + 5.0
+        while not loss_proxy.check_health() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert loss_proxy.check_health() is True
+        disc_ev = loss_proxy.get_kv_events(timeout=0.5)
+        assert any(cast("dict[str, object]", ev["data"])["type"] == "all_cleared" for ev in disc_ev)
+        pull_router.update_with_events(disc_ev)
+        assert 6001 not in pull_router._block_table("sha256")
+
+        # 2) Failed GetKvEvents (DEADLINE_EXCEEDED) after host popped removed(6002) emits all_cleared.
+        pull_router.update_with_events(loss_proxy.get_kv_events(timeout=0.5))
+        assert 6002 in pull_router._block_table("sha256")
+        loss_state.kv_pull_abort_code = grpc.StatusCode.DEADLINE_EXCEEDED
+        err_ev = loss_proxy.get_kv_events(timeout=0.5)
+        assert any(cast("dict[str, object]", ev["data"])["type"] == "all_cleared" for ev in err_ev)
+        pull_router.update_with_events(err_ev)
+        assert 6002 not in pull_router._block_table("sha256")
 
 
 async def _drain_async(aiter: object) -> list[dict[str, object]]:

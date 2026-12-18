@@ -492,6 +492,14 @@ class _KvEventBuffer:
         self._resubscribe_from_zero = resubscribe_from_zero
         self._wake.set()
 
+    def mark_pull_lost(self) -> None:
+        """Queue an all_cleared marker after a pull whose reply was not ingested."""
+        with self._lock:
+            self._buf.clear()
+            self._buf_overflowed = False
+            self._buf.append(_KvResetEntry(self._last_id))
+            self._wake.set()
+
     def reconcile_reconnect(
         self,
         new_started_at_unix_ms: int,
@@ -3613,6 +3621,7 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
         ):
             return
         pull_session_gen = self._session_gen
+        ingested = False
         try:
             batch = await control.get_kv_events(
                 max_count=self._kv_events_obj().max_buffered,
@@ -3621,12 +3630,16 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if self._session_gen != pull_session_gen or self._closing or self._engine_is_lost():
                 return
             self._ingest_kv_event_batch(batch, apply_cursor_dedup=False)
+            ingested = True
         except asyncio.CancelledError:
             raise
         except grpc.aio.AioRpcError as exc:
             logger.debug(f"GetKvEvents RPC failed ({exc.code().name}): {exc.details()}")
         except Exception as exc:
             logger.debug(f"GetKvEvents pull task failed (ignored): {exc!r}")
+        finally:
+            if not ingested and not self._closing and not self._engine_is_lost():
+                self._kv_events_obj().mark_pull_lost()
 
     def _submit_kv_pull(
         self, loop: asyncio.AbstractEventLoop
@@ -3755,13 +3768,13 @@ class GenerationExecutorGrpcProxy(GenerationExecutor):
             if require_mac
             else None
         )
-        max_ho = self._capabilities.disagg_max_handoff_bytes or None
+        max_ho = int(disagg.max_handoff_bytes) or None
         return build_generation_first_server_info_params(
-            self._capabilities.disagg_rendezvous_tickets,
+            tuple(disagg.rendezvous),
             attention_dp_size=self._capabilities.parallelism.attention_dp_size,
             max_handoff_bytes=max_ho,
-            expected_instance_id=self._capabilities.disagg_instance_id,
-            expected_transfer_backend=self._capabilities.disagg_transfer_backend,
+            expected_instance_id=disagg.instance_id.strip() or None,
+            expected_transfer_backend=disagg.transfer_backend.strip() or None,
             require_mac=require_mac,
             valid_key_ids=valid_key_ids,
         )
