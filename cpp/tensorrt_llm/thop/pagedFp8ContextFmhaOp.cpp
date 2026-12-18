@@ -224,7 +224,7 @@ void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages
         p.mKernelType = tk::FmhaKernelType::Generation;
         p.mMaskType = tk::TrtllmGenAttentionMaskType::Dense;
         // The autotuner can select a global-memory reduction even for single-token decode.
-        // Borrow the backend's graph-stable workspace, which other kernels may have dirtied.
+        // Borrow the backend's graph-stable workspace. The runner clears counters only when used.
         using Workspace = tensorrt_llm::common::op::AttentionWorkspaceManager;
         auto const scratch = Workspace::multiCtasKvScratchBytes(d, p.mMultiProcessorCount);
         auto const counters = Workspace::multiCtasKvCounterBytes(p.mNumHeadsQ, p.mBatchSize, p.mMultiProcessorCount);
@@ -235,7 +235,6 @@ void fmha_paged_fp8_k_nvfp4_v(torch::Tensor const& q, torch::Tensor const& pages
             " bytes on the query device");
         p.multiCtasKvScratchPtr = workspace.data_ptr();
         p.multiCtasKvCounterPtr = reinterpret_cast<int32_t*>(workspace.data_ptr<uint8_t>() + scratch);
-        TLLM_CUDA_CHECK(cudaMemsetAsync(p.multiCtasKvCounterPtr, 0, counters, p.stream));
     }
     auto& runner = runnerFor<true>(q.get_device());
     TORCH_CHECK(!runner.usesNvrtc(p), "No precompiled TRTLLM-Gen FP8-K/NVFP4-V P32 kernel for this shape");
