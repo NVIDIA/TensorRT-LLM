@@ -1120,6 +1120,89 @@ def test_embedding_bias_rejection_is_per_request(bad_id: int) -> None:
     )
 
 
+def test_batched_logits_flag_under_speculative_decoding_fails_only_its_request() -> None:
+    # A request submitted to the executor directly skips LLM's check. Admitted,
+    # its processor would edit the draft rows of the request scheduled before it.
+    requests = [_make_admission_request(i) for i in range(3)]
+    requests[1].py_apply_batched_logits_processor = True
+    executor = _make_admission_executor(None, requests)
+    executor.llm_args = types.SimpleNamespace(
+        batched_logits_processor=Mock(), speculative_config=object()
+    )
+
+    assert PyExecutor._fetch_and_activate_new_requests(executor) == [requests[0], requests[2]]
+    assert executor.active_requests == [requests[0], requests[2]]
+    executor._handle_errors.assert_called_once()
+    assert executor._handle_errors.call_args.kwargs["requests"] == [requests[1]]
+    assert "speculative decoding" in executor._handle_errors.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    "end_id,stop_words",
+    [(2, None), (1, [[2]]), (1, [[7], [2]])],
+    ids=["end_id", "stop_token", "second_stop_token"],
+)
+def test_disagg_beam_import_latches_beams_handed_off_on_any_eos(end_id, stop_words) -> None:
+    # The context server hands off [2, 3]: beam 0 ended on 2, as the end id or
+    # as an extra EOS (a one-token stop word). Both must reach the harvest
+    # latch, which keeps the beam out of the logits processors and lets the
+    # first search step pool its path.
+    store = types.SimpleNamespace(
+        original_tokens=torch.zeros(3, 2, 8, dtype=torch.int32),
+        cache_indirection=torch.zeros(3, 2, 8, dtype=torch.int32),
+        cum_log_probs=torch.zeros(3, 2),
+        pending_harvest=torch.zeros(3, 2, dtype=torch.bool),
+    )
+    executor = object.__new__(PyExecutor)
+    executor.sampler = types.SimpleNamespace(store=types.SimpleNamespace(beam_search_store=store))
+    request = types.SimpleNamespace(
+        py_request_id=7,
+        py_seq_slot=1,
+        prompt_len=2,
+        py_end_id=end_id,
+        py_stop_words_list=stop_words,
+        py_disaggregated_params=types.SimpleNamespace(
+            first_gen_log_probs=[
+                {2: types.SimpleNamespace(logprob=-0.6)},
+                {3: types.SimpleNamespace(logprob=-1.0)},
+            ]
+        ),
+    )
+
+    assert executor._update_sampler_state_for_disagg_gen_request(request, 2, [2, 3])
+
+    assert store.pending_harvest.tolist() == [[False, False], [True, False], [False, False]]
+
+
+def test_disagg_beam_import_leaves_beams_on_other_tokens_live() -> None:
+    # A two-token stop word cannot end within the one handed-off token.
+    store = types.SimpleNamespace(
+        original_tokens=torch.zeros(1, 2, 8, dtype=torch.int32),
+        cache_indirection=torch.zeros(1, 2, 8, dtype=torch.int32),
+        cum_log_probs=torch.zeros(1, 2),
+        pending_harvest=torch.zeros(1, 2, dtype=torch.bool),
+    )
+    executor = object.__new__(PyExecutor)
+    executor.sampler = types.SimpleNamespace(store=types.SimpleNamespace(beam_search_store=store))
+    request = types.SimpleNamespace(
+        py_request_id=7,
+        py_seq_slot=0,
+        prompt_len=2,
+        py_end_id=1,
+        py_stop_words_list=[[5, 2]],
+        py_disaggregated_params=types.SimpleNamespace(
+            first_gen_log_probs=[
+                {2: types.SimpleNamespace(logprob=-0.6)},
+                {3: types.SimpleNamespace(logprob=-1.0)},
+            ]
+        ),
+    )
+
+    assert executor._update_sampler_state_for_disagg_gen_request(request, 2, [2, 3])
+
+    assert not store.pending_harvest.any()
+
+
 def test_model_validation_fails_only_the_request_it_rejects() -> None:
     requests = [_make_admission_request(i) for i in range(3)]
 

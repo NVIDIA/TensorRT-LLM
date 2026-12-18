@@ -2037,6 +2037,9 @@ def test_beam_histories_follow_beam_reordering() -> None:
     assert max_beam_width > 2
     store.cache_indirection[[4, 1, 2], 2:, :] = 10**6
     store.original_tokens[[4, 1, 2], 2:, :] = -1
+    # Slot 1's second beam finished and waits for its harvest.
+    store.pending_harvest[[4, 1, 2]] = False
+    store.pending_harvest[1, 1] = True
 
     pending = sampler.start_beam_histories([
         stub_request(4, 5, 7),
@@ -2048,6 +2051,8 @@ def test_beam_histories_follow_beam_reordering() -> None:
     histories = pending.wait()
 
     assert histories == [[[B, C], [B, D]], [[F, G, K], [F, G, L]], [[M], [N]]]
+    assert pending.finished_beams() == [[False, False], [False, True],
+                                        [False, False]]
 
 
 ###########################################################################
