@@ -40,6 +40,11 @@ class DepLamportAllgather(OpWrapper):
         ids_list: Sequence[torch.Tensor],
         weights_list: Sequence[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Concatenate every rank's inputs in ascending rank order.
+
+        Documented collective exception to mirroring `__call__`: this op's output depends on all
+        ranks' tensors, so the reference takes per-rank sequences instead of one local shard.
+        """
         return (
             torch.cat(list(latents), 0),
             torch.cat(list(ids_list), 0),

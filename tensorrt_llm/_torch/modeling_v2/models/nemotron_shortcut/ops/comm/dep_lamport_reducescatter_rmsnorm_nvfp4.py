@@ -38,6 +38,11 @@ class DepLamportReducescatterRmsnormNvfp4(OpWrapper):
         nvfp4_inv_scale: torch.Tensor,
         rank: int,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Sum partials for `rank`, apply RMSNorm, and quantize to swizzled NVFP4.
+
+        Documented collective exception to mirroring `__call__`: this op's output depends on all
+        ranks' tensors, so the reference takes per-rank partials and the target rank index.
+        """
         out_bf16 = dep_lamport_reducescatter_rmsnorm.reference(
             rank_partials, norm_weight, eps, rank
         )

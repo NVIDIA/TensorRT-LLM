@@ -11,7 +11,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.catalog.quantization.fp4_quantize import fp4_quantize
 
-from ...kernels.comm.dep_lamport import DepLamportRagged
+from ...kernels.comm.dep_lamport import _FALLBACK_FP4_C, SENTINEL, DepLamportRagged
 from ...kernels.comm.dep_lamport import dep_lamport_allgather_ragged_nvfp4 as _launch
 
 
@@ -23,7 +23,8 @@ class DepLamportAllgatherRaggedNvfp4(OpWrapper):
     )
     note = (
         "In-band sentinel 0x7FC17FC1 in packed E2M1x8 is sanitized identically on local and peer "
-        "stores to 0x7FC07FC0 (two +0.5 nibbles shifted to +0.0 at 2^-32 collision probability)."
+        "stores to 0x7FC07FC0, shifting two +0.5 nibbles to +0.0 (~5.7% relative L2 error on the "
+        "colliding word; the 2^-32 rate assumes a uniform packed-word distribution)."
     )
 
     def __call__(
@@ -44,9 +45,21 @@ class DepLamportAllgatherRaggedNvfp4(OpWrapper):
         ids_list: Sequence[torch.Tensor],
         weights_list: Sequence[torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Quantize and concatenate every rank's ragged inputs in ascending rank order.
+
+        Documented collective exception to mirroring `__call__`: this op's output depends on all
+        ranks' tensors, so the reference takes per-rank sequences instead of one local shard.
+        """
         cat_lat = torch.cat(list(latents), 0).contiguous()
         q, sf = fp4_quantize.reference(cat_lat, inv_scale_1, 16, False, False)
-        return q, sf.view(-1), torch.cat(list(ids_list), 0), torch.cat(list(weights_list), 0)
+        q_i32 = q.contiguous().view(torch.int32)
+        q_san = torch.where(q_i32 == SENTINEL, int(_FALLBACK_FP4_C.value), q_i32).view(torch.uint8)
+        return (
+            q_san.view_as(q),
+            sf.view(-1),
+            torch.cat(list(ids_list), 0),
+            torch.cat(list(weights_list), 0),
+        )
 
     def is_valid(
         self,
@@ -66,7 +79,8 @@ class DepLamportAllgatherRaggedNvfp4(OpWrapper):
             ids.dtype == torch.int32
             and ids.ndim == 2
             and ids.shape[0] == rows
-            and ids.shape[1] <= min(lam.topk, 32)
+            and ids.shape[1] == lam.topk
+            and lam.topk <= 32
         )
         assert weights.dtype == torch.float32 and weights.shape == ids.shape
 

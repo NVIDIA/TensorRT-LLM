@@ -37,10 +37,18 @@ class DepLamportReducescatterRmsnormFp8(OpWrapper):
         fp8_scale: torch.Tensor,
         rank: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sum partials for `rank`, apply RMSNorm, and quantize to FP8 E4M3.
+
+        Documented collective exception to mirroring `__call__`: this op's output depends on all
+        ranks' tensors, so the reference takes per-rank partials and the target rank index.
+        """
         out_bf16 = dep_lamport_reducescatter_rmsnorm.reference(
             rank_partials, norm_weight, eps, rank
         )
-        q = (out_bf16.float() / fp8_scale.float()).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
+        scaled = out_bf16.float() / fp8_scale.float()
+        q = torch.where(scaled == scaled, scaled.clamp(-448.0, 448.0), scaled).to(
+            torch.float8_e4m3fn
+        )
         return out_bf16, q
 
     def is_valid(

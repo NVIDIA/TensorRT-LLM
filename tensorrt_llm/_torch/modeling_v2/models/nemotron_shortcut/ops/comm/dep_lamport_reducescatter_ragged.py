@@ -29,6 +29,11 @@ class DepLamportReducescatterRagged(OpWrapper):
     def reference(
         self, rank_partials: Sequence[torch.Tensor], sizes: Sequence[int], rank: int
     ) -> torch.Tensor:
+        """Sum every rank's ragged slice for `rank` in ascending rank order.
+
+        Documented collective exception to mirroring `__call__`: this op's output depends on all
+        ranks' tensors, so the reference takes per-rank partials, `sizes`, and the target rank.
+        """
         s0 = sum(sizes[:rank])
         s1 = s0 + sizes[rank]
         acc = torch.zeros_like(rank_partials[0][s0:s1])

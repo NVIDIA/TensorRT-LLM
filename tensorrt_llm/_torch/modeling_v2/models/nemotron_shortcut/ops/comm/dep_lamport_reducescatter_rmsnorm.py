@@ -37,6 +37,11 @@ class DepLamportReducescatterRmsnorm(OpWrapper):
         eps: float,
         rank: int,
     ) -> torch.Tensor:
+        """Sum every rank's slice for `rank` in ascending rank order and apply RMSNorm.
+
+        Documented collective exception to mirroring `__call__`: this op's output depends on all
+        ranks' tensors, so the reference takes per-rank partials and the target rank index.
+        """
         world = len(rank_partials)
         rows = rank_partials[0].shape[0] // world
         s0, s1 = rank * rows, (rank + 1) * rows

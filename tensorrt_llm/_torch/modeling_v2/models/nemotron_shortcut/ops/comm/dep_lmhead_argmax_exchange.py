@@ -30,6 +30,13 @@ class DepLmHeadArgmaxExchange(OpWrapper):
         return _launch(shard_out, lam, out=out)
 
     def reference(self, rank_shards: Sequence[torch.Tensor], rank: int) -> torch.Tensor:
+        """Compute global greedy argmax over all ranks' vocabulary shards for `rank`'s rows.
+
+        Documented collective exception to mirroring `__call__`: this op's output depends on all
+        ranks' shards, so the reference takes per-rank shards and the target rank index.
+        Matches `torch.argmax` semantics: any NaN wins over finite values, and ties pick the
+        smallest global vocabulary index.
+        """
         world = len(rank_shards)
         m = rank_shards[0].shape[0] // world
         s0, s1 = rank * m, (rank + 1) * m
@@ -43,6 +50,7 @@ class DepLmHeadArgmaxExchange(OpWrapper):
         out: torch.Tensor | None = None,
     ) -> None:
         assert shard_out.is_cuda and shard_out.ndim == 2
+        assert shard_out.dtype in (torch.bfloat16, torch.float16, torch.float32)
         assert shard_out.shape[0] % lam.world == 0
         rows = shard_out.shape[0] // lam.world
         assert shard_out.shape[1] == lam.vocab_shard and 0 < rows <= lam.max_rows

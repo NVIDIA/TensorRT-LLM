@@ -13,27 +13,49 @@ step), each MoE layer exchanges:
      and sums all ranks' contributions in deterministic rank order `0 .. world - 1` into `out`,
      replacing NCCL ReduceScatter.
 
-Sentinel: `0x7FC17FC1` (quiet non-canonical NaN in FP32 and in both BF16 halves, > 2.14e9 as
+Collective contract:
+  - Every rank in the TP group must join every call, including zero-row ranks in ragged ops.
+  - All ranks must issue calls on each ring in identical order with matching `sizes` and
+    `wire_bf16` values.
+  - All ranks must build and warm up each handle collectively before CUDA graph capture.
+  - Calls sharing one ring must execute sequentially on one CUDA stream (or via explicit stream
+    events) on every rank.
+  - If ragged ReduceScatter ring setup fails, `build_dep_lamport_ragged` returns an AG-only
+    handle (`rs=None`, `max_rs_rank_rows=0`), and callers fall back to NCCL for ReduceScatter.
+
+Sentinel: `0x7FC17FC1` (quiet non-canonical NaN in FP32 and both BF16 halves, > 2.14e9 as
 int32, impossible in finite FP8 E4M3 because `0x7F` is NaN). Before storing to both local output
-and peer slots, matching words are sanitized to `0x7FC00000` (canonical FP32 quiet NaN) for FP32
-streams and `0x7FC07FC0` (canonical BF16x2 quiet NaN; for packed NVFP4 E2M1x8, shifts only two
-`+0.5` nibbles to `+0.0` at 2^-32 probability while keeping all ranks bitwise identical).
+and peer slots, matching words are sanitized identically across ranks:
+  - FP32 streams map `0x7FC17FC1` to `0x7FC00000` (canonical FP32 quiet NaN).
+  - BF16x2 streams map `0x7FC17FC1` to `0x7FC07FC0` (canonical BF16x2 quiet NaN).
+  - Packed NVFP4 E2M1x8 maps `0x7FC17FC1` to `0x7FC07FC0`, shifting two `+0.5` nibbles to `+0.0`.
+    That rewrite causes ~5.7% relative L2 error on the colliding word (`sqrt(1/305)`); the
+    `2^-32` rate applies only under a uniform distribution over packed 32-bit words.
+  - Packed FP8 E4M3x4 maps `0x7FC17FC1` to `0xFFC17FC1`, flipping only the sign of one NaN byte
+    while preserving both finite bytes and both NaN positions.
+  - LM-head argmax uses out-of-domain sentinel `0xFFFFFFFE`, which never collides with any
+    order-preserving float32 key or non-negative vocabulary ID.
 """
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 import triton
 import triton.language as tl
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.kernels.nvfp4_quant import _e2m1x2
+from tensorrt_llm._torch.kernels.nvfp4_quant import _rcp_approx_ftz as _rcp_approx
 from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 from tensorrt_llm.logger import logger
 
-from ...ops.attention.qsa_paged_kv_store_nvfp4 import _e2m1x2, _rcp_approx
+if TYPE_CHECKING:
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers
+    from tensorrt_llm.mapping import Mapping
 
 
 def _aq_padded_rows(rows: int) -> int:
@@ -45,22 +67,73 @@ def _aq_padded_scale_cols(k: int) -> int:
 
 
 SLOTS = 3
+_SLOTS_C = tl.constexpr(SLOTS)
+_PREV_SLOT_DELTA_C = tl.constexpr(SLOTS - 1)
+
+# Per-ring int32 metadata layout shared by host allocation and device kernels:
+#   [0]                          current slot index in [0, SLOTS)
+#   [1]                          previous share word count (uniform and LM-head rings)
+#   [2]                          CTA completion ticket counter
+#   [3 .. 3 + SLOTS)             per-slot word count (ragged rings)
+#   [3 + SLOTS .. 3 + 2 * SLOTS) per-slot own start word offset (ragged AG)
+#   [3 + 2*S .. 3 + 3 * SLOTS)   per-slot own end word offset (ragged AG)
+_STATE_SLOT = 0
+_STATE_PREV_SHARE = 1
+_STATE_TICKET = 2
+_STATE_SLOT_WORDS_BASE = 3
+_STATE_OWN_START_BASE = _STATE_SLOT_WORDS_BASE + SLOTS
+_STATE_OWN_END_BASE = _STATE_OWN_START_BASE + SLOTS
+_RING_STATE_WORDS = _STATE_OWN_END_BASE + SLOTS
+
+_STATE_SLOT_C = tl.constexpr(_STATE_SLOT)
+_STATE_PREV_SHARE_C = tl.constexpr(_STATE_PREV_SHARE)
+_STATE_TICKET_C = tl.constexpr(_STATE_TICKET)
+_STATE_SLOT_WORDS_BASE_C = tl.constexpr(_STATE_SLOT_WORDS_BASE)
+_STATE_OWN_START_BASE_C = tl.constexpr(_STATE_OWN_START_BASE)
+_STATE_OWN_END_BASE_C = tl.constexpr(_STATE_OWN_END_BASE)
+
 # Quiet non-canonical NaN in FP32 and both BF16 halves; impossible as an expert ID or finite E4M3.
 SENTINEL = 0x7FC17FC1
 _SENTINEL_C = tl.constexpr(0x7FC17FC1)
 _FALLBACK_C = tl.constexpr(0x7FC00000)
 _FALLBACK_FP4_C = tl.constexpr(0x7FC07FC0)
+# Signed int32 representation of 0xFFC17FC1: keeps finite bytes 0xC1 and flips only byte 3 NaN sign.
+_FALLBACK_FP8_C = tl.constexpr(-0x3E803F)
+# Out-of-domain argmax sentinel 0xFFFFFFFE (signed int32: -2), unused by keys and non-negative IDs.
+_ARGMAX_SENTINEL = 0xFFFFFFFE
+_ARGMAX_SENTINEL_I32_C = tl.constexpr(-2)
+# Non-sentinel 1-word ACK payload written when a ragged direction has zero data rows.
+_ACK_VAL_C = tl.constexpr(1)
 _E4M3_MAX_C = tl.constexpr(448.0)
 _ENABLE_PDL = bool(get_env_enable_pdl())
 
 _BLOCK = 256
 _PROGRAMS = 128
-# Adaptive SM budgets for ragged decode, medium, and large prefill batches.
+# Adaptive SM budgets for ragged decode, medium, and large prefill batches (CTA count only).
 _RAGGED_SMALL_CTAS = 32
 _RAGGED_LARGE_CTAS = 96
 _RAGGED_SYNC_CTAS = 148
 _RAGGED_LARGE_THRESH = 1024
 _RAGGED_SYNC_THRESH = 4096
+
+_LMHEAD_LOGIT_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+
+_RING_INIT_ERRORS: tuple[type[BaseException], ...] = (RuntimeError, OSError, ImportError)
+_TRITON_RUNTIME_ERRORS = getattr(getattr(triton, "runtime", None), "errors", None)
+_WARMUP_PREP_ERRORS: tuple[type[BaseException], ...] = tuple(
+    exc
+    for exc in (
+        RuntimeError,
+        OSError,
+        ImportError,
+        getattr(triton, "CompilationError", None),
+        getattr(triton, "OutOfResources", None),
+        getattr(_TRITON_RUNTIME_ERRORS, "OutOfResources", None),
+    )
+    if isinstance(exc, type) and issubclass(exc, BaseException)
+)
+
+_WarmupSpec = tuple[Any, tuple[int, ...], tuple[Any, ...], dict[str, Any]]
 
 
 def _ragged_grid(total_rows: int) -> int:
@@ -69,8 +142,112 @@ def _ragged_grid(total_rows: int) -> int:
     return _RAGGED_LARGE_CTAS if total_rows > _RAGGED_LARGE_THRESH else _RAGGED_SMALL_CTAS
 
 
-if TYPE_CHECKING:
-    from tensorrt_llm._ipc_utils import IpcMemory
+def _as_i32_view(t: torch.Tensor) -> torch.Tensor:
+    """Return a contiguous 4-byte-aligned int32 view, cloning only when alignment fails."""
+    t = t.contiguous()
+    if (t.storage_offset() * t.element_size()) % 4 != 0 or t.data_ptr() % 4 != 0:
+        t = t.clone()
+    return t.view(torch.int32)
+
+
+def _select_ragged_warm_sizes(world: int, max_rank_rows: int, max_total_rows: int) -> list[int]:
+    """Choose the richest valid ragged warmup split that fits `(max_rank_rows, max_total_rows)`."""
+    if max_rank_rows >= 2 and max_total_rows >= world + 1:
+        return [2 if r == 0 else 1 for r in range(world)]
+    if max_total_rows >= world:
+        return [1] * world
+    return [1 if r < max_total_rows else 0 for r in range(world)]
+
+
+def _dispatch_or_record(
+    kernel: Any,
+    grid: tuple[int, ...],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    warmup_specs: list[_WarmupSpec] | None,
+) -> None:
+    if warmup_specs is not None:
+        warmup_specs.append((kernel, grid, args, kwargs))
+    else:
+        kernel[grid](*args, **kwargs)
+
+
+def _run_warmup_specs(
+    dist: Any,
+    rank: int,
+    label: str,
+    prepare: Callable[[list[_WarmupSpec]], None],
+) -> bool:
+    """Preallocate warmup tensors, precompile kernels, reach consensus, then launch."""
+    specs: list[_WarmupSpec] = []
+    prep_ok = False
+    try:
+        prepare(specs)
+        for kernel, grid, args, kwargs in specs:
+            kernel.warmup(*args, grid=grid, **kwargs)
+        prep_ok = True
+    except _WARMUP_PREP_ERRORS as error:
+        logger.warning(f"{label} warmup disabled on rank {rank} ({type(error).__name__}: {error})")
+    if not all(dist.tp_allgather(prep_ok)):
+        return False
+    dist.tp_barrier()
+    for kernel, grid, args, kwargs in specs:
+        kernel[grid](*args, **kwargs)
+    torch.cuda.synchronize()
+    dist.tp_barrier()
+    return True
+
+
+@triton.jit
+def _f32_to_e4m3_preserve_nan(x):
+    """Clamp finite and infinite FP32 values to E4M3 range while preserving NaNs."""
+    clamped = tl.clamp(x, -_E4M3_MAX_C, _E4M3_MAX_C)
+    return tl.where(x == x, clamped, x).to(tl.float8e4nv)
+
+
+@triton.jit
+def _nvfp4_quant_row(
+    x_f,
+    gs,
+    inv_gs,
+    rcp_6,
+    N_BLK_PAD: tl.constexpr,
+    HALF_L_PAD: tl.constexpr,
+):
+    """Quantize one padded FP32 row to E2M1x2 bytes (in int32) and E4M3 block scale bytes."""
+    v_blk = tl.reshape(x_f, [N_BLK_PAD, 16])
+    block_max = tl.max(tl.abs(v_blk), axis=1)
+    sf_val = tl.minimum(gs * (block_max * rcp_6), _E4M3_MAX_C)
+    sf_code = sf_val.to(tl.float8e4nv)
+    sf_rnd = sf_code.to(tl.float32)
+    out_sc = tl.where((block_max != 0.0) & (sf_rnd > 0.0), _rcp_approx(sf_rnd * inv_gs), 0.0)
+    v_sc = v_blk * out_sc[:, None]
+    v_even, v_odd = tl.split(tl.reshape(v_sc, [HALF_L_PAD, 2]))
+    codes = _e2m1x2(v_even, v_odd) & 0xFF
+    sf_u8 = sf_code.to(tl.uint8, bitcast=True)
+    return codes, sf_u8
+
+
+@triton.jit
+def _pack_u8_to_i32(vals_i32, N_WORDS: tl.constexpr):
+    """Pack groups of four int32 values carrying byte payloads into little-endian int32 words."""
+    v4 = tl.reshape(vals_i32, [N_WORDS, 4])
+    v_even, v_odd = tl.split(tl.reshape(v4, [N_WORDS, 2, 2]))
+    b0, b2 = tl.split(v_even)
+    b1, b3 = tl.split(v_odd)
+    return (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to(tl.int32)
+
+
+@triton.jit
+def _sf_swizzle_offset(row64, blk, N_BLK: tl.constexpr):
+    """Return the 128x4 swizzled scale-factor byte offset for `(row64, blk)`."""
+    return (
+        (blk % 4)
+        + (blk // 4) * 512
+        + (row64 % 32) * 16
+        + ((row64 % 128) // 32) * 4
+        + (row64 // 128) * (128 * N_BLK)
+    )
 
 
 @dataclass(frozen=True)
@@ -78,7 +255,7 @@ class _Ring:
     rank: int
     world: int
     max_words: int
-    buffers: IpcMemory
+    buffers: PeerBuffers | None
     state: torch.Tensor
     args: torch.Tensor
 
@@ -99,24 +276,53 @@ class DepLamport:
         return 0 < rows <= self.max_rows
 
 
-def _build_ring(mapping, max_words: int, device: torch.device) -> _Ring | None:
-    from tensorrt_llm._ipc_utils import IpcMemory, cuda
+def _build_ring(
+    mapping: Mapping,
+    max_words: int,
+    device: torch.device,
+    *,
+    sentinel: int = SENTINEL,
+) -> _Ring | None:
+    if max_words <= 0 or max_words > 0x7FFFFFFF:
+        return None
+    from tensorrt_llm._ipc_utils import can_access_peer, cuda
+    from tensorrt_llm._torch.distributed.communicator import Distributed
+    from tensorrt_llm._torch.distributed.peer_buffers import PeerBuffers, PeerTransport
 
     rank, world = mapping.tp_rank, mapping.tp_size
-    ipc = IpcMemory(mapping, SLOTS * max_words * 4, open_ipc=True)
-    if not ipc.open_ipc:
+    dist = Distributed.get(mapping)
+    p2p_ok = False
+    try:
+        p2p_ok = bool(can_access_peer(mapping))
+    except _RING_INIT_ERRORS as exc:
+        logger.warning(f"DEP Lamport P2P check failed on rank {rank}: {exc}")
+    if not all(dist.tp_allgather(p2p_ok)):
         return None
-    (err,) = cuda.cuMemsetD32(ipc.local_ptr, SENTINEL, SLOTS * max_words)
-    if err != cuda.CUresult.CUDA_SUCCESS:
-        raise RuntimeError(f"cuMemsetD32 of DEP Lamport ring failed: {err!r}")
-    state = torch.zeros(12, dtype=torch.int32, device=device)
-    peers = [int(ptr) for ptr in ipc.peer_ptrs]
-    args = torch.tensor(peers + [0] * (8 - world), dtype=torch.int64, device=device)
+    buffers = PeerBuffers.create(mapping, SLOTS * max_words * 4, transport=PeerTransport.IPC)
+    if buffers is None:
+        return None
+    fill_ok = False
+    state: torch.Tensor | None = None
+    args: torch.Tensor | None = None
+    try:
+        (err,) = cuda.cuMemsetD32(buffers.local_ptr, sentinel, SLOTS * max_words)
+        if err != cuda.CUresult.CUDA_SUCCESS:
+            raise RuntimeError(f"cuMemsetD32 of DEP Lamport ring failed: {err!r}")
+        state = torch.zeros(_RING_STATE_WORDS, dtype=torch.int32, device=device)
+        peers = [int(ptr) for ptr in buffers.peer_ptrs]
+        args = torch.tensor(peers + [0] * (8 - world), dtype=torch.int64, device=device)
+        torch.cuda.synchronize()
+        fill_ok = True
+    except _RING_INIT_ERRORS as exc:
+        logger.warning(f"DEP Lamport ring init failed on rank {rank}: {exc}")
+    if not all(dist.tp_allgather(fill_ok)) or state is None or args is None:
+        return None
+    dist.tp_barrier()
     return _Ring(
         rank=rank,
         world=world,
         max_words=max_words,
-        buffers=ipc,
+        buffers=buffers,
         state=state,
         args=args,
     )
@@ -145,8 +351,8 @@ def _dep_lamport_allgather_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_share = tl.load(state + 1)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_share = tl.load(state + _STATE_PREV_SHARE_C)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
@@ -184,7 +390,7 @@ def _dep_lamport_allgather_kernel(
                 tl.store(peer + slot_off + own0 + w, vp, mask=m)
 
     # 2. Clear previous slot's peer shares back to SENTINEL and advance slot state.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -196,11 +402,11 @@ def _dep_lamport_allgather_kernel(
                     mask=w < prev_share,
                 )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_PREV_SHARE_C, share)
+        tl.store(state + _STATE_TICKET_C, 0)
 
     # 3. Poll each peer's flat share (one while per loop) and unpack to (dst_lat, dst_ids, dst_w).
     for q in tl.static_range(WORLD):
@@ -242,8 +448,8 @@ def _dep_lamport_reducescatter_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_share = tl.load(state + 1)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_share = tl.load(state + _STATE_PREV_SHARE_C)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
@@ -266,7 +472,7 @@ def _dep_lamport_reducescatter_kernel(
                 tl.store(dst_p + w, vp, mask=m)
 
     # 2. Clear previous slot's peer shares back to SENTINEL and advance slot state.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -278,32 +484,30 @@ def _dep_lamport_reducescatter_kernel(
                     mask=w < prev_share,
                 )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_PREV_SHARE_C, share)
+        tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. Seed dst_f32 with own slice, then poll & add each peer q in rank order (one while per loop).
+    # 3. Poll and accumulate ranks 0..WORLD-1 in deterministic rank order from +0.0.
     own_src = src_i32 + rank.to(tl.int64) * share64
     for start in range(pid * BLOCK, share, nprog * BLOCK):
         w = start + offs
         m = w < share
-        v = tl.load(own_src + w, mask=m, other=0)
-        tl.store(dst_f32 + w, v.to(tl.float32, bitcast=True), mask=m)
-    for q in tl.static_range(WORLD):
-        if q != rank:
-            q_base = local + slot_off + q * share64
-            for start in range(pid * BLOCK, share, nprog * BLOCK):
-                w = start + offs
-                m = w < share
-                v = tl.load(q_base + w, mask=m, other=0, volatile=True)
+        acc = tl.zeros([BLOCK], dtype=tl.float32)
+        for q in tl.static_range(WORLD):
+            if q == rank:
+                v = tl.load(own_src + w, mask=m, other=0)
+            else:
+                q_ptr = local + slot_off + q * share64 + w
+                v = tl.load(q_ptr, mask=m, other=0, volatile=True)
                 pending = tl.sum(((v == _SENTINEL_C) & m).to(tl.int32), axis=0)
                 while pending > 0:
-                    v = tl.load(q_base + w, mask=m, other=0, volatile=True)
+                    v = tl.load(q_ptr, mask=m, other=0, volatile=True)
                     pending = tl.sum(((v == _SENTINEL_C) & m).to(tl.int32), axis=0)
-                cur = tl.load(dst_f32 + w, mask=m, other=0.0)
-                tl.store(dst_f32 + w, cur + v.to(tl.float32, bitcast=True), mask=m)
+            acc = acc + tl.where(m, v.to(tl.float32, bitcast=True), 0.0)
+        tl.store(dst_f32 + w, acc, mask=m)
 
 
 @triton.jit(do_not_specialize=["m", "n_fp4", "n_sf", "n_kw", "share", "rank", "slot_words"])
@@ -341,8 +545,8 @@ def _dep_lamport_allgather_nvfp4_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_share = tl.load(state + 1)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_share = tl.load(state + _STATE_PREV_SHARE_C)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
@@ -370,27 +574,10 @@ def _dep_lamport_allgather_nvfp4_kernel(
     for row in range(pid, m, nprog):
         row64 = row.to(tl.int64)
         x_f = tl.load(src_lat + row64 * L + cols, mask=col_ok, other=0.0).to(tl.float32)
-        v_blk = tl.reshape(x_f, [N_BLK_PAD, 16])
-        block_max = tl.max(tl.abs(v_blk), axis=1)
-        sf_val = tl.minimum(gs * (block_max * rcp_6), _E4M3_MAX_C)
-        sf_code = sf_val.to(tl.float8e4nv)
-        sf_rnd = sf_code.to(tl.float32)
-        out_sc = tl.where((block_max != 0.0) & (sf_rnd > 0.0), _rcp_approx(sf_rnd * inv_gs), 0.0)
-        v_sc = v_blk * out_sc[:, None]
-        v_even, v_odd = tl.split(tl.reshape(v_sc, [HALF_L_PAD, 2]))
-        codes = _e2m1x2(v_even, v_odd) & 0xFF
-        c4 = tl.reshape(codes, [Q_PAD, 4])
-        c_even, c_odd = tl.split(tl.reshape(c4, [Q_PAD, 2, 2]))
-        b0, b2 = tl.split(c_even)
-        b1, b3 = tl.split(c_odd)
-        q_w = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to(tl.int32)
+        codes, sf_u8 = _nvfp4_quant_row(x_f, gs, inv_gs, rcp_6, N_BLK_PAD, HALF_L_PAD)
+        q_w = _pack_u8_to_i32(codes, Q_PAD)
         q_w = tl.where(q_w == _SENTINEL_C, _FALLBACK_FP4_C, q_w)
-        sf_u8 = sf_code.to(tl.uint8, bitcast=True).to(tl.int32)
-        s4 = tl.reshape(sf_u8, [SF_PAD, 4])
-        s_even, s_odd = tl.split(tl.reshape(s4, [SF_PAD, 2, 2]))
-        sb0, sb2 = tl.split(s_even)
-        sb1, sb3 = tl.split(s_odd)
-        sf_w = (sb0 | (sb1 << 8) | (sb2 << 16) | (sb3 << 24)).to(tl.int32)
+        sf_w = _pack_u8_to_i32(sf_u8.to(tl.int32), SF_PAD)
         sf_w = tl.where(sf_w == _SENTINEL_C, _FALLBACK_C, sf_w)
 
         dst_row = own_dst_base + row64
@@ -425,7 +612,7 @@ def _dep_lamport_allgather_nvfp4_kernel(
                 tl.store(pbase + n_fp4_64 + n_sf_64 + n_kw_64 + w, vwp, mask=mw)
 
     # 2. Clear previous slot's peer shares back to SENTINEL and advance slot state.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -437,11 +624,11 @@ def _dep_lamport_allgather_nvfp4_kernel(
                     mask=w < prev_share,
                 )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_PREV_SHARE_C, share)
+        tl.store(state + _STATE_TICKET_C, 0)
 
     # 3. Poll each peer's compact share (single while per loop) and unpack directly.
     for q in tl.static_range(WORLD):
@@ -469,14 +656,14 @@ def _dep_lamport_allgather_nvfp4_kernel(
                 tl.store(q_w_dst + (w - n_fp4_sf_kw), v, mask=m_w)
 
 
-def dep_lamport_allgather_nvfp4(
+def _launch_allgather_nvfp4(
     latent: torch.Tensor,
     inv_input_scale: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
     lam: DepLamport,
+    warmup_specs: list[_WarmupSpec] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize `latent` to NVFP4 inline and gather `(x_q, x_sf, ids, weights)` in one launch."""
     rows, lat = latent.shape
     topk = ids.shape[1]
     assert latent.dtype == torch.bfloat16 and lat == lam.latent and lat % 64 == 0
@@ -498,48 +685,66 @@ def dep_lamport_allgather_nvfp4(
     out_w = torch.empty((total_rows, topk), dtype=torch.float32, device=dev)
     l_pad = triton.next_power_of_2(lat)
     pdl = _ENABLE_PDL
-    _dep_lamport_allgather_nvfp4_kernel[(_PROGRAMS,)](
-        latent,
-        inv_input_scale,
-        ids,
-        weights.view(torch.int32),
-        out_fp4.view(torch.int32),
-        out_sf.view(torch.int32),
-        out_ids,
-        out_w.view(torch.int32),
-        lam.ag.args,
-        lam.ag.state,
-        rows,
-        n_fp4,
-        n_sf,
-        n_kw,
-        share,
-        lam.rank,
-        lam.ag.max_words,
-        L=lat,
-        L_PAD=l_pad,
-        WORLD=lam.world,
-        BLOCK=_BLOCK,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lamport_allgather_nvfp4_kernel,
+        (_PROGRAMS,),
+        (
+            latent,
+            inv_input_scale,
+            ids,
+            weights.view(torch.int32),
+            out_fp4.view(torch.int32),
+            out_sf.view(torch.int32),
+            out_ids,
+            out_w.view(torch.int32),
+            lam.ag.args,
+            lam.ag.state,
+            rows,
+            n_fp4,
+            n_sf,
+            n_kw,
+            share,
+            lam.rank,
+            lam.ag.max_words,
+        ),
+        dict(
+            L=lat,
+            L_PAD=l_pad,
+            WORLD=lam.world,
+            BLOCK=_BLOCK,
+            USE_PDL=pdl,
+            num_warps=8,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out_fp4, out_sf, out_ids, out_w
 
 
-def dep_lamport_allgather(
+def dep_lamport_allgather_nvfp4(
+    latent: torch.Tensor,
+    inv_input_scale: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    lam: DepLamport,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Quantize `latent` to NVFP4 inline and gather `(x_q, x_sf, ids, weights)` in one launch."""
+    return _launch_allgather_nvfp4(latent, inv_input_scale, ids, weights, lam)
+
+
+def _launch_allgather(
     latent: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
     lam: DepLamport,
+    warmup_specs: list[_WarmupSpec] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Gather `(latent, ids, weights)` across `lam.world` DEP ranks in one launch."""
     rows, lat = latent.shape
     topk = ids.shape[1]
     assert latent.dtype == torch.bfloat16 and lat == lam.latent and lat % 2 == 0
     assert ids.dtype == torch.int32 and ids.shape == (rows, topk) and topk == lam.topk
     assert weights.dtype == torch.float32 and weights.shape == (rows, topk)
-    latent = latent.contiguous()
+    latent_i32 = _as_i32_view(latent)
     ids = ids.contiguous()
     weights = weights.contiguous()
     half_lat = lat // 2
@@ -552,27 +757,44 @@ def dep_lamport_allgather(
     out_ids = torch.empty((lam.world * rows, topk), dtype=torch.int32, device=dev)
     out_w = torch.empty((lam.world * rows, topk), dtype=torch.float32, device=dev)
     pdl = _ENABLE_PDL
-    _dep_lamport_allgather_kernel[(_PROGRAMS,)](
-        latent.view(torch.int32),
-        ids,
-        weights.view(torch.int32),
-        out_lat.view(torch.int32),
-        out_ids,
-        out_w.view(torch.int32),
-        lam.ag.args,
-        lam.ag.state,
-        n_lat,
-        n_kw,
-        share,
-        lam.rank,
-        lam.ag.max_words,
-        WORLD=lam.world,
-        BLOCK=_BLOCK,
-        USE_PDL=pdl,
-        num_warps=4,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lamport_allgather_kernel,
+        (_PROGRAMS,),
+        (
+            latent_i32,
+            ids,
+            weights.view(torch.int32),
+            out_lat.view(torch.int32),
+            out_ids,
+            out_w.view(torch.int32),
+            lam.ag.args,
+            lam.ag.state,
+            n_lat,
+            n_kw,
+            share,
+            lam.rank,
+            lam.ag.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            BLOCK=_BLOCK,
+            USE_PDL=pdl,
+            num_warps=4,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out_lat, out_ids, out_w
+
+
+def dep_lamport_allgather(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    lam: DepLamport,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Gather `(latent, ids, weights)` across `lam.world` DEP ranks in one launch."""
+    return _launch_allgather(latent, ids, weights, lam)
 
 
 @triton.jit(do_not_specialize=["rows", "padded_rows", "share", "rank", "slot_words"])
@@ -581,7 +803,7 @@ def _dep_lamport_reducescatter_rmsnorm_kernel(
     norm_w,
     gs_ptr,
     dst_bf16,
-    dst_fp4,
+    dst_quant_bytes,
     dst_sf,
     args,
     state,
@@ -598,6 +820,7 @@ def _dep_lamport_reducescatter_rmsnorm_kernel(
     QUANT_NVFP4: tl.constexpr,
     QUANT_FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
+    NUM_WARPS: tl.constexpr,
 ):
     """Fused Lamport ReduceScatter + BF16-rounded RMSNorm (+ optional inline NVFP4/FP8 quant)."""
     N_BLK: tl.constexpr = L // 16
@@ -608,8 +831,8 @@ def _dep_lamport_reducescatter_rmsnorm_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_share = tl.load(state + 1)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_share = tl.load(state + _STATE_PREV_SHARE_C)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
@@ -648,7 +871,7 @@ def _dep_lamport_reducescatter_rmsnorm_kernel(
                     tl.store(dst_p + w, vp, mask=m)
 
     # 2. Clear previous slot's peer shares back to SENTINEL and advance slot state.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -660,13 +883,13 @@ def _dep_lamport_reducescatter_rmsnorm_kernel(
                     mask=w < prev_share,
                 )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_PREV_SHARE_C, share)
+        tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. Row-owned poll + deterministic rank-order sum + RMSNorm (+ optional inline NVFP4 quant).
+    # 3. Row-owned poll + deterministic rank-order sum + RMSNorm (+ optional inline NVFP4/FP8 quant).
     wn = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
     own_src = src_i32 + rank.to(tl.int64) * share64
     if QUANT_NVFP4:
@@ -694,6 +917,9 @@ def _dep_lamport_reducescatter_rmsnorm_kernel(
                 while pending > 0:
                     v = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
                     pending = tl.sum(((v == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
+                if L_PAD < NUM_WARPS * 32:
+                    tl.debug_barrier()
+                    v = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
             acc = acc + tl.where(col_ok, v.to(tl.float32, bitcast=True), 0.0)
         x_bf = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
         inv = tl.math.rsqrt(tl.sum(x_bf * x_bf, axis=0) * (1.0 / L) + eps)
@@ -701,45 +927,27 @@ def _dep_lamport_reducescatter_rmsnorm_kernel(
         out_bf = (normed * wn).to(tl.bfloat16)
         tl.store(dst_bf16 + row_off + cols, out_bf, mask=col_ok)
         if QUANT_FP8:
-            q_fp8 = tl.clamp(out_bf.to(tl.float32) * inv_fp8_s, -_E4M3_MAX_C, _E4M3_MAX_C).to(
-                tl.float8e4nv
+            q_fp8 = _f32_to_e4m3_preserve_nan(out_bf.to(tl.float32) * inv_fp8_s)
+            tl.store(
+                dst_quant_bytes + row_off + cols, q_fp8.to(tl.uint8, bitcast=True), mask=col_ok
             )
-            tl.store(dst_fp4 + row_off + cols, q_fp8.to(tl.uint8, bitcast=True), mask=col_ok)
         if QUANT_NVFP4:
-            v_blk = tl.reshape(tl.where(col_ok, out_bf.to(tl.float32), 0.0), [N_BLK_PAD, 16])
-            block_max = tl.max(tl.abs(v_blk), axis=1)
-            sf_val = tl.minimum(gs * (block_max * rcp_6), _E4M3_MAX_C)
-            sf_code = sf_val.to(tl.float8e4nv)
-            sf_rnd = sf_code.to(tl.float32)
-            out_sc = tl.where(
-                (block_max != 0.0) & (sf_rnd > 0.0), _rcp_approx(sf_rnd * inv_gs), 0.0
+            codes, sf_u8 = _nvfp4_quant_row(
+                tl.where(col_ok, out_bf.to(tl.float32), 0.0),
+                gs,
+                inv_gs,
+                rcp_6,
+                N_BLK_PAD,
+                HALF_L_PAD,
             )
-            v_sc = v_blk * out_sc[:, None]
-            v_even, v_odd = tl.split(tl.reshape(v_sc, [HALF_L_PAD, 2]))
-            codes = (_e2m1x2(v_even, v_odd) & 0xFF).to(tl.uint8)
-            tl.store(dst_fp4 + row64 * HALF_L + half_cols, codes, mask=half_ok)
-            sf_u8 = sf_code.to(tl.uint8, bitcast=True)
-            sf_off = (
-                (blk % 4)
-                + (blk // 4) * 512
-                + (row64 % 32) * 16
-                + ((row64 % 128) // 32) * 4
-                + (row64 // 128) * (128 * N_BLK)
-            )
-            tl.store(dst_sf + sf_off, sf_u8, mask=blk_ok)
+            tl.store(dst_quant_bytes + row64 * HALF_L + half_cols, codes.to(tl.uint8), mask=half_ok)
+            tl.store(dst_sf + _sf_swizzle_offset(row64, blk, N_BLK), sf_u8, mask=blk_ok)
 
     if QUANT_NVFP4:
         z_sf = tl.zeros([N_BLK_PAD], tl.uint8)
         for prow in range(rows + pid, padded_rows, nprog):
             p64 = prow.to(tl.int64)
-            sf_off = (
-                (blk % 4)
-                + (blk // 4) * 512
-                + (p64 % 32) * 16
-                + ((p64 % 128) // 32) * 4
-                + (p64 // 128) * (128 * N_BLK)
-            )
-            tl.store(dst_sf + sf_off, z_sf, mask=blk_ok)
+            tl.store(dst_sf + _sf_swizzle_offset(p64, blk, N_BLK), z_sf, mask=blk_ok)
 
 
 def _launch_reducescatter_rmsnorm(
@@ -749,6 +957,11 @@ def _launch_reducescatter_rmsnorm(
     lam: DepLamport,
     quant_kind: str = "none",
     scale: torch.Tensor | None = None,
+    warmup_specs: list[_WarmupSpec] | None = None,
+) -> (
+    torch.Tensor
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
     total_rows, lat = mixed.shape
     assert mixed.dtype == torch.float32 and lat == lam.latent and total_rows % lam.world == 0
@@ -768,7 +981,7 @@ def _launch_reducescatter_rmsnorm(
         out_sf = torch.empty(
             _aq_padded_rows(rows) * _aq_padded_scale_cols(lat), dtype=torch.uint8, device=dev
         )
-        dst_fp4 = out_q
+        dst_quant_bytes = out_q
         dst_sf = out_sf
         gs_ptr = scale
         p_rows = _aq_padded_rows(rows)
@@ -776,43 +989,52 @@ def _launch_reducescatter_rmsnorm(
         assert scale is not None
         out_q = torch.empty((rows, lat), dtype=torch.float8_e4m3fn, device=dev)
         out_sf = None
-        dst_fp4 = out_q.view(torch.uint8)
+        dst_quant_bytes = out_q.view(torch.uint8)
         dst_sf = out_bf16.view(torch.uint8)
         gs_ptr = scale
         p_rows = rows
     else:
         out_q = None
         out_sf = None
-        dst_fp4 = out_bf16.view(torch.uint8)
+        dst_quant_bytes = out_bf16.view(torch.uint8)
         dst_sf = out_bf16.view(torch.uint8)
         gs_ptr = norm_weight
         p_rows = rows
     l_pad = triton.next_power_of_2(lat)
+    n_warps = min(8, max(1, l_pad // 32))
     pdl = _ENABLE_PDL
-    _dep_lamport_reducescatter_rmsnorm_kernel[(_PROGRAMS,)](
-        mixed.view(torch.int32),
-        norm_weight,
-        gs_ptr,
-        out_bf16,
-        dst_fp4,
-        dst_sf,
-        lam.rs.args,
-        lam.rs.state,
-        rows,
-        p_rows,
-        share,
-        lam.rank,
-        lam.rs.max_words,
-        float(eps),
-        L=lat,
-        L_PAD=l_pad,
-        WORLD=lam.world,
-        BLOCK=1024,
-        QUANT_NVFP4=quant_nvfp4,
-        QUANT_FP8=quant_fp8,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lamport_reducescatter_rmsnorm_kernel,
+        (_PROGRAMS,),
+        (
+            mixed.view(torch.int32),
+            norm_weight,
+            gs_ptr,
+            out_bf16,
+            dst_quant_bytes,
+            dst_sf,
+            lam.rs.args,
+            lam.rs.state,
+            rows,
+            p_rows,
+            share,
+            lam.rank,
+            lam.rs.max_words,
+            float(eps),
+        ),
+        dict(
+            L=lat,
+            L_PAD=l_pad,
+            WORLD=lam.world,
+            BLOCK=1024,
+            QUANT_NVFP4=quant_nvfp4,
+            QUANT_FP8=quant_fp8,
+            USE_PDL=pdl,
+            NUM_WARPS=n_warps,
+            num_warps=n_warps,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     if quant_nvfp4:
         return out_bf16, out_q, out_sf
@@ -857,8 +1079,11 @@ def dep_lamport_reducescatter_rmsnorm_nvfp4(
     )
 
 
-def dep_lamport_reducescatter(mixed: torch.Tensor, lam: DepLamport) -> torch.Tensor:
-    """Sum `mixed` `[world * rows, latent]` FP32 across ranks and return this rank's `[rows, latent]`."""
+def _launch_reducescatter(
+    mixed: torch.Tensor,
+    lam: DepLamport,
+    warmup_specs: list[_WarmupSpec] | None = None,
+) -> torch.Tensor:
     total_rows, lat = mixed.shape
     assert mixed.dtype == torch.float32 and lat == lam.latent and total_rows % lam.world == 0
     mixed = mixed.contiguous()
@@ -867,26 +1092,45 @@ def dep_lamport_reducescatter(mixed: torch.Tensor, lam: DepLamport) -> torch.Ten
     assert share * lam.world <= lam.rs.max_words
     out = torch.empty((rows, lat), dtype=torch.float32, device=mixed.device)
     pdl = _ENABLE_PDL
-    _dep_lamport_reducescatter_kernel[(_PROGRAMS,)](
-        mixed.view(torch.int32),
-        out,
-        lam.rs.args,
-        lam.rs.state,
-        share,
-        lam.rank,
-        lam.rs.max_words,
-        WORLD=lam.world,
-        BLOCK=_BLOCK,
-        USE_PDL=pdl,
-        num_warps=4,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lamport_reducescatter_kernel,
+        (_PROGRAMS,),
+        (
+            mixed.view(torch.int32),
+            out,
+            lam.rs.args,
+            lam.rs.state,
+            share,
+            lam.rank,
+            lam.rs.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            BLOCK=_BLOCK,
+            USE_PDL=pdl,
+            num_warps=4,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out
 
 
+def dep_lamport_reducescatter(mixed: torch.Tensor, lam: DepLamport) -> torch.Tensor:
+    """Sum `mixed` `[world * rows, latent]` FP32 across ranks and return this rank's `[rows, latent]`."""
+    return _launch_reducescatter(mixed, lam)
+
+
 @dataclass(frozen=True)
 class DepLamportRagged:
-    """Dedicated per-rank IPC rings for ragged attention-DP MoE prefill / mixed-step AG & RS."""
+    """Dedicated per-rank IPC rings for ragged attention-DP MoE prefill / mixed-step AG & RS.
+
+    Every TP rank must participate in each collective call in the same order with matching
+    `sizes` and `wire_bf16`, including ranks with zero local rows. Calls on the same ring must
+    be serialized on a single CUDA stream per rank, and handles must be built and warmed up
+    before CUDA graph capture. If RS ring creation fails, `rs` is `None` (`max_rs_rank_rows == 0`)
+    and callers fall back to NCCL for ReduceScatter while retaining Lamport AllGather.
+    """
 
     rank: int
     world: int
@@ -951,14 +1195,15 @@ def _dep_lamport_allgather_ragged_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_slot = (slot + 2) % 3
-    prev_tot_words = tl.load(state + 3 + prev_slot)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_slot = (slot + _PREV_SLOT_DELTA_C) % _SLOTS_C
+    prev_tot_words = tl.load(state + _STATE_SLOT_WORDS_BASE_C + prev_slot)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
+    ack_off = slot_words.to(tl.int64) - WORLD
     row_words = half_lat + 2 * topk
 
     off0 = s0 * 0
@@ -975,7 +1220,7 @@ def _dep_lamport_allgather_ragged_kernel(
     own_lat_kw = own_lat + own_kw
     own_words = own_rows * row_words
 
-    # 1. Push own (latent | ids | weights) share to own output and every peer's IPC slot.
+    # 1. Push own (latent | ids | weights) share, or a 1-word IPC ACK when own_rows == 0.
     if own_rows > 0:
         own_lat_dst = dst_lat + own_off.to(tl.int64) * half_lat
         own_ids_dst = dst_ids + own_off.to(tl.int64) * topk
@@ -1003,9 +1248,19 @@ def _dep_lamport_allgather_ragged_kernel(
                 if q != rank:
                     peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
                     tl.store(peer + slot_off + own_slot_base + w, vp, mask=m)
+    elif pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                tl.atomic_xchg(
+                    peer + slot_off + ack_off + rank,
+                    _ACK_VAL_C,
+                    sem="release",
+                    scope="sys",
+                )
 
-    # 2. Clear previous slot's contiguous [0..prev_tot_words) back to SENTINEL and advance state.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    # 2. Clear previous slot's payload and ACK tail back to SENTINEL and advance slot state.
+    prev_off = prev_slot.to(tl.int64) * slot_words
     for start in range(pid * BLOCK, prev_tot_words, nprog * BLOCK):
         w = start + offs
         tl.store(
@@ -1013,18 +1268,27 @@ def _dep_lamport_allgather_ragged_kernel(
             tl.full([BLOCK], _SENTINEL_C, tl.int32),
             mask=w < prev_tot_words,
         )
+    if pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                tl.atomic_xchg(
+                    local + prev_off + ack_off + q,
+                    _SENTINEL_C,
+                    sem="relaxed",
+                    scope="sys",
+                )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
         own_start_w = own_off * row_words
         own_end_w = (own_off + own_rows) * row_words
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 3 + slot, tot_words)
-        tl.store(state + 6 + slot, own_start_w)
-        tl.store(state + 9 + slot, own_end_w)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_SLOT_WORDS_BASE_C + slot, tot_words)
+        tl.store(state + _STATE_OWN_START_BASE_C + slot, own_start_w)
+        tl.store(state + _STATE_OWN_END_BASE_C + slot, own_end_w)
+        tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. Poll each non-empty peer q != rank and unpack directly into (dst_lat, dst_ids, dst_w).
+    # 3. Poll each peer q != rank (payload when sq > 0, or 1-word ACK when sq == 0).
     for q in tl.static_range(WORLD):
         if q != rank:
             sq = s0 if q == 0 else (s1 if q == 1 else (s2 if q == 2 else s3))
@@ -1052,6 +1316,11 @@ def _dep_lamport_allgather_ragged_kernel(
                     tl.store(q_lat_dst + w, v, mask=m_lat)
                     tl.store(q_ids_dst + (w - q_lat), v, mask=m_ids)
                     tl.store(q_w_dst + (w - q_lat_kw), v, mask=m_w)
+            elif pid == 0:
+                ack_ptr = local + slot_off + ack_off + q
+                av = tl.load(ack_ptr, volatile=True)
+                while av == _SENTINEL_C:
+                    av = tl.load(ack_ptr, volatile=True)
 
 
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "lat", "rank", "slot_words"])
@@ -1075,14 +1344,15 @@ def _dep_lamport_reducescatter_ragged_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_slot = (slot + 2) % 3
-    prev_own_words = tl.load(state + 3 + prev_slot)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_slot = (slot + _PREV_SLOT_DELTA_C) % _SLOTS_C
+    prev_own_words = tl.load(state + _STATE_SLOT_WORDS_BASE_C + prev_slot)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
+    ack_off = slot_words.to(tl.int64) - WORLD
 
     off0 = s0 * 0
     off1 = s0
@@ -1092,7 +1362,7 @@ def _dep_lamport_reducescatter_ragged_kernel(
     own_off = tl.where(rank == 0, off0, tl.where(rank == 1, off1, tl.where(rank == 2, off2, off3)))
     own_words = own_rows * lat
 
-    # 1. Push each non-empty peer q's slice src[off_q : off_q + s_q] into peer q's IPC slot.
+    # 1. Push each peer q's slice when sq > 0, or a 1-word IPC ACK when sq == 0.
     for q in tl.static_range(WORLD):
         if q != rank:
             sq = s0 if q == 0 else (s1 if q == 1 else (s2 if q == 2 else s3))
@@ -1108,9 +1378,17 @@ def _dep_lamport_reducescatter_ragged_kernel(
                     v = tl.load(src_q + w, mask=m, other=0)
                     vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
                     tl.store(dst_p + w, vp, mask=m)
+            elif pid == 0:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                tl.atomic_xchg(
+                    peer + slot_off + ack_off + rank,
+                    _ACK_VAL_C,
+                    sem="release",
+                    scope="sys",
+                )
 
-    # 2. Clear previous slot's peer slices (q != rank only — self slice is never polled, saving 25% writes).
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    # 2. Clear previous slot's peer slices and ACK tail back to SENTINEL and advance state.
+    prev_off = prev_slot.to(tl.int64) * slot_words
     prev_own64 = prev_own_words.to(tl.int64)
     for q in tl.static_range(WORLD):
         if q != rank:
@@ -1122,52 +1400,66 @@ def _dep_lamport_reducescatter_ragged_kernel(
                     tl.full([BLOCK], _SENTINEL_C, tl.int32),
                     mask=w < prev_own_words,
                 )
+    if pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                tl.atomic_xchg(
+                    local + prev_off + ack_off + q,
+                    _SENTINEL_C,
+                    sem="relaxed",
+                    scope="sys",
+                )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 3 + slot, own_words)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_SLOT_WORDS_BASE_C + slot, own_words)
+        tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. If this rank owns rows, seed dst_f32 and accumulate all peers in deterministic rank order.
+    # 3. Accumulate ranks 0..WORLD-1 in deterministic rank order from +0.0, or poll peer ACKs.
     if own_rows > 0:
         own_words64 = own_words.to(tl.int64)
         own_src = src_i32 + own_off.to(tl.int64) * lat
         for start in range(pid * BLOCK, own_words, nprog * BLOCK):
             w = start + offs
             m = w < own_words
-            v = tl.load(own_src + w, mask=m, other=0)
-            tl.store(dst_f32 + w, v.to(tl.float32, bitcast=True), mask=m)
-        for q in tl.static_range(WORLD):
-            if q != rank:
-                q_base = local + slot_off + q * own_words64
-                for start in range(pid * BLOCK, own_words, nprog * BLOCK):
-                    w = start + offs
-                    m = w < own_words
-                    v = tl.load(q_base + w, mask=m, other=0, volatile=True)
+            acc = tl.zeros([BLOCK], dtype=tl.float32)
+            for q in tl.static_range(WORLD):
+                if q == rank:
+                    v = tl.load(own_src + w, mask=m, other=0)
+                else:
+                    q_ptr = local + slot_off + q * own_words64 + w
+                    v = tl.load(q_ptr, mask=m, other=0, volatile=True)
                     pending = tl.sum(((v == _SENTINEL_C) & m).to(tl.int32), axis=0)
                     while pending > 0:
-                        v = tl.load(q_base + w, mask=m, other=0, volatile=True)
+                        v = tl.load(q_ptr, mask=m, other=0, volatile=True)
                         pending = tl.sum(((v == _SENTINEL_C) & m).to(tl.int32), axis=0)
-                    cur = tl.load(dst_f32 + w, mask=m, other=0.0)
-                    tl.store(dst_f32 + w, cur + v.to(tl.float32, bitcast=True), mask=m)
+                acc = acc + tl.where(m, v.to(tl.float32, bitcast=True), 0.0)
+            tl.store(dst_f32 + w, acc, mask=m)
+    elif pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                ack_ptr = local + slot_off + ack_off + q
+                av = tl.load(ack_ptr, volatile=True)
+                while av == _SENTINEL_C:
+                    av = tl.load(ack_ptr, volatile=True)
 
 
-def dep_lamport_allgather_ragged(
+def _launch_allgather_ragged(
     latent: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
     sizes: list[int],
     lam: DepLamportRagged,
+    warmup_specs: list[_WarmupSpec] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Ragged NVLink P2P packed AllGather of `(latent, ids, weights)` across `lam.world` ranks."""
     rows, lat = latent.shape
     topk = ids.shape[1]
     assert lam.fits_sizes(sizes) and sizes[lam.rank] == rows
     assert latent.dtype == torch.bfloat16 and lat == lam.latent and lat % 2 == 0
-    assert ids.dtype == torch.int32 and ids.shape == (rows, topk) and topk <= lam.topk
+    assert ids.dtype == torch.int32 and ids.shape == (rows, topk) and topk == lam.topk
     assert weights.dtype == torch.float32 and weights.shape == (rows, topk)
-    latent = latent.contiguous()
+    latent_i32 = _as_i32_view(latent)
     ids = ids.contiguous()
     weights = weights.contiguous()
     total_rows = sum(sizes)
@@ -1180,36 +1472,56 @@ def dep_lamport_allgather_ragged(
     out_ids = torch.empty((total_rows, topk), dtype=torch.int32, device=dev)
     out_w = torch.empty((total_rows, topk), dtype=torch.float32, device=dev)
     pdl = _ENABLE_PDL
-    _dep_lamport_allgather_ragged_kernel[(64,)](
-        latent.view(torch.int32),
-        ids,
-        weights.view(torch.int32),
-        out_lat.view(torch.int32),
-        out_ids,
-        out_w.view(torch.int32),
-        lam.ag.args,
-        lam.ag.state,
-        s0,
-        s1,
-        s2,
-        s3,
-        lat // 2,
-        topk,
-        lam.rank,
-        lam.ag.max_words,
-        WORLD=lam.world,
-        BLOCK=1024,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lamport_allgather_ragged_kernel,
+        (64,),
+        (
+            latent_i32,
+            ids,
+            weights.view(torch.int32),
+            out_lat.view(torch.int32),
+            out_ids,
+            out_w.view(torch.int32),
+            lam.ag.args,
+            lam.ag.state,
+            s0,
+            s1,
+            s2,
+            s3,
+            lat // 2,
+            topk,
+            lam.rank,
+            lam.ag.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            BLOCK=1024,
+            USE_PDL=pdl,
+            num_warps=8,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out_lat, out_ids, out_w
 
 
-def dep_lamport_reducescatter_ragged(
-    mixed: torch.Tensor, sizes: list[int], lam: DepLamportRagged
+def dep_lamport_allgather_ragged(
+    latent: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    sizes: list[int],
+    lam: DepLamportRagged,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ragged NVLink P2P packed AllGather of `(latent, ids, weights)` across `lam.world` ranks."""
+    return _launch_allgather_ragged(latent, ids, weights, sizes, lam)
+
+
+def _launch_reducescatter_ragged(
+    mixed: torch.Tensor,
+    sizes: list[int],
+    lam: DepLamportRagged,
+    warmup_specs: list[_WarmupSpec] | None = None,
 ) -> torch.Tensor:
-    """Ragged NVLink P2P FP32 ReduceScatter across `lam.world` DEP ranks."""
     total_rows, lat = mixed.shape
     assert lam.rs is not None and lam.fits_rs_sizes(sizes)
     assert mixed.dtype == torch.float32 and lat == lam.latent and total_rows == sum(sizes)
@@ -1221,25 +1533,39 @@ def dep_lamport_reducescatter_ragged(
     own_rows = sizes[lam.rank]
     out = torch.empty((own_rows, lat), dtype=torch.float32, device=mixed.device)
     pdl = _ENABLE_PDL
-    _dep_lamport_reducescatter_ragged_kernel[(_ragged_grid(total_rows),)](
-        mixed.view(torch.int32),
-        out,
-        lam.rs.args,
-        lam.rs.state,
-        s0,
-        s1,
-        s2,
-        s3,
-        lat,
-        lam.rank,
-        lam.rs.max_words,
-        WORLD=lam.world,
-        BLOCK=1024,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lamport_reducescatter_ragged_kernel,
+        (_ragged_grid(total_rows),),
+        (
+            mixed.view(torch.int32),
+            out,
+            lam.rs.args,
+            lam.rs.state,
+            s0,
+            s1,
+            s2,
+            s3,
+            lat,
+            lam.rank,
+            lam.rs.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            BLOCK=1024,
+            USE_PDL=pdl,
+            num_warps=8,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out
+
+
+def dep_lamport_reducescatter_ragged(
+    mixed: torch.Tensor, sizes: list[int], lam: DepLamportRagged
+) -> torch.Tensor:
+    """Ragged NVLink P2P FP32 ReduceScatter across `lam.world` DEP ranks."""
+    return _launch_reducescatter_ragged(mixed, sizes, lam)
 
 
 @triton.jit(do_not_specialize=["s0", "s1", "s2", "s3", "rank", "slot_words", "eps", "padded_rows"])
@@ -1248,7 +1574,7 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
     norm_w,
     gs_ptr,
     dst_bf16,
-    dst_fp4,
+    dst_quant_bytes,
     dst_sf,
     args,
     state,
@@ -1268,6 +1594,7 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
     QUANT_FP8: tl.constexpr,
     WIRE_BF16: tl.constexpr,
     USE_PDL: tl.constexpr,
+    NUM_WARPS: tl.constexpr,
 ):
     """Fused ragged Lamport ReduceScatter + BF16-rounded RMSNorm (+ inline FP8/NVFP4 quant)."""
     N_BLK: tl.constexpr = L // 16
@@ -1279,14 +1606,15 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_slot = (slot + 2) % 3
-    prev_own_words = tl.load(state + 3 + prev_slot)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_slot = (slot + _PREV_SLOT_DELTA_C) % _SLOTS_C
+    prev_own_words = tl.load(state + _STATE_SLOT_WORDS_BASE_C + prev_slot)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
+    ack_off = slot_words.to(tl.int64) - WORLD
 
     off0 = s0 * 0
     off1 = s0
@@ -1296,8 +1624,7 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
     own_off = tl.where(rank == 0, off0, tl.where(rank == 1, off1, tl.where(rank == 2, off2, off3)))
     own_words = own_rows * ROW_W
 
-    # 1. Push each non-empty peer q's slice src[off_q : off_q + s_q] in exact row-strided order
-    # matching phase-3 polling (pid k pushes rows k, k+nprog, ... so peer pid k never stalls on other CTAs).
+    # 1. Push each peer q's slice in row-strided order when sq > 0, or a 1-word ACK when sq == 0.
     cols = tl.arange(0, L_PAD)
     col_ok = cols < L
     half_cols = tl.arange(0, HALF_L_PAD)
@@ -1325,9 +1652,17 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
                     else:
                         vp = tl.where(v == _SENTINEL_C, _FALLBACK_C, v)
                         tl.store(dst_p + row64 * L + cols, vp, mask=col_ok)
+            elif pid == 0:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                tl.atomic_xchg(
+                    peer + slot_off + ack_off + rank,
+                    _ACK_VAL_C,
+                    sem="release",
+                    scope="sys",
+                )
 
-    # 2. Clear previous slot's peer slices (q != rank only — self slice is never polled, saving 25% writes).
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    # 2. Clear previous slot's peer slices and ACK tail back to SENTINEL and advance state.
+    prev_off = prev_slot.to(tl.int64) * slot_words
     prev_own64 = prev_own_words.to(tl.int64)
     for q in tl.static_range(WORLD):
         if q != rank:
@@ -1339,14 +1674,23 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
                     tl.full([BLOCK], _SENTINEL_C, tl.int32),
                     mask=w < prev_own_words,
                 )
+    if pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                tl.atomic_xchg(
+                    local + prev_off + ack_off + q,
+                    _SENTINEL_C,
+                    sem="relaxed",
+                    scope="sys",
+                )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 3 + slot, own_words)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_SLOT_WORDS_BASE_C + slot, own_words)
+        tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. If this rank owns rows, poll + sum in deterministic rank order + RMSNorm (+ inline quant).
+    # 3. Poll + deterministic rank-order sum + RMSNorm (+ inline quant), or poll peer ACKs.
     if own_rows > 0:
         wn = tl.load(norm_w + cols, mask=col_ok, other=0.0).to(tl.float32)
         own_words64 = own_words.to(tl.int64)
@@ -1357,8 +1701,6 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
             rcp_6 = _rcp_approx(tl.full([N_BLK_PAD], 6.0, tl.float32))
             blk = tl.arange(0, N_BLK_PAD)
             blk_ok = blk < N_BLK
-            half_cols = tl.arange(0, HALF_L_PAD)
-            half_ok = half_cols < HALF_L
         if QUANT_FP8:
             inv_fp8_s = tl.math.div_rn(1.0, tl.load(gs_ptr))
 
@@ -1377,6 +1719,9 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
                     while pending > 0:
                         vp = tl.load(q_ptr, mask=half_ok, other=0, volatile=True)
                         pending = tl.sum(((vp == _SENTINEL_C) & half_ok).to(tl.int32), axis=0)
+                    if HALF_L_PAD < NUM_WARPS * 32:
+                        tl.debug_barrier()
+                        vp = tl.load(q_ptr, mask=half_ok, other=0, volatile=True)
                     lo_f = (vp & 0xFFFF).to(tl.uint16).to(tl.bfloat16, bitcast=True).to(tl.float32)
                     hi_f = (
                         ((vp >> 16) & 0xFFFF)
@@ -1393,6 +1738,9 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
                     while pending > 0:
                         v = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
                         pending = tl.sum(((v == _SENTINEL_C) & col_ok).to(tl.int32), axis=0)
+                    if L_PAD < NUM_WARPS * 32:
+                        tl.debug_barrier()
+                        v = tl.load(q_ptr, mask=col_ok, other=0, volatile=True)
                     acc = acc + tl.where(col_ok, v.to(tl.float32, bitcast=True), 0.0)
             x_bf = tl.where(col_ok, acc.to(tl.bfloat16).to(tl.float32), 0.0)
             inv = tl.math.rsqrt(tl.sum(x_bf * x_bf, axis=0) * (1.0 / L) + eps)
@@ -1400,45 +1748,36 @@ def _dep_lamport_reducescatter_ragged_rmsnorm_kernel(
             out_bf = (normed * wn).to(tl.bfloat16)
             tl.store(dst_bf16 + row_off + cols, out_bf, mask=col_ok)
             if QUANT_FP8:
-                q_fp8 = tl.clamp(out_bf.to(tl.float32) * inv_fp8_s, -_E4M3_MAX_C, _E4M3_MAX_C).to(
-                    tl.float8e4nv
+                q_fp8 = _f32_to_e4m3_preserve_nan(out_bf.to(tl.float32) * inv_fp8_s)
+                tl.store(
+                    dst_quant_bytes + row_off + cols, q_fp8.to(tl.uint8, bitcast=True), mask=col_ok
                 )
-                tl.store(dst_fp4 + row_off + cols, q_fp8.to(tl.uint8, bitcast=True), mask=col_ok)
             if QUANT_NVFP4:
-                v_blk = tl.reshape(tl.where(col_ok, out_bf.to(tl.float32), 0.0), [N_BLK_PAD, 16])
-                block_max = tl.max(tl.abs(v_blk), axis=1)
-                sf_val = tl.minimum(gs * (block_max * rcp_6), _E4M3_MAX_C)
-                sf_code = sf_val.to(tl.float8e4nv)
-                sf_rnd = sf_code.to(tl.float32)
-                out_sc = tl.where(
-                    (block_max != 0.0) & (sf_rnd > 0.0), _rcp_approx(sf_rnd * inv_gs), 0.0
+                codes, sf_u8 = _nvfp4_quant_row(
+                    tl.where(col_ok, out_bf.to(tl.float32), 0.0),
+                    gs,
+                    inv_gs,
+                    rcp_6,
+                    N_BLK_PAD,
+                    HALF_L_PAD,
                 )
-                v_sc = v_blk * out_sc[:, None]
-                v_even, v_odd = tl.split(tl.reshape(v_sc, [HALF_L_PAD, 2]))
-                codes = (_e2m1x2(v_even, v_odd) & 0xFF).to(tl.uint8)
-                tl.store(dst_fp4 + row64 * HALF_L + half_cols, codes, mask=half_ok)
-                sf_u8 = sf_code.to(tl.uint8, bitcast=True)
-                sf_off = (
-                    (blk % 4)
-                    + (blk // 4) * 512
-                    + (row64 % 32) * 16
-                    + ((row64 % 128) // 32) * 4
-                    + (row64 // 128) * (128 * N_BLK)
+                tl.store(
+                    dst_quant_bytes + row64 * HALF_L + half_cols, codes.to(tl.uint8), mask=half_ok
                 )
-                tl.store(dst_sf + sf_off, sf_u8, mask=blk_ok)
+                tl.store(dst_sf + _sf_swizzle_offset(row64, blk, N_BLK), sf_u8, mask=blk_ok)
 
         if QUANT_NVFP4:
             z_sf = tl.zeros([N_BLK_PAD], tl.uint8)
             for prow in range(own_rows + pid, padded_rows, nprog):
                 p64 = prow.to(tl.int64)
-                sf_off = (
-                    (blk % 4)
-                    + (blk // 4) * 512
-                    + (p64 % 32) * 16
-                    + ((p64 % 128) // 32) * 4
-                    + (p64 // 128) * (128 * N_BLK)
-                )
-                tl.store(dst_sf + sf_off, z_sf, mask=blk_ok)
+                tl.store(dst_sf + _sf_swizzle_offset(p64, blk, N_BLK), z_sf, mask=blk_ok)
+    elif pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                ack_ptr = local + slot_off + ack_off + q
+                av = tl.load(ack_ptr, volatile=True)
+                while av == _SENTINEL_C:
+                    av = tl.load(ack_ptr, volatile=True)
 
 
 def _launch_reducescatter_ragged_rmsnorm(
@@ -1449,7 +1788,12 @@ def _launch_reducescatter_ragged_rmsnorm(
     lam: DepLamportRagged,
     quant_kind: str = "none",
     scale: torch.Tensor | None = None,
-    wire_bf16: bool | None = None,
+    wire_bf16: bool = False,
+    warmup_specs: list[_WarmupSpec] | None = None,
+) -> (
+    torch.Tensor
+    | tuple[torch.Tensor, torch.Tensor]
+    | tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 ):
     total_rows, lat = mixed.shape
     assert lam.rs is not None and lam.fits_rs_sizes(sizes)
@@ -1472,7 +1816,7 @@ def _launch_reducescatter_ragged_rmsnorm(
         out_sf = torch.empty(
             _aq_padded_rows(own_rows) * _aq_padded_scale_cols(lat), dtype=torch.uint8, device=dev
         )
-        dst_fp4 = out_q
+        dst_quant_bytes = out_q
         dst_sf = out_sf
         gs_ptr = scale
         p_rows = _aq_padded_rows(own_rows)
@@ -1480,47 +1824,57 @@ def _launch_reducescatter_ragged_rmsnorm(
         assert scale is not None
         out_q = torch.empty((own_rows, lat), dtype=torch.float8_e4m3fn, device=dev)
         out_sf = None
-        dst_fp4 = out_q.view(torch.uint8)
+        dst_quant_bytes = out_q.view(torch.uint8)
         dst_sf = out_bf16.view(torch.uint8)
         gs_ptr = scale
         p_rows = own_rows
     else:
         out_q = None
         out_sf = None
-        dst_fp4 = out_bf16.view(torch.uint8)
+        dst_quant_bytes = out_bf16.view(torch.uint8)
         dst_sf = out_bf16.view(torch.uint8)
         gs_ptr = norm_weight
         p_rows = own_rows
     l_pad = triton.next_power_of_2(lat)
     pdl = _ENABLE_PDL
-    use_wire_bf16 = (total_rows > _RAGGED_LARGE_THRESH) if wire_bf16 is None else bool(wire_bf16)
-    _dep_lamport_reducescatter_ragged_rmsnorm_kernel[(_ragged_grid(total_rows),)](
-        mixed.view(torch.int32),
-        norm_weight,
-        gs_ptr,
-        out_bf16,
-        dst_fp4,
-        dst_sf,
-        lam.rs.args,
-        lam.rs.state,
-        s0,
-        s1,
-        s2,
-        s3,
-        p_rows,
-        lam.rank,
-        lam.rs.max_words,
-        float(eps),
-        L=lat,
-        L_PAD=l_pad,
-        WORLD=lam.world,
-        BLOCK=1024,
-        QUANT_NVFP4=quant_nvfp4 and own_rows > 0,
-        QUANT_FP8=quant_fp8 and own_rows > 0,
-        WIRE_BF16=use_wire_bf16,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    use_wire_bf16 = bool(wire_bf16)
+    poll_elems = (l_pad // 2) if use_wire_bf16 else l_pad
+    n_warps = min(8, max(1, poll_elems // 32))
+    _dispatch_or_record(
+        _dep_lamport_reducescatter_ragged_rmsnorm_kernel,
+        (_ragged_grid(total_rows),),
+        (
+            mixed.view(torch.int32),
+            norm_weight,
+            gs_ptr,
+            out_bf16,
+            dst_quant_bytes,
+            dst_sf,
+            lam.rs.args,
+            lam.rs.state,
+            s0,
+            s1,
+            s2,
+            s3,
+            p_rows,
+            lam.rank,
+            lam.rs.max_words,
+            float(eps),
+        ),
+        dict(
+            L=lat,
+            L_PAD=l_pad,
+            WORLD=lam.world,
+            BLOCK=1024,
+            QUANT_NVFP4=quant_nvfp4,
+            QUANT_FP8=quant_fp8,
+            WIRE_BF16=use_wire_bf16,
+            USE_PDL=pdl,
+            NUM_WARPS=n_warps,
+            num_warps=n_warps,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     if quant_nvfp4:
         return out_bf16, out_q, out_sf
@@ -1536,7 +1890,7 @@ def dep_lamport_reducescatter_ragged_rmsnorm(
     eps: float,
     lam: DepLamportRagged,
     *,
-    wire_bf16: bool | None = None,
+    wire_bf16: bool = False,
 ) -> torch.Tensor:
     """Fused ragged Lamport ReduceScatter + BF16-rounded RMSNorm."""
     return _launch_reducescatter_ragged_rmsnorm(
@@ -1552,7 +1906,7 @@ def dep_lamport_reducescatter_ragged_rmsnorm_fp8(
     fp8_scale: torch.Tensor,
     lam: DepLamportRagged,
     *,
-    wire_bf16: bool | None = None,
+    wire_bf16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused ragged Lamport ReduceScatter + BF16-rounded RMSNorm + FP8 E4M3 quantization."""
     return _launch_reducescatter_ragged_rmsnorm(
@@ -1575,7 +1929,7 @@ def dep_lamport_reducescatter_ragged_rmsnorm_nvfp4(
     nvfp4_inv_scale: torch.Tensor,
     lam: DepLamportRagged,
     *,
-    wire_bf16: bool | None = None,
+    wire_bf16: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Fused ragged Lamport ReduceScatter + BF16-rounded RMSNorm + 128x4 NVFP4 quantization."""
     return _launch_reducescatter_ragged_rmsnorm(
@@ -1624,6 +1978,7 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
     WORLD: tl.constexpr,
     BLOCK: tl.constexpr,
     USE_PDL: tl.constexpr,
+    NUM_WARPS: tl.constexpr,
 ):
     """Ragged NVLink P2P fused BF16->NVFP4 quantize + packed AllGather(x_q, x_sf, ids, weights)."""
     Q_WORDS: tl.constexpr = L // 8
@@ -1636,15 +1991,16 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_slot = (slot + 2) % 3
-    prev_tot_words = tl.load(state + 3 + prev_slot)
-    prev_own_start = tl.load(state + 6 + prev_slot)
-    prev_own_end = tl.load(state + 9 + prev_slot)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_slot = (slot + _PREV_SLOT_DELTA_C) % _SLOTS_C
+    prev_tot_words = tl.load(state + _STATE_SLOT_WORDS_BASE_C + prev_slot)
+    prev_own_start = tl.load(state + _STATE_OWN_START_BASE_C + prev_slot)
+    prev_own_end = tl.load(state + _STATE_OWN_END_BASE_C + prev_slot)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
+    ack_off = slot_words.to(tl.int64) - WORLD
     row_words = Q_WORDS + SF_WORDS + 2 * topk
 
     off0 = s0 * 0
@@ -1664,7 +2020,7 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
     k_offs = tl.arange(0, 32)
     k_ok = k_offs < topk
 
-    # 1. Quantize own rows BF16 -> NVFP4 + linear SF, store locally, and push packed rows to peers.
+    # 1. Quantize own rows and push to peers, or send a 1-word IPC ACK when own_rows == 0.
     if own_rows > 0:
         gs = tl.load(gs_ptr)
         inv_gs = _rcp_approx(gs)
@@ -1675,28 +2031,9 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
             r64 = r.to(tl.int64)
             gr = own_off.to(tl.int64) + r64
             x_f = tl.load(src_bf16 + r64 * L + cols, mask=col_ok, other=0.0).to(tl.float32)
-            v_blk = tl.reshape(x_f, [N_BLK_PAD, 16])
-            block_max = tl.max(tl.abs(v_blk), axis=1)
-            sf_val = tl.minimum(gs * (block_max * rcp_6), _E4M3_MAX_C)
-            sf_code = sf_val.to(tl.float8e4nv)
-            sf_rnd = sf_code.to(tl.float32)
-            out_sc = tl.where(
-                (block_max != 0.0) & (sf_rnd > 0.0), _rcp_approx(sf_rnd * inv_gs), 0.0
-            )
-            v_sc = v_blk * out_sc[:, None]
-            v_even, v_odd = tl.split(tl.reshape(v_sc, [HALF_L_PAD, 2]))
-            codes = _e2m1x2(v_even, v_odd) & 0xFF
-            c4 = tl.reshape(codes, [Q_PAD, 4])
-            c_even, c_odd = tl.split(tl.reshape(c4, [Q_PAD, 2, 2]))
-            b0, b2 = tl.split(c_even)
-            b1, b3 = tl.split(c_odd)
-            q_w = (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to(tl.int32)
-            sf_u8 = sf_code.to(tl.uint8, bitcast=True).to(tl.int32)
-            s4 = tl.reshape(sf_u8, [SF_PAD, 4])
-            s_even, s_odd = tl.split(tl.reshape(s4, [SF_PAD, 2, 2]))
-            sb0, sb2 = tl.split(s_even)
-            sb1, sb3 = tl.split(s_odd)
-            sf_w = (sb0 | (sb1 << 8) | (sb2 << 16) | (sb3 << 24)).to(tl.int32)
+            codes, sf_u8 = _nvfp4_quant_row(x_f, gs, inv_gs, rcp_6, N_BLK_PAD, HALF_L_PAD)
+            q_w = _pack_u8_to_i32(codes, Q_PAD)
+            sf_w = _pack_u8_to_i32(sf_u8.to(tl.int32), SF_PAD)
             iv = tl.load(src_ids + r64 * topk + k_offs, mask=k_ok, other=0)
             wv = tl.load(src_w + r64 * topk + k_offs, mask=k_ok, other=0)
             qp = tl.where(q_w == _SENTINEL_C, _FALLBACK_FP4_C, q_w)
@@ -1716,10 +2053,20 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
                     tl.store(p_row + Q_WORDS + sf_idx, sfp, mask=sf_ok)
                     tl.store(p_row + Q_WORDS + SF_WORDS + k_offs, ip, mask=k_ok)
                     tl.store(p_row + Q_WORDS + SF_WORDS + topk + k_offs, wp, mask=k_ok)
+    elif pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
+                tl.atomic_xchg(
+                    peer + slot_off + ack_off + rank,
+                    _ACK_VAL_C,
+                    sem="release",
+                    scope="sys",
+                )
 
-    # 2. Clear previous slot's peer ranges only (skip [prev_own_start..prev_own_end), which is never polled).
+    # 2. Clear previous slot's peer ranges and ACK tail back to SENTINEL and advance state.
     offs = tl.arange(0, BLOCK)
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = prev_slot.to(tl.int64) * slot_words
     for start in range(pid * BLOCK, prev_own_start, nprog * BLOCK):
         w = start + offs
         tl.store(
@@ -1735,18 +2082,27 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
             tl.full([BLOCK], _SENTINEL_C, tl.int32),
             mask=w < tail_words,
         )
+    if pid == 0:
+        for q in tl.static_range(WORLD):
+            if q != rank:
+                tl.atomic_xchg(
+                    local + prev_off + ack_off + q,
+                    _SENTINEL_C,
+                    sem="relaxed",
+                    scope="sys",
+                )
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
         own_start_w = own_off * row_words
         own_end_w = (own_off + own_rows) * row_words
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 3 + slot, tot_words)
-        tl.store(state + 6 + slot, own_start_w)
-        tl.store(state + 9 + slot, own_end_w)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_SLOT_WORDS_BASE_C + slot, tot_words)
+        tl.store(state + _STATE_OWN_START_BASE_C + slot, own_start_w)
+        tl.store(state + _STATE_OWN_END_BASE_C + slot, own_end_w)
+        tl.store(state + _STATE_TICKET_C, 0)
 
-    # 3. Poll each non-empty peer q != rank row-by-row and unpack into (dst_q, dst_sf, dst_ids, dst_w).
+    # 3. Poll each peer q != rank (payload when sq > 0, or 1-word ACK when sq == 0).
     for q in tl.static_range(WORLD):
         if q != rank:
             sq = s0 if q == 0 else (s1 if q == 1 else (s2 if q == 2 else s3))
@@ -1792,26 +2148,47 @@ def _dep_lamport_allgather_ragged_nvfp4_kernel(
                             + tl.sum(((vi == _SENTINEL_C) & k_ok).to(tl.int32), axis=0)
                             + tl.sum(((vw == _SENTINEL_C) & k_ok).to(tl.int32), axis=0)
                         )
+                    if Q_PAD < NUM_WARPS * 32 or SF_PAD < NUM_WARPS * 32 or 32 < NUM_WARPS * 32:
+                        tl.debug_barrier()
+                    if Q_PAD < NUM_WARPS * 32:
+                        vq = tl.load(p_row + q_idx, mask=q_ok, other=0, volatile=True)
+                    if SF_PAD < NUM_WARPS * 32:
+                        vsf = tl.load(p_row + Q_WORDS + sf_idx, mask=sf_ok, other=0, volatile=True)
+                    if 32 < NUM_WARPS * 32:
+                        vi = tl.load(
+                            p_row + Q_WORDS + SF_WORDS + k_offs, mask=k_ok, other=0, volatile=True
+                        )
+                        vw = tl.load(
+                            p_row + Q_WORDS + SF_WORDS + topk + k_offs,
+                            mask=k_ok,
+                            other=0,
+                            volatile=True,
+                        )
                     tl.store(dst_q_i32 + gr * Q_WORDS + q_idx, vq, mask=q_ok)
                     tl.store(dst_sf_i32 + gr * SF_WORDS + sf_idx, vsf, mask=sf_ok)
                     tl.store(dst_ids + gr * topk + k_offs, vi, mask=k_ok)
                     tl.store(dst_w + gr * topk + k_offs, vw, mask=k_ok)
+            elif pid == 0:
+                ack_ptr = local + slot_off + ack_off + q
+                av = tl.load(ack_ptr, volatile=True)
+                while av == _SENTINEL_C:
+                    av = tl.load(ack_ptr, volatile=True)
 
 
-def dep_lamport_allgather_ragged_nvfp4(
+def _launch_allgather_ragged_nvfp4(
     latent: torch.Tensor,
     inv_scale_1: torch.Tensor,
     ids: torch.Tensor,
     weights: torch.Tensor,
     sizes: list[int],
     lam: DepLamportRagged,
+    warmup_specs: list[_WarmupSpec] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Ragged fused BF16->NVFP4 quantize + NVLink P2P AllGather(x_q, x_sf, ids, weights)."""
     rows, lat = latent.shape
     topk = ids.shape[1]
     assert lam.fits_sizes(sizes) and sizes[lam.rank] == rows
     assert latent.dtype == torch.bfloat16 and lat == lam.latent and lat % 64 == 0 and topk <= 32
-    assert ids.dtype == torch.int32 and ids.shape == (rows, topk) and topk <= lam.topk
+    assert ids.dtype == torch.int32 and ids.shape == (rows, topk) and topk == lam.topk
     assert weights.dtype == torch.float32 and weights.shape == (rows, topk)
     latent = latent.contiguous()
     ids = ids.contiguous()
@@ -1827,44 +2204,69 @@ def dep_lamport_allgather_ragged_nvfp4(
     out_ids = torch.empty((total_rows, topk), dtype=torch.int32, device=dev)
     out_w = torch.empty((total_rows, topk), dtype=torch.float32, device=dev)
     pdl = _ENABLE_PDL
-    _dep_lamport_allgather_ragged_nvfp4_kernel[(_ragged_grid(total_rows),)](
-        latent,
-        inv_scale_1,
-        ids,
-        weights.view(torch.int32),
-        out_q.view(torch.int32),
-        out_sf.view(torch.int32),
-        out_ids,
-        out_w.view(torch.int32),
-        lam.ag.args,
-        lam.ag.state,
-        s0,
-        s1,
-        s2,
-        s3,
-        topk,
-        lam.rank,
-        lam.ag.max_words,
-        L=lat,
-        L_PAD=triton.next_power_of_2(lat),
-        WORLD=lam.world,
-        BLOCK=1024,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lamport_allgather_ragged_nvfp4_kernel,
+        (_ragged_grid(total_rows),),
+        (
+            latent,
+            inv_scale_1,
+            ids,
+            weights.view(torch.int32),
+            out_q.view(torch.int32),
+            out_sf.view(torch.int32),
+            out_ids,
+            out_w.view(torch.int32),
+            lam.ag.args,
+            lam.ag.state,
+            s0,
+            s1,
+            s2,
+            s3,
+            topk,
+            lam.rank,
+            lam.ag.max_words,
+        ),
+        dict(
+            L=lat,
+            L_PAD=triton.next_power_of_2(lat),
+            WORLD=lam.world,
+            BLOCK=1024,
+            USE_PDL=pdl,
+            NUM_WARPS=8,
+            num_warps=8,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out_q, out_sf.view(-1), out_ids, out_w
 
 
+def dep_lamport_allgather_ragged_nvfp4(
+    latent: torch.Tensor,
+    inv_scale_1: torch.Tensor,
+    ids: torch.Tensor,
+    weights: torch.Tensor,
+    sizes: list[int],
+    lam: DepLamportRagged,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Ragged fused BF16->NVFP4 quantize + NVLink P2P AllGather(x_q, x_sf, ids, weights)."""
+    return _launch_allgather_ragged_nvfp4(latent, inv_scale_1, ids, weights, sizes, lam)
+
+
 def build_dep_lamport_ragged(
-    mapping,
+    mapping: Mapping,
     latent: int,
     topk: int,
     max_rank_rows: int,
     max_total_rows: int,
     device: torch.device,
 ) -> DepLamportRagged | None:
-    """Build and warm up dedicated IPC ring for ragged DEP prefill / mixed-step packed AllGather."""
+    """Build and warm up dedicated IPC rings for ragged DEP packed AllGather and ReduceScatter.
+
+    All TP ranks must invoke this function collectively with identical arguments before CUDA
+    graph capture. Returns `None` if AG ring setup or consensus warmup fails. If only RS ring
+    setup fails, returns an AG-only handle with `rs=None` and `max_rs_rank_rows=0`.
+    """
     rank, world = mapping.tp_rank, mapping.tp_size
     if world not in (2, 4) or latent % 2 != 0 or max_rank_rows <= 0 or max_total_rows <= 0:
         return None
@@ -1873,23 +2275,23 @@ def build_dep_lamport_ragged(
     dist = Distributed.get(mapping)
     ag = None
     rs = None
-    max_rs_rank = min(max_rank_rows, 8192)
+    max_rs_rank = min(max_rank_rows, max_total_rows, 8192)
     alloc_ok = False
     try:
-        max_ag_words = max_total_rows * (latent // 2 + 2 * topk)
+        max_ag_words = max_total_rows * (latent // 2 + 2 * topk) + world
         ag = _build_ring(mapping, max_ag_words, device)
         if ag is not None:
-            max_rs_words = world * max_rs_rank * latent
+            max_rs_words = world * max_rs_rank * latent + world
             try:
                 rs = _build_ring(mapping, max_rs_words, device)
-            except Exception as rs_err:  # noqa: BLE001
+            except _RING_INIT_ERRORS as rs_err:
                 logger.warning(
                     f"Nemotron Shortcut DEP Ragged RS ring disabled ({type(rs_err).__name__}: {rs_err})"
                 )
                 rs = None
             torch.cuda.synchronize()
             alloc_ok = True
-    except Exception as error:  # noqa: BLE001 (fall back to NCCL)
+    except _RING_INIT_ERRORS as error:
         logger.warning(
             f"Nemotron Shortcut DEP Ragged Lamport init disabled ({type(error).__name__}: {error})"
         )
@@ -1910,43 +2312,64 @@ def build_dep_lamport_ragged(
         rs=rs,
         max_rs_rank_rows=max_rs_rank if rs is not None else 0,
     )
-    warm_ok = False
-    try:
-        warm_sizes = [2 if r == 0 else 1 for r in range(world)]
+
+    def _prepare_warmup(specs: list[_WarmupSpec]) -> None:
+        warm_sizes = _select_ragged_warm_sizes(world, max_rank_rows, max_total_rows)
         w_r = warm_sizes[rank]
         w_lat = torch.zeros((w_r, latent), dtype=torch.bfloat16, device=device)
         w_ids = torch.zeros((w_r, topk), dtype=torch.int32, device=device)
         w_w = torch.zeros((w_r, topk), dtype=torch.float32, device=device)
-        dep_lamport_allgather_ragged(w_lat, w_ids, w_w, warm_sizes, lam)
+        _launch_allgather_ragged(w_lat, w_ids, w_w, warm_sizes, lam, warmup_specs=specs)
         if latent % 64 == 0 and topk <= 32:
             w_gs = torch.ones((1,), dtype=torch.float32, device=device)
-            dep_lamport_allgather_ragged_nvfp4(w_lat, w_gs, w_ids, w_w, warm_sizes, lam)
+            _launch_allgather_ragged_nvfp4(
+                w_lat, w_gs, w_ids, w_w, warm_sizes, lam, warmup_specs=specs
+            )
         if rs is not None:
             w_mix = torch.zeros((sum(warm_sizes), latent), dtype=torch.float32, device=device)
-            dep_lamport_reducescatter_ragged(w_mix, warm_sizes, lam)
+            _launch_reducescatter_ragged(w_mix, warm_sizes, lam, warmup_specs=specs)
             if latent % 64 == 0:
                 w_nw = torch.ones((latent,), dtype=torch.bfloat16, device=device)
                 w_gs = torch.ones((1,), dtype=torch.float32, device=device)
                 for wire_bf16 in (False, True):
-                    dep_lamport_reducescatter_ragged_rmsnorm(
-                        w_mix, warm_sizes, w_nw, 1e-6, lam, wire_bf16=wire_bf16
+                    _launch_reducescatter_ragged_rmsnorm(
+                        w_mix,
+                        warm_sizes,
+                        w_nw,
+                        1e-6,
+                        lam,
+                        quant_kind="none",
+                        wire_bf16=wire_bf16,
+                        warmup_specs=specs,
                     )
-                    dep_lamport_reducescatter_ragged_rmsnorm_fp8(
-                        w_mix, warm_sizes, w_nw, 1e-6, w_gs, lam, wire_bf16=wire_bf16
+                    _launch_reducescatter_ragged_rmsnorm(
+                        w_mix,
+                        warm_sizes,
+                        w_nw,
+                        1e-6,
+                        lam,
+                        quant_kind="fp8",
+                        scale=w_gs,
+                        wire_bf16=wire_bf16,
+                        warmup_specs=specs,
                     )
-                    dep_lamport_reducescatter_ragged_rmsnorm_nvfp4(
-                        w_mix, warm_sizes, w_nw, 1e-6, w_gs, lam, wire_bf16=wire_bf16
+                    _launch_reducescatter_ragged_rmsnorm(
+                        w_mix,
+                        warm_sizes,
+                        w_nw,
+                        1e-6,
+                        lam,
+                        quant_kind="nvfp4",
+                        scale=w_gs,
+                        wire_bf16=wire_bf16,
+                        warmup_specs=specs,
                     )
-        torch.cuda.synchronize()
-        warm_ok = True
-    except Exception as error:  # noqa: BLE001 (fall back to NCCL)
-        logger.warning(
-            f"Nemotron Shortcut DEP Ragged Lamport warmup disabled ({type(error).__name__}: {error})"
-        )
-    if not all(dist.tp_allgather(warm_ok)):
+
+    if not _run_warmup_specs(dist, rank, "Nemotron Shortcut DEP Ragged Lamport", _prepare_warmup):
         return None
+    mode = "packed AG/RS" if rs is not None else "packed AG-only"
     logger.info(
-        f"Nemotron Shortcut DEP{world} Ragged Lamport packed AG/RS active "
+        f"Nemotron Shortcut DEP{world} Ragged Lamport {mode} active "
         f"(rank {rank}, max_rank_rows={max_rank_rows}, max_total_rows={max_total_rows}, "
         f"max_rs_rank={lam.max_rs_rank_rows})"
     )
@@ -1954,7 +2377,7 @@ def build_dep_lamport_ragged(
 
 
 def build_dep_lamport(
-    mapping, latent: int, topk: int, max_rows: int, device: torch.device
+    mapping: Mapping, latent: int, topk: int, max_rows: int, device: torch.device
 ) -> DepLamport | None:
     """Build and warm up per-rank IPC rings for attention-DP MoE exchange."""
     rank, world = mapping.tp_rank, mapping.tp_size
@@ -1975,7 +2398,7 @@ def build_dep_lamport(
         if ag is not None and rs is not None:
             torch.cuda.synchronize()
             alloc_ok = True
-    except Exception as error:  # noqa: BLE001 (fall back to NCCL)
+    except _RING_INIT_ERRORS as error:
         logger.warning(
             f"Nemotron Shortcut DEP Lamport init disabled ({type(error).__name__}: {error})"
         )
@@ -1990,29 +2413,28 @@ def build_dep_lamport(
         ag=ag,
         rs=rs,
     )
-    warm_ok = False
-    try:
+
+    def _prepare_warmup(specs: list[_WarmupSpec]) -> None:
         w_lat = torch.zeros((1, latent), dtype=torch.bfloat16, device=device)
         w_gs = torch.ones((1,), dtype=torch.float32, device=device)
         w_ids = torch.zeros((1, topk), dtype=torch.int32, device=device)
         w_w = torch.zeros((1, topk), dtype=torch.float32, device=device)
-        dep_lamport_allgather(w_lat, w_ids, w_w, lam)
+        _launch_allgather(w_lat, w_ids, w_w, lam, warmup_specs=specs)
         if latent % 64 == 0:
-            dep_lamport_allgather_nvfp4(w_lat, w_gs, w_ids, w_w, lam)
+            _launch_allgather_nvfp4(w_lat, w_gs, w_ids, w_w, lam, warmup_specs=specs)
         w_mix = torch.zeros((world, latent), dtype=torch.float32, device=device)
-        dep_lamport_reducescatter(w_mix, lam)
+        _launch_reducescatter(w_mix, lam, warmup_specs=specs)
         if latent % 64 == 0:
             w_nw = torch.ones((latent,), dtype=torch.bfloat16, device=device)
-            dep_lamport_reducescatter_rmsnorm(w_mix, w_nw, 1e-6, lam)
-            dep_lamport_reducescatter_rmsnorm_nvfp4(w_mix, w_nw, 1e-6, w_gs, lam)
-            dep_lamport_reducescatter_rmsnorm_fp8(w_mix, w_nw, 1e-6, w_gs, lam)
-        torch.cuda.synchronize()
-        warm_ok = True
-    except Exception as error:  # noqa: BLE001 (fall back to NCCL)
-        logger.warning(
-            f"Nemotron Shortcut DEP Lamport warmup disabled ({type(error).__name__}: {error})"
-        )
-    if not all(dist.tp_allgather(warm_ok)):
+            _launch_reducescatter_rmsnorm(w_mix, w_nw, 1e-6, lam, warmup_specs=specs)
+            _launch_reducescatter_rmsnorm(
+                w_mix, w_nw, 1e-6, lam, quant_kind="nvfp4", scale=w_gs, warmup_specs=specs
+            )
+            _launch_reducescatter_rmsnorm(
+                w_mix, w_nw, 1e-6, lam, quant_kind="fp8", scale=w_gs, warmup_specs=specs
+            )
+
+    if not _run_warmup_specs(dist, rank, "Nemotron Shortcut DEP Lamport", _prepare_warmup):
         return None
     logger.info(
         f"Nemotron Shortcut DEP{world} Lamport MoE comm active "
@@ -2058,8 +2480,8 @@ def _dep_lmhead_allgather_fp8_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_share = tl.load(state + 1)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_share = tl.load(state + _STATE_PREV_SHARE_C)
     inv_scale = tl.math.div_rn(1.0, tl.load(scale_ptr))
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
@@ -2077,32 +2499,12 @@ def _dep_lmhead_allgather_fp8_kernel(
         v1 = tl.load(src_bf16 + base + 1, mask=mw, other=0.0).to(tl.float32) * inv_scale
         v2 = tl.load(src_bf16 + base + 2, mask=mw, other=0.0).to(tl.float32) * inv_scale
         v3 = tl.load(src_bf16 + base + 3, mask=mw, other=0.0).to(tl.float32) * inv_scale
-        q0 = (
-            tl.clamp(v0, -_E4M3_MAX_C, _E4M3_MAX_C)
-            .to(tl.float8e4nv)
-            .to(tl.uint8, bitcast=True)
-            .to(tl.int32)
-        )
-        q1 = (
-            tl.clamp(v1, -_E4M3_MAX_C, _E4M3_MAX_C)
-            .to(tl.float8e4nv)
-            .to(tl.uint8, bitcast=True)
-            .to(tl.int32)
-        )
-        q2 = (
-            tl.clamp(v2, -_E4M3_MAX_C, _E4M3_MAX_C)
-            .to(tl.float8e4nv)
-            .to(tl.uint8, bitcast=True)
-            .to(tl.int32)
-        )
-        q3 = (
-            tl.clamp(v3, -_E4M3_MAX_C, _E4M3_MAX_C)
-            .to(tl.float8e4nv)
-            .to(tl.uint8, bitcast=True)
-            .to(tl.int32)
-        )
+        q0 = _f32_to_e4m3_preserve_nan(v0).to(tl.uint8, bitcast=True).to(tl.int32)
+        q1 = _f32_to_e4m3_preserve_nan(v1).to(tl.uint8, bitcast=True).to(tl.int32)
+        q2 = _f32_to_e4m3_preserve_nan(v2).to(tl.uint8, bitcast=True).to(tl.int32)
+        q3 = _f32_to_e4m3_preserve_nan(v3).to(tl.uint8, bitcast=True).to(tl.int32)
         word = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24)
-        wp = tl.where(word == _SENTINEL_C, _FALLBACK_FP4_C, word)
+        wp = tl.where(word == _SENTINEL_C, _FALLBACK_FP8_C, word)
         tl.store(own_dst + w, wp, mask=mw)
         for q in tl.static_range(WORLD):
             if q != rank:
@@ -2110,7 +2512,7 @@ def _dep_lmhead_allgather_fp8_kernel(
                 tl.store(peer + slot_off + own0 + w, wp, mask=mw)
 
     # 2. Clear previous slot's peer shares back to SENTINEL.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -2138,11 +2540,11 @@ def _dep_lmhead_allgather_fp8_kernel(
                 tl.store(q_dst + w, v, mask=mw)
 
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_PREV_SHARE_C, share)
+        tl.store(state + _STATE_TICKET_C, 0)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
@@ -2167,8 +2569,8 @@ def _dep_lmhead_alltoall_transpose_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_share = tl.load(state + 1)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_share = tl.load(state + _STATE_PREV_SHARE_C)
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
@@ -2203,7 +2605,7 @@ def _dep_lmhead_alltoall_transpose_kernel(
         tl.store(dst_i32 + row.to(tl.int64) * full_vw64 + own_col0 + col.to(tl.int64), vp, mask=mw)
 
     # 2. Clear previous slot's peer shares back to SENTINEL.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for q in tl.static_range(WORLD):
         if q != rank:
             q0 = q * prev_share.to(tl.int64)
@@ -2237,19 +2639,21 @@ def _dep_lmhead_alltoall_transpose_kernel(
                 )
 
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, share)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_PREV_SHARE_C, share)
+        tl.store(state + _STATE_TICKET_C, 0)
     if USE_PDL:
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def dep_lmhead_allgather_fp8(
-    x: torch.Tensor, input_scale: torch.Tensor, lam: DepLmHeadLamport
+def _launch_lmhead_allgather_fp8(
+    x: torch.Tensor,
+    input_scale: torch.Tensor,
+    lam: DepLmHeadLamport,
+    warmup_specs: list[_WarmupSpec] | None = None,
 ) -> torch.Tensor:
-    """Quantize [m, H] BF16 -> FP8 E4M3 and all-gather to [world * m, H] FP8 via NVLink IPC."""
     assert x.ndim == 2 and x.dtype == torch.bfloat16
     m, h = x.shape
     assert h == lam.hidden and h % 4 == 0 and 0 < m <= lam.max_rows
@@ -2259,55 +2663,85 @@ def dep_lmhead_allgather_fp8(
     assert share * lam.world <= lam.ag.max_words
     dst = torch.empty((lam.world * m, h), dtype=torch.float8_e4m3fn, device=x.device)
     pdl = _ENABLE_PDL
-    _dep_lmhead_allgather_fp8_kernel[(_PROGRAMS,)](
-        x,
-        input_scale,
-        dst.view(torch.int32),
-        lam.ag.args,
-        lam.ag.state,
-        m,
-        share,
-        lam.rank,
-        lam.ag.max_words,
-        WORLD=lam.world,
-        BLOCK=_BLOCK,
-        USE_PDL=pdl,
-        num_warps=4,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lmhead_allgather_fp8_kernel,
+        (_PROGRAMS,),
+        (
+            x,
+            input_scale,
+            dst.view(torch.int32),
+            lam.ag.args,
+            lam.ag.state,
+            m,
+            share,
+            lam.rank,
+            lam.ag.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            BLOCK=_BLOCK,
+            USE_PDL=pdl,
+            num_warps=4,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return dst
 
 
-def dep_lmhead_alltoall_transpose(shard_out: torch.Tensor, lam: DepLmHeadLamport) -> torch.Tensor:
-    """AllToAll [world * m, V_shard] -> [m, world * V_shard] directly transposed via NVLink IPC."""
+def dep_lmhead_allgather_fp8(
+    x: torch.Tensor, input_scale: torch.Tensor, lam: DepLmHeadLamport
+) -> torch.Tensor:
+    """Quantize [m, H] BF16 -> FP8 E4M3 and all-gather to [world * m, H] FP8 via NVLink IPC."""
+    return _launch_lmhead_allgather_fp8(x, input_scale, lam)
+
+
+def _launch_lmhead_alltoall_transpose(
+    shard_out: torch.Tensor,
+    lam: DepLmHeadLamport,
+    warmup_specs: list[_WarmupSpec] | None = None,
+) -> torch.Tensor:
     assert shard_out.ndim == 2 and shard_out.shape[0] % lam.world == 0
+    assert shard_out.dtype in _LMHEAD_LOGIT_DTYPES
     m = shard_out.shape[0] // lam.world
     v_shard = shard_out.shape[1]
     assert v_shard == lam.vocab_shard and lam.fits_rows(m, shard_out.element_size())
     assert (v_shard * shard_out.element_size()) % 4 == 0
-    shard_out = shard_out.contiguous()
+    shard_i32 = _as_i32_view(shard_out)
     vw = (v_shard * shard_out.element_size()) // 4
     share = m * vw
     assert share * lam.world <= lam.a2a.max_words
     out = torch.empty((m, lam.world * v_shard), dtype=shard_out.dtype, device=shard_out.device)
     pdl = _ENABLE_PDL
-    _dep_lmhead_alltoall_transpose_kernel[(_PROGRAMS,)](
-        shard_out.view(torch.int32),
-        out.view(torch.int32),
-        lam.a2a.args,
-        lam.a2a.state,
-        m,
-        vw,
-        share,
-        lam.rank,
-        lam.a2a.max_words,
-        WORLD=lam.world,
-        BLOCK=1024,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lmhead_alltoall_transpose_kernel,
+        (_PROGRAMS,),
+        (
+            shard_i32,
+            out.view(torch.int32),
+            lam.a2a.args,
+            lam.a2a.state,
+            m,
+            vw,
+            share,
+            lam.rank,
+            lam.a2a.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            BLOCK=1024,
+            USE_PDL=pdl,
+            num_warps=8,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out
+
+
+def dep_lmhead_alltoall_transpose(shard_out: torch.Tensor, lam: DepLmHeadLamport) -> torch.Tensor:
+    """AllToAll [world * m, V_shard] -> [m, world * V_shard] directly transposed via NVLink IPC."""
+    return _launch_lmhead_alltoall_transpose(shard_out, lam)
 
 
 @triton.jit(do_not_specialize=["m", "v_shard", "rank", "slot_words"])
@@ -2330,8 +2764,8 @@ def _dep_lmhead_argmax_exchange_kernel(
     nprog = tl.num_programs(0)
     if USE_PDL:
         gdc_wait_with_memory_clobber()
-    slot = tl.load(state)
-    prev_tot = tl.load(state + 1)
+    slot = tl.load(state + _STATE_SLOT_C)
+    prev_tot = tl.load(state + _STATE_PREV_SHARE_C)
     offs = tl.arange(0, BLOCK)
     local = tl.load(args + rank).to(tl.pointer_type(tl.int32))
     slot_off = slot.to(tl.int64) * slot_words
@@ -2371,6 +2805,7 @@ def _dep_lmhead_argmax_exchange_kernel(
                         best_col = tl.min(tl.where((val == cmax) & mc, col, 0x7FFFFFFF), axis=0)
                     elif (cmax == best_val) & (best_col == 0x7FFFFFFF):
                         best_col = tl.min(tl.where((val == cmax) & mc, col, 0x7FFFFFFF), axis=0)
+        best_val = tl.where(best_val == 0.0, 0.0, best_val)
         v_bits = best_val.to(tl.uint32, bitcast=True)
         v_neg = (v_bits >> 31) != 0
         v_flip = tl.where(
@@ -2383,23 +2818,22 @@ def _dep_lmhead_argmax_exchange_kernel(
             tl.full([], 0x7FFFFFFF, tl.int32),
             (gbase + best_col.to(tl.int64)).to(tl.int32),
         )
-        key_s = tl.where(best_key == _SENTINEL_C, _SENTINEL_C + 1, best_key)
         peer = tl.load(args + q).to(tl.pointer_type(tl.int32))
         dst = peer + slot_off + (rank * SPLITS + s_idx).to(tl.int64) * share64 + r.to(tl.int64) * 2
-        tl.atomic_xchg(dst, key_s, sem="release", scope="sys")
+        tl.atomic_xchg(dst, best_key, sem="release", scope="sys")
         tl.atomic_xchg(dst + 1, best_gidx, sem="release", scope="sys")
 
-    # 2. Clear previous slot back to SENTINEL and advance slot state.
-    prev_off = ((slot + 2) % 3).to(tl.int64) * slot_words
+    # 2. Clear previous slot back to out-of-domain argmax sentinel and advance slot state.
+    prev_off = ((slot + _PREV_SLOT_DELTA_C) % _SLOTS_C).to(tl.int64) * slot_words
     for w in range(pid, prev_tot, nprog):
-        tl.atomic_xchg(local + prev_off + w, _SENTINEL_C, sem="relaxed", scope="sys")
+        tl.atomic_xchg(local + prev_off + w, _ARGMAX_SENTINEL_I32_C, sem="relaxed", scope="sys")
     cur_tot = WORLD * SPLITS * share
     tl.debug_barrier()
-    ticket = tl.atomic_add(state + 2, 1, sem="acq_rel", scope="gpu")
+    ticket = tl.atomic_add(state + _STATE_TICKET_C, 1, sem="acq_rel", scope="gpu")
     if ticket == nprog - 1:
-        tl.store(state, (slot + 1) % 3)
-        tl.store(state + 1, cur_tot)
-        tl.store(state + 2, 0)
+        tl.store(state + _STATE_SLOT_C, (slot + 1) % _SLOTS_C)
+        tl.store(state + _STATE_PREV_SHARE_C, cur_tot)
+        tl.store(state + _STATE_TICKET_C, 0)
 
     # 3. For each own row r in [0..m), poll all WORLD*SPLITS partials and write global argmax.
     for r in range(pid, m, nprog):
@@ -2408,10 +2842,10 @@ def _dep_lmhead_argmax_exchange_kernel(
         for ps in tl.static_range(WORLD * SPLITS):
             p_ptr = local + slot_off + ps * share64 + r2
             kv = tl.load(p_ptr, volatile=True)
-            while kv == _SENTINEL_C:
+            while kv == _ARGMAX_SENTINEL_I32_C:
                 kv = tl.load(p_ptr, volatile=True)
             iv = tl.load(p_ptr + 1, volatile=True)
-            while iv == _SENTINEL_C:
+            while iv == _ARGMAX_SENTINEL_I32_C:
                 iv = tl.load(p_ptr + 1, volatile=True)
             ku = kv.to(tl.uint32, bitcast=True)
             iu = iv.to(tl.uint32, bitcast=True)
@@ -2424,11 +2858,14 @@ def _dep_lmhead_argmax_exchange_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def dep_lmhead_argmax_exchange(
-    shard_out: torch.Tensor, lam: DepLmHeadLamport, out: torch.Tensor | None = None
+def _launch_lmhead_argmax_exchange(
+    shard_out: torch.Tensor,
+    lam: DepLmHeadLamport,
+    out: torch.Tensor | None = None,
+    warmup_specs: list[_WarmupSpec] | None = None,
 ) -> torch.Tensor:
-    """Split-V local shard argmax + NVLink P2P reduction -> [m] int32 greedy tokens (zero full-vocab A2A)."""
     assert shard_out.ndim == 2 and shard_out.shape[0] % lam.world == 0
+    assert shard_out.dtype in _LMHEAD_LOGIT_DTYPES
     m = shard_out.shape[0] // lam.world
     v_shard = shard_out.shape[1]
     assert v_shard == lam.vocab_shard and 0 < m <= lam.max_rows
@@ -2449,27 +2886,41 @@ def dep_lmhead_argmax_exchange(
     assert lam.world * splits * m * 2 <= lam.arg.max_words
     nprog = min(_PROGRAMS, total_rows * splits)
     pdl = _ENABLE_PDL
-    _dep_lmhead_argmax_exchange_kernel[(nprog,)](
-        shard_out,
-        out,
-        lam.arg.args,
-        lam.arg.state,
-        m,
-        v_shard,
-        lam.rank,
-        lam.arg.max_words,
-        WORLD=lam.world,
-        SPLITS=splits,
-        BLOCK=2048,
-        USE_PDL=pdl,
-        num_warps=8,
-        launch_pdl=pdl,
+    _dispatch_or_record(
+        _dep_lmhead_argmax_exchange_kernel,
+        (nprog,),
+        (
+            shard_out,
+            out,
+            lam.arg.args,
+            lam.arg.state,
+            m,
+            v_shard,
+            lam.rank,
+            lam.arg.max_words,
+        ),
+        dict(
+            WORLD=lam.world,
+            SPLITS=splits,
+            BLOCK=2048,
+            USE_PDL=pdl,
+            num_warps=8,
+            launch_pdl=pdl,
+        ),
+        warmup_specs,
     )
     return out
 
 
+def dep_lmhead_argmax_exchange(
+    shard_out: torch.Tensor, lam: DepLmHeadLamport, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Split-V local shard argmax + NVLink P2P reduction -> [m] int32 greedy tokens (zero full-vocab A2A)."""
+    return _launch_lmhead_argmax_exchange(shard_out, lam, out=out)
+
+
 def build_dep_lmhead_lamport(
-    mapping,
+    mapping: Mapping,
     hidden: int,
     vocab_shard: int,
     elem_bytes: int,
@@ -2498,11 +2949,11 @@ def build_dep_lmhead_lamport(
         if ag is not None:
             a2a = _build_ring(mapping, max_a2a_words, device)
         if ag is not None and a2a is not None:
-            arg = _build_ring(mapping, max_arg_words, device)
+            arg = _build_ring(mapping, max_arg_words, device, sentinel=_ARGMAX_SENTINEL)
         if ag is not None and a2a is not None and arg is not None:
             torch.cuda.synchronize()
             alloc_ok = True
-    except Exception as error:  # noqa: BLE001 (fall back to NCCL)
+    except _RING_INIT_ERRORS as error:
         logger.warning(
             f"Nemotron Shortcut DEP Lamport LMHead init disabled ({type(error).__name__}: {error})"
         )
@@ -2519,33 +2970,28 @@ def build_dep_lmhead_lamport(
         a2a=a2a,
         arg=arg,
     )
-    warm_ok = False
-    try:
+
+    def _prepare_warmup(specs: list[_WarmupSpec]) -> None:
         w_x = torch.zeros((1, hidden), dtype=torch.bfloat16, device=device)
         w_s = torch.ones((1,), dtype=torch.float32, device=device)
-        dep_lmhead_allgather_fp8(w_x, w_s, lam)
+        _launch_lmhead_allgather_fp8(w_x, w_s, lam, warmup_specs=specs)
         out_dtype = torch.float32 if elem_bytes == 4 else torch.bfloat16
         w_sh = torch.zeros((world, vocab_shard), dtype=out_dtype, device=device)
-        dep_lmhead_alltoall_transpose(w_sh, lam)
+        _launch_lmhead_alltoall_transpose(w_sh, lam, warmup_specs=specs)
         for wm in (1, 8, 16, 32):
             if wm <= max_rows:
                 w_m = torch.zeros((world * wm, vocab_shard), dtype=out_dtype, device=device)
-                dep_lmhead_argmax_exchange(w_m, lam)
+                _launch_lmhead_argmax_exchange(w_m, lam, warmup_specs=specs)
                 if elem_bytes == 4:
                     w_m16 = torch.zeros(
                         (world * wm, vocab_shard), dtype=torch.bfloat16, device=device
                     )
-                    dep_lmhead_argmax_exchange(w_m16, lam)
-        if elem_bytes == 4:
+                    _launch_lmhead_argmax_exchange(w_m16, lam, warmup_specs=specs)
+        if elem_bytes == 4 and vocab_shard % 2 == 0:
             w_sh16 = torch.zeros((world, vocab_shard), dtype=torch.bfloat16, device=device)
-            dep_lmhead_alltoall_transpose(w_sh16, lam)
-        torch.cuda.synchronize()
-        warm_ok = True
-    except Exception as error:  # noqa: BLE001 (fall back to NCCL)
-        logger.warning(
-            f"Nemotron Shortcut DEP Lamport LMHead warmup disabled ({type(error).__name__}: {error})"
-        )
-    if not all(dist.tp_allgather(warm_ok)):
+            _launch_lmhead_alltoall_transpose(w_sh16, lam, warmup_specs=specs)
+
+    if not _run_warmup_specs(dist, rank, "Nemotron Shortcut DEP Lamport LMHead", _prepare_warmup):
         return None
     logger.info(
         f"Nemotron Shortcut DEP{world} Lamport LMHead active "
