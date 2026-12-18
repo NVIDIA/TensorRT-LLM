@@ -54,6 +54,38 @@ def _check_cuda_object_roots(comm, group, global_root):
         assert comm.pp_gather("payload", dst=1) == global_root
 
 
+def _plain(value):
+    # Keep the kind and dtype, so a tensor that comes back as a list fails.
+    if isinstance(value, torch.Tensor):
+        return ("tensor", str(value.dtype), value.tolist())
+    return value
+
+
+def _check_allgather(comm, rank):
+    """allgather enters one collective on every rank, so ranks may pass
+    payloads that differ in kind or shape, as with MPIDist.allgather."""
+    comm._cuda_obj_pgs = {}
+    comm.mapping = SimpleNamespace(world_size=4)
+    mixed = [torch.tensor([1, 2]), None, {"rank": 2}, torch.arange(5)]
+    assert [_plain(v) for v in comm.allgather(mixed[rank])] == [_plain(v) for v in mixed]
+    same = [torch.arange(3) + 10 * r for r in range(4)]
+    assert [_plain(v) for v in comm.allgather(same[rank])] == [_plain(v) for v in same]
+
+    # With a CUDA object group, tensors go through the object path too.
+    def capture(obj, pg):
+        return [("cuda", obj, pg)]
+
+    group = object()
+    comm._cuda_obj_pgs = {"world": group}
+    payload = torch.arange(3)
+    with (
+        patch.object(torch.cuda, "is_current_stream_capturing", return_value=False),
+        patch.object(comm, "_cuda_allgather_object", capture),
+        patch.object(dist, "all_gather_object", side_effect=AssertionError("CPU path used")),
+    ):
+        assert comm.allgather(payload) == [("cuda", payload, group)]
+
+
 def _check_subgroups(rank, rendezvous):
     dist.init_process_group(
         "gloo",
@@ -91,6 +123,8 @@ def _check_subgroups(rank, rendezvous):
             assert comm.cp_broadcast(torch.tensor(rank), root=root).item() == row_ranks[root]
             assert comm.cp_broadcast({"rank": rank}, root=root) == {"rank": row_ranks[root]}
             assert comm.tp_cp_broadcast_int64([rank], root=root).tolist() == [source_rank]
+
+        _check_allgather(comm, rank)
     finally:
         dist.destroy_process_group()
 
