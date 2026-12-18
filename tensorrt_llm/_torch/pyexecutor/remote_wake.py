@@ -103,7 +103,7 @@ def _interface_addresses() -> dict[str, str]:
     with probe:
         for name in names:
             try:
-                request = struct.pack("256s", name.encode()[:15])
+                request = struct.pack("256s", os.fsencode(name)[:15])
                 reply = fcntl.ioctl(probe.fileno(), _GET_IFACE_ADDR_IOCTL, request)
             except OSError:
                 continue
@@ -202,7 +202,7 @@ def path_rules(address: str, sys_root: str | None = None) -> tuple[str, tuple[st
     flags = ctypes.c_uint32(0)
     _check(
         lib.path_rules(
-            None if sys_root is None else sys_root.encode(),
+            None if sys_root is None else os.fsencode(sys_root),
             address.encode(),
             netdev,
             len(netdev),
@@ -210,7 +210,7 @@ def path_rules(address: str, sys_root: str | None = None) -> tuple[str, tuple[st
         ),
         "niql_remote_path_rules",
     )
-    return netdev.value.decode(), tuple(name for bit, name in _NEVER_FLAGS if flags.value & bit)
+    return os.fsdecode(netdev.value), tuple(name for bit, name in _NEVER_FLAGS if flags.value & bit)
 
 
 def netdev_rules(netdev: str, sys_root: str | None = None) -> tuple[str, ...]:
@@ -239,7 +239,9 @@ def netdev_rules(netdev: str, sys_root: str | None = None) -> tuple[str, ...]:
     flags = ctypes.c_uint32(0)
     _check(
         lib.netdev_rules(
-            None if sys_root is None else sys_root.encode(), netdev.encode(), ctypes.byref(flags)
+            None if sys_root is None else os.fsencode(sys_root),
+            os.fsencode(netdev),
+            ctypes.byref(flags),
         ),
         "niql_remote_netdev_rules",
     )
@@ -272,7 +274,7 @@ def egress_address(
     """
     lib = remote_library()
     out = _Egress(size=ctypes.sizeof(_Egress))
-    device = None if oif is None else oif.encode()
+    device = None if oif is None else os.fsencode(oif)
     if src is None:
         found = lib.egress_route(peer.encode(), port, device, ctypes.byref(out))
         _check(found, "niql_remote_egress_route")
@@ -281,7 +283,7 @@ def egress_address(
         _check(found, "niql_remote_egress_route_from")
     if found == 1:
         _udp_route_query_noted()
-    return out.src.decode(), out.dev.decode()
+    return out.src.decode(), os.fsdecode(out.dev)
 
 
 @functools.cache
@@ -911,9 +913,9 @@ def topology(
         numa=numa,
         gpu_pci=None if gpu_pci is None else gpu_pci.encode(),
         local_ip=None if local_ip is None else local_ip.encode(),
-        devices=None if devices is None else devices.encode(),
-        sys_root=None if sys_root is None else sys_root.encode(),
-        job_devices=None if job_devices is None else job_devices.encode(),
+        devices=None if devices is None else os.fsencode(devices),
+        sys_root=None if sys_root is None else os.fsencode(sys_root),
+        job_devices=None if job_devices is None else os.fsencode(job_devices),
     )
     _check(lib.topology(ctypes.byref(options), ctypes.byref(out)), "niql_remote_topology")
     need = lib.topology_describe(ctypes.byref(out), None, 0)
@@ -925,7 +927,7 @@ def topology(
         gid = next((g for g in c.gids[: c.ngids] if g.index == c.gid_index), None)
         cards.append(
             Card(
-                device=c.device.decode(),
+                device=os.fsdecode(c.device),
                 port=c.port,
                 pci=c.pci.decode(),
                 link={1: "ib", 2: "roce"}.get(c.link_layer, "unknown"),
@@ -936,9 +938,9 @@ def topology(
                 tier=c.tier,
                 why=lib.why_name(c.why).decode(),
                 address=None if gid is None else _gid_address(gid),
-                netdev="" if gid is None else gid.netdev.decode(),
-                vrf="" if gid is None else gid.master.decode(),
-                netdevs=tuple(n for n in c.netdevs.decode().split(",") if n),
+                netdev="" if gid is None else os.fsdecode(gid.netdev),
+                vrf="" if gid is None else os.fsdecode(gid.master),
+                netdevs=tuple(n for n in os.fsdecode(c.netdevs).split(",") if n),
                 signals=tuple(name for bit, name in _SIGNALS if c.flags & bit),
             )
         )
@@ -948,7 +950,7 @@ def topology(
         cards=tuple(cards),
         choice=cards[out.choice] if out.choice >= 0 else None,
         why=lib.why_name(out.why).decode() if out.choice < 0 else "ok",
-        line=text.value.decode(),
+        line=os.fsdecode(text.value),
     )
 
 
@@ -1271,11 +1273,11 @@ class Endpoint:
         return cls(
             data=bytes(data),
             host=desc.host.decode(errors="replace"),
-            device=desc.card.device.decode(errors="replace"),
+            device=os.fsdecode(desc.card.device),
             port=desc.card.port,
-            netdev=desc.card.netdev.decode(errors="replace"),
+            netdev=os.fsdecode(desc.card.netdev),
             address=desc.card.ipv4.decode(errors="replace"),
-            vrf=desc.card.vrf.decode(errors="replace"),
+            vrf=os.fsdecode(desc.card.vrf),
         )
 
 
@@ -1316,8 +1318,8 @@ def describe(
         numa=-1,
         gpu_pci=None if gpu_pci is None else gpu_pci.encode(),
         local_ip=None if local_ip is None else local_ip.encode(),
-        devices=(device if port is None else f"{device}:{port}").encode(),
-        sys_root=None if sys_root is None else sys_root.encode(),
+        devices=os.fsencode(device if port is None else f"{device}:{port}"),
+        sys_root=None if sys_root is None else os.fsencode(sys_root),
     )
     out = _EndpointDesc(size=ctypes.sizeof(_EndpointDesc))
     _check(
@@ -1388,10 +1390,10 @@ def pair_choice(source: Endpoint, destination: Endpoint) -> PairChoice:
         why=lib.pair_pin_why_name(out.tcp_pin_why).decode(),
         end=_PIN_ENDS[out.tcp_pin_end] if 0 <= out.tcp_pin_end < len(_PIN_ENDS) else "?",
         off_card=bool(out.tcp_off_card),
-        src_bind=out.src_bind.decode(),
-        dst_bind=out.dst_bind.decode(),
-        note=out.tcp_pin_note.decode(),
-        line=text.value.decode(),
+        src_bind=os.fsdecode(out.src_bind),
+        dst_bind=os.fsdecode(out.dst_bind),
+        note=os.fsdecode(out.tcp_pin_note),
+        line=os.fsdecode(text.value),
         measure_gap_ns=out.measure_gap_ns,
     )
 
@@ -1538,7 +1540,7 @@ class RdmaDomain(_Domain):
             flags_set=1,
             cpu=-1,
             comp_vector=-1,
-            device=None if device is None else device.encode(),
+            device=None if device is None else os.fsencode(device),
             port=0 if port is None else port,
             gid_index=-1,
             local_ip=None if local_ip is None else local_ip.encode(),
@@ -1546,10 +1548,10 @@ class RdmaDomain(_Domain):
             rnr_retry=-1,
             ack_timeout=-1,
             retry_cnt=-1,
-            verbs_lib=None if verbs_lib is None else verbs_lib.encode(),
-            sys_root=None if sys_root is None else sys_root.encode(),
+            verbs_lib=None if verbs_lib is None else os.fsencode(verbs_lib),
+            sys_root=None if sys_root is None else os.fsencode(sys_root),
             gpu_pci=None if gpu_pci is None or not fabric else gpu_pci.encode(),
-            devices=None if devices is None or not fabric else devices.encode(),
+            devices=None if devices is None or not fabric else os.fsencode(devices),
         )
         result = self._lib.domain_open(ctypes.byref(options), ctypes.byref(self._handle))
         if result == -errno.ENOTSUP:
@@ -1657,7 +1659,7 @@ class Channel:
                 _EndpointOptions(
                     size=ctypes.sizeof(_EndpointOptions),
                     flags=(_EP_PIN if pinned else 0) | (_EP_PIN_STRICT if strict else 0),
-                    bind_device=bind_device.encode() if bind_device else None,
+                    bind_device=os.fsencode(bind_device) if bind_device else None,
                 )
             )
         _check(
@@ -1754,7 +1756,7 @@ class Channel:
                 why = str(info.tcp_pin_why)
         return {
             "transport": self._lib.transport_name(info.transport).decode(),
-            "device": info.device.decode(),
+            "device": os.fsdecode(info.device),
             "port": info.port,
             "link_layer": info.link_layer,
             "comp_vector": info.comp_vector,
@@ -1767,7 +1769,7 @@ class Channel:
             "fabric_tier": info.fabric_tier,
             "tcp_pin": info.tcp_pin,
             "tcp_pin_why": why,
-            "tcp_dev": info.tcp_dev.decode(),
+            "tcp_dev": os.fsdecode(info.tcp_dev),
             "tcp_port": info.tcp_port,
             "tcp_pin_port": info.tcp_pin_port,
         }
@@ -1839,7 +1841,7 @@ def _measured(lib: types.SimpleNamespace, measure: _Measure) -> Measured:
         status=measure.status,
         rdma_ns=measure.ep_ns,
         tcp_ns=measure.fd_ns,
-        line=text.value.decode(),
+        line=os.fsdecode(text.value),
     )
 
 
@@ -2177,7 +2179,7 @@ def _topology_gpus(sys_root: str | None) -> list[str]:
         size=ctypes.sizeof(_TopologyOptions),
         cpu=-1,
         numa=-1,
-        sys_root=None if sys_root is None else sys_root.encode(),
+        sys_root=None if sys_root is None else os.fsencode(sys_root),
     )
     _check(lib.topology(ctypes.byref(options), ctypes.byref(out)), "niql_remote_topology")
     return [out.gpus[index].pci.decode() for index in range(out.ngpus)]

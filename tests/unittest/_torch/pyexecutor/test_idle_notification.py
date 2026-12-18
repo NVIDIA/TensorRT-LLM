@@ -6690,6 +6690,31 @@ def test_a_probe_socket_that_cannot_open_leaves_no_interface_address(monkeypatch
     assert remote_wake.card_holding(_topology(ib), "172.16.1.5") is None
 
 
+def test_an_interface_name_that_is_not_utf8_keeps_its_bytes(monkeypatch) -> None:
+    """Linux takes any bytes but "/", ":", white space and NUL in an interface name, and Python's
+    interface list decodes a name with the file-system codec. The probe asks the kernel about the
+    name's own bytes, and a card whose name from NIQL has those bytes finds the address.
+    Fail-before: the probe encoded the name as UTF-8, so a host with one interface whose name is
+    not raised UnicodeEncodeError before the group's vote."""
+    import fcntl
+
+    from tensorrt_llm._torch.pyexecutor import remote_wake
+
+    odd = os.fsdecode(b"ib\xff0")
+    asked = []
+
+    def ioctl(fd, request, arg):
+        asked.append(arg[:16].rstrip(b"\0"))
+        return arg[:20] + bytes([172, 16, 1, 5 + len(asked)]) + arg[24:]
+
+    monkeypatch.setattr(remote_wake.socket, "if_nameindex", lambda: [(3, "ib0"), (4, odd)])
+    monkeypatch.setattr(fcntl, "ioctl", ioctl)
+    addresses = remote_wake._interface_addresses()
+    assert addresses == {"ib0": "172.16.1.6", odd: "172.16.1.7"}
+    assert asked == [b"ib0", b"ib\xff0"]
+    assert remote_wake.card_address(_card("mlx5_0", netdevs=(odd,)), addresses) == "172.16.1.7"
+
+
 @pytest.mark.parametrize("failing", [False, True], ids=["read", "second_gpu_unreadable"])
 def test_the_probe_prints_each_gpus_view_or_only_why_it_cannot(monkeypatch, failing) -> None:
     """``remote_wake --probe`` reads the host's cards, then each GPU's view of them, and prints a
@@ -7640,6 +7665,30 @@ def test_an_unpinned_route_is_judged_by_the_device_it_leaves_through(
     asked = len(lib.queries)
     assert _REFUSED_EGRESS("10.70.0.5", "172.16.1.5", frontend) is None
     assert len(lib.queries) == asked
+
+
+def test_a_route_device_whose_name_is_not_utf8_is_judged_by_its_own_bytes(monkeypatch) -> None:
+    """NIQL names the device a route leaves through in bytes. Decoded with the file-system codec,
+    the name reaches NIQL's rules as the same bytes, so a storage port with such a name is still
+    refused, by its name. Fail-before: the device's name was decoded as UTF-8, and a name that is
+    not raised UnicodeDecodeError out of the screen."""
+    odd = b"stor\xff1"
+    lib = _EgressLib(source=b"172.16.1.5", device=odd)
+    judged = []
+
+    def path_rules(root, address, netdev, size, out):
+        netdev.value, out._obj.value = b"ib0", 0x0
+        return 0
+
+    def netdev_rules(root, netdev, out):
+        judged.append(netdev)
+        out._obj.value = 0x60 if netdev == odd else 0x0
+        return 0
+
+    lib.path_rules, lib.netdev_rules = path_rules, netdev_rules
+    monkeypatch.setattr(_remote_wake, "remote_library", lambda: lib)
+    assert _REFUSED_EGRESS("10.70.0.5", None, False) == f"storage, lnet on {os.fsdecode(odd)}"
+    assert judged == [odd]
 
 
 @pytest.mark.parametrize("shape, netdev", sorted(_RULES))
