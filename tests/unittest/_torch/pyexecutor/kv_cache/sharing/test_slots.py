@@ -912,7 +912,7 @@ def _rows_of(count):
     return _lender._LentBlockEntries([0, 1], ordinals, [o.copy() for o in ordinals])
 
 
-def test_sleeping_manager_refuses_a_read_even_with_a_cached_request():
+def test_sleeping_manager_refuses_a_read_even_with_a_cached_request() -> None:
     _, manager = _write_target()
     manager._sleep_restore_mode = RestoreMode.CPU
     ref = weakref.ref(manager)

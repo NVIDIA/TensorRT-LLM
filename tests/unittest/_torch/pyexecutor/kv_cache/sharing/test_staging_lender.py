@@ -3721,7 +3721,10 @@ def test_resume_bounds_waits_on_nothing_and_settles_by_being_asked(kit, real_man
 # -- a reset of the manager's reuse state ----------------------------------------------------
 
 
-def test_sleep_requires_an_idle_lender_and_preserves_staging(kit, real_manager):
+def test_sleep_requires_an_idle_lender_and_preserves_staging(
+    kit: SimpleNamespace,
+    real_manager: Callable[..., ContextManager[KVCacheManagerV2]],
+) -> None:
     with real_manager() as mgr:
         mode = RestoreMode.MEMSET
         source = kit.published(mgr, SOURCE, PROMPT)

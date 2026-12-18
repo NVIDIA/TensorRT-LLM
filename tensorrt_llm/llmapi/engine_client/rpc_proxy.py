@@ -12,6 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import asyncio
 import json
 import threading
 import weakref
@@ -20,6 +21,7 @@ from typing import List, Optional, Union
 
 from ...executor._load_balance_env import uses_collective_shutdown
 from ...executor.mpi_session import (MpiPoolSession, MpiSession,
+                                     RemoteMpiCommSessionClient,
                                      validate_session_world_size)
 from ...executor.rpc.rpc_common import RPCError
 from ...executor.rpc_worker import RpcWorker
@@ -40,6 +42,7 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
     # Bound on each acknowledged RPC of the collective shutdown handshake.
     _COLLECTIVE_SHUTDOWN_TIMEOUT_S = 300.0
+    _WORKER_ERROR_POLL_INTERVAL_S = 0.5
 
     def __init__(
         self,
@@ -79,12 +82,17 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         self.launch_workers()
 
-        # Invoke model creation on the remote
-        # TBD: Move model creation to the mpi task, or left in RPC?
-        self.setup_engine_remote()
-
-        # Setup main loop after engine is ready
-        self._setup_mainloop_with_tasks()
+        try:
+            self.setup_engine_remote()
+            self._setup_mainloop_with_tasks()
+        except BaseException:
+            self._monitor_workers = False
+            if self._fatal_error is not None:
+                try:
+                    self.shutdown()
+                except Exception as error:
+                    logger.warning(f"RPC startup cleanup failed: {error}")
+            raise
 
     def launch_workers(self):
         logger.debug("Launching workers")
@@ -108,6 +116,32 @@ class GenerationExecutorRpcProxy(RpcExecutorMixin, GenerationExecutor):
 
         for future in self.worker_futures:
             future.add_done_callback(worker_done)
+
+        # Remote sessions return no futures. A failed pool manager can also
+        # leave every future pending. Monitor both before the first setup RPC.
+        if isinstance(self.mpi_session,
+                      (RemoteMpiCommSessionClient, MpiPoolSession)):
+            self._monitor_workers = True
+
+            def poll() -> None:
+                proxy = proxy_ref()
+                if (proxy is None or not proxy._monitor_workers
+                        or proxy._fatal_error is not None):
+                    return
+                session = proxy.mpi_session
+                if not isinstance(session,
+                                  (RemoteMpiCommSessionClient, MpiPoolSession)):
+                    return
+                error = session.check_worker_error()
+                if error is not None:
+                    proxy._set_fatal_error(error)
+                    return
+                asyncio.get_running_loop().call_later(
+                    proxy._WORKER_ERROR_POLL_INTERVAL_S, poll)
+
+            loop = self.rpc_client._loop
+            assert loop is not None
+            loop.call_soon_threadsafe(poll)
 
     def _set_fatal_error(self, error: BaseException) -> None:
         with self._admission_lock:

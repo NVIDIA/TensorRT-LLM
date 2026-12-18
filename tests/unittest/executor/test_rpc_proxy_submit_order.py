@@ -13,7 +13,7 @@ for it forever (seen as 1800 s request timeouts in disaggregated serving).
 import importlib.util
 import types
 from queue import Queue
-from threading import Lock
+from threading import Event, Lock
 from unittest.mock import Mock, call
 
 import pytest
@@ -146,6 +146,7 @@ def test_standby_abort_before_rpc_admission(streaming: bool) -> None:
     responses = Queue()
     live: set[int] = set()
     worker = object.__new__(RpcWorker)
+    worker.shutdown_event = Event()
     worker.doing_shutdown = True
     worker.engine = types.SimpleNamespace(
         executor_request_queue=types.SimpleNamespace(standby=object()),

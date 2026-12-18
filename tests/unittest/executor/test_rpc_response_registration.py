@@ -345,6 +345,50 @@ async def test_worker_death_fails_pending_rpc(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["remote_setup", "remote_serving", "pool_setup"])
+async def test_rpc_session_error_unblocks_caller(client: RPCClient, failure: str) -> None:
+    from tensorrt_llm.executor.mpi_session import MpiPoolSession, RemoteMpiCommSessionClient
+    from tensorrt_llm.llmapi.engine_client.rpc_proxy import GenerationExecutorRpcProxy
+
+    pool = failure == "pool_setup"
+    session = Mock(spec=MpiPoolSession if pool else RemoteMpiCommSessionClient)
+    session.submit.return_value = [Future()] if pool else []
+    session.check_worker_error.return_value = None
+    client._loop = asyncio.get_running_loop()
+    proxy = object.__new__(GenerationExecutorRpcProxy)
+    proxy.mpi_session = session
+    proxy.worker_kwargs = {}
+    proxy.rpc_addr = "unused"
+    proxy.rpc_client = client
+    proxy._admission_lock = threading.Lock()
+    proxy._results = {}
+    proxy._fatal_error = None
+    proxy._WORKER_ERROR_POLL_INTERVAL_S = 0.01
+    error = RuntimeError("worker failed without completing a future")
+
+    async def send(request: RPCRequest) -> None:
+        if failure == "remote_serving" and request.method_name == "setup_engine":
+            client._handle_regular_response(RPCResponse(request.request_id, result=None))
+        else:
+            session.check_worker_error.return_value = error
+
+    client._client_socket.put_async.side_effect = send
+    proxy.launch_workers()
+    try:
+        call = asyncio.to_thread(proxy.setup_engine_remote)
+        if failure == "remote_serving":
+            await asyncio.wait_for(call, timeout=2)
+            call = client.standby_control("status", {}).remote_async()
+        with pytest.raises(RPCCancelled):
+            await asyncio.wait_for(call, timeout=2)
+        assert proxy._fatal_error is error
+        assert not client._pending_futures
+        session.release_exit_joins.assert_called_once()
+    finally:
+        client.fail_pending_calls()
+
+
+@pytest.mark.asyncio
 async def test_worker_death_cancels_streaming_send(
     client: RPCClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
