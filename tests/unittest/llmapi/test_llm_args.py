@@ -33,6 +33,8 @@ from tensorrt_llm._torch.models.modeling_gemma3 import Gemma3ForCausalLM
 from tensorrt_llm._torch.models.modeling_llama import LlamaForCausalLM
 from tensorrt_llm._torch.models.modeling_qwen3 import Qwen3ForCausalLM
 from tensorrt_llm._torch.peft.lora.config import LoraConfig
+from tensorrt_llm._torch.pyexecutor.runtime_hooks import (DFlashRuntimePolicy,
+                                                          RuntimeHooks)
 from tensorrt_llm._torch.virtual_memory import RestoreMode
 from tensorrt_llm.checkpoint_format import CheckpointFormat
 from tensorrt_llm.commands.serve import get_llm_args, is_non_default_or_required
@@ -1705,6 +1707,119 @@ def test_dflash_spec_dec_variant_unknown_until_checkpoint_read():
 
 
 @pytest.mark.cpu_only
+def test_dspark_context_kv_only_requires_standalone_checkpoint(tmp_path):
+    (tmp_path / "config.json").write_text('{"model_type": "deepseek_v41"}')
+    spec_cfg = DSparkDecodingConfig(max_draft_len=3,
+                                    speculative_model=tmp_path,
+                                    context_kv_only=True)
+    with pytest.raises(ValueError,
+                       match="context_kv_only requires a standalone DSpark"):
+        spec_cfg.resolve_from_checkpoint()
+
+
+class _InstanceHooksTarget:
+
+    @property
+    def runtime_hooks(self) -> RuntimeHooks:
+        return RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True,
+            supports_helix_rejection_sampling=True))
+
+
+@pytest.mark.cpu_only
+def test_dspark_context_projection_requires_target_and_server_support(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+
+    class SupportedTarget:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_context_kv_only=True))
+
+    class UnsupportedTarget:
+        pass
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3, speculative_model=tmp_path)
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        speculative_config=spec)
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=_InstanceHooksTarget)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "context")
+    args._validate_dflash_target(config)
+    config.spec_config.context_kv_only = True
+    for target in (UnsupportedTarget, _InstanceHooksTarget):
+        config.modeling_v2_target = target
+        with pytest.raises(ValueError, match=f"{target.__name__}.*Unset"):
+            args._validate_dflash_target(config)
+    config.modeling_v2_target = SupportedTarget
+    args._validate_dflash_target(config)
+    monkeypatch.setenv("TRTLLM_DISAGG_ROLE", "generation")
+    with pytest.raises(ValueError, match="requires a disaggregated context"):
+        args._validate_dflash_target(config)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("explicit", [False, True],
+                         ids=["inherited", "explicit"])
+def test_dspark_helix_uses_implicit_embedded_checkpoint(tmp_path: Path,
+                                                        explicit: bool) -> None:
+    index = tmp_path / "model.safetensors.index.json"
+    index.write_text('{"weight_map": {"mtp.0.weight": "model.safetensors"}}')
+    spec = DSparkDecodingConfig(max_draft_len=3, use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    kwargs = dict(model=str(tmp_path),
+                  skip_tokenizer_init=True,
+                  context_parallel_size=2,
+                  cp_config=CpConfig(cp_type="HELIX"),
+                  speculative_config=spec)
+    if explicit:
+        with pytest.raises(ValueError, match="context parallelism is active"):
+            TorchLlmArgs(**kwargs)
+    else:
+        args = TorchLlmArgs(**kwargs)
+        resolved = args.speculative_config
+        assert isinstance(resolved, DSparkDecodingConfig)
+        assert resolved.speculative_model == args.model
+        assert resolved.draft_is_embedded_in_target
+        assert not resolved.use_rejection_sampling
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("supported,explicit", [(True, True), (False, True),
+                                                (False, False)])
+def test_dspark_helix_sampling_follows_resolved_target(tmp_path: Path,
+                                                       supported: bool,
+                                                       explicit: bool) -> None:
+
+    class SupportedTarget:
+        runtime_hooks = RuntimeHooks(dflash_policy=DFlashRuntimePolicy(
+            supports_helix_rejection_sampling=True))
+
+    (tmp_path / "config.json").write_text('{"dspark_block_size": 3}')
+    spec = DSparkDecodingConfig(max_draft_len=3,
+                                speculative_model=tmp_path,
+                                use_rejection_sampling=True)
+    if not explicit:
+        spec.model_fields_set.discard("use_rejection_sampling")
+    args = TorchLlmArgs(model="/tmp/dummy_model",
+                        skip_tokenizer_init=True,
+                        context_parallel_size=2,
+                        cp_config=CpConfig(cp_type="HELIX"),
+                        speculative_config=spec)
+    target = SupportedTarget if supported else _InstanceHooksTarget
+    config = SimpleNamespace(spec_config=args.speculative_config,
+                             modeling_v2_target=target)
+    assert config.spec_config.use_rejection_sampling
+    if explicit and not supported:
+        with pytest.raises(ValueError, match="sampled DSpark"):
+            args._validate_dflash_target(config)
+    else:
+        args._validate_dflash_target(config)
+        assert config.spec_config.use_rejection_sampling is supported
+
+
+@pytest.mark.cpu_only
 def test_dspark_target_layer_ids_resolved_from_checkpoint(tmp_path):
     # When the user leaves target_layer_ids unset, the checkpoint's ordered
     # dspark_target_layer_ids must be adopted verbatim.
@@ -2609,7 +2724,7 @@ class TestKvCacheManagerV2AutoResolution:
 @pytest.mark.parametrize(
     "offload_field",
     ["cold_tier_offload_min_priority", "secondary_offload_min_priority"])
-def test_KvCacheConfig_declaration(offload_field):
+def test_KvCacheConfig_declaration(offload_field: str) -> None:
     assert KvCacheConfig().mamba_state_cache_interval is None
     assert KvCacheConfig().mamba_state_config.periodic_snapshot_interval == 0
     assert KvCacheConfig().kv_cache_event_hash_algo == "auto"
@@ -2721,6 +2836,37 @@ def test_KvCacheConfig_defer_generation_only_release():
                        match="defer_generation_only_release requires"):
         KvCacheConfig(defer_generation_only_release=True,
                       use_kv_cache_manager_v2=False)
+
+
+@pytest.mark.cpu_only
+def test_KvCacheConfig_disagg_completion_reservation() -> None:
+    assert KvCacheConfig().enable_disagg_completion_reservation is False
+    field = KvCacheConfig.model_fields["enable_disagg_completion_reservation"]
+    assert field.json_schema_extra["status"] == "prototype"
+
+    config = KvCacheConfig(host_cache_size=0,
+                           enable_disagg_completion_reservation=True)
+    assert config.enable_disagg_completion_reservation is True
+    assert KvCacheConfig.model_validate(
+        config.model_dump()).enable_disagg_completion_reservation is True
+    assert KvCacheConfig.model_validate_json(
+        config.model_dump_json()).enable_disagg_completion_reservation is True
+    # The C++ config has no such field, and the conversion leaves it out.
+    pybind_config = config._to_pybind()
+    assert pybind_config.host_cache_size == 0
+    assert not hasattr(pybind_config, "enable_disagg_completion_reservation")
+
+    # The deployment path: a YAML extra-options file merged into the LLM args.
+    merged = update_llm_args_with_extra_dict(
+        {"model": "dummy"},
+        yaml.safe_load("kv_cache_config:\n"
+                       "  host_cache_size: 0\n"
+                       "  enable_disagg_completion_reservation: true\n"))
+    assert merged[
+        "kv_cache_config"].enable_disagg_completion_reservation is True
+    with pytest.raises(ValidationError,
+                       match="enable_disagg_completion_reservation"):
+        KvCacheConfig(enable_disagg_completion_reservation="sometimes")
 
 
 @pytest.mark.cpu_only
@@ -8186,3 +8332,48 @@ class TestDwdpLaunch:
         assert message.startswith("Dense DWDP (dwdp_config.enable_dense) ")
         assert message.endswith("Change the launch configuration or set "
                                 "dwdp_config.enable_dense=False.")
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("overrides", [
+    {
+        "use_kv_cache_manager_v2": False
+    },
+    {
+        "host_cache_size": 1
+    },
+    {
+        "disk_cache_size": 1,
+        "disk_cache_path": "/tmp"
+    },
+])
+def test_completion_reservation_rejects_incompatible_config(
+        overrides: dict[str, bool | int | str]) -> None:
+    with pytest.raises(ValueError,
+                       match="enable_disagg_completion_reservation"):
+        KvCacheConfig(enable_disagg_completion_reservation=True, **overrides)
+
+
+@pytest.mark.cpu_only
+def test_auto_v1_warns_when_completion_reservation_cannot_take_effect() -> None:
+    args = TorchLlmArgs(
+        model="/tmp/dummy_model",
+        kv_cache_config=KvCacheConfig(
+            use_kv_cache_manager_v2="auto",
+            enable_disagg_completion_reservation=True,
+            host_cache_size=0,
+        ),
+        cache_transceiver_config=CacheTransceiverConfig(
+            backend="NIXL", transceiver_runtime="CPP"),
+    )
+    with patch("tensorrt_llm.llmapi.llm_utils.logger.warning") as warning:
+        _resolve_kv_cache_manager_v2_auto(
+            args, TestKvCacheManagerV2AutoResolution._PreferV2)
+    assert args.kv_cache_config.use_kv_cache_manager_v2 is False
+    assert any(
+        "enable_disagg_completion_reservation will not take effect" in str(item)
+        for item in warning.call_args_list)
+    # The resolved config stays valid when reloaded.
+    assert args.kv_cache_config.enable_disagg_completion_reservation is False
+    reloaded = KvCacheConfig.model_validate(args.kv_cache_config.model_dump())
+    assert reloaded.use_kv_cache_manager_v2 is False
