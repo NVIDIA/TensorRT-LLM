@@ -131,6 +131,51 @@ def _check_generation_prompt(
         )
 
 
+_MISTRAL_BACKEND_SETTINGS = (
+    "model_max_length",
+    "padding_side",
+    "truncation_side",
+    "model_input_names",
+    "clean_up_tokenization_spaces",
+    "split_special_tokens",
+)
+
+
+def _reconstruct_mistral_hub_tokenizer(
+    hub_reload_spec: tuple[str, str, str, str],
+    settings: dict[str, Any],
+) -> "MistralTokenizer":
+    repo_id, commit_sha, rel_path, driver_tekken_path = hub_reload_spec
+    tekken_path = driver_tekken_path if Path(driver_tekken_path).is_file() else None
+    if tekken_path is None:
+        from huggingface_hub import try_to_load_from_cache
+
+        cached = try_to_load_from_cache(
+            repo_id=repo_id,
+            filename=rel_path,
+            revision=commit_sha,
+        )
+        if isinstance(cached, str) and Path(cached).is_file():
+            tekken_path = cached
+    if tekken_path is None:
+        raise FileNotFoundError(
+            f"Cached Tekken tokenizer '{rel_path}' for {repo_id}@{commit_sha} not found locally."
+        )
+    init_kwargs: dict[str, Any] = {}
+    if "mode" in settings:
+        init_kwargs["mode"] = settings["mode"]
+    backend = TransformersMistralTokenizer(tokenizer_path=tekken_path, **init_kwargs)
+    for attr, value in settings.items():
+        if attr != "mode":
+            setattr(backend, attr, value)
+    backend.name_or_path = repo_id
+    if isinstance(getattr(backend, "init_kwargs", None), dict):
+        backend.init_kwargs["name_or_path"] = repo_id
+    tok = MistralTokenizer(backend)
+    tok._hub_reload_spec = hub_reload_spec
+    return tok
+
+
 # Adapted from:
 # https://github.com/vllm-project/vllm/blob/8e67b2557aae7204c697d7a5c61e00754da465be/vllm/transformers_utils/tokenizers/mistral.py#L166
 class MistralTokenizer(TransformersTokenizer):
@@ -177,12 +222,21 @@ class MistralTokenizer(TransformersTokenizer):
         self._encoding_identity: Optional[dict] = None
         self._grid_only_mistral: Optional["MistralCommonTokenizer"] = None
         self._grammar_factory_and_template: Optional[tuple["GrammarFactory", str]] = None
+        self._hub_reload_spec: Optional[tuple[str, str, str, str]] = None
 
     def __reduce__(self):
         # TransformersTokenizer.__reduce__ would rebuild a TransformersTokenizer
         # around ``self.tokenizer``, which here is the raw mistral-common
         # tokenizer. Rebuild this class from the transformers wrapper instead;
         # mistral-common pickles the tokenizer by the path of its file.
+        if self._hub_reload_spec is not None:
+            backend = self.transformers_tokenizer
+            settings: dict[str, Any] = {"mode": backend.mode.value}
+            for attr in _MISTRAL_BACKEND_SETTINGS:
+                if hasattr(backend, attr):
+                    value = getattr(backend, attr)
+                    settings[attr] = list(value) if isinstance(value, list) else value
+            return (_reconstruct_mistral_hub_tokenizer, (self._hub_reload_spec, settings))
         return (self.__class__, (self.transformers_tokenizer,))
 
     @property
@@ -423,8 +477,17 @@ class MistralTokenizer(TransformersTokenizer):
     def name_or_path(self) -> str:
         return self.transformers_tokenizer.name_or_path
 
+    def num_special_tokens_to_add(self, pair: bool = False) -> int:
+        return self.transformers_tokenizer.num_special_tokens_to_add(pair)
+
+    def convert_tokens_to_ids(self, tokens: Union[str, list[str]]) -> Union[int, list[int]]:
+        return self.transformers_tokenizer.convert_tokens_to_ids(tokens)
+
+    def save_pretrained(self, pretrained_model_dir: str, **kwargs):
+        self.transformers_tokenizer.save_pretrained(pretrained_model_dir, **kwargs)
+
     def batch_encode_plus(self, texts: list[str], *args, **kwargs) -> dict:
-        raise NotImplementedError
+        return self.transformers_tokenizer(texts, *args, **kwargs)
 
     def get_chat_template(
         self, chat_template: str | None = None, tools: list[dict] | None = None
@@ -513,7 +576,7 @@ class MistralTokenizer(TransformersTokenizer):
 
         return decoded
 
-    def encode(
+    def _encode_local(
         self,
         text: str,
         truncation: bool | None = None,
@@ -534,6 +597,11 @@ class MistralTokenizer(TransformersTokenizer):
                 return encoded[:max_length]
             else:
                 return encoded
+
+    def encode(self, text: Any, *args, **kwargs) -> list[int]:
+        if self._hub_reload_spec is None:
+            return self._encode_local(text, *args, **kwargs)
+        return self.transformers_tokenizer.encode(text, *args, **kwargs)
 
     def decode(
         self, token_ids: list[int] | int, skip_special_tokens: bool = True, *args, **kwargs

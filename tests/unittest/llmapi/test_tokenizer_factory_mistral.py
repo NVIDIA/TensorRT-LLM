@@ -225,6 +225,7 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
         "files": files,
         "redirect_repo_id": redirect_repo_id,
         "fail_once": set(),
+        "head_status": {},
     }
 
     class _HubHandler(BaseHTTPRequestHandler):
@@ -269,6 +270,10 @@ def local_hub_server(tokenizer_json_dir: Path, monkeypatch):
                 self.end_headers()
                 return
             filename = unquote(self.path[len(prefix) :]) if self.path.startswith(prefix) else ""
+            if not send_body and filename in server_state["head_status"]:
+                self.send_response(server_state["head_status"][filename])
+                self.end_headers()
+                return
             if not send_body and filename in server_state["fail_once"]:
                 server_state["fail_once"].remove(filename)
                 self.send_response(503)
@@ -385,13 +390,25 @@ def test_transformers_tokenizer_cold_hub_cache_skips_tekken_download(
 
 
 def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
-    tmp_path_factory, local_hub_server, tekken_dir, mistral_common_ids, monkeypatch
+    tmp_path_factory,
+    local_hub_server,
+    tokenizer_json_dir,
+    tekken_dir,
+    mistral_common_ids,
+    monkeypatch,
 ) -> None:
     """Read-only cache write errors propagate instead of falling back to cached tekken.json."""
+    import pickle
+    import subprocess
+    import sys
     from contextlib import contextmanager
 
+    import cloudpickle
+    import huggingface_hub.constants as hf_constants
     from huggingface_hub import hf_hub_download
     from transformers import BertConfig, EncoderDecoderConfig, MistralConfig
+
+    from tensorrt_llm.evaluate.lm_eval import _renders_chat_token_ids
 
     repo_id, _, server_state = local_hub_server
     redirect_repo_id = server_state["redirect_repo_id"]
@@ -463,10 +480,44 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
     assert tekken_tok.encode(PROMPT) == mistral_common_ids
 
     # Reloading the cache just populated by explicit MistralConfig (without config.json)
-    # must retain HF IDs when gated or offline, both before and after tekken.json is cached.
+    # retains HF IDs offline/gated when only HF assets are cached; once tekken.json is also
+    # cached without config.json, offline explicit-Mistral loads preserve Tekken + native chat/
+    # grammar/options/export/serialization across all entry points while preserving online/gated behavior.
     orig_files = dict(server_state["files"])
     orig_sha = server_state["commit_sha"]
+
+    def _make_hub_snapshot(
+        cache_name: str,
+        target_repo: str = repo_id,
+        *,
+        commit_sha: str = orig_sha,
+        subfolder: str | None = None,
+        copy_names: tuple[str, ...] = (),
+    ) -> tuple[Path, Path]:
+        cache_root = tmp_path_factory.mktemp(cache_name)
+        repo_cache = cache_root / f"models--{target_repo.replace('/', '--')}"
+        (repo_cache / "refs").mkdir(parents=True)
+        (repo_cache / "refs" / "main").write_text(commit_sha)
+        snap = repo_cache / "snapshots" / commit_sha
+        if subfolder:
+            snap = snap / subfolder
+        snap.mkdir(parents=True)
+        for name in copy_names:
+            shutil.copy(tokenizer_json_dir / name, snap / name)
+        return cache_root, snap
+
     try:
+        # Local MistralTokenizer keeps its established positional truncation and add_special_tokens=None API.
+        local_mistral = load_hf_tokenizer(str(tekken_dir))
+        assert local_mistral is not None
+        assert local_mistral.encode(PROMPT, True, 3) == mistral_common_ids[:3]
+        assert local_mistral.encode(PROMPT, add_special_tokens=None) == mistral_common_ids
+
+        offline_hf_only = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), config=MistralConfig(), local_files_only=True
+        )
+        assert offline_hf_only.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
         server_state["gated"] = True
         gated_hf_only = TransformersTokenizer.from_pretrained(
             repo_id, cache_dir=str(mistral_cache), config=MistralConfig()
@@ -479,17 +530,366 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         )
         assert dual_cached_mistral.encode(PROMPT) == mistral_common_ids
 
-        offline_hf = TransformersTokenizer.from_pretrained(
-            repo_id, cache_dir=str(mistral_cache), config=MistralConfig(), local_files_only=True
+        # Prepopulated offline caches (root and subfolder-only) with both tokenizer formats and
+        # no config.json preserve MistralTokenizer across all three loaders.
+        nested_only_cache, _ = _make_hub_snapshot(
+            "hf_mistral_nested_only_cache",
+            subfolder="nested",
+            copy_names=("tekken.json", "tokenizer.json", "tokenizer_config.json"),
         )
-        assert offline_hf.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
+        adapter_tok = None
+        for target_cache, extra in (
+            (mistral_cache, {}),
+            (nested_only_cache, {"subfolder": "nested"}),
+        ):
+            common_kw = {
+                "cache_dir": str(target_cache),
+                "config": MistralConfig(),
+                "local_files_only": True,
+                **extra,
+            }
+            for loader in (
+                TransformersTokenizer.from_pretrained,
+                tokenizer_factory,
+                load_hf_tokenizer,
+            ):
+                tok = loader(repo_id, **common_kw)
+                _assert_reads_like_mistral_common(tok, mistral_common_ids)
+                assert tok.name_or_path == repo_id
+                if adapter_tok is None:
+                    adapter_tok = tok
+            trunc_tok = TransformersTokenizer.from_pretrained(
+                repo_id, model_max_length=3, truncation_side="left", **common_kw
+            )
+            expected_left = [mistral_common_ids[0], *mistral_common_ids[-2:]]
+            assert trunc_tok.encode(PROMPT, truncation=True) == expected_left
+            assert trunc_tok.encode(PROMPT, max_length=3) == expected_left
+            assert len(trunc_tok.encode(PROMPT, padding="max_length", max_length=8)) == 8
+            assert trunc_tok.encode(PROMPT, return_tensors="pt").shape == (
+                1,
+                len(mistral_common_ids),
+            )
+            override_tok = TransformersTokenizer.from_pretrained(
+                repo_id, mistral_format=False, **common_kw
+            )
+            assert override_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
+        assert adapter_tok is not None
+        assert _renders_chat_token_ids(adapter_tok)
+        chat_ids = adapter_tok.render_chat([{"role": "user", "content": "hi"}])
+        assert 3 in chat_ids and 4 in chat_ids
+        assert adapter_tok.describes_grammar_vocabulary
+        assert (
+            len(adapter_tok.xgrammar_tokenizer_info()["encoded_vocab"])
+            == adapter_tok.tokenizer.n_words
+        )
+        assert adapter_tok.convert_tokens_to_ids("[INST]") == 3
+        assert adapter_tok.encode(PROMPT, None, False) == mistral_common_ids[1:]
+        assert (
+            adapter_tok.encode(PROMPT, add_special_tokens=None)
+            == adapter_tok.encode(PROMPT, None, None)
+            == mistral_common_ids[1:]
+        )
+        assert adapter_tok.encode([3265, 8961]) == [1, 3265, 8961]
+        assert adapter_tok.batch_encode_plus([PROMPT])["input_ids"] == [mistral_common_ids]
+        assert adapter_tok.num_special_tokens_to_add() >= 0
+        export_dir = tmp_path_factory.mktemp("hf_mistral_export")
+        adapter_tok.save_pretrained(str(export_dir))
+        assert (export_dir / "tekken.json").is_file()
+
+        # Fresh-process mixed-cache worker serialization:
+        # - never retains token or unpicklable config state (standard pickle succeeds),
+        # - restores exact commit_sha Tekken file locally (0 HTTP requests on a network-enabled
+        #   worker) even when worker refs/main advanced and config.json exists in that snapshot,
+        # - preserves mode='finetuning' and runtime-mutated model_max_length / truncation_side.
+        driver_cache, _ = _make_hub_snapshot(
+            "hf_mistral_driver_cache",
+            copy_names=("tekken.json", "tokenizer.json", "tokenizer_config.json"),
+        )
+        worker_cache, _ = _make_hub_snapshot(
+            "hf_mistral_worker_cache",
+            copy_names=("config.json", "tekken.json", "tokenizer.json", "tokenizer_config.json"),
+        )
+        advanced_sha = "3333333333333333333333333333333333333333"
+        worker_repo = worker_cache / f"models--{repo_id.replace('/', '--')}"
+        (worker_repo / "refs" / "main").write_text(advanced_sha)
+        adv_snap = worker_repo / "snapshots" / advanced_sha
+        adv_snap.mkdir(parents=True)
+        (adv_snap / "tekken.json").write_text("{corrupt-newer-main")
+
+        locked_cfg = MistralConfig()
+        locked_cfg._non_picklable_lock = threading.Lock()
+        secret_marker = "dummy-auth-token-marker"
+        with monkeypatch.context() as mp:
+            mp.setattr(hf_constants, "HF_HUB_OFFLINE", True)
+            driver_tok = tokenizer_factory(
+                repo_id,
+                cache_dir=str(driver_cache),
+                config=locked_cfg,
+                token=secret_marker,
+                mode="finetuning",
+                model_max_length=6,
+                truncation_side="left",
+            )
+        finetune_msgs = [
+            {"role": "user", "content": "hi"},
+            {"role": "assistant", "content": "ok"},
+        ]
+        expected_finetune_ids = driver_tok.apply_chat_template(
+            finetune_msgs, tokenize=True, add_generation_prompt=False, return_dict=False
+        )
+        expected_finetune_encode = driver_tok.encode(PROMPT)
+        assert expected_finetune_encode == [*mistral_common_ids, driver_tok.eos_token_id]
+        driver_tok.transformers_tokenizer.model_max_length = 3
+        driver_tok.transformers_tokenizer.truncation_side = "right"
+        expected_driver_trunc = driver_tok.encode(PROMPT, truncation=True)
+        assert len(expected_driver_trunc) == 3
+        std_pkl = pickle.dumps(driver_tok)
+        cloud_pkl = cloudpickle.dumps(driver_tok)
+        assert secret_marker.encode() not in std_pkl
+        assert secret_marker.encode() not in cloud_pkl
+        payload_path = tmp_path_factory.mktemp("hf_mistral_pkl") / "tok.pkl"
+        payload_path.write_bytes(std_pkl)
+        shutil.rmtree(driver_cache)
+
+        requests_before_worker = len(local_hub_server[1])
+        worker_env = {
+            **os.environ,
+            "HF_HUB_CACHE": str(worker_cache),
+            "HF_HUB_OFFLINE": "0",
+            "HF_ENDPOINT": hf_constants.ENDPOINT,
+        }
+        worker_proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, pathlib, pickle, sys; "
+                    "tok = pickle.loads(pathlib.Path(sys.argv[1]).read_bytes()); "
+                    "msgs = [{'role': 'user', 'content': 'hi'}, {'role': 'assistant', 'content': 'ok'}]; "
+                    "print(json.dumps({"
+                    "'ids': tok.encode(sys.argv[2]), "
+                    "'trunc': tok.encode(sys.argv[2], truncation=True), "
+                    "'chat': tok.apply_chat_template("
+                    "msgs, tokenize=True, add_generation_prompt=False, return_dict=False), "
+                    "'name': tok.name_or_path}))"
+                ),
+                str(payload_path),
+                PROMPT,
+            ],
+            env=worker_env,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert len(local_hub_server[1]) == requests_before_worker
+        worker_out = json.loads(worker_proc.stdout.strip().splitlines()[-1])
+        assert worker_out["ids"] == expected_finetune_encode
+        assert worker_out["trunc"] == expected_driver_trunc
+        assert worker_out["chat"] == expected_finetune_ids
+        assert worker_out["name"] == repo_id
+
+        # EncoderDecoderConfig preserves HF IDs, Hub ID across caches, and factory legacy=False default.
+        enc_dec_cache_b, _ = _make_hub_snapshot(
+            "hf_enc_dec_cache_b",
+            copy_names=("tekken.json", "tokenizer.json", "tokenizer_config.json"),
+        )
+        for target_cache in (mistral_cache, enc_dec_cache_b):
+            enc_dec_tok = TransformersTokenizer.from_pretrained(
+                repo_id,
+                cache_dir=str(target_cache),
+                config=EncoderDecoderConfig.from_encoder_decoder_configs(
+                    MistralConfig(), BertConfig()
+                ),
+                local_files_only=True,
+            )
+            assert (
+                enc_dec_tok.encode(HF_TOKENIZER_TEXT, add_special_tokens=False) == HF_TOKENIZER_IDS
+            )
+            assert enc_dec_tok.name_or_path == repo_id
+
+        import sentencepiece as spm
+
+        llama_cache, llama_snap = _make_hub_snapshot(
+            "hf_enc_dec_llama_cache", target_repo="org/enc-dec-llama"
+        )
+        corpus = llama_snap / "corpus.txt"
+        corpus.write_text("a b\na\nb\n")
+        spm.SentencePieceTrainer.train(
+            input=str(corpus),
+            model_prefix=str(llama_snap / "tokenizer"),
+            vocab_size=6,
+            model_type="unigram",
+            bos_id=1,
+            eos_id=2,
+            unk_id=0,
+            pad_id=-1,
+            minloglevel=2,
+        )
+        corpus.unlink()
+        (llama_snap / "tokenizer_config.json").write_text(
+            json.dumps({"tokenizer_class": "LlamaTokenizer", "legacy": True})
+        )
+        shutil.copy(bundled_tekken_file(), llama_snap / "tekken.json")
+        enc_dec_cfg = EncoderDecoderConfig.from_encoder_decoder_configs(
+            MistralConfig(), BertConfig()
+        )
+        for loader in (tokenizer_factory, load_hf_tokenizer):
+            llama_tok = loader(
+                "org/enc-dec-llama",
+                cache_dir=str(llama_cache),
+                config=enc_dec_cfg,
+                local_files_only=True,
+                use_fast=False,
+            )
+            assert llama_tok is not None
+            assert llama_tok.tokenizer.legacy is False
+
+        # Non-Mistral tokenizer registered via AutoTokenizer.register rejecting legacy=False
+        # must propagate its ValueError after a single call even if defined in a file named
+        # tokenization_mistral_common.py.
+        from transformers import AutoTokenizer, PreTrainedConfig, PreTrainedTokenizerFast
+        from transformers.models.auto.tokenization_auto import (
+            REGISTERED_TOKENIZER_CLASSES,
+            TOKENIZER_MAPPING,
+        )
+
+        class _StrictLegacyConfig(PreTrainedConfig):
+            model_type = "strict_legacy_test"
+
+        strict_calls: list[dict[str, Any]] = []
+        ns: dict[str, Any] = {
+            "PreTrainedTokenizerFast": PreTrainedTokenizerFast,
+            "strict_calls": strict_calls,
+        }
+        exec(
+            compile(
+                "class _StrictLegacyTokenizer(PreTrainedTokenizerFast):\n"
+                "    @classmethod\n"
+                "    def from_pretrained(cls, *args, **kwargs):\n"
+                "        strict_calls.append(dict(kwargs))\n"
+                "        if 'legacy' in kwargs:\n"
+                "            raise ValueError('legacy option is not supported')\n"
+                "        return super().from_pretrained(*args, **kwargs)\n",
+                "tokenization_mistral_common.py",
+                "exec",
+            ),
+            ns,
+        )
+        strict_cls = ns["_StrictLegacyTokenizer"]
+        strict_cache, strict_snap = _make_hub_snapshot(
+            "hf_strict_legacy_cache",
+            target_repo="org/strict-legacy",
+            copy_names=("tekken.json", "tokenizer.json"),
+        )
+        (strict_snap / "tokenizer_config.json").write_text(
+            json.dumps({"tokenizer_class": "_StrictLegacyTokenizer"})
+        )
+        AutoTokenizer.register(_StrictLegacyConfig, tokenizer_class=strict_cls)
+        try:
+            with pytest.raises(ValueError, match="legacy option is not supported"):
+                tokenizer_factory(
+                    "org/strict-legacy",
+                    cache_dir=str(strict_cache),
+                    config=enc_dec_cfg,
+                    local_files_only=True,
+                )
+            assert len(strict_calls) == 1
+        finally:
+            TOKENIZER_MAPPING._extra_content.pop(_StrictLegacyConfig, None)
+            REGISTERED_TOKENIZER_CLASSES.pop("_StrictLegacyTokenizer", None)
+
+        with pytest.raises(OSError, match="force_download"):
+            TransformersTokenizer.from_pretrained(
+                repo_id,
+                cache_dir=str(mistral_cache),
+                config=MistralConfig(),
+                force_download=True,
+                local_files_only=True,
+            )
+
+        # Explicit legacy=True must still be rejected rather than silently retried.
+        with pytest.raises(ValueError, match="legacy"):
+            TransformersTokenizer.from_pretrained(
+                repo_id,
+                cache_dir=str(mistral_cache),
+                config=MistralConfig(),
+                local_files_only=True,
+                legacy=True,
+            )
+
+        # Non-Mistral BERT cache with an adjacent tekken.json must keep WordPiece when config is None.
+        bert_cache, bert_snap = _make_hub_snapshot(
+            "hf_bert_with_tekken_cache", target_repo="org/bert-with-tekken"
+        )
+        (bert_snap / "config.json").write_text(json.dumps({"model_type": "bert"}))
+        (bert_snap / "vocab.txt").write_text(
+            "\n".join(
+                [
+                    "[PAD]",
+                    "[UNK]",
+                    "[CLS]",
+                    "[SEP]",
+                    "[MASK]",
+                    "the",
+                    "capital",
+                    "of",
+                    "france",
+                    "is",
+                ]
+            )
+            + "\n"
+        )
+        (bert_snap / "tokenizer_config.json").write_text(
+            json.dumps({"tokenizer_class": "BertTokenizer"})
+        )
+        shutil.copy(bundled_tekken_file(), bert_snap / "tekken.json")
+        for loader in (TransformersTokenizer.from_pretrained, tokenizer_factory):
+            bert_tok = loader(
+                "org/bert-with-tekken", cache_dir=str(bert_cache), local_files_only=True
+            )
+            assert bert_tok.encode(HF_TOKENIZER_TEXT) == [2, 5, 6, 7, 8, 9, 3]
+
+        # HF_HUB_OFFLINE=1 with a corrupt tekken.json must not switch load_hf_tokenizer to HF on retry.
+        corrupt_cache, corrupt_snap = _make_hub_snapshot(
+            "hf_corrupt_tekken_cache",
+            copy_names=("tokenizer.json", "tokenizer_config.json"),
+        )
+        (corrupt_snap / "tekken.json").write_text("{truncated")
+        with monkeypatch.context() as mp:
+            mp.setattr(hf_constants, "HF_HUB_OFFLINE", True)
+            assert (
+                load_hf_tokenizer(repo_id, cache_dir=str(corrupt_cache), config=MistralConfig())
+                is None
+            )
 
         server_state["gated"] = True
         gated_hf_with_tekken = TransformersTokenizer.from_pretrained(
             repo_id, cache_dir=str(mistral_cache), config=MistralConfig()
         )
         assert gated_hf_with_tekken.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+
+        # Online gated 403 on optional tokenizer.model triggers load_hf_tokenizer's internal retry
+        # and must preserve HF selection on a prepopulated dual-format cache.
+        gated_retry_cache, _ = _make_hub_snapshot(
+            "hf_gated_retry_cache",
+            copy_names=("tekken.json", "tokenizer.json", "tokenizer_config.json"),
+        )
+        gated_retry_tok = load_hf_tokenizer(
+            repo_id, cache_dir=str(gated_retry_cache), config=MistralConfig()
+        )
+        assert gated_retry_tok is not None
+        assert gated_retry_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
         server_state["gated"] = False
+
+        server_state["head_status"] = {"config.json": 405}
+        online_405_tok = TransformersTokenizer.from_pretrained(
+            repo_id, cache_dir=str(mistral_cache), config=MistralConfig(), force_download=True
+        )
+        assert online_405_tok.encode(HF_TOKENIZER_TEXT) == HF_TOKENIZER_IDS
+        server_state["head_status"] = {}
 
         # Missing config.json on Hub must record .no_exist so later offline/gated reloads
         # keep native Tekken IDs even when both tokenizer formats are cached.
@@ -534,6 +934,7 @@ def test_transformers_tokenizer_readonly_hub_cache_surfaces_permission_error(
         assert gated_warm_tok.encode(PROMPT) == mistral_common_ids
     finally:
         server_state["gated"] = False
+        server_state["head_status"] = {}
         server_state["files"] = orig_files
         server_state["commit_sha"] = orig_sha
 
