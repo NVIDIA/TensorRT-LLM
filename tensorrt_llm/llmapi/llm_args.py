@@ -10906,10 +10906,10 @@ class TorchLlmArgs(BaseLlmArgs):
             return self
         if (self.attn_backend.upper() != "FLASHINFER"
                 or cache.use_kv_cache_manager_v2 is not True
-                or cache.tokens_per_block != 64):
+                or cache.tokens_per_block != 32):
             raise ValueError(
                 "fp8_k_nvfp4_v requires attn_backend='FLASHINFER', "
-                "use_kv_cache_manager_v2=True and tokens_per_block=64.")
+                "use_kv_cache_manager_v2=True and tokens_per_block=32.")
         if (self.sparse_attention_config is not None
                 or self.kv_cache_compression_config is not None
                 or self.kv_connector_config is not None

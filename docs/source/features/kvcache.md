@@ -215,16 +215,16 @@ window. Each group of 16 channels uses 16 key bytes, 8 value bytes, and one
 E4M3 value-scale byte. This uses 25 bytes instead of 32 for FP8 K/V. These
 figures exclude allocator overhead and other state such as recurrent caches.
 
-Use the PyTorch backend with a FlashInfer build that exports
-[`paged_fp8_k_nvfp4_v_fmha`](https://github.com/flashinfer-ai/flashinfer/pull/10002).
-For example, set the following LLM options:
+Use the PyTorch backend with FlashInfer for request metadata and page tables.
+Prefill and decode use the precompiled TRTLLM-Gen mixed attention kernels
+bundled with TensorRT-LLM. Set the following LLM options:
 
 ```yaml
 attn_backend: FLASHINFER
 kv_cache_config:
   dtype: fp8_k_nvfp4_v
   use_kv_cache_manager_v2: true
-  tokens_per_block: 64
+  tokens_per_block: 32
 ```
 
 This path targets SM100 and SM103 with BF16 output, head size 128 or 256,
