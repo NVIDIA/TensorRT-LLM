@@ -3172,7 +3172,10 @@ class Sender(SenderBase):
             raise first_error
 
     def _refuse_mismatched_publication(
-        self, task: KVSendTask | AuxSendTask, info: RecvReqInfo
+        self,
+        task: KVSendTask | AuxSendTask,
+        info: RecvReqInfo,
+        session: Optional["TxSession"] = None,
     ) -> bool:
         """Refuse a publication whose schedule style or prompt_embeds differ from the sender's.
 
@@ -3184,6 +3187,12 @@ class Sender(SenderBase):
         prompt_embeds. The first refusal of a peer reports a terminal failure
         to it and fails the session.
 
+        Args:
+            task: The task about to be written to ``info``.
+            info: The receiver's publication.
+            session: The task's session, which the caller passes when it may
+                already be retired; otherwise it is looked up.
+
         Returns:
             Whether ``info`` was refused, in which case nothing may be written to it.
         """
@@ -3192,8 +3201,9 @@ class Sender(SenderBase):
             # A matching context_first pair has no digests to compare.
             return False
         schedule_mismatch = sender_context_first
-        with self._sessions_lock:
-            session = self._get_session(task._unique_rid)
+        if session is None:
+            with self._sessions_lock:
+                session = self._get_session(task._unique_rid)
         if not isinstance(session, TxSession):
             return False
         if not schedule_mismatch and info.prompt_embeds_digest == session._prompt_embeds_digest:
@@ -3229,8 +3239,13 @@ class Sender(SenderBase):
         session.set_exception(reason)
         return True
 
-    def _dispatch_task_to_peer(self, task: KVSendTask | AuxSendTask, info: RecvReqInfo) -> None:
-        if self._refuse_mismatched_publication(task, info):
+    def _dispatch_task_to_peer(
+        self,
+        task: KVSendTask | AuxSendTask,
+        info: RecvReqInfo,
+        session: Optional["TxSession"] = None,
+    ) -> None:
+        if self._refuse_mismatched_publication(task, info, session):
             return
         owned = False
         if self._owns_task(task):
@@ -3650,8 +3665,10 @@ class Sender(SenderBase):
                     info, include_aux=session._claim_mismatched_aux_locked(info, include_aux)
                 )
                 return
+        # The executor may retire the session before these dispatches, so the
+        # refusal uses the session captured with the tasks.
         for task in tasks:
-            self._dispatch_task_to_peer(task, info)
+            self._dispatch_task_to_peer(task, info, session)
 
     def _send_failed_result_to_receiver(
         self,

@@ -852,6 +852,58 @@ def test_sender_refuses_mismatched_publication_before_writing(
         ) in str(session.exception)
         # A bounce publication's peer is settled, so nothing waits on a write to it.
         assert (0 in session._kv_settled_peer_ranks) is bounce
+        # The listener still refuses when the executor fails and retires the
+        # session between the listener's task snapshot and its dispatch.
+        retiring = transfer_mod.TxSession(
+            402,
+            DisaggregatedParams(disagg_request_id=402, schedule_style=sender_style),
+            sender,
+            prompt_embeds_digest=ctx_digest,
+        )
+        retiring.send(_piece())
+        dispatch = sender._dispatch_task_to_peer
+
+        def retire_then_dispatch(*args) -> None:
+            retiring.set_exception("another generation rank was refused")
+            sender.clear_session(402)
+            dispatch(*args)
+
+        sender._dispatch_task_to_peer = retire_then_dispatch
+        raced = transfer_mod.RecvReqInfo.from_bytes(
+            _digest_request_data(gen_digest, bounce=bounce, context_first=context_first)[1]
+        )
+        raced.unique_rid = raced.sender_req_id = 402
+        sender._respond_with_kv(
+            b"gen",
+            [transfer_mod.MessageType.REQUEST_DATA, raced.to_bytes(), _KV_RESULT_REPORT_TOKEN],
+        )
+        del sender._dispatch_task_to_peer
+        sender._build_kv_write_meta.assert_not_called()
+        raced_results = [
+            transfer_mod._make_kv_result_msg(
+                7,
+                402,
+                0,
+                True,
+                transfer_mod.AgentResult.NOT_SUBMITTED
+                if bounce
+                else transfer_mod.AgentResult.FAILED,
+                kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+            ),
+            transfer_mod._make_aux_result_msg(
+                7,
+                402,
+                transfer_mod.AgentResult.FAILED,
+                kv_result_report_token=_KV_RESULT_REPORT_TOKEN,
+            ),
+        ]
+        if retiring._need_aux:
+            # Failing a session that owes an auxiliary result reports it first.
+            raced_results.reverse()
+        assert [message for _endpoint, message in _drain(sender._send_task_queues[0])] == (
+            raced_results
+        )
+        retiring._closed = True
         # A later dispatch to the refused peer neither writes nor reports again.
         reports = dealer.send.call_count
         republished = transfer_mod.RecvReqInfo.from_bytes(
