@@ -37,6 +37,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
+import numpy as np
 from pydantic import ValidationError
 
 from tensorrt_llm.inputs.tokenization import tokenize_prompt
@@ -114,6 +115,7 @@ def _template_kwargs(
     injected_chat_template_kwargs: Any,
     enable_tokenize: bool,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> Dict[str, Any]:
     kwargs = dict(
         model_type=res.model_type or "",
@@ -131,6 +133,8 @@ def _template_kwargs(
     )
     if mm_data is not None:
         kwargs["mm_data"] = mm_data
+    if allow_i32_array:
+        kwargs["allow_i32_array"] = True
     return kwargs
 
 
@@ -252,11 +256,27 @@ def _finish(
     add_special_tokens: bool,
     truncate_prompt_tokens: Optional[int],
     encode_rendered: Optional[Callable[[str, Any], List[int]]],
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
     if not isinstance(rendered, str):
+        if (
+            allow_i32_array
+            and isinstance(rendered, np.ndarray)
+            and rendered.ndim == 1
+            and np.issubdtype(rendered.dtype, np.integer)
+        ):
+            arr = np.ascontiguousarray(rendered, dtype=np.int32)
+            if truncate_prompt_tokens is not None:
+                arr = arr[-truncate_prompt_tokens:]
+            return RenderedPrompt(token_ids_i32=arr)
         # A native renderer that tokenizes for itself returns ids; truncation keeps their
         # last ``truncate_prompt_tokens``, as it does a text prompt's.
-        token_ids = list(rendered)
+        if hasattr(rendered, "tolist"):
+            token_ids = rendered.tolist()
+        elif isinstance(rendered, list):
+            token_ids = rendered
+        else:
+            token_ids = list(rendered)
         if truncate_prompt_tokens is not None:
             token_ids = token_ids[-truncate_prompt_tokens:]
         return RenderedPrompt(
@@ -304,6 +324,7 @@ async def render_conversation(
     truncate_prompt_tokens: Optional[int] = None,
     encode_rendered: Optional[Callable[[str, Any], List[int]]] = None,
     mm_data: Optional[Dict[str, Any]] = None,
+    allow_i32_array: bool = False,
 ) -> RenderedPrompt:
     """Render an already-parsed conversation without blocking the event loop.
 
@@ -337,6 +358,7 @@ async def render_conversation(
             injected_chat_template_kwargs=injected_chat_template_kwargs,
             enable_tokenize=native_ids,
             mm_data=mm_data,
+            allow_i32_array=allow_i32_array,
         )
     )
     if (
@@ -360,6 +382,7 @@ async def render_conversation(
             add_special_tokens=add_special_tokens,
             truncate_prompt_tokens=truncate_prompt_tokens,
             encode_rendered=encode_rendered,
+            allow_i32_array=allow_i32_array,
         )
     return _finish(
         res,
@@ -369,6 +392,7 @@ async def render_conversation(
         add_special_tokens=add_special_tokens,
         truncate_prompt_tokens=truncate_prompt_tokens,
         encode_rendered=encode_rendered,
+        allow_i32_array=allow_i32_array,
     )
 
 

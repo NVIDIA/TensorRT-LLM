@@ -151,7 +151,9 @@ def _make_creator(
         max_seq_len=1024,
         manager_cls=KVCacheManager,
     )
-    c._model_engine = Mock(cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False)
+    c._model_engine = Mock(
+        model=Mock(runtime_hooks=None), cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False
+    )
 
     c._kv_cache_manager_cls = Mock()
     c._is_kv_cache_manager_v2 = False
@@ -1200,6 +1202,22 @@ class TestBuildManagersBudgetGates:
         target_config, draft_config = self._configs_passed_to_managers(c)
         assert getattr(target_config, budget_attr) is None
         assert getattr(draft_config, budget_attr) is None
+
+    @pytest.mark.parametrize("accepts", [True, False], ids=["keeps_lower_tiers", "other"])
+    def test_estimation_managers_get_no_host_tier_beside_a_connector_that_keeps_it(
+        self, accepts, tmp_path
+    ):
+        c = self._make_build_creator(20 * GB, total_gpu=10 * GB, disk_path=str(tmp_path))
+        c._kv_cache_config = c._kv_cache_config.model_copy(update={"host_cache_size": None})
+        c._kv_connector_manager = SimpleNamespace(accepts_cache_tiers_below_gpu=accepts)
+
+        c.build_managers({}, estimating_kv_cache=True)
+
+        target_config, draft_config = self._configs_passed_to_managers(c)
+        for config in (target_config, draft_config):
+            assert config.host_cache_size == (0 if accepts else None)
+        # The user's config is untouched.
+        assert c._kv_cache_config.host_cache_size is None
 
     @pytest.mark.parametrize("estimating_kv_cache", [False, True])
     def test_only_final_managers_get_the_remote_config(

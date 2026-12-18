@@ -10,6 +10,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
+from tensorrt_llm._torch.attention.backends.sparse.csa2.sm103_support import sm103_indexer_supported
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 from tensorrt_llm._torch.distributed.ops import allgather
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
@@ -122,6 +123,52 @@ def candidate_consumer_requirement(
     if not _sparse_block(candidate_block_size):
         return f"a candidate_block_size that is a multiple of 8 (the checkpoint has {candidate_block_size})"
     return None
+
+
+def try_fp4_paged_sparse_mqa_logits(
+    q: torch.Tensor,
+    scales: torch.Tensor,
+    pages: torch.Tensor,
+    weights: torch.Tensor,
+    schedule: torch.Tensor,
+    blocks: int,
+    sparse_block: int,
+) -> torch.Tensor | None:
+    """Return BF16 scores for packed int8 FP4 ``q`` of shape [rows, 32, 64],
+    int32 ``scales`` and BF16 ``weights`` of shape [rows, 32], and packed uint8
+    ``pages`` of shape [pages, 64, 1, 68]. The DeepGEMM ``schedule`` describes
+    up to ``blocks`` candidates of ``sparse_block`` tokens per row.
+    Return None when the caller should use the stock DeepGEMM scorer.
+    """
+    if torch.compiler.is_compiling():
+        return None  # Keep device and build checks outside compiled graphs.
+    op = getattr(torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_logits_sm103", None)
+    schedule_size = getattr(torch.ops.trtllm, "csa2_fp4_paged_sparse_mqa_schedule_bytes", None)
+    if (
+        op is None
+        or schedule_size is None
+        or sparse_block != 8
+        # Small schedules do not amortize the native tail cursor initialization and claims.
+        or blocks != 2048
+        # The full-width GB300 sweep showed a gain through 4096 rows.
+        or not 1024 <= q.shape[0] <= 4096
+        or q.shape[1:] != (32, 64)
+        or q.dtype != torch.int8
+        or pages.shape[1:] != (64, 1, 68)
+        or not 64 * 68 <= pages.stride(0) < 2**31
+        or pages.stride(0) % 16
+        or not sm103_indexer_supported(q.device)
+    ):
+        return None
+
+    from tensorrt_llm.deep_gemm import get_num_sms
+
+    with torch.cuda.device(q.device):
+        num_sms = get_num_sms()
+        schedule_bytes = schedule_size(q.shape[0], blocks, num_sms)
+    if not schedule_bytes or schedule_bytes != schedule.numel():
+        return None
+    return op(q, scales, pages, weights, schedule, blocks, num_sms, get_env_enable_pdl())
 
 
 class CSA2Indexer(Indexer):
@@ -1061,22 +1108,34 @@ class CSA2Indexer(Indexer):
         next_n = metadata.csa2_indexer_next_n
         requests = q_data.shape[0] // next_n
         if getattr(metadata, "csa2_indexer_split_heads", 0) == self.n_heads:
-            # Two 32-head queries per 64-head row: one pass over each request's pages.
-            rows = next_n * self.n_heads // 64
-            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
-                q_data.view(torch.uint8).view(requests, rows, 64, -1),
-                q_scale.view(requests, rows, 64),
+            # Three queries keep their native rows. Even query counts pack pairs.
+            heads = self.n_heads if next_n == 3 else 64
+            rows = next_n * self.n_heads // heads
+            from .sm103_support import is_sm103_device
+
+            inputs = [
+                q_data.view(torch.uint8).view(requests, rows, heads, -1),
+                q_scale.view(requests, rows, heads),
                 metadata.csa2_indexer_k_cache,
-                weights.view(requests * rows, 64),
+                weights.view(requests * rows, heads),
                 metadata.csa2_indexer_request_context,
                 metadata.csa2_indexer_block_table.view(requests, next_n, -1)[:, 0],
                 metadata.csa2_indexer_scheduler_metadata,
-                metadata.csa2_indexer_max_seq_len,
+            ]
+            width = metadata.csa2_indexer_max_seq_len
+            visible = metadata.csa2_indexer_visible_lengths if block_max is not None else None
+            if is_sm103_device(q_data.device):
+                from .fp4_mqa import Fp4PagedMqaLogitsRunner
+
+                if block_max is not None:
+                    inputs.extend((block_max, visible))
+                return Fp4PagedMqaLogitsRunner(inputs[0], width).run(inputs)
+            return torch.ops.trtllm.cute_dsl_fp4_paged_mqa_logits(
+                *inputs,
+                width,
                 row_heads=self.n_heads,
                 block_max32_out=block_max,
-                row_visible=(
-                    metadata.csa2_indexer_visible_lengths if block_max is not None else None
-                ),
+                row_visible=visible,
             )
         if (
             not emission_kwargs
@@ -1266,14 +1325,20 @@ class CSA2Indexer(Indexer):
                     q_data.dtype,
                     self.sparse_block,
                 )
-            logits = fp8_fp4_paged_sparse_mqa_logits(
-                (q_data.unsqueeze(1).contiguous(), q_scale.reshape(count, 1, self.n_heads)),
-                pages,
-                weights,
-                schedule,
-                num_blocks,
-                self.sparse_block,
+            q = q_data.contiguous()
+            scales = q_scale.reshape(count, self.n_heads)
+            logits = try_fp4_paged_sparse_mqa_logits(
+                q, scales, pages, weights, schedule, num_blocks, self.sparse_block
             )
+            if logits is None:
+                logits = fp8_fp4_paged_sparse_mqa_logits(
+                    (q.unsqueeze(1), scales.unsqueeze(1)),
+                    pages,
+                    weights,
+                    schedule,
+                    num_blocks,
+                    self.sparse_block,
+                )
             if self.top_k.decode_implementation == TopKImplementation.CUTE_DSL_RADIX:
                 return logits
         return logits.to(torch.float32, memory_format=torch.contiguous_format)
@@ -1573,7 +1638,7 @@ class CSA2Indexer(Indexer):
         decode_start = ranges[num_contexts][0] if num_contexts < len(ranges) else count
         native = (
             decode_start < count
-            and 100 <= get_sm_version() < 110
+            and 100 <= metadata.indexer_sm < 110
             and 1 <= self.n_heads <= 64
             and self.head_dim == 128
         )

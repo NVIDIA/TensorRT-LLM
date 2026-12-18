@@ -3,6 +3,8 @@
 """Fused strict acceptance and step-0 draft bookkeeping (``speculative/fused_accept.py``) must be bit-identical
 to the stock ops."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 
@@ -25,13 +27,6 @@ def _worker(force: float):
     return w
 
 
-class _Meta:
-    is_all_greedy_sample = True
-    is_cuda_graph = False
-    is_ragged_verify = False
-    sharded_target_logits = False
-
-
 def _inputs(num_contexts, num_gens, k, match_len, seed):
     g = torch.Generator(device="cuda").manual_seed(seed)
     vocab = 1000
@@ -51,32 +46,49 @@ def _inputs(num_contexts, num_gens, k, match_len, seed):
     return logits, draft
 
 
-def _run(worker, logits, draft, num_contexts, batch_size, fused, monkeypatch):
-    from tensorrt_llm._torch.speculative import interface
-
-    # MAX_DRAFT_LEN 0 sends every batch down the stock (unfused) path.
-    monkeypatch.setattr(interface, "MAX_DRAFT_LEN", 31 if fused else 0)
-    acc, n = worker._sample_and_accept_draft_tokens_base(
-        logits, draft, num_contexts, batch_size, _Meta()
-    )
-    torch.cuda.synchronize()
-    return acc, n
-
-
 @pytest.mark.parametrize("force", [0.0, 3.0, 3.8, 9.0])
 @pytest.mark.parametrize("num_contexts,num_gens", [(0, 1), (2, 3), (0, 64), (3, 0)])
 def test_fused_accept_matches_unfused(force, num_contexts, num_gens, monkeypatch):
+    from tensorrt_llm._torch.speculative import interface
+
     k = 6
     batch = num_contexts + num_gens
-    ref_w, fused_w = _worker(force), _worker(force)
+    ref_w = _worker(force)
+    monkeypatch.setenv(interface.FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, str(force))
+    with torch.device("cuda"):
+        fused_w = _worker(force)
+    attn = SimpleNamespace(num_contexts=num_contexts, num_seqs=batch)
+    spec = interface.SpecMetadata(
+        max_num_requests=batch, max_draft_len=k, max_total_draft_tokens=k, runtime_draft_len=k
+    )
+    # The first two generation rows in the mixed batch match zero and one draft tokens.
+    mixed = num_contexts > 0 and num_gens > 0
+    masked = _worker(force) if mixed and force % 1 else None
+    matches = [0, 1, 0] if mixed else [0, 1, 3, k, k - 1, 2]
     for step in range(4):
-        logits, draft = _inputs(
-            num_contexts, max(num_gens, 1), k, [0, 1, 3, k, k - 1, 2], seed=step
-        )
-        draft = draft[:num_gens]
+        logits, draft = _inputs(num_contexts, max(num_gens, 1), k, matches, seed=step)
+        spec.draft_tokens = draft[:num_gens]
         logits = logits[: num_contexts + num_gens * (k + 1)]
-        acc_r, n_r = _run(ref_w, logits, draft, num_contexts, batch, False, monkeypatch)
-        acc_f, n_f = _run(fused_w, logits, draft, num_contexts, batch, True, monkeypatch)
+        # The unfused worker first runs without a mask so we can check the real row's draw.
+        monkeypatch.setattr(interface, "MAX_DRAFT_LEN", 0)
+        spec.real_draft_rows = None
+        acc_r, n_r = ref_w.sample_and_accept_draft_tokens(logits, attn, spec)
+        if mixed and step > 0:
+            spec.real_draft_rows = torch.tensor([False, False, True], device="cuda")
+            n_r[num_contexts] = 1
+            n_r[num_contexts + 1] = 2
+        if masked is not None:
+            _, counts = masked.sample_and_accept_draft_tokens(logits, attn, spec)
+            assert torch.equal(counts, n_r)
+        monkeypatch.setattr(interface, "MAX_DRAFT_LEN", k)
+        if mixed and step == 0 and force % 1:
+            # Warmup must preserve all natural counts and leave the next draw unchanged.
+            spec.is_cuda_graph = True
+            with torch.inference_mode():
+                _, warmup = fused_w.sample_and_accept_draft_tokens(logits, attn, spec)
+            assert warmup.tolist() == [1] * num_contexts + [1, 2, 1]
+            spec.is_cuda_graph = False
+        acc_f, n_f = fused_w.sample_and_accept_draft_tokens(logits, attn, spec)
         assert torch.equal(n_r, n_f), (step, n_r, n_f)
         # Context rows: only column 0 is defined.
         assert torch.equal(acc_r[:num_contexts, 0], acc_f[:num_contexts, 0])

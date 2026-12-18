@@ -130,11 +130,14 @@ class KDAReplayRegion(ReplayRegion["KDAReplayState"]):
         times the bytes of one slot. Beam width is 1 for KDA; beam search would scale the
         count, and so this estimate, by the beam width.
         """
-        from .cache_manager import KDAReplayState
+        from .cache_manager import KDAReplayState, _resolve_kda_draft_records
 
-        if kwargs.get("kda_draft_records", False):
+        draft_records = _resolve_kda_draft_records(kwargs)
+        if draft_records:
             return 0
-        bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(model_config, mapping, **kwargs)
+        bytes_per_slot = KDAReplayState.estimate_bytes_per_slot(
+            model_config, mapping, **{**kwargs, "kda_draft_records": draft_records}
+        )
         if not bytes_per_slot:
             return 0
         return bytes_per_slot * KDAReplayRegion.estimate_slot_count(
