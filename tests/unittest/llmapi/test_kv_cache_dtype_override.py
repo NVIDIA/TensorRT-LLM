@@ -5,6 +5,8 @@ import json
 
 import pytest
 
+from tensorrt_llm._torch.model_config import ModelConfig
+from tensorrt_llm._torch.pyexecutor.model_loader import validate_and_set_kv_cache_quant
 from tensorrt_llm.commands.serve import get_llm_args
 from tensorrt_llm.llmapi import KvCacheConfig
 from tensorrt_llm.llmapi.llm_args import TorchLlmArgs
@@ -88,12 +90,60 @@ def test_torch_llm_args_syncs_fp8_ds_mla_kv_cache_dtype(tmp_path):
     assert llm_args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
 
 
-def test_fp8_keys_nvfp4_values(tmp_path):
+@pytest.fixture
+def split_kv_args(tmp_path):
     cache = KvCacheConfig(dtype="FP8_K_NVFP4_V", use_kv_cache_manager_v2=True, tokens_per_block=32)
-    args = TorchLlmArgs(model=str(tmp_path), attn_backend="FLASHINFER", kv_cache_config=cache)
+    return TorchLlmArgs(model=str(tmp_path), attn_backend="FLASHINFER", kv_cache_config=cache)
+
+
+def test_fp8_keys_nvfp4_values(split_kv_args):
+    args = split_kv_args
     assert args.kv_cache_config.dtype == "fp8_k_nvfp4_v"
     assert args.kv_cache_config.mixed_precision_kv is None
     assert args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+
+
+def test_fp8_keys_nvfp4_values_override_checkpoint(tmp_path, split_kv_args):
+    _write_hf_quant_config(tmp_path, kv_cache_quant_algo="NVFP4")
+    split_kv_args.quant_config = QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+    assert ModelLoader(split_kv_args)._update_from_hf_quant_config() is True
+    assert split_kv_args.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+
+    model = ModelConfig(
+        quant_config=QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4),
+        quant_config_dict={
+            f"model.layers.{i}.attention": QuantConfig(kv_cache_quant_algo=QuantAlgo.NVFP4)
+            for i in range(2)
+        },
+    )
+    validate_and_set_kv_cache_quant(model, split_kv_args.kv_cache_config.dtype)
+    assert model.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
+    for layer in model.quant_config_dict.values():
+        assert layer.kv_cache_quant_algo == QuantAlgo.FP8
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("sparse_attention_config", object()),
+        ("kv_cache_compression_config", object()),
+        ("kv_connector_config", object()),
+        ("speculative_config", object()),
+        ("max_beam_width", 2),
+        ("context_parallel_size", 2),
+        ("enable_kv_pool_rebalance", True),
+        ("sleep_config", object()),
+    ],
+)
+def test_fp8_keys_nvfp4_values_reject_features(split_kv_args, field, value):
+    # Isolate this guard from validation of the individual feature configs.
+    if field == "enable_kv_pool_rebalance":
+        cache = split_kv_args.kv_cache_config.model_copy(update={field: value})
+        args = split_kv_args.model_copy(update={"kv_cache_config": cache})
+    else:
+        args = split_kv_args.model_copy(update={field: value})
+    with pytest.raises(ValueError, match="requires dense single-beam attention"):
+        args.validate_fp8_k_nvfp4_v()
 
 
 @pytest.mark.parametrize(
