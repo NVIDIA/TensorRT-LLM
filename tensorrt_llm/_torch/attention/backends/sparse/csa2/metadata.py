@@ -2541,8 +2541,8 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         block = manager.tokens_per_block
         page_count = (manager.max_seq_len + block - 1) // block
         if replay is None and not external_source:
-            rows = self._steady_generation_step(snapshot)
-            if rows is not None:
+            steady = self._steady_generation_step(snapshot)
+            if steady is not None:
                 # Same generation requests, each advanced by one committed
                 # step: every geometry tensor of the previous prepare is still
                 # valid, so only the host positions, the routing state and the
@@ -2550,7 +2550,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 # when a request crossed a page. When requests left or joined
                 # the batch, upload all start bases again. Eligible SM103 owner tables
                 # only need rows that changed since their last copy.
-                moved = self._steady_pages_moved(snapshot, rows)
+                rows, moved = steady
                 remapped = not isinstance(rows, slice)
                 refresh = remapped or moved.any()
                 if refresh:
@@ -2944,9 +2944,10 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         uploads.flush()
         self._resolve_owner_tables(prepared_ends, False)
 
-    def _steady_generation_step(self, snapshot):
-        """Each request's row in the previous prepare when ``snapshot`` continues it by one
-        committed step, or None.
+    def _steady_generation_step(
+        self, snapshot: tuple
+    ) -> tuple[slice | np.ndarray, np.ndarray] | None:
+        """Previous rows and their page-change mask for a steady step, or None.
 
         The same generation requests and cache lifetimes with the same query
         lengths, each start at most one query length after its previous start:
@@ -2967,7 +2968,6 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         if bank.get(_BANK_WRITER) != getattr(self, "_csa2_forward_serial", None):
             return None
         rows = slice(None)
-        kept = slice(None)
         if snapshot[:2] != previous[:2]:
             # The query lengths are uniform, so a moved request keeps its length.
             # Padding rows repeat one request: any of its previous rows serves.
@@ -2979,15 +2979,32 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
                 dtype=np.int64,
                 count=len(snapshot[0]),
             )
-            kept = rows >= 0
+        if snapshot[0]:
+            manager = cast("CSA2CacheManager", self.kv_cache_manager)
+            native = host_prep.decode_page_changes(
+                snapshot[3:],
+                previous[3:],
+                rows,
+                manager.tokens_per_block,
+                manager.layout.window_size,
+                manager.max_seq_len,
+            )
+            if native is False:
+                return None
+            if native is not None:
+                return rows, native
+        kept = slice(None) if isinstance(rows, slice) else rows >= 0
         advance = snapshot[3][kept] - previous[3][rows][kept]
-        return rows if np.all((advance >= 0) & (advance <= snapshot[5][kept])) else None
+        if not np.all((advance >= 0) & (advance <= snapshot[5][kept])):
+            return None
+        return rows, self._steady_pages_moved(snapshot, rows)
 
     def _steady_pages_moved(self, snapshot, rows) -> np.ndarray:
         """Per request, whether a steady step's last position, SWA window start or
         allocated capacity crossed a page boundary since its previous ``rows``, or its
         page-storage version moved, so its page tables may have changed. A request that
         joined the batch (row -1) always has."""
+        # Keep this NumPy fallback in sync with decodePageChanges in csa2HostPrep.cpp.
         previous = self._csa2_steady_snapshot
         block = self.kv_cache_manager.tokens_per_block
         window = self.kv_cache_manager.layout.window_size
@@ -3837,7 +3854,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         from tensorrt_llm.deep_gemm import get_paged_sparse_mqa_logits_metadata
 
         owner = self.csa2_kv_sources[layer_idx]
-        inputs = self._sparse_schedule_inputs(owner)
+        inputs = self._sparse_schedule_inputs(owner, sparse_block)
         if inputs is None:
             return None
         pages, table, counts, row_requests, blocks, serial = inputs
@@ -3861,9 +3878,13 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
             torch.cuda.current_stream().wait_event(cached[2])
         return pages, table, counts, row_requests, cached[1]
 
-    def _sparse_schedule_inputs(self, owner: int):
+    def _sparse_schedule_inputs(
+        self, owner: int, sparse_block: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, tuple] | None:
         """``(pages, table, counts, row_requests, blocks, serial)`` of ``owner``'s sparse
         logits schedule for this forward, or None when the paged sparse path is unavailable."""
+        from tensorrt_llm.deep_gemm import get_num_sms
+
         row_requests = getattr(self, "csa2_decode_row_requests", None)
         table = getattr(self, "csa2_indexer_block_table", None)
         blocks = self.csa2_candidate_blocks.get(owner)
@@ -3883,10 +3904,15 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         # DeepGEMM derives the active sparse slots from these lengths, not KV visibility.
         counts = counts[counts.shape[0] - count :].reshape(-1)
         blocks = blocks[blocks.shape[0] - count :]
+        with torch.cuda.device(blocks.device):
+            num_sms = get_num_sms()
         serial = (
             id(self.kv_cache_manager),
             getattr(self, "_csa2_forward_serial", 0),
             count,
+            blocks.shape[1],
+            sparse_block,
+            num_sms,
             self.is_cuda_graph,
             torch.cuda.is_current_stream_capturing(),
         )
@@ -3920,7 +3946,7 @@ class CSA2TrtllmMetadata(TrtllmAttentionMetadata):
         it on the model stream."""
         from tensorrt_llm.deep_gemm import get_paged_sparse_mqa_logits_metadata
 
-        inputs = self._sparse_schedule_inputs(owner)
+        inputs = self._sparse_schedule_inputs(owner, sparse_block)
         if inputs is None:
             return
         pages, table, counts, row_requests, blocks, serial = inputs

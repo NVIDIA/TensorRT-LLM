@@ -64,8 +64,8 @@ from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_fused_add_rmsnorm i
     flashinfer_fused_add_rmsnorm,
 )
 from tensorrt_llm._torch.modeling_v2.catalog.norm.flashinfer_rmsnorm import flashinfer_rmsnorm
-from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import (  # noqa: F401
-    mxfp8_quantize,
+from tensorrt_llm._torch.modeling_v2.catalog.quantization.mxfp8_quantize import (
+    mxfp8_quantize,  # noqa: F401
 )
 from tensorrt_llm._torch.modeling_v2.models.kimi_k31.config import (
     FROZEN_PP4_MOE_EP_SIZES,
@@ -289,6 +289,7 @@ from tensorrt_llm._torch.models.modeling_utils import (
     DecoderModelForCausalLM,
     remove_weights,
 )
+from tensorrt_llm._torch.modules.kimi_kda.cache_manager import KDAVerifyMode
 from tensorrt_llm._torch.nccl_window_tensor_scope import nccl_window_tensor_scoped_module
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import is_in_breakable_cuda_graph
 from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2
@@ -992,7 +993,7 @@ class K31KDALinearAttention(nn.Module):
 
     def _sync_kda_replay_conv_window(self, layer_cache, slot_indices, conv_pool) -> None:
         """Seed the fused verify's replay convolution windows from the live pool after it advanced."""
-        if getattr(layer_cache, "has_kda_replay_caches", False):
+        if layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY:
             copy_kda_replay_conv_window(
                 conv_pool,
                 layer_cache.kda_conv_q,
@@ -1208,9 +1209,9 @@ class K31KDALinearAttention(nn.Module):
 
     def _verify_rows(self, x2d: torch.Tensor, num_steps: int, layer_cache):
         """``(requests, [requests, steps, hidden] view, total rows)`` of a verify, after checking its preconditions."""
-        assert getattr(layer_cache, "has_kda_replay_caches", False), (
-            "Kimi K3.1 KDA verify needs the cache manager's replay caches"
-        )
+        assert (
+            layer_cache is not None and layer_cache.kda_verify_mode is KDAVerifyMode.FUSED_REPLAY
+        ), "Kimi K3.1 KDA verify needs the cache manager's replay caches"
         assert self._qkvg_proj_weight is not None, "KDA forward before finalize_decode_weights"
         num_generations = x2d.shape[0] // num_steps
         return (

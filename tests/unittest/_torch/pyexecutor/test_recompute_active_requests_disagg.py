@@ -83,12 +83,13 @@ class _RecomputeExecutor:
         # Must never be reached: it gathers under attention-DP.
         raise AssertionError("recompute must not consume the in-flight batch")
 
-    def _terminate_requests(self, requests):
+    def _terminate_requests(self, requests, *, for_recompute=False):
         # Terminating pops the request's response routing and releases its
         # multimodal inputs; a request that is re-prefilled needs both.
         raise AssertionError("recompute must not terminate the requests it re-prefills")
 
-    def _free_request_resources(self, request):
+    def _free_request_resources(self, request, *, for_recompute=False):
+        assert for_recompute is True
         self.freed.append(request)
 
     def _pause_recompute_request(self, request):
@@ -160,7 +161,8 @@ class TestRecomputeSkipsTransferBoundRequests:
         ex = _RecomputeExecutor([first, second], transceiver=None, transfer_manager=None)
         reusable = []
 
-        def release(request):
+        def release(request: MagicMock, *, for_recompute: bool = False) -> None:
+            assert for_recompute is True
             if request is second:
                 raise RuntimeError("connector reset failed")
             reusable.append(request)
