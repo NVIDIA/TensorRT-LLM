@@ -1450,9 +1450,13 @@ def test_worker_does_not_put_again_a_page_a_raising_put_stored(
     store_config, fake_store, monkeypatch
 ):
     _fail_first_put(fake_store, monkeypatch, 0, raises=True)
+    warnings = []
+    monkeypatch.setattr(worker_module.logger, "warning", warnings.append)
     with make_worker(fake_store, layout=make_layout()) as worker:
         _save_two_pages(worker)
         assert len(fake_store.put_calls) == 1
+    # The swallowed exception is still reported.
+    assert any("RuntimeError: put timed out" in message for message in warnings)
 
 
 def test_worker_starts_no_retry_past_the_window(store_config, fake_store, monkeypatch):

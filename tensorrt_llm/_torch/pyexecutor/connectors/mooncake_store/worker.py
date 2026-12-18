@@ -299,10 +299,13 @@ def _store_statuses(count: int, call, *args) -> List[Optional[int]]:
     """Per-key integer statuses of a batched store call, None where unknown.
 
     A call that raises or answers in the wrong shape leaves every status unknown.
+    The exception is logged, so a persistent error does not pass for a refusal.
     """
     try:
         result = call(*args)
-    except Exception:  # noqa: BLE001 - the store boundary; an unknown status is retried
+    except Exception as exc:  # noqa: BLE001 - the store boundary; an unknown status is retried
+        name = getattr(call, "__name__", "store call")
+        logger.warning(f"mooncake-store {name} raised {type(exc).__name__}: {exc}")
         return [None] * count
     if not isinstance(result, (list, tuple)) or len(result) != count:
         return [None] * count
