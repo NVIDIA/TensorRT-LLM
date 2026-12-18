@@ -668,3 +668,35 @@ def test_engram_ring_history(providers) -> None:
     ring.queue_history_seed(10, limit, [11])
     with pytest.raises(ValueError, match="sequence length"):
         check([10], [1])
+
+
+@pytest.mark.skipif(not is_blackwell_datacenter(), reason="Fused refresh on SM100/SM103")
+@pytest.mark.parametrize("width", [1, 4, 3, 65])
+def test_engram_ring_refresh_across_tiles(providers, monkeypatch, width: int) -> None:
+    """Check wraparound and masking when a draft can cross the CTA boundary."""
+    ring, dense = providers(ring=True, pad=-7)
+    refresh = Mock(wraps=engram_module.compile_engram_decode_refresh)
+    monkeypatch.setattr(engram_module, "compile_engram_decode_refresh", refresh)
+    batch = engram_module.DECODE_REFRESH_MAX_ROWS // width + 2
+    requests = list(range(batch))
+    for provider in (ring, dense):
+        provider._lookup_table[10] = 2**31 + 3
+        provider._lookup_table[20] = 2**32 - 1
+    for step in range(4):
+        start = ring.RING_TOKEN_BUDGET - 2 + step * width
+        positions = list(range(start, start + width)) * batch
+        args = _arguments(
+            [10 + (i + step) % 13 for i in range(len(positions))],
+            positions,
+            requests,
+            padded=len(positions) + 3,
+            mask=[(i + step) % 7 != 0 for i in range(len(positions))],
+        )
+        args["max_seq_len"] = 2 * ring.RING_TOKEN_BUDGET
+        args["seq_lens_host"].fill_(width)
+        _assert_hashes(ring.compute_hashes(**args), dense.compute_hashes(**args))
+    if width > engram_module.DECODE_REFRESH_MAX_ROWS:
+        refresh.assert_not_called()
+    else:
+        assert refresh.call_count == 4
+        assert refresh.call_args.kwargs["rows_per_cta"] % width == 0

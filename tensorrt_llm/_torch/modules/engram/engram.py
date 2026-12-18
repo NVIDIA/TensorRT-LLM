@@ -68,7 +68,7 @@ from .functional import engram_history_scatter
 if TYPE_CHECKING:
     from tensorrt_llm._torch.pyexecutor.cuda_graph_runner import KeyType
 
-# Decode rows up to which one single-CTA launch scatters and hashes every layer (per-layer above).
+# A CTA must contain all tokens that can read each other's writes.
 DECODE_REFRESH_MAX_ROWS = 64
 
 # Default Engram embedding vocabulary size per n-gram level.
@@ -1100,12 +1100,17 @@ class EngramHashProvider:
             self._retain_hashes(shape_key, cached)
             self._cached_hash_stacks[shape_key] = stack
         stack = self._cached_hash_stacks.get(shape_key)
+        # Keep each request in one CTA. For example, 21 three-token drafts use 63 threads.
+        rows_per_cta = DECODE_REFRESH_MAX_ROWS
         if (
-            is_blackwell_datacenter()
-            and scatter_first
-            and stack is not None
-            and num_output_tokens <= DECODE_REFRESH_MAX_ROWS
+            self._use_ring_history
+            and unique_ids == len(request_ids)
+            and lengths.count(lengths[0]) == len(lengths)
         ):
+            rows_per_cta -= rows_per_cta % lengths[0]
+        elif not scatter_first or num_output_tokens > DECODE_REFRESH_MAX_ROWS:
+            rows_per_cta = 0
+        if rows_per_cta and stack is not None and is_blackwell_datacenter():
             if self._multiplier_stack is None or self._multiplier_stack.device != input_ids.device:
                 self._multiplier_stack = torch.stack(
                     [self._multipliers[layer_id] for layer_id in self.config.layer_ids]
@@ -1118,6 +1123,8 @@ class EngramHashProvider:
                 input_ids.dtype,
                 position_ids.dtype,
                 use_ring_history=self._use_ring_history,
+                single_token=not scatter_first,
+                rows_per_cta=rows_per_cta,
             )(
                 input_ids.view(-1),
                 position_ids.view(-1),
