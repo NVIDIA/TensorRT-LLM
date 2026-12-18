@@ -211,6 +211,8 @@ class InklingDims:
 #: Base of the vision tower's 2-D rotary (transformers' default `rope_theta`; the checkpoint
 #: names none).
 VISION_ROPE_THETA = 10000.0
+#: Largest side of an image, in pixels: the top of the range the model card gives for a side.
+MAX_IMAGE_SIDE = 4096
 
 
 @dataclass(frozen=True)

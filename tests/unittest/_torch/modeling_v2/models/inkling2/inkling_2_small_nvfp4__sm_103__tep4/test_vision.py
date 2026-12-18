@@ -195,17 +195,35 @@ def test_the_image_reaches_the_logits_after_it_and_not_before(model):
     assert (first[start:] - other[start:]).abs().mean() > 0.05
 
 
+_THREE = [(80, 120), (40, 80), (80, 40)]
+
+
 @pytest.mark.parametrize(
-    "chunks",
-    [[24, 15], [21, 3, 15], [20, 6, 13]],
-    ids=["image_split_in_two", "image_over_three_chunks", "image_its_own_chunk"],
+    "sizes, chunks",
+    [
+        ([(80, 120)], [24, 15]),
+        ([(80, 120)], [21, 3, 15]),
+        ([(80, 120)], [20, 6, 13]),
+        (_THREE, [24, 19]),
+        (_THREE, [28, 15]),
+        (_THREE, [21, 6, 2, 14]),
+    ],
+    ids=[
+        "image_split_in_two",
+        "image_over_three_chunks",
+        "image_its_own_chunk",
+        "first_of_three_images_split",
+        "split_between_images",
+        "three_images_over_four_chunks",
+    ],
 )
 @torch.inference_mode()
-def test_each_chunk_splices_its_slice_of_the_rows(model, monkeypatch, chunks):
+def test_each_chunk_splices_its_slice_of_the_rows(model, monkeypatch, sizes, chunks):
     """A chunk's placeholder rows carry the tower's rows for the image tokens it holds, in
-    order, whichever way the chunks split the image."""
-    images = small.random_images([(80, 120)], seed=16)
-    prompt = _prompt(seed=17)
+    order, whichever way the chunks split the images. The rows are those of a tower call on all
+    the request's images, though a chunk's call takes only the images it reads."""
+    images = small.random_images(sizes, seed=16)
+    prompt = _prompt(seed=17, tiles=images["pixel_values"].shape[0])
     rows = model.model.vision_tower(images["pixel_values"], images["image_grid_thw"])
     recorded = _recording_embeddings(model, monkeypatch)
     _run(model, prompt, chunks, images)
@@ -265,27 +283,47 @@ def test_admission_refuses_a_malformed_payload(model):
         vision.validate_request(None, request)
 
 
+@pytest.mark.parametrize("grid", [[1, 104, 1], [1, 2, 104]], ids=["too_tall", "too_wide"])
+def test_admission_refuses_an_image_with_a_side_over_the_limit(model, grid):
+    """4,096 pixels are 103 tiles with padding, so a side of 104 tiles is over the limit."""
+    tower = model.model.vision_tower
+    tile = tower.dims.tile_size
+
+    def request(grids):
+        tiles = sum(rows * cols for _, rows, cols in grids)
+        pixel_values = torch.zeros(tiles, tile, tile, 3, dtype=torch.bfloat16)
+        image = {"pixel_values": pixel_values, "image_grid_thw": torch.tensor(grids)}
+        return SimpleNamespace(py_multimodal_data={"image": image})
+
+    vision.validate_request(tower, request([[1, 103, 1], [1, 1, 103]]))
+    with pytest.raises(ValueError, match="image 1 has .* at most 4096 pixels"):
+        vision.validate_request(tower, request([[1, 1, 1], grid]))
+
+
 # ------------------------------------------- the placeholder id in a request without images ---
 
 
 def _step(requests) -> dict:
     """What the engine hands the shell for a step of context requests. `requests` holds, per
     request, its prompt, the chunk `[begin, end)` the step computes, and how it carries images:
-    None, "whole" (no `multimodal_runtime`) or "runtime". The tower of these tests returns
-    `pixel_values`, and a request's rows count up from 100 times its number in the step."""
+    None, "whole" (no `multimodal_runtime`), "runtime", or the tiles of each of its images (with
+    `multimodal_runtime`; otherwise the request holds one image). The tower of these tests
+    returns `pixel_values`, and a request's rows count up from 100 times its number in the step."""
     params, ids = [], []
     for number, (prompt, begin, end, images) in enumerate(requests):
         if images is not None:
             mask = torch.tensor(prompt) == small.IMAGE_ID
             rows = 100.0 * number + torch.arange(int(mask.sum()), dtype=torch.float32)[:, None]
             runtime = None
-            if images == "runtime":
+            if images != "whole":
                 runtime = MultimodalRuntimeData(
                     past_seen_token_num=begin, chunk_end_pos=end, embed_mask_cumsum=mask.cumsum(0)
                 )
+            tiles = images if isinstance(images, list) else [int(mask.sum())]
+            grid = torch.tensor([[1, 1, n] for n in tiles], dtype=torch.int64)
             params.append(
                 MultimodalParams(
-                    multimodal_data={"image": {"pixel_values": rows, "image_grid_thw": None}},
+                    multimodal_data={"image": {"pixel_values": rows, "image_grid_thw": grid}},
                     multimodal_runtime=runtime,
                     input_ids_start_offset=len(ids),
                 )
@@ -337,6 +375,30 @@ def test_a_step_of_requests_with_images_only_keeps_the_engines_indices():
     rows, indices = vision.multimodal_embeds(_pixel_values, kwargs)
     assert indices is kwargs["mm_token_indices"]
     assert rows[:, 0].tolist() == [0, 1, 100]
+
+
+def test_a_chunk_runs_the_tower_on_the_images_it_reads_only():
+    """A request of three images, of 4, 6 and 2 tiles, over four steps. Each step's tower call
+    takes the images that hold the step's placeholders and no other, and the step keeps its
+    rows of them. A step without placeholders calls no tower."""
+    image = small.IMAGE_ID
+    prompt = [1, 2] + [image] * 4 + [3] + [image] * 8 + [4, 5, 6]
+    calls = []
+
+    def tower(pixel_values, image_grid_thw):
+        calls.append((pixel_values[:, 0].tolist(), image_grid_thw[:, 2].tolist()))
+        return pixel_values
+
+    kept = []
+    for begin, end in [(0, 5), (5, 9), (9, 15), (15, 18)]:
+        embeds = vision.multimodal_embeds(tower, _step([(prompt, begin, end, [4, 6, 2])]))
+        kept.append(None if embeds is None else embeds[0][:, 0].tolist())
+    assert kept == [[0, 1, 2], [3, 4, 5], [6, 7, 8, 9, 10, 11], None]
+    assert calls == [
+        ([0, 1, 2, 3], [4]),
+        ([0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [4, 6]),
+        ([4, 5, 6, 7, 8, 9, 10, 11], [6, 2]),
+    ]
 
 
 def test_a_request_short_of_placeholder_rows_fails_the_step():

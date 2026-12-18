@@ -16,10 +16,11 @@ placeholder. Per image, the tower runs on its class token and its patches:
     merger      the class token dropped, each tile's 2x2 patches concatenated, then
                 proj_out(gelu(proj_in(.))), no biases
 
-The tower is replicated: every rank holds all of it (625 MiB) and runs it on the images of the
-batch's context requests, and every rank gets the same rows. It runs eagerly, on the forward's
+The tower is replicated: every rank holds all of it (625 MiB) and runs it on the images whose
+tiles the step computes, and every rank gets the same rows. It runs eagerly, on the forward's
 stream, before the decoder's first layer; a decode step carries no image, so a captured CUDA
-graph never contains it.
+graph never contains it. A call's time grows faster than its largest image's tiles, so admission
+refuses an image with a side over `MAX_IMAGE_SIDE` pixels.
 
 The shell calls `multimodal_embeds` on every step and the executor calls `validate_request` on
 every new request; both read only the host side of the payload.
@@ -27,7 +28,9 @@ every new request; both read only the host side of the payload.
 
 from __future__ import annotations
 
-from bisect import bisect_left
+import math
+from bisect import bisect_left, bisect_right
+from itertools import accumulate
 from types import SimpleNamespace
 from typing import Optional
 
@@ -37,7 +40,7 @@ import torch.nn.functional as F
 from tensorrt_llm._torch.modeling_v2.catalog.gemm.cublas_mm import cublas_mm
 from tensorrt_llm._utils import maybe_pin_memory
 
-from ..config import VISION_ROPE_THETA, InklingVisionDims
+from ..config import MAX_IMAGE_SIDE, VISION_ROPE_THETA, InklingVisionDims
 from ..ops.vision.inkling2_vision_attention import inkling2_vision_attention
 from ..ops.vision.inkling2_vision_embed import inkling2_vision_embed, patch_positions, tile_grids
 from ..ops.vision.inkling2_vision_rope import inkling2_vision_rope
@@ -140,8 +143,9 @@ def multimodal_embeds(tower: Optional[VisionTower], kwargs: dict):
     `multimodal_params` holds one entry per context request with images (not one per request, so
     it is never zipped with the batch). A request whose prompt is split over steps (chunked
     prefill) has `multimodal_runtime`: its rows already computed (`num_cached_mm_tokens`) and those
-    in this step (`num_mm_tokens_in_chunk`); the tower runs on all its images and the step keeps
-    its slice.
+    in this step (`num_mm_tokens_in_chunk`). The tower runs on the images that hold the step's
+    rows (`_images_of_chunk`), and the step keeps its slice. An image's rows do not depend on the
+    other images of a call, so a step computes no image it does not read.
 
     `mm_token_indices` names every row of the step's context tokens that holds the placeholder
     id, in ascending order. A request without images can hold that id too, as a plain token: a
@@ -158,15 +162,19 @@ def multimodal_embeds(tower: Optional[VisionTower], kwargs: dict):
         if runtime is not None and int(runtime.num_mm_tokens_in_chunk) == 0:
             continue
         assert tower is not None, "a request with images reached a model built without its tower"
-        embeds = tower(image["pixel_values"], image["image_grid_thw"])
-        if runtime is not None:
+        pixel_values, grid_thw = image["pixel_values"], image["image_grid_thw"]
+        if runtime is None:
+            embeds = tower(pixel_values, grid_thw)
+        else:
             start, count = int(runtime.num_cached_mm_tokens), int(runtime.num_mm_tokens_in_chunk)
-            assert int(runtime.total_embeds_in_request) == embeds.shape[0], (
+            images, tiles, total = _images_of_chunk(grid_thw, start, count)
+            assert int(runtime.total_embeds_in_request) == total, (
                 f"the executor counts {runtime.total_embeds_in_request} placeholder rows for the "
-                f"request and the tower made {embeds.shape[0]}"
+                f"request and its images hold {total} tiles"
             )
-            assert 0 <= start <= start + count <= embeds.shape[0], (start, count, embeds.shape)
-            embeds = embeds[start : start + count]
+            embeds = tower(pixel_values[tiles], grid_thw[images])
+            assert embeds.shape[0] == tiles.stop - tiles.start, (embeds.shape, tiles)
+            embeds = embeds[start - tiles.start : start - tiles.start + count]
         rows.append(embeds)
         with_rows.append((params, embeds.shape[0]))
     if not rows:
@@ -180,6 +188,18 @@ def multimodal_embeds(tower: Optional[VisionTower], kwargs: dict):
     if mm_token_indices.shape[0] != vision.shape[0]:
         mm_token_indices = _rows_of_image_requests(mm_token_indices, with_rows)
     return vision, mm_token_indices
+
+
+def _images_of_chunk(grid_thw: torch.Tensor, start: int, count: int) -> tuple[slice, slice, int]:
+    """The images that hold tiles `[start, start + count)` of a request, with `count` at least 1:
+    the slice of those images, the slice of all their tiles, and the request's tiles in total.
+    Reads the host's grid only."""
+    ends = list(accumulate(rows * cols for rows, cols in tile_grids(grid_thw)))
+    assert 0 <= start < start + count <= ends[-1], (start, count, ends[-1])
+    first = bisect_right(ends, start)
+    last = bisect_left(ends, start + count)
+    begin = ends[first - 1] if first else 0
+    return slice(first, last + 1), slice(begin, ends[last]), ends[-1]
 
 
 def _rows_of_image_requests(mm_token_indices: torch.Tensor, with_rows: list) -> torch.Tensor:
@@ -243,6 +263,13 @@ def validate_request(tower: Optional[VisionTower], request) -> None:
             "Inkling2: image_grid_thw must be [images, 3] of (1, rows, columns), with at least "
             "one row and one column"
         )
+    side = math.ceil(MAX_IMAGE_SIDE / tile)
+    for item, (_, rows, cols) in enumerate(grid_thw.tolist()):
+        if max(rows, cols) > side:
+            raise ValueError(
+                f"Inkling2: image {item} has {rows}x{cols} tiles of {tile} pixels; an image's "
+                f"side is at most {MAX_IMAGE_SIDE} pixels, so send it at a lower resolution"
+            )
     tiles = int(grid_thw[:, 1:].prod(-1).sum())
     if tiles != pixel_values.shape[0]:
         raise ValueError(
