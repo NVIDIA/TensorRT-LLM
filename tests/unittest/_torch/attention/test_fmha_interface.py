@@ -670,9 +670,6 @@ def test_metadata_host_len_caches_reuse_and_invalidate(monkeypatch: pytest.Monke
         attention_window_size=64,
         attention_input_type=AttentionInputType.mixed,
     )
-    # The generation KV bound reads max_seq_len and checks for CUDA graph capture.
-    metadata.max_seq_len = 64
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     calls_before_fmha = host_max.call_count
     fmha_l0.forward(q_mixed, None, None, metadata, fwd_mixed)
     fmha_l1.forward(q_mixed, None, None, metadata, fwd_mixed)

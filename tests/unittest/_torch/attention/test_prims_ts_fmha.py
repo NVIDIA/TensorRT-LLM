@@ -3563,7 +3563,6 @@ def test_phased_forward_routes_query_and_qkv_by_phase(
         beam_width=1,
         tokens_per_block=32,
         kv_lens_cuda_runtime=torch.tensor([3, 65, 97], dtype=torch.int32),
-        max_seq_len=None,
         kv_lens_runtime=torch.tensor([3, 65, 97], dtype=torch.int32),
         prompt_lens_cuda_runtime=torch.tensor([3, 1, 1], dtype=torch.int32),
         prompt_lens_cpu_runtime=torch.tensor([3, 1, 1], dtype=torch.int32),

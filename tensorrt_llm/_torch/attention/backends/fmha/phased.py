@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
+import contextvars
 import weakref
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, ClassVar, Optional, cast
@@ -145,18 +147,45 @@ def _generation_kv_bound(
     """The bound a generation call passes as ``max_past_kv_length``.
 
     A CUDA graph bakes this bound at capture. The single-token decode kernel sizes its shared
-    memory from it and indexes that memory with the device lengths of every replay, but the dummy
-    requests of a capture are shorter than the longest sequence the KV cache can hold. During a
-    capture, raise it to the longest past length before this call's query tokens: the cache's
-    longest sequence, or the layer's attention window when that is shorter, less the call's
-    ``input_seq_length``. That keeps ``max_past_kv_length + 1`` within the window.
+    memory from it and indexes that memory with the device lengths of every replay, but the draft
+    loop of a one-model drafter appends tokens beyond the dummy requests of a capture. Inside
+    ``bound_capture_by_max_seq_len``, raise it during a capture to the longest past length before
+    this call's query tokens: the cache's longest sequence, or the layer's attention window when
+    that is shorter, less the call's ``input_seq_length``. That keeps ``max_past_kv_length + 1``
+    within the window. Any other call keeps the host maximum.
     """
-    if max_seq_len is not None and torch.cuda.is_current_stream_capturing():
+    if (
+        max_seq_len is not None
+        and _BOUND_CAPTURE.get()
+        and torch.cuda.is_current_stream_capturing()
+    ):
         longest = int(max_seq_len)
         if attention_window_size:
             longest = min(longest, int(attention_window_size))
         return max(host_max, longest - input_seq_length)
     return host_max
+
+
+_BOUND_CAPTURE = contextvars.ContextVar("fmha_bound_capture_by_max_seq_len", default=False)
+
+
+@contextlib.contextmanager
+def bound_capture_by_max_seq_len():
+    """Bound the generation calls of a CUDA graph capture by ``max_seq_len`` (see ``_generation_kv_bound``).
+
+    The one-model drafters whose draft loop advances the host KV lengths need this. Any other
+    capture keeps the bound of the dummy requests.
+    """
+    token = _BOUND_CAPTURE.set(True)
+    try:
+        yield
+    finally:
+        _BOUND_CAPTURE.reset(token)
+
+
+def _capture_max_seq_len(metadata: "TrtllmAttentionMetadata") -> Optional[int]:
+    """``metadata.max_seq_len`` inside ``bound_capture_by_max_seq_len``, else None."""
+    return metadata.max_seq_len if _BOUND_CAPTURE.get() else None
 
 
 def _host_sum(t: torch.Tensor, start: int, end: int) -> int:
@@ -503,7 +532,7 @@ class PhasedFmha(Fmha):
         input_seq_length = num_gen_tokens // num_seqs if num_seqs > 0 else 1
         max_past_kv_len = _generation_kv_bound(
             _generation_max_kv_len(metadata),
-            metadata.max_seq_len,
+            _capture_max_seq_len(metadata),
             input_seq_length,
             getattr(forward_args, "attention_window_size", None),
         )
