@@ -15,7 +15,6 @@
 import array
 import functools
 import hashlib
-import itertools
 import math
 import os
 import sys
@@ -3975,8 +3974,6 @@ class KVCacheManagerV2(BaseResourceManager):
         # extents it keeps across steps by it.
         self.enable_kv_pool_rebalance = bool(kv_cache_config.enable_kv_pool_rebalance)
         self.disk_prefetch_num_reqs = kv_cache_config.disk_prefetch_num_reqs
-        self.proactive_evict_pct = kv_cache_config.proactive_evict_pct
-        self.cold_prefetch_num_reqs = kv_cache_config.cold_prefetch_num_reqs
         # With no eviction tier and a connector or the configuration asking for
         # it, an admitted full-attention request must keep the pages it needs
         # to finish: decode its output growth, a connector prefill its
@@ -13672,79 +13669,6 @@ class KVCacheManagerV2(BaseResourceManager):
             return None
         scope = ReuseScope(lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt))
         return self.impl.probe_first_new_block_key(scope, tokens)
-
-    def maintain_hot_tier(
-        self,
-        candidates: Iterable[LlmRequest],
-        joint_draft: Optional["KVCacheManagerV2"] = None,
-    ) -> list[int]:
-        """Queue bounded migrations and return the IDs checked during this pass.
-
-        Retry a prefix that can fit after another eviction pass. Admission performs its own lookup.
-        """
-        if (
-            not self.can_evict
-            or self.num_locality_domains > 1
-            or self._host_history_reservations is not None
-            or self._cold_page_codec_provider is not None
-            or self._guaranteed_no_evict
-        ):
-            return []
-        checked: list[int] = []
-        try:
-            if self.proactive_evict_pct:
-                self.impl.proactive_evict(self.proactive_evict_pct)
-            if not self.cold_prefetch_num_reqs or not self.enable_block_reuse:
-                return []
-            # Reserve admission capacity across free and evictable slots. Only spend slots that are
-            # already free, so prefetch cannot force another eviction after the bounded eviction pass.
-            groups = self._gpu_slots_per_block()
-            stats = self._get_storage_statistics(GPU_LEVEL)
-            budgets = []
-            target_budgets = []
-            for group, slots in groups.items():
-                pool = stats[group]
-                reserve = max(slots, math.ceil(pool.total * 0.15))
-                headroom = max(0, pool.free + pool.evictable - reserve)
-                cap = min(headroom, pool.total // 4)
-                budgets.append(min(pool.free, cap) // slots)
-                target = int(pool.total * self.proactive_evict_pct / 100)
-                target_budgets.append(min(max(pool.free, target), cap) // slots)
-            budget = min(budgets, default=0)
-            target_budget = min(target_budgets, default=0)
-            for req in itertools.islice(candidates, self.cold_prefetch_num_reqs):
-                if budget <= 0:
-                    break
-                checked.append(req.py_request_id)
-                limit = self.context_reuse_claim_limit(req)
-                if limit == 0:
-                    continue
-                if joint_draft is not None:
-                    draft_match = joint_draft.probe_context_reuse(req)
-                    if not draft_match:
-                        continue
-                    limit = draft_match if limit is None else min(limit, draft_match)
-                tokens = self._context_reuse_tokens(req, reuse_limit=limit)
-                if len(tokens) == 0:
-                    continue
-                scope = ReuseScope(
-                    lora_id=req.lora_task_id, salt=self._derive_reuse_salt(req.cache_salt)
-                )
-                matched = self.impl.probe_reuse(scope, tokens)
-                blocks = (matched + self.tokens_per_block - 1) // self.tokens_per_block
-                if blocks > budget and blocks <= target_budget:
-                    # The eviction burst or a previous prefetch limited this pass.
-                    checked.pop()
-                    continue
-                if not 0 < blocks <= budget:
-                    continue
-                if not self.impl.prefetch_reuse(scope, tokens, GPU_LEVEL):
-                    break
-                budget -= blocks
-        except RemoteMemError as error:
-            # Admission re-matches the prefix after the storage manager retires the failed level.
-            logger.warning("KV cache background migration failed: %s", error)
-        return checked
 
     def prefetch_for_context_tokens(self, requests: list) -> bool:
         """Prefetch radix-tree blocks from a cold level (disk or remote) to the host for upcoming context requests.

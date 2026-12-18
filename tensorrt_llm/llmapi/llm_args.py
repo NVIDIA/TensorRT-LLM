@@ -7688,24 +7688,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         "Tuning for the KVCacheManagerV2 pool rebalance auto-tuner. Only used when "
         "``enable_kv_pool_rebalance`` is True.")
 
-    proactive_evict_pct: float = Field(
-        default=0.0,
-        ge=0,
-        le=50,
-        strict=True,
-        status="prototype",
-        description=
-        "Target free percentage of each KV cache manager V2 hot pool after forward. Zero disables proactive eviction."
-    )
-
-    cold_prefetch_num_reqs: StrictInt = Field(
-        default=0,
-        ge=0,
-        status="prototype",
-        description=
-        "Maximum queued context requests to prefetch into the V2 hot tier per overlap iteration. Zero disables prefetch."
-    )
-
     disk_prefetch_num_reqs: int = Field(
         default=0,
         ge=0,
@@ -8024,26 +8006,6 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
                 )
         return self
 
-    @property
-    def overlap_scheduler_option(self) -> Optional[str]:
-        """Return the first enabled option that requires the V2 overlap loop."""
-        if self.defer_generation_only_release:
-            return "defer_generation_only_release"
-        if self.proactive_evict_pct:
-            return "proactive_evict_pct"
-        if self.cold_prefetch_num_reqs:
-            return "cold_prefetch_num_reqs"
-        return None
-
-    def validate_overlap_scheduler(self, disabled: bool, pp_size: int) -> None:
-        """Check the configured loop at launch and after the executor resolves its settings."""
-        option = self.overlap_scheduler_option
-        if option and (disabled or pp_size > 1):
-            raise ValueError(
-                f"kv_cache_config.{option} requires the overlap scheduler loop. "
-                "Set disable_overlap_scheduler=False and pipeline_parallel_size=1."
-            )
-
     @model_validator(mode='after')
     def validate_remote_cache_config(self) -> 'KvCacheConfig':
         remote = self.remote_cache_config
@@ -8065,11 +8027,12 @@ class KvCacheConfig(StrictBaseModel, PybindMirror):
         return self
 
     @model_validator(mode='after')
-    def validate_overlap_kv_options(self) -> 'KvCacheConfig':
-        option = self.overlap_scheduler_option
-        if option and self.use_kv_cache_manager_v2 is False:
-            raise ValueError(f"kv_cache_config.{option} requires "
-                             "kv_cache_config.use_kv_cache_manager_v2=True.")
+    def validate_defer_generation_only_release(self) -> 'KvCacheConfig':
+        if (self.defer_generation_only_release
+                and self.use_kv_cache_manager_v2 is False):
+            raise ValueError(
+                "kv_cache_config.defer_generation_only_release requires "
+                "kv_cache_config.use_kv_cache_manager_v2=True.")
         return self
 
     @model_validator(mode='after')
@@ -10317,9 +10280,14 @@ class TorchLlmArgs(BaseLlmArgs):
         return self
 
     @model_validator(mode="after")
-    def validate_overlap_kv_options(self) -> 'TorchLlmArgs':
-        self.kv_cache_config.validate_overlap_scheduler(
-            self.disable_overlap_scheduler, self.pipeline_parallel_size)
+    def validate_defer_generation_only_release(self) -> 'TorchLlmArgs':
+        if self.kv_cache_config.defer_generation_only_release and (
+                self.disable_overlap_scheduler
+                or self.pipeline_parallel_size > 1):
+            raise ValueError(
+                "kv_cache_config.defer_generation_only_release is used only "
+                "by the overlap scheduler loop, which needs "
+                "disable_overlap_scheduler=False and pipeline_parallel_size=1.")
         return self
 
     @model_validator(mode="after")

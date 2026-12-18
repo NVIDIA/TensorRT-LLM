@@ -2998,8 +2998,6 @@ def _make_v2_field_creator(
     [
         {"remote_cache_config": {"directory": "/shared/dir", "donor": {"size": 1 << 30}}},
         {"defer_generation_only_release": True},
-        {"proactive_evict_pct": 10},
-        {"cold_prefetch_num_reqs": 2},
     ],
 )
 def test_v2_only_kv_cache_fields_reject_a_v1_manager(field) -> None:
@@ -3011,18 +3009,10 @@ def test_v2_only_kv_cache_fields_reject_a_v1_manager(field) -> None:
 
 
 @pytest.mark.parametrize("disable_overlap_scheduler, pp_size", [(True, 1), (False, 2)])
-@pytest.mark.parametrize(
-    "field",
-    [
-        {"defer_generation_only_release": True},
-        {"proactive_evict_pct": 10},
-        {"cold_prefetch_num_reqs": 2},
-    ],
-)
-def test_overlap_kv_options_reject_a_loop_that_ignores_them(
-    disable_overlap_scheduler, pp_size, field
+def test_deferred_release_rejects_a_loop_that_ignores_it(
+    disable_overlap_scheduler, pp_size
 ) -> None:
-    kv_cache_config = KvCacheConfig(**field)
+    kv_cache_config = KvCacheConfig(defer_generation_only_release=True)
     with pytest.raises(ValueError, match="overlap scheduler"):
         _make_v2_field_creator(
             KVCacheManagerV2,

@@ -6511,30 +6511,6 @@ class TestNoBatching(_NoBatchingWorkload):
                 self.manager.prefetch_reuse(ReuseScope(), [1, 2, 3, 4], CacheLevel(target))
             )
 
-    def test_proactive_eviction_and_hot_prefetch(self) -> None:
-        """Bound the eviction burst and restore the prefix without a host synchronization."""
-        self.prepare(8 << 20, 8 << 20, 0, 1, None, 0, tokens_per_block=4, kv_buf_size=65536)
-        manager = self.manager
-        total = manager.get_storage_statistics(GPU_LEVEL)[0].total
-        tokens = list(range(total * 4))
-        with TemporaryCudaStream([]) as stream:
-            cache = manager.create_kv_cache()
-            try:
-                self.assertTrue(cache.resume(cast(CudaStream, stream.handle)))
-                cache.capacity = len(tokens)
-                cache.history_length = len(tokens)
-                cache.commit(tokens)
-                manager.proactive_evict(50)
-                self.assertEqual(manager.get_storage_statistics(GPU_LEVEL)[0].free, 0)
-            finally:
-                cache.close()
-            manager.proactive_evict(0)
-            self.assertEqual(manager.get_storage_statistics(GPU_LEVEL)[0].free, 0)
-            manager.proactive_evict(50)
-            self.assertEqual(manager.get_storage_statistics(GPU_LEVEL)[0].free, max(1, total // 20))
-            self.assertTrue(manager.prefetch_reuse(ReuseScope(), tokens, GPU_LEVEL))
-            self.assertEqual(manager.get_storage_statistics(GPU_LEVEL)[0].free, 0)
-
     def test_rejected_discard_preserves_reuse_version(self) -> None:
         self.prepare(8 << 20, 8 << 20, 0, 1, 0, 0, tokens_per_block=4, kv_buf_size=4096)
         cache = self.manager.create_kv_cache(id=1)

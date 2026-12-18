@@ -973,47 +973,6 @@ void KvCacheManager::refreshRetention()
     mStorage->refreshRetention();
 }
 
-void KvCacheManager::proactiveEvict(double freePercent)
-{
-    KVCM2_API_GUARD();
-    constexpr double kMaxPercent = 50.0;
-    constexpr double kPercent = 100.0;
-    constexpr SlotCount kBurstDivisor = 20; // Move at most 5% per iteration, rounded up to one slot.
-    TLLM_CHECK(freePercent >= 0 && freePercent <= kMaxPercent);
-    auto const apiLock = lockExclusive();
-    if (freePercent == 0 || mMemoryState != MemoryState::kActive || mStorage->numCacheLevels() <= CacheLevel{1}
-        || mStorage->numLocalityDomains() > 1 || mStorage->anyRemoteLevelFailed())
-    {
-        return;
-    }
-
-    // Compute and apply the targets under one lock. Only the storage manager chooses eviction candidates.
-    TypedVec<PoolGroupIndex, SlotCount> targets(mStorage->numPoolGroups(), 0);
-    bool needed = false;
-    for (PoolGroupIndex group{0}; group < targets.size(); ++group)
-    {
-        auto const stats = mStorage->getStatistics(kHotLevel, group);
-        auto const target = static_cast<SlotCount>(static_cast<double>(stats.total) * freePercent / kPercent);
-        if (target > stats.free && stats.evictable > 0)
-        {
-            auto const burst = std::max<SlotCount>(1, stats.total / kBurstDivisor);
-            targets.at(group) = stats.free + std::min({target - stats.free, stats.evictable, burst});
-            needed = true;
-        }
-    }
-    if (needed)
-    {
-        try
-        {
-            mStorage->prepareFreeSlots(kHotLevel, targets);
-        }
-        catch (OutOfPagesError const&)
-        {
-            // A lower tier has no room. Leave the next allocation to the regular admission path.
-        }
-    }
-}
-
 bool KvCacheManager::prefetchReuse(ReuseScope reuseScope, TokenSpan inputTokens, CacheLevel target, bool knownNoDigest)
 {
     KVCM2_API_GUARD();

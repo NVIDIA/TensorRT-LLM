@@ -1450,19 +1450,26 @@ class KvCacheCreator:
                                       llm_args: TorchLlmArgs) -> None:
         """Raise for KV cache fields the resolved manager or executor loop would ignore."""
         kv_cache_config = self._kv_cache_config
-        if not self._is_kv_cache_manager_v2:
-            field = ("remote_cache_config"
-                     if kv_cache_config.remote_cache_config is not None else
-                     kv_cache_config.overlap_scheduler_option)
-            if field:
+        used_fields = {
+            "remote_cache_config":
+            kv_cache_config.remote_cache_config is not None,
+            "defer_generation_only_release":
+            kv_cache_config.defer_generation_only_release,
+        }
+        for field, is_set in used_fields.items():
+            if is_set and not self._is_kv_cache_manager_v2:
                 raise ValueError(
                     f"kv_cache_config.{field} requires KVCacheManagerV2, but "
                     f"{self._kv_cache_manager_cls.__name__} was selected. Set "
                     "kv_cache_config.use_kv_cache_manager_v2=True and disable "
                     "features that fall back to V1.")
         # TorchLlmArgs rejects the same at parse time; this sees the resolved values.
-        kv_cache_config.validate_overlap_scheduler(
-            llm_args.disable_overlap_scheduler, mapping.pp_size)
+        if kv_cache_config.defer_generation_only_release and (
+                llm_args.disable_overlap_scheduler or mapping.pp_size > 1):
+            raise ValueError(
+                "kv_cache_config.defer_generation_only_release is used only "
+                "by the overlap scheduler loop, which needs "
+                "disable_overlap_scheduler=False and pipeline parallel size 1.")
         if kv_cache_config.defer_generation_only_release and not self._is_disagg:
             logger.warning(
                 "kv_cache_config.defer_generation_only_release has no effect "

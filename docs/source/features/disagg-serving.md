@@ -598,42 +598,6 @@ Pool headroom belongs to each executor. Configuring preemption on a context
 worker also reserves headroom. `target_output_tps` has simulation coverage only;
 GPU validation is limited to `tpot_budget`.
 
-### KV cache V2 background transfers
-
-Configure each worker in its serving YAML. This example gives the worker a local host tier.
-
-```yaml
-kv_cache_config:
-  use_kv_cache_manager_v2: true
-  host_cache_size: 8589934592
-  proactive_evict_pct: 15
-  cold_prefetch_num_reqs: 8
-```
-
-Both options default to zero. To enable either option, use KV cache manager V2.
-Set `disable_overlap_scheduler: false` and `pipeline_parallel_size: 1` at the top level.
-The overlap scheduler starts the work after it launches a forward pass.
-Use a lower cache tier and the default lossless codec.
-The options skip localized pools, reserved host history, and guaranteed no-eviction scheduling.
-Only ranks that schedule requests independently can run background transfers.
-The executor skips them for context parallelism or tensor parallelism without attention data parallelism.
-For asynchronous transfers, use GPU and host tiers or mapped fabric memory. Synchronous disk or NIXL transfers
-can delay the scheduler while it waits for I/O.
-
-- `proactive_evict_pct` sets the target percentage of free slots in each hot pool, from 0 to 50.
-  One pass moves at most 5% of a pool, with a minimum burst limit of one slot.
-- `cold_prefetch_num_reqs` limits the queued context requests to check for prefix reuse on each pass.
-  Enable block reuse. Prefetch reserves 15% of each pool for admission across free and evictable slots.
-  It can use slots that proactive eviction just freed. It cannot request additional evictions.
-  Each pass uses at most 25% of each pool. A prefix that fits at the target can retry as slots become free.
-  It respects the request's reuse limit and the common prefix for joint draft and target caches.
-  This option is independent of `disk_prefetch_num_reqs`, which moves pages to the host tier.
-
-For remote KV storage, configure the transport under `kv_cache_config.remote_cache_config`.
-With `transport: {kind: fabric}`, the default codec copies pages directly between hot pools and mapped fabric memory.
-The driver batches independent copies where supported. Otherwise, it submits individual copies on the same stream.
-Custom codecs still encode and decode through staging. These settings do not change the context-to-generation transceiver.
-
 ### Deferred KV cache release on generation servers (prototype)
 
 On a generation server, releasing a finished request's KV cache is host work on

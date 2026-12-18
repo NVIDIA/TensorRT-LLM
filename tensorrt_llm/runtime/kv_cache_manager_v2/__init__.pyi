@@ -2044,8 +2044,6 @@ class KVCacheManager:
         lookback pages are held until initial resume. Defaults to zero (P only).
         """
         ...
-    def proactive_evict(self, free_percent: float) -> None:
-        """Start bounded eviction toward a free-slot target in each hot pool."""
     def refresh_retention(self) -> None: ...
     def prefetch_reuse(
         self, reuse_scope: ReuseScope, input_tokens: Sequence[TokenIdExt], target: CacheLevel

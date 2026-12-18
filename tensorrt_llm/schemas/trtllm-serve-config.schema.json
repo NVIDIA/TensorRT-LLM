@@ -3906,48 +3906,6 @@
         {
           "if": {
             "properties": {
-              "proactive_evict_pct": {
-                "exclusiveMinimum": 0
-              }
-            },
-            "required": [
-              "proactive_evict_pct"
-            ]
-          },
-          "then": {
-            "properties": {
-              "use_kv_cache_manager_v2": {
-                "not": {
-                  "const": false
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
-              "cold_prefetch_num_reqs": {
-                "exclusiveMinimum": 0
-              }
-            },
-            "required": [
-              "cold_prefetch_num_reqs"
-            ]
-          },
-          "then": {
-            "properties": {
-              "use_kv_cache_manager_v2": {
-                "not": {
-                  "const": false
-                }
-              }
-            }
-          }
-        },
-        {
-          "if": {
-            "properties": {
               "defer_generation_only_release": {
                 "const": true
               }
@@ -4028,14 +3986,6 @@
           "$ref": "#/$defs/BlockReuseConfig",
           "description": "KV cache manager v2 configuration for block reuse policies.",
           "status": "prototype"
-        },
-        "cold_prefetch_num_reqs": {
-          "default": 0,
-          "description": "Maximum queued context requests to prefetch into the V2 hot tier per overlap iteration. Zero disables prefetch.",
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Cold Prefetch Num Reqs",
-          "type": "integer"
         },
         "cold_tier_offload_min_priority": {
           "anyOf": [
@@ -4427,15 +4377,6 @@
           "description": "Initial hot-tier byte ratios by layer group for KV cache manager v2. Values map to KVCacheManagerV2 layer-group ID order and must sum to 1.0. Cold tiers preserve the implied slot-count ratios. Hybrid Mamba models and DeepSeek-V4 use this directly, so avg_seq_len does not take effect when this is set.",
           "status": "prototype",
           "title": "Pool Ratio"
-        },
-        "proactive_evict_pct": {
-          "default": 0.0,
-          "description": "Target free percentage of each KV cache manager V2 hot pool after forward. Zero disables proactive eviction.",
-          "maximum": 50,
-          "minimum": 0,
-          "status": "prototype",
-          "title": "Proactive Evict Pct",
-          "type": "number"
         },
         "remote_cache_config": {
           "anyOf": [
@@ -9936,37 +9877,13 @@
       "if": {
         "properties": {
           "kv_cache_config": {
-            "anyOf": [
-              {
-                "properties": {
-                  "defer_generation_only_release": {
-                    "const": true
-                  }
-                },
-                "required": [
-                  "defer_generation_only_release"
-                ]
-              },
-              {
-                "properties": {
-                  "proactive_evict_pct": {
-                    "exclusiveMinimum": 0
-                  }
-                },
-                "required": [
-                  "proactive_evict_pct"
-                ]
-              },
-              {
-                "properties": {
-                  "cold_prefetch_num_reqs": {
-                    "exclusiveMinimum": 0
-                  }
-                },
-                "required": [
-                  "cold_prefetch_num_reqs"
-                ]
+            "properties": {
+              "defer_generation_only_release": {
+                "const": true
               }
+            },
+            "required": [
+              "defer_generation_only_release"
             ],
             "type": "object"
           }
