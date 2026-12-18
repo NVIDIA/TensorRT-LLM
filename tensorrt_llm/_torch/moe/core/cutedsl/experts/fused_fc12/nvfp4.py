@@ -21,6 +21,7 @@ import torch
 from ...weights import NvFp4WeightView
 
 FC12_TILE_SIZES = (128, 256)
+FC12_MMA_TILE_K = 256
 
 
 def fused_fc12_nvfp4_experts(
@@ -38,10 +39,10 @@ def fused_fc12_nvfp4_experts(
     ep_size: int,
     launch: Callable[..., None],
 ) -> torch.Tensor:
-    """Launch gather + FC1 + activation/requant + FC2 + weighted finalize.
+    """Bind the common FC12 operands to the caller's kernel.
 
-    The launcher selects its epilogue, SM reservation and stream-ordered
-    initialization of the output and scheduling counters.
+    V1 launches the torch op. Kimi launches its own kernel with optional prezeroed
+    counters and die-local scheduling. Both read the same weight and routing layouts.
     """
     expert, mn_limit, expanded_to_permuted, permuted_to_expanded, _, num_tiles = sort_outputs
     launch(

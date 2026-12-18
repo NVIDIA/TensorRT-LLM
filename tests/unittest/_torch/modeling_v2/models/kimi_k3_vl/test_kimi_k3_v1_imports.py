@@ -135,8 +135,8 @@ MOE_KERNELS: Dict[str, Tuple[object, str]] = {
         "the outer routing tile runners used by Kimi's NVFP4 experts",
     ),
     "tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4": (
-        {"FC12_TILE_SIZES", "fused_fc12_nvfp4_experts"},
-        "the fused FC12 launch and its routing tile sizes",
+        {"FC12_MMA_TILE_K", "FC12_TILE_SIZES", "fused_fc12_nvfp4_experts"},
+        "the common FC12 operands, K alignment and routing tile sizes",
     ),
     "tensorrt_llm._torch.moe.core.cutedsl.experts.grouped_gemm.nvfp4": (
         {"grouped_gemm_nvfp4_experts"},
@@ -360,7 +360,9 @@ def test_resolver_reads_relative_and_string_imports(tmp_path, monkeypatch):
     assert all(_is_forbidden(m) for m in outside), outside
 
 
-def test_moe_kernel_imports_are_symbol_specific(tmp_path, monkeypatch):
+def test_moe_kernel_imports_are_symbol_specific(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     runners = "tensorrt_llm._torch.moe.core.cutedsl.autotune.runners.nvfp4"
     weights = "tensorrt_llm._torch.moe.core.cutedsl.weights"
     (tmp_path / "modeling.py").write_text(

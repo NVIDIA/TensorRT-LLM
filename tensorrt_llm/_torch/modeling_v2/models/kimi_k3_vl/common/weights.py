@@ -400,9 +400,11 @@ class K3Nvfp4Experts(nn.Module):
         w3_weight_scale_2: torch.Tensor,
         w3_input_scale: torch.Tensor,
     ) -> None:
-        """Load one checkpoint expert (packed E2M1 ``uint8`` weights, E4M3 block scales, FP32
-        global scales) into ``local_slot_id``: this rank's slice of the intermediate dim, FC1 as
-        ``[w3 | w1]`` padded to ``N1`` rows, block scales swizzled."""
+        """Load this rank's shard of one checkpoint expert into ``local_slot_id``.
+
+        Pad w3 and w1 separately before interleaving their E2M1 weights and E4M3
+        block scales. ``finalize`` swizzles the FC2 scales and combines the FP32 global scales.
+        """
         if not 0 <= local_slot_id < self.expert_size_per_partition:
             raise IndexError(
                 f"local_slot_id={local_slot_id} is outside [0, {self.expert_size_per_partition})"

@@ -61,11 +61,14 @@ def cutedsl_nvfp4_inter_part(
         )
     # A 128-row FC1 tile spans the two gated projections.
     padded = ((intermediate_size // tp_size + 63) // 64) * 64
-    if fc12 and (hidden_size % 256 or padded % 256):
-        raise ValueError(
-            f"Kimi FC12 requires 256-aligned K for both GEMMs, got hidden_size={hidden_size} "
-            f"and padded intermediate={padded}"
-        )
+    if fc12:
+        from tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4 import FC12_MMA_TILE_K
+
+        if hidden_size % FC12_MMA_TILE_K or padded % FC12_MMA_TILE_K:
+            raise ValueError(
+                f"Kimi FC12 requires {FC12_MMA_TILE_K}-aligned K for both GEMMs, "
+                f"got hidden_size={hidden_size} and padded intermediate={padded}"
+            )
     # The Rubin gather reads the activation scales in 16-byte groups per row.
     if sm == 107 and hidden_size % 256:
         raise ValueError(f"SM107 grouped NVFP4 needs 256-aligned hidden_size, got {hidden_size}")

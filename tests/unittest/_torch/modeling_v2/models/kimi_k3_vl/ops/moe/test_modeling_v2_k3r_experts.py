@@ -32,6 +32,7 @@ from tensorrt_llm._torch.cute_dsl_utils import (
     IS_CUTLASS_DSL_AVAILABLE,
     IS_CUTLASS_DSL_RUBIN_AVAILABLE,
 )
+from tensorrt_llm._torch.modeling_v2.catalog._op import Cell
 from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.common.weights import (
     K3CuteDslNvfp4WeightsSpec,
 )
@@ -59,7 +60,8 @@ from tensorrt_llm._torch.modeling_v2.models.kimi_k3_vl.ops.moe import (  # noqa:
 pytestmark = pytest.mark.skipif(
     not IS_CUTLASS_DSL_AVAILABLE
     or not torch.cuda.is_available()
-    or get_sm_version() not in (103, 107),
+    or get_sm_version() not in (103, 107)
+    or (get_sm_version() == 107 and not IS_CUTLASS_DSL_RUBIN_AVAILABLE),
     reason="the K3 CuTe DSL routed experts run on SM103 / SM107",
 )
 
@@ -466,7 +468,7 @@ def test_fc12_die_major(num_tokens):
 
 @needs_fc12
 @pytest.mark.parametrize("cell", [c for c in k3_fc12_experts.CELLS if "ep" in c.spec])
-def test_fc12_helix8_expert_window(cell):
+def test_fc12_helix8_expert_window(cell: Cell) -> None:
     """Exercise one rank's real expert operand sizes; only one local expert receives rows."""
     spec = cell.spec
     m, h, inter = spec["tokens"], spec["hidden"], spec["intermediate"]
@@ -482,7 +484,7 @@ def test_fc12_helix8_expert_window(cell):
     fc1, sf1, _ = layout.apply_fc1(torch.cat((up[0], gate[0])), torch.cat((up[1], gate[1])))
     fc2, sf2, _ = layout.apply_fc2(down[0], down[1])
 
-    def bank(operand):
+    def bank(operand: torch.Tensor) -> torch.Tensor:
         # Other slots are unreachable. Keep the actual contiguous expert stride the kernel uses.
         value = operand.new_empty((local, *operand.shape))
         value[-1].copy_(operand)
@@ -496,10 +498,21 @@ def test_fc12_helix8_expert_window(cell):
     tables = kx.MoeSortOutputs(
         *kx.moe_sort(ids, scales, experts, top_k, offset, local, spec["tile"])
     )
-    alpha = torch.ones(local, device=DEV)
+    # The last local slot is the only active expert. A wrong offset must change both alphas.
+    distance = torch.arange(local - 1, -1, -1, device=DEV, dtype=torch.float32)
+    fc1_alpha = 0.5 + distance / 512
+    down_scale = 2.0 + distance / 128
     g2 = 8.0
     view = kx.NvFp4WeightView(
-        bank(fc1), bank(sf1), alpha, bank(fc2), bank(sf2), alpha / g2, local, offset, layout=layout
+        bank(fc1),
+        bank(sf1),
+        fc1_alpha,
+        bank(fc2),
+        bank(sf2),
+        down_scale / g2,
+        local,
+        offset,
+        layout=layout,
     )
     out = torch.empty((m, h), device=DEV, dtype=torch.bfloat16)
     with validating(op):
@@ -521,6 +534,13 @@ def test_fc12_helix8_expert_window(cell):
             zeroed_counters=None,
         )
     want = op.reference(
-        x_float, ids, scales, [(gate[2], up[2], down[2])], g2, 4.0, 25.0, experts - 1
+        x_float,
+        ids,
+        scales,
+        [(gate[2] * 0.5, up[2] * 0.5, down[2] * 2.0)],
+        g2,
+        4.0,
+        25.0,
+        experts - 1,
     )
     assert_within_ulp(got, want, 32, 4)

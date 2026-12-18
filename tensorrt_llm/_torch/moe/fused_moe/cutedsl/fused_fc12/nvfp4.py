@@ -36,7 +36,7 @@ from .....autotuner import AutoTuner
 from .....model_config import ModelConfig
 from .....utils import ActivationType, AuxStreamType, EventType
 from ....core.cutedsl.autotune.runners.nvfp4 import CuteDslFc12FusedMoENvfp4Runner
-from ....core.cutedsl.experts.fused_fc12.nvfp4 import fused_fc12_nvfp4_experts
+from ....core.cutedsl.experts.fused_fc12.nvfp4 import FC12_MMA_TILE_K, fused_fc12_nvfp4_experts
 from ....core.cutedsl.routing import moe_sort
 from ...activation import (
     DEFAULT_MOE_ACTIVATION,
@@ -75,7 +75,6 @@ from ..kernel_inputs import (
 # split); the model's per-forward ``reserve_sms_for_concurrent_kernels``
 # request, bounded by this ceiling, is applied at every launch.
 _SM_RESERVE_CEILING = 16
-_MMA_TILE_K = 256
 
 
 @register_moe_impl
@@ -173,13 +172,13 @@ class TrtllmCutedslFusedFc12Nvfp4Impl(MoEImplBase):
             )
 
         # Both GEMMs need whole K tiles. The V1 loader cannot pad each gate/up half separately.
-        if p.hidden_size is not None and (p.hidden_size <= 0 or p.hidden_size % _MMA_TILE_K):
+        if p.hidden_size is not None and (p.hidden_size <= 0 or p.hidden_size % FC12_MMA_TILE_K):
             return _reject(
                 MoERejectReason.SHAPE_UNALIGNED,
                 f"CuteDslFc12FusedMoE requires hidden_size ({p.hidden_size}) "
-                f"to be a positive multiple of {_MMA_TILE_K}",
+                f"to be a positive multiple of {FC12_MMA_TILE_K}",
             )
-        rejection = check_intermediate_shard_alignment(cls, p, d, weight_alignment=_MMA_TILE_K)
+        rejection = check_intermediate_shard_alignment(cls, p, d, weight_alignment=FC12_MMA_TILE_K)
         return rejection if rejection is not None else MoEEligibility.ok()
 
     # ------------------------------------------------------------------

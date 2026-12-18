@@ -55,7 +55,11 @@ def _runner_tactics_match_tile_size(
     outer_runner_type: type,
     checked_runner_types: tuple[type, ...],
 ) -> bool:
-    """Match each inner MMA tile to the routing tile of its own invocation."""
+    """Match each inner MMA tile to the routing tile of its own invocation.
+
+    Capture lists each outer routing runner before its inner GEMMs, in launch order.
+    A new outer runner ends the previous invocation, even across formats or chunks.
+    """
     tile_size = None
     for runner, tactic in comb:
         if isinstance(runner, LocalityDomainConcurrentTunableRunner):

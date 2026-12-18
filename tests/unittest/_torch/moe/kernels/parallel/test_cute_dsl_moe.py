@@ -17,6 +17,7 @@ import itertools
 from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -51,14 +52,15 @@ from tensorrt_llm._torch.locality_domain_utils import (
     locality_domain_device,
     start_for_all_locality_domain,
 )
+from tensorrt_llm._torch.moe.core.cutedsl import output as cutedsl_output
 from tensorrt_llm._torch.moe.core.cutedsl.autotune import runners as cutedsl_runners
+from tensorrt_llm._torch.moe.core.cutedsl.autotune.capture import _runner_tactics_match_tile_size
 from tensorrt_llm._torch.moe.core.cutedsl.autotune.runners import nvfp4 as nvfp4_runners
 from tensorrt_llm._torch.moe.fused_moe.cutedsl import (
     TrtllmCutedslFusedFc12Mxfp8Impl,
     TrtllmCutedslGroupedGemmBf16Impl,
     TrtllmCutedslGroupedGemmNvfp4Impl,
 )
-from tensorrt_llm._torch.moe.fused_moe.cutedsl.runners import _runner_tactics_match_tile_size
 from tensorrt_llm._torch.moe.fused_moe.fused_moe_cute_dsl import CuteDslFusedMoE
 from tensorrt_llm._torch.moe.fused_moe.quantization import (
     MXFP8CutlassFusedMoEMethod,
@@ -2895,7 +2897,25 @@ def test_runner_tactics_match_tile_size_unwraps_locality_domain_runner():
 
 
 @pytest.mark.cpu_only
-def test_fc12_capture_matches_each_chunks_own_routing_tile(monkeypatch):
+def test_fc1_failure_joins_output_clear() -> None:
+    main, side, fork, done = Mock(), Mock(), Mock(), Mock()
+    output = Mock(is_cuda=True)
+    with (
+        patch.object(torch.cuda, "current_stream", return_value=main),
+        patch.object(torch.cuda, "stream"),
+        patch.object(cutedsl_output, "clear_expert_output") as clear,
+        pytest.raises(RuntimeError, match="FC1 failed"),
+        cutedsl_output.clear_output_during_fc1(output, Mock(), 128, 1, 1, False, side, fork, done),
+    ):
+        clear.assert_called_once()
+        done.record.assert_called_once_with(side)
+        done.wait.assert_not_called()
+        raise RuntimeError("FC1 failed")
+    done.wait.assert_called_once_with(main)
+
+
+@pytest.mark.cpu_only
+def test_fc12_capture_matches_each_chunks_own_routing_tile(monkeypatch: pytest.MonkeyPatch) -> None:
     class InnerRunner(TunableRunner):
         def get_valid_tactics(self, inputs, profile, **kwargs):
             return [((128, 128, 256),), ((256, 128, 256),)]

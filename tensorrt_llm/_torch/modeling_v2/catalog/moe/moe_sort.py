@@ -92,12 +92,10 @@ class MoeSort(OpWrapper):
     every call and runs on the current stream, with no host synchronization, so
     it captures into a CUDA graph.
 
-    Call it as the engine's CuteDSL MoE does (`run_moe_nvfp4_impl`,
-    `_torch/moe/fused_moe/fused_moe_cute_dsl.py`): `num_experts` = the slot
-    count, `local_expert_offset` / `local_num_experts` = this rank's slots, and
-    `tile_tokens_dim` = the grouped GEMMs' tile, 128 or 256 on sm_103. The
-    downstream FC1 gather GEMM, output memset and FC2 take these six tensors as
-    they are.
+    Pass the total slot count as `num_experts` and this rank's range as
+    `local_expert_offset` and `local_num_experts`. Match `tile_tokens_dim` to
+    the grouped GEMMs' tile, 128 or 256 on sm_103. The FC1 gather GEMM,
+    output memset and FC2 consume the six tables from `_torch/moe/core/cutedsl/routing.py`.
 
     Kernel path, by `T`:
       T 1..4         routingCustom::routingIndicesBlockKernel
@@ -144,8 +142,8 @@ class MoeSort(OpWrapper):
     The entry's cells cover 512 local experts, top-10, tile 128 and the block,
     cluster and cooperative paths. Target cells cover nonzero local expert
     offsets at top-16 for EP8 and TP2 EP4. Replay on new ids at 128
-    rows and the contiguity guard have separate tests. The histogram path and
-    value-dependent hazards above were checked at bring-up.
+    rows and the contiguity guard have separate tests. The cells do not cover
+    the histogram path or the value-dependent hazards above.
 
     Hard limits (sm_103)
       T * top_k         boundary 2^31 pairs (int32 product)

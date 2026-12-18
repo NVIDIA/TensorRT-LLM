@@ -231,7 +231,8 @@ def test_helix8_cutedsl_expert_widths(
         with pytest.raises(NoTarget, match=reason):
             _route_name(config, _FC12)
     else:
-        assert "helix8" in _route_name(config, _FC12)
+        recipe = _HELIX8_TP2EP4_RECIPE if tp == 2 else _HELIX8_EP8_RECIPE
+        assert _route_name(config, _FC12) == _RECIPE_TARGETS[recipe][1]
 
 
 def test_tp1_declines_partial_rubin_activation_scale_rows() -> None:

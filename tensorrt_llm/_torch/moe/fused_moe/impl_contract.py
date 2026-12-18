@@ -541,9 +541,10 @@ def check_intermediate_shard_alignment(
 def nvfp4_fc1_row_alignment_rejection(
     p: "MoEProblem", d: "MoEDeployment"
 ) -> Optional[MoEEligibility]:
-    """NVFP4 block scales swizzle in 128x4 tiles, so a gated FC1 buffer rounded
-    up to that tile splits gate/up at the wrong row. Returns the rejection when
-    this shard would be rounded up, else None (unknown shapes abstain).
+    """Reject nonpositive or uneven gated FC1 widths and shards that need row padding.
+
+    NVFP4 block scales swizzle in 128x4 tiles. Rounding up the combined FC1
+    buffer splits gate/up at the wrong row. Unknown widths defer the check.
 
     ``W4A16_NVFP4`` is answered too: its weights go through the same CUTLASS
     NVFP4 loader, and the op then splits the dequantized buffer the same way.

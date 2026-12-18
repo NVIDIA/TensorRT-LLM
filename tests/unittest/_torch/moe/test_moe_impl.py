@@ -24,7 +24,7 @@ import math
 import os
 import socket
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
 from types import SimpleNamespace
@@ -139,6 +139,7 @@ from tensorrt_llm._torch.moe.fused_moe.impl_contract import (
 )
 from tensorrt_llm._torch.moe.fused_moe.impl_environment import (
     MoEDep,
+    MoEEnvFlag,
     collect_moe_environment,
     override_moe_environment,
 )
@@ -2927,6 +2928,19 @@ def test_cutedsl_dense_gemm_returns_an_empty_output_for_an_empty_micro_batch():
     )
     assert output.shape == (0, hidden_size)
     assert output.dtype == torch.bfloat16
+
+
+@pytest.fixture
+def _per_expert_fc2_alpha(impl_id: str) -> Iterator[None]:
+    """The general backend reference applies routing after FC1 requantization."""
+    if impl_test_family(impl_id) != MoeTestFamily.DENSEGEMM:
+        yield
+        return
+    env = collect_moe_environment()
+    flags = dict(env.env_flags)
+    flags[MoEEnvFlag.FUSED_FC2_ALPHA.value] = "0"
+    with override_moe_environment(dataclasses.replace(env, env_flags=tuple(sorted(flags.items())))):
+        yield
 
 
 @skip_pre_blackwell
@@ -7984,6 +7998,7 @@ TEST_PARAMS += generate_int8_woq_non_aligned_test_params()
 # - 128-alignment requirements for quantization
 #
 # ======================================================================
+@pytest.mark.usefixtures("_per_expert_fc2_alpha")
 @pytest.mark.parametrize(
     "dtype_activation,impl_id,quant_algo,seq_len,model_config,"
     "routing_method_cls,activation_type,swiglu_alpha,swiglu_beta,swiglu_limit,"
@@ -8015,9 +8030,6 @@ def test_moe_impl(
     4. swiglu_gptoss_style (SwiGlu with custom parameters) works correctly
     """
     backend_type = impl_test_family(impl_id)
-    # DENSEGEMM: disable fused fc2_alpha path for backend-level testing.
-    if backend_type == MoeTestFamily.DENSEGEMM:
-        monkeypatch.setenv("TRTLLM_MOE_FUSED_FC2_ALPHA", "0")
 
     # MEGAMOE_CUTEDSL threads per-expert fc31_alpha / fc2_alpha /
     # fc1_norm_const through the kernel ABI, so NVFP4QuantizeUtil's non-1

@@ -424,6 +424,13 @@ for the actual layer and deployment.
 | `TRITON` | `fused_moe_triton.py` (`TritonFusedMoE`) | SM90 only | GPT-OSS on Hopper (`swiglu_gptoss_style=True`) | (legacy standalone) |
 | `VANILLA` | `fused_moe_vanilla.py` (`VanillaMoE`) | All devices | Reference / debugging only (`NO_FALLBACK_BACKENDS`) | (legacy standalone) |
 
+With `TRTLLM_MOE_FUSED_FC2_ALPHA=1`, DenseGEMM folds the per-expert scales
+into FC1 before requantization and uses one FC2 scale. The full `intermediate_size`
+must still be a multiple of 256 and divide evenly across MoE TP ranks.
+The gated FC1 row count must be a multiple of 128, so each rank needs a multiple of 64 columns.
+For example, TP2 with width 768 gives each rank 384 columns.
+Only the scalar-alpha path accepts that shape. The two paths can differ numerically.
+
 ### Quantization Support
 
 `Y` means a family has a path for the format. It does not guarantee that every
@@ -602,6 +609,11 @@ the dense GEMM FC2 layout. Use `weights.py` for shared packing and weight views,
 and `autotune/` for profiling inputs, routing tile runners and capture checks.
 The caller owns weight binding and scheduling. Rebind cached weight views
 when the parameter objects or local expert range change.
+
+For NVFP4 fused FC12, V1 and Kimi K3 share operand binding and the MMA tile K.
+V1 calls the torch op and checks the unpadded shard width.
+Kimi K3 pads each FC1 half separately and checks the padded width.
+Its own kernel supports prezeroed counters and die-local scheduling.
 
 ### Tests
 

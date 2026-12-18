@@ -214,8 +214,10 @@ class K3RoutedExperts(nn.Module):
         if kernels not in KERNEL_SETS:
             raise ValueError(f"Kimi K3 routed experts run {KERNEL_SETS}, not {kernels!r}")
         fc12 = kernels == "CUTEDSL_FC12"
-        if fc12 and (get_sm_version() != 107 or not IS_CUTLASS_DSL_RUBIN_AVAILABLE):
-            raise ValueError("CUTEDSL_FC12 runs on SM107 with the Rubin CuTe DSL only")
+        if fc12 and (launch_sm != 107 or get_sm_version() != 107):
+            raise ValueError("CUTEDSL_FC12 runs on SM107 only")
+        if launch_sm == 107 and not IS_CUTLASS_DSL_RUBIN_AVAILABLE:
+            raise ValueError(f"{kernels} on SM107 requires the Rubin CuTe DSL helpers")
         if not fc12 and (sm_reserve or die_major or die_sched_min_tokens is not None):
             raise ValueError("the SM reserve and die-major options apply to CUTEDSL_FC12 only")
         if die_sched_min_tokens is not None and not die_major:

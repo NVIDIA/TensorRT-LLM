@@ -25,6 +25,7 @@ import torch
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 from tensorrt_llm._torch.modeling_v2.weight_layout.moe.cutedsl import CUTEDSL_FUSED_FC12_NVFP4_ID
 from tensorrt_llm._torch.moe.core.cutedsl.experts.fused_fc12.nvfp4 import (
+    FC12_MMA_TILE_K,
     FC12_TILE_SIZES,
     fused_fc12_nvfp4_experts,
 )
@@ -71,8 +72,12 @@ class K3Fc12Experts(OpWrapper):
     ) -> None:
         """Validate the K=256 MMA tiles and optional prezeroed int32 scratch."""
         assert tile_size in FC12_TILE_SIZES
-        assert output.shape[1] % 256 == 0, "FC12 FC1 K must be divisible by 256"
-        assert weights.w3_w1_weight.shape[1] % 512 == 0, "FC12 FC2 K must be divisible by 256"
+        assert output.shape[1] % FC12_MMA_TILE_K == 0, (
+            f"FC12 FC1 K must be divisible by {FC12_MMA_TILE_K}"
+        )
+        assert weights.w3_w1_weight.shape[1] % (2 * FC12_MMA_TILE_K) == 0, (
+            f"FC12 FC2 K must be divisible by {FC12_MMA_TILE_K}"
+        )
         validate_situ_expert_inputs(
             x,
             x_sf,

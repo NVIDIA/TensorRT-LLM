@@ -14,7 +14,6 @@
 # limitations under the License.
 """Compatibility imports for the CuTe DSL outer autotune runners."""
 
-from ...core.cutedsl.autotune.capture import _runner_tactics_match_tile_size
 from ...core.cutedsl.autotune.inputs import (
     CuteDslFusedMoEBF16InputsHelper,
     CuteDslFusedMoENvfp4InputsHelper,
@@ -31,5 +30,4 @@ __all__ = [
     "CuteDslFusedMoEMxfp8Runner",
     "CuteDslFusedMoENvfp4InputsHelper",
     "CuteDslFusedMoENvfp4Runner",
-    "_runner_tactics_match_tile_size",
 ]

@@ -15,6 +15,7 @@
 """Shared weight views and FC1 row packing for CuTe DSL experts."""
 
 from dataclasses import dataclass
+from typing import Protocol
 
 import torch
 
@@ -24,6 +25,12 @@ __all__ = [
     "interleave_linear_and_gate",
     "pack_nvfp4_fc1_rows",
 ]
+
+
+class _WeightLayout(Protocol):
+    """The producer identifies its packing recipe without exposing a model-specific type."""
+
+    def fingerprint(self) -> str: ...
 
 
 @dataclass
@@ -39,7 +46,7 @@ class NvFp4WeightView:
     expert_size_per_partition: int
     slot_start: int
     # Optional producer layout used to validate a bound V2 layer outside its forward.
-    layout: object | None = None
+    layout: _WeightLayout | None = None
 
 
 def _interleave(x: torch.Tensor, group_size: int, dim: int, *, gate_first: bool) -> torch.Tensor:

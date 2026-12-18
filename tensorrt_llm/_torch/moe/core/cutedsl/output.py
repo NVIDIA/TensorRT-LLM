@@ -33,6 +33,7 @@ def clear_expert_output(
     expert_counts: torch.Tensor | None = None,
     expert_capacity: int = 0,
 ) -> None:
+    """Clear the rows selected by direct expert counts or by the routing tables."""
     if expert_counts is not None:
         torch.ops.trtllm.moe_output_memset_from_expert_counts_inplace(
             input=output,
@@ -101,5 +102,8 @@ def clear_output_during_fc1(
             expert_capacity=expert_capacity,
         )
         memset_event.record(memset_stream)
-    yield
-    memset_event.wait(main_stream)
+    try:
+        yield
+    finally:
+        # A failed FC1 can still leave a write to the caller's output in flight.
+        memset_event.wait(main_stream)

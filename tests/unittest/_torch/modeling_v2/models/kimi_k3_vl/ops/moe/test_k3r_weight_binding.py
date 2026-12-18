@@ -44,6 +44,12 @@ from _kimi_k3_streaming_experts import _HIDDEN, _checkpoint, _layer  # noqa: E40
 pytestmark = pytest.mark.cpu_only
 
 
+@pytest.fixture(autouse=True)
+def _rubin_target(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(kx, "get_sm_version", lambda: 107)
+    monkeypatch.setattr(kx, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
+
+
 def _routed(
     *, fc12: bool = False, producer_sm: int = 107, num_experts: int = 1
 ) -> kx.K3RoutedExperts:
@@ -157,10 +163,15 @@ def test_k3_finalize_rejects_invalid_fc2_storage() -> None:
         layer.finalize()
 
 
-def test_k3_bind_rejects_wrong_producer_recipe(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fc12", [False, True])
+def test_k3_requires_rubin_helpers(fc12: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(kx, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", False)
+    with pytest.raises(ValueError, match="SM107 requires the Rubin CuTe DSL helpers"):
+        _routed(fc12=fc12)
+
+
+def test_k3_bind_rejects_wrong_producer_recipe() -> None:
     """Blackwell and Rubin have identical tensor shapes but different gate/up row order."""
-    monkeypatch.setattr(kx, "get_sm_version", lambda: 107)
-    monkeypatch.setattr(kx, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
     matched = _routed(fc12=True)
     matched.post_load_weights()
     layout = matched.backend.bound_weights.layout
@@ -171,8 +182,9 @@ def test_k3_bind_rejects_wrong_producer_recipe(monkeypatch: pytest.MonkeyPatch) 
 
     mismatch = _routed(fc12=True, producer_sm=103)
     assert mismatch.backend.w3_w1_weight.shape == matched.backend.w3_w1_weight.shape
-    with pytest.raises(ValueError, match="layout fingerprint"):
+    with pytest.raises(ValueError, match="layout fingerprint") as error:
         mismatch.post_load_weights()
+    assert "fc1_weight" in str(error.value)
 
 
 def _tables(tile: int) -> MoeSortOutputs:
@@ -253,9 +265,7 @@ def test_fc12_launch_inputs() -> None:
 
 @pytest.fixture
 def k3_tuner(monkeypatch: pytest.MonkeyPatch) -> AutoTuner:
-    monkeypatch.setattr(kx, "get_sm_version", lambda: 107)
     monkeypatch.setattr(nvfp4_runners, "get_sm_version", lambda: 107)
-    monkeypatch.setattr(kx, "IS_CUTLASS_DSL_RUBIN_AVAILABLE", True)
     monkeypatch.setattr(torch.cuda, "get_device_name", lambda: "SM107")
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
     monkeypatch.setenv("TLLM_PROFILING_TIMER", "cuda_event")
@@ -337,6 +347,32 @@ def test_grouped_capture_keeps_an_independent_gather(
     assert len(configs) == 1
     with k3_tuner.replay(configs[0]):
         run()
+
+
+@pytest.mark.parametrize("failure", ["wait_and_bind", "bind_dwdp_weights", "forward"])
+def test_dwdp_releases_only_acquired_layers(failure: str) -> None:
+    routed = _routed()
+    routed.enable_dwdp = True
+    manager = routed.dwdp_manager = Mock()
+    error = RuntimeError(failure)
+    with (
+        patch.object(routed.backend, "bind_dwdp_weights") as bind,
+        patch.object(routed, "_forward_chunked") as forward,
+    ):
+        failing_call = {
+            "wait_and_bind": manager.wait_and_bind,
+            "bind_dwdp_weights": bind,
+            "forward": forward,
+        }[failure]
+        failing_call.side_effect = error
+        with pytest.raises(RuntimeError) as raised:
+            routed(torch.empty(1, _HIDDEN), torch.empty(1, 1), route=Mock())
+        assert raised.value is error
+        manager.wait_and_bind.assert_called_once_with(routed.backend, routed.layer_idx)
+        if failure == "wait_and_bind":
+            manager.finish_layer.assert_not_called()
+        else:
+            manager.finish_layer.assert_called_once_with(routed.layer_idx)
 
 
 def test_k3_binding_observes_dwdp_storage_and_alpha_replacement() -> None:

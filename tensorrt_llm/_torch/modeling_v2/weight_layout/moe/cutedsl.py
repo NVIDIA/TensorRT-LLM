@@ -130,12 +130,10 @@ def assert_cutedsl_nvfp4_weights_match_layout(
     """Check the producer recipe and tensor storage against the kernel's expected weight layout."""
     if not isinstance(weights.layout, CuteDslNvfp4WeightLayout):
         raise ValueError("NVFP4 experts require the producer's bound weight layout")
-    actual_fingerprint = weights.layout.fingerprint()
-    expected_fingerprint = expected.fingerprint()
-    if actual_fingerprint != expected_fingerprint:
+    if weights.layout.fingerprint() != expected.fingerprint():
         raise ValueError(
-            f"NVFP4 expert layout fingerprint mismatch: expected {expected_fingerprint}, "
-            f"got {actual_fingerprint}"
+            "NVFP4 expert layout fingerprint mismatch (producer vs kernel):\n"
+            f"{weights.layout.diff_summary(expected)}"
         )
     assert expected.fc1_scale is not None and expected.fc2_scale is not None
     hidden, inter, experts = (
