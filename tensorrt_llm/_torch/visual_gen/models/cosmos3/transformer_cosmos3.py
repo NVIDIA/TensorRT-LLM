@@ -118,6 +118,13 @@ def _resolve_cosmos3_cross_attention_backend(
     return _cosmos3_cute_dsl_backend(quant_attention_config)
 
 
+def _text_prefix_tags(text_len: int, k: torch.Tensor) -> torch.Tensor:
+    """Return the key tags of text_len text keys before the generated keys k [B, S, ...]: text 1, generated 0."""
+    tags = torch.zeros(text_len + k.shape[1], dtype=torch.int32, device=k.device)
+    tags[:text_len] = 1
+    return tags
+
+
 def _noop_offload_context(_tower_name: str) -> ContextManager:
     """Default offload context: no staging, used when callers don't offload."""
     return nullcontext()
@@ -908,6 +915,7 @@ class Cosmos3CrossAttention(Attention):
                 torch.cat([v_und[:, :text_len], v], dim=1),
                 attention_mask=PredefinedAttentionMask.FULL,
                 timestep=timestep,
+                kv_token_tags=_text_prefix_tags(text_len, k),
             )
 
         outputs = []
@@ -938,6 +946,7 @@ class Cosmos3CrossAttention(Attention):
                     ),
                     attention_mask=PredefinedAttentionMask.FULL,
                     timestep=timestep_batch,
+                    kv_token_tags=_text_prefix_tags(text_len, k),
                 )
             )
         return torch.cat(outputs, dim=0)
@@ -1017,6 +1026,7 @@ class Cosmos3CrossAttention(Attention):
                 v_all,
                 attention_mask=PredefinedAttentionMask.FULL,
                 timestep=timestep,
+                kv_token_tags=_text_prefix_tags(k_und.shape[1], k),
             )
 
         return self.to_out[0](out)
