@@ -8,8 +8,8 @@ from __future__ import annotations
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 — registers torch.ops.trtllm.*
-from tensorrt_llm._torch.modeling_v2.catalog._op import Cell, OpWrapper
-from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.archs import SERVED_ARCHS
+from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm._torch.moe.core.cutedsl.routing import moe_sort as sort_expert_ids
 
 
 def _ckpt(tokens: int, tile_tokens_dim: int, dist: str = "router") -> dict:
@@ -68,7 +68,7 @@ class MoeSort(OpWrapper):
     any output.
     """
 
-    ARCHS = SERVED_ARCHS
+    ARCHS = frozenset({Arch.SM_103, Arch.SM_107})
 
     # One cell per kernel path the target reaches at its tile, 128: block (T <= 4),
     # cluster (T 5..8192) and cooperative (T >= 8193).
@@ -92,12 +92,10 @@ class MoeSort(OpWrapper):
     every call and runs on the current stream, with no host synchronization, so
     it captures into a CUDA graph.
 
-    Call it as the engine's CuteDSL MoE does (`run_moe_nvfp4_impl`,
-    `_torch/moe/fused_moe/fused_moe_cute_dsl.py`): `num_experts` = the slot
-    count, `local_expert_offset` / `local_num_experts` = this rank's slots, and
-    `tile_tokens_dim` = the grouped GEMMs' tile, 128 or 256 on sm_103. The
-    downstream FC1 gather GEMM, output memset and FC2 take these six tensors as
-    they are.
+    Pass the total slot count as `num_experts` and this rank's range as
+    `local_expert_offset` and `local_num_experts`. Match `tile_tokens_dim` to
+    the grouped GEMMs' tile, 128 or 256 on sm_103. The FC1 gather GEMM,
+    output memset and FC2 consume the six tables from `_torch/moe/core/cutedsl/routing.py`.
 
     Kernel path, by `T`:
       T 1..4         routingCustom::routingIndicesBlockKernel
@@ -141,13 +139,11 @@ class MoeSort(OpWrapper):
     and silently sorts only the wrapped remainder from 2^32); `tile_tokens_dim`
     <= 0 (the host divides by it).
 
-    Certified only at the checkpoint's values: num_experts 512, top_k 10, all
-    experts local (offset 0), tile 128 (the target's), fp32 scales, and T 1,
-    300 and 8193 (block, cluster and the first cooperative T); CUDA-graph replay
-    on new ids at T = 128; the contiguity guard. The order, unwritten-region,
-    data-hazard and loud-rejection statements above were measured at bring-up
-    and are not re-driven by the test. Expert parallelism, tile 256 and other
-    tiles, other expert counts and the histogram path are uncertified.
+    The entry's cells cover 512 local experts, top-10, tile 128 and the block,
+    cluster and cooperative paths. Target cells cover nonzero local expert
+    offsets at top-16 for EP8 and TP2 EP4. Replay on new ids at 128
+    rows and the contiguity guard have separate tests. The cells do not cover
+    the histogram path or the value-dependent hazards above.
 
     Hard limits (sm_103)
       T * top_k         boundary 2^31 pairs (int32 product)
@@ -165,14 +161,16 @@ class MoeSort(OpWrapper):
         local_num_experts: int,
         tile_tokens_dim: int,
     ) -> list[torch.Tensor]:
-        return torch.ops.trtllm.moe_sort(
-            token_selected_experts=token_selected_experts,
-            token_final_scales=token_final_scales,
-            num_experts=num_experts,
-            top_k=top_k,
-            local_expert_offset=local_expert_offset,
-            local_num_experts=local_num_experts,
-            tile_tokens_dim=tile_tokens_dim,
+        return list(
+            sort_expert_ids(
+                token_selected_experts=token_selected_experts,
+                token_final_scales=token_final_scales,
+                num_experts=num_experts,
+                top_k=top_k,
+                local_expert_offset=local_expert_offset,
+                local_num_experts=local_num_experts,
+                tile_tokens_dim=tile_tokens_dim,
+            )
         )
 
     def reference(

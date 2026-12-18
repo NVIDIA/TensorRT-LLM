@@ -17,8 +17,7 @@
 #
 # Built from FlashInfer's SM12x MXFP8 x MXFP4 MoE kernels (FlashInfer at commit d84335d8,
 # https://github.com/flashinfer-ai/flashinfer, Apache-2.0); each section below says which code is FlashInfer's.
-# Sections 2 and 4 are proposed upstream: https://github.com/nvchenghaoz/flashinfer, branch
-# chenghao/sm12x-moe-fc12-fused.
+# Sections 2 and 4 are proposed upstream to FlashInfer.
 """The routed experts at 1..128 rows: one persistent CuTe DSL kernel (fc1 + clamped SwiGLU + MXFP8 q1 + fc2 +
 routing-weight scatter) on TensorRT-LLM's stored MXFP4 experts, read in place. It runs right behind the fused router
 (``csrc/dsv4FusedRouter.cu``), which writes this kernel's route workspace and the rows' MXFP8 q0 and zero-fills its

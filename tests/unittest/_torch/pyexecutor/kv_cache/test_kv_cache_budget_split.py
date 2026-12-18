@@ -151,7 +151,9 @@ def _make_creator(
         max_seq_len=1024,
         manager_cls=KVCacheManager,
     )
-    c._model_engine = Mock(cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False)
+    c._model_engine = Mock(
+        model=Mock(runtime_hooks=None), cuda_graph_batch_sizes=[], cuda_graph_padding_enabled=False
+    )
 
     c._kv_cache_manager_cls = Mock()
     c._is_kv_cache_manager_v2 = False

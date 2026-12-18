@@ -341,6 +341,7 @@ class ShortcutDecoder(DecoderModel):
         self.latent = cfg.moe_latent_size
         self.expert_inter = cfg.moe_intermediate_size // moe_tp
         self.local_experts = self.num_experts // ep
+        self.moe_ep_size = ep
         self.moe_ep_rank = mapping.moe_ep_rank
         self.eplb = EplbLayers()
         self.eplb_host_copies: set[str] = set()
@@ -1079,6 +1080,20 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     @classmethod
     def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
         return True
+
+    @staticmethod
+    def get_num_mtp_layers(pretrained_config: Any) -> int | None:
+        """Return 1 when prediction depths reuse one physical MTP layer."""
+        num_layers = getattr(pretrained_config, "num_nextn_predict_layers", None)
+        if num_layers is None:
+            num_layers = getattr(pretrained_config, "mtp_num_hidden_layers", None)
+        if (
+            num_layers is not None
+            and num_layers > 0
+            and getattr(pretrained_config, "mtp_use_repeated_layer", False)
+        ):
+            return 1
+        return None
 
     def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config

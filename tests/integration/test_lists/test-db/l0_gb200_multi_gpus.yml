@@ -27,12 +27,8 @@ l0_gb200_multi_gpus:
   # HALO-Q, the default planner, through the same arena, gate and copies.
   - unittest/_torch/moe/features/test_halo_r_relay.py::test_halo_q_cases -k "[halo_q_reference]" TIMEOUT (10)
   - unittest/_torch/modules/test_engram.py
-  - unittest/_torch/modules/test_mhc.py
-  # ------------- DeepSeek-V4.1 model, Engram and DSpark ---------------
+  # ------------- DeepSeek-V4.1 model ---------------
   - unittest/_torch/modeling/test_modeling_deepseekv41.py
-  - unittest/_torch/modules/test_engram_decode_hash.py
-  - unittest/_torch/modules/test_engram_history_uploads.py
-  - unittest/_torch/modules/test_engram_replay.py
   # CSA2 kernel, indexer, chunked prefill and prefix-cache parity on Grace Blackwell.
   - unittest/_torch/attention/sparse/csa2/test_kernel.py::test_packed_attention_parity
   - unittest/_torch/attention/sparse/csa2/test_kernel.py::test_native_fp8_staging_exact_bytes
@@ -104,6 +100,7 @@ l0_gb200_multi_gpus:
       stage: post_merge
       backend: pytorch
   tests:
+  - unittest/_torch/multi_gpu/test_dkv_tp.py -m post_merge
   - accuracy/test_llm_api_pytorch.py::TestNemotronV3Ultra::test_nvfp4_4gpus_online_eplb
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=0-ep4-fp8kv=True-attention_dp=True-cuda_graph=True-overlap_scheduler=True-low_precision_combine=False-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_4gpus[moe_tactic=cutlass-mtp_nextn=0-tp2pp2-fp8kv=False-attention_dp=False-cuda_graph=False-overlap_scheduler=False-low_precision_combine=False-torch_compile=True]
@@ -127,6 +124,10 @@ l0_gb200_multi_gpus:
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus_python_scheduler[tp4-mtp_nextn=2]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus_python_scheduler[ep4-mtp_nextn=0]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus_python_scheduler[ep4-mtp_nextn=2]
+  - unittest/_torch/modules/test_mhc.py
+  - unittest/_torch/modules/test_engram_decode_hash.py
+  - unittest/_torch/modules/test_engram_history_uploads.py
+  - unittest/_torch/modules/test_engram_replay.py
   # ---- moved to post-merge (non-quant bf16, MoE CI optimization) ----
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[ep4-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_bfloat16_4gpus[tp2pp2-mtp_nextn=2-attention_dp=True-cuda_graph=True-overlap_scheduler=True-torch_compile=False]

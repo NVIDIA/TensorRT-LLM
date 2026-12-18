@@ -14,12 +14,11 @@ unquantized weights, by its shape (`common/deployment.is_qwen4_35b_a3b`):
 
 The Qwen3.8 ModelCores run on the GPUs in `archs.SERVED`, at one of the layouts in `_LAYOUTS` or,
 across nodes, at dep8, and return composite vision-language models. The Qwen4-35B-A3B ModelCores
-(`@disable_v2_by_default`, built when `modeling_v2` is set explicitly) run on sm_103 only, at the
-seven layouts in `_LAYOUTS` within one node: dep8 and sm_107 are declined. Every ModelCore runs
-one-model MTP-Eagle or no speculative decoding. An unquantized checkpoint of another shape has no
-ModelCore. The picked ModelCore's `check_deployment` then declines the checkpoints and engine
-choices it does not run, so `auto` falls back to the built-in implementation instead of failing in
-the build.
+run on sm_103 only, at the seven layouts in `_LAYOUTS` within one node: dep8 and sm_107 are
+declined. Every ModelCore runs one-model MTP-Eagle or no speculative decoding. An unquantized
+checkpoint of another shape has no ModelCore. The picked ModelCore's `check_deployment` then
+declines the checkpoints and engine choices it does not run, so `auto` falls back to the built-in
+implementation instead of failing in the build.
 """
 
 from __future__ import annotations

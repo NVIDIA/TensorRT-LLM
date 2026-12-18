@@ -507,12 +507,10 @@ class GenAdmissionWaitingQueue(WaitingQueue):
         for request in reversed(list(requests)):
             self.prepend_request(request)
 
-    def remove_by_ids(self, request_ids: set[int]) -> None:
+    def _remove_queued(self, request_ids: set[int]) -> None:
         self._compact()
         self._order = None
         self._entries = [e for e in self._entries if e[4].id not in request_ids]
-        for request_id in request_ids:
-            self.queued_load.discard(request_id, all_items=True)
 
     def __bool__(self) -> bool:
         return len(self) > 0
