@@ -77,6 +77,7 @@ def test_context_role_override_disables_idle_sync(monkeypatch):
 def test_misrouted_generation_request_fails_without_stopping_context_work(monkeypatch):
     executor = _executor(monkeypatch)
     executor.model_engine = SimpleNamespace()
+    executor.kv_cache_manager = SimpleNamespace(validate_completion_capacity=Mock())
     executor._handle_errors = Mock()
     executor._mm_encoder_item_scheduling_enabled = False
     executor._validate_token_id_range = Mock()
@@ -101,6 +102,7 @@ def test_misrouted_generation_request_fails_without_stopping_context_work(monkey
     context.is_generation_only_request = False
     context.is_context_only_request = True
     assert not executor._respond_if_invalid(context, set())
+    executor.kv_cache_manager.validate_completion_capacity.assert_called_once_with(context)
     executor.sampler.validate_request.assert_called_once_with(context)
     assert not executor.dist.method_calls
 
