@@ -11,8 +11,17 @@ from tensorrt_llm._torch.models.modeling_phi3 import Attention, Phi3Attention, R
 pytestmark = pytest.mark.cpu_only
 
 
-@pytest.mark.parametrize("window, expected", [(2047, 2047), (None, None), (4096, None)])
-def test_phi3_sliding_window(window, expected):
+@pytest.mark.parametrize(
+    "window, overrides, expected",
+    [
+        (2047, {}, 2047),
+        (None, {}, None),
+        (4096, {}, None),
+        (2047, {"attention_window_size": 1024}, 1024),
+        (2047, {"attention_window_size": None}, None),
+    ],
+)
+def test_phi3_sliding_window(window, overrides, expected):
     config = SimpleNamespace(
         hidden_size=3072,
         num_attention_heads=32,
@@ -30,6 +39,8 @@ def test_phi3_sliding_window(window, expected):
         attention = Phi3Attention(model_config, layer_idx=0)
 
     with patch.object(Attention, "forward") as forward:
-        attention.forward(position_ids=None, hidden_states=object(), attn_metadata=object())
+        attention.forward(
+            position_ids=None, hidden_states=object(), attn_metadata=object(), **overrides
+        )
 
-    assert forward.call_args.kwargs.get("attention_window_size") == expected
+    assert forward.call_args.kwargs["attention_window_size"] == expected
