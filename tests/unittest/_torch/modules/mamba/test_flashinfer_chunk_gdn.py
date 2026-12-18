@@ -116,8 +116,8 @@ def _zero_initial_state(num_seqs, num_heads, head_dim, device, dtype=torch.float
 
 def test_wrapper_module_importable():
     """Smoke import of the wrapper. Pure Python; does not require CUDA."""
-    from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (  # noqa: F401
-        chunk_gated_delta_rule,
+    from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
+        chunk_gated_delta_rule,  # noqa: F401
     )
 
 
@@ -225,54 +225,137 @@ def test_state_workspace_rejects_invalid_buffer(monkeypatch, buffer_index, inval
 @pytest.mark.parametrize("with_offsets", [False, True])
 @pytest.mark.parametrize("with_workspace", [False, True])
 def test_state_workspace_dispatch(monkeypatch, with_workspace, with_offsets):
-    """Do not pass the FlashInfer-only options to the Triton fallback."""
+    """Do not pass FlashInfer-only workspace options to the Triton fallback."""
     from unittest.mock import Mock
 
-    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
+    import tensorrt_llm._torch.modules.fla.gdn_dispatch as gdn_dispatch
 
-    impl = Mock()
-    monkeypatch.setattr(mixer, "_resolve_chunk_gated_delta_rule", lambda: impl)
+    impl = Mock(return_value=(torch.empty(1), None))
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda: True)
+    monkeypatch.setattr(gdn_dispatch, "flashinfer_chunk_gated_delta_rule", impl)
+    dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=8,
+        conv_dim_per_tp=2048,
+        conv_kernel_size=4,
+        activation="silu",
+    )
     workspace = (torch.empty(1), torch.empty(1)) if with_workspace else None
     offsets = torch.zeros(2, dtype=torch.int64) if with_offsets else None
-    mixer.chunk_gated_delta_rule(state_workspace=workspace, cu_seqlens_cpu=offsets)
-    expected = {}
+    dummy = torch.empty(1)
+    dispatch._run_chunk_scan(
+        q=dummy,
+        k=dummy,
+        v=dummy,
+        g=dummy,
+        beta=dummy,
+        initial_state=dummy,
+        initial_state_indices=dummy,
+        cu_seqlens=dummy,
+        output=None,
+        g_is_linear=True,
+        state_workspace=workspace,
+        cu_seqlens_cpu=offsets,
+    )
     if with_workspace:
-        expected["state_workspace"] = workspace
-        if with_offsets:
-            expected["cu_seqlens_cpu"] = offsets
-    assert impl.call_args.kwargs == expected
+        assert impl.call_args.kwargs["state_workspace"] == workspace
+        assert impl.call_args.kwargs["cu_seqlens_cpu"] is (offsets if with_offsets else None)
+    else:
+        assert impl.call_args.kwargs["state_workspace"] is None
+        assert impl.call_args.kwargs["cu_seqlens_cpu"] is None
+
+    # Triton fallback never receives FlashInfer-only workspace/use_cp arguments.
+    triton_impl = Mock(return_value=(torch.empty(1), None))
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "0")
+    monkeypatch.setattr(gdn_dispatch, "triton_chunk_gated_delta_rule", triton_impl)
+    triton_dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=8,
+        conv_dim_per_tp=2048,
+        conv_kernel_size=4,
+        activation="silu",
+    )
+    triton_dispatch._run_chunk_scan(
+        q=dummy,
+        k=dummy,
+        v=dummy,
+        g=dummy,
+        beta=dummy,
+        initial_state=dummy,
+        initial_state_indices=dummy,
+        cu_seqlens=dummy,
+        output=None,
+        g_is_linear=False,
+        state_workspace=workspace,
+        cu_seqlens_cpu=offsets,
+    )
+    assert "state_workspace" not in triton_impl.call_args.kwargs
+    assert "cu_seqlens_cpu" not in triton_impl.call_args.kwargs
+    assert "use_cp" not in triton_impl.call_args.kwargs
 
 
 def test_prefill_cu_seqlens_cpu_matches_mamba_metadata():
     """Host prefill offsets equal the prefill prefix of ``Mamba2Metadata.query_start_loc``."""
-    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
+    import tensorrt_llm._torch.modules.fla.gdn_infra as gdn_infra
 
     seq_lens = torch.tensor([5, 1, 300, 2, 1, 1], dtype=torch.int32)
-    offsets = mixer._prefill_cu_seqlens_cpu(seq_lens, num_prefills=4)
+    offsets = gdn_infra._prefill_cu_seqlens_cpu(seq_lens, num_prefills=4)
     assert offsets.device.type == "cpu" and offsets.dtype == torch.int64
     assert offsets.tolist() == [0, 5, 6, 306, 308]
+
+
+def _make_dispatch(monkeypatch, *, use_fi: bool, sm100f: bool):
+    import tensorrt_llm._torch.modules.fla.gdn_dispatch as gdn_dispatch
+
+    monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1" if use_fi else "0")
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: True)
+    monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda: True)
+    monkeypatch.setattr(gdn_dispatch, "is_sm_100f", lambda: sm100f)
+    return gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=8,
+        conv_dim_per_tp=2048,
+        conv_kernel_size=4,
+        activation="silu",
+    )
 
 
 def test_state_workspace_capacity_is_bounded(monkeypatch):
     """Large states and batches reserve at most the byte bound per buffer."""
     from types import SimpleNamespace
 
-    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
+    import tensorrt_llm._torch.modules.fla.gdn_dispatch as gdn_dispatch
 
-    monkeypatch.setattr(mixer, "_use_flashinfer_gdn_prefill", lambda: True)
-    monkeypatch.setattr(mixer, "is_sm_100f", lambda: False)
-    layer = SimpleNamespace(model_config=SimpleNamespace(extra_attrs={}))
+    dispatch = _make_dispatch(monkeypatch, use_fi=True, sm100f=False)
+    model_config = SimpleNamespace(extra_attrs={})
     metadata = SimpleNamespace(max_num_sequences=512, max_num_requests=512, max_num_tokens=2048)
     state = torch.empty(1, 16, 128, 128, dtype=torch.bfloat16)
     state_bytes = 16 * 128 * 128 * torch.float32.itemsize
-    workspace = mixer.Qwen3NextGatedDeltaNet._get_prefill_state_workspace(layer, metadata, state)
+    workspace = dispatch.get_prefill_state_workspace(model_config, metadata, state)
+    assert workspace is not None
     for buffer in workspace:
-        assert buffer.shape == (mixer._PREFILL_STATE_WORKSPACE_BYTES // state_bytes, 16, 128, 128)
-        assert buffer.numel() * buffer.element_size() <= mixer._PREFILL_STATE_WORKSPACE_BYTES
+        assert buffer.shape == (
+            gdn_dispatch._PREFILL_STATE_WORKSPACE_BYTES // state_bytes,
+            16,
+            128,
+            128,
+        )
+        assert buffer.numel() * buffer.element_size() <= gdn_dispatch._PREFILL_STATE_WORKSPACE_BYTES
     # A state larger than the bound still gets room for one sequence.
-    huge = torch.empty(1, mixer._PREFILL_STATE_WORKSPACE_BYTES // (128 * 128 * 4) + 1, 128, 128)
-    layer = SimpleNamespace(model_config=SimpleNamespace(extra_attrs={}))
-    workspace = mixer.Qwen3NextGatedDeltaNet._get_prefill_state_workspace(layer, metadata, huge)
+    huge = torch.empty(
+        1, gdn_dispatch._PREFILL_STATE_WORKSPACE_BYTES // (128 * 128 * 4) + 1, 128, 128
+    )
+    model_config = SimpleNamespace(extra_attrs={})
+    workspace = dispatch.get_prefill_state_workspace(model_config, metadata, huge)
+    assert workspace is not None
     assert all(buffer.shape[0] == 1 for buffer in workspace)
 
 
@@ -287,14 +370,11 @@ def test_state_workspace_warmup_and_reuse(
     """Warmup reserves the maximum, shared by layers, not the current batch."""
     from types import SimpleNamespace
 
-    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
     from tensorrt_llm._torch.attention.backends.interface import AttentionMetadata
     from tensorrt_llm._torch.attention.backends.trtllm import TrtllmAttentionMetadata
 
-    monkeypatch.setattr(mixer, "_use_flashinfer_gdn_prefill", lambda: True)
-    monkeypatch.setattr(mixer, "is_sm_100f", lambda: native_state)
+    dispatch = _make_dispatch(monkeypatch, use_fi=True, sm100f=native_state)
     config = SimpleNamespace(extra_attrs={})
-    layer = SimpleNamespace(model_config=config)
     # Keep the real metadata contract; bypass only TRTLLM's unrelated CUDA buffers.
     monkeypatch.setattr(
         TrtllmAttentionMetadata, "_post_init_with_buffers", lambda self, buffers: None
@@ -307,8 +387,7 @@ def test_state_workspace_warmup_and_reuse(
     )
     assert not hasattr(metadata, "is_warmup")
     state = torch.empty(1, 2, 4, 4, dtype=torch.bfloat16)
-    get_workspace = mixer.Qwen3NextGatedDeltaNet._get_prefill_state_workspace
-    workspace = get_workspace(layer, metadata, state)
+    workspace = dispatch.get_prefill_state_workspace(config, metadata, state)
     if native_state:
         assert workspace is None
         assert config.extra_attrs == {}
@@ -319,7 +398,7 @@ def test_state_workspace_warmup_and_reuse(
         assert (
             workspace[0].untyped_storage().data_ptr() != workspace[1].untyped_storage().data_ptr()
         )
-    other_layer = SimpleNamespace(model_config=config)
+    other_dispatch = _make_dispatch(monkeypatch, use_fi=True, sm100f=native_state)
     with monkeypatch.context() as context:
         context.setattr(
             torch, "empty", lambda *args, **kwargs: pytest.fail("unexpected allocation")
@@ -327,10 +406,10 @@ def test_state_workspace_warmup_and_reuse(
         context.setattr(
             torch, "empty_like", lambda *args, **kwargs: pytest.fail("unexpected allocation")
         )
-        assert get_workspace(layer, metadata, state) is workspace
-        assert get_workspace(other_layer, metadata, state) is workspace
-    monkeypatch.setattr(mixer, "_use_flashinfer_gdn_prefill", lambda: False)
-    assert get_workspace(layer, metadata, state) is None
+        assert dispatch.get_prefill_state_workspace(config, metadata, state) is workspace
+        assert other_dispatch.get_prefill_state_workspace(config, metadata, state) is workspace
+    triton_dispatch = _make_dispatch(monkeypatch, use_fi=False, sm100f=native_state)
+    assert triton_dispatch.get_prefill_state_workspace(config, metadata, state) is None
 
 
 def test_state_workspace_warmup_growth(monkeypatch):
@@ -338,18 +417,16 @@ def test_state_workspace_warmup_growth(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import patch
 
-    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
-
-    monkeypatch.setattr(mixer, "_use_flashinfer_gdn_prefill", lambda: True)
-    monkeypatch.setattr(mixer, "is_sm_100f", lambda: False)
-    layer = SimpleNamespace(model_config=SimpleNamespace(extra_attrs={}))
+    dispatch = _make_dispatch(monkeypatch, use_fi=True, sm100f=False)
+    config = SimpleNamespace(extra_attrs={})
     metadata = SimpleNamespace(max_num_sequences=16, max_num_requests=512, max_num_tokens=2048)
     state = torch.empty(1, 2, 4, 4, dtype=torch.bfloat16)
-    get_workspace = mixer.Qwen3NextGatedDeltaNet._get_prefill_state_workspace
-    small = get_workspace(layer, metadata, state)
+    small = dispatch.get_prefill_state_workspace(config, metadata, state)
+    assert small is not None
     assert all(buffer.shape[0] == 16 for buffer in small)
     metadata.max_num_sequences = 512
-    large = get_workspace(layer, metadata, state)
+    large = dispatch.get_prefill_state_workspace(config, metadata, state)
+    assert large is not None
     assert all(buffer.shape == (512, 2, 4, 4) for buffer in large)
     assert large[0].untyped_storage().data_ptr() != large[1].untyped_storage().data_ptr()
     assert all(before.data_ptr() != after.data_ptr() for before, after in zip(small, large))
@@ -357,7 +434,7 @@ def test_state_workspace_warmup_growth(monkeypatch):
         patch.object(torch, "empty", side_effect=RuntimeError("unexpected allocation")),
         patch.object(torch, "empty_like", side_effect=RuntimeError("unexpected allocation")),
     ):
-        assert get_workspace(layer, metadata, state) is large
+        assert dispatch.get_prefill_state_workspace(config, metadata, state) is large
 
 
 # Parity tests against the Triton reference -------------------------------
@@ -448,18 +525,25 @@ def test_state_workspace_maximum_batch_and_cuda_graph():
     """A one-sequence warmup provisions bounded scratch that serves a full batch in groups."""
     from types import SimpleNamespace
 
-    import tensorrt_llm._torch.modules.mamba.gdn_mixer as mixer
+    import tensorrt_llm._torch.modules.fla.gdn_dispatch as gdn_dispatch
     from tensorrt_llm._torch.modules.fla.flashinfer_chunk import chunk_gated_delta_rule
-    from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 
-    layer = SimpleNamespace(model_config=SimpleNamespace(extra_attrs={}))
+    dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=16,
+        conv_dim_per_tp=3072,
+        conv_kernel_size=4,
+        activation="silu",
+    )
+    model_config = SimpleNamespace(extra_attrs={})
     metadata = SimpleNamespace(max_num_sequences=512, max_num_requests=512, max_num_tokens=2048)
     pool = torch.zeros(512, 16, 128, 128, dtype=torch.bfloat16, device="cuda")
-    get_workspace = Qwen3NextGatedDeltaNet._get_prefill_state_workspace
-    workspace = get_workspace(layer, metadata, pool)
+    workspace = dispatch.get_prefill_state_workspace(model_config, metadata, pool)
     assert workspace is not None
     assert all(
-        buffer.numel() * buffer.element_size() <= mixer._PREFILL_STATE_WORKSPACE_BYTES
+        buffer.numel() * buffer.element_size() <= gdn_dispatch._PREFILL_STATE_WORKSPACE_BYTES
         for buffer in workspace
     )
     assert workspace[0].shape[0] < 512
@@ -488,7 +572,7 @@ def test_state_workspace_maximum_batch_and_cuda_graph():
         out, _ = chunk_gated_delta_rule(**args)
         torch.cuda.synchronize()
         peaks.append(torch.cuda.max_memory_allocated() - before)
-        assert get_workspace(layer, metadata, pool) is workspace
+        assert dispatch.get_prefill_state_workspace(model_config, metadata, pool) is workspace
         del out
     # Two dynamically sized H100 state buffers would add ~1 GiB here.
     assert peaks[1] - peaks[0] < 128 * 2**20
@@ -777,15 +861,12 @@ def test_indexed_gather_inplace_scatter_matches_triton():
 
 
 def test_gdn_mixer_resolve_chunk_gated_delta_rule(monkeypatch):
-    """gdn_mixer resolves its prefill kernel lazily (``_resolve_chunk_gated_delta_rule``):
+    """GDNKernelDispatch resolves its prefill kernel and prefill_g_is_linear at init:
     the FlashInfer wrapper when the env opt-in is set (default) *and* the arch is
     supported (SM90/SM100/SM103/SM107/SM120/SM121), otherwise the vendored Triton kernel
     (env opt-out, or an unsupported arch such as SM89).
-
-    The arch predicate is monkeypatched so the routing is checked independent of
-    the actual GPU; only dispatch wiring is exercised (no kernel launch).
     """
-    import tensorrt_llm._torch.modules.mamba.gdn_mixer as gdn_mixer
+    import tensorrt_llm._torch.modules.fla.gdn_dispatch as gdn_dispatch
     from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_fn
     from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
         chunk_gated_delta_rule as flashinfer_fn,
@@ -797,20 +878,25 @@ def test_gdn_mixer_resolve_chunk_gated_delta_rule(monkeypatch):
         else:
             monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", env)
         monkeypatch.setattr(
-            gdn_mixer, "is_flashinfer_gdn_prefill_supported_arch", lambda: arch_supported
+            gdn_dispatch, "is_flashinfer_gdn_prefill_supported_arch", lambda: arch_supported
         )
-        gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
-        return gdn_mixer._resolve_chunk_gated_delta_rule()
+        monkeypatch.setattr(gdn_dispatch, "is_flashinfer_prefill_available", lambda: True)
+        dispatch = gdn_dispatch.GDNKernelDispatch(
+            head_k_dim=128,
+            head_v_dim=128,
+            num_k_heads_per_tp=4,
+            num_v_heads_per_tp=8,
+            conv_dim_per_tp=2048,
+            conv_kernel_size=4,
+            activation="silu",
+        )
+        return dispatch.prefill_chunk_fn, dispatch.prefill_g_is_linear
 
-    # Default env + supported arch -> FlashInfer wrapper.
-    assert resolve(None, True) is flashinfer_fn
-    # Explicit opt-in + supported arch -> FlashInfer wrapper.
-    assert resolve("1", True) is flashinfer_fn
-    # Opt-out env -> Triton even on a supported arch.
-    assert resolve("0", True) is triton_fn
-    # Unsupported arch (e.g. SM89) -> Triton even with the default opt-in.
-    assert resolve(None, False) is triton_fn
-
-    # Clear the cached resolution so later tests re-resolve against the real
-    # arch/env (monkeypatch restores the env var and predicate on teardown).
-    gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
+    # Default env + supported arch -> FlashInfer wrapper + linear gate.
+    assert resolve(None, True) == (flashinfer_fn, True)
+    # Explicit opt-in + supported arch -> FlashInfer wrapper + linear gate.
+    assert resolve("1", True) == (flashinfer_fn, True)
+    # Opt-out env -> Triton + log gate even on a supported arch.
+    assert resolve("0", True) == (triton_fn, False)
+    # Unsupported arch (e.g. SM89) -> Triton + log gate even with default opt-in.
+    assert resolve(None, False) == (triton_fn, False)

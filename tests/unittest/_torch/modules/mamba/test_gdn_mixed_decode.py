@@ -9,14 +9,16 @@ from unittest.mock import patch
 import pytest
 import torch
 
-from tensorrt_llm._torch.modules.mamba import gdn_mixer
+from tensorrt_llm._torch.modules.fla import gdn_dispatch
+from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
+from tensorrt_llm._torch.modules.mamba.gdn_prefill_conv import gdn_prefill_conv_supported
 from tensorrt_llm._utils import is_sm_100f
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Requires CUDA")
 
 
-def _make_layer() -> Qwen3NextGatedDeltaNet:
+def _make_layer(*, fused_prefill: bool = False) -> Qwen3NextGatedDeltaNet:
     layer = Qwen3NextGatedDeltaNet.__new__(Qwen3NextGatedDeltaNet)
     torch.nn.Module.__init__(layer)
     layer.attn_tp_size = 1
@@ -32,6 +34,16 @@ def _make_layer() -> Qwen3NextGatedDeltaNet:
     )
     layer.A_log = torch.randn(8, device="cuda") * 0.1
     layer.dt_bias = torch.randn(8, device="cuda") * 0.1
+    layer._dispatch = gdn_dispatch.GDNKernelDispatch(
+        head_k_dim=128,
+        head_v_dim=128,
+        num_k_heads_per_tp=4,
+        num_v_heads_per_tp=8,
+        conv_dim_per_tp=2048,
+        conv_kernel_size=4,
+        activation="silu",
+        fused_prefill=fused_prefill,
+    )
     return layer
 
 
@@ -45,18 +57,14 @@ def prefill_backend(
         "FORCE_DETERMINISTIC", "0" if request.param == "flashinfer_workspace" else "1"
     )
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1" if use_flashinfer else "0")
-    if use_flashinfer and not gdn_mixer._use_flashinfer_gdn_prefill():
+    if use_flashinfer and not gdn_dispatch.use_flashinfer_gdn_prefill():
         pytest.skip("FlashInfer GDN prefill is unavailable on this GPU")
-    gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
     yield request.param
-    gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
 
 
 @pytest.fixture(params=["fused_conv", "unfused_conv"])
 def prefill_conv(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(
-        Qwen3NextGatedDeltaNet, "_fused_conv_post_conv", request.param == "fused_conv"
-    )
+    monkeypatch.setenv("TRTLLM_GDN_FUSED_CONV", "1" if request.param == "fused_conv" else "0")
 
 
 @pytest.mark.parametrize("prefill_lengths", [(1,), (127,), (128,), (129,), (7, 129)])
@@ -153,8 +161,9 @@ def test_mixed_decode_matches_decode_only(
     # The prefill scan has two entry points (the adapter, and the single-launch direct
     # path taken with a preallocated output on SM100, which returns False elsewhere and
     # then falls back to the adapter); both run for real, only observed.
+    dispatch = layer._dispatch
     direct_launches = []
-    real_direct = gdn_mixer.chunk_gated_delta_rule_indexed_direct
+    real_direct = gdn_dispatch.chunk_gated_delta_rule_indexed_direct
 
     def observe_direct(*args, **kwargs):
         launched = real_direct(*args, **kwargs)
@@ -163,10 +172,8 @@ def test_mixed_decode_matches_decode_only(
         return launched
 
     with (
-        patch.object(
-            gdn_mixer, "chunk_gated_delta_rule", wraps=gdn_mixer.chunk_gated_delta_rule
-        ) as scan_call,
-        patch.object(gdn_mixer, "chunk_gated_delta_rule_indexed_direct", observe_direct),
+        patch.object(dispatch, "prefill_chunk_fn", wraps=dispatch.prefill_chunk_fn) as scan_call,
+        patch.object(gdn_dispatch, "chunk_gated_delta_rule_indexed_direct", observe_direct),
     ):
         actual = layer.forward_extend(actual_conv, actual_state, output=output, **common)
     # Only the prefill requests go through the prefill kernel, in a single scan.
@@ -223,15 +230,12 @@ def test_fused_prefill_conv_under_force_deterministic(
     gets next to decodes; without it a context-only batch keeps the fused path."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1" if deterministic else "0")
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1" if use_flashinfer else "0")
-    if use_flashinfer and not gdn_mixer._use_flashinfer_gdn_prefill():
+    if use_flashinfer and not gdn_dispatch.use_flashinfer_gdn_prefill():
         pytest.skip("FlashInfer GDN prefill is unavailable on this GPU")
-    gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
-    request.addfinalizer(gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear)
     torch.manual_seed(42)
-    layer = _make_layer()
+    assert gdn_prefill_conv_supported(128, 128, 4, "silu", 2048, 4)
+    layer = _make_layer(fused_prefill=True)
     layer.conv_kernel_size, layer.conv_dim_per_tp = 4, 2048
-    assert gdn_mixer.gdn_prefill_conv_supported(128, 128, 4, "silu", 2048, 4)
-    layer.fused_prefill_conv = True
     num_decodes, num_slots = 3, 7
     num_prefills, prefill_length = len(prefill_lengths), sum(prefill_lengths)
     num_tokens = prefill_length + num_decodes
@@ -251,7 +255,7 @@ def test_fused_prefill_conv_under_force_deterministic(
         mixed_qkv = projected.clone()[:tokens, :2048]
         b, a = gates[:tokens, :8].clone(), gates[:tokens, 8:].clone()
         with patch.object(
-            gdn_mixer, "gdn_prefill_conv_post", wraps=gdn_mixer.gdn_prefill_conv_post
+            gdn_dispatch, "gdn_prefill_conv_post", wraps=gdn_dispatch.gdn_prefill_conv_post
         ) as fused_call:
             out = layer.forward_extend(
                 conv_states,
@@ -296,10 +300,8 @@ def test_forward_core_runs_prefill_groups_from_host_offsets(
     """A batch with more prefill requests than the state workspace holds runs in groups."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
     monkeypatch.setenv("TLLM_USE_FLASHINFER_GDN_PREFILL", "1")
-    if not gdn_mixer._use_flashinfer_gdn_prefill() or is_sm_100f():
+    if not gdn_dispatch.use_flashinfer_gdn_prefill() or is_sm_100f():
         pytest.skip("Only FlashInfer GDN prefill on SM90/SM120 uses a state workspace")
-    gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
-    request.addfinalizer(gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear)
     torch.manual_seed(42)
     layer = _make_layer()
     layer.layer_idx = 0
@@ -333,11 +335,9 @@ def test_forward_core_runs_prefill_groups_from_host_offsets(
         mamba_metadata.gdn_iteration_context = None
         mamba_metadata.state_reset_done = False
         monkeypatch.setattr(
-            gdn_mixer, "_PREFILL_STATE_WORKSPACE_BYTES", workspace_states * state_bytes
+            gdn_dispatch, "_PREFILL_STATE_WORKSPACE_BYTES", workspace_states * state_bytes
         )
         layer.model_config = SimpleNamespace(extra_attrs={})
-        from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNVerifyMode
-
         cache = SimpleNamespace(
             conv=conv.clone(),
             temporal=state.clone(),
@@ -363,8 +363,9 @@ def test_forward_core_runs_prefill_groups_from_host_offsets(
         # The decode convolution writes into its input, so each run gets fresh inputs.
         mixed_qkv = projected.clone()[:, :2048]
         b, a = gates[:, :8].clone(), gates[:, 8:].clone()
+        dispatch = layer._dispatch
         with patch.object(
-            gdn_mixer, "chunk_gated_delta_rule", wraps=gdn_mixer.chunk_gated_delta_rule
+            dispatch, "prefill_chunk_fn", wraps=dispatch.prefill_chunk_fn
         ) as prefill_call:
             out = layer.forward_core(mixed_qkv, a, b, attn_metadata, mamba_metadata)
         assert prefill_call.call_count == 1
@@ -380,7 +381,7 @@ def test_forward_core_runs_prefill_groups_from_host_offsets(
         grouped_call["cu_seqlens_cpu"], torch.tensor([0, *prefill_lengths]).cumsum(0)
     )
     assert single_call["state_workspace"][0].shape[0] == num_prefills
-    assert single_call["cu_seqlens_cpu"] is None
+    assert single_call.get("cu_seqlens_cpu") is None
     # Decode requests never use the workspace; prefill groups match one call to accumulation error.
     prefill_length = sum(prefill_lengths)
     torch.testing.assert_close(
@@ -416,11 +417,11 @@ def _extend_fused_and_unfused(
     fused_gdn_conv_post_conv, intermediate SSM states) of each run.
     """
     torch.manual_seed(42)
-    layer = _make_layer()
+    if prefill_conv_supported:
+        assert gdn_prefill_conv_supported(128, 128, 4, "silu", 2048, 4)
+    layer = _make_layer(fused_prefill=prefill_conv_supported)
     if prefill_conv_supported:
         layer.conv_kernel_size, layer.conv_dim_per_tp = 4, 2048
-        assert gdn_mixer.gdn_prefill_conv_supported(128, 128, 4, "silu", 2048, 4)
-    layer.fused_prefill_conv = prefill_conv_supported
     num_prefills, num_slots = len(prefill_lengths), 8
     prefill_length = sum(prefill_lengths)
     num_tokens = prefill_length + num_decodes * draft_token_num
@@ -450,14 +451,24 @@ def _extend_fused_and_unfused(
     }
 
     def run(fused: bool) -> tuple:
-        monkeypatch.setattr(Qwen3NextGatedDeltaNet, "_fused_conv_post_conv", fused)
+        monkeypatch.setenv("TRTLLM_GDN_FUSED_CONV", "1" if fused else "0")
+        layer._dispatch = gdn_dispatch.GDNKernelDispatch(
+            head_k_dim=128,
+            head_v_dim=128,
+            num_k_heads_per_tp=4,
+            num_v_heads_per_tp=8,
+            conv_dim_per_tp=2048,
+            conv_kernel_size=4,
+            activation="silu",
+            fused_prefill=prefill_conv_supported,
+        )
         conv_states, ssm_states = conv.clone(), state.clone()
         run_kwargs = dict(verify_kwargs)
         for key in ("intermediate_conv_states", "intermediate_ssm_states"):
             if key in run_kwargs:
                 run_kwargs[key] = run_kwargs[key].clone()
         with patch.object(
-            gdn_mixer, "fused_gdn_conv_post_conv", wraps=gdn_mixer.fused_gdn_conv_post_conv
+            gdn_dispatch, "fused_gdn_conv_post_conv", wraps=gdn_dispatch.fused_gdn_conv_post_conv
         ) as fused_call:
             # The decode conv may run in place on the projection, so give each run its own copy.
             out = layer.forward_extend(
@@ -497,8 +508,6 @@ def test_fused_conv_post_conv_matches_unfused(
     gdn_prefill_conv_post supports; FORCE_DETERMINISTIC=1 keeps it off.
     """
     monkeypatch.setenv("FORCE_DETERMINISTIC", "1" if deterministic else "0")
-    gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
-    request.addfinalizer(gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear)
     fused, unfused = _extend_fused_and_unfused(
         monkeypatch, (2, 7, 129), num_decodes, 1, prefill_conv_supported
     )
@@ -518,8 +527,6 @@ def test_fused_conv_post_conv_matches_unfused_target_verify(
 ) -> None:
     """Prefill rows of a target-verify batch agree across the two conv paths."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
-    gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear()
-    request.addfinalizer(gdn_mixer._resolve_chunk_gated_delta_rule.cache_clear)
     num_decodes, draft_len = 2, 2
     draft_token_num = draft_len + 1
     fused, unfused = _extend_fused_and_unfused(
@@ -528,6 +535,7 @@ def test_fused_conv_post_conv_matches_unfused_target_verify(
         num_decodes,
         draft_token_num,
         is_target_verify=True,
+        verify_mode=GDNVerifyMode.INTERMEDIATE,
         spec_metadata=SimpleNamespace(runtime_draft_len=draft_len),
         intermediate_conv_states=torch.zeros(
             num_decodes, draft_token_num, 2048, 3, device="cuda", dtype=torch.bfloat16

@@ -38,19 +38,21 @@ This module is only imported when ``TLLM_USE_FLASHINFER_GDN_PREFILL=1`` is set
 at process start; do not import it lazily inside hot paths.
 """
 
-import functools
 import os
 from typing import Literal, Optional, Tuple, Union
 
 import torch
 
+from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
+    get_flashinfer_module,
+    get_sm100_prefill_direct_launcher,
+)
 from tensorrt_llm._torch.modules.fla.fused_state_io import (
     cast_scatter_fp32_vk_to_vk,
     gather_cast_vk_to_fp32_vk,
 )
 from tensorrt_llm._torch.modules.fla.l2norm import l2norm_fwd
 from tensorrt_llm._utils import is_sm_100f
-from tensorrt_llm.logger import logger
 
 # Indexed pool I/O on the plain SM100/SM103 kernel (see the module docstring).
 # Escape hatch for A/B runs.
@@ -110,25 +112,6 @@ def _int32_cu_seqlens(cu_seqlens: torch.Tensor) -> torch.Tensor:
     return cached[1]
 
 
-@functools.lru_cache(maxsize=1)
-def _sm100_direct_launcher():
-    """``chunk_gated_delta_rule_sm100(q, k, v, gate, beta, output, cu_seqlens,
-    initial_state, output_state, scale, ..., state_indices=)`` or None."""
-    try:
-        from flashinfer.gdn_kernels.blackwell.gdn_prefill import chunk_gated_delta_rule_sm100
-    except ImportError:
-        logger.warning("FlashInfer's direct GDN launcher is unavailable; using the public wrapper")
-        return None
-    return chunk_gated_delta_rule_sm100
-
-
-def indexed_state_io_available(num_seqs: int) -> bool:
-    """Whether a scan of ``num_seqs`` sequences pinned to the plain kernel
-    (``use_cp=False``) takes the single-launch
-    indexed pool I/O path below instead of gather + kernel + scatter."""
-    return _INDEXED_STATE_IO and num_seqs <= _INDEXED_STATE_IO_MAX_SEQS and is_sm_100f()
-
-
 def chunk_gated_delta_rule_indexed_direct(
     q3: torch.Tensor,
     k3: torch.Tensor,
@@ -140,6 +123,8 @@ def chunk_gated_delta_rule_indexed_direct(
     pool: torch.Tensor,
     state_indices: torch.Tensor,
     scale: Optional[float] = None,
+    *,
+    indexed_state_io: Optional[bool] = None,
 ) -> bool:
     """The indexed single-launch path of ``chunk_gated_delta_rule`` for callers
     holding FlashInfer's own layouts: packed contiguous ``[T, H, D]`` q/k/v, the
@@ -149,8 +134,11 @@ def chunk_gated_delta_rule_indexed_direct(
     against ~23 for the generic entry on the same call. Returns False without
     launching when the direct launcher is unavailable or the sequence count is
     above the indexed threshold; the caller then uses the generic entry."""
-    launcher = _sm100_direct_launcher() if _INDEXED_STATE_IO else None
-    if launcher is None or cu_seqlens.shape[0] - 1 > _INDEXED_STATE_IO_MAX_SEQS or not is_sm_100f():
+    enabled = _INDEXED_STATE_IO if indexed_state_io is None else indexed_state_io
+    if not enabled or cu_seqlens.shape[0] - 1 > _INDEXED_STATE_IO_MAX_SEQS or not is_sm_100f():
+        return False
+    launcher = get_sm100_prefill_direct_launcher()
+    if launcher is None:
         return False
     # FlashInfer's SM100 CuTe DSL kernel takes int32 cu_seqlens; the public
     # wrapper casts, so the direct launch has to as well (once per iteration,
@@ -206,6 +194,7 @@ def chunk_gated_delta_rule(
     cu_seqlens_cpu: Optional[torch.Tensor] = None,
     use_cp: Union[Literal["auto"], bool] = "auto",
     g_is_linear: bool = False,
+    indexed_state_io: Optional[bool] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     """Adapter for FlashInfer's chunk_gated_delta_rule.
 
@@ -225,9 +214,9 @@ def chunk_gated_delta_rule(
     (fp32), as emitted by ``fused_gdn_post_conv(g_linear=True)``; the wrapper
     then skips its own ``torch.exp``.
     """
-    # FlashInfer is imported lazily so importing this module on a non-FlashInfer
-    # build does not error until the function is actually called.
-    import flashinfer
+    flashinfer = get_flashinfer_module()
+    if flashinfer is None:
+        raise RuntimeError("FlashInfer is not available for chunk_gated_delta_rule")
 
     # --- Step 1: pre-flight asserts --------------------------------------
     assert head_first is False, "head_first=True is not supported by this wrapper"
@@ -295,17 +284,19 @@ def chunk_gated_delta_rule(
     # leave the pool. Only with the plain kernel pinned by the caller
     # (``use_cp=False``) and a handful of sequences: the indexed variant pays
     # ~1 us per sequence.
+    indexed_io_enabled = _INDEXED_STATE_IO if indexed_state_io is None else indexed_state_io
     if (
-        _INDEXED_STATE_IO
+        indexed_io_enabled
         and inplace_indexed_state_update
         and use_cp is False
         and cu_seqlens.shape[0] - 1 <= _INDEXED_STATE_IO_MAX_SEQS
         and is_sm_100f()
     ):
+        assert initial_state_indices is not None
         assert initial_state_indices.dtype in (torch.int32, torch.int64), (
             f"state_indices must be int32/int64, got {initial_state_indices.dtype}"
         )
-        launcher = _sm100_direct_launcher()
+        launcher = get_sm100_prefill_direct_launcher()
         if launcher is not None:
             # Same call the public wrapper makes after its checks (scale
             # defaulting included); the pool is both the initial and the output

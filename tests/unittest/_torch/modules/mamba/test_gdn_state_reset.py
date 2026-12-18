@@ -25,7 +25,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from tensorrt_llm._torch.modules.mamba.gdn_mixer import _reset_gdn_states_all_layers
+from tensorrt_llm._torch.modules.fla.gdn_infra import _reset_gdn_states_all_layers
 from tensorrt_llm._torch.modules.mamba.recurrent_state_cache import reset_recurrent_state_rows
 
 needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")

@@ -2,7 +2,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import functools
 import os
 from typing import Optional
 
@@ -10,67 +9,17 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
+    current_cu_stream, get_bf16_state_decode_compat,
+    get_wide_vec_compiled_entry)
 from tensorrt_llm._torch.modules.fla.utils import custom_device_ctx
 from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
-from tensorrt_llm.logger import logger
 
-try:
-    # A missing build raises ImportError; a CuTe/CUTLASS mismatch raises
-    # RuntimeError (mirror FlashInfer's own guard) -> Triton fallback.
-    # gated_delta_rule: T=1 decode entry (dispatches to the wide_vec fast path
-    # when B*HV is large). gated_delta_rule_mtp: T>=1 with batch-scoped
-    # intermediate_states_buffer and disable_state_update support, used by the
-    # speculative-decoding target-verify path.
-    from flashinfer.gdn_kernels.gdn_decode_bf16_state import \
-        gated_delta_rule as _fi_gdn_decode_bf16_state_t1
-    from flashinfer.gdn_kernels.gdn_decode_bf16_state import \
-        gated_delta_rule_mtp as _fi_gdn_decode_bf16_state_mtp
-    _FLASHINFER_GDN_BF16_STATE_AVAILABLE = True
-except (ImportError, RuntimeError):
-    _FLASHINFER_GDN_BF16_STATE_AVAILABLE = False
-
-# The two launchers behind gated_delta_rule (internal FlashInfer symbols) for
-# flashinfer_gdn_decode_t1 below; either missing only disables that shortcut.
-try:
-    from flashinfer.gdn_kernels.gdn_decode_bf16_state import \
-        _select_wide_vec_tile_v as _fi_select_wide_vec_tile_v
-    from flashinfer.gdn_kernels.gdn_decode_bf16_state import \
-        gated_delta_rule_t1_wide_vec as _fi_gdn_decode_t1_wide_vec
-except (ImportError, RuntimeError):
-    _fi_select_wide_vec_tile_v = None
-    _fi_gdn_decode_t1_wide_vec = None
-
-# FlashInfer's compile cache of the MTP kernel and its config / key helpers, for
-# the compiled-kernel shortcut of flashinfer_gdn_tail_recurrent (internal
-# symbols; any of them missing keeps the tail on the public entry).
-try:
-    from flashinfer.gdn_kernels import \
-        gdn_decode_bf16_state as _fi_gdn_decode_mod
-    _fi_mtp_compiled = _fi_gdn_decode_mod._compiled_kernels_mtp
-    _fi_wide_vec_compiled = _fi_gdn_decode_mod._compiled_kernels_wide_vec
-    _fi_get_bf16_mtp_config = _fi_gdn_decode_mod._get_bf16_mtp_config
-    _fi_dtype_key = _fi_gdn_decode_mod._dtype_key
-    _fi_use_packed_fma = _fi_gdn_decode_mod._USE_PACKED_FMA
-    import cuda.bindings.driver as _cuda_driver
-except (ImportError, RuntimeError, AttributeError):
-    _fi_mtp_compiled = _fi_wide_vec_compiled = None
-    _fi_get_bf16_mtp_config = _fi_dtype_key = _fi_use_packed_fma = _cuda_driver = None
-
-_cu_streams: dict = {}
-
-
-def _current_cu_stream(device_index: int):
-    """The CUstream of the current torch stream, from the raw handle (the
-    torch.cuda.current_stream() Stream object costs ~2 us per call; the
-    handle lookup ~0.3 us) with the CUstream objects cached per handle."""
-    handle = torch._C._cuda_getCurrentRawStream(device_index)
-    stream = _cu_streams.get(handle)
-    if stream is None:
-        if len(_cu_streams) >= 64:
-            _cu_streams.clear()
-        stream = _cu_streams[handle] = _cuda_driver.CUstream(handle)
-    return stream
-
+# Env-var default resolved once at import for direct callers of
+# fused_sigmoid_gating_delta_rule_update. GDNKernelDispatch resolves its own
+# gates once at init so no hot path reads os.environ.
+_DISABLE_FLASHINFER_GDN = os.environ.get("TRTLLM_FLA_DISABLE_FLASHINFER_GDN",
+                                         "0") == "1"
 
 # Max per-sequence token count served by the FlashInfer MTP verify kernel; the
 # parity test (test_flashinfer_gdn_verify.py) covers T=1..8 against the Triton
@@ -252,12 +201,15 @@ def _can_use_flashinfer_gdn_decode(
     V: int,
     T: int,
     N: int,
+    *,
+    disable_flashinfer: Optional[bool] = None,
 ) -> bool:
     """Check whether FlashInfer GDN bf16-state decode kernel can be used."""
-    # Env-var escape hatch for A/B comparison against the Triton fallback.
-    if os.environ.get("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0") == "1":
+    disabled = (_DISABLE_FLASHINFER_GDN
+                if disable_flashinfer is None else disable_flashinfer)
+    if disabled:
         return False
-    if not _FLASHINFER_GDN_BF16_STATE_AVAILABLE:
+    if not get_bf16_state_decode_compat().available:
         return False
     # FlashInfer's GDN decode kernel is built for Hopper (SM90) and datacenter
     # Blackwell (SM100/SM103) only; on consumer Blackwell (SM120) and other archs
@@ -354,7 +306,9 @@ def _flashinfer_gdn_decode(
     # start 16 bytes into fused projection storage, but CuTe requires 32B.
     if a_bat.data_ptr() % 32:
         a_bat = a_bat.clone(memory_format=torch.contiguous_format)
-    _fi_gdn_decode_bf16_state_t1(
+    compat = get_bf16_state_decode_compat()
+    assert compat.gated_delta_rule is not None
+    compat.gated_delta_rule(
         A_log=A_log,
         a=a_bat,
         dt_bias=dt_bias,
@@ -375,62 +329,53 @@ def _flashinfer_gdn_decode(
     return output.reshape(1, T_total, HV, -1)
 
 
-@functools.lru_cache(maxsize=8)
-def flashinfer_gdn_bf16_state_available(pool_dtype: torch.dtype, K: int,
-                                        V: int) -> bool:
-    """Whether FlashInfer's bf16-state GDN launchers (the T=1 decode kernels) serve a state pool of this
-    dtype and head sizes on this device: the batch-independent conditions of
-    ``_can_use_flashinfer_gdn_decode`` plus the availability of the launchers,
-    evaluated once instead of per layer. Independent of the direct-launch knob,
-    which only picks how the kernels are launched."""
-    return (_FLASHINFER_GDN_BF16_STATE_AVAILABLE
-            and _fi_gdn_decode_t1_wide_vec is not None
-            and _fi_select_wide_vec_tile_v is not None
-            and os.environ.get("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0") != "1"
-            and is_flashinfer_gdn_decode_supported_arch()
-            and pool_dtype == torch.bfloat16 and K == 128 and V == 128)
-
-
-@functools.lru_cache(maxsize=8)
-def flashinfer_gdn_decode_direct_available(pool_dtype: torch.dtype, K: int,
-                                           V: int) -> bool:
-    """Whether ``flashinfer_gdn_decode_t1`` serves one-token decode batches on a
-    state pool of this dtype and head sizes: the launchers are available."""
-    return flashinfer_gdn_bf16_state_available(pool_dtype, K, V)
-
-
 def flashinfer_gdn_decode_t1(A_log: torch.Tensor, dt_bias: torch.Tensor,
                              q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                              a: torch.Tensor, b: torch.Tensor,
                              pool: torch.Tensor, indices: torch.Tensor,
                              output: torch.Tensor,
                              scale: float) -> torch.Tensor:
-    """One-token-per-sequence GDN decode straight into FlashInfer's bf16-state
-    launchers, for callers that already hold the kernel's layouts.
+    """One-token-per-sequence GDN decode into FlashInfer's bf16-state launchers.
 
-    ``q``/``k`` ``[N, 1, H, K]``, ``v`` ``[N, 1, HV, V]``, ``a``/``b`` ``[N, 1, HV]``
-    with 32-byte aligned base pointers, ``indices`` contiguous int32 (aligned),
-    ``output`` ``[N, 1, HV, V]`` bf16; the pool rows ``indices`` are updated in
-    place. Same dispatch as FlashInfer's ``gated_delta_rule`` (the wide-vector
-    kernel from ``N * HV >= 512``, the MTP T=1 kernel below) without its per-call
-    validation and without the two adapter layers of
-    ``fused_sigmoid_gating_delta_rule_update`` above it: ~20 us of host time per
-    GDN layer of a mixed iteration, whose host thread is the critical path.
-    Callers check ``flashinfer_gdn_decode_direct_available`` and the alignment."""
-    tile_v = _fi_select_wide_vec_tile_v(q.shape[0], v.shape[2])
-    if tile_v is not None and tile_v >= 64:
-        entry = _fi_wide_vec_compiled_entry(q.shape[2], v.shape[2], pool, A_log,
-                                            dt_bias, indices, scale, tile_v)
-        if entry is not None:
-            # FlashInfer's compiled wide-vector kernel straight from its cache
-            # (filled by the public entry on the first call for this tile):
-            # the entry's per-call Python (casts, asserts, key, defaults) goes
-            # from ~12 us to ~7 us. Same kernel, same arguments.
-            compiled, inter = entry
-            compiled(pool, inter, A_log, a, dt_bias, q, k, v, b, output,
-                     indices, indices, _current_cu_stream(q.device.index))
-            return output
-        return _fi_gdn_decode_t1_wide_vec(
+    Uses the private wide-vector fast path when available and falls back cleanly
+    to ``gated_delta_rule`` when private wide-vector symbols are absent.
+    """
+    compat = get_bf16_state_decode_compat()
+    if compat.wide_vec_available:
+        assert compat.select_wide_vec_tile_v is not None
+        assert compat.gated_delta_rule_t1_wide_vec is not None
+        assert compat.gated_delta_rule_mtp is not None
+        tile_v = compat.select_wide_vec_tile_v(q.shape[0], v.shape[2])
+        if tile_v is not None and tile_v >= 64:
+            entry = get_wide_vec_compiled_entry(q.shape[2], v.shape[2], pool,
+                                                A_log, dt_bias, indices, scale,
+                                                tile_v)
+            if entry is not None:
+                compiled, inter = entry
+                compiled(pool, inter, A_log, a, dt_bias, q, k, v, b, output,
+                         indices, indices, current_cu_stream(q.device.index))
+                return output
+            return compat.gated_delta_rule_t1_wide_vec(
+                A_log=A_log,
+                a=a,
+                dt_bias=dt_bias,
+                softplus_beta=1.0,
+                softplus_threshold=20.0,
+                q=q,
+                k=k,
+                v=v,
+                b=b,
+                initial_state_source=pool,
+                initial_state_indices=indices,
+                output_state_indices=None,
+                intermediate_states_buffer=None,
+                disable_state_update=False,
+                use_qk_l2norm_in_kernel=True,
+                scale=scale,
+                output=output,
+                tile_v=tile_v,
+            )
+        return compat.gated_delta_rule_mtp(
             A_log=A_log,
             a=a,
             dt_bias=dt_bias,
@@ -443,14 +388,12 @@ def flashinfer_gdn_decode_t1(A_log: torch.Tensor, dt_bias: torch.Tensor,
             initial_state_source=pool,
             initial_state_indices=indices,
             output_state_indices=None,
-            intermediate_states_buffer=None,
-            disable_state_update=False,
+            output=output,
             use_qk_l2norm_in_kernel=True,
             scale=scale,
-            output=output,
-            tile_v=tile_v,
         )
-    return _fi_gdn_decode_bf16_state_mtp(
+    assert compat.gated_delta_rule is not None
+    return compat.gated_delta_rule(
         A_log=A_log,
         a=a,
         dt_bias=dt_bias,
@@ -462,93 +405,10 @@ def flashinfer_gdn_decode_t1(A_log: torch.Tensor, dt_bias: torch.Tensor,
         b=b,
         initial_state_source=pool,
         initial_state_indices=indices,
-        output_state_indices=None,
-        output=output,
         use_qk_l2norm_in_kernel=True,
         scale=scale,
+        output=output,
     )
-
-
-_fi_wide_vec_entries: dict = {}
-
-
-def _fi_wide_vec_compiled_entry(H: int, HV: int, pool: torch.Tensor,
-                                A_log: torch.Tensor, dt_bias: torch.Tensor,
-                                indices: torch.Tensor, scale: float,
-                                tile_v: int):
-    """``(compiled, dummy_intermediate)`` of FlashInfer's wide-vector T=1 decode
-    kernel for this pool geometry / tile, or None when FlashInfer's internals
-    are unavailable or the kernel is not compiled yet."""
-    if _fi_wide_vec_compiled is None:
-        return None
-    key = (H, HV, pool.shape[0], tuple(pool.stride()), pool.dtype, A_log.dtype,
-           dt_bias.dtype, indices.dtype, scale, tile_v)
-    entry = _fi_wide_vec_entries.get(key)
-    if entry is not None:
-        return entry
-    K = V = pool.shape[-1]
-    contiguous = pool.is_contiguous()
-    cache_key = (
-        "v3_mtp_bf16_tiled_dynB",
-        1,
-        H,
-        HV,
-        K,
-        V,
-        -1 if contiguous else pool.shape[0],
-        (-1, ) if contiguous else tuple(int(s) for s in pool.stride()),
-        tile_v,
-        False,  # effective_disable_final
-        False,  # cache_intermediate_states
-        True,  # use_qk_l2norm_in_kernel
-        scale,
-        1.0,
-        20.0,
-        _fi_use_packed_fma,
-        True,  # same_pool: read and write the same slots
-        _fi_dtype_key(A_log, dt_bias, indices),
-    )
-    cache = _fi_wide_vec_compiled.get(cache_key)
-    if cache is None:
-        return None
-    # Own storage: a view would keep the whole pool alive in this module-level cache.
-    entry = (cache["compiled"], pool[:1, :1, :1].clone())
-    if len(_fi_wide_vec_entries) >= 256:
-        _fi_wide_vec_entries.clear()
-    _fi_wide_vec_entries[key] = entry
-    return entry
-
-
-def _can_use_flashinfer_gdn_verify(
-    initial_state_source: Optional[torch.Tensor],
-    head_k_dim: int,
-    head_v_dim: int,
-    draft_token_num: int,
-) -> bool:
-    """Whether the FlashInfer MTP kernel should serve the speculative verify step.
-
-    Default ON when eligible; set ``TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY=1``
-    to force the Triton recurrent verify kernel (``TRTLLM_FLA_DISABLE_FLASHINFER_GDN=1``
-    disables all FlashInfer GDN decode paths, including this one). The same
-    constraints as the decode path apply (bf16 state pool, K==V==128, supported
-    arch, FI MTP API available) plus a per-sequence draft length in
-    [1, _FI_GDN_MAX_MTP_T]; longer drafts fall back to Triton.
-    """
-    if os.environ.get("TRTLLM_FLA_DISABLE_FLASHINFER_GDN", "0") == "1":
-        return False
-    if os.environ.get("TRTLLM_FLA_DISABLE_FLASHINFER_GDN_VERIFY", "0") == "1":
-        return False
-    if not _FLASHINFER_GDN_BF16_STATE_AVAILABLE:
-        return False
-    if not is_flashinfer_gdn_decode_supported_arch():
-        return False
-    if initial_state_source is None or initial_state_source.dtype != torch.bfloat16:
-        return False
-    if head_k_dim != 128 or head_v_dim != 128:
-        return False
-    if not (1 <= draft_token_num <= _FI_GDN_MAX_MTP_T):
-        return False
-    return True
 
 
 def _flashinfer_gdn_verify(
@@ -568,42 +428,21 @@ def _flashinfer_gdn_verify(
     use_qk_l2norm_in_kernel: bool,
     output: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """GDN MTP *verify* via the FlashInfer bf16-state kernel.
-
-    Inputs are batched ``[N, draft_token_num, H, D]``. The kernel gathers the
-    initial state from the pool via ``initial_state_indices`` (no host-side
-    gather copy), writes the SSM state after each draft token into the
-    batch-scoped ``intermediate_states_buffer`` (``[N, draft_token_num, HV, V,
-    K]``, matching the Triton verify kernel) and leaves the live state pool
-    untouched (``disable_state_update``) so the cache manager selects the
-    accepted-position state afterwards. Returns the attention output
-    ``[N, draft_token_num, HV, V]``.
-    """
-    logger.info_once(
-        "Using FlashInfer CuTe-DSL kernel for GDN MTP verify "
-        "(bf16 state, K=V=128)",
-        key="flashinfer_gdn_verify")
+    """GDN MTP *verify* via the FlashInfer bf16-state kernel."""
     N, T = q.shape[0], q.shape[1]
     HV, V = v.shape[2], v.shape[3]
     output = (output.view(N, T, HV, V) if output is not None else q.new_empty(
         N, T, HV, V))
-    # The FI CuTe-DSL kernel asserts 32-byte data alignment on every tensor
-    # argument. ``a`` starts ``num_v_heads_per_tp`` bf16 elements into the fused
-    # ``in_proj_ba`` output, so it is misaligned when that count is not a
-    # multiple of 16 (e.g. Qwen3.5 TEP16: 128 / 16 = 8) -- see the note in
-    # _flashinfer_gdn_decode for why this clones instead of .contiguous().
     if a.data_ptr() % 32 != 0:
         a = a.clone(memory_format=torch.contiguous_format)
     if b.data_ptr() % 32 != 0:
         b = b.clone(memory_format=torch.contiguous_format)
-    # The int32 index tensor may likewise be a slice of a larger buffer
-    # (e.g. state_indices_d = cache_indices[num_prefills:]) whose 4*offset
-    # storage offset breaks alignment; .int() is a no-op for int32, so realign
-    # with an explicit copy when needed.
     initial_state_indices = initial_state_indices.int()
     if initial_state_indices.data_ptr() % 32 != 0:
         initial_state_indices = initial_state_indices.clone()
-    _fi_gdn_decode_bf16_state_mtp(
+    compat = get_bf16_state_decode_compat()
+    assert compat.gated_delta_rule_mtp is not None
+    compat.gated_delta_rule_mtp(
         A_log=A_log,
         a=a,
         dt_bias=dt_bias,
@@ -624,7 +463,7 @@ def _flashinfer_gdn_verify(
     return output
 
 
-def fused_sigmoid_gating_delta_rule_update(
+def triton_fused_sigmoid_gating_delta_rule_update(
     A_log: torch.Tensor,
     a: torch.Tensor,
     dt_bias: torch.Tensor,
@@ -640,15 +479,8 @@ def fused_sigmoid_gating_delta_rule_update(
     use_qk_l2norm_in_kernel: bool = False,
     cu_seqlens: Optional[torch.Tensor] = None,
     output: Optional[torch.Tensor] = None,
-):
-    """
-    Fused triton implementation of sigmoid gating delta rule update.
-    This function uses a single fused kernel that combines both sigmoid gating computation
-    and the recurrent delta rule update for better performance.
-
-    When FlashInfer's CuTe-DSL GDN decode kernel is available and the state
-    dtype is bfloat16, dispatches to the faster FlashInfer path automatically.
-    """
+) -> torch.Tensor:
+    """Launch the Triton fused sigmoid-gating delta-rule update kernel directly."""
     B, T, H, K, V = *k.shape, v.shape[-1]
     HV = v.shape[2]
     N = B if cu_seqlens is None else len(cu_seqlens) - 1
@@ -658,34 +490,6 @@ def fused_sigmoid_gating_delta_rule_update(
     else:
         assert scale > 0, "scale must be positive"
 
-    # Dispatch to FlashInfer CuTe-DSL kernel when available and conditions met.
-    if (cu_seqlens is not None and _can_use_flashinfer_gdn_decode(
-            initial_state_source, K, V, T, N)):
-        logger.info_once(
-            "Using FlashInfer CuTe-DSL kernel for GDN decode "
-            "(bf16 state, K=V=128)",
-            key="flashinfer_gdn_decode")
-        return _flashinfer_gdn_decode(
-            A_log=A_log,
-            a=a,
-            dt_bias=dt_bias,
-            softplus_beta=softplus_beta,
-            softplus_threshold=softplus_threshold,
-            q=q,
-            k=k,
-            v=v,
-            b=b,
-            initial_state_source=initial_state_source,
-            initial_state_indices=initial_state_indices,
-            scale=scale,
-            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
-            cu_seqlens=cu_seqlens,
-            output=output,
-        )
-
-    # Fallback: Triton kernel path.
-    # Accept native view layouts from forward_decode rather than forcing packed
-    # copies through input_guard.
     stride_q = q.stride(1)
     stride_k = k.stride(1)
     stride_v = v.stride(1)
@@ -698,15 +502,11 @@ def fused_sigmoid_gating_delta_rule_update(
     num_warps = 1
 
     o = output.unsqueeze(0) if output is not None else q.new_empty(NK, *v.shape)
-    # (NK, NV, N * HV) is found faster than (N * HV, NV, NK)
-    # As max of grid.z is 65535, we cap grid.z and let each Triton program
-    # grid-stride across the remaining N * HV tiles.
     grid = (NK, NV, min(N * HV, 65535))
 
     if initial_state_source is not None:
         s_h0_0, s_h0_1, s_h0_2, s_h0_3 = initial_state_source.stride()
         slot_num = initial_state_source.shape[0]
-        # Pool layout is [slots, HV, V, K] with K innermost (stride 1).
         assert s_h0_3 == 1, f"s_h0_3: {s_h0_3} is not 1"
         assert s_h0_2 == K, f"s_h0_2: {s_h0_2} is not {K}"
         assert s_h0_1 == V * K, f"s_h0_1: {s_h0_1} is not {V * K}"
@@ -714,9 +514,6 @@ def fused_sigmoid_gating_delta_rule_update(
         s_h0_0 = 0
         slot_num = 0
 
-    # input_guard used to set the active CUDA device and make inputs contiguous.
-    # We keep only the device-context part here so Triton launches on q's device
-    # without re-packing the decode views.
     with custom_device_ctx(q.device.index):
         fused_sigmoid_gating_delta_rule_update_kernel[grid](
             A_log=A_log,
@@ -753,5 +550,77 @@ def fused_sigmoid_gating_delta_rule_update(
             num_warps=num_warps,
             num_stages=num_stages,
         )
-    o = o.squeeze(0)
-    return o
+    return o.squeeze(0)
+
+
+def fused_sigmoid_gating_delta_rule_update(
+    A_log: torch.Tensor,
+    a: torch.Tensor,
+    dt_bias: torch.Tensor,
+    softplus_beta: float,
+    softplus_threshold: float,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    b: torch.Tensor,
+    initial_state_source: torch.Tensor,
+    initial_state_indices: torch.Tensor,
+    scale: Optional[float] = None,
+    use_qk_l2norm_in_kernel: bool = False,
+    cu_seqlens: Optional[torch.Tensor] = None,
+    output: Optional[torch.Tensor] = None,
+    *,
+    disable_flashinfer: Optional[bool] = None,
+) -> torch.Tensor:
+    """Fused sigmoid gating delta-rule update with FlashInfer and Triton backends."""
+    B, T, _, K, V = *k.shape, v.shape[-1]
+    N = B if cu_seqlens is None else len(cu_seqlens) - 1
+
+    if scale is None:
+        scale = k.shape[-1]**-0.5
+    else:
+        assert scale > 0, "scale must be positive"
+
+    if (cu_seqlens is not None and _can_use_flashinfer_gdn_decode(
+            initial_state_source,
+            K,
+            V,
+            T,
+            N,
+            disable_flashinfer=disable_flashinfer,
+    )):
+        return _flashinfer_gdn_decode(
+            A_log=A_log,
+            a=a,
+            dt_bias=dt_bias,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            q=q,
+            k=k,
+            v=v,
+            b=b,
+            initial_state_source=initial_state_source,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            cu_seqlens=cu_seqlens,
+            output=output,
+        )
+
+    return triton_fused_sigmoid_gating_delta_rule_update(
+        A_log=A_log,
+        a=a,
+        dt_bias=dt_bias,
+        softplus_beta=softplus_beta,
+        softplus_threshold=softplus_threshold,
+        q=q,
+        k=k,
+        v=v,
+        b=b,
+        initial_state_source=initial_state_source,
+        initial_state_indices=initial_state_indices,
+        scale=scale,
+        use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        cu_seqlens=cu_seqlens,
+        output=output,
+    )

@@ -24,32 +24,16 @@ from typing import Optional
 
 import torch
 
+from tensorrt_llm._torch.modules.fla._flashinfer_compat import (
+    FLASHINFER_REPLAY_RING_SIZE as FLASHINFER_REPLAY_RING_SIZE,
+)
+from tensorrt_llm._torch.modules.fla._flashinfer_compat import get_ring_replay_compat
 from tensorrt_llm._utils import is_flashinfer_gdn_decode_supported_arch
-
-FLASHINFER_REPLAY_RING_SIZE = 32
-
-try:
-    import flashinfer.gdn_kernels.gdn_decode_bf16_wy_ucache_flush as _fi_ring_module
-    from flashinfer.gdn_kernels.gdn_decode_bf16_wy_ucache_flush import (
-        gated_delta_rule_mtp_ucache_flush as _fi_ring_replay,
-    )
-
-    # Strided mode is required for block-strided state pools. Enable it via the
-    # module flag FlashInfer reads on every call, so it works regardless of
-    # import order. It only applies when q/k/v share a token stride.
-    _FLASHINFER_RING_REPLAY_AVAILABLE = (
-        hasattr(_fi_ring_module, "_STRIDED_QKV")
-        and _fi_ring_module.RING_SLOTS == FLASHINFER_REPLAY_RING_SIZE
-    )
-    if _FLASHINFER_RING_REPLAY_AVAILABLE:
-        _fi_ring_module._STRIDED_QKV = True
-except (ImportError, RuntimeError):
-    _FLASHINFER_RING_REPLAY_AVAILABLE = False
 
 
 def is_flashinfer_cached_replay_available() -> bool:
     """Whether the FlashInfer ring replay kernel is importable on this GPU."""
-    return _FLASHINFER_RING_REPLAY_AVAILABLE and is_flashinfer_gdn_decode_supported_arch()
+    return get_ring_replay_compat().available and is_flashinfer_gdn_decode_supported_arch()
 
 
 def _align16(t: torch.Tensor) -> torch.Tensor:
@@ -110,7 +94,10 @@ def flashinfer_cached_replay_update(
     # non-strided mode needs them tightly packed.
     if not (q.stride(1) == k.stride(1) == v.stride(1)):
         a, b = a.contiguous(), b.contiguous()
-    _fi_ring_replay(
+    ring_replay = get_ring_replay_compat().ring_replay
+    if ring_replay is None:
+        raise RuntimeError("FlashInfer ring replay kernel is unavailable")
+    ring_replay(
         A_log=A_log,
         a=_align16(a),
         dt_bias=dt_bias,

@@ -17,9 +17,9 @@ import pytest
 import torch
 from transformers import Qwen3NextConfig
 
+import tensorrt_llm._torch.modules.fla._flashinfer_compat as fi_compat
 import tensorrt_llm._torch.modules.fla.flashinfer_chunk as fc
-import tensorrt_llm._torch.modules.fla.fused_sigmoid_gating_recurrent as fsg
-import tensorrt_llm._torch.modules.mamba.gdn_mixer as gm
+import tensorrt_llm._torch.modules.fla.gdn_dispatch as gd
 from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode
 from tensorrt_llm._torch.modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
@@ -103,7 +103,7 @@ def test_forward_core_direct_launches_match_generic_entries(monkeypatch, ctx_len
         * 0.01
     )
     launched = {"scan": 0, "decode": 0}
-    real_scan, real_decode = gm.chunk_gated_delta_rule_indexed_direct, gm.flashinfer_gdn_decode_t1
+    real_scan, real_decode = gd.chunk_gated_delta_rule_indexed_direct, gd.flashinfer_gdn_decode_t1
 
     def counting_scan(*a, **k):
         r = real_scan(*a, **k)
@@ -143,11 +143,11 @@ def test_forward_core_direct_launches_match_generic_entries(monkeypatch, ctx_len
         out = torch.empty(1, total, mixer.num_v_heads_per_tp, 128, dtype=torch.bfloat16, device=dev)
         with monkeypatch.context() as m:
             if direct:
-                m.setattr(gm, "chunk_gated_delta_rule_indexed_direct", counting_scan)
-                m.setattr(gm, "flashinfer_gdn_decode_t1", counting_decode)
+                m.setattr(gd, "chunk_gated_delta_rule_indexed_direct", counting_scan)
+                m.setattr(gd, "flashinfer_gdn_decode_t1", counting_decode)
             else:
-                m.setattr(gm, "chunk_gated_delta_rule_indexed_direct", lambda *a, **k: False)
-                m.setattr(gm, "flashinfer_gdn_decode_direct_available", lambda *a: False)
+                m.setattr(gd, "chunk_gated_delta_rule_indexed_direct", lambda *a, **k: False)
+                m.setattr(mixer._dispatch, "flashinfer_decode_direct_eligible", False)
             mixed_qkv, z, a, b, _ = mixer._compute_tokenwise_inputs(x)
             mixer.forward_core(mixed_qkv, a, b, attn, md, output=out)
         torch.cuda.synchronize()
@@ -157,11 +157,9 @@ def test_forward_core_direct_launches_match_generic_entries(monkeypatch, ctx_len
     out_got, conv_got, ssm_got = run(True)
     torch.testing.assert_close(out_got, out_ref, atol=0.0, rtol=0.0)
     assert torch.equal(conv_got, conv_ref) and torch.equal(ssm_got, ssm_ref)
-    if fc._sm100_direct_launcher() is not None:
+    if fi_compat.get_sm100_prefill_direct_launcher() is not None:
         assert launched["scan"] == 1, launched
-    assert launched["decode"] == (
-        1 if fsg.flashinfer_gdn_decode_direct_available(torch.bfloat16, 128, 128) else 0
-    )
+    assert launched["decode"] == (1 if mixer._dispatch.flashinfer_decode_direct_eligible else 0)
 
 
 def _make_fused_prefill_mixer() -> Qwen3NextGatedDeltaNet:
@@ -203,11 +201,11 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
     straight from its packed views: the launcher gets bit-identical q / k / v / alpha / beta, slots and lengths as
     through the public adapter, and the output and states are bitwise the adapter's."""
     monkeypatch.setenv("FORCE_DETERMINISTIC", "0")
-    if not gm._gdn_prefill_uses_flashinfer():
+    if not gd.use_flashinfer_gdn_prefill():
         pytest.skip("FlashInfer GDN prefill is unavailable")
     dev = "cuda"
     mixer = _make_fused_prefill_mixer()
-    assert mixer.fused_prefill_conv
+    assert mixer._dispatch.fused_prefill_conv
     conv_dim = mixer.conv_dim_per_tp
     width = mixer.conv_kernel_size - 1
     batch = len(ctx_lens)
@@ -220,10 +218,10 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
         torch.randn(batch + 8, mixer.num_v_heads_per_tp, 128, 128, dtype=torch.bfloat16, device=dev)
         * 0.01
     )
-    real_launcher = fc._sm100_direct_launcher()
+    real_launcher = fi_compat.get_sm100_prefill_direct_launcher()
     if real_launcher is None:
         pytest.skip("FlashInfer's direct GDN launcher is unavailable")
-    real_scan = gm.chunk_gated_delta_rule_indexed_direct
+    real_scan = gd.chunk_gated_delta_rule_indexed_direct
 
     def run(direct):
         launched = {"direct": 0, "inputs": None}
@@ -268,15 +266,15 @@ def test_fused_prefill_conv_takes_the_direct_scan_launch(monkeypatch, ctx_lens):
         md.prepare(attn)
         out = torch.empty(1, total, mixer.num_v_heads_per_tp, 128, dtype=torch.bfloat16, device=dev)
         with monkeypatch.context() as m:
-            m.setattr(fc, "_sm100_direct_launcher", lambda: recording_launcher)
+            m.setattr(fc, "get_sm100_prefill_direct_launcher", lambda: recording_launcher)
             if direct:
-                m.setattr(gm, "chunk_gated_delta_rule_indexed_direct", counting_scan)
+                m.setattr(gd, "chunk_gated_delta_rule_indexed_direct", counting_scan)
             else:
-                m.setattr(gm, "chunk_gated_delta_rule_indexed_direct", lambda *a, **k: False)
+                m.setattr(gd, "chunk_gated_delta_rule_indexed_direct", lambda *a, **k: False)
             fused_calls = []
-            real_fused = gm.gdn_prefill_conv_post
+            real_fused = gd.gdn_prefill_conv_post
             m.setattr(
-                gm,
+                gd,
                 "gdn_prefill_conv_post",
                 lambda *a, **k: fused_calls.append(1) or real_fused(*a, **k),
             )

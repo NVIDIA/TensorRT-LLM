@@ -19,17 +19,22 @@ import types
 import pytest
 import torch
 
+from tensorrt_llm._torch.modules.fla.chunk import chunk_gated_delta_rule as triton_chunk_gdr
+from tensorrt_llm._torch.modules.fla.flashinfer_chunk import (
+    chunk_gated_delta_rule as flashinfer_chunk_gdr,
+)
+from tensorrt_llm._torch.modules.fla.gdn_dispatch import (
+    inforward_split_prefill_core as _inforward_split_prefill_core,
+)
+from tensorrt_llm._torch.modules.fla.gdn_dispatch import (
+    use_flashinfer_gdn_prefill as _gdn_prefill_uses_flashinfer,
+)
+from tensorrt_llm._torch.modules.fla.gdn_infra import _inforward_split_conv_states
 from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
 from tensorrt_llm._torch.modules.fla.inforward_snapshot import InforwardSnapshotEntry
 from tensorrt_llm._torch.modules.mamba import gdn_inforward_split
 from tensorrt_llm._torch.modules.mamba.causal_conv1d import causal_conv1d_fn
 from tensorrt_llm._torch.modules.mamba.fused_gdn_conv import fused_gdn_conv_post_conv
-from tensorrt_llm._torch.modules.mamba.gdn_mixer import (
-    _gdn_prefill_uses_flashinfer,
-    _inforward_split_conv_states,
-    _inforward_split_prefill_core,
-    chunk_gated_delta_rule,
-)
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
@@ -78,8 +83,13 @@ def _inputs(total, seed=0):
     return q, k, v, g, beta
 
 
+def _resolved_chunk_fn():
+    return flashinfer_chunk_gdr if _gdn_prefill_uses_flashinfer() else triton_chunk_gdr
+
+
 def _chunk(q, k, v, g, beta, initial, start, end):
-    out, final = chunk_gated_delta_rule(
+    chunk_fn = _resolved_chunk_fn()
+    out, final = chunk_fn(
         q=q[:, start:end],
         k=k[:, start:end],
         v=v[:, start:end],
@@ -136,6 +146,7 @@ def test_split_prefill_core_matches_two_iterations(linear_gate):
         split,
         stage,
         None,
+        chunk_fn=_resolved_chunk_fn(),
         g_is_linear=linear_gate,
     )
     torch.cuda.synchronize()
@@ -324,6 +335,7 @@ def test_split_prefill_core_fused_copies_bitwise():
             split,
             stage,
             None,
+            chunk_fn=_resolved_chunk_fn(),
             g_is_linear=False,
             fused_copies=fused_copies,
         )
@@ -354,6 +366,7 @@ def test_split_prefill_core_alpha_bitwise(fused_copies):
             split,
             stage,
             None,
+            chunk_fn=flashinfer_chunk_gdr,
             g_is_linear=linear_gate,
             fused_copies=fused_copies,
         )
