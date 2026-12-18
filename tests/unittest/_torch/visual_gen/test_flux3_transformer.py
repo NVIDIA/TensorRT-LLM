@@ -15,7 +15,11 @@ from tensorrt_llm._torch.attention.backends.fmha.prims_ts_block_sparse import Pr
 from tensorrt_llm._torch.visual_gen.attention.backends import trtllm as visual_trtllm
 from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
 from tensorrt_llm._torch.visual_gen.cache.cache_dit_enablers import enable_cache_dit_for_flux3
-from tensorrt_llm._torch.visual_gen.cuda_graph_runner import CUDAGraphRunner, CUDAGraphRunnerConfig
+from tensorrt_llm._torch.visual_gen.cuda_graph_runner import (
+    CUDAGraphRunner,
+    CUDAGraphRunnerConfig,
+    wrap_blocks_with_cuda_graphs,
+)
 from tensorrt_llm._torch.visual_gen.cute_dsl_kernels.blackwell import sol_attn_backend
 from tensorrt_llm._torch.visual_gen.kernels.blackwell import pertoken_adaln
 from tensorrt_llm._torch.visual_gen.models.flux3 import Flux3Transformer2DModel
@@ -47,7 +51,7 @@ TIMESTEPS, TARGETS = (0.7, 0.3), (0.5, 0.1)
 FLOW_MAP = [pytest.param(True, id="klein"), pytest.param(False, id="base")]
 
 
-def gpu_config(flow_map: bool, head_dim: int = 64) -> dict:
+def gpu_config(flow_map: bool, head_dim: int = 64, num_layers: int = 1) -> dict:
     return tiny_config(
         flow_map,
         attention_head_dim=head_dim,
@@ -55,7 +59,7 @@ def gpu_config(flow_map: bool, head_dim: int = 64) -> dict:
         in_channels=16,
         cond_in_channels=24,
         joint_attention_dim=48,
-        num_layers=1,
+        num_layers=num_layers,
         num_single_layers=2,
     )
 
@@ -65,8 +69,9 @@ def build(
     backend: str = "VANILLA",
     head_dim: int = 64,
     attention: Optional[AttentionConfig] = None,
+    num_layers: int = 1,
 ) -> tuple[Flux3Transformer2DModel, Flux3Reference, dict]:
-    config = gpu_config(flow_map, head_dim)
+    config = gpu_config(flow_map, head_dim, num_layers)
     weights = {
         name: value.to(DEVICE) for name, value in diffusers_weights(config, unit_scale=True).items()
     }
@@ -246,6 +251,38 @@ def test_cuda_graph_replay_follows_layout_and_timesteps(flow_map: bool):
         assert len(runner.graphs) == 2
     finally:
         runner.clear()
+
+
+@pytest.mark.parametrize("flow_map", FLOW_MAP)
+@torch.inference_mode()
+def test_block_graph_replay_follows_layout_and_timesteps(flow_map: bool):
+    """Per-block graphs separate swapped text lengths by layout and replay new timesteps."""
+    # Two blocks in every stack, so the second block reads the first one's output in place.
+    model, _, config = build(flow_map, num_layers=2)
+    calls = []
+    for text_lengths, timesteps in (
+        ((7, 12), (0.7, 0.3)),
+        ((12, 7), (0.7, 0.3)),
+        ((7, 12), (0.4, 0.2)),
+    ):
+        samples = make_samples(config, (16, 16), (0, 0), text_lengths, seed=len(calls))
+        kwargs = packed_inputs(model, samples, timesteps)
+        kwargs.update(model.prepare_static_inputs(**kwargs))
+        calls.append({**kwargs, **target_kwargs(flow_map, tuple(t / 2 for t in timesteps))})
+    # Wrapping replaces each block's forward, so the eager outputs come first.
+    expected = [model(**kwargs)["x_image"] for kwargs in calls]
+    # The stacks Flux3Pipeline._setup_blockwise_cuda_graphs leaves graphed.
+    stacks = ["image_mode_blocks", "single_transformer_blocks"]
+    if flow_map:
+        stacks.insert(1, "txt_mode_blocks")
+    runners = wrap_blocks_with_cuda_graphs(model, stacks)
+    try:
+        for kwargs, reference in zip(calls, expected):
+            torch.testing.assert_close(model(**kwargs)["x_image"], reference, rtol=0, atol=0)
+        assert all(len(runner.graphs) == 2 for runner in runners.values())
+    finally:
+        for runner in runners.values():
+            runner.clear()
 
 
 # =============================================================================

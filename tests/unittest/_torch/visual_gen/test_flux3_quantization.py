@@ -36,6 +36,7 @@ from flux3_test_utils import (
     write_gpu_checkpoint,
     write_variant,
 )
+from huggingface_hub.utils import filter_repo_objects
 
 from tensorrt_llm._torch.models.modeling_utils import MetaInitMode
 from tensorrt_llm._torch.modules.linear import (
@@ -94,16 +95,42 @@ from tensorrt_llm.visual_gen.args import VisualGenArgs
 
 VARIANTS = ["nvfp4", "fp8r"]
 FLOW_MAP = [pytest.param(True, id="klein"), pytest.param(False, id="base")]
-DOWNLOAD_PATTERNS = [
-    "modular_model_index.json",
-    "transformer/*",
-    "variants/*",
-    "vae/*",
-    "text_encoder/*",
-    "LICENSE.md",
-    "NOTICE.md",
-    "README.md",
-]
+HF_IDS = {
+    True: "black-forest-labs/flux-3-image-klein",
+    False: "black-forest-labs/flux-3-image-klein-base",
+}
+# Hub allow-list of each pipeline_config.variant.
+DOWNLOAD_PATTERNS = {
+    None: [
+        "modular_model_index.json",
+        "transformer/*",
+        "vae/*",
+        "text_encoder/*",
+        "LICENSE.md",
+        "NOTICE.md",
+        "README.md",
+    ],
+    "nvfp4": [
+        "modular_model_index.json",
+        "vae/*",
+        "text_encoder/*",
+        "LICENSE.md",
+        "NOTICE.md",
+        "README.md",
+        "transformer/config.json",
+        "variants/nvfp4/*",
+    ],
+    "fp8r": [
+        "modular_model_index.json",
+        "vae/*",
+        "text_encoder/*",
+        "LICENSE.md",
+        "NOTICE.md",
+        "README.md",
+        "transformer/config.json",
+        "variants/fp8r/*",
+    ],
+}
 # exclude_modules lengths of the released hf_quant_config.json files (klein, klein-base).
 RELEASED_EXCLUDE_COUNTS = {"nvfp4": (75, 73), "fp8r": (39, 37)}
 # Block-level exclusions the released variants translate to.
@@ -227,16 +254,28 @@ def no_cuda(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.mark.cpu_only
 @pytest.mark.parametrize("variant", ["NVFP4", "fp8", "../nvfp4", "", 4, ["nvfp4"]])
-def test_unknown_variants_are_rejected(variant):
+def test_unknown_variants_are_rejected_before_any_download(monkeypatch, variant):
+    def download(*args, **kwargs):
+        raise AssertionError("an invalid variant must not download")
+
+    monkeypatch.setattr(pipeline_loader_module, "download_hf_partial", download)
+    monkeypatch.setattr(pipeline_loader_module, "download_hf_model", download)
     message = re.escape("pipeline_config.variant must be null or one of ['fp8r', 'nvfp4']")
     with pytest.raises(ValueError, match=message):
         apply_variant_quantization("", {}, variant, None)
+    args = VisualGenArgs(model=HF_IDS[True], pipeline_config={"variant": variant})
+    with pytest.raises(ValueError, match=message):
+        PipelineLoader(args, device="cpu")._resolve_checkpoint_dir(HF_IDS[True])
 
 
 @pytest.mark.cpu_only
-def test_hub_download_fetches_the_registered_patterns(monkeypatch, tmp_path):
-    """One download at the requested revision, holding every variant."""
-    hf_id = "black-forest-labs/flux-3-image-klein"
+@pytest.mark.parametrize("variant", [pytest.param(None, id="bf16"), *VARIANTS])
+@pytest.mark.parametrize("flow_map", FLOW_MAP)
+def test_hub_download_fetches_only_the_selected_transformer(
+    monkeypatch, tmp_path, flow_map, variant
+):
+    """One download at the requested revision; a variant replaces the BF16 transformer weights."""
+    hf_id = HF_IDS[flow_map]
     downloads = []
 
     def download_partial(model, allow_patterns, revision=None):
@@ -248,9 +287,52 @@ def test_hub_download_fetches_the_registered_patterns(monkeypatch, tmp_path):
 
     monkeypatch.setattr(pipeline_loader_module, "download_hf_partial", download_partial)
     monkeypatch.setattr(pipeline_loader_module, "download_hf_model", download_full)
-    args = VisualGenArgs(model=hf_id, revision="0123abc")
+    pipeline_config = {} if variant is None else {"variant": variant}
+    args = VisualGenArgs(model=hf_id, revision="0123abc", pipeline_config=pipeline_config)
     assert PipelineLoader(args, device="cpu")._resolve_checkpoint_dir(hf_id) == str(tmp_path)
-    assert downloads == [(hf_id, DOWNLOAD_PATTERNS, "0123abc")]
+    assert downloads == [(hf_id, DOWNLOAD_PATTERNS[variant], "0123abc")]
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("variant", [pytest.param(None, id="bf16"), *VARIANTS])
+def test_hub_download_holds_what_the_pipeline_reads(no_cuda, monkeypatch, tmp_path, variant):
+    """The repository files the allow-list selects build the pipeline and its transformer."""
+    repo, snapshot = tmp_path / "repo", tmp_path / "snapshot"
+    config = tiny_config(flow_map=True)
+    write_checkpoint(repo, config, diffusers_weights(config))
+    for name in VARIANTS:
+        write_variant(repo, config, name, placeholder_variant_tensors(config, name))
+
+    def files(root: Path) -> list[str]:
+        return sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file())
+
+    def download_partial(model, allow_patterns, revision=None):
+        for name in filter_repo_objects(files(repo), allow_patterns=allow_patterns):
+            (snapshot / name).parent.mkdir(parents=True, exist_ok=True)
+            (snapshot / name).write_bytes((repo / name).read_bytes())
+        return snapshot
+
+    def download_full(*args, **kwargs):
+        raise AssertionError("FLUX 3 must not download the whole repository")
+
+    monkeypatch.setattr(pipeline_loader_module, "download_hf_partial", download_partial)
+    monkeypatch.setattr(pipeline_loader_module, "download_hf_model", download_full)
+    args = VisualGenArgs(model=HF_IDS[True], pipeline_config={"variant": variant})
+    assert PipelineLoader(args, device="cpu")._resolve_checkpoint_dir(HF_IDS[True]) == str(snapshot)
+
+    pipeline = build_pipeline(snapshot, pipeline_config={"variant": variant})
+    weights = pipeline.load_transformer_weights(str(snapshot))
+    if variant is None:
+        assert weights["transformer"].keys() == diffusers_weights(config).keys()
+        assert files(snapshot / "transformer") == files(repo / "transformer")
+        assert not (snapshot / "variants").exists()
+    else:
+        names = bfl_variant_tensor_names(config, variant)
+        assert weights.keys() == {bfl_to_diffusers_key(name) for name in names}
+        assert files(snapshot / "transformer") == ["config.json"]
+        assert files(snapshot / "variants") == [
+            f"{variant}/{name}" for name in files(repo / "variants" / variant)
+        ]
 
 
 # =============================================================================

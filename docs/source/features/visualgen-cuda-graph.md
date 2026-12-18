@@ -48,7 +48,7 @@ Not captured:
 
 TeaCache wraps on top of the CUDA graph wrapper. When TeaCache decides a step must compute, it calls the graphed transformer forward. When TeaCache skips a step, no transformer graph replay is needed for that step.
 
-With Cache-DiT, FLUX.1 and FLUX.2 capture each transformer block as its own graph instead of `transformer.forward`, so Cache-DiT decides which blocks run between replays. Other pipelines keep the whole-forward graph, which freezes one cache decision: Cache-DiT then caches nothing, and a warning is logged.
+With Cache-DiT, FLUX.1, FLUX.2 and FLUX 3 capture each transformer block as its own graph instead of `transformer.forward`, so Cache-DiT decides which blocks run between replays. Other pipelines keep the whole-forward graph, which freezes one cache decision: Cache-DiT then caches nothing, and a warning is logged.
 
 ## Graph Keys
 
@@ -82,7 +82,7 @@ Whole-forward capture is lazy:
 
 This means the first denoising step for a new shape or phase pays capture cost. Later matching steps replay the graph.
 
-Per-block graphs are captured only during warmup, or during the first request when warmup is disabled. A request whose block inputs warmup did not produce, such as another resolution, `n > 1`, a non-default `max_sequence_length` or a FLUX.2 edit, runs those blocks without graphs and logs a warning.
+Per-block graphs are captured only during warmup, or during the first request when warmup is disabled. A request whose block inputs warmup did not produce, such as another resolution, `n > 1`, a non-default `max_sequence_length`, a FLUX.2 edit or a FLUX 3 prompt outside the warmed text windows, runs those blocks without graphs and logs a warning. FLUX 3 edits always run without CUDA graphs.
 
 When a pipeline has multiple transformer components that do not execute concurrently, VisualGen can share a CUDA graph memory pool across their runners so graph memory can be reused between components.
 
