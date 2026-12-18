@@ -44,9 +44,53 @@ def _fa4_available():
     return fa4_supported(128, torch.bfloat16)
 
 
+def _triton_available():
+    if not torch.cuda.is_available():
+        return False
+    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_triton import triton_supported
+
+    return triton_supported(128, torch.bfloat16)
+
+
 needs_fa4 = pytest.mark.skipif(
     not _fa4_available(), reason="needs SM90 or SM100 and FlashAttention-4"
 )
+needs_kernel = pytest.mark.skipif(
+    not (_fa4_available() or _triton_available()),
+    reason="needs a GPU with FlashAttention-4 (SM90, SM100) or Triton bf16 tensor cores",
+)
+
+
+def _e2e_gpu_available():
+    # The end-to-end tests load 7B or 8B checkpoints. Run them on FlashAttention-4 GPUs
+    # and on SM120 only, not on every GPU that has the Triton backend.
+    if _fa4_available():
+        return True
+    return _triton_available() and torch.cuda.get_device_capability()[0] == 12
+
+
+needs_e2e_gpu = pytest.mark.skipif(
+    not _e2e_gpu_available(),
+    reason="needs a GPU with FlashAttention-4 (SM90, SM100) or SM120",
+)
+BACKENDS = ["fa4", "triton"]
+
+
+def _require_backend(backend):
+    """Skip a case of a backend the GPU cannot run."""
+    if backend == "fa4" and not _fa4_available():
+        pytest.skip("needs SM90 or SM100 and FlashAttention-4")
+    if backend == "triton" and not _triton_available():
+        pytest.skip("needs a GPU Triton supports with bf16 tensor cores")
+
+
+def _backend_classes(backend):
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_fa4 as fa4
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_kernels
+
+    if backend == "triton":
+        return triton_kernels.TritonPrefix, triton_kernels.TritonTail
+    return fa4.Fa4Prefix, fa4.Fa4Tail
 
 
 @pytest.fixture(autouse=True)
@@ -366,6 +410,42 @@ def _eligible_meta(manager, beam_width=1):
     )
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+def test_kernel_backend_is_detected_from_the_gpu():
+    """FlashAttention-4 where it runs and Triton otherwise; a dtype or head size neither runs gets
+    no backend."""
+    fa4, triton = _fa4_available(), _triton_available()
+    expected = "fa4" if fa4 else ("triton" if triton else None)
+    assert lib._kernel_backend(128, torch.bfloat16, None) == expected
+    assert lib._kernel_backend(128, torch.float16, None) is None
+    assert lib._kernel_backend(96, torch.bfloat16, None) is None
+
+
+@pytest.mark.parametrize(
+    "capability,expected",
+    [
+        ((7, 5), None),  # no bf16 tensor cores
+        ((8, 0), "triton"),
+        ((8, 6), "triton"),
+        ((8, 9), "triton"),
+        ((9, 0), "fa4"),
+        ((10, 0), "fa4"),
+        ((12, 0), "triton"),  # RTX PRO 6000: the FlashAttention-4 forward has no paged KV here
+        ((12, 1), "triton"),
+    ],
+)
+def test_kernel_backend_per_compute_capability(capability, expected, monkeypatch):
+    """FlashAttention-4 on SM90 and SM100, Triton on the other GPUs with bf16 tensor cores."""
+    from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4_kernels
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_fa4
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
+    monkeypatch.setattr(fa4_kernels, "_fa4_sm", lambda index: capability[0] * 10 + capability[1])
+    monkeypatch.setattr(shared_prefix_fa4, "fa4_forward", lambda: object())
+    assert lib._kernel_backend(128, torch.bfloat16, None) == expected
+
+
 def test_beam_search_batches_and_a_v1_manager_are_declined():
     """n-sample batches on the V2 manager only: with ``beam_width > 1`` or a V1 manager (no index
     mapper) the library plans nothing and the regular kernel runs."""
@@ -429,6 +509,8 @@ def _planner_meta(host, request_ids, slot_of, kv_lens, tpb, *, q_len, caches, in
         get_buffers=lambda layer, kv_layout: torch.empty(
             (512, 2, kv_heads, tpb, head_dim), dtype=torch.bfloat16, device="meta"
         ),
+        tokens_per_block=tpb,
+        host_kv_cache_block_offsets=host,
     )
     return SimpleNamespace(
         fmha_plan_caches=caches,
@@ -447,7 +529,7 @@ def _planner_meta(host, request_ids, slot_of, kv_lens, tpb, *, q_len, caches, in
     )
 
 
-@needs_fa4
+@needs_kernel
 def test_plan_takes_the_attention_shape_of_its_executor():
     """Two models of different attention shapes in one process (one after the other, or side by
     side) each plan with the shape of their own KV cache and query heads per KV head: step buffers
@@ -471,7 +553,7 @@ def test_plan_takes_the_attention_shape_of_its_executor():
         assert state.buffers.prefix.q.shape[1:] == (num_heads, head_dim)
 
 
-@needs_fa4
+@needs_kernel
 def test_a_layer_of_another_shape_than_the_plan_takes_the_regular_kernel():
     """A layer whose (heads, KV heads, head size) differ from the plan's declines the batch, so the
     step buffers are never used with another shape; layers of the plan's shape take it."""
@@ -516,7 +598,111 @@ def test_a_layer_of_another_shape_than_the_plan_takes_the_regular_kernel():
     assert not supported(20, 20, 64)
 
 
-@needs_fa4
+@needs_kernel
+def test_draft_step_dispatch_cache_key_and_eager_decline(monkeypatch):
+    """A draft step is served only on the planned draft manager and layout; the plan cache key tells
+    a batch with a draft plan from one without; an eager draft step whose pages share nothing is
+    left to the regular kernel, while a CUDA graph step is always planned.
+
+    Only the Triton kernels plan the draft layer, and the test plans without launching a kernel, so
+    it selects the Triton backend on every GPU, including those that run FlashAttention-4."""
+    monkeypatch.setattr(lib, "_kernel_backend", lambda *args, **kwargs: "triton")
+    from tensorrt_llm._torch.attention.backends.interface import (
+        AttentionForwardArgs,
+        AttentionInputType,
+    )
+    from tensorrt_llm.functional import PositionEmbeddingType
+
+    tpb, q_len, rows = 4, 4, 2
+    host = torch.zeros(1, 2, 2, 4, dtype=torch.int32)
+    host[0, :, 0, :] = torch.tensor([[5, 6, 10, 11], [5, 6, 7, 12]])
+    alone = torch.zeros(1, 2, 2, 4, dtype=torch.int32)
+    alone[0, :, 0, :] = torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]])
+
+    def draft_manager(draft_host):
+        return _Manager(
+            layer_offsets={1: 0},
+            kv_factor=2,
+            max_beam_width=1,
+            # Slots and page scale other than the target's ({1: 0, 2: 1}, 2): a draft step routed
+            # through the target's table rows or scale would read other pages.
+            index_mapper=SimpleNamespace(get_index=lambda rid: 2 - rid),
+            layer_to_pool_mapping_dict={0: 0},
+            get_layer_page_index_scale=lambda layer_idx: 4,
+            get_buffers=lambda layer, kv_layout: torch.empty(
+                (512, 2, 20, tpb, 128), dtype=torch.bfloat16, device="meta"
+            ),
+            tokens_per_block=tpb,
+            host_kv_cache_block_offsets=draft_host,
+        )
+
+    def planned(draft_host, *, is_cuda_graph):
+        caches = {}
+        meta = _planner_meta(host, [1, 2], {1: 0, 2: 1}, [12, 14], tpb, q_len=q_len,
+                             caches=caches, is_cuda_graph=is_cuda_graph)  # fmt: skip
+        manager = draft_manager(draft_host) if draft_host is not None else None
+        meta.draft_kv_cache_manager = manager
+        lib._plan_sampling_step(meta)
+        return meta, caches[lib.SAMPLING_KEY], manager
+
+    # The cache key tells a batch with a draft plan from one without.
+    meta, state, _ = planned(None, is_cuda_graph=False)
+    key_without = lib.SamplingSharedPrefixFmha.selection_cache_key(meta)
+    assert state.draft_buffers is None
+    meta, state, manager = planned(host, is_cuda_graph=False)
+    assert state.draft_buffers is not None and state.draft_manager_ref is not None
+    assert lib.SamplingSharedPrefixFmha.selection_cache_key(meta) != key_without
+    # The draft layer is planned from the draft manager's own slots and page scale, and the device
+    # tables hold the draft grouping.
+    assert state.draft_table_rows.tolist() == [1, 0]
+    assert state.draft_layout != lib.page_layout(meta, 0)
+    torch.cuda.synchronize()
+    uploaded, grouping = state.draft_buffers, state.draft_grouping
+    assert uploaded.perm.cpu().tolist() == grouping.perm.tolist()
+    assert uploaded.shared.cpu().tolist() == grouping.shared_g.tolist()
+    assert uploaded.empty.cpu().tolist() == grouping.prefix_empty.tolist()
+
+    # An eager step whose draft pages share nothing is declined; a CUDA graph step is planned.
+    _, state, _ = planned(alone, is_cuda_graph=False)
+    assert state.draft_buffers is None and state.draft_manager_ref is None
+    _, state, _ = planned(alone, is_cuda_graph=True)
+    assert state.draft_buffers is not None and state.draft_manager_ref is not None
+
+    # Dispatch of a draft step (the draft manager swapped into the metadata).
+    meta, state, manager = planned(host, is_cuda_graph=False)
+    manager.host_kv_cache_block_offsets = host
+    eligible = dict(beam_width=1, is_cross=False, enable_helix=False, is_spec_dec_tree=False,
+                    is_spec_dec_dynamic_tree=False, kv_cache_params=SimpleNamespace(use_cache=True),
+                    max_seq_len=64)  # fmt: skip
+    for key, value in eligible.items():
+        setattr(meta, key, value)
+    forward_args = AttentionForwardArgs(
+        attention_input_type=AttentionInputType.generation_only,
+        is_fused_qkv=True,
+        update_kv_cache=True,
+    )
+    draft_meta = SimpleNamespace(**vars(meta))
+    draft_meta.kv_cache_manager = manager
+    q = torch.empty((rows, 1), dtype=torch.bfloat16)
+    attn = _Attn(num_heads=20, num_kv_heads=20, head_dim=128, layer_idx=1, is_mla_enable=False,
+                 position_embedding_type=int(PositionEmbeddingType.learned_absolute))  # fmt: skip
+    library = lib.SamplingSharedPrefixFmha(attn)
+    assert library._is_supported(q, None, None, draft_meta, forward_args)
+    # The target manager in place of the draft one: the plan describes the target step.
+    assert not library._is_supported(q, None, None, meta, forward_args)
+    # A draft layout other than the planned one.
+    manager.get_layer_page_index_scale = lambda layer_idx: 2
+    assert not library._is_supported(q, None, None, draft_meta, forward_args)
+    # No draft plan: the draft layer takes the regular kernel.
+    meta, state, manager = planned(None, is_cuda_graph=False)
+    for key, value in eligible.items():
+        setattr(meta, key, value)
+    draft_meta = SimpleNamespace(**vars(meta))
+    draft_meta.kv_cache_manager = draft_manager(host)
+    assert not library._is_supported(q, None, None, draft_meta, forward_args)
+
+
+@needs_kernel
 def test_planner_reads_kv_manager_v2_block_table():
     """V2 keeps base page indices by request slot; the planner rescales them to the pages of the
     layer's ``get_buffers`` view and uploads the grouping to the step buffers."""
@@ -547,7 +733,7 @@ def test_planner_reads_kv_manager_v2_block_table():
     assert buffers.empty.tolist() == [False, False, True]
 
 
-@needs_fa4
+@needs_kernel
 @pytest.mark.parametrize("new_request_ids", [True, False], ids=["new_requests", "same_requests"])
 def test_planner_follows_new_pages_in_recycled_slots(new_request_ids):
     """Rows whose slots, first pages and lengths stay the same but whose shared pages change get a new
@@ -597,7 +783,7 @@ def test_planner_follows_new_pages_in_recycled_slots(new_request_ids):
     assert state.plan.grouping.prefix_indices.tolist() == fresh.prefix_indices.tolist()
 
 
-@needs_fa4
+@needs_kernel
 def test_planner_declines_short_drafts_and_eager_batches_without_sharing(monkeypatch):
     tpb = 4
     host = torch.zeros(1, 3, 2, 4, dtype=torch.int32)
@@ -647,7 +833,7 @@ class _Attn(SimpleNamespace):  # weak-referenceable, like the real attention lay
         return self.head_dim
 
 
-@needs_fa4
+@needs_kernel
 def test_library_cuda_graph_replay_matches_eager_across_steps(monkeypatch):
     """Capture one CUDA graph around the library's generation call of a layer (``run_generation``:
     per-step tail tables, K/V write, FA4 prefix, tail and merge) and replay it over steps whose
@@ -807,10 +993,10 @@ def test_library_cuda_graph_replay_matches_eager_across_steps(monkeypatch):
 
 
 # --------------------------------------------------------------------------- #
-# FlashAttention-4 kernels (SM90, SM100)
+# Shared-prefix kernels: FlashAttention-4 (SM90, SM100) and Triton (any bf16 tensor-core GPU)
 # --------------------------------------------------------------------------- #
 def _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, seed,
-               overshoot, massive=False):  # fmt: skip
+               overshoot, massive=False, prefix_pages=4, max_cached=90):  # fmt: skip
     """Tables, tensors and float64 reference of one speculative step: 3 groups of 5 rows sharing 4
     pages each, plus ``placeholder_rows`` rows without a shared prefix.
 
@@ -820,13 +1006,15 @@ def _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_r
     """
     device = torch.device("cuda")
     gen = torch.Generator().manual_seed(seed)
-    tpb, groups, per_group, prefix_pages = 32, 3, 5, 4
+    tpb, groups, per_group = 32, 3, 5
     sharing_rows = groups * per_group
     rows = sharing_rows + placeholder_rows
     # Tail lengths hitting page boundaries (-q_len, -1, 0, +1 around multiples of tpb) and random ones.
     special = [tpb - q_len, tpb - 1, tpb, tpb + 1, 2 * tpb - q_len, 0, 1]
     cached = [
-        special[r % len(special)] if r % 2 == 0 else int(torch.randint(0, 90, (1,), generator=gen))
+        special[r % len(special)]
+        if r % 2 == 0
+        else int(torch.randint(0, max_cached, (1,), generator=gen))
         for r in range(rows)
     ]
     cached = [max(c, 0) if r < sharing_rows else max(c, 0) + 70 for r, c in enumerate(cached)]
@@ -904,15 +1092,13 @@ def _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_r
     )  # fmt: skip
 
 
-def _make_prefix(case, num_heads, head_dim, q_len, splits=1):
-    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import (
-        Fa4Prefix,
-        prefix_request_tables,
-    )
+def _make_prefix(case, num_heads, head_dim, q_len, splits=1, backend="fa4"):
+    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import prefix_request_tables
 
+    Fa4Prefix, _ = _backend_classes(backend)
     groups = case["grouping"].num_groups
     requests = Fa4Prefix.num_requests_for(groups + 1, case["ntok"], q_len) * splits
-    max_pages = 8
+    max_pages = max(8, case["prefix_pages"])
     prefix = Fa4Prefix(case["ntok"], num_heads, head_dim, q_len, requests, max_pages,
                        torch.bfloat16, torch.device("cuda"), case["tpb"], splits=splits)  # fmt: skip
     tables = prefix_request_tables(
@@ -923,15 +1109,15 @@ def _make_prefix(case, num_heads, head_dim, q_len, splits=1):
     return prefix
 
 
-def _make_tail(case, num_heads, head_dim, q_len, kv_factor=2, splits=1):
-    """``Fa4Tail`` of a case with its step tables built from a device block-offset table (batch
-    order, ``kv_factor`` entries per pool-view page, a row's shared pages first)."""
-    from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import Fa4Tail
-
+def _make_tail(case, num_heads, head_dim, q_len, kv_factor=2, splits=1, backend="fa4"):
+    """The tail of a case (``Fa4Tail`` or ``TritonTail``) with its step tables built from a device
+    block-offset table (batch order, ``kv_factor`` entries per pool-view page, a row's shared pages
+    first)."""
+    _, Fa4Tail = _backend_classes(backend)
     device = torch.device("cuda")
     rows, tpb, prefix_pages = case["rows"], case["tpb"], case["prefix_pages"]
     perm = case["perm"].tolist()
-    max_blocks = 64
+    max_blocks = max(64, prefix_pages + max(len(own) for own in case["own"]) + 2)
     offsets = torch.full((rows, max_blocks), -7, dtype=torch.int32)
     shared, kv_lens = [], [0] * rows
     for i in range(rows):
@@ -973,7 +1159,21 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
                            prefix=prefix, tail=tail, sm_scale=1.0 / math.sqrt(head_dim))  # fmt: skip
 
 
-@needs_fa4
+# (backend, prefix runs, tail runs, minimum split tokens). The Triton tail has no split-KV.
+_SPLIT_CASES = [
+    (backend, prefix_splits, tail_splits, min_split_tokens)
+    for backend in BACKENDS
+    for prefix_splits, tail_splits, min_split_tokens in [
+        (1, 1, 512),
+        (3, 1, 32),
+        (1, 4, 32),
+        (8, 16, 32),
+    ]
+    if backend != "triton" or tail_splits == 1
+]
+
+
+@needs_kernel
 @pytest.mark.parametrize(
     "num_heads,num_kv_heads,head_dim,q_len,shuffled,placeholder_rows,overshoot,massive",
     [
@@ -981,28 +1181,30 @@ def _run(case, pool, q, k, v, out, prefix, tail, head_dim):
         (28, 4, 128, 9, True, 2, True, True),
         (20, 20, 128, 4, False, 0, False, False),
         (20, 20, 128, 9, True, 2, False, False),
+        (20, 20, 64, 9, True, 2, False, False),
     ],
 )
-@pytest.mark.parametrize(
-    "prefix_splits,tail_splits,min_split_tokens",
-    [(1, 1, 512), (3, 1, 32), (1, 4, 32), (8, 16, 32)],
-)
-def test_fa4_shared_prefix_attention_matches_dense_and_writes_kv(
-    num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, overshoot, massive,
-    prefix_splits, tail_splits, min_split_tokens, monkeypatch,
+@pytest.mark.parametrize("backend,prefix_splits,tail_splits,min_split_tokens", _SPLIT_CASES)
+def test_shared_prefix_attention_matches_dense_and_writes_kv(
+    backend, num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows, overshoot,
+    massive, prefix_splits, tail_splits, min_split_tokens, monkeypatch,
 ):  # fmt: skip
-    """FlashAttention-4 for the shared pages (whole, or split into runs, some empty: 4 shared pages
-    split 8 ways) and the private pages + their merge against the float64 reference (also with
-    massive activations), and the step's K/V written at cached + j."""
+    """The kernels (FlashAttention-4, or Triton, whose tail has no split-KV) for the shared pages
+    (whole, or split into runs, some empty: 4 shared pages split 8 ways) and the private pages + their
+    merge against the float64 reference (also with massive activations), and the step's K/V written at
+    cached + j."""
     from tensorrt_llm._torch.attention.backends.fmha import flash_attn4_kernels as fa4_kernels
 
+    _require_backend(backend)
     # One page (32 tokens) per run/chunk at least: the 4 shared pages really split.
     monkeypatch.setattr(fa4_kernels, "MIN_SPLIT_TOKENS", min_split_tokens)
     for seed in range(2):
         case = _spec_case(num_heads, num_kv_heads, head_dim, q_len, shuffled, placeholder_rows,
                           seed, overshoot, massive=massive)  # fmt: skip
-        prefix = _make_prefix(case, num_heads, head_dim, q_len, splits=prefix_splits)
-        tail = _make_tail(case, num_heads, head_dim, q_len, splits=tail_splits)
+        prefix = _make_prefix(
+            case, num_heads, head_dim, q_len, splits=prefix_splits, backend=backend
+        )
+        tail = _make_tail(case, num_heads, head_dim, q_len, splits=tail_splits, backend=backend)
         pool = case["pool"]
         before = pool.clone()
         out = torch.empty_like(case["q"])
@@ -1028,16 +1230,38 @@ def test_fa4_shared_prefix_attention_matches_dense_and_writes_kv(
         assert torch.equal(pool, expect)
 
 
-@needs_fa4
+@needs_kernel
+@pytest.mark.parametrize("backend", BACKENDS)
+@pytest.mark.parametrize("prefix_splits", [1, 4])
+def test_shared_prefix_attention_matches_dense_at_long_context(backend, prefix_splits):
+    """Epic-sized shapes (20 MHA heads of size 128, 9 query tokens): 4,096 shared tokens per group
+    and private tails up to 2,000 tokens, whole or with the prefix cut into 4 runs, against the
+    float64 reference."""
+    _require_backend(backend)
+    num_heads, head_dim, q_len = 20, 128, 9
+    case = _spec_case(num_heads, num_heads, head_dim, q_len, True, 2, 3, False,
+                      prefix_pages=128, max_cached=2000)  # fmt: skip
+    prefix = _make_prefix(case, num_heads, head_dim, q_len, splits=prefix_splits, backend=backend)
+    tail = _make_tail(case, num_heads, head_dim, q_len, backend=backend)
+    out = torch.empty_like(case["q"])
+    _run(case, case["pool"], case["q"], case["k"], case["v"], out, prefix, tail, head_dim)
+    torch.cuda.synchronize()
+    err = (out.double() - case["ref"]).abs().amax() / case["ref"].abs().amax()
+    assert float(err) < 2e-2, f"rel err {float(err)}"
+
+
+@needs_kernel
+@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("q_len", [9])
-def test_fa4_shared_prefix_attention_graph_replay_is_bit_exact(q_len):
+def test_shared_prefix_attention_graph_replay_is_bit_exact(backend, q_len):
     """One CUDA graph of a layer, replayed on new inputs, equals eager calls on the same buffers bit
     for bit."""
+    _require_backend(backend)
     device = torch.device("cuda")
     num_heads, num_kv_heads, head_dim = 20, 20, 128
     case = _spec_case(num_heads, num_kv_heads, head_dim, q_len, True, 2, 7, True)
-    prefix = _make_prefix(case, num_heads, head_dim, q_len)
-    tail = _make_tail(case, num_heads, head_dim, q_len)
+    prefix = _make_prefix(case, num_heads, head_dim, q_len, backend=backend)
+    tail = _make_tail(case, num_heads, head_dim, q_len, backend=backend)
     q, k, v = case["q"].clone(), case["k"].clone(), case["v"].clone()
     pool = case["pool"].clone()
     out_graph = torch.zeros_like(q)
@@ -1059,6 +1283,251 @@ def test_fa4_shared_prefix_attention_graph_replay_is_bit_exact(q_len):
         assert torch.equal(pool, eager_pool)
 
 
+needs_triton_only = pytest.mark.skipif(
+    not (_triton_available() and not _fa4_available()),
+    reason="the draft layer shares the prompt on the Triton kernels, which this GPU does not select",
+)
+
+
+@needs_triton_only
+def test_draft_layer_shared_prefix_matches_dense_with_a_separate_draft_manager():
+    """A chained draft step (one query token per row) on a separate draft KV manager, whose page
+    ids differ from the target's, matches a dense float32 reference: eager, in CUDA graph replay
+    with growing KV lengths, and after the sharing groups change."""
+    from tensorrt_llm.functional import PositionEmbeddingType
+
+    dev = torch.device("cuda")
+    heads = kv_heads = 20
+    head_dim, tpb, target_q_len = 128, 32, 9
+    groups, per_group = 2, 64
+    rows = groups * per_group
+    prefix, generated, private, max_blocks = 5312, 1000, 40, 220
+    sm_scale = 1.0 / math.sqrt(head_dim)
+    gen = torch.Generator(device=dev).manual_seed(5)
+
+    prefix_pages = prefix // tpb
+    total_pages = groups * prefix_pages + rows * private + 16
+    pool = torch.randn(
+        total_pages, 2, kv_heads, tpb, head_dim, generator=gen, device=dev
+    ).bfloat16()
+    tables, kv_target = [], []
+    next_page = groups * prefix_pages
+    for g in range(groups):
+        for c in range(per_group):
+            kv = prefix + generated + c % 3  # the target step's KV length, with its 9 tokens
+            blocks = (kv + tpb - 1) // tpb
+            shared = list(range(g * prefix_pages, (g + 1) * prefix_pages))
+            tables.append(shared + list(range(next_page, next_page + blocks - prefix_pages)))
+            next_page += private
+            kv_target.append(kv)
+
+    draft_shift = 7  # the draft manager keeps request r in slot (r + 7) % rows, not in slot r
+
+    def block_offsets(page_tables, shift=0):
+        host = torch.zeros(1, rows, 2, max_blocks, dtype=torch.int32)
+        for r, t in enumerate(page_tables):
+            host[0, (r + shift) % rows, 0, : len(t)] = torch.tensor(t)
+        return host
+
+    host = block_offsets(tables)
+    offsets = (host * 2).to(dev)
+    kv_dev = torch.tensor(kv_target, dtype=torch.int32, device=dev)
+    # The draft manager has its own pool and its own page ids (a fixed shuffle of the target's).
+    draft_pool = torch.randn(
+        total_pages, 2, kv_heads, tpb, head_dim, generator=gen, device=dev
+    ).bfloat16()
+    shuffle = torch.randperm(total_pages, generator=torch.Generator().manual_seed(3))
+    draft_tables = [[int(shuffle[x]) for x in t] for t in tables]
+    draft_host = block_offsets(draft_tables, draft_shift)
+    # The device table is in batch order (slot order only in the host table).
+    draft_offsets = (block_offsets(draft_tables) * 2).to(dev)
+
+    class Manager(SimpleNamespace):  # a subclass takes the weak reference the library keeps
+        pass
+
+    def make_manager(layer, buffers, host_offsets=None, shift=0):
+        fields = dict(
+            layer_offsets={layer: 0},
+            kv_factor=2,
+            max_beam_width=1,
+            index_mapper=SimpleNamespace(get_index=lambda rid: (rid - 1 + shift) % rows),
+            layer_to_pool_mapping_dict={0: 0},
+            get_layer_page_index_scale=lambda li: 2,
+            get_buffers=lambda layer_idx, kv_layout: buffers,
+        )
+        if host_offsets is not None:
+            fields.update(tokens_per_block=tpb, host_kv_cache_block_offsets=host_offsets)
+        return Manager(**fields)
+
+    manager = make_manager(0, pool)
+    draft_manager = make_manager(40, draft_pool, draft_host, draft_shift)
+    caches = {}
+
+    class Attn(SimpleNamespace):  # weak-referenced by the library, like the managers
+        def out_head_size(self, is_gen_only):
+            return self.head_dim
+
+    attn = Attn(
+        num_heads=heads,
+        num_kv_heads=kv_heads,
+        head_dim=head_dim,
+        layer_idx=40,
+        q_scaling=1.0,
+        is_mla_enable=False,
+        position_embedding_type=int(PositionEmbeddingType.learned_absolute),
+        rotary_cos_sin=None,
+    )
+    meta = SimpleNamespace(
+        draft_kv_cache_manager=draft_manager,
+        fmha_plan_caches=caches,
+        kv_cache_manager=manager,
+        request_ids=list(range(1, rows + 1)),
+        host_kv_cache_block_offsets=host,
+        kv_cache_block_offsets=offsets,
+        kv_lens_runtime=torch.tensor(kv_target),
+        kv_lens_cuda_runtime=kv_dev,
+        tokens_per_block=tpb,
+        num_generations=rows,
+        num_contexts=0,
+        num_tokens=rows * target_q_len,
+        seq_lens=torch.full((rows,), target_q_len, dtype=torch.int32),
+        is_cuda_graph=True,
+        max_num_heads_per_kv=1,
+    )
+    lib._plan_sampling_step(meta)
+    state = caches[lib.SAMPLING_KEY]
+    assert state.plan is not None
+    assert state.draft_buffers is not None and state.draft_manager_ref is not None
+    assert state.draft_grouping.num_sharing == groups
+
+    def assert_uploaded():
+        """The device tables hold the draft grouping, so a stale grouping cannot pass unseen."""
+        torch.cuda.synchronize()
+        uploaded, grouping = state.draft_buffers, state.draft_grouping
+        assert uploaded.perm.cpu().tolist() == grouping.perm.tolist()
+        assert uploaded.shared.cpu().tolist() == grouping.shared_g.tolist()
+        assert uploaded.empty.cpu().tolist() == grouping.prefix_empty.tolist()
+
+    assert_uploaded()
+    library = lib.SamplingSharedPrefixFmha(attn)
+    draft_meta = SimpleNamespace(**vars(meta))
+    draft_meta.kv_cache_manager = draft_manager
+    draft_meta.kv_cache_block_offsets = draft_offsets
+    draft_meta.host_kv_cache_block_offsets = draft_host
+    width = (heads + 2 * kv_heads) * head_dim
+    qkv = torch.zeros(rows, width, dtype=torch.bfloat16, device=dev)
+    out = torch.zeros(rows, heads * head_dim, dtype=torch.bfloat16, device=dev)
+
+    def params():
+        return SimpleNamespace(
+            qkv_input=qkv, attn=attn, meta=draft_meta, num_tokens=rows, output=out
+        )
+
+    def fresh_inputs():
+        qkv.copy_(torch.randn(rows, width, generator=gen, device=dev).bfloat16())
+
+    def max_error(kv_lens, page_tables):
+        q = qkv[:, : heads * head_dim].view(rows, heads, head_dim)
+        result = out.view(rows, heads, head_dim)
+        worst = 0.0
+        for r in sorted({*range(0, rows, 7), 1}):  # a spread of rows from both groups, and row 1
+            pages = torch.tensor(page_tables[r], device=dev)
+            # The step writes the new token's K and V (no RoPE here) into the last slot.
+            slot_page, slot = page_tables[r][(kv_lens[r] - 1) // tpb], (kv_lens[r] - 1) % tpb
+            k_cols = qkv[r, heads * head_dim : (heads + kv_heads) * head_dim]
+            v_cols = qkv[r, (heads + kv_heads) * head_dim :]
+            assert torch.equal(
+                draft_pool[slot_page, 0, :, slot], k_cols.view(kv_heads, head_dim)
+            ), f"row {r}: the new token's K was not written"
+            assert torch.equal(
+                draft_pool[slot_page, 1, :, slot], v_cols.view(kv_heads, head_dim)
+            ), f"row {r}: the new token's V was not written"
+            kv = draft_pool[pages].permute(0, 3, 1, 2, 4).reshape(-1, 2, kv_heads, head_dim)
+            kv = kv[: kv_lens[r]].float()
+            qr = q[r].float().view(kv_heads, -1, head_dim)
+            scores = torch.einsum("kgd,tkd->kgt", qr, kv[:, 0]) * sm_scale
+            expected = torch.einsum("kgt,tkd->kgd", torch.softmax(scores, -1), kv[:, 1])
+            row_error = (result[r].float() - expected.reshape(heads, head_dim)).abs().max().item()
+            assert math.isfinite(row_error), f"row {r} is not finite"
+            worst = max(worst, row_error)
+        return worst
+
+    tolerance = 2e-2
+    kv_draft = [k - 3 for k in kv_target]  # a chained draft step attends below the target step
+    kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+    fresh_inputs()
+    library.run_generation(params())
+    torch.cuda.synchronize()
+    assert max_error(kv_draft, draft_tables) < tolerance, "eager draft step"
+
+    graph = torch.cuda.CUDAGraph()
+    fresh_inputs()
+    with torch.cuda.graph(graph):
+        library.run_generation(params())
+    for step in range(1, 4):  # replay with growing KV lengths and fresh inputs
+        kv_draft = [k - 3 + step for k in kv_target]
+        kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+        fresh_inputs()
+        graph.replay()
+        torch.cuda.synchronize()
+        assert max_error(kv_draft, draft_tables) < tolerance, f"graph replay {step}"
+
+    # The groups change: only the first group keeps a shared prompt; the other rows get unrelated
+    # page orders, so they share nothing.
+    rnd = np.random.default_rng(9)
+    tables2 = [list(t) for t in tables]
+    for r in range(per_group, rows):
+        head = tables2[r][:prefix_pages]
+        rnd.shuffle(head)
+        tables2[r][:prefix_pages] = head
+    draft_tables2 = [[int(shuffle[x]) for x in t] for t in tables2]
+    host.copy_(block_offsets(tables2))
+    draft_host.copy_(block_offsets(draft_tables2, draft_shift))
+    offsets.copy_(host * 2)
+    draft_offsets.copy_(block_offsets(draft_tables2) * 2)
+    version = state.draft_grouping.version
+    lib._plan_sampling_step(meta)
+    assert state.draft_grouping.version != version  # the draft pages changed: regrouped
+    assert state.draft_grouping.num_sharing >= 1
+    assert_uploaded()
+    kv_draft = [k - 3 + 5 for k in kv_target]
+    kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+    fresh_inputs()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert max_error(kv_draft, draft_tables2) < tolerance, "replay after the groups changed"
+
+    # One row of the sharing group gets another leading draft page (distinct KV values; the target
+    # tables are unchanged), so the draft step must read that row's own page and not the group's.
+    spare = int(shuffle[total_pages - 1])
+    draft_tables3 = [list(t) for t in draft_tables2]
+    draft_tables3[1][0] = spare
+    draft_host.copy_(block_offsets(draft_tables3, draft_shift))
+    draft_offsets.copy_(block_offsets(draft_tables3) * 2)
+    version = state.draft_grouping.version
+    lib._plan_sampling_step(meta)
+    assert state.draft_grouping.version != version  # a page before the step changed: regrouped
+    assert state.draft_grouping.num_sharing >= 1
+    assert not state.draft_grouping.shareable_rows[1]  # row 1 left the group
+    assert_uploaded()
+    kv_draft = [k - 3 + 6 for k in kv_target]
+    kv_dev.copy_(torch.tensor(kv_draft, dtype=torch.int32))
+    fresh_inputs()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert max_error(kv_draft, draft_tables3) < tolerance, "replay after a draft page changed"
+
+    # Every row crossing a page boundary moves the grouping on without rebuilding it (the pages it
+    # read are unchanged), and the uploaded tables stay those of the grouping.
+    version = state.draft_grouping.version
+    meta.kv_lens_runtime = torch.tensor([k + tpb for k in kv_target])
+    lib._plan_sampling_step(meta)
+    assert state.draft_grouping.version == version
+    expected_private = [(k + tpb - target_q_len) // tpb for k in kv_target]
+    assert state.draft_grouping.private_from.tolist() == expected_private
+    assert_uploaded()
+
+
 def test_fa4_prefix_splits_follow_the_grid():
     from tensorrt_llm._torch.attention.backends.fmha.shared_prefix_fa4 import fa4_prefix_splits
 
@@ -1066,6 +1535,14 @@ def test_fa4_prefix_splits_follow_the_grid():
     assert fa4_prefix_splits(60, 4, 28, 4, 132) == 3  # 14 tiles x 4 KV heads
     assert fa4_prefix_splits(4, 9, 28, 4, 132) == 8  # 2 tiles x 4 KV heads, capped
     assert fa4_prefix_splits(4, 9, 20, 20, 132) == 7  # MHA: 1 tile x 20 heads
+
+
+def test_triton_prefix_splits_follow_the_grid():
+    from tensorrt_llm._torch.attention.backends.fmha import shared_prefix_triton as triton_lib
+
+    assert triton_lib.triton_prefix_splits(4, 28, 132) == triton_lib.MAX_PREFIX_SPLITS  # idle SMs
+    assert triton_lib.triton_prefix_splits(120, 28, 132) == 1  # enough programs already
+    assert triton_lib.triton_prefix_splits(30, 28, 132) == 2
 
 
 # --------------------------------------------------------------------------- #
@@ -1182,42 +1659,66 @@ def _eagle3_llm(model, prompts, n, max_tokens, draft_len, block_reuse=True):
     )
 
 
-@pytest.mark.skipif(not _fa4_available(), reason="needs SM90 or SM100 and FlashAttention-4")
+@needs_e2e_gpu
+@pytest.mark.no_xdist
 @_eagle3_models("qwen2.5_7b")
 @pytest.mark.threadleak(enabled=False)
 def test_eagle3_n_sampling_with_library_keeps_acceptance_e2e(model):
     """EAGLE-3 (3 draft tokens) with n-sample requests, CUDA graphs on: with the library forced open
-    every child produces its tokens and the mean accepted length stays within 5% of the run without
-    the library."""
+    every child produces its tokens and the mean accepted length matches the run without the library.
+
+    At temperature 1 the two kernels round differently in bf16, so the sampled streams diverge and
+    the accepted length of one run is dominated by how many of its few sequences fall into
+    repetitive text. It varies by about 9% between seeds, so a single run cannot be held to 5%. The
+    comparison pools the seeds of one engine and allows the larger of 5% and three standard errors
+    of the difference of the two means.
+    """
     from tensorrt_llm import SamplingParams
 
     prompts = [[1024 + ((29 * i + 7 * p) % 50000) for p in range(900 - 100 * i)] for i in range(2)]
-    n, max_tokens = 8, 96
+    n, max_tokens, seeds = 8, 96, range(1, 9)
 
     def run(env):
+        """The accepted length (accepted drafts + 1 per request) of each seed on one engine."""
+        per_seed = []
         with _env(env):
             llm = _eagle3_llm(model, prompts, n, max_tokens, 3, block_reuse=False)
             with _accepted_drafts() as counts, llm:
-                sampling = SamplingParams(
-                    n=n, temperature=1.0, max_tokens=max_tokens, ignore_eos=True, end_id=-1
-                )
-                outputs = llm.generate(prompts, sampling_params=sampling)
-        assert all(len(c.token_ids) == max_tokens for o in outputs for c in o.outputs)
-        accepted, requests = counts["accepted"], counts["requests"]
-        return (accepted + requests) / requests if requests else None
+                for seed in seeds:
+                    before = dict(counts)
+                    sampling = SamplingParams(
+                        n=n, temperature=1.0, max_tokens=max_tokens, ignore_eos=True, end_id=-1,
+                        seed=seed,
+                    )  # fmt: skip
+                    outputs = llm.generate(prompts, sampling_params=sampling)
+                    assert all(len(c.token_ids) == max_tokens for o in outputs for c in o.outputs)
+                    accepted = counts["accepted"] - before["accepted"]
+                    requests = counts["requests"] - before["requests"]
+                    assert requests > 0, "no speculative-decoding stats reported"
+                    per_seed.append((accepted + requests) / requests)
+        return per_seed
 
-    off = run({})
+    off = run({"TLLM_FMHA_LIBS": f"-{lib.LIB_NAME}"})  # not the opt-in of the calling process
     on = run(_LIBRARY_ENV)
-    assert off is not None and on is not None, "no speculative-decoding stats reported"
-    assert abs(on - off) <= 0.05 * off, (on, off)
+    mean_off, mean_on = float(np.mean(off)), float(np.mean(on))
+    std_error = math.sqrt(np.var(off, ddof=1) / len(off) + np.var(on, ddof=1) / len(on))
+    allowed = max(0.05 * mean_off, 3.0 * std_error)
+    print(f"accepted length without {mean_off:.4f} {np.round(off, 3).tolist()}")
+    print(f"accepted length with    {mean_on:.4f} {np.round(on, 3).tolist()}")
+    print(
+        f"difference {mean_on - mean_off:+.4f}, allowed {allowed:.4f} (std error {std_error:.4f})"
+    )
+    assert abs(mean_on - mean_off) <= allowed, (mean_on, mean_off, allowed)
 
 
-@pytest.mark.skipif(not _fa4_available(), reason="needs SM90 or SM100 and FlashAttention-4")
+@needs_e2e_gpu
+@pytest.mark.no_xdist
 @_eagle3_models("qwen3_8b", "qwen2.5_7b")
 @pytest.mark.threadleak(enabled=False)
-def test_eagle3_greedy_n_sampling_matches_fa4_e2e(model):
-    """Greedy EAGLE-3 (8 draft tokens) n-sample children with the library and with FlashAttention-4
-    alone (the kernel the library takes the rows from) give the same first 16 tokens. The prompts
+def test_eagle3_greedy_n_sampling_matches_regular_attention_e2e(model):
+    """Greedy EAGLE-3 (8 draft tokens) n-sample children with the library and without it (the
+    regular kernels, with FlashAttention-4 decode attention where the GPU runs it) give the same
+    first 16 tokens. The prompts
     repeat a 64-token pattern, which the model continues with a clear margin: on the regular kernel
     without speculation the top-2 logprob gap of every one of the first 16 greedy tokens is at least
     0.5 nats (output logprobs are not available with speculative decoding), so a bf16 rounding
@@ -1234,18 +1735,26 @@ def test_eagle3_greedy_n_sampling_matches_fa4_e2e(model):
     n, max_tokens = 6, 16
 
     def run(env):
+        # ``_env`` keeps the worker in this process, so the step counters are readable here.
         with _env({"TLLM_ALLOW_N_GREEDY_DECODING": "1", **env}):
             with _eagle3_llm(model, prompts, n, max_tokens, 8) as llm:
                 sampling = SamplingParams(
                     n=n, top_k=1, max_tokens=max_tokens, ignore_eos=True, end_id=-1
                 )
                 outputs = llm.generate(prompts, sampling_params=sampling)
-        return [[tuple(c.token_ids) for c in out.outputs] for out in outputs]
+                shared_steps = lib.step_stats().shared_request_steps
+        return [[tuple(c.token_ids) for c in out.outputs] for out in outputs], shared_steps
 
-    reference = run({"TLLM_FMHA_LIBS": "+flash_attn4_generation"})
-    candidate = run({**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME},+flash_attn4_generation"})
+    fa4_decode = ",+flash_attn4_generation" if _fa4_available() else ""
+    # The reference opts the library out, whatever the calling process has set.
+    reference, _ = run({"TLLM_FMHA_LIBS": f"-{lib.LIB_NAME}{fa4_decode}"})
+    candidate, shared_steps = run(
+        {**_LIBRARY_ENV, "TLLM_FMHA_LIBS": f"+{lib.LIB_NAME}{fa4_decode}"}
+    )
+    assert shared_steps > 0, "the library served no step, so the comparison proves nothing"
+    assert len(reference) == len(candidate) == len(prompts)
     for ref_samples, cand_samples in zip(reference, candidate):
-        assert len(cand_samples) == n
+        assert len(ref_samples) == len(cand_samples) == n
         for ref_tokens, cand_tokens in zip(ref_samples, cand_samples):
             assert len(cand_tokens) == len(ref_tokens) == max_tokens
             assert cand_tokens == ref_tokens

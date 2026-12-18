@@ -20,6 +20,7 @@ from tensorrt_llm.llmapi.llm_args import (BaseSparseAttentionConfig,
 from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
+from ..attention.backends.fmha.phased import bound_capture_by_max_seq_len
 from ..attention.backends.interface import GraphVariant
 from ..attention.backends.trtllm import TrtllmAttentionMetadata
 from ..distributed import Distributed
@@ -280,24 +281,46 @@ def _decoder_replay_workflow_metadata(
                                             "replay")
 
 
+def _draft_loop_advances_host_lens(
+        spec_config: Optional[DecodingBaseConfig]) -> bool:
+    """Whether the drafter of `spec_config` advances the host KV lengths in its draft loop."""
+    mode = getattr(spec_config, "spec_dec_mode", None)
+    return mode is not None and (mode.is_eagle3_one_model()
+                                 or mode.is_draft_target_one_model())
+
+
 def _save_spec_decode_capture_state(
-        attn_metadata: Any, enable_spec_decode: bool) -> Optional[torch.Tensor]:
+    attn_metadata: Any,
+    enable_spec_decode: bool,
+    save_host_lens: bool = False,
+) -> Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]:
+    """The device KV lengths, and the host ones if `save_host_lens`, that a capture restores."""
     if not enable_spec_decode or not hasattr(attn_metadata, 'kv_lens_cuda'):
         return None
-    return attn_metadata.kv_lens_cuda[:attn_metadata.num_seqs].clone()
+    runtime = getattr(attn_metadata, 'kv_lens_runtime', None)
+    if not save_host_lens or not isinstance(runtime, torch.Tensor):
+        runtime = None
+    return (attn_metadata.kv_lens_cuda[:attn_metadata.num_seqs].clone(),
+            runtime.clone() if runtime is not None else None)
 
 
 def _restore_spec_decode_capture_state(
-        attn_metadata: Any, saved_kv_lens_cuda: Optional[torch.Tensor]) -> None:
-    if saved_kv_lens_cuda is None:
+        attn_metadata: Any,
+        saved: Optional[tuple[torch.Tensor, Optional[torch.Tensor]]]) -> None:
+    if saved is None:
         return
+    saved_kv_lens_cuda, saved_kv_lens_runtime = saved
     # Speculative decoding updates kv_lens_cuda in-place during every forward.
     # CUDA graph warmup reuses one dummy request for multiple eager forwards, so
     # letting those updates accumulate would make later warmups/capture advertise
     # more KV tokens than the dummy request actually allocated. Restore the
     # single-step input state outside the graph after each forward instead.
+    # The draft loop also advances the host lengths (kv_lens_runtime), which
+    # bound the device lengths, so they are restored with them.
     batch_size = saved_kv_lens_cuda.shape[0]
     attn_metadata.kv_lens_cuda[:batch_size].copy_(saved_kv_lens_cuda)
+    if saved_kv_lens_runtime is not None:
+        attn_metadata.kv_lens_runtime.copy_(saved_kv_lens_runtime)
     attn_metadata.on_update_kv_lens()
 
 
@@ -1437,8 +1460,10 @@ class CUDAGraphRunner:
             capture_inputs[
                 "encoder_hidden_states"] = static_encoder_hidden_states
         attn_metadata = capture_inputs["attn_metadata"]
-        saved_kv_lens_cuda = _save_spec_decode_capture_state(
-            attn_metadata, enable_spec_decode)
+        draft_loop = (enable_spec_decode
+                      and _draft_loop_advances_host_lens(self.spec_config))
+        saved_kv_lens = _save_spec_decode_capture_state(
+            attn_metadata, enable_spec_decode, save_host_lens=draft_loop)
 
         self.graph_metadata[key] = {
             "attn_metadata": attn_metadata,
@@ -1446,7 +1471,9 @@ class CUDAGraphRunner:
         }
 
         output = None
-        with with_multi_stream(True), piecewise_cuda_graph(False):
+        with with_multi_stream(True), piecewise_cuda_graph(False), (
+                bound_capture_by_max_seq_len()
+                if draft_loop else contextlib.nullcontext()):
             # We have to do a warmup run to initialize PyTorch's internal
             # states according to the docs:
             # https://pytorch.org/docs/stable/notes/cuda.html#cuda-graph-semantics
@@ -1459,8 +1486,7 @@ class CUDAGraphRunner:
                 result = forward_fn(capture_inputs)
                 if postprocess_fn is not None:
                     postprocess_fn(capture_inputs)
-                _restore_spec_decode_capture_state(attn_metadata,
-                                                   saved_kv_lens_cuda)
+                _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
                 return result
 
             caller_stream = torch.cuda.current_stream()
@@ -1523,8 +1549,7 @@ class CUDAGraphRunner:
                 self._hostfunc_graph_keys.add(key)
             if record_tensor_ptrs or _STRICT_BUFFER_CHECK:
                 self._record_graph_tensor_ptrs(key)
-            _restore_spec_decode_capture_state(attn_metadata,
-                                               saved_kv_lens_cuda)
+            _restore_spec_decode_capture_state(attn_metadata, saved_kv_lens)
 
         self.graphs[key] = graph
         if qsa_resources:

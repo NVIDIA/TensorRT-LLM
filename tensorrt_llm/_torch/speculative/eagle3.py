@@ -29,6 +29,7 @@ from ..pyexecutor.scheduler import ScheduledRequests
 from .fused_accept import step0_epilogue
 from .interface import (INVALID_PROMPT_LOOKAHEAD_TOKEN, DraftRowPick,
                         SpecMetadata, SpecWorkerBase,
+                        advance_draft_runtime_kv_lens,
                         supports_sharded_target_sampling)
 from .kept_rows import (DraftKeptRows, generation_only_on_every_rank,
                         kept_row_ids)
@@ -1304,11 +1305,9 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                                                          num_contexts].fill_(1)
                     if has_kv_cache:
                         attn_metadata.num_contexts = 0
-                    if hasattr(attn_metadata, 'kv_lens_cuda') and step0 is None:
-                        attn_metadata.kv_lens_cuda[num_contexts:batch_size] -= (
-                            runtime_draft_len -
-                            num_accepted_tokens[num_contexts:])
-                        attn_metadata.kv_lens_cuda[:num_contexts] += 1
+                    self._update_kv_lens_after_first_draft_step(
+                        attn_metadata, num_accepted_tokens, num_contexts,
+                        batch_size, runtime_draft_len, step0 is not None)
 
                     if has_kv_cache:
                         self._prepare_flash_mla_generation_layout(
@@ -1324,13 +1323,15 @@ class Eagle3OneModelWorker(SpecWorkerBase):
                     attn_metadata.use_spec_decoding = False
                 else:
                     if hasattr(attn_metadata, 'kv_lens_cuda'):
-                        if (step0 is not None and i + 1 < runtime_draft_len
-                                and self._draft_folds_kv_lens_increment):
+                        defer_increment = (step0 is not None
+                                           and i + 1 < runtime_draft_len and
+                                           self._draft_folds_kv_lens_increment)
+                        if defer_increment:
                             # The next MTP pass applies it (in its fused
                             # input launch when it takes one).
                             inputs["kv_lens_increment"] = batch_size
-                        else:
-                            attn_metadata.kv_lens_cuda[:batch_size] += 1
+                        self._update_kv_lens_for_chained_draft_step(
+                            attn_metadata, batch_size, defer_increment)
                         attn_metadata.update_for_spec_dec()
         next_new_tokens = None
         if token_buffer is not None:
@@ -1348,6 +1349,35 @@ class Eagle3OneModelWorker(SpecWorkerBase):
             next_draft_tokens[num_contexts:] = gen_draft_tokens
 
         return next_draft_tokens, next_new_tokens
+
+    @staticmethod
+    def _update_kv_lens_after_first_draft_step(
+            attn_metadata, num_accepted_tokens: torch.Tensor, num_contexts: int,
+            batch_size: int, runtime_draft_len: int,
+            epilogue_updated_device: bool) -> None:
+        """Move the KV lengths from the verification step to the first draft step.
+
+        The step-0 epilogue applies the device update itself. Either way, every
+        row's host length advances by one: a context row grows by one token, and
+        a generation row whose draft tokens were all accepted grows by one as
+        well, so the host length stays an upper bound for the device length.
+        """
+        if not hasattr(attn_metadata, 'kv_lens_cuda'):
+            return
+        if not epilogue_updated_device:
+            attn_metadata.kv_lens_cuda[num_contexts:batch_size] -= (
+                runtime_draft_len - num_accepted_tokens[num_contexts:])
+            attn_metadata.kv_lens_cuda[:num_contexts] += 1
+        advance_draft_runtime_kv_lens(attn_metadata, batch_size)
+
+    @staticmethod
+    def _update_kv_lens_for_chained_draft_step(
+            attn_metadata, batch_size: int,
+            device_increment_deferred: bool) -> None:
+        """Advance the KV lengths of every row by one token after a chained step."""
+        if not device_increment_deferred:
+            attn_metadata.kv_lens_cuda[:batch_size] += 1
+        advance_draft_runtime_kv_lens(attn_metadata, batch_size)
 
     @staticmethod
     def _step0_gather_ids(seq_lens: torch.Tensor,
