@@ -185,7 +185,10 @@ def _misaligned(rows, cols, dtype=torch.bfloat16):
     return torch.zeros(1 + rows * cols, dtype=dtype)[1:].view(rows, cols)
 
 
-def test_forced_cute_quantize_declines_a_misaligned_input():
+def test_forced_cute_quantize_declines_a_misaligned_input(monkeypatch):
+    # The CPU stages have no CUDA device: answer the capture check here and keep the seen set local to the test.
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(solopt_mxfp8_pins, "_QUANT_CUTE_SEEN", set())
     aligned = torch.zeros(20, O_PROJ[1], dtype=torch.bfloat16)
     assert solopt_mxfp8_pins.quant_takes_cute(aligned, O_PROJ[0])
     # The CuTe DSL quantizers load 16-byte vectors: a misaligned input keeps the tuned quantizer.
