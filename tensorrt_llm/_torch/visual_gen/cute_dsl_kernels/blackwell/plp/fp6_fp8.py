@@ -45,6 +45,7 @@ if _cute_dsl_import_error is None:
     from cutlass.cute.runtime import from_dlpack
 
     from .kernels import fp6, fp6_prepare, fp8, fp8_prepare
+    from .kernels.tail_merge import launch_merge_tail
     from .kernels.tail_plan import tail_config
 
 
@@ -187,7 +188,14 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
     )
     merge = None
     if tail is not None:
-        merge = (_view(partials), v_extent_v, *value_center, ov, queries, main_stream)
+        merge = (
+            _view(partials),
+            v_extent_v,
+            value_center[0] if value_center else None,
+            ov,
+            queries,
+            main_stream,
+        )
 
     key = (kernel, device, queries, keys, heads, kv_heads)
     compiled = _COMPILED.get(key)
@@ -212,7 +220,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
             cute.compile(prepare.launch_key_value, *pack_kv, side_stream, kv_heads),
             cute.compile(launcher, *forward),
             cute.compile(
-                attention.launch_merge_tail,
+                launch_merge_tail,
                 *merge,
                 q_tiles,
                 heads,
@@ -221,8 +229,7 @@ def _run(kernel: "_Kernel", q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, o
                 tail.tail_ctas,
                 tail.splits,
                 False,
-                # A merge of centered values adds the value centers.
-                *((True,) if kernel.value_center else ()),
+                False,
             )
             if merge is not None
             else None,

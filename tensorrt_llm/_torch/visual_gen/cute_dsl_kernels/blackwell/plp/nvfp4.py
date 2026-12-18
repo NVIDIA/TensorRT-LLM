@@ -58,10 +58,10 @@ if _cute_dsl_import_error is None:
         PARTIAL_ROW_PITCH,
         TAIL_LIMITS,
         BlackwellPlpAttentionForward,
-        launch_merge_tail,
         launch_pack_kv,
         launch_pack_query_tail,
     )
+    from .kernels.tail_merge import launch_merge_tail
     from .kernels.tail_plan import tail_config
 
     if nvfp4_prepare.PACKED_KV_SLOT != PACKED_KV_SLOT:
@@ -743,6 +743,7 @@ def cute_dsl_fmha_plp_fwd(
         merge_args = (
             view(partials),
             view(inputs.v_scale),
+            None,
             view(o),
             cute_typing.Int32(num_queries),
             stream,
@@ -753,6 +754,7 @@ def cute_dsl_fmha_plp_fwd(
             tail.tail_ctas,
             tail.splits,
             packed_tail,
+            True,
         )
     packed_q4 = inputs.packed_q4 if packed_tail else inputs.v_sf
     packed_qsf = inputs.packed_qsf if packed_tail else inputs.v_sf
@@ -804,7 +806,7 @@ def cute_dsl_fmha_plp_fwd(
     compiled[0](*launch_args)
     if merge_args is not None:
         # The layout of the last wave is compiled in.
-        compiled[1](*merge_args[:5])
+        compiled[1](*merge_args[:6])
 
 
 _PREPARE_CACHE: dict = {}

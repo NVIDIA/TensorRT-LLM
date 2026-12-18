@@ -34,6 +34,14 @@ import cutlass.cute as cute
 import cutlass.pipeline as pipeline
 from cutlass.cute.typing import Float32, Int32, Int64
 
+# Rows and columns of a tile.
+TILE = 128
+# BF16 elements of a partial row of the last wave of work tiles: 128 values, then the FP32
+# denominator, softmax reference and scale of the reference.
+PARTIAL_ROW_PITCH = 136
+# Rows a query head has in a packed query tail.
+PACKED_QUERY_ROWS_PER_HEAD = 32
+
 
 def make_thread_cooperative_group(size: int):
     return pipeline.CooperativeGroup(pipeline.Agent.Thread, size)
@@ -153,17 +161,3 @@ def _pv_sw32_with_sums(
         "}",
         read_only_args=[o_addr, p_addr, descriptor_low, accumulate],
     )
-
-
-@cute.jit
-def _partial_row(partials, offset):
-    return partials.iterator + cute.assume(offset, divby=8)
-
-
-@cute.jit
-def _read_partial_stats(partials, offset):
-    pointer = _partial_row(partials, offset) + 128
-    stats = cute.make_tensor(cute.recast_ptr(pointer, dtype=Float32), cute.make_layout(4))
-    values = cute.make_rmem_tensor(4, Float32)
-    values.store(stats.load())
-    return values[0], values[1], values[2]

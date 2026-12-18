@@ -42,11 +42,11 @@ from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
 from . import tile_scheduler
 from .common import (
+    PARTIAL_ROW_PITCH,
+    TILE,
     _copy_packed_kv,
     _pack_fp8_linear_codes,
-    _partial_row,
     _pv_sw32_with_sums,
-    _read_partial_stats,
     _select_f32,
     _select_i32,
     _smem_vector,
@@ -60,14 +60,12 @@ from .common import (
 )
 from .tail_plan import TailLimits
 
-TILE = 128
 KEY_TILE = 96
 TAIL_LIMITS = TailLimits(cluster_ctas=2, min_keys=4, max_splits=32, helpers=True)
 VALUE_ROWS = 136
 PACKED_K_BYTES = KEY_TILE * TILE
 PACKED_V_OFFSET = PACKED_K_BYTES
 PACKED_KV_SLOT = PACKED_V_OFFSET + VALUE_ROWS * KEY_TILE
-PARTIAL_ROW_PITCH = 136
 SCORE_STEPS = 1024.0
 LOG2_P8_SCALE_SPLIT = 15.75
 PROBABILITY_EXPONENT_BIAS = 15.0
@@ -1381,113 +1379,3 @@ class BlackwellRotatedFp8Attention:
             # The next half reuses the same 4 KiB warp buffer.
             cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.sync_warp()
-
-
-PACKED_QUERY_ROWS_PER_HEAD = 32
-MERGE_WARPS = 4
-
-
-@cute.kernel
-def _merge_tail(
-    partials: cute.Tensor,
-    v_scale: cute.Tensor,
-    out: cute.Tensor,
-    queries: Int32,
-    query_tiles: cutlass.Constexpr[int],
-    heads_q: cutlass.Constexpr[int],
-    heads_k: cutlass.Constexpr[int],
-    full_ctas: cutlass.Constexpr[int],
-    tail_ctas: cutlass.Constexpr[int],
-    splits: cutlass.Constexpr[int],
-    compact: cutlass.Constexpr[bool],
-):
-    row_block, tail, _ = cute.arch.block_idx()
-    local_row = row_block * MERGE_WARPS + cute.arch.warp_idx()
-    work = full_ctas + tail
-    row = (work % query_tiles) * (2 * TILE) + local_row
-    query_head = work // query_tiles
-    if cutlass.const_expr(compact):
-        regular_tiles = query_tiles * heads_q
-        if work >= regular_tiles:
-            row = query_tiles * (2 * TILE) + local_row % PACKED_QUERY_ROWS_PER_HEAD
-            query_head = (work - regular_tiles) * (
-                heads_q // heads_k
-            ) + local_row // PACKED_QUERY_ROWS_PER_HEAD
-    if row < queries:
-        # query_head counts (batch, query head) pairs: its KV head and output row likewise.
-        kv_head = query_head // (heads_q // heads_k)
-        batch_index = query_head // heads_q
-        head_in_batch = query_head - batch_index * heads_q
-        channel = 4 * cute.arch.lane_idx()
-        reference = cute.make_rmem_tensor(splits, Float32)
-        sums = cute.make_rmem_tensor(splits, Float32)
-        scale_to_octaves = Float32(0.0)
-        max_reference = -Float32.inf
-        row_offset = (tail * (2 * TILE) + local_row) * PARTIAL_ROW_PITCH
-        part_stride = tail_ctas * (2 * TILE) * PARTIAL_ROW_PITCH
-        for split in cutlass.range_constexpr(splits):
-            denominator, row_reference, reference_scale = _read_partial_stats(
-                partials, row_offset + split * part_stride
-            )
-            sums[split] = denominator
-            reference[split] = row_reference
-            max_reference = cute.arch.fmax(max_reference, row_reference)
-            if cutlass.const_expr(split == 0):
-                scale_to_octaves = reference_scale
-
-        numerators = cute.make_rmem_tensor(4, Float32)
-        numerators.fill(0.0)
-        den = Float32(0.0)
-        for split in cutlass.range_constexpr(splits):
-            row_ptr = _partial_row(partials, row_offset + split * part_stride)
-            values = cute.make_tensor(row_ptr + cute.assume(channel, divby=4), cute.make_layout(4))
-            weight = cute.math.exp2(
-                (reference[split] - max_reference) * scale_to_octaves, fastmath=True
-            )
-            numerators.store(numerators.load() + values.load().to(Float32) * weight)
-            den = den + weight * sums[split]
-
-        scale = Float32(v_scale[kv_head])
-        out_row = Int64(batch_index) * queries + Int64(row)
-        out_offset = (out_row * heads_q + head_in_batch) * 128 + channel
-        output = cute.make_tensor(
-            out.iterator + cute.assume(out_offset, divby=4), cute.make_layout(4)
-        )
-        result = numerators.load() * (scale / den)
-        output.store(result.to(cutlass.BFloat16))
-
-
-@cute.jit
-def launch_merge_tail(
-    partials: cute.Tensor,
-    v_scale: cute.Tensor,
-    out: cute.Tensor,
-    queries: Int32,
-    stream: cuda.CUstream,
-    query_tiles: cutlass.Constexpr[int],
-    heads_q: cutlass.Constexpr[int],
-    heads_k: cutlass.Constexpr[int],
-    full_ctas: cutlass.Constexpr[int],
-    tail_ctas: cutlass.Constexpr[int],
-    splits: cutlass.Constexpr[int],
-    compact: cutlass.Constexpr[bool],
-):
-    """Merge the partial rows of the last wave of work tiles (`tail_config`) into `out`
-    (BF16)."""
-    _merge_tail(
-        partials,
-        v_scale,
-        out,
-        queries,
-        query_tiles,
-        heads_q,
-        heads_k,
-        full_ctas,
-        tail_ctas,
-        splits,
-        compact,
-    ).launch(
-        grid=((2 * TILE) // MERGE_WARPS, tail_ctas, 1),
-        block=(32 * MERGE_WARPS, 1, 1),
-        stream=stream,
-    )
