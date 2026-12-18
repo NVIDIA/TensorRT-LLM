@@ -50,6 +50,8 @@ if TYPE_CHECKING:
 class MiniMaxH3Pipeline(H3PipelineBase):
     """MiniMax H3 functional pipeline for text and reference conditioning."""
 
+    _supports_seacache = True
+
     def __init__(self, pipeline_config: DiffusionPipelineConfig) -> None:
         self.text_encoder_tp_size = int(
             getattr(getattr(pipeline_config, "parallel", None), "text_encoder_tp_size", 1)

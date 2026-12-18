@@ -4237,6 +4237,14 @@ class DeepseekV4ForCausalLM(SpecDecOneEngineForCausalLM[DeepseekV4Model, Pretrai
         """
         return "PYTHON"
 
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the flattened mHC hidden width passed to MTP."""
+        hidden_size = getattr(pretrained_config, "hidden_size", None)
+        if hidden_size is None:
+            return None
+        return hidden_size * getattr(pretrained_config, "hc_mult", 1)
+
     def __init__(self, model_config: ModelConfig[PretrainedConfig]):
         model_config = _normalize_deepseek_v4_nvfp4_mixed_precision_config(model_config)
         self.mapping_with_cp = None
