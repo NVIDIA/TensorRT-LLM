@@ -786,7 +786,10 @@ def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> Non
     tags = torch.arange(seq_len, dtype=torch.int32, device=device) % 3
     q, k, _ = _random_qkv(1, seq_len, 1, device)
 
-    def grams() -> torch.Tensor:
+    # Equal tags in another tensor get their own row order, so both calls read the table.
+    consumer_tags = tags.clone()
+
+    def grams(tags: torch.Tensor) -> torch.Tensor:
         return deco_attention.modality_grams(
             q, k, tags, None, q_rows=64, k_rows=64, visual_weight=0.7
         )
@@ -795,19 +798,20 @@ def test_deco_gram_priority_is_ready_across_streams(require_deco_kernels) -> Non
     producer, consumer = (torch.cuda.Stream(device=device) for _ in range(2))
     # Warm the Gram kernel and the allocations of both streams before delaying the cold table.
     with torch.cuda.stream(producer):
-        expected = grams()
+        expected = grams(tags)
     with torch.cuda.stream(consumer):
-        grams()
+        grams(consumer_tags)
     torch.cuda.synchronize(device)
     deco_attention.inputs._priorities.cache_clear()
+    deco_attention.inputs._row_orders.clear()
 
     with torch.cuda.stream(producer):
         # The delay keeps the producer's table in flight when the consumer asks for it.
         torch.cuda._sleep(400_000_000)
         before_table = producer.record_event()
-        first = grams()
+        first = grams(tags)
     with torch.cuda.stream(consumer):
-        other = grams()
+        other = grams(consumer_tags)
     consumer.synchronize()
     table_started = before_table.query()
     producer.synchronize()
