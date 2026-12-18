@@ -417,10 +417,11 @@ async def test_freed_seat_goes_to_the_shortest_previous_turn():
     await router.finish_request_by_id(0)
     await _settle()
     assert waits[2].done() and not waits[1].done()
+    assert waits[2].result()[0] == "s0"
     clock.now += 50.0
     await router.finish_request_by_id(2, success=False)
     await _settle()
-    assert waits[1].done()
+    assert waits[1].result()[0] == "s0"
     assert router._pool._sizes == {"long": 8.0, "short": 2.0}
 
 
@@ -450,10 +451,11 @@ async def test_freed_seat_goes_to_the_shortest_previous_turn_by_request():
     await router.finish_request(first)
     await _settle()
     assert short_wait.done() and not long_wait.done()
+    assert short_wait.result()[0] == "s0"
     clock.now += 50.0
     await router.finish_request(short, success=False)
     await _settle()
-    assert long_wait.done()
+    assert long_wait.result()[0] == "s0"
     assert router._pool._sizes == {"long": 8.0, "short": 2.0}
 
 
