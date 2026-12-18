@@ -1080,6 +1080,20 @@ class ShortcutForCausalLM(DecoderModelForCausalLM):
     def requires_kv_cache_manager_v2(cls, pretrained_config: Any = None) -> bool:
         return True
 
+    @staticmethod
+    def get_num_mtp_layers(pretrained_config: Any) -> int | None:
+        """Return 1 when prediction depths reuse one physical MTP layer."""
+        num_layers = getattr(pretrained_config, "num_nextn_predict_layers", None)
+        if num_layers is None:
+            num_layers = getattr(pretrained_config, "mtp_num_hidden_layers", None)
+        if (
+            num_layers is not None
+            and num_layers > 0
+            and getattr(pretrained_config, "mtp_use_repeated_layer", False)
+        ):
+            return 1
+        return None
+
     def __init__(self, model_config: Any) -> None:
         cfg = model_config.pretrained_config
         if not isinstance(cfg, NemotronShortcutTextConfig) and hasattr(cfg, "text_config"):
