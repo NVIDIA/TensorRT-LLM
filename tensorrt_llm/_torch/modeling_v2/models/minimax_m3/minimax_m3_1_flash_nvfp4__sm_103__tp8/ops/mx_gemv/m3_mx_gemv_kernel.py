@@ -253,6 +253,23 @@ def _rcp_approx_ftz(x, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def _f32_asm(op, *args, loc=None, ip=None):
+    """One fp32 PTX instruction ``{op}.f32`` on fp32 operands (for example ``add.rn``, ``mul.rn.ftz``, ``div.full``,
+    ``max``): explicit, so nothing is contracted or reordered."""
+    from cutlass._mlir.dialects import llvm as _llvm
+    from cutlass._mlir.extras import types as _T
+
+    regs = ", ".join(f"${i + 1}" for i in range(len(args)))
+    return cutlass.Float32(
+        _llvm.inline_asm(
+            _T.f32(), [cutlass.Float32(a).ir_value(loc=loc, ip=ip) for a in args], f"{op}.f32 $0, {regs};",
+            "=f" + ",f" * len(args), has_side_effects=False, is_align_stack=False,
+            asm_dialect=_llvm.AsmDialect.AD_ATT, loc=loc, ip=ip,
+        )
+    )  # fmt: skip
+
+
+@dsl_user_op
 def _e4m3x4(v0, v1, v2, v3, *, loc=None, ip=None):
     """Four f32 to E4M3 (RN, satfinite), packed little-endian into one int32 word (v0 in the low byte)."""
     from cutlass._mlir.dialects import llvm as _llvm
