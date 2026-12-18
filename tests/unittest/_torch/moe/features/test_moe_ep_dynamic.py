@@ -11,7 +11,7 @@ from contextlib import ExitStack
 import cloudpickle
 import pytest
 import torch
-from _torch.moe.deepseek_v41_test_utils import (
+from _torch.moe.models.deepseek_v41.test_deepseek_v41_moe_reference import (
     _CLAMP,
     _HIDDEN_SIZE,
     _INTERMEDIATE_SIZE,

@@ -31,7 +31,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 from _torch.helpers import per_token_cast_to_fp8_e8m0
-from _torch.moe.deepseek_v41_test_utils import (
+from _torch.moe.models.deepseek_v41.test_deepseek_v41_moe_reference import (
     _CLAMP,
     _HIDDEN_SIZE,
     _INTERMEDIATE_SIZE,
@@ -146,7 +146,7 @@ def _shared_fp8_reference(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Return the shared output and global pre-clamp gate/up projection."""
     import torch
-    from _torch.moe import deepseek_v41_test_utils as parallel_moe
+    from _torch.moe.models.deepseek_v41 import test_deepseek_v41_moe_reference as parallel_moe
 
     def dequantize_weight(projection: str) -> torch.Tensor:
         scales = weights[f"0.{projection}.weight_scale"]
@@ -195,7 +195,7 @@ def _run_shared_moe(
     num_tokens: int = 1,
     nvfp4_input: bool = False,
 ) -> None:
-    from _torch.moe import deepseek_v41_test_utils as parallel_moe
+    from _torch.moe.models.deepseek_v41 import test_deepseek_v41_moe_reference as parallel_moe
 
     rank = mpi_rank()
     world_size = mpi_world_size()
