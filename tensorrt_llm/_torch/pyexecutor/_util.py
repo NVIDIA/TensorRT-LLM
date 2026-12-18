@@ -74,6 +74,8 @@ from ..models.modeling_multimodal_mixin import (MultimodalModelMixin,
                                                 _run_encoder_on_replica)
 from ..models.modeling_utils import (declares_recurrent_state,
                                      get_model_config_recurrent_state_spec,
+                                     model_class_of,
+                                     resolve_mamba_lora_projection_dims,
                                      resolve_model_class,
                                      resolve_recurrent_kv_cache_manager_cls)
 from ..modules.dwdp.dense.manager import DenseDwdpManager
@@ -4866,6 +4868,18 @@ class KvCacheCreator:
         other managers are built per build, as the estimation one is shut down.
         """
         config = self._llm_args.kv_cache_compression_config
+        model = getattr(self._model_engine, "model", None)
+        model_codec = (runtime_hooks_of(model).cold_page_codec
+                       if config is None else None)
+        if model_codec is not None:
+            # The model's own codec (RuntimeHooks.cold_page_codec), built once like the
+            # configured cold-page provider against the unstripped config so estimation's
+            # stripped offload budgets do not suppress a tier-dependent codec factory.
+            if not self._cold_page_codec_provider_built:
+                self._cold_page_codec_provider = model_codec(
+                    getattr(self, "_kv_cache_config", None) or kv_cache_config)
+                self._cold_page_codec_provider_built = True
+            return self._cold_page_codec_provider
         if config is None or config.algorithm != "quantization_for_cold_page":
             return create_kv_cache_compression_manager(
                 config,
@@ -5673,6 +5687,9 @@ def _create_kv_cache_manager(
     elif (getattr(sparse_attention_config, "algorithm", None) == "csa2"
           or is_mla(config)):
         if getattr(sparse_attention_config, "algorithm", None) == "csa2":
+            from ..attention.backends.sparse import params as sparse_params
+            manager_extra_kwargs["indexer_logits_budget"] = (
+                sparse_params.csa2_indexer_logits_budget(_model_config))
             manager_extra_kwargs["context_swa_layer_limit"] = (
                 _model_config.extra_attrs.get("csa2_context_swa_layer_limit"))
             manager_extra_kwargs["encoder_replay"] = (
@@ -6172,20 +6189,14 @@ def create_py_executor_resources(
         if moe_intermediate is not None and moe_intermediate > 0:
             moe_hidden_size = moe_intermediate // mapping.tp_size
 
-        # Mamba dimensions for hybrid models (e.g., Nemotron-H)
-        # d_inner = mamba_head_dim * mamba_num_heads
-        # d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
         mamba_in_proj_size = 0
         mamba_inner_size = 0
-        mamba_head_dim = getattr(pretrained_config, 'mamba_head_dim', 0)
-        mamba_num_heads = getattr(pretrained_config, 'mamba_num_heads', 0)
-        if mamba_head_dim > 0 and mamba_num_heads > 0:
-            d_inner = mamba_head_dim * mamba_num_heads
-            mamba_inner_size = d_inner // mapping.tp_size
-            n_groups = getattr(pretrained_config, 'n_groups', 1)
-            d_state = getattr(pretrained_config, 'ssm_state_size', 128)
-            d_in_proj = 2 * d_inner + 2 * n_groups * d_state + mamba_num_heads
+        mamba_lora_dims = resolve_mamba_lora_projection_dims(
+            pretrained_config, model_cls=model_class_of(model_engine.model))
+        if mamba_lora_dims is not None:
+            d_in_proj, d_inner = mamba_lora_dims
             mamba_in_proj_size = d_in_proj // mapping.tp_size
+            mamba_inner_size = d_inner // mapping.tp_size
 
         # MoE latent size for latent MoE models (e.g., Nemotron-H SuperV3).
         # Latent projections are replicated (not TP-sharded), so pass the
@@ -6402,6 +6413,7 @@ def create_py_executor_resources(
             and is_disagg,
             srpt_aging=model_hooks.ctx_srpt_aging,
             ctx_oop_retry_gate=model_hooks.ctx_oop_retry_gate,
+            native_generation_admission=model_hooks.native_generation_admission,
             context_chunk_cap=(scheduler_config.context_chunk_cap
                                if scheduler_config is not None else None),
             # Non-ADP disaggregated context servers probe prefix reuse directly.

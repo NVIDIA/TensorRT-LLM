@@ -616,7 +616,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
     def test_prepare_inputs_returns_steady_gen_fast_inputs(self) -> None:
         for backend in PrefillCudaGraphBackend:
             for maybe_graph in (False, True):
-                with self.subTest(backend=backend, maybe_graph=maybe_graph):
+                with self.subTest(backend=backend.name, maybe_graph=maybe_graph):
                     inputs = _input_preparer(prefill_cuda_graph_backend=backend)
                     inputs.guided_decoder = Mock()
                     inputs._can_use_steady_gen_fast_prepare = Mock(return_value=True)
@@ -647,7 +647,7 @@ class DecoderInputPreparerTestCase(unittest.TestCase):
 
     def test_prepare_inputs_single_cp_rank_ignores_cp_type(self) -> None:
         for cp_type in (CpType.ULYSSES, CpType.RING):
-            with self.subTest(cp_type=cp_type):
+            with self.subTest(cp_type=cp_type.name):
                 inputs = _input_preparer()
                 inputs.mapping = Mapping(world_size=1, cp_size=1, cp_config={"cp_type": cp_type})
                 inputs._config = SimpleNamespace(spec_config=None)
