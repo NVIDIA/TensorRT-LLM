@@ -330,12 +330,14 @@ async def test_a_client_still_uploading_gets_the_413_from_uvicorn(
         for i in range(0, len(body), 1 << 20):
             yield body[i : i + (1 << 20)]
 
+    async def started() -> None:
+        while not server.started:
+            # Surfaces a server that failed to start instead of waiting for it.
+            assert not serving.done(), serving.result()
+            await asyncio.sleep(0.01)
+
     try:
-        async with asyncio.timeout(30):
-            while not server.started:
-                # Surfaces a server that failed to start instead of waiting for it.
-                assert not serving.done(), serving.result()
-                await asyncio.sleep(0.01)
+        await asyncio.wait_for(started(), 30)
         async with httpx.AsyncClient(timeout=30) as client:
             url = f"http://127.0.0.1:{port}/v1/chat/completions"
             headers = {"content-type": "application/json"}
