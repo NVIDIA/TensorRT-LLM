@@ -238,6 +238,39 @@ def _prompt_token_count(promise: Any) -> int:
     return len(promise.prompt_token_ids)
 
 
+def _relays_prompt_token_ids_b64(request: Any) -> bool:
+    """Whether this response returns its prompt as base64 int32 bytes.
+
+    The disaggregated orchestrator asks a context server for that encoding
+    (``return_prompt_token_ids_b64``). Only a context-only response carries the
+    prompt, and a streamed response never does, so a request keeps its int32
+    bytes only when the relay will send them.
+    """
+    params = request.disaggregated_params
+    return bool(params is not None and params.request_type == "context_only"
+                and params.return_prompt_token_ids_b64 and not request.stream)
+
+
+def _encode_prompt_token_ids_b64(promise: Any, prompt_token_ids) -> str:
+    """Base64 of the prompt as int32 bytes, for the disaggregated orchestrator.
+
+    Reuses the bytes the request kept when it was submitted with
+    ``_keep_prompt_int32``: the ones its worker received. So a context server
+    converts its prompt from Python ints once, not twice. Without them, or when
+    they do not describe ``prompt_token_ids``, converts the list.
+    """
+    import numpy as np
+    gen_req = getattr(promise, "_generation_request", None)
+    if gen_req is None:
+        gen_res = getattr(promise, "_generation_result", None)
+        gen_req = getattr(gen_res, "_generation_request", None)
+    to_int32 = getattr(gen_req, "prompt_token_ids_int32", None)
+    ids = to_int32() if callable(to_int32) else None
+    if ids is None or len(ids) != len(prompt_token_ids):
+        ids = np.asarray(prompt_token_ids, dtype=np.int32)
+    return base64.b64encode(ids.tobytes()).decode("ascii")
+
+
 def _is_visual_gen_instance(obj: object) -> TypeIs["VisualGen"]:
     """isinstance(obj, VisualGen) without importing the visual_gen tree.
 
@@ -3493,6 +3526,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 trace_headers=trace_headers,
                 scheduling_params=scheduling_params,
                 **self._priority_kwargs(request),
+                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -3526,10 +3560,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 if (request.disaggregated_params is not None and
                         request.disaggregated_params.return_prompt_token_ids_b64
                         and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 return JSONResponse(content=response.model_dump())
         except CppExecutorError:
@@ -4723,6 +4755,7 @@ class OpenAIServer(_VideoRoutesMixin):
                 kv_hints=request.kv_hints,
                 _postproc_params=postproc_params
                 if self.postproc_worker_enabled else None,
+                _keep_prompt_int32=_relays_prompt_token_ids_b64(request),
             )
             _record_input_processing("total", input_started)
             input_started = None
@@ -4754,10 +4787,8 @@ class OpenAIServer(_VideoRoutesMixin):
                 if (request.disaggregated_params is not None and
                         request.disaggregated_params.return_prompt_token_ids_b64
                         and response.prompt_token_ids is not None):
-                    import numpy as np
-                    response.prompt_token_ids_b64 = base64.b64encode(
-                        np.asarray(response.prompt_token_ids,
-                                   dtype=np.int32).tobytes()).decode("ascii")
+                    response.prompt_token_ids_b64 = _encode_prompt_token_ids_b64(
+                        promise, response.prompt_token_ids)
                     response.prompt_token_ids = None
                 # by_alias: e.g. text.format.schema goes out under its wire name.
                 return JSONResponse(content=response.model_dump(by_alias=True))
