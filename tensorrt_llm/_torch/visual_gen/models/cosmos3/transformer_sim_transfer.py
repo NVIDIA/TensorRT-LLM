@@ -39,13 +39,32 @@ class TransferHistory:
     Eviction never changes absolute RoPE positions.
     """
 
-    def __init__(self, window_frames: int, sink_frames: int, tokens_per_frame: int) -> None:
+    def __init__(
+        self,
+        window_frames: int,
+        sink_frames: int,
+        tokens_per_frame: int,
+        max_frames: int | None = None,
+    ) -> None:
+        """Initialize storage limits for paired control/RGB history.
+
+        Args:
+            window_frames: Maximum retained latent-frame pairs, including the current pair.
+            sink_frames: Initial latent-frame pairs retained during eviction.
+            tokens_per_frame: Spatial tokens in one control or RGB latent frame.
+            max_frames: Request latent-frame count. None reserves the full window.
+        """
         if any(isinstance(n, bool) or not isinstance(n, int) for n in (window_frames, sink_frames)):
             raise ValueError("History window and sink count must be integers")
         _check_window(window_frames, sink_frames)
+        if max_frames is not None and (
+            isinstance(max_frames, bool) or not isinstance(max_frames, int) or max_frames < 1
+        ):
+            raise ValueError("History max_frames must be a positive integer")
+        allocated_frames = window_frames if max_frames is None else min(window_frames, max_frames)
         self.sink_tokens = 2 * sink_frames * tokens_per_frame
         self.recent_tokens = 2 * (window_frames - sink_frames - 1) * tokens_per_frame
-        self.capacity = 2 * window_frames * tokens_per_frame
+        self.capacity = 2 * allocated_frames * tokens_per_frame
         self._buffers: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._text_tokens = 0
         self._length = 0

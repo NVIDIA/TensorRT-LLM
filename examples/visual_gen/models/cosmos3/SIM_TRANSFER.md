@@ -47,6 +47,7 @@ Text KV stays resident. Before each new frame pair, the cache keeps the first si
 pairs and the most recent remaining pairs. Only clean control/RGB KV is committed;
 noisy denoising KV uses scratch space. Absolute rotary positions do not change
 when old frames are evicted. Each request starts with a fresh cache.
+Short clips reserve KV storage only for their latent-frame count, up to the history window.
 
 The prompt limit uses the family parameter `extra_params.max_sequence_length`;
 oversized prompts fail instead of being truncated. Supported request controls
@@ -107,3 +108,5 @@ The example requests the TRTLLM attention backend. Text self-attention uses
 TRTLLM kernels; the generator selects the shared cuDNN fused attention backend
 because its text and frame history make K/V longer than Q. Explicit VANILLA
 attention remains available as a correctness reference.
+Sim-Transfer shares cuDNN graphs across layers within each request and releases them when the request ends.
+Distinct prompt lengths do not accumulate graphs in the process cache.

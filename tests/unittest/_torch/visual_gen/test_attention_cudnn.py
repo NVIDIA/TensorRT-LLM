@@ -14,6 +14,9 @@
 # limitations under the License.
 
 import os
+import weakref
+from contextlib import nullcontext
+from dataclasses import replace
 
 import pytest
 import torch
@@ -41,6 +44,58 @@ QUANT_CONFIGS = {
     "fp8": QuantAttentionConfig(qk_dtype="fp8", v_dtype="fp8"),
     "mxfp8": QuantAttentionConfig(qk_dtype="mxfp8", v_dtype="mxfp8"),
 }
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("fail_request", [False, True])
+def test_request_graph_cache_reuses_and_releases_plans(
+    monkeypatch: pytest.MonkeyPatch, fail_request: bool
+) -> None:
+    """Request graphs never enter the process cache, including on an exception."""
+    monkeypatch.setattr(CuDNNAttention, "_graph_cache", {})
+    monkeypatch.setattr(torch.cuda, "device", lambda device: nullcontext())
+    monkeypatch.setattr(CuDNNAttention, "check_hardware_compatibility", lambda *args: None)
+    built = []
+
+    def build(*args: object) -> cudnn_backend._CuDNNGraphBundle:
+        bundle = cudnn_backend._CuDNNGraphBundle(graph=object(), workspace_size=0)
+        built.append(weakref.ref(bundle))
+        return bundle
+
+    monkeypatch.setattr(CuDNNAttention, "_build_graph", staticmethod(build))
+    shape = cudnn_backend._CuDNNProblemShape(
+        1, 1, 1, 1, 2, 8, 8, (8, 8, 8, 1), (16, 8, 8, 1), (16, 8, 8, 1), (8, 8, 8, 1)
+    )
+
+    def get_graph(length: int) -> cudnn_backend._CuDNNGraphBundle:
+        return CuDNNAttention._get_or_build_graph(
+            None,
+            replace(shape, s_kv=length),
+            False,
+            1.0,
+            torch.bfloat16,
+            False,
+            torch.device("cuda", 0),
+        )
+
+    global_graph = get_graph(2)
+    for length in (3, 4, 5):
+        expected = (
+            pytest.raises(RuntimeError, match="request failed") if fail_request else nullcontext()
+        )
+        with expected:
+            with CuDNNAttention.request_graph_cache():
+                local_graph = get_graph(length)
+                assert get_graph(length) is local_graph
+                assert len(CuDNNAttention._graph_cache) == 1
+                del local_graph
+                if fail_request:
+                    raise RuntimeError("request failed")
+        assert CuDNNAttention._request_graph_cache.get() is None
+        assert built[-1]() is None
+    assert get_graph(2) is global_graph
+    assert len(built) == 4
+
 
 # (name, batch, num_heads, num_kv_heads, seq_len_q, seq_len_kv, head_dim)
 SHAPES = [

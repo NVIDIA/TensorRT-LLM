@@ -35,6 +35,7 @@ import contextlib
 import math
 import os
 import threading
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, ClassVar, Dict, Iterator, Optional, Tuple
 
@@ -262,13 +263,16 @@ class CuDNNAttention(AttentionBackend):
     through cuDNN's fused ``sdpa`` / ``sdpa_fp8`` / ``sdpa_mxfp8`` nodes. The quantization
     dtype comes from ``quant_attention_config``; ``None`` means unquantized.
 
-    The compiled-graph cache is process-wide and shared by every instance.
+    The compiled-graph cache is process-wide unless an eager request selects a local cache.
     cuDNN handles and cached graphs are isolated by CUDA device.
     """
 
     _cudnn_lib_version = None
     _cudnn_handles: ClassVar[Dict[int, Any]] = {}
     _graph_cache: ClassVar[Dict[Tuple, _CuDNNGraphBundle]] = {}
+    _request_graph_cache: ClassVar[ContextVar[Dict[Tuple, _CuDNNGraphBundle] | None]] = ContextVar(
+        "cudnn_request_graph_cache", default=None
+    )
     _scales_cache: ClassVar[Dict[Tuple[int, str | None], Any]] = {}
     _cache_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -385,6 +389,19 @@ class CuDNNAttention(AttentionBackend):
             cls._scales_cache.clear()
 
     @classmethod
+    @contextlib.contextmanager
+    def request_graph_cache(cls) -> Iterator[None]:
+        """Share graphs within one eager request, then release them on success or failure.
+
+        Other execution contexts retain their caches. Do not use this scope for CUDA graph capture.
+        """
+        token = cls._request_graph_cache.set({})
+        try:
+            yield
+        finally:
+            cls._request_graph_cache.reset(token)
+
+    @classmethod
     @torch.compiler.disable
     def _get_or_build_graph(
         cls,
@@ -398,8 +415,11 @@ class CuDNNAttention(AttentionBackend):
     ) -> _CuDNNGraphBundle:
         device_index = device.index if device.index is not None else torch.cuda.current_device()
         key = (device_index, quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse)
+        cache = cls._request_graph_cache.get()
+        if cache is None:
+            cache = cls._graph_cache
         with cls._cache_lock:
-            bundle = cls._graph_cache.get(key)
+            bundle = cache.get(key)
             if bundle is None:
                 cls.check_hardware_compatibility(device, quant_dtype)
                 logger.debug(
@@ -418,7 +438,7 @@ class CuDNNAttention(AttentionBackend):
                         bundle = cls._build_graph(
                             quant_dtype, shape, is_causal, sm_scale, out_dtype, with_lse
                         )
-                cls._graph_cache[key] = bundle
+                cache[key] = bundle
             return bundle
 
     @classmethod

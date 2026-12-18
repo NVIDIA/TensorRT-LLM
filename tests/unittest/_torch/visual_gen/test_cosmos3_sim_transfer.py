@@ -39,11 +39,19 @@ def test_warmup_skips_synthetic_inference(explicit_shapes: bool) -> None:
     pipeline.warmup()
 
 
-@pytest.mark.parametrize("window,sinks", [(2, 0), (4, 0), (4, 2)])
-def test_history_preserves_paired_sinks_and_recent_frames(window: int, sinks: int) -> None:
-    history = TransferHistory(window, sinks, tokens_per_frame=2)
+@pytest.mark.parametrize(
+    "window,sinks,max_frames",
+    [(2, 0, None), (4, 0, None), (4, 2, None), (4, 2, 1), (4, 2, 2), (4, 2, 4), (4, 2, 6)],
+)
+def test_history_preserves_paired_sinks_and_recent_frames(
+    window: int, sinks: int, max_frames: int | None
+) -> None:
+    history = TransferHistory(window, sinks, tokens_per_frame=2, max_frames=max_frames)
+    count = 50 if max_frames is None else max_frames
+    capacity = 4 * min(window, count)
+    text = (torch.full((1, 3, 1, 1), -100), torch.full((1, 3, 1, 1), 100))
     retained_frames = []
-    for frame in range(50):
+    for frame in range(count):
         history.trim()
         # Independent semantic oracle: first sink frames, then latest W-S-1.
         previous = list(range(frame))
@@ -58,11 +66,15 @@ def test_history_preserves_paired_sinks_and_recent_frames(window: int, sinks: in
             ]
         for modality in (0, 1):
             current = torch.full((1, 2, 1, 1), 2 * frame + modality)
+            keys, values = history.keys_values(0, text, (current, -current))
+            assert keys.untyped_storage().nbytes() == (3 + capacity) * keys.element_size()
+            torch.testing.assert_close(keys[:, :3], text[0])
+            torch.testing.assert_close(values, -keys)
             history.append([(current, -current)])
             assert history.layers[0][0].shape[1] <= window * 4
             torch.testing.assert_close(history.layers[0][1], -history.layers[0][0])
         retained_frames.append(history.layers[0][0].shape[1])
-    assert max(retained_frames) == window * 4
+    assert max(retained_frames) == capacity
 
 
 @pytest.mark.parametrize(
@@ -71,6 +83,12 @@ def test_history_preserves_paired_sinks_and_recent_frames(window: int, sinks: in
 def test_invalid_history_contract(window: int, sinks: int) -> None:
     with pytest.raises(ValueError):
         TransferHistory(window, sinks, 1)
+
+
+@pytest.mark.parametrize("max_frames", [0, -1, True, 1.5])
+def test_invalid_history_request_length(max_frames: int) -> None:
+    with pytest.raises(ValueError, match="max_frames"):
+        TransferHistory(4, 1, 1, max_frames=max_frames)
 
 
 def test_prompt_uses_full_clip_metadata_and_canonical_aspect() -> None:
@@ -179,7 +197,21 @@ def test_control_video_selects_compatible_attention(monkeypatch, mode, requested
 
 
 @pytest.mark.parametrize(
-    "w,h", [(384, 512), (512, 384), (384, 384), (1920, 1080), (720, 480), (800, 500), (640, 512)]
+    "w,h",
+    [
+        (384, 512),
+        (512, 384),
+        (384, 384),
+        (1920, 1080),
+        (720, 480),
+        (800, 500),
+        (640, 512),
+        (704, 640),
+        (496, 480),
+        (640, 704),
+        (66, 64),
+        (64, 66),
+    ],
 )
 def test_control_geometry(w, h):
     height, width = resolve_control_size(w, h, None, None)
@@ -298,6 +330,11 @@ def cpu_transfer_pipeline(monkeypatch):
     pipeline._decode_latents = lambda x: torch.zeros(3, (x.shape[2] - 1) * 4 + 1, 32, 32)
 
     def forward(latents, timestep, *, text_kv, history, frame_index, clean, **kwargs):
+        from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
+
+        assert CuDNNAttention._request_graph_cache.get() is not None
+        latent_frames = (encoded[-1] - 1) // 4 + 1
+        assert history.capacity == 2 * min(pipeline.window_frames, latent_frames)
         retained = [] if history.layers is None else history.layers[0][0].flatten().tolist()
         assert 999 not in retained
         assert len(retained) <= 5
@@ -312,9 +349,10 @@ def cpu_transfer_pipeline(monkeypatch):
     return pipeline, encoded, calls
 
 
-@pytest.mark.parametrize("count", [2, 5, 21])
-def test_forward_pads_trims_and_commits_only_clean_frames(cpu_transfer_pipeline, count):
+@pytest.mark.parametrize("count,window", [(1, 51), (2, 51), (5, 51), (21, 3)])
+def test_forward_pads_trims_and_commits_only_clean_frames(cpu_transfer_pipeline, count, window):
     pipeline, encoded, calls = cpu_transfer_pipeline
+    pipeline.window_frames = window
     result = pipeline.forward(
         "robot",
         seg=_lossless_video(count),

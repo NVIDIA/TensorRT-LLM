@@ -17,6 +17,7 @@ from diffusers.utils.torch_utils import randn_tensor
 from torchvision.transforms import InterpolationMode
 from torchvision.transforms.functional import resize
 
+from tensorrt_llm._torch.visual_gen.attention.backends.cudnn import CuDNNAttention
 from tensorrt_llm._torch.visual_gen.config import DiffusionPipelineConfig
 from tensorrt_llm._torch.visual_gen.output import CudaPhaseTimer, PipelineOutput
 from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema, RefSlotSpec
@@ -148,9 +149,11 @@ def resolve_control_size(
     ratio = source_width / source_height
     if height is None:
         width, height = find_closest_target_size(source_height, source_width, 480)
-        if abs((width / height) / ratio - 1) > 0.03:
-            # Off-table ratios retain the 480 short side, rounded to the VAE patch grid.
-            height = 480 if ratio >= 1 else max(32, round(480 / ratio / 32) * 32)
+        for short_side in (480, 448, 512, 544):
+            if abs((width / height) / ratio - 1) <= 0.03:
+                break
+            # At 544 pixels, rounding to 32 pixels changes the aspect ratio by less than 3%.
+            height = short_side if ratio >= 1 else max(32, round(short_side / ratio / 32) * 32)
             width = max(32, round(height * ratio / 32) * 32)
     if height <= 0 or width <= 0 or height % 32 or width % 32:
         raise ValueError("Sim-Transfer dimensions must be positive multiples of 32")
@@ -340,6 +343,7 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
             **(req.params.extra_params or {}),
         )
 
+    @CuDNNAttention.request_graph_cache()
     @torch.no_grad()
     def forward(
         self,
@@ -386,9 +390,6 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
         if settings is None or self.window_frames is None or self.sink_frames is None:
             raise RuntimeError("Load the Sim-Transfer checkpoint before inference")
         stride = settings.spatial_stride
-        history = TransferHistory(
-            self.window_frames, self.sink_frames, (height // stride) * (width // stride)
-        )
         formatted = format_transfer_prompt(
             prompt,
             hint,
@@ -417,6 +418,12 @@ class Cosmos3NanoSimTransferPipeline(Cosmos3OmniMoTPipeline):
             uint8_cthw_to_normalized_5d(frames, dtype=torch.float32)
         )
         del frames
+        history = TransferHistory(
+            self.window_frames,
+            self.sink_frames,
+            (height // stride) * (width // stride),
+            max_frames=control_latents.shape[2],
+        )
         timer.mark_denoise_start()
         generated = []
         steps = self.sampling.fixed_stochastic_schedule(
