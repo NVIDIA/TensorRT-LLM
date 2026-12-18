@@ -65,8 +65,12 @@ from tensorrt_llm._torch.weight_sharing import (
 WORKER_PATH = Path(__file__).with_name("mx_e2e_worker.py")
 WEIGHT_SUFFIXES = frozenset({".bin", ".ckpt", ".gguf", ".pt", ".pth", ".safetensors"})
 SAFETENSORS_INDEX = "model.safetensors.index.json"
-# The decoder-layer number in a checkpoint tensor name such as `model.layers.3.mlp.gate.weight`.
-_DECODER_LAYER_PATTERN = re.compile(r"^model\.layers\.(\d+)\.")
+# The decoder-layer number in a checkpoint tensor name: `model.layers.3.mlp.gate.weight` in the
+# Hugging Face layout, or `layers.3.ffn.gate.weight` in DeepSeek's own layout.
+_DECODER_LAYER_PATTERN = re.compile(r"^(?:model\.)?layers\.(\d+)\.")
+# The MTP (next-n prediction) layers of DeepSeek's own layout, such as `mtp.0.attn.wq_a.weight`.
+# A target-only load does not build them.
+_MTP_LAYER_PATTERN = re.compile(r"^mtp\.\d+\.")
 # A numbered layer of any stack, such as a vision encoder's `vision_tower.encoder.layers.20.`.
 _ANY_LAYER_PATTERN = re.compile(r"(?:^|\.)layers\.\d+\.")
 MINIMUM_MODELEXPRESS_VERSION = Version("0.5.1")
@@ -360,9 +364,11 @@ def first_layers_checkpoint_files(
 
     A load with `model_kwargs={"num_hidden_layers": N}` reads the tensors of
     the decoder layers below `N` and every tensor outside the decoder layers.
-    The decoder layers are the tensors under `model.layers.`. The weight shards
-    that hold none of these are left out; a kept shard can still hold tensors
-    of later layers, which the load ignores.
+    The decoder layers are the tensors under `model.layers.`, or under
+    `layers.` in DeepSeek's own layout. That layout also keeps its MTP layers
+    under `mtp.`; a target-only load does not build them, so their tensors do
+    not count. The weight shards that hold none of the counted tensors are left
+    out. A kept shard can still hold tensors that the load ignores.
 
     Args:
         model_path: Checkpoint directory with a `model.safetensors.index.json`.
@@ -374,8 +380,8 @@ def first_layers_checkpoint_files(
         restricted to the kept shards.
 
     Raises:
-        ValueError: If a tensor belongs to a numbered layer outside
-            `model.layers.`. Whether `num_hidden_layers` limits that stack is
+        ValueError: If a tensor belongs to a numbered layer outside the
+            decoder layers. Whether `num_hidden_layers` limits that stack is
             not known here, so its shards cannot be selected safely.
     """
     index_path = model_path / SAFETENSORS_INDEX
@@ -383,12 +389,14 @@ def first_layers_checkpoint_files(
     weight_map = index["weight_map"]
     kept_shards = set()
     for tensor_name, shard in weight_map.items():
+        if _MTP_LAYER_PATTERN.match(tensor_name):
+            continue
         layer = _DECODER_LAYER_PATTERN.match(tensor_name)
         if layer is None and _ANY_LAYER_PATTERN.search(tensor_name):
             raise ValueError(
-                f"{index_path} maps {tensor_name!r}, a layer outside the `model.layers.` decoder "
-                "stack, so the first decoder layers' shards cannot be selected; load the full "
-                "checkpoint or teach `first_layers_checkpoint_files` that stack"
+                f"{index_path} maps {tensor_name!r}, a layer outside the decoder stack, so the "
+                "first decoder layers' shards cannot be selected; load the full checkpoint or "
+                "teach `first_layers_checkpoint_files` that stack"
             )
         if layer is None or int(layer.group(1)) < num_hidden_layers:
             kept_shards.add(shard)
@@ -1106,10 +1114,14 @@ def assert_weight_manifests(
             pytest.fail("\n".join(failing) + _final_tier_disagreement(diffs, roles, rank))
 
 
-# Routed-expert weights of the CUTLASS MoE backend: unquantized, or FP8 block-scale
-# on SM90, the MoE layouts that `assert_moe_partition` knows. Both are
-# `[experts, rows, columns]`; the FP8 block scales beside them are not checked.
+# Routed-expert weights of the CUTLASS MoE backend: unquantized, FP8 block-scale
+# on SM90, or W4A16 MXFP4 on SM90, the MoE layouts that `assert_moe_partition`
+# knows. All are `[experts, rows, columns]`; the scales beside them are not
+# checked.
 _ROUTED_EXPERT_SUFFIXES = (".w3_w1_weight", ".w2_weight")
+# The manifest dtype of an MXFP4 expert weight, which packs two FP4 values per
+# byte and so holds half of its logical columns.
+_PACKED_FP4_DTYPE = "torch.uint8"
 # Config keys that name the routed-expert count: Qwen MoE configs use
 # `num_experts`, and DeepSeek-style configs use `n_routed_experts`.
 _ROUTED_EXPERT_COUNT_KEYS = ("num_experts", "n_routed_experts")
@@ -1144,8 +1156,10 @@ def assert_moe_partition(
     pass them. With MoE EP size `ep` and MoE TP size `tp_size // ep`, each rank
     holds `num_experts // ep` routed experts; `w3_w1_weight` stacks
     `2 * moe_intermediate_size // (tp_size // ep)` rows of `hidden_size`, and
-    `w2_weight` holds `moe_intermediate_size // (tp_size // ep)` columns. These
-    keys come from the config section that names the routed-expert count:
+    `w2_weight` holds `moe_intermediate_size // (tp_size // ep)` columns. An
+    MXFP4 weight packs two values per uint8, so its last dimension counts
+    twice. These keys come from the config section that names the
+    routed-expert count:
     `num_experts` or DeepSeek's `n_routed_experts`, at the top level or in a
     nested `text_config`. A checkpoint whose config names no routed-expert
     count and whose manifests hold no routed-expert tensors is dense and needs
@@ -1155,7 +1169,11 @@ def assert_moe_partition(
     roles = _validated_roles(roles)
     realized = {
         (role, rank): {
-            fqn: entry.shape
+            fqn: (
+                (*entry.shape[:-1], 2 * entry.shape[-1])
+                if entry.dtype == _PACKED_FP4_DTYPE and entry.shape
+                else entry.shape
+            )
             for fqn, entry in manifests[("final", role, rank)].entries_by_fqn().items()
             if fqn.endswith(_ROUTED_EXPERT_SUFFIXES)
         }

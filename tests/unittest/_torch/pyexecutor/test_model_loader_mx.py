@@ -62,7 +62,10 @@ from tensorrt_llm._torch.models.modeling_utils import MetaInitMode, get_register
 from tensorrt_llm._torch.modules import linear as linear_mod
 from tensorrt_llm._torch.modules.linear import Linear, WeightMode
 from tensorrt_llm._torch.moe.fused_moe.configurable_moe import ConfigurableMoE
-from tensorrt_llm._torch.moe.fused_moe.cutlass import TrtllmCutlassUnquantizedImpl
+from tensorrt_llm._torch.moe.fused_moe.cutlass import (
+    TrtllmCutlassUnquantizedImpl,
+    TrtllmCutlassW4a16Mxfp4Impl,
+)
 from tensorrt_llm._torch.moe.fused_moe.cutlass.fp8_block_scales_hopper import (
     DeepgemmCudaHopperFp8BlockScalesImpl,
 )
@@ -797,6 +800,24 @@ def _glm5_fp8_expert_config() -> PretrainedConfig:
     )
 
 
+_DEEPSEEK_V4_PROFILE_ID = "deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1"
+
+
+def _deepseek_v4_flash_expert_config() -> PretrainedConfig:
+    # The DeepSeek-V4-Flash expert shapes: 256 routed experts, top-6, MoE intermediate size 2048.
+    return PretrainedConfig(
+        architectures=["DeepseekV4ForCausalLM"],
+        model_type="deepseek_v4",
+        hidden_size=4096,
+        moe_intermediate_size=2048,
+        n_routed_experts=256,
+        n_shared_experts=1,
+        num_experts_per_tok=6,
+        num_hidden_layers=43,
+        torch_dtype=torch.bfloat16,
+    )
+
+
 # The language-model config, at its canary's expert shapes, that each qualified
 # MoE profile resolves its pinned MoE backend literal with. Every MoE profile
 # needs an entry.
@@ -805,6 +826,7 @@ _MOE_PROFILE_CANARY_CONFIGS: dict[str, Callable[[], PretrainedConfig]] = {
     _DEEPSEEK_V3_PROFILE_ID: _deepseek_v3_lite_expert_config,
     _QWEN3_5_MOE_PROFILE_ID: _qwen3_5_35b_a3b_expert_config,
     _GLM5_PROFILE_ID: _glm5_fp8_expert_config,
+    _DEEPSEEK_V4_PROFILE_ID: _deepseek_v4_flash_expert_config,
 }
 
 
@@ -1036,6 +1058,7 @@ def _bf16_dense_runtime_config(**overrides: object) -> PostTransformRuntimeConfi
         # Llama, Qwen, and Phi3 attention modules expose no window state, so their
         # real tiny models realize `None`; Mistral tests override this to `"none"`.
         "sliding_window": None,
+        "layerwise_quant_algorithm": "none",
     }
     values.update(overrides)
     return PostTransformRuntimeConfig(**values)
@@ -1290,6 +1313,7 @@ _DOCUMENTED_ROPE = {
     (frozenset({"default"}), frozenset({True})): "default fused RoPE",
     (frozenset({"default"}), frozenset({False})): "default fused QK-norm/RoPE",
     (frozenset({"mrope"}), frozenset({False})): "fused QK-norm/M-RoPE",
+    (frozenset({"yarn"}), frozenset({True})): "YaRN fused RoPE",
 }
 _DOCUMENTED_SLIDING_WINDOWS = {
     None: "",
@@ -1301,27 +1325,47 @@ _DOCUMENTED_MOE_LAYER_LAYOUTS = {
     (frozenset({1}), frozenset({1})): "a dense first layer and MoE in every later layer, ",
     (frozenset({3}), frozenset({1})): "dense first three layers and MoE in every later layer, ",
 }
-# Keyed by the profile's (`sparse_attention_enabled`, `dsa_indexer_sharing`,
-# `dsa_indexer_projection_dtypes`) constraints: the attention description that
-# follows the attention backend, and whether sparse attention is excluded.
+# Keyed by the profile's (`sparse_attention_enabled`, `sparse_attention_algorithms`,
+# `dsa_indexer_sharing`, `dsa_indexer_projection_dtypes`) constraints: the
+# attention description that follows the attention backend, and whether sparse
+# attention is excluded.
 _DOCUMENTED_SPARSE_ATTENTION = {
-    (frozenset({False}), None, None): (" attention", True),
-    (frozenset({True}), frozenset({False}), frozenset({"float32"})): (
+    (frozenset({False}), None, None, None): (" attention", True),
+    (frozenset({True}), None, frozenset({False}), frozenset({"float32"})): (
         " DSA sparse attention with an indexer in every layer and fp32 indexer `wk` and"
         " `weights_proj` projections",
         False,
     ),
+    (frozenset({True}), frozenset({"deepseek_v4"}), None, None): (
+        " DeepSeek-V4 sparse attention with its compressors and indexers",
+        False,
+    ),
 }
-# Documented weight-quantization envelopes, keyed by the quant_algorithms,
-# sm_versions, and weight_block_sizes constraints of a row. A row with any
-# other combination needs its own description here and in the support table.
+# Documented weight and KV-cache quantization envelopes, keyed by the
+# quant_algorithms, layerwise_quant_algorithms, kv_cache_quant_algorithms,
+# sm_versions, and weight_block_sizes constraints of a row. A row with any other
+# combination needs its own description here and in the support table.
 _DOCUMENTED_QUANTIZATION = {
-    (frozenset({"none"}), None, None): "unquantized weights and KV cache",
+    (frozenset({"none"}), None, frozenset({"none"}), None, None): (
+        "unquantized weights and KV cache"
+    ),
     (
         frozenset({QuantAlgo.FP8_BLOCK_SCALES.value}),
+        None,
+        frozenset({"none"}),
         frozenset({90}),
         frozenset({(128, 128)}),
     ): "FP8 block-scale (128x128) weights and unquantized KV cache, SM90 only",
+    (
+        frozenset({QuantAlgo.FP8_BLOCK_SCALES.value}),
+        frozenset({QuantAlgo.W4A16_MXFP4.value}),
+        frozenset({QuantAlgo.FP8.value}),
+        frozenset({90}),
+        frozenset({(128, 128)}),
+    ): (
+        "FP8 block-scale (128x128) weights with MXFP4 routed experts and an FP8"
+        " (`fp8_ds_mla`) KV cache, SM90 only"
+    ),
 }
 
 
@@ -1330,22 +1374,31 @@ def _documented_constraints(profile: PostTransformProfile) -> str:
 
     A MoE profile also names its pinned MoE backend, MoE layer layout, and
     admitted routed-expert partitions, and adds the MoE load balancer and DWDP
-    to the exclusions. A profile that admits DSA sparse attention names its
-    indexer layout instead of excluding sparse attention.
+    to the exclusions. A profile that admits sparse attention describes it
+    instead of excluding it.
     """
     constraints = profile.runtime_constraints
     quantization = _DOCUMENTED_QUANTIZATION[
-        (constraints.quant_algorithms, constraints.sm_versions, constraints.weight_block_sizes)
+        (
+            constraints.quant_algorithms,
+            constraints.layerwise_quant_algorithms,
+            constraints.kv_cache_quant_algorithms,
+            constraints.sm_versions,
+            constraints.weight_block_sizes,
+        )
     ]
     attention_description, sparse_attention_excluded = _DOCUMENTED_SPARSE_ATTENTION[
         (
             constraints.sparse_attention_enabled,
+            constraints.sparse_attention_algorithms,
             constraints.dsa_indexer_sharing,
             constraints.dsa_indexer_projection_dtypes,
         )
     ]
-    assert constraints.kv_cache_quant_algorithms == frozenset({"none"})
-    assert constraints.layerwise_quantization == frozenset({False})
+    # A row admits per-layer quant configs only together with their algorithm.
+    assert constraints.layerwise_quantization == frozenset(
+        {constraints.layerwise_quant_algorithms is not None}
+    )
     assert constraints.force_dynamic_quantization == frozenset({False})
     assert constraints.lora_enabled == frozenset({False})
     assert constraints.attention_dp == frozenset({False})
@@ -1570,6 +1623,7 @@ _MX_FAMILY_DISPLAY_NAMES = {
     "DeepseekV3ForCausalLM": "DeepSeek-V3",
     "Qwen3_5MoeForConditionalGeneration": "Qwen3.5 MoE",
     "GlmMoeDsaForCausalLM": "GLM-5",
+    "DeepseekV4ForCausalLM": "DeepSeek-V4",
 }
 
 
@@ -1635,6 +1689,11 @@ _MX_E2E_ROWS = {
         "glm5-fp8-block",
         "glm5-fp8-block",
         "TRTLLM_MX_GLM5_MODEL",
+    ),
+    "deepseek-v4-for-causal-lm-mxfp4-sm90-cutlass-target-v1": (
+        "deepseek-v4-mxfp4",
+        "deepseek-v4-mxfp4",
+        "TRTLLM_MX_DEEPSEEK_V4_MODEL",
     ),
     "qwen3-for-causal-lm-fp8-block-sm90-target-v1": (
         "qwen3-fp8-block",
@@ -1801,7 +1860,9 @@ def test_documentation_prose_matches_qualified_profile_registry() -> None:
         )
     ]
     cases = _mx_e2e_cases()
-    case_id_pattern = r"\b[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*?-(?:bf16|fp8-block)-tp\d+(?:-ep\d+)?\b"
+    case_id_pattern = (
+        r"\b[a-z][a-z0-9_]*(?:-[a-z0-9_]+)*?-(?:bf16|fp8-block|mxfp4)-tp\d+(?:-ep\d+)?\b"
+    )
     assert set(re.findall(case_id_pattern, qualification_test)) == set(cases)
     assert set(re.findall(r"\bTRTLLM_MX_[A-Z0-9_]+_MODEL\b", qualification_test)) == {
         row["model_env"] for row in cases.values()
@@ -3515,18 +3576,24 @@ def test_qwen3_moe_auto_backend_resolves_to_qualified_cutlass(
     assert _qwen3_moe_profile().runtime_constraints.moe_backends == frozenset({resolved})
 
 
-# The routed-expert implementation that a MoE profile's pinned quantization
-# realizes under its pinned `CUTLASS` literal on the SMs the profile admits.
+# The routed-expert implementation that a MoE profile's pinned expert
+# quantization realizes under its pinned `CUTLASS` literal on the SMs the
+# profile admits.
 _PINNED_MOE_IMPLEMENTATIONS = {
     "none": TrtllmCutlassUnquantizedImpl.__name__,
     QuantAlgo.FP8_BLOCK_SCALES.value: DeepgemmCudaHopperFp8BlockScalesImpl.__name__,
+    QuantAlgo.W4A16_MXFP4.value: TrtllmCutlassW4a16Mxfp4Impl.__name__,
 }
+# MXFP4 weights share one UE8M0 scale per 32 values.
+_MXFP4_GROUP_SIZE = 32
 
 
 def _moe_profile_quant_config(quant_algorithm: str) -> QuantConfig:
-    """The model quantization of a MoE profile's pinned quantization algorithm."""
+    """The quantization of a MoE profile's pinned quantization algorithm."""
     if quant_algorithm == "none":
         return QuantConfig()
+    if quant_algorithm == QuantAlgo.W4A16_MXFP4.value:
+        return QuantConfig(quant_algo=QuantAlgo(quant_algorithm), group_size=_MXFP4_GROUP_SIZE)
     return QuantConfig(quant_algo=QuantAlgo(quant_algorithm), group_size=_FP8_BLOCK_SIZE)
 
 
@@ -3543,6 +3610,8 @@ def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> Non
     second implementation for that format needs a realized-implementation
     dimension first. A profile that pins its SM versions is checked on those
     SMs only. The test checks each profile at every partition that it admits.
+    A profile that pins per-layer quant configs, as DeepSeek-V4 does for its
+    routed experts, resolves the experts with that algorithm.
     """
     moe_profiles = [
         profile
@@ -3560,7 +3629,12 @@ def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> Non
         if constraints.sm_versions is not None and sm not in constraints.sm_versions:
             continue
         (quant_algorithm,) = constraints.quant_algorithms
-        expected_implementation = _PINNED_MOE_IMPLEMENTATIONS[quant_algorithm]
+        expert_quant_config = None
+        expert_quant_algorithm = quant_algorithm
+        if constraints.layerwise_quant_algorithms is not None:
+            (expert_quant_algorithm,) = constraints.layerwise_quant_algorithms
+            expert_quant_config = _moe_profile_quant_config(expert_quant_algorithm)
+        expected_implementation = _PINNED_MOE_IMPLEMENTATIONS[expert_quant_algorithm]
         # The admitted partitions as `(TP size, MoE EP size)`: the pure MoE-TP
         # partition of each admitted TP size, and the MoE EP partitions.
         partitions = [
@@ -3581,7 +3655,9 @@ def test_moe_profile_backend_literals_realize_one_implementation(sm: int) -> Non
                     moe_backend=moe_backend,
                 )
                 with override_moe_environment(environment):
-                    report = resolve_moe_impl(model_config)
+                    report = resolve_moe_impl(
+                        model_config, override_quant_config=expert_quant_config
+                    )
 
                 assert report.eligible == (expected_implementation,), partition
                 assert report.winner == expected_implementation, partition

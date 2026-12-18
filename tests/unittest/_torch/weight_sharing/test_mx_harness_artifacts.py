@@ -665,14 +665,28 @@ _SHARDED_WEIGHT_MAP = {
 }
 
 
-def _sharded_checkpoint(root: Path) -> Path:
+# The same layout in DeepSeek's own tensor names: the decoder layers sit at the
+# root as `layers.N.`, and the MTP layer under `mtp.0.` has its own shard.
+_DEEPSEEK_SHARDED_WEIGHT_MAP = {
+    "embed.weight": "model-00001-of-00004.safetensors",
+    "layers.0.attn.wq_a.weight": "model-00001-of-00004.safetensors",
+    "layers.1.attn.wq_a.weight": "model-00002-of-00004.safetensors",
+    "layers.1.ffn.gate.weight": "model-00002-of-00004.safetensors",
+    "layers.2.attn.wq_a.weight": "model-00003-of-00004.safetensors",
+    "norm.weight": "model-00003-of-00004.safetensors",
+    "head.weight": "model-00003-of-00004.safetensors",
+    "mtp.0.attn.wq_a.weight": "model-00004-of-00004.safetensors",
+}
+
+
+def _sharded_checkpoint(root: Path, weight_map: dict[str, str] = _SHARDED_WEIGHT_MAP) -> Path:
     root.mkdir()
     (root / "config.json").write_text(json.dumps({"num_hidden_layers": 3}), encoding="utf-8")
     (root / SAFETENSORS_INDEX).write_text(
-        json.dumps({"metadata": {"total_size": 8}, "weight_map": _SHARDED_WEIGHT_MAP}),
+        json.dumps({"metadata": {"total_size": 8}, "weight_map": weight_map}),
         encoding="utf-8",
     )
-    for shard in sorted(set(_SHARDED_WEIGHT_MAP.values())):
+    for shard in sorted(set(weight_map.values())):
         (root / shard).write_bytes(shard.encode())
     return root
 
@@ -700,6 +714,31 @@ def test_first_layers_keep_only_the_shards_those_layers_need(tmp_path: Path) -> 
         name: shard
         for name, shard in _SHARDED_WEIGHT_MAP.items()
         if shard in ("model-00001-of-00004.safetensors", "model-00003-of-00004.safetensors")
+    }
+
+
+def test_first_layers_read_the_deepseek_layout_and_leave_out_its_mtp_layers(
+    tmp_path: Path,
+) -> None:
+    model_path = _sharded_checkpoint(tmp_path / "model", _DEEPSEEK_SHARDED_WEIGHT_MAP)
+
+    kept_files, index = first_layers_checkpoint_files(
+        model_path, tuple(sorted(model_path.iterdir())), num_hidden_layers=1
+    )
+
+    # Layer 0 and the embedding share shard 1, and shard 3 holds the norm and
+    # LM head. A target-only load builds no MTP layer, so shard 4 is left out.
+    assert {path.name for path in kept_files} == {
+        "config.json",
+        "model-00001-of-00004.safetensors",
+        "model-00003-of-00004.safetensors",
+    }
+    assert set(json.loads(index)["weight_map"]) == {
+        "embed.weight",
+        "layers.0.attn.wq_a.weight",
+        "layers.2.attn.wq_a.weight",
+        "norm.weight",
+        "head.weight",
     }
 
 

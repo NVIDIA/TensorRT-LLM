@@ -396,6 +396,8 @@ def _runtime_config(**overrides: object) -> PostTransformRuntimeConfig:
         "moe_layer_freq": 1,
         "dsa_indexer_sharing": False,
         "dsa_indexer_projection_dtype": "float32",
+        "sparse_attention_algorithm": "dsa",
+        "layerwise_quant_algorithm": "none",
     }
     values.update(overrides)
     return PostTransformRuntimeConfig(**values)
