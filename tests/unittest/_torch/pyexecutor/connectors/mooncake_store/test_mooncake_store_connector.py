@@ -51,7 +51,6 @@ from tensorrt_llm._torch.pyexecutor.connectors.kv_cache_layout import (
     KvCacheRegion,
 )
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import gpudirect as gpudirect_module
-from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import scheduler as scheduler_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import staging as staging_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store import worker as worker_module
 from tensorrt_llm._torch.pyexecutor.connectors.mooncake_store.addressing import (
@@ -1419,66 +1418,6 @@ def test_worker_reports_a_pass_with_only_confirmations(store_config, fake_store,
         assert worker.take_submitted_saves() == {4, 7}
 
 
-# ---- put retries ----
-
-
-def _fail_first_put(fake_store, monkeypatch, index, *, raises=False):
-    """Refuse key ``index`` of the first put, or raise after storing it; later puts succeed."""
-    store_put = fake_store.batch_put_from_multi_buffers
-
-    def put(keys, *args, **kwargs):
-        results = store_put(keys, *args, **kwargs)
-        if len(fake_store.put_calls) == 1:
-            if raises:
-                raise RuntimeError("put timed out")
-            fake_store.objects.discard(keys[index])
-            results[index] = -200
-        return results
-
-    monkeypatch.setattr(fake_store, "batch_put_from_multi_buffers", put)
-    # Keep the retry window open however slow the test runs.
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 3600.0)
-
-
-def test_worker_retries_only_a_refused_page(store_config, fake_store, monkeypatch):
-    _fail_first_put(fake_store, monkeypatch, 1)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        first, retry = [call[0] for call in fake_store.put_calls]
-        assert retry == first[1:]
-        assert set(first) <= fake_store.objects
-
-
-def test_worker_does_not_put_again_a_page_a_raising_put_stored(
-    store_config, fake_store, monkeypatch
-):
-    _fail_first_put(fake_store, monkeypatch, 0, raises=True)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        assert len(fake_store.put_calls) == 1
-
-
-def test_worker_starts_no_retry_past_the_window(store_config, fake_store, monkeypatch):
-    _fail_first_put(fake_store, monkeypatch, 1)
-    monkeypatch.setattr(worker_module, "SAVE_RETRY_WINDOW_SECONDS", 0.0)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        _save_two_pages(worker)
-        assert len(fake_store.put_calls) == 1
-
-
-def test_worker_retry_names_only_the_retried_pages_groups(store_config, fake_store, monkeypatch):
-    built = _record_put_configs(monkeypatch)
-    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
-    _fail_first_put(fake_store, monkeypatch, 0)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        worker._egm_direct = True  # EGM placement must survive the retry
-        hashes = [bytes([index]) * 16 for index in range(2)]
-        _save_two_pages(worker)
-        groups = [worker._namespaces[0].group(digest) for digest in hashes]
-    assert [entry.group_ids for entry in built] == [["probe"], groups, groups[:1]]
-    assert [entry.same_node for entry in built[1:]] == [True, True]
-
-
 # ---- soft-pinned and grouped puts ----
 
 
@@ -1527,6 +1466,20 @@ def test_worker_save_soft_pins_every_page_when_configured(store_config, fake_sto
     assert built[0].group_ids is None
     assert len(fake_store.put_calls) == 2
     assert fake_store.put_options == [((built[0],), {}), ((built[0],), {})]
+
+
+def test_worker_grouped_put_keeps_egm_placement(store_config, fake_store, monkeypatch):
+    """Over EGM a grouped put still asks for a same-node replica."""
+    built = _record_put_configs(monkeypatch)
+    set_pool_setting(store_config, soft_pin_ttl_ms=5000, group_blocks=True)
+    with make_worker(fake_store, layout=make_layout()) as worker:
+        worker._egm_direct = True
+        hashes = [bytes([index]) * 16 for index in range(2)]
+        _save_two_pages(worker)
+        groups = [worker._namespaces[0].group(digest) for digest in hashes]
+    assert built[-1].group_ids == groups
+    assert built[-1].same_node is True
+    assert fake_store.put_options == [((built[-1],), {})]
 
 
 @pytest.mark.parametrize("role", ["consumer", "capacity"])
@@ -2141,23 +2094,6 @@ def _untranslated_max_concurrency():
     return config
 
 
-@pytest.mark.parametrize(
-    "role, async_load, expected",
-    [
-        ("consumer", True, True),
-        ("both", True, True),
-        ("producer", True, False),
-        ("both", False, False),
-    ],
-)
-def test_scheduler_loads_async_follows_async_load_and_role(
-    store_config, role, async_load, expected
-):
-    set_pool_setting(store_config, role=role, async_load=async_load)
-    scheduler = make_scheduler(store_config)
-    assert scheduler.loads_async is expected
-
-
 def test_mooncake_declares_speculative_prefill_support():
     assert MooncakeStoreConnectorScheduler.supports_speculative_prefill is True
     assert MooncakeStoreConnectorWorker.supports_speculative_prefill is True
@@ -2658,22 +2594,6 @@ def test_worker_starts_async_loads_from_metadata(store_config, fake_store):
         assert fence.waited_for == [{9}]
         _saving, finished = worker.get_finished([], [9, 10])
         assert sorted(finished) == [9, 10]
-        assert worker.take_failed_async_load_requests() == set()
-
-
-def test_worker_queues_async_loads_handed_over_directly(store_config, fake_store):
-    """The scheduler adapter's early dispatch starts loads behind the fence it passes."""
-    enable_async_load(store_config)
-    with make_worker(fake_store, layout=make_layout()) as worker:
-        block_hash = b"\x0b" * 16
-        fake_store.objects.add(worker._namespaces[0].key(block_hash))
-        fence = AllocationFence(worker._store)
-        worker.queue_async_loads([RequestTransfers(5, [PageTransfer(block_hash, 0, 3)])], fence)
-        wait_async_idle(worker)
-
-        assert fence.waited_for == [{5}]
-        _saving, finished = worker.get_finished([], [5])
-        assert finished == [5]
         assert worker.take_failed_async_load_requests() == set()
 
 
@@ -3424,26 +3344,18 @@ class FakeWorker:
     def __init__(self, hit_blocks=0):
         self.hit_blocks = hit_blocks
         self.queries = []
-        #: The `record_stats` of each query, in order.
-        self.recorded = []
         #: Chain mode off, as on a worker without mooncake_store.host_tier_chain.
         self._chain = None
         #: What the last `wait_for_save` queued; see `submit_saves`.
         self.submitted = set()
-        #: Every `queue_async_loads` call: the transfers and the fence.
-        self.queued_async = []
 
-    def count_prefix_hit(self, block_hashes, record_stats=True):
+    def count_prefix_hit(self, block_hashes):
         self.queries.append(list(block_hashes))
-        self.recorded.append(record_stats)
         return min(self.hit_blocks, len(block_hashes))
 
     def take_submitted_saves(self):
         submitted, self.submitted = self.submitted, set()
         return submitted
-
-    def queue_async_loads(self, queued, fence):
-        self.queued_async.append((list(queued), fence))
 
 
 def submit_saves(scheduler, metadata):
@@ -4325,29 +4237,6 @@ def test_scheduler_sends_async_loads_through_metadata(store_config):
     assert take_async_loads(scheduler) == []
 
 
-def test_scheduler_dispatches_async_loads_to_its_own_worker_once(store_config):
-    """A load dispatched outside a batch goes to this rank's worker and leaves the metadata."""
-    scheduler = make_async_scheduler(store_config, hit_blocks=2)
-    request = make_request(1, list(range(5 * TOKENS_PER_BLOCK)))
-    assert scheduler.get_num_new_matched_tokens(request, 0) == (2 * TOKENS_PER_BLOCK, True)
-    settle_offer(scheduler, request, 2 * TOKENS_PER_BLOCK, [10, 11, 12, 13, 14])
-
-    def fence(request_ids):
-        return None
-
-    scheduler.dispatch_async_loads(fence)
-
-    ((queued, queued_fence),) = scheduler._worker.queued_async
-    (transfers,) = queued
-    assert transfers.request_id == 1
-    assert [page.page_index for page in transfers.pages] == [10, 11]
-    assert queued_fence is fence
-    # Neither the next metadata nor a second dispatch carries it again.
-    assert take_async_loads(scheduler) == []
-    scheduler.dispatch_async_loads(fence)
-    assert len(scheduler._worker.queued_async) == 1
-
-
 def test_scheduler_repeated_query_replaces_the_answer_and_queues_one_load(store_config):
     """Only the last answer counts, and exactly one asynchronous load is queued."""
     scheduler = make_async_scheduler(store_config, hit_blocks=2)
@@ -4529,50 +4418,6 @@ def test_scheduler_recomputes_after_failed_load_despite_persistent_store_hit(
     # The fallback belongs to this request, not the pool or other requests.
     healthy = make_request(2, tokens)
     assert scheduler.get_num_new_matched_tokens(healthy, 0) == (2 * TOKENS_PER_BLOCK, async_load)
-
-
-# ---- prefix probe ----
-
-
-@pytest.mark.parametrize("local", [0, TOKENS_PER_BLOCK])
-def test_probe_answers_what_the_lookup_offers_without_recording_it(store_config, local):
-    tokens = list(range(5 * TOKENS_PER_BLOCK))
-    probed = make_scheduler(store_config, hit_blocks=3)
-    looked_up = make_scheduler(store_config, hit_blocks=3)
-    offered, _ = looked_up.get_num_new_matched_tokens(make_request(1, tokens), local)
-    assert probed.probe_num_matched_tokens(make_request(1, tokens), local) == offered > 0
-    assert probed._worker.queries == looked_up._worker.queries
-    # The probe leaves the hit statistics alone; the lookup counts its hit.
-    assert set(probed._worker.recorded) == {False}
-    assert set(looked_up._worker.recorded) == {True}
-    assert probed._requests == {}
-
-
-@pytest.mark.parametrize("forget", ["request_finished", "request_reset"])
-def test_lookup_reuses_the_probe_chain_until_the_request_ends(store_config, forget):
-    tokens = list(range(5 * TOKENS_PER_BLOCK))
-    scheduler = make_scheduler(store_config, hit_blocks=2)
-    request = make_request(1, tokens)
-    scheduler.probe_num_matched_tokens(request, 0)
-    chain = scheduler._probe_chains[1]
-    assert scheduler.get_num_new_matched_tokens(request, 0)[0] == 2 * TOKENS_PER_BLOCK
-    assert scheduler._requests[1].chain is chain and scheduler._probe_chains == {}
-
-    other = make_request(2, tokens)
-    scheduler.probe_num_matched_tokens(other, 0)
-    if forget == "request_finished":
-        scheduler.request_finished(other, [])
-    else:
-        scheduler.request_reset(other)
-    assert scheduler._probe_chains == {}
-
-
-def test_probe_chain_cache_is_bounded(store_config, monkeypatch):
-    monkeypatch.setattr(scheduler_module, "PROBE_CHAIN_CACHE_SIZE", 2)
-    scheduler = make_scheduler(store_config, hit_blocks=2)
-    for request_id in (1, 2, 3):
-        scheduler.probe_num_matched_tokens(make_request(request_id, list(range(20))), 0)
-    assert list(scheduler._probe_chains) == [2, 3]
 
 
 # ---- cold-page codec ----

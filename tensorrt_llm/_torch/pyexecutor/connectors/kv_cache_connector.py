@@ -550,10 +550,6 @@ class KvCacheConnectorScheduler(ABC):
     #: independent block-key hits do not prove that. Save only blocks this pass
     #: computed, since allocated draft slots can extend past the computed range.
     supports_speculative_prefill: bool = False
-    #: Offered prefixes load asynchronously and `dispatch_async_loads` can start
-    #: them outside a batch, so the runtime may park a request at admission
-    #: while its load runs.
-    loads_async: bool = False
 
     def __init__(self, llm_args: TorchLlmArgs):
         self._llm_args = llm_args
@@ -623,18 +619,6 @@ class KvCacheConnectorScheduler(ABC):
             now, or None when it cannot tell without querying.
         """
         return None
-
-    def dispatch_async_loads(self, fence: AllocationFence) -> None:
-        """Hand the asynchronous loads queued since the last metadata build to this rank's worker.
-
-        Required when `loads_async` is True. Called on the rank that owns the
-        pages, for a request parked at admission: no metadata carries its load
-        in an iteration with nothing to run.
-
-        Args:
-            fence: The KV cache manager's allocation fence covering the pages.
-        """
-        raise NotImplementedError
 
     def reserve_prefix(
         self, request: LlmRequest, num_computed_tokens: int, reservation_id: int
@@ -1420,35 +1404,6 @@ class KvCacheConnectorManager(KvCacheConnectorManagerCpp):
             or request_id in self.pending_async_requests.loading
             or request_id in self.local_finished_async_requests.loading
         )
-
-    def can_park_async_loads(self) -> bool:
-        """Whether a first chunk whose load is asynchronous may be parked at admission.
-
-        Parking runs the query inside a scheduling pass whose call order differs
-        between ranks, so the query must run on the request's owner alone
-        (attention DP or a single rank; see `_run_on_leader`). The scheduler
-        must also start loads outside a batch (`loads_async`).
-        """
-        return (
-            self.scheduler is not None
-            and self.scheduler.loads_async is True
-            and (bool(self.enable_attention_dp) or mpi_world_size() == 1)
-        )
-
-    def start_parked_load(self, request: LlmRequest, fence: AllocationFence) -> None:
-        """Start the asynchronous load of a request parked at admission.
-
-        No scheduler output may be built this iteration, so the request's
-        matched-token adjustment is dropped here, as building one would for a
-        loading request. Never raises, so a scheduling pass cannot fail on one
-        attention-DP rank alone; a load that did not start is then reported by
-        `get_finished`.
-        """
-        self.scheduler_output_manager.external_loads.pop(request.request_id, None)
-        try:
-            self.scheduler.dispatch_async_loads(fence)
-        except RuntimeError as exc:
-            logger.warning(f"KV connector: asynchronous load dispatch failed: {exc}")
 
     def has_pending_loads(self) -> bool:
         return bool(

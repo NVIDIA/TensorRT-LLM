@@ -19,7 +19,7 @@ import time
 from collections import Counter
 from typing import Callable, Optional
 
-from tensorrt_llm._utils import env_switch, mpi_rank
+from tensorrt_llm._utils import env_switch
 from tensorrt_llm.llmapi.llm_args import (
     CapacitySchedulerPolicy,
     ContextChunkCapConfig,
@@ -685,12 +685,6 @@ class KVCacheV2Scheduler(RequestScheduler):
         self._ctx_decoder_held = False
         self._oop_gate_enabled = _env_switch("TRTLLM_CTX_OOP_RETRY_GATE", bool(ctx_oop_retry_gate))
         self._oop_gate_init()
-        # Whether a first chunk whose prefix the KV connector loads
-        # asynchronously is parked as soon as its pages are allocated
-        # (KVCacheManagerV2.park_for_async_connector_load), taking no batch
-        # slot or token budget. Resolved on the first pass with context work,
-        # once the connector's mode is final.
-        self._early_admission: Optional[bool] = None
 
     def _resolve_ctx_request_chunk_cap(self, raw: str) -> Optional[int]:
         try:
@@ -1412,9 +1406,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             else frozenset()
         )
 
-        if self._early_admission is None and pending_ctx:
-            self._early_admission = self._resolve_early_admission()
-        num_parked = 0
         if self._ctx_shortest_first and len(pending_ctx) > 1:
             pending_ctx = self._order_ctx_shortest_first(pending_ctx)
         starved_ctx: RequestList = []
@@ -1616,21 +1607,6 @@ class KVCacheV2Scheduler(RequestScheduler):
                             eligible_left += 1
                         ctx_requests.append(req)
                         continue
-                    if (
-                        self._early_admission
-                        and remote_mode is None
-                        and self.kv_cache_manager.park_for_async_connector_load(req)
-                    ):
-                        # Its pages stay held, but it takes no slot, tokens,
-                        # prefix contribution or snapshot row this pass.
-                        if (
-                            self._inforward_snapshot_rows
-                            and req.py_mamba_inforward_snapshot_point is not None
-                        ):
-                            req.py_mamba_inforward_snapshot_point = None
-                            self._inforward_snapshot_rows_left += 1
-                        num_parked += 1
-                        continue
                     has_chunking = has_chunking or chunking_flag
                     scheduled_ctx.append(req)
                     if self._prefix_wait_planner is not None:
@@ -1675,7 +1651,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             or evicted
             or recompute_paused
             or deferred_behind_contributor
-            or num_parked
             # A decoder-batching hold defers a request by one pass on purpose.
             or self._ctx_decoder_held
         )
@@ -1728,18 +1703,6 @@ class KVCacheV2Scheduler(RequestScheduler):
             disagg_candidates,
             has_chunking,
         )
-
-    def _resolve_early_admission(self) -> bool:
-        """Whether admitted first chunks may be parked for their connector load."""
-        enabled = (
-            self.cross_kv_cache_manager is None
-            and self.peft_cache_manager is None
-            and not self.has_cp_helix
-            and self.kv_cache_manager.can_park_for_connector_load() is True
-        )
-        if enabled:
-            logger.info(f"KV connector early admission enabled on rank {mpi_rank()}")
-        return enabled
 
     # ---- Long-prefill demotion ----
 
