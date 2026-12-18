@@ -14,6 +14,7 @@
 # limitations under the License.
 import io
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 from types import SimpleNamespace
@@ -505,6 +506,306 @@ def _perf_item(rid, num_out, decoding_iteration, start_ns=0):
         decoding_iteration=decoding_iteration,
         time_on_first_token=start_ns + 100,
     )
+
+
+def _bench_kv_checkpoint_config(checkpoint, *, quant_config=None, **pretrained):
+    """Build a ModelConfig stub for the synthetic bench checkpoint."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+
+    quant_config = quant_config or QuantConfig(quant_algo=QuantAlgo.NVFP4)
+
+    def load_config(model, checkpoint_format=None, trust_remote_code=True, **kwargs):
+        assert Path(model) == checkpoint
+        kwargs.pop("model_kwargs", None)  # ModelConfig.from_pretrained consumes this.
+        return ModelConfig(
+            pretrained_config=SimpleNamespace(
+                architectures=["BenchTestArchitecture"],
+                torch_dtype=torch.bfloat16,
+                **pretrained,
+            ),
+            quant_config=quant_config,
+            **kwargs,
+        )
+
+    return load_config
+
+
+def _patch_bench_kv_env(
+    monkeypatch, load_config, *, route=None, model_class=None, loader=None, sm_version=107
+):
+    """Install the checkpoint, routing and SM patches used by bench sizing tests."""
+    from tensorrt_llm._torch.model_config import ModelConfig
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm._torch.models.modeling_utils import MODEL_CLASS_MAPPING
+    from tensorrt_llm._torch.pyexecutor import model_loader
+    from tensorrt_llm.bench.benchmark.utils import general
+    from tensorrt_llm.bench.tuning import settings as tuning_settings
+
+    if model_class is not None:
+        monkeypatch.setitem(MODEL_CLASS_MAPPING, "BenchTestArchitecture", model_class)
+    if route is not None:
+        monkeypatch.setattr(
+            _router_index, "registered_routes", lambda: {"BenchTestArchitecture": route}
+        )
+    if loader is not None:
+        monkeypatch.setattr(
+            tuning_settings, "construct_checkpoint_loader", lambda *args, **kwargs: loader
+        )
+    monkeypatch.setattr(ModelConfig, "from_pretrained", load_config)
+    monkeypatch.setattr(general, "load_runtime_model_config", load_config)
+    monkeypatch.setattr(_router_index, "_RESOLVED_MODES", {})
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda: (10, 7))
+    monkeypatch.setattr(tuning_settings, "get_sm_version", lambda: sm_version)
+    monkeypatch.setattr(model_loader, "get_sm_version", lambda: sm_version)
+    return general
+
+
+def _run_bench_settings(tmp_path, monkeypatch, general, yaml_text, checkpoint):
+    """Run get_settings with the sizing hook mocked and return that mock."""
+    metadata = mock.Mock(max_isl=8, avg_isl=8, avg_osl=4)
+    yaml_options = tmp_path / "extra.yaml"
+    yaml_options.write_text(yaml_text)
+    params = {
+        "tp": 4,
+        "ep": 4,
+        "pp": 1,
+        "gpus_per_node": 4,
+        "extra_llm_api_options": yaml_options,
+    }
+    monkeypatch.setattr(general, "get_model_config", mock.Mock())
+    size = mock.Mock(return_value=(8, 128))
+    monkeypatch.setattr(general, "get_benchmark_engine_settings", size)
+    general.get_settings(
+        params,
+        metadata,
+        "model",
+        checkpoint,
+        explicit_cli_keys={"tensor_parallel_size", "moe_expert_parallel_size"},
+    )
+    return size
+
+
+@pytest.mark.parametrize(
+    ("mode", "attention_dp", "autotune", "moe_option", "kv_cache_dtype", "expected"),
+    [
+        ("auto", True, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.NVFP4),
+        ("require", True, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.NVFP4),
+        ("auto", False, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.FP8),
+        ("auto", True, True, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.FP8),
+        ("off", True, False, "backend: MEGAMOE_CUTEDSL", "nvfp4", QuantAlgo.FP8),
+        ("auto", True, False, "tactic: cutlass", "nvfp4", QuantAlgo.FP8),
+        ("auto", True, False, "backend: MEGAMOE_CUTEDSL", "auto", QuantAlgo.NVFP4),
+    ],
+)
+def test_bench_kv_cache_quant_uses_modeling_v2_target(
+    tmp_path, monkeypatch, mode, attention_dp, autotune, moe_option, kv_cache_dtype, expected
+):
+    """Automatic sizing uses the same target and effective KV dtype as the engine."""
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+    from tensorrt_llm._torch.pyexecutor import model_loader
+
+    class BuiltinModel:
+        pass
+
+    class Nvfp4Target:
+        supports_nvfp4_kv_cache = True
+
+    def route(config, llm_args, capability):
+        assert capability == (10, 7)
+        assert config.mapping.tp_size == config.mapping.moe_ep_size == 4
+        assert config.moe_backend == llm_args.moe_config.backend
+        assert llm_args.kv_cache_config.dtype == kv_cache_dtype
+        if not config.mapping.enable_attention_dp:
+            raise _router_index.NoTarget("requires attention DP")
+        if os.environ.get("MEGAMOE_TACTIC_AUTOTUNE") == "1":
+            raise _router_index.NoTarget("incompatible with tactic autotune")
+        return Nvfp4Target
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    load_config = _bench_kv_checkpoint_config(
+        checkpoint,
+        quant_config=QuantConfig(
+            quant_algo=QuantAlgo.NVFP4,
+            kv_cache_quant_algo=QuantAlgo.NVFP4 if kv_cache_dtype == "auto" else None,
+        ),
+    )
+    general = _patch_bench_kv_env(monkeypatch, load_config, route=route, model_class=BuiltinModel)
+    monkeypatch.delenv("MEGAMOE_TACTIC_AUTOTUNE", raising=False)
+    # The target's capability, not the built-in attention backend, permits NVFP4.
+    monkeypatch.setattr(model_loader, "supports_fp4_mla_attention", lambda config: False)
+    size = _run_bench_settings(
+        tmp_path,
+        monkeypatch,
+        general,
+        f"modeling_v2: '{mode}'\nenable_attention_dp: {str(attention_dp).lower()}\n"
+        f"moe_config: {{{moe_option}}}\nkv_cache_config: {{dtype: {kv_cache_dtype}}}\n"
+        "tensor_parallel_size: 2\nmoe_expert_parallel_size: 2\n"
+        f"env_overrides: {{MEGAMOE_TACTIC_AUTOTUNE: '{int(autotune)}'}}\n",
+        checkpoint,
+    )
+    actual = size.call_args.args[1].kv_cache_quant_algo
+    assert actual == expected
+    assert "MEGAMOE_TACTIC_AUTOTUNE" not in os.environ
+
+
+@pytest.mark.parametrize(
+    ("mode", "sparse_algorithm", "attn_backend", "mla", "expected"),
+    [
+        ("auto", "dsa", None, False, QuantAlgo.NVFP4),
+        ("off", "dsa", None, False, QuantAlgo.NVFP4),
+        ("auto", "minimax_m3", None, False, QuantAlgo.NVFP4),
+        ("auto", None, "FLASHINFER", True, QuantAlgo.FP8),
+    ],
+)
+def test_bench_kv_cache_quant_uses_loaded_config_without_target(
+    tmp_path, monkeypatch, mode, sparse_algorithm, attn_backend, mla, expected
+):
+    """Validate the loaded routing config even when no target is selected."""
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+
+    class BuiltinModel:
+        pass
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    pretrained = {"kv_lora_rank": 512, "qk_rope_head_dim": 64} if mla else {}
+
+    def route(config, llm_args, capability):
+        assert capability == (10, 7)
+        if sparse_algorithm is not None:
+            assert config.sparse_attention_config is not None
+            assert config.sparse_attention_config.algorithm == sparse_algorithm
+        if attn_backend is not None:
+            assert config.attn_backend == attn_backend
+        raise _router_index.NoTarget("requires attention DP")
+
+    if sparse_algorithm == "minimax_m3":
+        sparse_option = "sparse_attention_config: {algorithm: minimax_m3, implementation: msa}\n"
+    elif sparse_algorithm == "dsa":
+        sparse_option = "sparse_attention_config: {algorithm: dsa}\n"
+    else:
+        sparse_option = ""
+    load_config = _bench_kv_checkpoint_config(checkpoint, **pretrained)
+    general = _patch_bench_kv_env(monkeypatch, load_config, route=route, model_class=BuiltinModel)
+    size = _run_bench_settings(
+        tmp_path,
+        monkeypatch,
+        general,
+        f"modeling_v2: '{mode}'\nenable_attention_dp: false\n"
+        "moe_config: {backend: MEGAMOE_CUTEDSL}\nkv_cache_config: {dtype: nvfp4}\n"
+        f"{sparse_option}"
+        + (f"attn_backend: {attn_backend}\n" if attn_backend else "")
+        + "tensor_parallel_size: 2\nmoe_expert_parallel_size: 2\n",
+        checkpoint,
+    )
+    assert size.call_args.args[1].kv_cache_quant_algo == expected
+
+
+def test_bench_kv_cache_quant_applies_defaults_with_env_and_adapter(tmp_path, monkeypatch):
+    """Apply model defaults under env overrides and forward adapter settings to routing."""
+    observed_env = []
+
+    class BuiltinModel:
+        @classmethod
+        def get_model_defaults(cls, llm_args):
+            observed_env.append(os.environ.get("MEGAMOE_TACTIC_AUTOTUNE"))
+            return {"moe_config": {"backend": "MEGAMOE_CUTEDSL"}}
+
+    class Nvfp4Target:
+        supports_nvfp4_kv_cache = True
+
+    def route(config, llm_args, capability):
+        assert config.moe_backend == "MEGAMOE_CUTEDSL"
+        assert config.disable_mm_encoder is True
+        assert config.lora_config is not None
+        assert config.lora_config.lora_target_modules == ["attn_q"]
+        assert os.environ.get("MEGAMOE_TACTIC_AUTOTUNE") == "0"
+        return Nvfp4Target
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    adapter = tmp_path / "adapter"
+    load_config = _bench_kv_checkpoint_config(checkpoint)
+    general = _patch_bench_kv_env(monkeypatch, load_config, route=route, model_class=BuiltinModel)
+    monkeypatch.setenv("MEGAMOE_TACTIC_AUTOTUNE", "keep")
+    size = _run_bench_settings(
+        tmp_path,
+        monkeypatch,
+        general,
+        "modeling_v2: 'auto'\nenable_attention_dp: true\n"
+        "disable_mm_encoder: true\n"
+        f"lora_config: {{lora_dir: [{json.dumps(str(adapter))}], lora_target_modules: ['attn_q']}}\n"
+        "kv_cache_config: {dtype: nvfp4}\n"
+        "tensor_parallel_size: 2\nmoe_expert_parallel_size: 2\n"
+        "env_overrides: {MEGAMOE_TACTIC_AUTOTUNE: '0'}\n",
+        checkpoint,
+    )
+    assert observed_env == ["0"]
+    assert os.environ["MEGAMOE_TACTIC_AUTOTUNE"] == "keep"
+    assert size.call_args.args[1].kv_cache_quant_algo == QuantAlgo.NVFP4
+
+
+def test_bench_kv_cache_quant_propagates_require_error_and_cleans_up(tmp_path, monkeypatch):
+    """Propagate a require-mode rejection, clean up the loader and restore env."""
+    from tensorrt_llm._torch.modeling_v2 import _router_index
+
+    class BuiltinModel:
+        pass
+
+    def route(config, llm_args, capability):
+        raise _router_index.NoTarget("requires attention DP")
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    load_config = _bench_kv_checkpoint_config(checkpoint)
+    loader = mock.Mock()
+    loader.load_config.side_effect = load_config
+    general = _patch_bench_kv_env(
+        monkeypatch,
+        load_config,
+        route=route,
+        model_class=BuiltinModel,
+        loader=loader,
+    )
+    monkeypatch.setenv("MEGAMOE_TACTIC_AUTOTUNE", "keep")
+    with pytest.raises(ValueError, match="modeling_v2='require'"):
+        _run_bench_settings(
+            tmp_path,
+            monkeypatch,
+            general,
+            "modeling_v2: 'require'\nenable_attention_dp: false\n"
+            "moe_config: {backend: MEGAMOE_CUTEDSL}\nkv_cache_config: {dtype: nvfp4}\n"
+            "tensor_parallel_size: 2\nmoe_expert_parallel_size: 2\n"
+            "env_overrides: {MEGAMOE_TACTIC_AUTOTUNE: '0'}\n",
+            checkpoint,
+        )
+    loader.cleanup.assert_called_once_with()
+    assert os.environ["MEGAMOE_TACTIC_AUTOTUNE"] == "keep"
+
+
+def test_bench_kv_cache_quant_skips_target_routing_off_sm107(tmp_path, monkeypatch):
+    """Only SM107 needs the modeling_v2 target for NVFP4 fallback sizing."""
+    from tensorrt_llm.bench.tuning import settings as tuning_settings
+
+    checkpoint = tmp_path / "checkpoint"
+    checkpoint.mkdir()
+    load_config = _bench_kv_checkpoint_config(checkpoint)
+    resolve = mock.Mock(side_effect=AssertionError("SM90 must not route a target"))
+    monkeypatch.setattr(tuning_settings, "modeling_v2_resolve", resolve)
+    general = _patch_bench_kv_env(monkeypatch, load_config, sm_version=90)
+    size = _run_bench_settings(
+        tmp_path,
+        monkeypatch,
+        general,
+        "modeling_v2: 'auto'\nenable_attention_dp: true\n"
+        "moe_config: {backend: MEGAMOE_CUTEDSL}\nkv_cache_config: {dtype: nvfp4}\n"
+        "tensor_parallel_size: 2\nmoe_expert_parallel_size: 2\n",
+        checkpoint,
+    )
+    resolve.assert_not_called()
+    assert size.call_args.args[1].kv_cache_quant_algo == QuantAlgo.NVFP4
 
 
 @pytest.mark.parametrize(
