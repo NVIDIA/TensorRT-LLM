@@ -1653,7 +1653,6 @@ def _qwen_media_tokenizer():
 @pytest.mark.parametrize("model", ["qwen2", "qwen2.5", "qwen3"])
 def test_qwen_media_prefix_cache(model, monkeypatch) -> None:
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "1")
     base = _make_qwen_media_processor(model, _qwen_media_tokenizer())
     outer = copy.deepcopy(base.processor.tokenizer)
     outer.add_tokens(["caller_only"])
@@ -1702,22 +1701,21 @@ def test_qwen_media_prefix_cache(model, monkeypatch) -> None:
     actual = on(request, SamplingParams())
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert actual[0] == ids and cache.hits == 3
-    # Change the prefix between the bucket key and the final 256-character probe.
+    # Editing the first segment leaves the others intact.
     check(prompt[:36] + "edit" + prompt[40:])
     check(prompt)
-    assert cache.misses == 3
+    assert (cache.hits, cache.misses) == (5, 1)
     # NFC can compose a letter across more than a token overlap of combining marks.
     tail = prompt + "A" + "\u0334" * 200
     check(tail)
     check(tail + "\u0301")
     check(system + history + history + frame)
-    assert cache.hits == 6
+    assert cache.hits == 8
 
 
 @pytest.mark.cpu_only
-def test_qwen_media_prefix_cache_checkpoints(monkeypatch) -> None:
+def test_qwen_media_prefix_cache_segments(monkeypatch) -> None:
     monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "32")
-    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "1")
     off = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
     on = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer())
     modeling_qwen2vl._QwenMediaTokenizer.install(on.processor)
@@ -1740,16 +1738,23 @@ def test_qwen_media_prefix_cache_checkpoints(monkeypatch) -> None:
 
     check(first, image)
     pads = check(two, image, image).count(off.config.image_token_id) // 2
-    expanded = three.replace("<|image_pad|>", "<|image_pad|>" * pads)
-    match = cache._lookup(expanded)
-    assert match and match.split_char == expanded.index("<|image_pad|>", expanded.index("한글"))
-    ids = check(three, image, image, image)
-    check(shared + "B" + frame, image)
-    assert (cache.hits, cache.divergent_hits) == (3, 1)
-    check(three, image, image, image)
-    resized = check(three, image, large, image)
+    adapter = on.processor.tokenizer
+    with patch.object(adapter, "_plain", wraps=adapter._plain) as encode:
+        ids = check(three, image, image, image)
+        # Repeated images reuse the expanded pads, even at a new position.
+        encode.assert_not_called()
+        encode.reset_mock()
+        check(shared + "B" + frame, image)
+        assert encode.call_args.args[0] == ["user\nB<|vision_start|>"]
+        encode.reset_mock()
+        resized = check(three, image, large, image)
+        assert len(encode.call_args.args[0]) == 1
+        check(three.replace("한글", "edited"), image, large, image)
     assert resized.count(off.config.image_token_id) > 3 * pads
-    check(three.replace(user + frame, user + "removed", 1), image, image)
+    with patch.object(adapter, "_plain", wraps=adapter._plain) as encode:
+        check(three.replace(user + frame, user + "removed", 1), image, image)
+        # Reuse the later message and image after the deletion.
+        assert encode.call_args.args[0] == ["user\nremoved<|im_start|>"]
     check(three, image, image, image)
     check(three.replace("한글", "edited"), image, image, image)
     literal = three.replace(
@@ -1761,6 +1766,23 @@ def test_qwen_media_prefix_cache_checkpoints(monkeypatch) -> None:
     hits = cache.hits
     check(early, image, large)
     assert cache.hits == hits + 1 and not cache.disabled
+
+
+@pytest.mark.cpu_only
+def test_qwen_media_prefix_cache_eviction(monkeypatch) -> None:
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_ENTRIES", "2")
+    monkeypatch.setenv("TLLM_PREFIX_TOKEN_CACHE_MIN_CHARS", "1")
+    hf = _make_qwen_media_processor("qwen3", _qwen_media_tokenizer()).processor
+    modeling_qwen2vl._QwenMediaTokenizer.install(hf)
+    cache = hf.tokenizer._cache
+    tokenizer = hf.tokenizer._plain
+    shared = "system<|im_start|>"
+    for tail in ("a", "b", "a"):
+        text = shared + tail
+        assert cache.encode(tokenizer, text) == tokenizer.encode(text, add_special_tokens=False)
+        assert len(cache._entries) == 2 and cache._total_chars == len(text)
+        assert set(cache._lookup_segments([shared, "a", "b"])) == {shared, tail}
+    assert (cache.hits, cache.misses) == (2, 1)
 
 
 @pytest.mark.cpu_only

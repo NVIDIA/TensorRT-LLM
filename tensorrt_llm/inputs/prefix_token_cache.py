@@ -431,8 +431,9 @@ class _Entry:
     split_token: int
     split_char: int
     probe: str  # the PROBE_CHARS characters of ``text`` before ``split_char``
-    # Divergent prompts can resume at these paired token and character indices.
-    # The text cache uses regular intervals. The boundary cache uses isolated markers.
+    # Where a prompt that diverges from ``text`` can be re-tokenized from: the
+    # first token of the character holding every ``checkpoint_tokens``-th token
+    # (0, C, 2C, ...), and the start character of that token.
     checkpoint_token_indices: array  # int32
     checkpoint_chars: array  # int32
 
@@ -779,8 +780,6 @@ class PrefixTokenCache:
         return tail_tokens > 2 * self._config.checkpoint_tokens
 
     def _divergent_match(self, eid: int, entry: _Entry, text: str) -> _Match | None:
-        if not entry.checkpoint_chars:
-            return None
         common = _common_prefix_len(entry.text, text)
         # The checkpoint after the split must start inside the common prefix.
         index = bisect.bisect_left(entry.checkpoint_chars, common) - 2
@@ -843,61 +842,59 @@ class PrefixTokenCache:
 
 
 class BoundaryPrefixTokenCache(PrefixTokenCache):
-    """Reuse prefixes that end at isolated added tokens.
+    """Reuse exact segments of an expanded prompt, including segments after edits.
 
-    The caller supplies text through the last marker. The tokenizer extracts
-    each marker before normalization, so normalization and merges cannot cross it.
+    The tokenizer must isolate each marker before normalization and BPE merges.
+    Each segment occupies one entry in the local LRU.
     """
 
     def __init__(self, config: PrefixTokenCacheConfig, markers: tuple[str, ...]) -> None:
         super().__init__(config)
         self._markers = re.compile("|".join(map(re.escape, markers)))
 
-    def _divergent_match(self, eid: int, entry: _Entry, text: str) -> _Match | None:
-        common = _common_prefix_len(entry.text, text)
-        index = bisect.bisect_right(entry.checkpoint_chars, common) - 1
-        if index < 0:
-            return None
-        return _Match(
-            eid, entry, entry.checkpoint_token_indices[index], entry.checkpoint_chars[index], False
-        )
+    def _bucket_key(self, text: str) -> int:
+        return hash(text)
 
-    def _encode(self, tokenizer: OffsetTokenizer, text: str) -> list[int]:
-        match = self._lookup(text)
-        if match is None:
-            start, ids = 0, []
-            tokens, chars = array("i"), array("i")
-        else:
-            start = match.split_char
-            ids = match.entry.ids[: match.split_token].tolist()
-            kept = bisect.bisect_right(match.entry.checkpoint_chars, start)
-            tokens = match.entry.checkpoint_token_indices[:kept]
-            chars = match.entry.checkpoint_chars[:kept]
-        # Encode through each marker to count IDs without collecting per-token offsets.
-        cursor = start
-        for marker in self._markers.finditer(text, max(start, self._config.min_chars)):
-            end = marker.end()
-            part = tokenizer(
-                text[cursor:end], add_special_tokens=False, return_offsets_mapping=False
-            )
-            ids.extend(part["input_ids"])
-            tokens.append(len(ids))
-            chars.append(end)
-            cursor = end
-        if cursor != len(text):
-            raise ValueError("The cached prefix must end at an isolated marker")
+    def _lookup_segments(self, parts: list[str]) -> dict[str, array]:
+        found = {}
         with self._lock:
-            if match is None:
-                self.misses += 1
-            else:
+            for part in parts:
+                for eid, entry in self._buckets.get(self._bucket_key(part), {}).items():
+                    if entry.text == part:
+                        self._entries.move_to_end(eid)
+                        found[part] = entry.ids
+                        break
+        return found
+
+    def _encode(self, tokenizer: Callable[..., Mapping[str, Sequence]], text: str) -> list[int]:
+        parts = []
+        start = 0
+        for marker in self._markers.finditer(text):
+            parts.append(text[start : marker.end()])
+            start = marker.end()
+        if start < len(text):
+            parts.append(text[start:])
+
+        found = self._lookup_segments(parts)
+        missing = list(dict.fromkeys(part for part in parts if part not in found))
+        # Batch distinct misses outside the lock. Local references survive eviction.
+        if missing:
+            encoded = tokenizer(missing, add_special_tokens=False, return_attention_mask=False)
+            fresh = dict(zip(missing, encoded["input_ids"], strict=True))
+        else:
+            fresh = {}
+        with self._lock:
+            if found:
                 self.hits += 1
-                self.divergent_hits += not match.extends
-                if start == len(text):
-                    return ids
-                if match.extends:
-                    self._remove(match.eid)
-            self._insert(text, ids, len(ids), len(text), tokens, chars)
-        return ids
+            else:
+                self.misses += 1
+            for part, ids in fresh.items():
+                self._insert(part, ids, len(ids), len(part), array("i"), array("i"))
+
+        result = []
+        for part in parts:
+            result.extend(found[part].tolist() if part in found else fresh[part])
+        return result
 
 
 def _common_prefix_len(a: str, b: str) -> int:

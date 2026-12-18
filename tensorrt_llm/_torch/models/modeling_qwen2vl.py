@@ -101,8 +101,9 @@ if TYPE_CHECKING:
 class _QwenMediaTokenizer:
     """Reuse rendered history after HF expands the media placeholders."""
 
-    _MESSAGE = "<|im_start|>"
     _VISION = "<|vision_start|>"
+    _MESSAGE = "<|im_start|>"
+    _MARKERS = (_MESSAGE, _VISION, "<|vision_end|>")
 
     def __init__(self, tokenizer: AutoTokenizer) -> None:
         self._tokenizer = tokenizer
@@ -111,8 +112,7 @@ class _QwenMediaTokenizer:
         self._plain = copy.deepcopy(tokenizer)
         config = PrefixTokenCacheConfig.from_env()
         self._min_chars = config.min_chars
-        self._cache = BoundaryPrefixTokenCache(config,
-                                               (self._MESSAGE, self._VISION))
+        self._cache = BoundaryPrefixTokenCache(config, self._MARKERS)
 
     @classmethod
     def install(cls, processor: AutoProcessor) -> None:
@@ -157,7 +157,7 @@ class _QwenMediaTokenizer:
         if any(t.normalized or t.single_word or t.lstrip or t.rstrip
                or not re.fullmatch(r"<[^<>]+>", t.content) for t in added):
             return
-        if {cls._MESSAGE, cls._VISION} <= {t.content for t in added}:
+        if set(cls._MARKERS) <= {t.content for t in added}:
             processor.tokenizer = cls(tokenizer)
 
     def __getattr__(self, name: str) -> Any:
@@ -182,13 +182,7 @@ class _QwenMediaTokenizer:
             vision = prompt.rfind(self._VISION)
             message = prompt.rfind(self._MESSAGE)
             if vision >= 0 and max(vision, message) >= self._min_chars:
-                end = max(vision + len(self._VISION),
-                          message + len(self._MESSAGE))
-                ids = self._cache.encode(self._plain, prompt[:end])
-                if end < len(prompt):
-                    ids.extend(
-                        self._plain.encode(prompt[end:],
-                                           add_special_tokens=False))
+                ids = self._cache.encode(self._plain, prompt)
                 # Padding to the longest sequence adds nothing to a singleton.
                 return {"input_ids": [ids], "attention_mask": [[1] * len(ids)]}
         return self._tokenizer(*args, **kwargs)

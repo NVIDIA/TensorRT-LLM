@@ -105,9 +105,10 @@ fails loudly rather than silently disabling a feature you turned on.
 ### Qwen-VL media requests
 
 The same switch enables prefix reuse for compatible Qwen2-VL, Qwen2.5-VL and Qwen3-VL processors.
-Hugging Face expands the media placeholders first. The cache records token positions at isolated message and vision markers after the minimum character count.
-An unchanged prefix can include earlier images. A history edit or a change in the number of image placeholders can shorten that prefix.
-The processor reuses IDs through a marker in the common prefix and tokenizes the remaining text.
+Hugging Face expands the media placeholders first. The cache splits eligible prompts after isolated message and vision markers.
+Each segment uses one cache entry. Its entire expanded text must match for the processor to reuse its IDs.
+Dropping an image or editing a message preserves reuse of unchanged segments on either side.
+The processor tokenizes all distinct missing segments in one batch. It still processes the media on every request.
 Unsupported tokenizers and custom text options, such as truncation, use the original tokenizer call.
 
 The media processor can use a different tokenizer from the text processor.
