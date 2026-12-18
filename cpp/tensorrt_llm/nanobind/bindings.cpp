@@ -32,6 +32,7 @@
 #include <torch/extension.h>
 #include <vector>
 
+#include "direct_grpc/ringBridge.h"
 #include "engineWire.h"
 #include "tensorrt_llm/batch_manager/peftCacheManagerConfig.h"
 #include "tensorrt_llm/common/cudaArchitectures.h"
@@ -53,6 +54,7 @@
 #include "tensorrt_llm/nanobind/common/tllmExceptions.h"
 #include "tensorrt_llm/nanobind/csa2HostPrep/csa2HostPrep.h"
 #include "tensorrt_llm/nanobind/executor/bindings.h"
+#include "tensorrt_llm/nanobind/genHost/genHost.h"
 #include "tensorrt_llm/nanobind/kvCacheCompression/bindings.h"
 #include "tensorrt_llm/nanobind/process_group/bindings.h"
 #include "tensorrt_llm/nanobind/runtime/bindings.h"
@@ -207,6 +209,7 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
 
     auto buildInfo = m.def_submodule("BuildInfo");
     buildInfo.attr("ENABLE_MULTI_DEVICE") = nb::int_(ENABLE_MULTI_DEVICE);
+    buildInfo.attr("ENABLE_TORCH_DIST_NVLS") = nb::bool_(ENABLE_MULTI_DEVICE && !ENABLE_NVSHMEM);
     buildInfo.attr("ENABLE_NCCL_PROFILING") = nb::bool_(TRTLLM_ENABLE_NCCL_PROFILING);
     buildInfo.attr("ENABLE_NANOBIND_PROFILING") = nb::bool_(TRTLLM_ENABLE_NANOBIND_PROFILING != 0);
 
@@ -577,9 +580,14 @@ NB_MODULE(TRTLLM_NB_MODULE, m)
     auto mEngineWire = mInternal.def_submodule("engine_wire", "Native codec of the trtllm.engine.v1 wire");
     tensorrt_llm::nanobind::engine_wire::initBindings(mEngineWire);
 
+    auto mDirectRing = mInternal.def_submodule("_direct_ring", "Lock-free ring bridge for direct rank-0 gRPC");
+    tensorrt_llm::nanobind::direct_ring::initDirectRingBindings(mDirectRing);
+
     auto mCsa2HostPrep
         = mInternal.def_submodule("csa2_host_prep", "CSA2 and forward host preparation internal bindings");
     tensorrt_llm::nanobind::csa2_host_prep::initBindings(mCsa2HostPrep);
+    auto mGenHost = mInternal.def_submodule("gen_host", "Generation host scheduling");
+    tensorrt_llm::nanobind::gen_host::initBindings(mGenHost);
 
     // NVLS allocators
     nb::class_<tr::IpcNvlsHandle>(m, "IpcNvlsHandle")

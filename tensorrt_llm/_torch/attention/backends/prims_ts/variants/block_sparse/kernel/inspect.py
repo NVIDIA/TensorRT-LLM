@@ -1,5 +1,3 @@
-# Copyright (c) 2026, NVIDIA CORPORATION. All rights reserved.
-# Modified by TensorRT-LLM (see 3rdparty/vendor_patches/flashinfer-prims-ts.patch).
 # Copyright (c) 2026 by FlashInfer team.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,7 +33,6 @@ from dataclasses import dataclass
 import cutlass
 import cutlass.cute as cute
 from ....compile_cache import build_and_load_attention_kernel
-from ...._worktile_scope import with_scalar_work_tile_info
 
 import torch
 from cuda.bindings import driver as cuda_drv
@@ -350,7 +347,6 @@ class PagedBlockSparseInspectCompileSpec:
 
 
 @functools.cache
-@with_scalar_work_tile_info
 def compile_block_sparse_inspection(
     *,
     device_index: int,
@@ -414,7 +410,6 @@ def compile_block_sparse_inspection(
 
 
 @functools.cache
-@with_scalar_work_tile_info
 def compile_paged_block_sparse_metadata_inspection(
     *,
     device_index: int,

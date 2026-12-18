@@ -163,6 +163,13 @@ message RowExtra {
   // Optional intermediate streaming metrics (timing / speculative decoding counters) carried on
   // non-final rows when the request requested them before SEQ_FINAL.
   StepMetrics step_metrics = 6;
+
+  // Encoder outputs forwarded to a prefill worker. Each descriptor is a lease
+  // on an external tensor and appears only once per request.
+  repeated ExternalTensorHandle mm_embedding_handles = 7;
+  ExternalTensorHandle mrope_position_ids_handle = 8;
+  ExternalTensorHandle mrope_position_deltas_handle = 9;
+  bool has_empty_mm_embedding_handles = 10;
 }
 
 // ============================================================================

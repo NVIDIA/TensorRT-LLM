@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+from collections.abc import Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from enum import Enum
@@ -122,7 +123,18 @@ class CopySite(CopySiteEnum):
     ATTN_KV_LENS = ("attn.kv_lens", Direction.H2D)
     ATTN_PROMPT_LENS = ("attn.prompt_lens", Direction.H2D)
     CSA2_STEADY_TABLE_COLUMNS = ("csa2.steady_table_columns", Direction.H2D)
+    # Recurrent pool slots follow scheduled order, metadata slots follow forward order.
+    RECURRENT_STATE_INDICES = ("recurrent.state_indices", Direction.H2D)
+    RECURRENT_DUMMY_MASK = ("recurrent.dummy_mask", Direction.H2D)
+    RECURRENT_REGION_INDICES = ("recurrent.region_indices", Direction.H2D)
+    RECURRENT_METADATA_INDICES = ("recurrent.metadata_indices", Direction.H2D)
+    RECURRENT_REPLAY_INDICES = ("recurrent.replay_indices", Direction.H2D)
+    RECURRENT_HAS_INITIAL_STATES = ("recurrent.has_initial_states", Direction.H2D)
+    RECURRENT_SLOT_IDS = ("recurrent.slot_ids", Direction.H2D)
+    RECURRENT_SLOT_SEEDS = ("recurrent.slot_seeds", Direction.H2D)
     # SpecMetadata: the one-model speculative sampler's per-step Philox seeds and offsets (first read by the forward).
+    SPEC_REAL_DRAFT_ROWS = ("spec.real_draft_rows", Direction.H2D)
+    SPEC_DRAFT_PROB_LENS = ("spec.draft_prob_lens", Direction.H2D)
     SPEC_RNG_REQUEST_SEEDS = ("spec.rng_request_seeds", Direction.H2D)
     SPEC_RNG_REQUEST_OFFSETS = ("spec.rng_request_offsets", Direction.H2D)
     SPEC_RNG_SEEDS = ("spec.rng_seeds", Direction.H2D)
@@ -413,6 +425,7 @@ class _Pack:
         self.staged: list[torch.Tensor] = []
         # The tensors of the segment in the graph window, kept alive until the replay that issues them is queued.
         self.graph_staged: list[torch.Tensor] = []
+        self.graph_drops: list[Callable[[], None]] = []
         # The callers' on_drop callbacks of the segment's copies, called if the pack is discarded.
         self.drops: list[Callable[[], None]] = []
         # Check mode: (site, destination) of every staged copy, and (site, source, snapshot) of every device copy.
@@ -553,6 +566,7 @@ class _Pack:
 
     def on_graph_replay(self) -> None:
         """Release the window's operands once the graph reading their addresses has been queued."""
+        self.graph_drops.clear()
         if self.graph_staged:
             stream = torch.cuda.current_stream(self.dev.device)
             for tensor in self.graph_staged:
@@ -728,6 +742,7 @@ class _Pack:
                 self._verify()
             if self._fill_graph_window():
                 self.graph_staged.extend(self.staged)
+                self.graph_drops.extend(self.drops)
                 self._clear()
                 return
             self.quiesce_graph_window()
@@ -735,7 +750,10 @@ class _Pack:
 
     def discard(self) -> None:
         """Close the pack without issuing it (its step failed); the unissued copies' on_drop callbacks run."""
-        drops = list(self.drops)
+        self.quiesce_graph_window()
+        drops = self.graph_drops + self.drops
+        self.graph_drops.clear()
+        self.graph_staged.clear()
         self.open = False
         self.seg = 0
         self._clear()
@@ -920,12 +938,22 @@ def _check_unchanged_copy(
             f"{_site_name(site)}: unchanged=True during CUDA graph capture; a captured copy reruns on every "
             "replay, so it must be issued (and not recorded as skippable)"
         )
-    if CHECK_MODE and not (copier is not None and copier.writes_pending(dst)):
-        if not torch.equal(dst.cpu(), src.to(device="cpu", dtype=dst.dtype)):
-            raise RuntimeError(
-                f"{CHECK_ENV}: copy {_site_name(site)} was passed unchanged=True, but its destination holds other "
-                "values; something else writes this destination, or the owner's record is stale"
-            )
+    if CHECK_MODE:
+        _verify_upload(dst, src, copier, f"copy {_site_name(site)} was passed unchanged=True")
+
+
+def _verify_upload(
+    dst: torch.Tensor, src: torch.Tensor, copier: Optional[DeviceCopier], operation: str
+) -> None:
+    if copier is not None and copier.writes_pending(dst):
+        return
+    held = dst.cpu()
+    expected = src.to(device="cpu", dtype=dst.dtype)
+    if not torch.equal(held, expected):
+        raise RuntimeError(
+            f"{CHECK_ENV}: {operation}, but its destination holds other values. "
+            f"Held {held.flatten()[:16].tolist()}, expected {expected.flatten()[:16].tolist()}"
+        )
 
 
 def _fill_tail(
@@ -969,6 +997,29 @@ def active(copier: Optional[DeviceCopier]) -> Iterator[None]:
 
 def current() -> Optional[DeviceCopier]:
     return _active.get()
+
+
+def upload(
+    site: CopySiteEnum, values: Sequence[int], *, dtype: torch.dtype, device: torch.device
+) -> torch.Tensor:
+    """Build a vector of ``values`` with the requested ``dtype`` on ``device``.
+
+    A CPU destination returns the host tensor. For CUDA, a plan that merges
+    ``site`` makes the result readable only after the next copy barrier.
+    """
+    host = torch.tensor(
+        values, dtype=dtype, device="cpu", pin_memory=device.type == "cuda" and prefer_pinned()
+    )
+    if device.type == "cpu":
+        return host
+    dst = torch.empty_like(host, device=device)
+    copy(site, dst, host)
+    return dst
+
+
+def snapshot_host(src: torch.Tensor) -> torch.Tensor:
+    """Take an eager upload's private snapshot of a reusable CPU workspace."""
+    return torch.empty_like(src, device="cpu", pin_memory=prefer_pinned()).copy_(src)
 
 
 def copy(
@@ -1144,6 +1195,29 @@ class DeviceCopyBuffer:
     def site(self) -> Optional[CopySiteEnum]:
         return self._site
 
+    def holds_last_upload(self, host: torch.Tensor) -> bool:
+        """Check the record after the owner has established that its inputs match.
+
+        Only check mode compares ``host`` against the record and synchronizes
+        to verify device values when the upload is no longer pending.
+        """
+        if (
+            self._site is None
+            or self._last_host_values is None
+            or self._copy_key is not None
+            or _capturing(self._tensor)
+        ):
+            return False
+        if CHECK_MODE:
+            if not self.matches(host, exact=True):
+                raise RuntimeError(
+                    f"{CHECK_ENV}: {_site_name(self._site)} has a stale reuse key. "
+                    f"Recorded {self._last_host_values[:16].tolist()}, expected {host.flatten()[:16].tolist()}"
+                )
+            dst = self._tensor.view(-1)[: host.numel()]
+            _verify_upload(dst, host.view(-1), _active.get(), f"reuse of {_site_name(self._site)}")
+        return True
+
     @property
     def host_values(self) -> Optional[torch.Tensor]:
         """Last recorded host values, reshaped to the submitted view; callers must not mutate them."""
@@ -1167,19 +1241,19 @@ class DeviceCopyBuffer:
         and invalidate the record if the submission is discarded or another writer intervenes.
         """
         last = self._last_host_values
-        flat = host.reshape(-1)
+        flat = host if host.ndim == 1 else host.reshape(-1)
         return (
             last is not None
             and key == self._copy_key
             and last.dtype == host.dtype
             and (not exact or self._last_host_shape == host.shape)
             and last.numel() >= flat.numel()
-            and torch.equal(last[: flat.numel()], flat)
+            and torch.equal(last if last.numel() == flat.numel() else last[: flat.numel()], flat)
         )
 
     def record(self, host: torch.Tensor, *, key: object = None) -> None:
         """Remember the inputs of a copy issued by this buffer or a specialized copy path."""
-        flat = host.reshape(-1)
+        flat = host if host.ndim == 1 else host.reshape(-1)
         last = self._last_host_values
         if (
             last is None
@@ -1228,8 +1302,10 @@ class DeviceCopyBuffer:
         if site is None:
             raise ValueError("a record-only DeviceCopyBuffer (site=None) does not issue copies")
         if view is None:
-            src = host.reshape(-1)
-            dst = self._tensor.view(-1)[: src.numel()]
+            src = host if host.ndim == 1 else host.reshape(-1)
+            dst = self._tensor
+            if dst.ndim != 1 or dst.numel() != src.numel():
+                dst = dst.view(-1)[: src.numel()]
             key, exact = None, False
             if self._tail is not None and src.numel() > self._tail[1]:
                 self._tail = None

@@ -81,6 +81,7 @@ from .modeling_utils import (
     register_auto_model,
     register_vision_encoder,
     remove_weights,
+    resolve_text_recurrent_state_dtype,
 )
 
 _PendingBlockOutput = torch.Tensor | _DeferredSharedExpertFinalize
@@ -1264,6 +1265,14 @@ class Qwen4ExpForCausalLM(SpecDecOneEngineForCausalLM[Qwen4ExpModel, PretrainedC
 
         return Qwen4ExpHybridCacheManager
 
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the flattened hyper-connection hidden width passed to MTP."""
+        hidden_size = getattr(pretrained_config, "hidden_size", None)
+        if hidden_size is None:
+            return None
+        return hidden_size * getattr(pretrained_config, "hc_count", 1)
+
     def load_weights(
         self,
         weights: dict,
@@ -1463,6 +1472,7 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
     supports_encoder_cache = True
     # The inner decoder's GDN layers read it.
     mamba_metadata_cls = Qwen4ExpForCausalLM.mamba_metadata_cls
+    get_recurrent_state_dtype = staticmethod(resolve_text_recurrent_state_dtype)
 
     @classmethod
     def get_model_defaults(cls, llm_args) -> dict:
@@ -1475,20 +1485,31 @@ class Qwen4ExpForConditionalGeneration(Qwen3VLModelBase):
         return "V2"
 
     @staticmethod
+    def get_language_model_config(pretrained_config: Any) -> Any:
+        """Return the Qwen4-Exp text config nested under ``text_config``."""
+        return getattr(pretrained_config, "text_config", None) or pretrained_config
+
+    @staticmethod
     def get_recurrent_state_spec(
         pretrained_config: Any,
         *,
         quant_config: Optional["QuantConfig"] = None,
     ) -> RecurrentStateSpec:
         """Return the text core's declaration, read from ``text_config``."""
-        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
         return Qwen4ExpForCausalLM.get_recurrent_state_spec(text_config, quant_config=quant_config)
 
     @staticmethod
     def get_recurrent_kv_cache_manager_cls(pretrained_config: Any) -> type:
         """Return the text core's cache manager class."""
-        text_config = getattr(pretrained_config, "text_config", None) or pretrained_config
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
         return Qwen4ExpForCausalLM.get_recurrent_kv_cache_manager_cls(text_config)
+
+    @staticmethod
+    def get_mtp_hidden_size(pretrained_config: Any) -> Optional[int]:
+        """Return the text core's MTP hidden width, read from ``text_config``."""
+        text_config = Qwen4ExpForConditionalGeneration.get_language_model_config(pretrained_config)
+        return Qwen4ExpForCausalLM.get_mtp_hidden_size(text_config)
 
     def __init__(self, model_config: ModelConfig[PretrainedConfig], *args, **kwargs) -> None:
         kwargs["vision_model_class"] = Qwen3VisionModel
