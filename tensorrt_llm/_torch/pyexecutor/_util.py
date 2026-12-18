@@ -5675,6 +5675,9 @@ def _create_kv_cache_manager(
     elif (getattr(sparse_attention_config, "algorithm", None) == "csa2"
           or is_mla(config)):
         if getattr(sparse_attention_config, "algorithm", None) == "csa2":
+            from ..attention.backends.sparse import params as sparse_params
+            manager_extra_kwargs["indexer_logits_budget"] = (
+                sparse_params.csa2_indexer_logits_budget(_model_config))
             manager_extra_kwargs["context_swa_layer_limit"] = (
                 _model_config.extra_attrs.get("csa2_context_swa_layer_limit"))
             manager_extra_kwargs["encoder_replay"] = (

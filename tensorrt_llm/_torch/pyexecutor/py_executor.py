@@ -1026,6 +1026,19 @@ def _without_batch_idx_first(requests: List[LlmRequest]) -> List[LlmRequest]:
     ]
 
 
+def _resolve_adp_cuda_graph_batch_sizes(
+    model_engine: ModelEngine, ) -> tuple[int, ...] | None:
+    """Decode CUDA graph batch sizes for ADP routing, or None.
+
+    Only padded decode graphs round every ADP rank up to one captured size,
+    so the bucket key applies only when the engine pads decode batches.
+    """
+    if (model_engine.cuda_graph_config is None
+            or not model_engine.cuda_graph_padding_enabled):
+        return None
+    return tuple(model_engine.cuda_graph_batch_sizes) or None
+
+
 _TORCH_MEM_FRACTION_LOCK = threading.Lock()
 _ACTIVE_TORCH_MEM_FRACTIONS: dict[int, weakref.WeakKeyDictionary["PyExecutor",
                                                                  float]] = {}
@@ -1758,42 +1771,7 @@ class PyExecutor:
 
         # Router is built after async_transfer_manager so KVCacheAwareADPRouter
         # can receive the transfer-manager reference at construction time.
-        router_hooks = runtime_hooks_of(model_engine.model)
-        router_hook_kwargs = {}
-        if router_hooks.kv_balanced_admission_planner is not None:
-            router_hook_kwargs[
-                "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner
-        adp_cfg = self.llm_args.attention_dp_config
-        conv_router_cls = router_hooks.conversation_adp_router_cls
-        if (conv_router_cls is not None and adp_cfg is not None
-                and adp_cfg.kv_cache_routing_conversation_affinity):
-            from .scheduler.adp_router import ConversationAwareADPRouter
-            if not (isinstance(conv_router_cls, type) and issubclass(
-                    conv_router_cls, ConversationAwareADPRouter)):
-                raise TypeError(
-                    "RuntimeHooks.conversation_adp_router_cls must be a "
-                    f"ConversationAwareADPRouter subclass, got {conv_router_cls!r}"
-                )
-            from_config = getattr(conv_router_cls, "from_config", None)
-            if not callable(from_config):
-                raise TypeError(
-                    "RuntimeHooks.conversation_adp_router_cls must define a "
-                    f"from_config classmethod, got {conv_router_cls!r}")
-            self.adp_router = from_config(
-                dist=self.dist,
-                has_seq_slot_headroom=model_engine.enable_overlap_headroom,
-                kv_cache_manager=self.kv_cache_manager,
-                attention_dp_config=adp_cfg,
-            )
-        else:
-            self.adp_router: ADPRouter = ADPRouter.create(
-                dist=self.dist,
-                has_seq_slot_headroom=model_engine.enable_overlap_headroom,
-                kv_cache_manager=self.kv_cache_manager,
-                attention_dp_config=adp_cfg,
-                async_transfer_manager=self.async_transfer_manager,
-                **router_hook_kwargs,
-            )
+        self.adp_router: ADPRouter = self._create_adp_router(model_engine)
         # The router publishes the uncached-prefill estimate only when the
         # scheduler's long-prefill demotion consumes it.
         router = self.adp_router
@@ -2269,6 +2247,52 @@ class PyExecutor:
 
         self._validate_moe_a2a_checkpoint_support()
         self._init_postlaunch_admit()
+
+    def _create_adp_router(self, model_engine: ModelEngine) -> ADPRouter:
+        """Build the attention-DP router from executor and model-engine state."""
+        router_hooks = runtime_hooks_of(model_engine.model)
+        router_hook_kwargs = {}
+        if router_hooks.kv_balanced_admission_planner is not None:
+            router_hook_kwargs[
+                "kv_balanced_admission_planner"] = router_hooks.kv_balanced_admission_planner
+        adp_cfg = self.llm_args.attention_dp_config
+        conv_router_cls = router_hooks.conversation_adp_router_cls
+        if (conv_router_cls is not None and adp_cfg is not None
+                and adp_cfg.kv_cache_routing_conversation_affinity):
+            from .scheduler.adp_router import ConversationAwareADPRouter
+            if not (isinstance(conv_router_cls, type) and issubclass(
+                    conv_router_cls, ConversationAwareADPRouter)):
+                raise TypeError(
+                    "RuntimeHooks.conversation_adp_router_cls must be a "
+                    f"ConversationAwareADPRouter subclass, got {conv_router_cls!r}"
+                )
+            from_config = getattr(conv_router_cls, "from_config", None)
+            if not callable(from_config):
+                raise TypeError(
+                    "RuntimeHooks.conversation_adp_router_cls must define a "
+                    f"from_config classmethod, got {conv_router_cls!r}")
+            if adp_cfg.enable_cuda_graph_bucket_routing:
+                logger.warning_once(
+                    "attention_dp_config.enable_cuda_graph_bucket_routing is True "
+                    "but inactive because kv_cache_routing_conversation_affinity "
+                    f"takes precedence (using {conv_router_cls.__name__}).",
+                    key="adp_router.bucket_routing.conversation_affinity")
+            return from_config(
+                dist=self.dist,
+                has_seq_slot_headroom=model_engine.enable_overlap_headroom,
+                kv_cache_manager=self.kv_cache_manager,
+                attention_dp_config=adp_cfg,
+            )
+        return ADPRouter.create(
+            dist=self.dist,
+            has_seq_slot_headroom=model_engine.enable_overlap_headroom,
+            kv_cache_manager=self.kv_cache_manager,
+            attention_dp_config=adp_cfg,
+            async_transfer_manager=self.async_transfer_manager,
+            cuda_graph_batch_sizes=_resolve_adp_cuda_graph_batch_sizes(
+                model_engine),
+            **router_hook_kwargs,
+        )
 
     def rebind_resources(self, resources: PyExecutorResources) -> None:
         """Bind fresh resources after release_resources(), without starting workers.
