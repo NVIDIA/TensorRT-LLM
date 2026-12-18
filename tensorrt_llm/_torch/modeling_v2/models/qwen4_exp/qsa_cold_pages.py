@@ -120,6 +120,7 @@ class QsaColdIndexPages(KVCacheCompressionManager):
             problems.append("no host tier")
         if int(cache_config.tokens_per_block) != TOKENS_PER_BLOCK:
             problems.append(f"tokens_per_block {cache_config.tokens_per_block}")
+        side_plane_roles = {"qsa_side_planes", "qsa_side_planes_fp8"}
         side_sizes, attention_ids = [], []
         for layer in cache_config.layers:
             if not isinstance(layer, AttentionLayerConfig):
@@ -128,11 +129,12 @@ class QsaColdIndexPages(KVCacheCompressionManager):
             roles = {str(b.role): int(b.size) for b in layer.buffers}
             if getattr(layer, "sparse_cache", None) is not None:
                 problems.append(f"layer {layer.layer_id} has a sparse cache")
-            extra = set(roles) - {"key", "value", "qsa_side_planes"}
+            extra = set(roles) - {"key", "value"} - side_plane_roles
             if extra:
                 problems.append(f"layer {layer.layer_id} roles {sorted(extra)}")
-            if "qsa_side_planes" in roles:
-                side_sizes.append(roles["qsa_side_planes"])
+            for sp_role in side_plane_roles:
+                if sp_role in roles:
+                    side_sizes.append(roles[sp_role])
         planes = _side_planes(side_sizes[0]) if len(side_sizes) == 1 else None
         if planes is None:
             problems.append(f"side-plane buffers {side_sizes}")
@@ -161,7 +163,7 @@ class QsaColdIndexPages(KVCacheCompressionManager):
                     base, slot, nbytes = int(hb.raw_base), int(hb.raw_slot_bytes), int(hb.raw_bytes)
                     if base % 16 or slot % 16 or nbytes % 16 or nbytes > slot:
                         problems.append(f"layer {layer_id} {role} not 16-byte aligned")
-                    if str(role) == "qsa_side_planes":
+                    if str(role) in {"qsa_side_planes", "qsa_side_planes_fp8"}:
                         if _side_planes(nbytes) != codec_state.num_planes:
                             problems.append(f"side planes of {nbytes} B")
                         side = (base, slot, nbytes)

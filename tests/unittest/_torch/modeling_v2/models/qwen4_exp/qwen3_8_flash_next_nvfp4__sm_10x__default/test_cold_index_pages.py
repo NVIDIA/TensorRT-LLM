@@ -89,7 +89,8 @@ def test_the_shell_offers_its_codec_under_the_switch(monkeypatch, switch):
     assert (hooks.cold_page_codec is not None) is switch
 
 
-def test_the_codec_state_names_every_attention_layer(monkeypatch):
+@pytest.mark.parametrize("side_role", ["qsa_side_planes", "qsa_side_planes_fp8"])
+def test_the_codec_state_names_every_attention_layer(monkeypatch, side_role):
     """The native adapter reads `codec_state.layer_ids` (the layers whose lifecycles it routes to
     the provider) when the codec is created: every attention layer, the one holding the side planes
     and the others. Without it the context servers died at KV cache creation
@@ -114,7 +115,7 @@ def test_the_codec_state_names_every_attention_layer(monkeypatch):
     monkeypatch.setattr(P.torch.cuda, "current_device", lambda: 0)
 
     def buffers(*roles):
-        sizes = {"key": 4096, "value": 4096, "qsa_side_planes": 13 * 8192 + 384}
+        sizes = {"key": 4096, "value": 4096, side_role: 13 * 8192 + 384}
         return [SimpleNamespace(role=r, size=sizes[r]) for r in roles]
 
     config = SimpleNamespace(
@@ -123,7 +124,7 @@ def test_the_codec_state_names_every_attention_layer(monkeypatch):
         layers=[
             SimpleNamespace(layer_id=0, buffers=[]),
             Attention(layer_id=7, buffers=buffers("key", "value")),
-            Attention(layer_id=3, buffers=buffers("key", "value", "qsa_side_planes")),
+            Attention(layer_id=3, buffers=buffers("key", "value", side_role)),
             SimpleNamespace(layer_id=4, buffers=[]),
         ],
     )
