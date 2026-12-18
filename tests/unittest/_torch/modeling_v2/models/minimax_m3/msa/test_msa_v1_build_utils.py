@@ -254,12 +254,17 @@ class _FakeSharedPlan:
     def _check_binding(self, seq_lens, *, max_pages, num_index_heads, query_length):
         pass
 
+    def _require_updated(self):
+        pass
+
 
 @pytest.fixture
-def graph_wrapper(monkeypatch):
-    """A CUDA Graph mode proxy-score wrapper on host buffers, with no extension or device behind it."""
+def host_wrappers(monkeypatch):
+    """Makes proxy-score wrappers on host buffers, with no extension or device behind them. Returns the maker
+    (taking use_cuda_graph) and a set that holds the devices whose current stream is capturing."""
+    capturing = set()
     monkeypatch.setattr(indexer_interface, "_check_metadata", lambda page_table, seq_lens: None)
-    monkeypatch.setattr(indexer_interface, "_is_capturing", lambda device: False)
+    monkeypatch.setattr(indexer_interface, "_is_capturing", lambda device: device in capturing)
     monkeypatch.setattr(indexer_interface, "load_extension", lambda device, **kwargs: None)
 
     class _OwnedPlan(_FakeSharedPlan):
@@ -274,12 +279,26 @@ def graph_wrapper(monkeypatch):
             pass
 
     monkeypatch.setattr(indexer_interface, "BatchDecodeIndexerPlan", _OwnedPlan)
-    page_table = torch.zeros(2, 4, dtype=torch.int32)
-    seq_lens = torch.zeros(2, dtype=torch.int32)
-    wrapper = indexer_interface._BatchDecodeProxyScoreWrapper(
-        use_cuda_graph=True, page_table_buffer=page_table, seq_lens_buffer=seq_lens
-    )
-    return wrapper, page_table, seq_lens
+
+    def make(use_cuda_graph):
+        page_table = torch.zeros(2, 4, dtype=torch.int32)
+        seq_lens = torch.zeros(2, dtype=torch.int32)
+        buffers = (
+            {"page_table_buffer": page_table, "seq_lens_buffer": seq_lens} if use_cuda_graph else {}
+        )
+        wrapper = indexer_interface._BatchDecodeProxyScoreWrapper(
+            use_cuda_graph=use_cuda_graph, **buffers
+        )
+        return wrapper, page_table, seq_lens
+
+    return make, capturing
+
+
+@pytest.fixture
+def graph_wrapper(host_wrappers):
+    """A CUDA Graph mode proxy-score wrapper on host buffers, with no extension or device behind it."""
+    make, _ = host_wrappers
+    return make(True)
 
 
 _FIXED = "CUDA Graph mode fixes the shared plan"
@@ -323,6 +342,38 @@ def test_graph_mode_keeps_its_owned_plan(graph_wrapper):
                 page_table, seq_lens, **{"num_index_heads": 1, "query_length": 8, **replanned}
             )
     assert wrapper._shared_plan is owned
+
+
+def _run_planned(wrapper, page_table, seq_lens, capturing):
+    """Plan outside capture, then run on a host q while the metadata device's stream captures: a refused run
+    raises RuntimeError, an admitted one passes the capture checks and stops at the host q (ValueError)."""
+    wrapper.plan(page_table, seq_lens, num_index_heads=1, query_length=8)
+    q = torch.zeros(2, 8, 1, 128)
+    capturing.add(page_table.device)
+    try:
+        wrapper.run(q, None, None, out=torch.zeros(1, 16, 4))
+    finally:
+        capturing.discard(page_table.device)
+
+
+def test_a_wrapper_outside_graph_mode_refuses_a_captured_run(host_wrappers):
+    make, capturing = host_wrappers
+    with pytest.raises(RuntimeError, match="only with use_cuda_graph=True"):
+        _run_planned(*make(False), capturing)
+
+
+def test_a_graph_mode_wrapper_admits_a_captured_run(host_wrappers):
+    make, capturing = host_wrappers
+    with pytest.raises(ValueError, match="q must be a CUDA tensor"):
+        _run_planned(*make(True), capturing)
+
+
+def test_a_wrapper_outside_graph_mode_admits_an_eager_run(host_wrappers):
+    make, _ = host_wrappers
+    wrapper, page_table, seq_lens = make(False)
+    wrapper.plan(page_table, seq_lens, num_index_heads=1, query_length=8)
+    with pytest.raises(ValueError, match="q must be a CUDA tensor"):
+        wrapper.run(torch.zeros(2, 8, 1, 128), None, None, out=torch.zeros(1, 16, 4))
 
 
 @pytest.fixture

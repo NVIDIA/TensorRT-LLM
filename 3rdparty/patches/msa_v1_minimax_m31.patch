@@ -2699,7 +2699,7 @@ index b47f591..1c00721 100644
  
    static cudaError_t run(IndexerGemmParams const &params, cudaStream_t stream) {
 diff --git a/inference/msa_v1/indexer/decode/q8kv4/interface.py b/inference/msa_v1/indexer/decode/q8kv4/interface.py
-index 4850a0f..6e1aec8 100644
+index 4850a0f..5eac5b9 100644
 --- a/inference/msa_v1/indexer/decode/q8kv4/interface.py
 +++ b/inference/msa_v1/indexer/decode/q8kv4/interface.py
 @@ -4,15 +4,11 @@ from __future__ import annotations
@@ -2751,7 +2751,41 @@ index 4850a0f..6e1aec8 100644
          self._query_length = query_length
          self._num_index_heads = num_index_heads
          _check_metadata(page_table, seq_lens)
-@@ -273,7 +285,13 @@ class _BatchDecodeProxyScoreWrapper:
+@@ -218,7 +230,12 @@ class _BatchDecodeProxyScoreWrapper:
+         *,
+         out: torch.Tensor | None = None,
+     ) -> torch.Tensor:
+-        """Run one layer using the metadata prepared by :meth:`plan`."""
++        """Run one layer using the metadata prepared by :meth:`plan`.
++
++        Capture is allowed only in CUDA Graph mode. The scheduler data this reads is written by the
++        plan's ``update()``, so on the device ``run()`` must come after that update: on the same
++        stream, or on a stream that waits on a CUDA event recorded after it.
++        """
+ 
+         if (
+             self._page_table is None
+@@ -230,6 +247,10 @@ class _BatchDecodeProxyScoreWrapper:
+             or self._sm_count is None
+         ):
+             raise RuntimeError("plan() must be called before run()")
++        if not self._use_cuda_graph and _is_capturing(self._device):
++            raise RuntimeError(
++                "run() may be captured in a CUDA Graph only with use_cuda_graph=True"
++            )
+         self._shared_plan._require_updated()
+         if not q.is_cuda:
+             raise ValueError("q must be a CUDA tensor")
+@@ -243,7 +264,7 @@ class _BatchDecodeProxyScoreWrapper:
+         if q.device != self._device:
+             raise ValueError("q must be on the planned metadata device")
+         if out is None:
+-            if _is_capturing(q.device):
++            if self._use_cuda_graph and _is_capturing(q.device):
+                 raise RuntimeError(
+                     "CUDA Graph capture requires a preallocated out tensor"
+                 )
+@@ -273,7 +294,13 @@ class _BatchDecodeProxyScoreWrapper:
  
  
  class BatchDecodeIndexerWithPagedKVCacheWrapper:
@@ -2766,7 +2800,7 @@ index 4850a0f..6e1aec8 100644
  
      def __init__(
          self,
-@@ -291,7 +309,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -291,7 +318,6 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
          )
          self._proxy_scores: torch.Tensor | None = None
          self._num_valid_pages: torch.Tensor | None = None
@@ -2774,7 +2808,7 @@ index 4850a0f..6e1aec8 100644
  
      @staticmethod
      def workspace_size(batch_size: int) -> int:
-@@ -308,7 +325,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -308,7 +334,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
          query_length: int = 8,
          shared_plan: BatchDecodeIndexerPlan | None = None,
      ) -> None:
@@ -2783,7 +2817,7 @@ index 4850a0f..6e1aec8 100644
  
          self._proxy_score.plan(
              page_table,
-@@ -335,58 +352,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
+@@ -335,58 +361,7 @@ class BatchDecodeIndexerWithPagedKVCacheWrapper:
                  dtype=torch.float32,
                  **options,
              )
