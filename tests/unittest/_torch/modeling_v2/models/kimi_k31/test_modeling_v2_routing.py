@@ -37,6 +37,7 @@ from tensorrt_llm._torch.model_config import ModelConfig
 from tensorrt_llm._torch.modeling_v2._features import MoeLoadBalancer
 from tensorrt_llm._torch.modeling_v2._router_index import (
     ModelingV2Mode,
+    NoTarget,
     engine_kv_cache_quant_algo,
     modeling_v2_resolve,
     moe_eplb_mode,
@@ -1164,8 +1165,8 @@ def test_k31_helix_tp_x_cp_routes_without_a_drafter(tp, cp):
 
 
 # (capability, MoE TP x EP, drafter, index-key dtype, target): Helix CP 8 on sm_103 with a MoE TP split, DFlash2
-# and FP8 index keys runs the Helix perf target; the EP-only split, no drafter, FP4 index keys and sm_107 keep
-# the general target.
+# and FP8 index keys, as a disaggregated generation server without block reuse, runs the Helix perf target; the
+# EP-only split, no drafter, FP4 index keys and sm_107 keep the general target.
 _HELIX8_CASES = {
     "moe-tp8-ep1": ((10, 3), (8, 1), _DFLASH2, "fp8", _HELIX8_TARGET),
     "moe-tp4-ep2": ((10, 3), (4, 2), _DFLASH2, "fp8", _HELIX8_TARGET),
@@ -1177,17 +1178,91 @@ _HELIX8_CASES = {
 }
 
 
+def _helix8_deployment(monkeypatch, capability=(10, 3), moe=(4, 2), mnnvl_missing=False):
+    on_gpu(monkeypatch, capability)
+    monkeypatch.setattr(routing, "_mnnvl_missing", lambda: mnnvl_missing)
+    return _model_config(
+        _k31_config(),
+        spec_config=_DFLASH2,
+        indexer_k_dtype="fp8",
+        **dict(_helix(8), moe_tp_size=moe[0], moe_ep_size=moe[1]),
+    )
+
+
 @pytest.mark.parametrize("case", list(_HELIX8_CASES.values()), ids=list(_HELIX8_CASES))
 def test_k31_helix8_picks_the_target(monkeypatch, case):
     capability, (moe_tp, moe_ep), spec_config, indexer_k_dtype, expected = case
     on_gpu(monkeypatch, capability)
+    monkeypatch.setattr(routing, "_mnnvl_missing", lambda: False)
     mapping = dict(_helix(8), moe_tp_size=moe_tp, moe_ep_size=moe_ep)
     config = _model_config(
         _k31_config(), spec_config=spec_config, indexer_k_dtype=indexer_k_dtype, **mapping
     )
     for mode in ("auto", "require"):
-        args = _llm_args(mode, indexer_k_dtype=indexer_k_dtype, kv=dict(enable_block_reuse=False))
+        args = _llm_args(
+            mode,
+            indexer_k_dtype=indexer_k_dtype,
+            kv=dict(enable_block_reuse=False),
+            cache_transceiver_config=_DISAGG,
+        )
         assert _qualified(modeling_v2_resolve(config, args)) == expected
+
+
+# The Helix perf target is validated for a disaggregated generation server without block reuse on GPUs with
+# multicast memory (its accuracy waiver names that deployment): any other Helix deployment of the same shape keeps
+# the general target, which also serves an aggregated server and one that cannot allocate multicast workspaces
+# (Helix with block reuse has no target at all: see the next test).
+_HELIX8_FALLBACKS = {
+    "aggregated": (dict(kv=dict(enable_block_reuse=False)), False),
+    "no-multicast": (
+        dict(kv=dict(enable_block_reuse=False), cache_transceiver_config=_DISAGG),
+        True,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_HELIX8_FALLBACKS.values()), ids=list(_HELIX8_FALLBACKS))
+def test_k31_helix8_keeps_the_general_target_where_it_is_not_validated(monkeypatch, case):
+    args_kwargs, mnnvl_missing = case
+    config = _helix8_deployment(monkeypatch, mnnvl_missing=mnnvl_missing)
+    for mode in ("auto", "require"):
+        args = _llm_args(mode, indexer_k_dtype="fp8", **args_kwargs)
+        assert _qualified(modeling_v2_resolve(config, args)) == _TARGET
+
+
+def test_k31_helix_with_block_reuse_has_no_target(monkeypatch):
+    """The general target refuses Helix with block reuse, so the perf target's own gate leaves no fallback."""
+    config = _helix8_deployment(monkeypatch, mnnvl_missing=False)
+    for mode in ("auto", "require"):
+        args = _llm_args(
+            mode,
+            indexer_k_dtype="fp8",
+            kv=dict(enable_block_reuse=True),
+            cache_transceiver_config=_DISAGG,
+        )
+        # "auto" has no built-in fallback for this architecture (NoTarget); "require" reports it as a ValueError.
+        with pytest.raises(
+            ValueError if mode == "require" else NoTarget, match="block reuse disabled"
+        ):
+            modeling_v2_resolve(config, args)
+
+
+def test_mnnvl_missing_is_false_without_a_cuda_device(monkeypatch):
+    import torch
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert routing._mnnvl_missing() is False
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_mnnvl_missing_follows_the_fabric_check(monkeypatch, supported):
+    import torch
+
+    from tensorrt_llm._torch.distributed.mnnvl_memory import MnnvlMemory
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(MnnvlMemory, "supports_mnnvl", staticmethod(lambda: supported))
+    assert routing._mnnvl_missing() is (not supported)
 
 
 # --- the ModelOpt NVFP4 export on sm_107: the specialized targets ---

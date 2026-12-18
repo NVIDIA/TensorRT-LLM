@@ -18,6 +18,9 @@ from torch import nn
 
 from tensorrt_llm._torch.cute_dsl_utils import IS_CUTLASS_DSL_AVAILABLE
 
+# Stand-in modules on CPU tensors: no GPU runs it.
+pytestmark = pytest.mark.cpu_only
+
 if not IS_CUTLASS_DSL_AVAILABLE:
     pytest.skip("the helix8 target imports the CuTe DSL kernels", allow_module_level=True)
 

@@ -344,13 +344,22 @@ def expert_ckpt_spec(quant_algo: Optional[QuantAlgo]) -> ExpertCkptSpec:
     return spec
 
 
+#: The source dtypes of the trunk (attention / MLP / LM head / router) weights the target loads.
+_UNQUANTIZED_DTYPES = (torch.bfloat16, torch.float32)
+
+
 def _read_unquantized(weights, ckpt_key: str) -> torch.Tensor:
-    """Read trunk tensor ``ckpt_key``. The target loads BF16 / FP32 trunk weights, so an FP8 tensor fails
-    the load rather than being cast without its scale."""
+    """Read trunk tensor ``ckpt_key``. The target loads BF16 / FP32 trunk weights, so a tensor of any other dtype
+    (an FP8 one of either format, an FP16 or integer one) fails the load rather than being cast without its scale."""
     src = _materialize(weights[ckpt_key])
     if src.dtype == torch.float8_e4m3fn:
         raise ValueError(
             f"Kimi K3.1: {ckpt_key} is FP8 E4M3; the target loads BF16 attention / MLP / LM head"
+        )
+    if src.dtype not in _UNQUANTIZED_DTYPES:
+        raise ValueError(
+            f"Kimi K3.1: {ckpt_key} is {src.dtype}; the target loads BF16 / FP32 attention / MLP / LM head "
+            "weights and does not apply a quantization scale to this one"
         )
     return src
 
