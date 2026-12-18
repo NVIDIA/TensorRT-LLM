@@ -64,20 +64,27 @@ def test_index_nvfp4_cpu_contracts():
     assert compute_target_ctas(128, tile_n=16, num_tiles=32, is_decode=False) == 3840
     assert compute_target_ctas(256, tile_n=16, num_tiles=32, is_decode=True) == 444
 
-    # Reject BF16 logits and tile_rows > block_m cleanly via is_valid.
+    # Validate baseline inputs for both ops before checking contract rejections.
     q = torch.zeros((4, 128), dtype=torch.bfloat16)
     cache = torch.zeros((2, 32, 1, 72), dtype=torch.uint8)
-    offsets = torch.zeros((1, 2), dtype=torch.int32)
+    offsets = torch.zeros((2, 2), dtype=torch.int32)
     row_req = torch.zeros((4,), dtype=torch.int32)
+    row_pos = torch.arange(4, dtype=torch.int32)
     row_len = torch.full((4,), 16, dtype=torch.int32)
     tile_row0 = torch.tensor([0], dtype=torch.int32)
     tile_rows = torch.tensor([4], dtype=torch.int32)
+    ok_logits = torch.zeros((4, 32), dtype=torch.float16)
+    index_key_store_nvfp4.is_valid(q, cache, offsets, 1, row_req, row_pos)
+    index_scores_nvfp4.is_valid(
+        q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+    )
+
+    # Reject BF16 logits and out-of-range tile row counts.
     bad_logits = torch.zeros((4, 32), dtype=torch.bfloat16)
     with pytest.raises(AssertionError, match="float16/float32"):
         index_scores_nvfp4.is_valid(
             q, cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, bad_logits
         )
-    ok_logits = torch.zeros((4, 32), dtype=torch.float16)
     with pytest.raises(AssertionError, match="exceeds block_m"):
         index_scores_nvfp4.is_valid(
             q,
@@ -90,6 +97,121 @@ def test_index_nvfp4_cpu_contracts():
             torch.tensor([16], dtype=torch.int32),
             ok_logits,
             block_m=8,
+        )
+    with pytest.raises(AssertionError, match="must be >= 1"):
+        index_scores_nvfp4.is_valid(
+            q,
+            cache,
+            offsets,
+            1,
+            row_req,
+            row_len,
+            tile_row0,
+            torch.tensor([0], dtype=torch.int32),
+            ok_logits,
+        )
+
+    # Reject non-power-of-two head dimensions and D=16 on scoring.
+    q96 = torch.zeros((4, 96), dtype=torch.bfloat16)
+    cache96 = torch.zeros((2, 32, 1, 54), dtype=torch.uint8)
+    with pytest.raises(AssertionError, match="head dimension"):
+        index_key_store_nvfp4.is_valid(q96, cache96, offsets, 1, row_req, row_pos)
+    with pytest.raises(AssertionError, match="head dimension"):
+        index_scores_nvfp4.is_valid(
+            q96, cache96, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+        )
+    q16 = torch.zeros((4, 16), dtype=torch.bfloat16)
+    cache16 = torch.zeros((2, 32, 1, 9), dtype=torch.uint8)
+    index_key_store_nvfp4.is_valid(q16, cache16, offsets, 1, row_req, row_pos)
+    with pytest.raises(AssertionError, match="head dimension"):
+        index_scores_nvfp4.is_valid(
+            q16, cache16, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+        )
+
+    # Reject non-power-of-two or too-narrow page widths (tpb).
+    for bad_tpb in (8, 48, 96):
+        bad_cache = torch.zeros((2, bad_tpb, 1, 72), dtype=torch.uint8)
+        with pytest.raises(AssertionError, match="page width"):
+            index_key_store_nvfp4.is_valid(q, bad_cache, offsets, 1, row_req, row_pos)
+        with pytest.raises(AssertionError, match="page width"):
+            index_scores_nvfp4.is_valid(
+                q, bad_cache, offsets, 1, row_req, row_len, tile_row0, tile_rows, ok_logits
+            )
+
+    # Reject non-unit-stride or higher-rank metadata vectors.
+    strided_req = torch.zeros((8,), dtype=torch.int32)[::2]
+    strided_pos = torch.arange(8, dtype=torch.int32)[::2]
+    strided_len = torch.tensor([1, 9, 2, 9, 3, 9, 4, 9], dtype=torch.int32)[::2]
+    strided_t0 = torch.tensor([0, 99, 2, 99], dtype=torch.int32)[::2]
+    strided_tr = torch.tensor([2, 99, 2, 99], dtype=torch.int32)[::2]
+    pair_t0 = torch.tensor([0, 2], dtype=torch.int32)
+    pair_tr = torch.tensor([2, 2], dtype=torch.int32)
+    with pytest.raises(AssertionError, match="row_req"):
+        index_key_store_nvfp4.is_valid(q, cache, offsets, 1, strided_req, row_pos)
+    with pytest.raises(AssertionError, match="row_req"):
+        index_key_store_nvfp4.is_valid(
+            q, cache, offsets, 1, torch.zeros((2, 2), dtype=torch.int32), row_pos
+        )
+    with pytest.raises(AssertionError, match="row_pos"):
+        index_key_store_nvfp4.is_valid(q, cache, offsets, 1, row_req, strided_pos)
+    with pytest.raises(AssertionError, match="row_req"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, strided_req, row_len, tile_row0, tile_rows, ok_logits
+        )
+    with pytest.raises(AssertionError, match="row_len"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, strided_len, tile_row0, tile_rows, ok_logits
+        )
+    with pytest.raises(AssertionError, match="tile_row0"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, row_len, strided_t0, pair_tr, ok_logits
+        )
+    with pytest.raises(AssertionError, match="tile_rows"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, row_len, pair_t0, strided_tr, ok_logits
+        )
+    with pytest.raises(AssertionError):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, row_len, pair_t0, tile_rows, ok_logits
+        )
+
+    # Enforce per-tile request uniformity, non-decreasing row_len, and row bounds.
+    multi_req = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    index_scores_nvfp4.is_valid(
+        q, cache, offsets, 1, multi_req, row_len, pair_t0, pair_tr, ok_logits
+    )
+    with pytest.raises(AssertionError, match="mixes multiple requests"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, multi_req, row_len, tile_row0, tile_rows, ok_logits
+        )
+    bad_order_len = torch.tensor([16, 12, 16, 20], dtype=torch.int32)
+    with pytest.raises(AssertionError, match="non-decreasing row_len"):
+        index_scores_nvfp4.is_valid(
+            q, cache, offsets, 1, row_req, bad_order_len, tile_row0, tile_rows, ok_logits
+        )
+    with pytest.raises(AssertionError, match="out of bounds"):
+        index_scores_nvfp4.is_valid(
+            q,
+            cache,
+            offsets,
+            1,
+            row_req,
+            row_len,
+            torch.tensor([2], dtype=torch.int32),
+            torch.tensor([3], dtype=torch.int32),
+            ok_logits,
+        )
+    with pytest.raises(AssertionError, match="out of bounds"):
+        index_scores_nvfp4.is_valid(
+            q,
+            cache,
+            offsets,
+            1,
+            row_req,
+            row_len,
+            torch.tensor([-1], dtype=torch.int32),
+            torch.tensor([2], dtype=torch.int32),
+            ok_logits,
         )
 
 
@@ -211,4 +333,5 @@ def test_index_scores_nvfp4_triton_fallback_handles_small_and_non_pow2_block_m(b
         q, cache, offsets, 1, row_req, row_len, t_row0, t_rows, torch.full_like(logits, -1.0)
     )
     for r, n in enumerate(row_len.tolist()):
+        assert bool((logits[r, n:] == -1.0).all()), "positions past row_len must remain untouched"
         assert torch.allclose(logits[r, :n], ref[r, :n], atol=3e-2, rtol=1e-2)

@@ -133,7 +133,9 @@ def _validate_key_store(
     assert keys.ndim == 2 and keys.stride(1) == 1
     assert keys.dtype in (torch.bfloat16, torch.float16)
     d = keys.shape[1]
-    assert d > 0 and d % 16 == 0
+    assert d >= 16 and (d & (d - 1)) == 0, (
+        f"IndexKeyStoreNvfp4 head dimension must be a power of two >= 16, got {d}"
+    )
     bpt = d // 2 + d // 16
     assert (
         cache.ndim == 4
@@ -143,8 +145,16 @@ def _validate_key_store(
         and cache.stride(1) == bpt
         and cache.stride(3) == 1
     ), f"IndexKeyStoreNvfp4 invalid cache shape/stride: {cache.shape}, {cache.stride()}"
+    tpb = cache.shape[1]
+    assert tpb >= 16 and (tpb & (tpb - 1)) == 0, (
+        f"IndexKeyStoreNvfp4 page width must be a power of two >= 16, got {tpb}"
+    )
     assert k_offsets.ndim == 2 and k_offsets.dtype == torch.int32 and k_offsets.stride(1) == 1
-    assert row_req.dtype == torch.int32 and row_pos.dtype == torch.int32
+    for name, vec in (("row_req", row_req), ("row_pos", row_pos)):
+        assert vec.ndim == 1 and vec.dtype == torch.int32 and vec.stride(0) == 1, (
+            f"IndexKeyStoreNvfp4 requires 1-D unit-stride int32 {name}, "
+            f"got shape={vec.shape}, stride={vec.stride()}, dtype={vec.dtype}"
+        )
     assert row_req.numel() == keys.shape[0] == row_pos.numel()
     assert slot_scale > 0
 
@@ -156,6 +166,7 @@ def _validate_index_scores(
     slot_scale: int,
     row_req: torch.Tensor,
     row_len: torch.Tensor,
+    tile_row0: torch.Tensor,
     tile_rows: torch.Tensor,
     logits: torch.Tensor,
     splits: int,
@@ -165,7 +176,9 @@ def _validate_index_scores(
 ) -> None:
     assert q.ndim == 2 and q.stride(1) == 1 and q.dtype in (torch.bfloat16, torch.float16)
     d = q.shape[1]
-    assert d > 0 and d % 16 == 0
+    assert d >= 32 and (d & (d - 1)) == 0, (
+        f"IndexScoresNvfp4 head dimension must be a power of two >= 32, got {d}"
+    )
     bpt = d // 2 + d // 16
     assert (
         cache.ndim == 4
@@ -175,9 +188,23 @@ def _validate_index_scores(
         and cache.stride(1) == bpt
         and cache.stride(3) == 1
     ), f"IndexScoresNvfp4 invalid cache shape/stride: {cache.shape}, {cache.stride()}"
+    tpb = cache.shape[1]
+    assert tpb >= 16 and (tpb & (tpb - 1)) == 0, (
+        f"IndexScoresNvfp4 page width must be a power of two >= 16, got {tpb}"
+    )
     assert k_offsets.ndim == 2 and k_offsets.dtype == torch.int32 and k_offsets.stride(1) == 1
-    assert row_req.dtype == torch.int32 and row_len.dtype == torch.int32
+    for name, vec in (
+        ("row_req", row_req),
+        ("row_len", row_len),
+        ("tile_row0", tile_row0),
+        ("tile_rows", tile_rows),
+    ):
+        assert vec.ndim == 1 and vec.dtype == torch.int32 and vec.stride(0) == 1, (
+            f"IndexScoresNvfp4 requires 1-D unit-stride int32 {name}, "
+            f"got shape={vec.shape}, stride={vec.stride()}, dtype={vec.dtype}"
+        )
     assert row_req.numel() == q.shape[0] == row_len.numel()
+    assert tile_row0.numel() == tile_rows.numel()
     assert (
         logits.ndim == 2
         and logits.dtype in (torch.float16, torch.float32)
@@ -186,9 +213,29 @@ def _validate_index_scores(
     ), f"IndexScoresNvfp4 requires float16/float32 row-contiguous logits, got {logits.dtype}"
     assert slot_scale > 0 and splits >= 1 and block_m >= 1
     if check_device_values and tile_rows.numel() > 0:
-        assert int(tile_rows.max()) <= block_m, (
-            f"IndexScoresNvfp4 tile_rows max {int(tile_rows.max())} exceeds block_m={block_m}"
+        t_row0 = tile_row0.tolist()
+        t_rows = tile_rows.tolist()
+        min_tile_rows = min(t_rows)
+        max_tile_rows = max(t_rows)
+        assert min_tile_rows >= 1, f"IndexScoresNvfp4 tile_rows min {min_tile_rows} must be >= 1"
+        assert max_tile_rows <= block_m, (
+            f"IndexScoresNvfp4 tile_rows max {max_tile_rows} exceeds block_m={block_m}"
         )
+        n_rows = q.shape[0]
+        req_list = row_req.tolist()
+        len_list = row_len.tolist()
+        for t, (r0, nr) in enumerate(zip(t_row0, t_rows)):
+            assert 0 <= r0 and r0 + nr <= n_rows, (
+                f"IndexScoresNvfp4 tile {t} rows [{r0}, {r0 + nr}) out of bounds for {n_rows} rows"
+            )
+            tile_reqs = req_list[r0 : r0 + nr]
+            assert all(req == tile_reqs[0] for req in tile_reqs), (
+                f"IndexScoresNvfp4 tile {t} mixes multiple requests in row_req: {tile_reqs}"
+            )
+            tile_lens = len_list[r0 : r0 + nr]
+            assert all(a <= b for a, b in zip(tile_lens, tile_lens[1:])), (
+                f"IndexScoresNvfp4 tile {t} requires non-decreasing row_len, got {tile_lens}"
+            )
 
 
 class IndexKeyStoreNvfp4(OpWrapper):
@@ -277,7 +324,13 @@ class IndexKeyStoreNvfp4(OpWrapper):
 
 
 class IndexScoresNvfp4(OpWrapper):
-    """Score causal NVFP4 index keys against query rows via SM100/SM103 tcgen05 or Triton."""
+    """Score causal NVFP4 index keys against query rows via SM100/SM103 tcgen05 or Triton.
+
+    Each row tile ``(tile_row0[t], tile_rows[t])`` groups 1 to ``block_m`` consecutive rows
+    from one request. Within each tile, all rows share one ``row_req`` value and have
+    non-decreasing ``row_len`` values. Both backends use the first row's request ID and the
+    last row's length as the tile's key extent.
+    """
 
     ARCHS = frozenset({Arch.SM_100, Arch.SM_103})
 
@@ -321,6 +374,19 @@ class IndexScoresNvfp4(OpWrapper):
                 is_decode=False,
             ),
         ),
+        Cell(
+            why="long-context single-split ring reuse (5 steps, a_empty/acc_empty phase wrap)",
+            spec=dict(
+                tpb=32,
+                d=128,
+                rows=(4,),
+                past=(520,),
+                splits=1,
+                block_m=16,
+                logits_dtype=torch.float16,
+                is_decode=True,
+            ),
+        ),
     )
 
     def __call__(
@@ -345,6 +411,7 @@ class IndexScoresNvfp4(OpWrapper):
             slot_scale,
             row_req,
             row_len,
+            tile_row0,
             tile_rows,
             logits,
             splits,
@@ -462,7 +529,7 @@ class IndexScoresNvfp4(OpWrapper):
         block_m: int = 16,
         is_decode: bool | None = None,
     ) -> None:
-        del tile_row0, is_decode
+        del is_decode
         _validate_index_scores(
             q,
             cache,
@@ -470,6 +537,7 @@ class IndexScoresNvfp4(OpWrapper):
             slot_scale,
             row_req,
             row_len,
+            tile_row0,
             tile_rows,
             logits,
             splits,
