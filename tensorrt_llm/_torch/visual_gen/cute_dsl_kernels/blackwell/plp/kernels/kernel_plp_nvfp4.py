@@ -124,11 +124,10 @@ from .common import (
     _pack_fp8_linear_codes,
     _select_f32,
     _select_i32,
-    _smem_vector,
     _tile_max_f32x3,
     _tmem_acquire,
     _tmem_release,
-    _vector_view,
+    make_aligned_tensor,
     make_thread_cooperative_group,
     offset_pipeline,
     subgroup_sync,
@@ -4418,7 +4417,9 @@ class BlackwellPlpAttentionForward:
         )
         if cutlass.const_expr(not self.pv_fp8):
             cute.make_tensor(sf_table.iterator + 4 * lane, cute.make_layout(4)).store(
-                _vector_view(mSfTable.iterator + 4 * lane, Float32, 4).load()
+                make_aligned_tensor(
+                    mSfTable.iterator + 4 * lane, Float32, cute.AddressSpace.gmem, 4
+                ).load()
             )
             if stage == 0:
                 subgroup_sync(self.softmax0_barrier)
@@ -4688,7 +4689,9 @@ class BlackwellPlpAttentionForward:
         chunk = 32
         for c in range(0, d, chunk):
             cute.make_tensor(sQO.iterator + slot * ORIG_PITCH + c, cute.make_layout(chunk)).store(
-                _vector_view(gQ.iterator + c, cutlass.BFloat16, chunk).load()
+                make_aligned_tensor(
+                    gQ.iterator + c, cutlass.BFloat16, cute.AddressSpace.gmem, chunk
+                ).load()
             )
 
     def exact_weights(self, stage, rVec, smem_args, value_args, den_exact):
@@ -5153,9 +5156,9 @@ class BlackwellPlpAttentionForward:
                 for h in cutlass.range_constexpr(2):
                     granule = 2 * (i % 4) + h
                     slot = wl * 8 + (granule ^ (wl & 7))
-                    _smem_vector(stage_rows + slot * 8, 8).store(
-                        cute.make_tensor(rOut.iterator + h * 8, cute.make_layout(8)).load()
-                    )
+                    make_aligned_tensor(
+                        stage_rows + slot * 8, cutlass.BFloat16, cute.AddressSpace.smem, 8
+                    ).store(cute.make_tensor(rOut.iterator + h * 8, cute.make_layout(8)).load())
                 if cutlass.const_expr(i % 4 == 3):
                     if cutlass.const_expr(tma_info is not None and not raw_partial):
                         self.store_output_half(stage_rows, tma_info, i // 4)
@@ -5170,20 +5173,28 @@ class BlackwellPlpAttentionForward:
                         smem_base = stage_rows + first * 64
                         for k in cutlass.range_constexpr(8):
                             src = first + 4 * k
-                            values = _smem_vector(
-                                smem_base + (32 * 64 // 8) * k + ((granule ^ (src & 7)) * 8), 8
+                            values = make_aligned_tensor(
+                                smem_base + (32 * 64 // 8) * k + ((granule ^ (src & 7)) * 8),
+                                cutlass.BFloat16,
+                                cute.AddressSpace.smem,
+                                8,
                             ).load()
                             row_live = True
                             if cutlass.const_expr(not self.full_query_tiles):
                                 row_live = ((valid_rows >> src) & cutlass.Uint32(1)) != 0
                             if row_live:
-                                _vector_view(
-                                    out_base + (4 * k) * row_stride, self.o_dtype, 8
+                                make_aligned_tensor(
+                                    out_base + (4 * k) * row_stride,
+                                    self.o_dtype,
+                                    cute.AddressSpace.gmem,
+                                    8,
                                 ).store(values)
                         cute.arch.sync_warp()
             else:
                 if row_valid:
-                    _vector_view(gO.iterator + i * chunk, self.o_dtype, chunk).store(rOut.load())
+                    make_aligned_tensor(
+                        gO.iterator + i * chunk, self.o_dtype, cute.AddressSpace.gmem, chunk
+                    ).store(rOut.load())
         if cutlass.const_expr(not staged):
             cute.arch.fence_view_async_tmem_load()
             if cutlass.const_expr(self.bias_in_values):
@@ -5193,7 +5204,7 @@ class BlackwellPlpAttentionForward:
 
     @cute.jit
     def store_partial_stats(self, output, denominator, reference, reference_scale):
-        stats = _vector_view(output + self.head_dim, Float32, 4)
+        stats = make_aligned_tensor(output + self.head_dim, Float32, cute.AddressSpace.gmem, 4)
         values = cute.make_rmem_tensor(4, Float32)
         values[0] = denominator
         values[1] = reference

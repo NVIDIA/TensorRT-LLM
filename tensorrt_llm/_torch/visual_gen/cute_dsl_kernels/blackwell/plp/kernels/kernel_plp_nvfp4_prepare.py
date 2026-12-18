@@ -42,6 +42,8 @@ from cutlass.cute.typing import Float32, Int32, Int64, Uint32
 from cutlass.cutlass_dsl import dsl_user_op
 from cutlass.pipeline import pipeline_init_arrive, pipeline_init_wait
 
+from .common import make_aligned_tensor
+
 HEAD_DIM = 128
 SF_VEC = 16
 SF_UNIT = 2688.0
@@ -239,12 +241,6 @@ def _words(bytes_):
         bytes_[i] | (bytes_[i + 1] << 8) | (bytes_[i + 2] << 16) | (bytes_[i + 3] << 24)
         for i in range(0, len(bytes_), 4)
     ]
-
-
-def _gmem(pointer, dtype, size: int) -> cute.Tensor:
-    """`size` elements at a global-memory address that is a multiple of 16 bytes."""
-    aligned = cute.make_ptr(dtype, pointer.toint(), cute.AddressSpace.gmem, assumed_align=16)
-    return cute.make_tensor(aligned, cute.make_layout(size))
 
 
 class _HeadStatistics:
@@ -502,7 +498,7 @@ def _load_row(pointer):
     r_in = cute.make_rmem_tensor(HEAD_DIM, cutlass.BFloat16)
     for c in range(0, HEAD_DIM, 8):
         cute.make_tensor(r_in.iterator + c, cute.make_layout(8)).store(
-            _gmem(pointer + c, cutlass.BFloat16, 8).load()
+            make_aligned_tensor(pointer + c, cutlass.BFloat16, cute.AddressSpace.gmem, 8).load()
         )
     return [Float32(r_in[c]) for c in range(HEAD_DIM)]
 
@@ -541,7 +537,7 @@ def _store_words(pointer, words):
     for i in range(len(words)):
         r_out[i] = words[i]
     for i in range(0, len(words), 4):
-        _gmem(pointer + i, Int32, 4).store(
+        make_aligned_tensor(pointer + i, Int32, cute.AddressSpace.gmem, 4).store(
             cute.make_tensor(r_out.iterator + i, cute.make_layout(4)).load()
         )
 
@@ -1661,8 +1657,7 @@ def _store_query_smem(pointer, words):
     fragment = cute.make_rmem_tensor(4, Int32)
     for index, word in enumerate(words):
         fragment[index] = word
-    aligned = cute.make_ptr(Int32, pointer.toint(), cute.AddressSpace.smem, assumed_align=16)
-    cute.make_tensor(aligned, cute.make_layout(4)).store(fragment.load())
+    make_aligned_tensor(pointer, Int32, cute.AddressSpace.smem, 4).store(fragment.load())
 
 
 class PlpPrepareQueriesMMA(_HeadStatistics):
@@ -2778,11 +2773,12 @@ class PlpPrepareWeightedLargest:
             row = cutlass.select_(first + own + j < last, first + own + j, last - 1)
             r_in = cute.make_rmem_tensor(LARGEST_CHANNELS, cutlass.BFloat16)
             r_in.store(
-                _gmem(
+                make_aligned_tensor(
                     v.iterator
                     + (Int64(row) * num_heads + head) * HEAD_DIM
                     + group * LARGEST_CHANNELS,
                     cutlass.BFloat16,
+                    cute.AddressSpace.gmem,
                     LARGEST_CHANNELS,
                 ).load()
             )
@@ -3051,8 +3047,11 @@ class PlpPreparePackedValueTiles:
             dst = cute.make_ptr(
                 cutlass.BFloat16, Int32(data.toint()) + at, cute.AddressSpace.smem, assumed_align=16
             )
-            vector = _gmem(
-                v.iterator + (Int64(source) * num_heads + head) * HEAD_DIM + c, cutlass.BFloat16, 8
+            vector = make_aligned_tensor(
+                v.iterator + (Int64(source) * num_heads + head) * HEAD_DIM + c,
+                cutlass.BFloat16,
+                cute.AddressSpace.gmem,
+                8,
             )
             value_segment = cute.make_tensor(dst, cute.make_layout(8))
             if row < num_rows:

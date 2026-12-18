@@ -55,11 +55,10 @@ from .common import (
     _pack_fp8_linear_codes,
     _select_f32,
     _select_i32,
-    _smem_vector,
     _tile_max_f32x3,
     _tmem_acquire,
     _tmem_release,
-    _vector_view,
+    make_aligned_tensor,
     make_thread_cooperative_group,
     offset_pipeline,
     subgroup_sync,
@@ -1629,7 +1628,9 @@ class _BlackwellRotatedAttention:
                     anchor_scale,
                     Float32(0.0),
                 )
-                _vector_view(output + TILE, Float32, 4).store(stats.load())
+                make_aligned_tensor(output + TILE, Float32, cute.AddressSpace.gmem, 4).store(
+                    stats.load()
+                )
         else:
             normalizer = scales / denominator
 
@@ -1667,9 +1668,9 @@ class _BlackwellRotatedAttention:
             for half in cutlass.range_constexpr(2):
                 segment = 2 * (chunk % 4) + half
                 sector = lane * 8 + (segment ^ (lane & 7))
-                _smem_vector(staged + 8 * sector, 8).store(
-                    cute.make_tensor(rounded.iterator + 8 * half, cute.make_layout(8)).load()
-                )
+                make_aligned_tensor(
+                    staged + 8 * sector, cutlass.BFloat16, cute.AddressSpace.smem, 8
+                ).store(cute.make_tensor(rounded.iterator + 8 * half, cute.make_layout(8)).load())
 
             if cutlass.const_expr(chunk % 4 == 3):
                 if cutlass.const_expr(tma_info is not None and not partial):
@@ -1687,11 +1688,16 @@ class _BlackwellRotatedAttention:
                     for i in cutlass.range_constexpr(8):
                         row = first_row + 4 * i
                         offset = row * 64 + 8 * (segment ^ (row & 7))
-                        data = _smem_vector(staged + offset, 8).load()
+                        data = make_aligned_tensor(
+                            staged + offset, cutlass.BFloat16, cute.AddressSpace.smem, 8
+                        ).load()
                         if ((valid_rows >> row) & cutlass.Uint32(1)) != 0:
-                            _vector_view(start + 4 * i * row_stride, cutlass.BFloat16, 8).store(
-                                data
-                            )
+                            make_aligned_tensor(
+                                start + 4 * i * row_stride,
+                                cutlass.BFloat16,
+                                cute.AddressSpace.gmem,
+                                8,
+                            ).store(data)
                     cute.arch.sync_warp()
         return ref_reader, pv_ready
 

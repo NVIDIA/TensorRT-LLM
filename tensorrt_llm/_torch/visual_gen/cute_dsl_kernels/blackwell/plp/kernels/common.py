@@ -127,18 +127,11 @@ def _pack_fp8_linear_codes(low, high) -> Int32:
     )
 
 
-def _smem_vector(pointer, size: int) -> cute.Tensor:
-    """`size` BF16 elements at a shared-memory address that is a multiple of 16 bytes."""
-    aligned = cute.make_ptr(
-        cutlass.BFloat16, pointer.toint(), cute.AddressSpace.smem, assumed_align=16
-    )
-    return cute.make_tensor(aligned, cute.make_layout(size))
-
-
-def _vector_view(pointer, dtype, size: int) -> cute.Tensor:
-    """`size` elements at a global-memory address that is a multiple of 16 bytes, typed so
-    that they are loaded and stored 128 bits at a time."""
-    aligned = cute.make_ptr(dtype, pointer.toint(), cute.AddressSpace.gmem, assumed_align=16)
+def make_aligned_tensor(pointer, dtype, space, size: int) -> cute.Tensor:
+    """A 1-D tensor of `size` elements of `dtype` at an address in the address space `space`.
+    The address is a multiple of 16 bytes, so that a load or a store of 16 bytes is one
+    128-bit instruction."""
+    aligned = cute.make_ptr(dtype, pointer.toint(), space, assumed_align=16)
     return cute.make_tensor(aligned, cute.make_layout(size))
 
 
