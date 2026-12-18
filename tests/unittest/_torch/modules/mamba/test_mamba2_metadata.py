@@ -22,10 +22,11 @@ import torch
 from _torch.helpers import triton_num_compiled
 
 from tensorrt_llm._torch.modules.fla.cached_replay import CACHED_REPLAY_PARTITION_MIN_BATCH_SIZE
-from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata
+from tensorrt_llm._torch.modules.fla.gdn_metadata import GDNMambaMetadata, GDNVerifyMode
 from tensorrt_llm._torch.modules.mamba import mamba2_metadata, replay_metadata
 from tensorrt_llm._torch.modules.mamba.cache_manager import (
     MIN_REPLAY_HISTORY_SIZE,
+    Mamba2VerifyMode,
     ReplayStateUpdateMetadata,
 )
 from tensorrt_llm._torch.modules.mamba.mamba2_metadata import (
@@ -62,7 +63,8 @@ def _fresh_dynamo_cache():
 
 
 class _GdnReplayCacheManager:
-    use_gdn_flashinfer_ring_replay: bool
+    mamba2_verify_mode = Mamba2VerifyMode.REPLAY
+    gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY
     use_gdn_cached_replay_all_layer_commit = True
 
     @staticmethod
@@ -94,11 +96,14 @@ def test_replay_mode_uses_one_metadata_query(monkeypatch, metadata_cls, enabled,
     )
 
     class Manager:
+        mamba2_verify_mode = Mamba2VerifyMode.REPLAY if enabled else Mamba2VerifyMode.INTERMEDIATE
+        gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY if enabled else GDNVerifyMode.INTERMEDIATE
+        use_gdn_cached_replay_all_layer_commit = False
         get_replay_state_update_metadata = Mock(return_value=replay if enabled else None)
 
         @property
         def use_replay_state_update(self):
-            raise AssertionError("Replay mode must come from metadata, not the legacy flag")
+            raise AssertionError("Replay mode must come from verify_mode, not the legacy flag")
 
     manager = Manager()
     metadata = object.__new__(metadata_cls)
@@ -108,11 +113,14 @@ def test_replay_mode_uses_one_metadata_query(monkeypatch, metadata_cls, enabled,
     metadata.replay_n_writes = object()
     build = Mock()
     # Contiguous bookkeeping up to the fused maximum takes the one-launch builder, anything else
-    # the ATen one; either way the replay mode must come from the one metadata query.
+    # the ATen one; either way the replay mode comes from the explicit VerifyMode enum.
     for builder in ("_build_replay_work_items_torch", "_build_replay_work_items_triton"):
         monkeypatch.setattr(replay_metadata, builder, build)
     metadata_cls._prepare_replay_work_items(metadata, manager, 1 + num_decodes, 1)
-    manager.get_replay_state_update_metadata.assert_called_once_with()
+    if enabled:
+        manager.get_replay_state_update_metadata.assert_called_once_with()
+    else:
+        manager.get_replay_state_update_metadata.assert_not_called()
     if metadata_cls is GDNMambaMetadata:
         assert metadata.replay_num_decodes == (num_decodes if enabled else 0)
     if enabled and num_decodes:
@@ -149,7 +157,7 @@ def test_mamba2_replay_builds_work_items_without_the_gdn_gates(monkeypatch):
     manager = _GdnReplayCacheManager(
         torch.zeros(4, dtype=torch.int32), torch.zeros(4, dtype=torch.int32)
     )
-    manager.use_gdn_flashinfer_ring_replay = True
+    manager.gdn_verify_mode = GDNVerifyMode.FLASHINFER_RING_REPLAY
     for metadata_cls, builds in ((ReplayMamba2Metadata, True), (GDNMambaMetadata, False)):
         build.reset_mock()
         metadata = object.__new__(metadata_cls)
@@ -461,6 +469,10 @@ class TestMamba2Metadata:
     @pytest.mark.parametrize("metadata_cls", [ReplayMamba2Metadata, GDNMambaMetadata])
     def test_prepare_replay_work_items_write_first(self, metadata_cls):
         class ReplayCacheManager:
+            mamba2_verify_mode = Mamba2VerifyMode.REPLAY
+            gdn_verify_mode = GDNVerifyMode.CACHED_REPLAY
+            use_gdn_cached_replay_all_layer_commit = False
+
             def __init__(self):
                 self.state_indices = [0, 3, 1, 4, 2]
                 self.prev_num_accepted_tokens = torch.tensor(
@@ -841,7 +853,7 @@ class TestMamba2Metadata:
             prev_num_accepted_tokens, torch.zeros_like(prev_num_accepted_tokens)
         )
         manager.use_gdn_cached_replay_all_layer_commit = False
-        manager.use_gdn_flashinfer_ring_replay = True
+        manager.gdn_verify_mode = GDNVerifyMode.FLASHINFER_RING_REPLAY
         metadata = GDNMambaMetadata(max_batch_size=num_decodes, chunk_size=8)
         metadata.state_indices.copy_(torch.arange(num_decodes, dtype=torch.int32, device="cuda"))
         metadata.replay_work_items.fill_(-7)

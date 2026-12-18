@@ -16,7 +16,9 @@ from typing import Optional, Tuple
 import torch
 
 import tensorrt_llm._torch.custom_ops  # noqa: F401 -- registers torch.ops.trtllm.*
+from tensorrt_llm._torch.attention.backends.sparse.params import mqa_logits_tile_rows
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
+from tensorrt_llm.math_utils import ceil_div
 
 from .csa2_indexer import csa2_indexer_topk
 from .csa2_indexer_split_row import block_select_rows, csa2_block_select, split_row_heads
@@ -686,9 +688,9 @@ class Csa2IndexerTopkDecode(OpWrapper):
 class Csa2IndexerTopkPrefill(OpWrapper):
     """`csa2_indexer_topk_decode` for context chunks: rows are scored in tiles of `tile` rows.
 
-    Tiling bounds the logits buffer to `tile x max_positions` fp32, with each row's own causal length;
-    per-tile results are concatenated. `max_positions` is a host upper bound of the compressed positions any
-    row reaches (`ceil(span / ratio)`, rounded up to 8); it fixes the logits and candidate widths, so tiles
+    `tile` bounds query rows per call. Full-prefix calls also fit padded logits in `logits_budget`
+    FP32 elements when supplied. The concatenated tiles share a fixed width, `max_positions`, the largest
+    reachable compressed position bound (`ceil(span / ratio)`, rounded up to 8), so tiles
     agree. Eager only (a tile loop and host sizes: no CUDA graph). `desc` (optional) is the rows' descriptors
     (`csa2_indexer_descriptors`, built once per owner and step): the page gathers are not redone per layer and the
     picks are finalized in one launch. `heuristic` is the engine's `enable_heuristic_topk`: wide rows select on the
@@ -734,8 +736,12 @@ class Csa2IndexerTopkPrefill(OpWrapper):
         tile: int = 1024,
         desc: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         heuristic: bool = True,
+        logits_budget: int | None = None,
     ) -> tuple:
         n = w.shape[0]
+        if cand_in is None and logits_budget is not None:
+            columns = ceil_div(max_positions, 256) * 256
+            tile = min(tile, mqa_logits_tile_rows(columns, logits_budget, 16))
         outs, cands = [], []
         for a in range(0, n, tile):
             b = min(a + tile, n)
@@ -781,6 +787,7 @@ class Csa2IndexerTopkPrefill(OpWrapper):
         tile: int = 1024,
         desc: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         heuristic: bool = True,
+        logits_budget: int | None = None,
     ) -> torch.Tensor:
         """`csa2_indexer_topk_decode.reference` over the whole chunk (tiling and `desc` do not change the result)."""
         return csa2_indexer_topk_decode.reference(
@@ -803,6 +810,7 @@ class Csa2IndexerTopkPrefill(OpWrapper):
         tile: int = 1024,
         desc: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = None,
         heuristic: bool = True,
+        logits_budget: int | None = None,
     ) -> None:
         # a candidate consumer takes bf16 head weights, as the decode form
         _is_valid_queries(

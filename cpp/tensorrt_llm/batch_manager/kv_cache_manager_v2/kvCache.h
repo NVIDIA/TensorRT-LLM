@@ -346,6 +346,14 @@ public:
     bool resize(std::optional<int> capacity, std::optional<int> historyLength = std::nullopt,
         bool completeOptionalRecovery = false);
 
+    // Called by KvCacheManager::clearReusableBlocks() for caches still open across a
+    // reset of the reuse tree (weight refit with requests in flight): permanently marks
+    // reuse state invalidated (blocking future tree publishes and planCommittedBlockDrop()
+    // even after transitioning to USER_STOP or when already in USER_STOP). Leaving ALLOWED
+    // transitions to VIRTUAL_STOP and releases out-of-window SWA pages held only for a
+    // commit, as every other exit from ALLOWED does. Caller holds the manager API lock.
+    void markReuseStateStale();
+
     // ---- Sparse history cache ----------------------------------------------
 
     //! Bound on capacity - history_length: how far capacity may outrun the watermark.
@@ -913,6 +921,10 @@ private:
     std::optional<CUstream> mCudaStream;
     Status mStatus;
     CommitState mCommitState;
+    // Set when KvCacheManager::clearReusableBlocks() runs while this cache is open, and
+    // preserved across subsequent CommitState transitions (e.g. VIRTUAL_STOP -> USER_STOP),
+    // so this cache can neither publish into nor drop pages from the new radix tree.
+    bool mReuseStateInvalidated = false;
     BeamIndex mBeamWidth;
     int mCapacity;
     int mHistoryLength;
