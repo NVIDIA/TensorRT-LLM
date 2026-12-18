@@ -2005,11 +2005,12 @@ class MambaHybridCacheManagerV2(KVCacheManagerV2, MambaHybridCacheManager):
 
         Helix and DKV share one logical block across ranks. A snapshot
         inside the block could restore state beyond the reusable prefix.
+        Unsharded layouts can keep an exact endpoint inside a block.
         """
-        block = self._snapshot_alignment_block()
-        if block is None:
+        if not self._has_cp_helix and self.dkv is None:
             self._align_snapshot_points_to_attention_layout(request)
             return
+        block = self._ledger_tokens_per_block
         points = request.expect_snapshot_points
         # Points arrive sorted, so the floored points stay sorted.
         aligned = []
