@@ -314,33 +314,29 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(
             assert shutdown
             resumed.set()
 
-    class Worker:
-        def __init__(self) -> None:
-            self.engine = Engine()
-            self._streaming_clients = None
-            self._await_response_helper = SimpleNamespace(io_gate=None)
-            self.await_response_thread = ManagedThread(self.publish, errors)
+        def shutdown(self) -> None:
+            events.append("engine shutdown")
 
-        def publish(self) -> bool:
-            self._await_response_helper.io_gate()
-            if stalled:
-                assert release_lane.wait(5)
-            self.out.put("last batch")
+    # Keep the real context manager, shutdown and postprocessing queue setup.
+    # Only the engine and sockets are stand-ins.
+    worker: Any = object.__new__(worker_module.GenerationExecutorWorker)
+    worker.doing_shutdown = False
+    worker.rpc_server = None
+    worker.rank = 0
+    worker.engine = Engine()
+    worker.result_queue = worker.frontend_result_queues = None
+    worker._error_queue = errors
+    worker._await_response_helper = SimpleNamespace(io_gate=None)
+
+    def publish() -> bool:
+        worker._await_response_helper.io_gate()
+        if stalled and not release_lane.wait(5):
+            # Bound a regression without turning it into a background error.
             return False
+        worker.postproc_queues[0].put("last batch")
+        return False
 
-        def set_postproc_queues(self, queues: list[Any]) -> None:
-            (self.out,) = queues
-
-        def block_subordinates(self) -> None:
-            pass
-
-        def __enter__(self) -> "Worker":
-            return self
-
-        def __exit__(self, *_: object) -> None:
-            self.engine = None
-
-    worker = Worker()
+    worker.await_response_thread = ManagedThread(publish, errors)
     engine_ref = weakref.ref(worker.engine)
     output = SimpleNamespace(
         address=None,
@@ -373,6 +369,9 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(
         enable_client_io_during_gpu_wait=True,
         executor_runtime_config=ExecutorRuntimeConfig(rank0_io_gate_ms=10, packed_postproc=True),
     )
+    worker.llm_args = args
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+    monkeypatch.setattr("torch.cuda.empty_cache", lambda: None)
     queues = Mock(frontend_result_queue_addrs=None, resource_governor_queue_addr=None)
     try:
         with (
@@ -389,6 +388,11 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(
                 postproc_worker_config=PostprocWorkerConfig(num_postprocess_workers=1),
                 llm_args=args,
             )
+        if stalled:
+            # Context exit must surface the timeout while the lane is still blocked.
+            assert worker.await_response_thread.is_alive()
+            assert events == []
+            assert worker.engine is engine_ref()
     finally:
         resumed.set()
         release_lane.set()
@@ -396,7 +400,10 @@ def test_shutdown_delivers_in_flight_batch_before_sentinel(
             worker.await_response_thread.stop()
             worker.await_response_thread.join(timeout=5)
     assert errors.empty()
-    assert events == (["last batch"] if stalled else ["last batch", "handoff", None])
+    assert events == (
+        ["last batch"] if stalled else ["last batch", "handoff", None, "engine shutdown"]
+    )
     assert intake.authenticated_parse_gate is None and worker._await_response_helper.io_gate is None
-    gc.collect()
-    assert engine_ref() is None
+    if not stalled:
+        gc.collect()
+        assert engine_ref() is None

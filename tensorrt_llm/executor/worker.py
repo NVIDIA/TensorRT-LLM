@@ -643,6 +643,12 @@ def worker_main(
                     from .zmq_wire.worker_bridge import \
                         dump_wire_stats_if_configured
                     dump_wire_stats_if_configured()
+                # Fatal for this worker world. __exit__ and __del__ both call
+                # shutdown(), which would join the same publisher without a
+                # deadline or release resources it can still access. Leave
+                # teardown to the supervisor and propagate the original error.
+                assert worker is not None
+                worker.doing_shutdown = True
                 # The publisher still owns every lane, including healthy ones.
                 skipped = (
                     "serve_engine shutdown sentinel and wire state reset"
@@ -651,8 +657,8 @@ def worker_main(
                 )
                 msg = (
                     f"await_response_thread did not stop within the shutdown timeout. "
-                    f"Skipping {skipped} to avoid concurrent ZMQ socket access."
-                )
+                    f"Skipping {skipped} to avoid concurrent ZMQ socket access. "
+                    "The worker world must be restarted.")
                 if stop_err_detail:
                     msg = f"{msg} ({stop_err_detail})"
                 logger.error(msg)
