@@ -278,6 +278,69 @@ def test_forward_step_passes_spec_state_and_takes_length_update(outputs, expecte
         assert "runtime_draft_len" not in outputs
 
 
+def test_speculation_gate_scores_only_completed_proposals(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A short handoff must not disable speculation when its only draft matches."""
+    from tensorrt_llm._torch.speculative.interface import (
+        FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR,
+        SpeculativeDecodingMode,
+    )
+    from tensorrt_llm._torch.speculative.speculation_gate import SpeculationGate
+
+    monkeypatch.setenv(FORCE_NUM_ACCEPTED_TOKENS_ENV_VAR, "3")
+    engine = Mock(route_capture=None)
+    engine.spec_config.spec_dec_mode = SpeculativeDecodingMode.MTP
+    engine.forward.return_value = {"logits": None}
+    executor = _forward_step_executor(engine, enable_spec_decode=True, runtime_draft_len=3)
+    executor.dist = types.SimpleNamespace(has_pp=False)
+    executor.max_draft_len = 3
+    executor.speculation_gate = SpeculationGate(1, 0.75)
+    executor.speculation_permanently_disabled = False
+    request = types.SimpleNamespace(
+        py_request_id=7,
+        is_dummy=False,
+        py_received_draft_len=1,
+        py_real_draft_len=0,
+        num_draft_tokens=3,
+        py_num_draft_tokens_verified=0,
+        py_num_accepted_draft_tokens=1,
+    )
+    state = types.SimpleNamespace(
+        requests=[request], runtime_draft_len=3, host=types.SimpleNamespace(new_tokens_lens=[2])
+    )
+
+    def forward() -> ScheduledRequests:
+        batch = ScheduledRequests()
+        batch.generation_requests = [request]
+        _run_forward_step(executor, batch)
+        return batch
+
+    received = forward()
+    request.py_received_draft_len = None
+    empty = forward()
+    request.py_real_draft_len = 1
+    widened = forward()
+    request.py_real_draft_len = 3
+    # The next forward has already replaced the request's draft width.
+    update = PyExecutor._update_batch_acceptance_rate
+    assert update(executor, received, state) == (False, 1.0)
+    assert update(executor, empty, state) == (False, None)
+    # DSpark verifies one draft but produces three proposals for the next step.
+    engine.spec_config.spec_dec_mode = SpeculativeDecodingMode.DSPARK
+    engine.forward.return_value = {"logits": None, "runtime_draft_len": 1}
+    narrow = forward()
+    engine.forward.return_value = {"logits": None, "runtime_draft_len": 3}
+    full = forward()
+    assert update(executor, narrow, state) == (False, 1.0)
+    # A matching padding token cannot raise the rate above one.
+    request.py_num_accepted_draft_tokens = 2
+    state.host.new_tokens_lens = [3]
+    assert update(executor, widened, state) == (False, 1.0)
+    # A shorter executed window also limits a full proposal.
+    state.host.verify_lens = torch.tensor([3])
+    assert update(executor, full, state) == (False, 1.0)
+    assert not executor.speculation_permanently_disabled
+
+
 def test_forward_step_finishes_inforward_snapshots_before_the_stream_handoff():
     """The snapshot copies run on the execution stream ahead of the batch's sampler event."""
     engine = Mock(route_capture=None)

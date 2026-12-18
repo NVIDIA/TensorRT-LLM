@@ -63,6 +63,7 @@ from ..models.modeling_utils import (DecoderModelForCausalLM,
                                      ModelLoaderMetricNames,
                                      get_registered_model_class, timing_metric)
 from ..modules.embedding import Embedding, LMHead
+from ..modules.linear import Linear
 from ..modules.low_m_gemm import LOW_M_GEMM_ACTIVE, prepare_low_m_gemm
 from ..moe.fused_moe.moe_load_balancer import (BaseMoeLoadBalancer,
                                                maybe_create_moe_load_balancer)
@@ -1812,6 +1813,18 @@ class ModelLoader:
                     qualification=post_transform_qualification,
                     source_identity=source_identity)
 
+            # Prepare after GMS publication/materialization: a reader may wait
+            # for its writer to finish post-load hooks before joining this TP
+            # collective. Bindings survive refits because they own workspaces,
+            # not weight pointers.
+            if not mpi_disabled():
+                for module in model.modules():
+                    if (isinstance(module, Linear)
+                            and module.use_fused_gemm_allreduce
+                            and not getattr(module, "_weights_removed", False)):
+                        module.prepare_fused_gemm_allreduce(
+                            module.weight.device)
+
             # TODO(GMS-MOE-LB): when the (MoE, GMS) combination is enabled,
             # `register_weight_slots_after_to_cuda` and `finalize_model`
             # must run INSIDE `mem_pool_scope` and BEFORE `finalize_write`
@@ -2072,6 +2085,18 @@ class ModelLoader:
             resolved_config.extra_attrs.update(config.extra_attrs)
         config = resolved_config
         AutoModelForCausalLM._validate_encoder_attention_backend(config)
+        prepare_model_config = getattr(modeling_v2_target,
+                                       "prepare_model_config", None)
+        if prepare_model_config is not None:
+            # The target can set local layout metadata before meta initialization
+            # copies the config. It must preserve the executor's communicator key.
+            topology = hash(self.mapping)
+            prepare_model_config(config, self.llm_args)
+            if config.mapping is not self.mapping or hash(
+                    self.mapping) != topology:
+                raise ValueError(
+                    "prepare_model_config must preserve the executor mapping and its topology"
+                )
 
         self.llm_args._validate_dflash_target(config)
         disable_unused_separate_draft_kv_cache(config)

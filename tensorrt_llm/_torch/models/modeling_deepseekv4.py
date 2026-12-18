@@ -2120,12 +2120,19 @@ def full_tp_shared_expert_forward(
     swiglu_limit: Optional[float],
     *,
     use_sm103_fast_fc1: bool = False,
+    use_sm103_fast_fc2: bool = False,
 ) -> torch.Tensor:
-    """One rank's piece of the shared expert: its unscaled share of the TP all-reduce's sum."""
-    from ..flashinfer_utils import get_env_enable_pdl
+    """Compute one rank's unscaled contribution to the shared expert TP sum.
+
+    Args:
+        x: BF16 token rows.
+        weights: Local gate/up and down weights with their linear scales.
+        swiglu_limit: Optional SwiGLU clamp.
+        use_sm103_fast_fc1: Enable the SM103 gate/up producer for up to eight rows.
+        use_sm103_fast_fc2: Tune both projections together during warmup and reuse the selected tactic.
+    """
     from ..modules.low_m_gemm import mxfp8_lowm_linear, swiglu_out_supported
     from ..modules.swiglu import swiglu
-    from ..moe.fused_moe.trtllm_gen.decode_moe import sm103_lowm_moe_supported
 
     w13, s13, w2, s2 = weights
     sm107_fusion = (
@@ -2139,35 +2146,17 @@ def full_tp_shared_expert_forward(
         x.shape[0], x.shape[1], w13, swiglu_limit
     ):
         if (
-            use_sm103_fast_fc1
+            (use_sm103_fast_fc1 or use_sm103_fast_fc2)
             and 1 <= x.shape[0] <= 8
-            and x.shape[1] == 5120
-            and w13.shape[0] % 16 == 0
             and swiglu_limit is not None
-            and swiglu_limit < float("inf")
-            and sm103_lowm_moe_supported(x.device)
-            and x.dtype == torch.bfloat16
-            and x.is_contiguous()
-            and x.data_ptr() % 16 == 0
-            and w13.dtype == torch.float8_e4m3fn
-            and w13.is_contiguous()
-            and w13.data_ptr() % 16 == 0
-            and s13.dtype == torch.uint8
-            and s13.is_contiguous()
-            and s13.shape == (w13.shape[0], 160)
         ):
-            hidden = torch.empty(
-                (x.shape[0], w13.shape[0] // 2), dtype=torch.bfloat16, device=x.device
+            from ..moe.kernels.blackwell.sm103_shared_expert import run_sm103_shared_expert
+
+            result = run_sm103_shared_expert(
+                x, weights, swiglu_limit, native_fc1=use_sm103_fast_fc1, tune_fc2=use_sm103_fast_fc2
             )
-            torch.ops.trtllm.sm103_fast_shared_fc1_swiglu(
-                x,
-                w13.view(torch.uint8),
-                s13,
-                float(swiglu_limit),
-                hidden,
-                enable_pdl=bool(get_env_enable_pdl()),
-            )
-            return mxfp8_lowm_linear(hidden, w2, s2, mma_options=mma_options)
+            if result is not None:
+                return result
         # Dependents wait before reading hidden; SM107 lets their weight loads start earlier.
         hidden = mxfp8_lowm_linear(
             x,
@@ -2335,9 +2324,12 @@ class DeepseekV4MoE(nn.Module):
         # their weights once built; the shard's tp_size // shared_tp_size replicas take one each.
         from ..moe.fused_moe.impl_contract import MoEDecodeOptions
 
-        self._sm103_fast_shared_fc1 = MoEDecodeOptions.of(
-            model_config.extra_attrs
-        ).sm103_fast_shared_fc1
+        decode_options = MoEDecodeOptions.of(model_config.extra_attrs)
+        self._sm103_fast_shared_fc1 = decode_options.sm103_fast_shared_fc1
+        self._sm103_fast_shared_fc2 = (
+            decode_options.sm103_fast_shared_fc2
+            and not self._keep_stock_shared_fc2(model_config, experts_quant_config.quant_algo)
+        )
         self._full_tp_shared_piece = None
         self._full_tp_shared_weights = None
         if self.shared_output_scale is not None:
@@ -2461,6 +2453,21 @@ class DeepseekV4MoE(nn.Module):
                 shared_output_scale = shared_tp_size / self.mapping.tp_size
 
         return shared_tp_size, shared_output_scale
+
+    @staticmethod
+    def _keep_stock_shared_fc2(model_config: ModelConfig, routed_quant: QuantAlgo | None) -> bool:
+        # On GB300, the TP4/EP4 DSpark-5 graph with NVFP4 routed experts took longer
+        # with pair tuning. Preserve the stock FC2 for that configuration only.
+        mapping = model_config.mapping
+        spec = model_config.spec_config
+        return (
+            routed_quant == QuantAlgo.NVFP4
+            and mapping.tp_size == mapping.moe_ep_size == 4
+            and not mapping.enable_attention_dp
+            and spec is not None
+            and spec.spec_dec_mode.is_dspark()
+            and spec.max_draft_len == 5
+        )
 
     @staticmethod
     def _eager_overlap_eligible(experts: MoE | VanillaMoE) -> bool:
@@ -2777,6 +2784,7 @@ class DeepseekV4MoE(nn.Module):
                     weights,
                     self.shared_experts.swiglu_limit,
                     use_sm103_fast_fc1=self._sm103_fast_shared_fc1,
+                    use_sm103_fast_fc2=self._sm103_fast_shared_fc2,
                 )
             # The FP8 projection would quantize these same bytes itself.
             shared_output = self.shared_experts(

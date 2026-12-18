@@ -14,7 +14,7 @@
 # limitations under the License.
 """Tier 1 mock unit tests for KVCacheV2Scheduler.
 
-All KVCacheManagerV2, LlmRequest, and PeftCacheManager objects are mocked.
+Managers are mocked. Native-prefix tests use real nanobind requests.
 No GPU required.
 """
 
@@ -35,7 +35,7 @@ from tensorrt_llm._torch.pyexecutor.kv_cache.kv_cache_manager_v2 import (
     CompletionCapacityError,
     KVCacheManagerV2,
 )
-from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequestState
+from tensorrt_llm._torch.pyexecutor.llm_request import LlmRequest, LlmRequestState, SamplingConfig
 from tensorrt_llm._torch.pyexecutor.py_executor import BatchState, PyExecutor
 from tensorrt_llm._torch.pyexecutor.scheduler.prefix_wait_planner import (
     MAX_WAIT_PASSES,
@@ -104,6 +104,8 @@ def _finished_request(request_id: int, generation_only: bool = True) -> Mock:
 @pytest.mark.parametrize("generation_only", [False, True])
 def test_release_closes_immediately_by_default(generation_only: bool) -> None:
     manager, cache = _manager_for_release(7)
+    manager._allocated_draft_lens.update({7: 2, 8: 3})
+    manager._inflight_draft_lens.update({7: [2, 2], 8: [3]})
 
     manager.free_resources(_finished_request(7, generation_only))
 
@@ -111,6 +113,8 @@ def test_release_closes_immediately_by_default(generation_only: bool) -> None:
     manager.impl.clear_stats_excluded.assert_called_once_with(7)
     manager.index_mapper.remove_sequence.assert_called_once_with(7)
     assert 7 not in manager.kv_cache_map
+    assert manager._allocated_draft_lens == {8: 3}
+    assert manager._inflight_draft_lens == {8: [3]}
     assert not manager._deferred_closes
 
 
@@ -708,6 +712,274 @@ def make_scheduler(
             recover_lost_kv_per_rank=recover_lost_kv_per_rank,
             **kwargs,
         )
+
+
+def _make_native_prefix_request(
+    request_id: int,
+    draft_count: int,
+    state: LlmRequestState = LlmRequestState.GENERATION_IN_PROGRESS,
+) -> LlmRequest:
+    request = LlmRequest(
+        request_id=request_id,
+        max_new_tokens=10,
+        input_tokens=[1, 2],
+        sampling_config=SamplingConfig(1),
+        is_streaming=False,
+        draft_tokens=[2] * draft_count,
+    )
+    request.state = state
+    return request
+
+
+def test_native_generation_prefix_stops_at_none() -> None:
+    from tensorrt_llm.bindings.internal import gen_host
+
+    first = _make_native_prefix_request(0, 2)
+    requests = [first, None, _make_native_prefix_request(1, 0)]
+    allocate = Mock(return_value=True)
+    assert gen_host.schedule_generation_prefix(requests, 3, None, allocate) == (1, 3, None)
+    allocate.assert_called_once_with(first)
+
+
+def _observe_native_prefix(
+    scheduler: KVCacheV2Scheduler, enabled: bool
+) -> list[tuple[int, int, int | None]]:
+    native = scheduler._schedule_generation_prefix
+    assert (native is not None) == enabled
+    results = []
+    if native is not None:
+
+        def observe(*args: object) -> tuple[int, int, int | None]:
+            result = native(*args)
+            results.append(result)
+            return result
+
+        scheduler._schedule_generation_prefix = observe
+    return results
+
+
+@pytest.mark.parametrize(
+    ("count", "request_limit", "token_limit", "draft_refusal", "expected", "native_result"),
+    [
+        (0, 3, None, None, [], None),
+        (4, 2, None, None, [0, 1], None),
+        (4, 3, None, None, [0, 1, 2], (2, 5, None)),
+        (4, 4, None, None, [0, 1, 2, 3], (3, 9, None)),
+        (4, 4, 0, None, [], None),
+        (4, 4, 1, None, [0], None),
+        (4, 4, 5, None, [0, 1], (1, 2, None)),
+        (4, 4, None, 0, [], None),
+        (4, 4, None, 1, [0], (0, 0, 2)),
+        (4, 4, None, 3, [0, 1, 2], (2, 5, 4)),
+    ],
+)
+def test_native_generation_prefix_scheduler_parity(
+    monkeypatch,
+    count: int,
+    request_limit: int,
+    token_limit: int | None,
+    draft_refusal: int | None,
+    expected: list[int],
+    native_result: tuple[int, int, int | None] | None,
+) -> None:
+    def run(enabled: bool) -> tuple[list[int], list[int], list[int], list[list[int]]]:
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+        target = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
+        target.max_beam_width = 1
+        draft = make_kv_cache_manager(
+            try_allocate_generation_fn=lambda req: req.py_request_id != draft_refusal
+        )
+        scheduler = make_scheduler(
+            target,
+            max_batch_size=request_limit,
+            max_num_tokens=token_limit,
+            draft_kv_cache_manager=draft,
+        )
+        results = _observe_native_prefix(scheduler, enabled)
+        requests = [_make_native_prefix_request(rid, rid) for rid in range(count)]
+        output = scheduler.schedule_request(requests, set())
+        assert results == ([native_result] if enabled and native_result is not None else [])
+        calls = (
+            target.try_allocate_generation.call_args_list,
+            draft.try_allocate_generation.call_args_list,
+            target.revert_allocate_generation.call_args_list,
+        )
+        return (
+            ids(output.generation_requests),
+            ids(output.paused_requests),
+            ids(output.recompute_paused_requests),
+            [
+                [entry.args[0].py_request_id for entry in calls_to_method]
+                for calls_to_method in calls
+            ],
+        )
+
+    baseline = run(False)
+    assert run(True) == baseline
+    assert baseline[0] == expected
+    if draft_refusal is None:
+        assert baseline[3][-1] == []
+    else:
+        # The first refusal and each retry after evicting a tail request roll back.
+        assert baseline[3][-1] == [draft_refusal] * (count - draft_refusal)
+
+
+@pytest.mark.parametrize(
+    "model_default,override,enabled",
+    [(False, None, False), (True, None, True), (True, "0", False), (False, "1", True)],
+)
+def test_native_generation_admission_override(
+    monkeypatch: pytest.MonkeyPatch, model_default: bool, override: str | None, enabled: bool
+) -> None:
+    if override is None:
+        monkeypatch.delenv("TLLM_V2_GEN_HOST_CPP", raising=False)
+    else:
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", override)
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    scheduler = make_scheduler(manager, native_generation_admission=model_default)
+    assert (scheduler._schedule_generation_prefix is not None) == enabled
+
+
+@pytest.mark.parametrize("beam_width,peft", [(2, False), (1, True)])
+def test_generation_prefix_excludes_beam_search_and_peft(
+    monkeypatch: pytest.MonkeyPatch, beam_width: int, peft: bool
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = beam_width
+    scheduler = make_scheduler(
+        manager, peft_cache_manager=make_peft_cache_manager(8) if peft else None
+    )
+    assert scheduler._schedule_generation_prefix is None
+
+
+@pytest.mark.parametrize("context_first", [False, True], ids=["inflight", "context_first"])
+def test_generation_prefix_skips_ineligible_pass(
+    monkeypatch: pytest.MonkeyPatch, context_first: bool
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    scheduler = make_scheduler(manager)
+    results = _observe_native_prefix(scheduler, True)
+    requests = [_make_native_prefix_request(rid, 0) for rid in range(3)]
+    if context_first:
+        requests[0] = _make_native_prefix_request(0, 0, LlmRequestState.CONTEXT_INIT)
+
+    output = scheduler.schedule_request(requests, set() if context_first else {1})
+
+    assert not results
+    expected = [1, 2] if context_first else [0, 2]
+    assert ids(output.generation_requests) == expected
+    assert ids(output.context_requests) == ([0] if context_first else [])
+    assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in expected]
+
+
+@pytest.mark.parametrize("refused", [0, 2], ids=["head", "native"])
+def test_generation_prefix_respects_evicted_tail(
+    monkeypatch: pytest.MonkeyPatch, refused: int
+) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", "1")
+    manager = make_kv_cache_manager()
+    manager.max_beam_width = 1
+    manager.try_allocate_generation.side_effect = lambda req: (
+        req.py_request_id != refused or manager.suspend_request.called
+    )
+    scheduler = make_scheduler(manager, max_batch_size=4, max_num_tokens=8)
+    results = _observe_native_prefix(scheduler, True)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(1, 2, 2)] if refused == 2 else [])
+    assert ids(output.generation_requests) == [0, 1, 2]
+    assert ids(output.paused_requests) == [3]
+    manager.suspend_request.assert_called_once_with(requests[3])
+    attempts = [0, 1, 2, 2] if refused == 2 else [0, 0, 1, 2]
+    assert manager.try_allocate_generation.call_args_list == [call(requests[i]) for i in attempts]
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+def test_generation_prefix_resumes_at_context(monkeypatch, enabled: bool) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+    target = make_kv_cache_manager()
+    target.max_beam_width = 1
+    scheduler = make_scheduler(target, max_batch_size=4, max_num_tokens=8)
+    results = _observe_native_prefix(scheduler, enabled)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+    requests[2] = _make_native_prefix_request(2, 0, LlmRequestState.CONTEXT_INIT)
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(1, 2, None)] if enabled else [])
+    assert ids(output.generation_requests) == [0, 1, 3]
+    assert ids(output.context_requests) == [2]
+    allocation_methods = {"try_allocate_generation", "prepare_context", "resize_context"}
+    order = [
+        (method, args[0].py_request_id)
+        for method, args, _ in target.mock_calls
+        if method in allocation_methods
+    ]
+    assert order == [
+        ("try_allocate_generation", 0),
+        ("try_allocate_generation", 1),
+        ("try_allocate_generation", 3),
+        ("prepare_context", 2),
+        ("resize_context", 2),
+    ]
+    target.resize_context.assert_called_once_with(requests[2], 2)
+
+
+@pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+def test_generation_prefix_retries_draft_refusal_after_rollback(monkeypatch, enabled: bool) -> None:
+    monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+    room = False
+
+    def flush():
+        nonlocal room
+        assert not room
+        room = True
+        return True
+
+    target = make_kv_cache_manager(enable_joint_kv_cache_reuse=True)
+    target.max_beam_width = 1
+    target.flush_deferred_closes.side_effect = flush
+    draft = make_kv_cache_manager(
+        try_allocate_generation_fn=lambda request: request.py_request_id != 3 or room
+    )
+    calls = Mock()
+    calls.attach_mock(target.try_allocate_generation, "target")
+    calls.attach_mock(draft.try_allocate_generation, "draft")
+    calls.attach_mock(target.revert_allocate_generation, "rollback")
+    calls.attach_mock(target.flush_deferred_closes, "flush")
+    scheduler = make_scheduler(
+        target, max_batch_size=6, max_num_tokens=10, draft_kv_cache_manager=draft
+    )
+    results = _observe_native_prefix(scheduler, enabled)
+    requests = [_make_native_prefix_request(rid, 1) for rid in range(6)]
+
+    output = scheduler.schedule_request(requests, set())
+
+    assert results == ([(2, 4, 2)] if enabled else [])
+    assert ids(output.generation_requests) == [0, 1, 2, 3, 4]
+    assert not output.paused_requests
+    assert calls.mock_calls == [
+        call.target(requests[0]),
+        call.draft(requests[0]),
+        call.target(requests[1]),
+        call.draft(requests[1]),
+        call.target(requests[2]),
+        call.draft(requests[2]),
+        call.target(requests[3]),
+        call.draft(requests[3]),
+        call.rollback(requests[3]),
+        call.flush(),
+        call.target(requests[3]),
+        call.draft(requests[3]),
+        call.target(requests[4]),
+        call.draft(requests[4]),
+    ]
 
 
 def make_encoder_scheduler(kv_cache_manager, cross_kv_cache_manager=None, **kwargs):
@@ -1318,9 +1590,13 @@ class TestKVCacheFailuresGen:
         assert call_count[0] == (4 if generation_ahead else 3)
         mgr.free_resources.assert_called_once_with(victim)
 
-    @pytest.mark.parametrize("max_wait_iters", [None, -1])
+    @pytest.mark.parametrize(
+        ("max_wait_iters", "native"),
+        [(None, False), (-1, False), (None, True)],
+        ids=["auto-python", "unbounded-python", "auto-native"],
+    )
     def test_recompute_pause_waits_while_generation_progresses(
-        self, max_wait_iters: int | None
+        self, monkeypatch: pytest.MonkeyPatch, max_wait_iters: int | None, native: bool
     ) -> None:
         """No teardown while a generation request is scheduled ahead in the pass.
 
@@ -1328,13 +1604,15 @@ class TestKVCacheFailuresGen:
         request suspends itself and waits; re-prefilling a victim instead
         would redo work that is not needed for progress.
         """
-
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(native)))
         sched, mgr, reqs = self._bounded_wait_case(max_wait_iters)
+        results = _observe_native_prefix(sched, native)
         out = sched.schedule_request(reqs, set())
         assert ids(out.generation_requests) == [0]
         assert set(ids(out.paused_requests)) == {1, 99}
         assert out.recompute_paused_requests == []
         mgr.free_resources.assert_not_called()
+        assert results == ([(0, 0, 1)] if native else [])
 
     def test_recompute_pause_waits_while_generation_progresses_gpu_only(self) -> None:
         """Explicitly opt into waiting in a GPU-only pool, where suspension frees nothing.
@@ -1358,7 +1636,7 @@ class TestKVCacheFailuresGen:
         fits: set[int] | None = None,
         helix: bool = False,
         attention_dp: bool = False,
-    ) -> tuple[KVCacheV2Scheduler, Mock, list[Mock]]:
+    ) -> tuple[KVCacheV2Scheduler, Mock, list[LlmRequest]]:
         """Scheduler and requests [0, 1, 99] where 1 fits only once 99 is torn down.
 
         *fits* holds the ids that fit without a teardown (default: only 0).
@@ -1368,7 +1646,7 @@ class TestKVCacheFailuresGen:
         fits = {0} if fits is None else fits
         freed_request_ids = set()
 
-        def alloc_fn(req: Mock) -> bool:
+        def alloc_fn(req: LlmRequest) -> bool:
             return req.request_id in fits or 99 in freed_request_ids
 
         mgr = make_kv_cache_manager(
@@ -1377,6 +1655,7 @@ class TestKVCacheFailuresGen:
             has_cache_tier_below_gpu=not gpu_only,
         )
         mgr.free_resources.side_effect = lambda req: freed_request_ids.add(req.request_id)
+        mgr.max_beam_width = 1
         mgr._has_cp_helix = helix
         if attention_dp:
             mgr.mapping = Mapping(world_size=2, tp_size=2, enable_attention_dp=True)
@@ -1387,7 +1666,7 @@ class TestKVCacheFailuresGen:
         )
         with patch.dict("os.environ", env):
             sched = make_scheduler(mgr, max_num_tokens=100)
-        reqs = [make_gen_request(0), make_gen_request(1), make_gen_request(99)]
+        reqs = [_make_native_prefix_request(request_id, 0) for request_id in (0, 1, 99)]
         if gpu_only:
             mgr.kv_cache_map[99].is_active = False
         return sched, mgr, reqs
@@ -1505,16 +1784,27 @@ class TestKVCacheFailuresGen:
             assert out.recompute_paused_requests == []
         mgr.free_resources.assert_not_called()
 
-    def test_wait_restarts_after_the_request_runs(self) -> None:
+    @pytest.mark.parametrize(
+        ("native", "waiter_first"),
+        [(False, False), (True, False), (True, True)],
+        ids=["python", "native-prefix", "native-head"],
+    )
+    def test_wait_restarts_after_the_request_runs(
+        self, monkeypatch: pytest.MonkeyPatch, native: bool, waiter_first: bool
+    ) -> None:
         """Only iterations waited since the request last ran count."""
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(native)))
         fits = {0}
         sched, mgr, reqs = self._bounded_wait_case(max_wait_iters=1, fits=fits)
+        results = _observe_native_prefix(sched, native)
         out = sched.schedule_request(reqs, set())
         assert ids(out.generation_requests) == [0]
 
         fits.update((1, 99))
-        out = sched.schedule_request(reqs, set())
-        assert ids(out.generation_requests) == [0, 1, 99]
+        running_requests = [reqs[1], reqs[0], reqs[2]] if waiter_first else reqs
+        out = sched.schedule_request(running_requests, set())
+        assert out.generation_requests == running_requests
+        assert results == ([(0, 0, 1), (2, 2, None)] if native else [])
 
         fits.difference_update((1, 99))
         out = sched.schedule_request(reqs, set())
@@ -1620,18 +1910,24 @@ class TestKVCacheFailuresGen:
         assert ids(out.generation_requests) == [0]
         assert out.recompute_paused_requests == []
 
-    def test_first_generation_request_recompute_pauses_gpu_only(self) -> None:
+    @pytest.mark.parametrize("native", [False, True], ids=["python", "native-head"])
+    def test_first_generation_request_recompute_pauses_gpu_only(
+        self, monkeypatch: pytest.MonkeyPatch, native: bool
+    ) -> None:
         """In a GPU-only pool the first generation request of a pass still tears
         down a request suspended in an earlier pass, which is the only way out
         of a full pool there.
         """
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(native)))
         sched, mgr, reqs = self._bounded_wait_case(None, gpu_only=True, fits=set())
+        results = _observe_native_prefix(sched, native)
         victim = reqs[2]
-        out = sched.schedule_request(reqs[1:], set())
-        assert ids(out.generation_requests) == [1]
+        out = sched.schedule_request(reqs, set())
+        assert ids(out.generation_requests) == [0, 1]
         assert out.paused_requests == []
         assert ids(out.recompute_paused_requests) == [99]
         mgr.free_resources.assert_called_once_with(victim)
+        assert results == []
 
     def test_requests_in_flight_do_not_hold_back_recompute_pause(self) -> None:
         """Work in flight from an earlier pass does not count as progress.
@@ -2095,6 +2391,31 @@ class TestKVPagesLostToAFailedRemoteLevel:
         [(failed, message)] = sched.take_lost_kv_requests()
         assert failed is lost and "failed remote cache level" in message
         assert sched.take_lost_kv_requests() == []
+
+    @pytest.mark.parametrize("enabled", [False, True], ids=["python", "native"])
+    def test_generation_prefix_preserves_lost_kv_error(self, monkeypatch, enabled: bool) -> None:
+        monkeypatch.setenv("TLLM_V2_GEN_HOST_CPP", str(int(enabled)))
+        manager = make_kv_cache_manager(try_allocate_generation_fn=self._lose_pages_of(2))
+        manager.max_beam_width = 1
+        scheduler = make_scheduler(
+            manager, max_batch_size=4, max_num_tokens=6, enable_recompute_pause=False
+        )
+        results = _observe_native_prefix(scheduler, enabled)
+        requests = [_make_native_prefix_request(rid, 1) for rid in range(4)]
+
+        output = scheduler.schedule_request(requests, set())
+
+        assert results == ([(1, 2, 2)] if enabled else [])
+        assert ids(output.generation_requests) == [0, 1, 3]
+        assert not output.paused_requests
+        assert not output.recompute_paused_requests
+        [(failed, message)] = scheduler.take_lost_kv_requests()
+        assert failed is requests[2] and "failed remote cache level" in message
+        assert not scheduler.take_lost_kv_requests()
+        assert manager.try_allocate_generation.call_args_list == [call(req) for req in requests]
+        manager.flush_deferred_closes.assert_not_called()
+        manager.suspend_request.assert_not_called()
+        manager.preempt_request.assert_not_called()
 
     def test_no_further_victim_is_taken_once_the_pages_are_known_lost(self):
         """The first resume found no room; the one after a victim made room read the dead level."""

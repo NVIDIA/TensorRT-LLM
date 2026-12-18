@@ -9,7 +9,10 @@ import pytest
 import torch
 
 from tensorrt_llm._torch.kda_prefill_schedule import KdaPrefillSchedule
-from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import KimiK3MambaMetadata
+from tensorrt_llm._torch.modules.kimi_kda.kimi_k3_mamba_metadata import (
+    KDAVerifyMode,
+    KimiK3MambaMetadata,
+)
 from tensorrt_llm._torch.pyexecutor.device_copy import CopySite, DeviceCopyBuffer
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
@@ -266,7 +269,7 @@ def test_prepared_metadata_matches_device_generation_across_layers_and_replays(
 
 def test_k3_prepare_materializes_stable_aligned_generation_indices() -> None:
     class KdaCacheManager:
-        use_kda_replay_update = True
+        kda_verify_mode = KDAVerifyMode.FUSED_REPLAY
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(
@@ -372,7 +375,7 @@ def test_k3_prepare_materializes_stable_aligned_generation_replay_indices() -> N
     slots."""
 
     class KdaCacheManager:
-        use_kda_replay_update = True
+        kda_verify_mode = KDAVerifyMode.FUSED_REPLAY
         replay_layer_group_id = 1
 
         def __init__(self) -> None:
@@ -445,9 +448,8 @@ def test_k3_prepare_interleaves_generation_slots_for_the_mtp_replay(mtp_replay: 
     """The KDA MTP replay reads each generation row's (state slot, replay slot) as one pair."""
 
     class KdaCacheManager:
-        use_kda_replay_update = True
+        kda_verify_mode = KDAVerifyMode.MTP_REPLAY if mtp_replay else KDAVerifyMode.FUSED_REPLAY
         replay_layer_group_id = 1
-        use_kda_mtp_replay = mtp_replay
 
         def __init__(self) -> None:
             self._state_indices_buffer = DeviceCopyBuffer(

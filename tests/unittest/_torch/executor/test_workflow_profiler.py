@@ -475,6 +475,10 @@ def test_decoder_capture_and_replay_named_capacity(
     monkeypatch.setattr(
         cuda_graph_runner, "make_weak_ref", lambda value: lambda: value, raising=False
     )
+    stream = SimpleNamespace(wait_stream=lambda other: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda **kwargs: stream)
+    monkeypatch.setattr(torch.cuda, "stream", lambda value: nullcontext())
     graph = SimpleNamespace(replay=lambda: None, pool=lambda: None, reset=lambda: None)
     monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: graph)
     capturing: list[bool] = []
@@ -517,6 +521,7 @@ def test_decoder_capture_and_replay_named_capacity(
         config=SimpleNamespace(
             use_mrope=False, prioritize_decode_graphs=False, stage_decode_inputs=False
         ),
+        _capture_stream=None,
         sparse_config=None,
         max_beam_width=1,
         padding_enabled=True,

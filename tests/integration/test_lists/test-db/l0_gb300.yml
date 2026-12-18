@@ -22,6 +22,13 @@ l0_gb300:
   - unittest/_torch/modeling_v2/models/nemotron_shortcut
   # MiniMax-M3 target unit tests.
   - unittest/_torch/modeling_v2/models/minimax_m3/test_m3_fixed_e8m0.py
+  # MiniMax-M3.1-Flash sm_103 DEP4 context target: single-GPU kernel checks (LM head row rule, k2q, prefill scorer,
+  # QKV + index producer, MoE tail, sparse prefill).
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_kernels_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_k2q_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_scorer_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_ctx_insert_gpu.py
+  - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_1_flash_nvfp4__sm_103__dep4ctx/test_modeling_v2_m31_dep4ctx_sparse_prefill_gpu.py
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/activation
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/attention
   - unittest/_torch/modeling_v2/models/minimax_m3/minimax_m3_nvfp4__sm_103__tp4/embedding
@@ -98,7 +105,7 @@ l0_gb300:
   - unittest/_torch/moe/test_moe_decode_front.py
   - unittest/_torch/moe/test_draft_experts_nvfp4.py
   # Adaptive EPLB route and statistics kernels against their host versions, incl. a CUDA graph.
-  - unittest/_torch/moe/test_adaptive_eplb_kernels.py
+  - unittest/_torch/moe/features/adaptive_eplb/test_adaptive_eplb_kernels.py
   - unittest/_torch/modules/test_embedding_lookup.py
   # One-model speculative decoding: step copies, MXFP8 draft head, MTP fc input, steady prepare.
   - unittest/_torch/kernels/test_spec_step_copies.py
