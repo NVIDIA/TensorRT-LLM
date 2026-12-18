@@ -94,6 +94,56 @@ def _only_name_loads(method: ast.FunctionDef, name: str, *allowed: ast.AST) -> b
     )
 
 
+def _direct_call(method: ast.FunctionDef, callee: str) -> ast.Call | None:
+    """Return the unique direct expression-statement call of ``callee`` in the method body."""
+    matches = [
+        node.value
+        for node in method.body
+        if isinstance(node, ast.Expr)
+        and isinstance(node.value, ast.Call)
+        and ast.unparse(node.value.func) == callee
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _passthrough_reads(method: ast.FunctionDef, name: str) -> bool:
+    """Require every read of ``name`` to hand it on (a comparison operand or a call argument).
+
+    Rejects rebinds, aliases and in-place writes: an aliasing ``alias = name`` read sits in an
+    assignment value, and a mutating ``name.zero_()`` read sits in an attribute value.
+    """
+    parents: dict[int, ast.AST] = {}
+    for parent in ast.walk(method):
+        for child in ast.iter_child_nodes(parent):
+            parents[id(child)] = parent
+    for node in ast.walk(method):
+        if not (
+            isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
+        ):
+            continue
+        parent = parents.get(id(node))
+        if isinstance(parent, ast.Compare) and (
+            node is parent.left or any(node is cmp for cmp in parent.comparators)
+        ):
+            continue
+        if isinstance(parent, ast.Call) and node in parent.args:
+            continue
+        if isinstance(parent, ast.keyword):
+            continue
+        return False
+    return True
+
+
+def _returns_before(method: ast.FunctionDef, call: ast.Call, output: str) -> bool:
+    """True when a return that does not yield ``output`` precedes ``call``."""
+    return any(
+        isinstance(node, ast.Return)
+        and node.lineno < call.lineno
+        and (node.value is None or ast.unparse(node.value) != output)
+        for node in ast.walk(method)
+    )
+
+
 def _check_topk_flow(predict: Any, forward: Any) -> None:
     """Require the TP1 wheel's local Top-K -> pool remap -> sparse attention bindings."""
     prediction = _method_ast(predict, "DSA sparse_attn_predict")
@@ -142,27 +192,22 @@ def _check_topk_flow(predict: Any, forward: Any) -> None:
 
     attention = _method_ast(forward, "DSA forward")
     indices = _assigned_call(attention, "sparse_attn_indices", "self.sparse_attn_predict")
-    first_return = min(
-        (node.lineno for node in ast.walk(attention) if isinstance(node, ast.Return)),
-        default=float("inf"),
-    )
-    if indices is not None and any(
-        isinstance(node, ast.Expr)
-        and isinstance(node.value, ast.Call)
-        and ast.unparse(node.value.func) == "thop_attention"
-        and indices.lineno < node.lineno < first_return
+    thop = _direct_call(attention, "thop_attention")
+    if not (
+        indices is not None
+        and thop is not None
+        and indices.lineno < thop.lineno
         and any(
             kw.arg == "sparse_attn_indices"
             and ast.unparse(kw.value) == "sparse_attn_indices"
-            and _only_name_loads(attention, "sparse_attn_indices", kw.value)
-            for kw in node.value.keywords
+            for kw in thop.keywords
         )
-        for node in attention.body
+        and _passthrough_reads(attention, "sparse_attn_indices")
+        and not _returns_before(attention, thop, "output")
     ):
-        return
-    raise production.CompositionMismatch(
-        f"{RECIPE.name}: production sparse MLA no longer consumes the remapped Top-K"
-    )
+        raise production.CompositionMismatch(
+            f"{RECIPE.name}: production sparse MLA no longer consumes the remapped Top-K"
+        )
 
 
 def _decode_indexer(backend: Any) -> Any:
