@@ -3480,6 +3480,52 @@ class TestVideoEncoderResponse:
         assert resp.headers["content-type"] == "video/x-msvideo"
 
 
+@pytest.mark.threadleak(enabled=False)
+@pytest.mark.parametrize("route", ["/v1/videos/sync", "/v1/videos"])
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("rejected", [False, True])
+def test_video_logs_exclude_control_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, nested: bool, rejected: bool
+) -> None:
+    """Keep control media out of logs, including requests rejected by the engine."""
+    from tensorrt_llm._torch.visual_gen.pipeline import ExtraParamSchema
+    from tensorrt_llm.serve import openai_video_routes as routes
+
+    payload = b"RIFF\x00\x00\x00\x00AVI private-control-video-payload"
+    encoded = base64.b64encode(payload).decode("ascii")
+    control = {"control": encoded, "control_weight": 1.0} if nested else encoded
+    generator = MockVisualGen(
+        video_output=_make_dummy_video_tensor(num_frames=1, height=8, width=8),
+        extra_param_specs={"depth": ExtraParamSchema(type="bytes | dict", default=None)},
+        validation_error=ValueError("Control rejected") if rejected else None,
+    )
+    monkeypatch.setenv("TRTLLM_MEDIA_STORAGE_PATH", str(tmp_path))
+    with _create_server(generator) as client, patch.object(routes.logger, "info") as log_info:
+        response = client.post(
+            route,
+            json={
+                "prompt": "private-scene-description",
+                "size": "8x8",
+                "num_frames": 1,
+                "fps": 24,
+                "format": "pt",
+                "extra_params": {"depth": control},
+            },
+        )
+        assert response.status_code == (
+            400 if rejected else (200 if route.endswith("sync") else 202)
+        )
+        if not rejected and route == "/v1/videos":
+            assert _drive_job_to_completion(client, response.json()["id"]) == "completed"
+        delivered = generator.last_params.extra_params["depth"]
+        assert (delivered["control"] if nested else delivered) == payload
+        messages = "\n".join(str(call) for call in log_info.call_args_list)
+        assert "Generating video:" in messages
+        assert "frame_rate=24" in messages
+        for secret in ("private-control-video-payload", encoded, "private-scene-description"):
+            assert secret not in messages
+
+
 class TestVideoRequestX264:
     """``x264_preset`` / ``x264_crf`` on a video request reach the MP4 save of
     both video routes; unset fields leave the server's settings, and a request

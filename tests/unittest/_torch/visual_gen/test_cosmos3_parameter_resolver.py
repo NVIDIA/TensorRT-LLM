@@ -295,7 +295,38 @@ def _sim_files(**sim_overrides) -> dict[str, dict]:
     }
 
 
+def _transfer_files() -> dict[str, dict]:
+    files = _sim_files(
+        schema_version=1,
+        chunk_size=1,
+        latent_patch_size=2,
+        vae_spatial_compression_factor=16,
+        temporal_compression_factor=4,
+        window_frames=51,
+        sink_frames=1,
+        fixed_step_sampler_config={"sample_type": "sde", "t_list": T_LIST},
+        conditioning={
+            "mode": "control_video",
+            "hints": ["depth", "seg", "edge", "blur"],
+            "share_vision_temporal_positions": True,
+            "transfer_control_attention_mode": "causal_control_with_rgb_history",
+            "system_prompt_id": "cosmos3_transfer_v1",
+            "no_eviction": True,
+            "emphasize_control_in_prompt": True,
+        },
+    )
+    return files
+
+
 class TestSim:
+    def test_control_video_does_not_require_action_rollout(self, tmp_path: Path) -> None:
+        files = _transfer_files()
+        cfg = _resolve(tmp_path, files)
+        assert cfg.rollout is None
+        assert cfg.transfer.window_frames == 51
+        assert cfg.transfer.sink_frames == 1
+        assert cfg.sampling.fixed_sigmas == tuple(T_LIST)
+
     def test_training_config_beats_the_diffusers_index(self, tmp_path):
         cfg = _resolve(tmp_path, _sim_files())
         assert cfg.require_rollout().text_cache_max_len == 1024
@@ -913,3 +944,23 @@ class TestRequest:
         assert warnings == [
             "Cosmos3 raw_action_dim=59 differs from recommended 29 for domain 'agibotworld'."
         ]
+
+
+@pytest.mark.parametrize(
+    "field,value", [("video_temporal_causal", False), ("chunk_size", 2), ("schema_version", True)]
+)
+def test_transfer_rejects_invalid_contract(tmp_path, field, value):
+    files = _transfer_files()
+    files[TRANSFORMER_FILE][SIM_CONFIG_KEY][field] = value
+    with pytest.raises(ValueError, match=field):
+        _resolve(tmp_path, files)
+
+
+@pytest.mark.parametrize(
+    "field,value", [("system_prompt_id", "unknown"), ("hints", ["edge"]), ("no_eviction", 1)]
+)
+def test_transfer_rejects_invalid_conditioning(tmp_path, field, value):
+    files = _transfer_files()
+    files[TRANSFORMER_FILE][SIM_CONFIG_KEY]["conditioning"][field] = value
+    with pytest.raises(ValueError, match=field):
+        _resolve(tmp_path, files)
