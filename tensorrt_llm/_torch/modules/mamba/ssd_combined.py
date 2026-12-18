@@ -1,7 +1,7 @@
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/ssd_combined.py
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 #
-# SPDX-FileCopyrightText: Copyright (c) 2022-2024 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -48,7 +48,8 @@ _FLASHINFER_SSD_VALID_HEAD_DIMS = (64, 128)
 _USE_FLASHINFER_SSD_ENV = "TRTLLM_USE_MAMBA_FI_SSD"
 
 
-def _use_flashinfer_ssd():
+def resolve_flashinfer_ssd_env() -> bool:
+    """Resolve ``TRTLLM_USE_MAMBA_FI_SSD`` once with validation."""
     # Default is to use Triton SSD prefill.
     env_value = os.environ.get(_USE_FLASHINFER_SSD_ENV, "0")
     if env_value == "0":
@@ -440,6 +441,7 @@ def mamba_chunk_scan_combined(
     return_final_states=False,
     return_varlen_states=False,
     state_dtype=None,
+    use_flashinfer_ssd=None,
 ):
     """
     Argument:
@@ -458,6 +460,9 @@ def mamba_chunk_scan_combined(
         dt_softplus: Whether to apply softplus to dt
         out: Preallocated output tensor
         state_dtype: The data type of the ssm state
+        use_flashinfer_ssd: Optional pre-resolved FlashInfer SSD eligibility
+            (``is_sm_100f() and resolve_flashinfer_ssd_env()``). When ``None``,
+            resolves hardware and environment eligibility for standalone callers.
     """
 
     if not return_varlen_states:
@@ -471,7 +476,12 @@ def mamba_chunk_scan_combined(
     # MMA tile constraints on (chunk_size, dstate, headdim) aren't met.
     dstate = B.shape[-1]
     headdim = x.shape[-1]
-    flashinfer_eligible = z is None and is_sm_100f() and _use_flashinfer_ssd()
+    if use_flashinfer_ssd is None:
+        flashinfer_eligible = (z is None and is_sm_100f()
+                               and resolve_flashinfer_ssd_env())
+    else:
+        flashinfer_eligible = z is None and use_flashinfer_ssd
+
     if flashinfer_eligible and _flashinfer_ssd_supported(
             chunk_size, dstate, headdim):
         return _mamba_chunk_scan_flashinfer_fwd(

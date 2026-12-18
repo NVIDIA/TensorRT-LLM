@@ -18,23 +18,12 @@ cache-slot indexing, and speculative-verification state handling directly.
 from __future__ import annotations
 
 import math
-import os
 import weakref
 from dataclasses import dataclass
-from typing import (
-    TYPE_CHECKING,
-    Callable,
-    List,
-    Literal,
-    NamedTuple,
-    Optional,
-    Protocol,
-    Tuple,
-    Union,
-    cast,
-)
+from typing import TYPE_CHECKING, Callable, List, NamedTuple, Optional, Tuple, Union
 
 import torch
+from einops import rearrange
 from fla.modules import ShortConvolution
 from torch import nn
 
@@ -47,19 +36,16 @@ from ...model_config import ModelConfig
 from ...pyexecutor.breakable_cuda_graph import eager_on_graph, is_in_breakable_cuda_graph
 from ...utils import get_model_extra_attrs
 from ..linear import Linear
-from ..mamba.causal_conv1d import causal_conv1d_fn
-from ..mamba.causal_conv1d_triton import causal_conv1d_update as causal_conv1d_update_triton
 from ..mamba.fuse_elementwise_ops import extract_transpose_prefill_slice
 from ..mamba.layernorm_gated import RMSNorm, rms_norm_gated_token_major
 from ..mamba.recurrent_state_cache import reset_recurrent_state_rows
 from ..multi_stream_utils import maybe_execute_in_parallel
-from ._kda_kernels import KDAKernelDispatch, fused_kda_post_conv, is_kda_verify_shape_supported
+from ._kda_kernels import KDAKernelDispatch, fused_kda_post_conv
 from .kimi_k3_mamba_metadata import KDAVerifyMode
 
 if TYPE_CHECKING:
     from .kimi_k3_mamba_metadata import KimiK3MambaMetadata
 
-_KDA_INDEXED_STATE_POOL_ENABLED = os.environ.get("TLLM_KDA_ENABLE_INDEXED_STATE_POOL", "1") == "1"
 # Heuristic ported from SGLang's Blackwell cutoff:
 # https://github.com/sgl-project/sglang/blob/e84bbf68efb683c9e2eef4168c5198042544599d/python/sglang/srt/models/kimi_k3.py#L946-L954
 # It has not been tuned for TensorRT-LLM; benchmark and retune it for TRT-LLM's
@@ -87,36 +73,6 @@ class _KDAPrefillState:
     recurrent_in: torch.Tensor | None
     staged_state: torch.Tensor | None
     use_indexed_state: bool
-
-
-class _FlaRecurrentKda(Protocol):
-    """FLA recurrent kernel calls that request the final state."""
-
-    def __call__(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        g: torch.Tensor,
-        beta: torch.Tensor,
-        *,
-        A_log: torch.Tensor | None = ...,
-        dt_bias: torch.Tensor | None = ...,
-        initial_state: torch.Tensor | None = ...,
-        output_final_state: Literal[True],
-        use_qk_l2norm_in_kernel: bool = ...,
-        use_gate_in_kernel: bool = ...,
-        use_beta_sigmoid_in_kernel: bool = ...,
-        lower_bound: float | None = ...,
-        state_v_first: bool = ...,
-    ) -> tuple[torch.Tensor, torch.Tensor]: ...
-
-
-def _get_fla_recurrent_kda() -> _FlaRecurrentKda:
-    from fla.ops.kda import fused_recurrent_kda
-
-    # FLA's input_guard annotation also includes its one-argument decorator factory.
-    return cast(_FlaRecurrentKda, fused_recurrent_kda)
 
 
 def _meta_safe_cast_dtype(module: nn.Module, dtype: torch.dtype) -> None:
@@ -261,7 +217,6 @@ class KimiKDALinearAttention(nn.Module):
         self.use_full_rank_gate = lin.get("use_full_rank_gate", True)
         self.gate_lower_bound = lin.get("gate_lower_bound", None)
         self.rms_norm_eps = cfg.rms_norm_eps
-        self._use_indexed_ssm_pool = _KDA_INDEXED_STATE_POOL_ENABLED
 
         if mapping is not None and mapping.tp_size > 1 and not mapping.enable_attention_dp:
             self._kda_tp_size = mapping.tp_size
@@ -374,21 +329,11 @@ class KimiKDALinearAttention(nn.Module):
         self._qkvg_takes_prequantized: Optional[Callable[[int], bool]] = None
         _meta_safe_cast_dtype(self, torch.bfloat16)
 
-        # The optimized prefill, decode, and fused verify kernels require K == V == 128
-        # and a 4-tap convolution. Other shapes use the portable fallback.
-        kernel_shape_ok = is_kda_verify_shape_supported(
-            self.head_k_dim, self.head_dim, conv_kernel=self.conv_size
-        )
-        self._dispatch = KDAKernelDispatch(
-            use_optimized_prefill=(
-                os.getenv("TLLM_KDA_ENABLE_OPT_PREFILL", "1") == "1"
-                and kernel_shape_ok
-                and self.gate_lower_bound is not None
-                and math.isfinite(self.gate_lower_bound)
-                and self.gate_lower_bound < 0
-            ),
-            use_optimized_decode=kernel_shape_ok,
-            use_optimized_verify=kernel_shape_ok,
+        self._dispatch = KDAKernelDispatch.for_layer(
+            head_k_dim=self.head_k_dim,
+            head_dim=self.head_dim,
+            conv_kernel=self.conv_size,
+            gate_lower_bound=self.gate_lower_bound,
         )
         # SMs kept out of the prefill's persistent grids for a kernel resident
         # for the whole step; fixed before the model is built.
@@ -432,11 +377,11 @@ class KimiKDALinearAttention(nn.Module):
 
     def validate_breakable_cuda_graph(self) -> None:
         """Validate KDA requirements before BCG capture."""
-        if not self._use_indexed_ssm_pool:
+        if not self._dispatch.use_indexed_ssm_pool:
             raise ValueError(
                 "Kimi K3 breakable CUDA graph requires TLLM_KDA_ENABLE_INDEXED_STATE_POOL=1"
             )
-        if self._dispatch.decode_kernel_path != "optimized" or not self.use_full_rank_gate:
+        if not self._dispatch.uses_optimized_decode or not self.use_full_rank_gate:
             raise ValueError(
                 "Kimi K3 breakable CUDA graph requires optimized KDA decode "
                 "with head_dim=128 and use_full_rank_gate=True on a supported GPU"
@@ -493,8 +438,10 @@ class KimiKDALinearAttention(nn.Module):
                 self.qkvg_proj = self._fuse_checkpoint_projections(qkvg_modules)
                 self.qkvg_split_sizes = [module.out_features for module in qkvg_modules]
             self._bfa_proj_weight = self._merge_projection_weights(bfa_modules, pad_rows_to=8)
-            if self._dispatch.decode_kernel_path == "optimized":
+            if self._dispatch.uses_optimized_decode:
                 self._build_decode_kernel_constants()
+            else:
+                self._build_mtp_conv_weights()
 
     @staticmethod
     def _fuse_checkpoint_projections(modules: tuple[Linear, ...]) -> Linear:
@@ -702,7 +649,7 @@ class KimiKDALinearAttention(nn.Module):
                     mamba_metadata,
                     layer_cache,
                     ssm_state_indices=(
-                        generation_state_indices if self._use_indexed_ssm_pool else None
+                        generation_state_indices if self._dispatch.use_indexed_ssm_pool else None
                     ),
                     output=output[num_ctx_tokens:num_tokens] if output is not None else None,
                     replay_slot_indices=generation_replay_state_indices,
@@ -842,7 +789,7 @@ class KimiKDALinearAttention(nn.Module):
         configurations without a full-rank gate.
         """
         d = self.proj_size
-        if self._dispatch.prefill_kernel_path == "optimized" and self._fuse_prefill_conv:
+        if self._dispatch.uses_optimized_prefill and self._fuse_prefill_conv:
             if self._qkvg_proj_weight is not None:
                 qkvg = torch.nn.functional.linear(x, self._qkvg_proj_weight)
             elif self.qkvg_proj is not None:
@@ -904,8 +851,6 @@ class KimiKDALinearAttention(nn.Module):
         output: Optional[torch.Tensor] = None,
         replay_slot_indices: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        from einops import rearrange
-
         if x2d.shape[0] == 0:
             reset_recurrent_state_rows(
                 ssm_pool, slot_indices, mamba_metadata.has_initial_states[:num_prefills], conv_pool
@@ -915,7 +860,7 @@ class KimiKDALinearAttention(nn.Module):
             )
             return self._store_core(x2d.new_empty((0, self.num_heads, self.head_dim)), output)
         x = x2d.unsqueeze(0)  # [1, T, hidden]
-        if self._dispatch.prefill_kernel_path == "optimized":
+        if self._dispatch.uses_optimized_prefill:
             # Metadata owns stable int32 indices; never convert per layer.
             slot_indices = mamba_metadata.state_indices[:num_prefills]
 
@@ -978,24 +923,19 @@ class KimiKDALinearAttention(nn.Module):
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Convolve packed inputs and update the live convolution cache."""
         assert self._packed_conv_weight is not None
-        if self._dispatch.prefill_kernel_path == "optimized" and self._fuse_prefill_conv:
-            return torch.ops.trtllm.kda_prefill_conv(
-                packed_conv,
-                self._packed_conv_weight,
-                conv_pool,
-                mamba_metadata.query_start_loc[: num_prefills + 1],
-                slot_indices,
-                has_init,
-                mamba_metadata.kda_max_seqlen or packed_conv.shape[0],
-            )
-        return causal_conv1d_fn(
-            packed_conv,
-            self._packed_conv_weight,
+        return self._dispatch.conv_prefill(
+            packed_conv=packed_conv,
+            conv_weight=self._packed_conv_weight,
+            conv_pool=conv_pool,
             query_start_loc=mamba_metadata.query_start_loc[: num_prefills + 1],
-            cache_indices=mamba_metadata.state_indices[:num_prefills],
-            has_initial_state=has_init,
-            conv_states=conv_pool,
-            activation="silu",
+            state_indices=(
+                slot_indices
+                if self._dispatch.uses_optimized_prefill
+                else mamba_metadata.state_indices[:num_prefills]
+            ),
+            has_initial_states=has_init,
+            max_seqlen=mamba_metadata.kda_max_seqlen or packed_conv.shape[0],
+            fuse_prefill_conv=self._fuse_prefill_conv,
         )
 
     def _prepare_prefill_state(
@@ -1019,7 +959,7 @@ class KimiKDALinearAttention(nn.Module):
             num_sequences=num_prefills,
             num_tokens=num_tokens,
         )
-        if self._dispatch.prefill_kernel_path == "optimized" and not use_indexed_state:
+        if self._dispatch.uses_optimized_prefill and not use_indexed_state:
             raise ValueError("Unsupported FlashInfer KDA state layout or prepared metadata")
         recurrent_in = None
         if use_indexed_state:
@@ -1146,11 +1086,12 @@ class KimiKDALinearAttention(nn.Module):
         The direct path requires stable int32 slot indices. Static or
         unsupported layouts route to ``forward_decode_fallback``.
         """
-        if self._dispatch.decode_kernel_path != "optimized":
+        uses_optimized_decode = self._dispatch.uses_optimized_decode
+        if not uses_optimized_decode:
             ssm_state_indices = None
         has_qkvg_projection = self._qkvg_proj_weight is not None or self.qkvg_proj is not None
         if (
-            self._dispatch.decode_kernel_path != "optimized"
+            not uses_optimized_decode
             or not has_qkvg_projection
             or self._bfa_proj_weight is None
             or mamba_metadata is None
@@ -1300,8 +1241,6 @@ class KimiKDALinearAttention(nn.Module):
         ``output`` is the breakable-CUDA-graph core buffer; when supplied, the
         core is copied into it.
         """
-        from einops import rearrange
-
         d = self.proj_size
         slot_indices_long = slot_indices.long()
         x = x2d.unsqueeze(1)  # [B, 1, hidden]
@@ -1323,7 +1262,7 @@ class KimiKDALinearAttention(nn.Module):
         g_hidden = self.f_b_proj(self.f_a_proj(x))
         beta = self.b_proj(x).float()
 
-        if self._dispatch.decode_kernel_path == "optimized":
+        if self._dispatch.uses_optimized_decode:
             onorm_g = self.g_proj(x) if self.use_full_rank_gate else self.g_b_proj(self.g_a_proj(x))
 
             def _kernel_input(value: torch.Tensor) -> torch.Tensor:
@@ -1378,8 +1317,6 @@ class KimiKDALinearAttention(nn.Module):
             new_conv_k = torch.cat([conv_k[:, :, 1:], k_proj.transpose(1, 2)], dim=-1)
             new_conv_v = torch.cat([conv_v[:, :, 1:], v_proj.transpose(1, 2)], dim=-1)
         else:
-            fused_recurrent_kda = _get_fla_recurrent_kda()
-
             conv_q = _kda_expand_fla_conv_cache(conv_q)
             conv_k = _kda_expand_fla_conv_cache(conv_k)
             conv_v = _kda_expand_fla_conv_cache(conv_v)
@@ -1390,7 +1327,7 @@ class KimiKDALinearAttention(nn.Module):
             k = rearrange(k, "... (h d) -> ... h d", d=self.head_k_dim)
             v = rearrange(v, "... (h d) -> ... h d", d=self.head_dim)
             g = rearrange(g_hidden, "... (h d) -> ... h d", d=self.head_dim)
-            out, state = fused_recurrent_kda(
+            out, state = self._dispatch.decode_recurrent(
                 q=q,
                 k=k,
                 v=v,
@@ -1399,12 +1336,7 @@ class KimiKDALinearAttention(nn.Module):
                 A_log=self.A_log,
                 dt_bias=self.dt_bias,
                 initial_state=state,
-                output_final_state=True,
-                use_qk_l2norm_in_kernel=True,
-                use_gate_in_kernel=True,
-                use_beta_sigmoid_in_kernel=True,
                 lower_bound=self.gate_lower_bound,
-                state_v_first=True,
             )
             out = self._output_gate(x, out)
             new_conv_q = new_conv_q[:, :, 1:]
@@ -1751,10 +1683,6 @@ class KimiKDALinearAttention(nn.Module):
         ``None``). ``num_steps`` may be smaller than the width the histories
         were sized for.
         """
-        from tensorrt_llm._torch.custom_ops.cute_dsl_kimi_k3_kda_mtp_replay import kda_mtp_replay
-
-        from .cache_manager import KDA_MTP_REPLAY_HISTORY_SIZE
-
         if replay_slot_indices is None:
             replay_slot_indices = slot_indices
         if is_dummy is None:
@@ -1783,7 +1711,7 @@ class KimiKDALinearAttention(nn.Module):
             replay_output = x2d.new_empty(num_generations, num_steps, H, self.head_dim)
         else:
             replay_output = output.view(num_generations, num_steps, H, self.head_dim)
-        kda_mtp_replay(
+        self._dispatch.verify_replay(
             raw_x=_packed_qkv_rows(q_proj, k_proj, v_proj),
             conv_weight=self._packed_conv_weight,
             conv_state=conv_pool,
@@ -1801,7 +1729,6 @@ class KimiKDALinearAttention(nn.Module):
             dt_bias=self._dt_bias_f32,
             output=replay_output,
             candidate_x=layer_cache.candidate_x,
-            history_window=KDA_MTP_REPLAY_HISTORY_SIZE,
         )
         core = self._output_gate(x, replay_output, onorm_g)
         # Can be removed once the replay writes the core in place.
@@ -1853,10 +1780,6 @@ class KimiKDALinearAttention(nn.Module):
         Live pools are read-only here; ``update_mamba_states()`` commits the
         accepted step's state after sampling.
         """
-        from einops import rearrange
-
-        fused_recurrent_kda = _get_fla_recurrent_kda()
-
         intermediate_conv = layer_cache.intermediate_conv_window
         intermediate_ssm = layer_cache.intermediate_ssm
         assert intermediate_conv is not None and intermediate_ssm is not None, (
@@ -1924,7 +1847,7 @@ class KimiKDALinearAttention(nn.Module):
             k_t = rearrange(k_t, "... (h d) -> ... h d", d=self.head_k_dim)
             v_t = rearrange(v_t, "... (h d) -> ... h d", d=self.head_dim)
 
-            o_t, state = fused_recurrent_kda(
+            o_t, state = self._dispatch.decode_recurrent(
                 q=q_t,
                 k=k_t,
                 v=v_t,
@@ -1933,12 +1856,7 @@ class KimiKDALinearAttention(nn.Module):
                 A_log=self.A_log,
                 dt_bias=self.dt_bias,
                 initial_state=state,
-                output_final_state=True,
-                use_qk_l2norm_in_kernel=True,
-                use_gate_in_kernel=True,
-                use_beta_sigmoid_in_kernel=True,
                 lower_bound=self.gate_lower_bound,
-                state_v_first=True,
             )
             step_outputs.append(o_t)
 
@@ -1972,10 +1890,6 @@ class KimiKDALinearAttention(nn.Module):
         recurrent state land in ``intermediate_conv[:B, t]`` and
         ``intermediate_ssm[:B, t]`` for ``update_mamba_states()``.
         """
-        from einops import rearrange
-        from fla.ops.kda.fused_recurrent import fused_recurrent_kda_fwd
-
-        d = self.proj_size
         num_generations = x2d.shape[0] // num_steps
         num_tokens = num_generations * num_steps
         device = x2d.device
@@ -2001,41 +1915,26 @@ class KimiKDALinearAttention(nn.Module):
         # The convolution kernel slides the window it is given, so it runs on a
         # gathered copy of the rows; per-step windows go to intermediate_conv.
         conv_rows = conv_pool.index_select(0, slot_indices.long())
-        conv_out = causal_conv1d_update_triton(
-            qkv.transpose(1, 2),  # [B, 3D, T]
-            conv_rows,
-            self._packed_conv_weight,
-            None,
-            "silu",
-            conv_state_indices=batch_rows,
-            intermediate_conv_window=intermediate_conv,
-            intermediate_state_indices=batch_rows,
-        )
-        q, k, v = fused_kda_post_conv(
-            conv_out.transpose(1, 2).reshape(num_tokens, 3 * d).t(),
-            num_heads=self.num_heads,
-            head_dim=self.head_dim,
-        )
-
         # Seed each request's initial state at (b, 0). The kernel carries the
         # state in FP32 and stores each step's result at (b, t).
         intermediate_ssm[:num_generations, 0].copy_(ssm_pool.index_select(0, slot_indices.long()))
-        o, _ = fused_recurrent_kda_fwd(
-            q=q,
-            k=k,
-            v=v,
+        assert self._packed_conv_weight is not None
+        o = self._dispatch.verify_batched(
+            qkv=qkv,
+            conv_rows=conv_rows,
+            conv_weight=self._packed_conv_weight,
+            intermediate_conv=intermediate_conv,
+            intermediate_ssm=intermediate_ssm,
+            batch_rows=batch_rows,
+            state_rows=state_rows,
+            cu_seqlens=cu_seqlens,
             g=rearrange(g, "b t (h d) -> 1 (b t) h d", d=self.head_dim).contiguous(),
             beta=beta.reshape(1, num_tokens, -1).contiguous(),
             A_log=self.A_log,
             dt_bias=self.dt_bias,
-            initial_state=intermediate_ssm.view(-1, *intermediate_ssm.shape[2:]),
+            num_heads=self.num_heads,
+            head_dim=self.head_dim,
             scale=self.head_k_dim**-0.5,
-            inplace_final_state=True,
-            state_v_first=True,
-            cu_seqlens=cu_seqlens,
-            ssm_state_indices=state_rows,
-            use_gate_in_kernel=True,
-            use_beta_sigmoid_in_kernel=True,
             lower_bound=self.gate_lower_bound,
         )
         core = self._output_gate(x, o.view(num_generations, num_steps, *o.shape[2:]), onorm_g)

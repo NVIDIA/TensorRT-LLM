@@ -19,13 +19,18 @@
 # Copyright (c) 2024, Tri Dao, Albert Gu.
 # Adapted from https://github.com/state-spaces/mamba/blob/v2.2.4/mamba_ssm/ops/triton/selective_state_update.py
 
+from typing import Any, Callable, Optional
+
 import torch
 import triton
 import triton.language as tl
+from flashinfer.mamba import selective_state_update as selective_state_update_fi
 
 from tensorrt_llm._torch.modules.mamba import PAD_SLOT_ID
 from tensorrt_llm._utils import get_sm_version
 
+from .replay_metadata import Mamba2VerifyMode
+from .replay_selective_state_update import replay_selective_state_update
 from .softplus import softplus
 
 
@@ -554,3 +559,413 @@ def selective_state_update_mtp_ssm_cache_trtllm(
         disable_state_update,
     )
     return out, intermediate_states_buffer
+
+
+@torch.library.custom_op("trtllm::flashinfer_selective_state_update",
+                         mutates_args=("state", "out"),
+                         device_types="cuda")
+def _flashinfer_selective_state_update_op(
+        state: torch.Tensor,
+        x: torch.Tensor,
+        dt: torch.Tensor,
+        A: torch.Tensor,
+        B: torch.Tensor,
+        C: torch.Tensor,
+        D: torch.Tensor,
+        out: torch.Tensor,
+        dt_bias: Optional[torch.Tensor] = None,
+        dt_softplus: bool = False,
+        state_batch_indices: Optional[torch.Tensor] = None,
+        rand_seed: Optional[torch.Tensor] = None,
+        philox_rounds: int = 10) -> None:
+    # Opaque wrapper for the torch.compile path: flashinfer resolves its JIT
+    # module inside the Python call (torch.cuda.device_count() and friends),
+    # which dynamo cannot trace; the resulting graph break sits inside the
+    # decoder-layer loop, so dynamo skips the whole forward frame and the
+    # piecewise backend then fails on child frames that carry no
+    # input_ids/inputs_embeds placeholder.
+    # Contract notes: the op is void (remove_copy_for_mutates_args indexes
+    # every getitem user into the inplace_info map, so a real return value
+    # would KeyError at index 0), and `out` must be a plain intermediate,
+    # not a view of the caller's preallocated buffer (mutable view args are
+    # not handled by the rewrite).
+    if rand_seed is not None:
+        selective_state_update_fi(state,
+                                  x,
+                                  dt,
+                                  A,
+                                  B,
+                                  C,
+                                  D,
+                                  z=None,
+                                  dt_bias=dt_bias,
+                                  dt_softplus=dt_softplus,
+                                  state_batch_indices=state_batch_indices,
+                                  out=out,
+                                  rand_seed=rand_seed,
+                                  philox_rounds=philox_rounds)
+    else:
+        selective_state_update_fi(state,
+                                  x,
+                                  dt,
+                                  A,
+                                  B,
+                                  C,
+                                  D,
+                                  z=None,
+                                  dt_bias=dt_bias,
+                                  dt_softplus=dt_softplus,
+                                  state_batch_indices=state_batch_indices,
+                                  out=out)
+
+
+@_flashinfer_selective_state_update_op.register_fake
+def _(state,
+      x,
+      dt,
+      A,
+      B,
+      C,
+      D,
+      out,
+      dt_bias=None,
+      dt_softplus=False,
+      state_batch_indices=None,
+      rand_seed=None,
+      philox_rounds=10) -> None:
+    return None
+
+
+def _advance_philox_seed(rand_seed: Optional[torch.Tensor]) -> torch.Tensor:
+    """Increment and return a (1,) view of the persistent Philox seed buffer."""
+    if rand_seed is None:
+        raise RuntimeError("Mamba SSM stochastic rounding is enabled but the "
+                           "rand_seed buffer was not allocated; check that the "
+                           "cache manager receives "
+                           "mamba_ssm_stochastic_rounding=True.")
+    rand_seed.add_(1)
+    return rand_seed[:1]
+
+
+def decode_selective_state_update(
+    state: torch.Tensor,
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    *,
+    dt_bias: Optional[torch.Tensor],
+    dt_softplus: bool,
+    state_batch_indices: torch.Tensor,
+    out: torch.Tensor,
+    use_flashinfer: bool,
+    selective_state_update_func: Callable[..., Any],
+    use_stochastic_rounding: bool = False,
+    rand_seed: Optional[torch.Tensor] = None,
+    philox_rounds: int = 10,
+    is_compiling: Optional[bool] = None,
+) -> None:
+    """Run single-token Mamba2 decode SSM state update.
+
+    Routes compiled FlashInfer calls through ``trtllm::flashinfer_selective_state_update``
+    and eager or Triton calls through ``selective_state_update_func``.
+
+    Args:
+        state: SSM state pool of shape ``(num_slots, nheads, dim, dstate)``, updated in place.
+        x: Input activation of shape ``(batch, nheads, dim)``.
+        dt: Time-step tensor of shape ``(batch, nheads, dim)``.
+        A: Decay matrix of shape ``(nheads, dim, dstate)``.
+        B: Input projection of shape ``(batch, ngroups, dstate)``.
+        C: Output projection of shape ``(batch, ngroups, dstate)``.
+        D: Skip-connection weight of shape ``(nheads, dim)``.
+        dt_bias: Optional time-step bias of shape ``(nheads, dim)``.
+        dt_softplus: Apply softplus to ``dt`` when ``True``.
+        state_batch_indices: Slot index tensor of shape ``(batch,)`` with int32/int64 dtype.
+        out: Output buffer of shape ``(batch, nheads, dim)``, written in place.
+        use_flashinfer: Whether ``selective_state_update_func`` is the FlashInfer kernel.
+        selective_state_update_func: Eager single-step SSU kernel callable.
+        use_stochastic_rounding: Enable Philox stochastic rounding for low-precision state updates.
+        rand_seed: Persistent int32/int64 Philox seed buffer required when stochastic rounding is on.
+        philox_rounds: Number of Philox RNG rounds.
+        is_compiling: Optional override for ``torch.compiler.is_compiling()``.
+    """
+    seed_view = (_advance_philox_seed(rand_seed)
+                 if use_stochastic_rounding else None)
+    compiling = (torch.compiler.is_compiling()
+                 if is_compiling is None else is_compiling)
+    if use_flashinfer and compiling:
+        # Route through the opaque custom op; `out` is a fresh intermediate
+        # copied into the preallocated view so the op has no mutable view args.
+        ssu_out = torch.empty_like(x)
+        torch.ops.trtllm.flashinfer_selective_state_update(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            ssu_out,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=state_batch_indices,
+            rand_seed=seed_view,
+            philox_rounds=philox_rounds,
+        )
+        out.copy_(ssu_out)
+        return
+    if seed_view is not None:
+        selective_state_update_func(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z=None,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=state_batch_indices,
+            out=out,
+            rand_seed=seed_view,
+            philox_rounds=philox_rounds,
+        )
+    else:
+        selective_state_update_func(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z=None,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=state_batch_indices,
+            out=out,
+        )
+
+
+def verify_selective_state_update(
+    verify_mode: Mamba2VerifyMode,
+    state: torch.Tensor,
+    x: torch.Tensor,
+    dt: torch.Tensor,
+    A: torch.Tensor,
+    B: torch.Tensor,
+    C: torch.Tensor,
+    D: torch.Tensor,
+    *,
+    dt_bias: Optional[torch.Tensor],
+    dt_softplus: bool,
+    state_batch_indices: torch.Tensor,
+    out: torch.Tensor,
+    selective_state_update_func: Callable[..., Any],
+    use_mtp_custom_op: bool = False,
+    use_stochastic_rounding: bool = False,
+    rand_seed: Optional[torch.Tensor] = None,
+    philox_rounds: int = 10,
+    intermediate_states_buffer: Optional[torch.Tensor] = None,
+    cache_steps: int = 1,
+    intermediate_state_indices: Optional[torch.Tensor] = None,
+    is_dyn_tree: bool = False,
+    retrieve_parent_token: Optional[torch.Tensor] = None,
+    layer_cache: Any = None,
+    replay_batch_indices: Optional[torch.Tensor] = None,
+    replay_n_writes: Optional[torch.Tensor] = None,
+    replay_work_items: Optional[torch.Tensor] = None,
+) -> None:
+    """Run multi-token Mamba2 speculative verify SSM state update.
+
+    Selects the replay kernel, MTP CUDA custom op, dynamic-tree Triton kernel,
+    or linear verify kernel according to ``verify_mode`` and runtime flags.
+
+    Args:
+        verify_mode: Speculative verification mode (``REPLAY`` or ``INTERMEDIATE``).
+        state: SSM state pool of shape ``(num_slots, nheads, dim, dstate)``.
+        x: Input activation of shape ``(batch, T, nheads, dim)``.
+        dt: Time-step tensor of shape ``(batch, T, nheads, dim)``.
+        A: Decay matrix of shape ``(nheads, dim, dstate)``.
+        B: Input projection of shape ``(batch, T, ngroups, dstate)``.
+        C: Output projection of shape ``(batch, T, ngroups, dstate)``.
+        D: Skip-connection weight of shape ``(nheads, dim)``.
+        dt_bias: Optional time-step bias of shape ``(nheads, dim)``.
+        dt_softplus: Apply softplus to ``dt`` when ``True``.
+        state_batch_indices: Slot index tensor of shape ``(batch,)`` with int32/int64 dtype.
+        out: Output buffer of shape ``(batch, T, nheads, dim)``, written in place.
+        selective_state_update_func: Default linear-verify SSU kernel callable.
+        use_mtp_custom_op: Use the TRT-LLM CUDA MTP custom op when stochastic rounding is off.
+        use_stochastic_rounding: Enable Philox stochastic rounding for low-precision state updates.
+        rand_seed: Persistent int32/int64 Philox seed buffer required when stochastic rounding is on.
+        philox_rounds: Number of Philox RNG rounds.
+        intermediate_states_buffer: Per-step state cache required in ``INTERMEDIATE`` mode.
+        cache_steps: Number of speculative steps cached per request in ``INTERMEDIATE`` mode.
+        intermediate_state_indices: Slot mapping for ``intermediate_states_buffer``.
+        is_dyn_tree: Use dynamic-tree parent restoration in ``INTERMEDIATE`` mode.
+        retrieve_parent_token: Parent-token index tensor of shape ``(batch, T)`` for tree verify.
+        layer_cache: Replay layer cache holding prior step history for ``REPLAY`` mode.
+        replay_batch_indices: Replay slot indices required in ``REPLAY`` mode.
+        replay_n_writes: Active write-item count tensor required in ``REPLAY`` mode.
+        replay_work_items: Packed replay work-item table required in ``REPLAY`` mode.
+
+    Raises:
+        ValueError: If ``verify_mode`` is unsupported.
+        NotImplementedError: If ``is_dyn_tree`` and ``use_stochastic_rounding`` are both enabled.
+    """
+    if verify_mode is Mamba2VerifyMode.REPLAY:
+        if use_stochastic_rounding:
+            seed_view = _advance_philox_seed(rand_seed)
+            replay_selective_state_update(
+                state,
+                layer_cache.old_x,
+                layer_cache.old_B,
+                layer_cache.old_dt,
+                layer_cache.old_dA_cumsum,
+                layer_cache.cache_buf_idx,
+                layer_cache.prev_num_accepted_tokens,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                D=D,
+                dt_bias=dt_bias,
+                dt_softplus=dt_softplus,
+                state_batch_indices=state_batch_indices,
+                replay_batch_indices=replay_batch_indices,
+                out=out,
+                n_writes=replay_n_writes,
+                replay_work_items=replay_work_items,
+                launch_with_pdl=True,
+                rand_seed=seed_view,
+                philox_rounds=philox_rounds,
+            )
+        else:
+            replay_selective_state_update(
+                state,
+                layer_cache.old_x,
+                layer_cache.old_B,
+                layer_cache.old_dt,
+                layer_cache.old_dA_cumsum,
+                layer_cache.cache_buf_idx,
+                layer_cache.prev_num_accepted_tokens,
+                x,
+                dt,
+                A,
+                B,
+                C,
+                D=D,
+                dt_bias=dt_bias,
+                dt_softplus=dt_softplus,
+                state_batch_indices=state_batch_indices,
+                replay_batch_indices=replay_batch_indices,
+                out=out,
+                n_writes=replay_n_writes,
+                replay_work_items=replay_work_items,
+                launch_with_pdl=True,
+            )
+        return
+
+    if verify_mode is not Mamba2VerifyMode.INTERMEDIATE:
+        raise ValueError(f"Unsupported Mamba2VerifyMode: {verify_mode!r}")
+
+    # CUDA custom op, Triton kernel, and flashinfer need contiguous inputs.
+    x = x.contiguous()
+    B = B.contiguous()
+    C = C.contiguous()
+
+    if use_mtp_custom_op and not use_stochastic_rounding:
+        selective_state_update_mtp_ssm_cache_trtllm(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            out,
+            intermediate_states_buffer,
+            cache_steps,
+            D=D,
+            z=None,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=state_batch_indices,
+            disable_state_update=True,
+            intermediate_state_indices=intermediate_state_indices,
+            retrieve_parent_token=retrieve_parent_token,
+        )
+        return
+
+    if is_dyn_tree:
+        if use_stochastic_rounding:
+            raise NotImplementedError(
+                "Dynamic-tree Mamba verify does not support stochastic "
+                "rounding because the native Triton kernel lacks Philox "
+                "seed support.")
+        # FlashInfer SSU cannot restore tree-parent states; route to native Triton.
+        selective_state_update(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z=None,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=state_batch_indices,
+            out=out,
+            disable_state_update=True,
+            intermediate_states_buffer=intermediate_states_buffer,
+            cache_steps=cache_steps,
+            intermediate_state_indices=intermediate_state_indices,
+            retrieve_parent_token=retrieve_parent_token,
+        )
+        return
+
+    if use_stochastic_rounding:
+        seed_view = _advance_philox_seed(rand_seed)
+        selective_state_update_func(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z=None,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=state_batch_indices,
+            out=out,
+            disable_state_update=True,
+            intermediate_states_buffer=intermediate_states_buffer,
+            cache_steps=cache_steps,
+            intermediate_state_indices=intermediate_state_indices,
+            rand_seed=seed_view,
+            philox_rounds=philox_rounds,
+        )
+    else:
+        selective_state_update_func(
+            state,
+            x,
+            dt,
+            A,
+            B,
+            C,
+            D,
+            z=None,
+            dt_bias=dt_bias,
+            dt_softplus=dt_softplus,
+            state_batch_indices=state_batch_indices,
+            out=out,
+            disable_state_update=True,
+            intermediate_states_buffer=intermediate_states_buffer,
+            cache_steps=cache_steps,
+            intermediate_state_indices=intermediate_state_indices,
+        )

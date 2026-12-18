@@ -32,9 +32,9 @@ def test_engine_validates_kda_bcg_before_capture(unsupported, use_qkvg_module, m
 
     attention = KimiKDALinearAttention.__new__(KimiKDALinearAttention)
     torch.nn.Module.__init__(attention)
-    attention._use_indexed_ssm_pool = unsupported != "indexed"
     attention._dispatch = SimpleNamespace(
-        decode_kernel_path="fla" if unsupported == "decode" else "optimized"
+        uses_optimized_decode=unsupported != "decode",
+        use_indexed_ssm_pool=unsupported != "indexed",
     )
     attention.use_full_rank_gate = unsupported != "gate"
     attention._qkvg_proj_weight = (
