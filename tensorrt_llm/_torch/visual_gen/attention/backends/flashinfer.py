@@ -4,6 +4,7 @@
 
 import hashlib
 import math
+from collections import OrderedDict
 from typing import Any, ClassVar, Literal
 
 import flashinfer
@@ -20,6 +21,9 @@ from .interface import AttentionBackend, AttentionTensorLayout
 from .paged_rollout import forward_over_paged_rollout
 
 _WORKSPACE_BYTES = 128 * 1024 * 1024
+# Batched-prefill plans (one wrapper per stream and attention shape) kept by the
+# non-capture-safe path, least recently used evicted first.
+_MAX_PREFILL_PLANS = 64
 _BlockScaledQKMode = Literal["mxfp8", "nvfp4"]
 
 
@@ -170,17 +174,6 @@ class FlashInferAttention(AttentionBackend):
         key_value_length = k.shape[1]
         stream = torch.cuda.current_stream(q.device)
         stream_key = (q.device, stream.cuda_stream)
-
-        workspace_cache = self._metadata_state.setdefault("flashinfer_workspace_cache", {})
-        workspace = workspace_cache.get(stream_key)
-        if workspace is None:
-            workspace = torch.empty(
-                _WORKSPACE_BYTES,
-                dtype=torch.uint8,
-                device=q.device,
-            )
-            workspace_cache[stream_key] = workspace
-
         plan_key = (
             *stream_key,
             batch_size,
@@ -193,16 +186,14 @@ class FlashInferAttention(AttentionBackend):
             is_causal,
             key_padding_mask is not None,
         )
-        plan_cache = self._metadata_state.setdefault("flashinfer_prefill_plan_cache", {})
+        plan_cache = self._metadata_state.get("flashinfer_prefill_plan_cache")
+        if plan_cache is None:
+            plan_cache = OrderedDict()
+            self._metadata_state["flashinfer_prefill_plan_cache"] = plan_cache
         plan_entry = plan_cache.get(plan_key)
-        if plan_entry is None:
-            plan_entry = {
-                "wrapper": self._batch_prefill_cls(workspace, "NHD"),
-                "mask_signature": None,
-                "mask_reference": None,
-                "is_planned": False,
-            }
-            plan_cache[plan_key] = plan_entry
+        is_new_entry = plan_entry is None
+        if not is_new_entry:
+            plan_cache.move_to_end(plan_key)
 
         mask_signature = None
         if key_padding_mask is not None:
@@ -211,12 +202,35 @@ class FlashInferAttention(AttentionBackend):
                 key_padding_mask.data_ptr(),
                 key_padding_mask._version,
             )
-        if not plan_entry["is_planned"] or plan_entry["mask_signature"] != mask_signature:
+        if (
+            plan_entry is None
+            or not plan_entry["is_planned"]
+            or plan_entry["mask_signature"] != mask_signature
+        ):
             if torch.cuda.is_current_stream_capturing():
                 raise ValueError(
                     "Cannot plan FlashInfer batched prefill while the CUDA stream is "
                     "capturing. Run a warmup forward pass before capture."
                 )
+            if plan_entry is None:
+                workspace_cache = self._metadata_state.setdefault("flashinfer_workspace_cache", {})
+                workspace = workspace_cache.get(stream_key)
+                if workspace is None:
+                    workspace = torch.empty(_WORKSPACE_BYTES, dtype=torch.uint8, device=q.device)
+                    workspace_cache[stream_key] = workspace
+                # A new plan is cached only after plan() succeeds.
+                plan_entry = {
+                    "wrapper": self._batch_prefill_cls(workspace, "NHD"),
+                    "mask_signature": None,
+                    "mask_reference": None,
+                    "is_planned": False,
+                }
+            else:
+                # plan() rebinds the wrapper's buffers before it can fail, so a cached
+                # entry counts as unplanned until plan() returns.
+                plan_entry["is_planned"] = False
+                plan_entry["mask_signature"] = None
+                plan_entry["mask_reference"] = None
 
             query_indptr = (
                 torch.arange(batch_size + 1, dtype=torch.int32, device=q.device) * query_length
@@ -251,17 +265,22 @@ class FlashInferAttention(AttentionBackend):
             plan_entry["mask_signature"] = mask_signature
             plan_entry["mask_reference"] = key_padding_mask
             plan_entry["is_planned"] = True
+            if is_new_entry:
+                plan_cache[plan_key] = plan_entry
+                # Least recently used plans are dropped first.
+                while len(plan_cache) > _MAX_PREFILL_PLANS:
+                    plan_cache.popitem(last=False)
 
         output, lse = plan_entry["wrapper"].run(
             q.contiguous().view(-1, self.num_heads, self.head_dim),
             k.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             v.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             return_lse=True,
+            lse_base="ln",
         )
         output = output.view(batch_size, query_length, self.num_heads, self.head_dim)
-        lse = lse.view(batch_size, query_length, self.num_heads).transpose(1, 2)
-        # Batch prefill reports log2 LSE; VisualGen exposes natural-log LSE.
-        return output, lse * math.log(2.0)
+        # Natural-log LSE, as VisualGen exposes it.
+        return output, lse.view(batch_size, query_length, self.num_heads).transpose(1, 2)
 
     def _prefill_mask_digest(self, mask: torch.Tensor | None, *, capturing: bool) -> str | None:
         if mask is None:
@@ -356,10 +375,11 @@ class FlashInferAttention(AttentionBackend):
             k.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             v.contiguous().view(-1, self.num_kv_heads, self.head_dim),
             return_lse=True,
+            lse_base="ln",
         )
         return (
             output.view(batch_size, query_length, self.num_heads, self.head_dim),
-            lse.view(batch_size, query_length, self.num_heads).transpose(1, 2) * math.log(2.0),
+            lse.view(batch_size, query_length, self.num_heads).transpose(1, 2),
         )
 
     @staticmethod
