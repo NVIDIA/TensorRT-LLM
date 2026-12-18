@@ -207,6 +207,15 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
     // optional DRAM suffix degrades gracefully to uncoalesced DRAM transfers instead of rejecting the
     // peer's valid backend blob, VRAM table, and bounce handshake.
     std::vector<VramRegionMeta> dramRegions;
+    bool dramTableRead = false;
+    // A section that this build does not know comes from another build. Nothing after it can be read.
+    auto const warnUnknownTail = [](uint64_t tag)
+    {
+        TLLM_LOG_WARNING_ONCE("agent_desc_unknown_tail_tag",
+            "AgentDesc::deserialize: ignoring an optional section with the unknown tag 0x%llx and the sections after "
+            "it; the peer runs another build. Run the same build on every worker.",
+            static_cast<unsigned long long>(tag));
+    };
     if (is.peek() != std::char_traits<char>::eof())
     {
         if (remainingBytes() < sizeof(kDramRegionsTag))
@@ -226,8 +235,7 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
             }
             else if (tailTag != kDramRegionsTag)
             {
-                TLLM_LOG_DEBUG("AgentDesc::deserialize: ignoring unrecognized optional tail tag 0x%llx",
-                    static_cast<unsigned long long>(tailTag));
+                warnUnknownTail(tailTag);
             }
             else if (remainingBytes() < sizeof(size_t))
             {
@@ -270,20 +278,30 @@ AgentDesc AgentDesc::deserialize(std::string const& data)
                     if (dramValid)
                     {
                         dramRegions = std::move(parsedDram);
+                        dramTableRead = true;
                     }
                 }
             }
         }
     }
-    // A malformed export leaves it empty: the peer then has no direct path.
+    // The direct peer copy export is the section after the DRAM table. A malformed export leaves it empty: the peer
+    // then has no direct path.
     std::string directPeerCopyExport;
-    if (remainingBytes() >= 2 * sizeof(uint64_t) && su::deserialize<uint64_t>(is) == kDirectPeerCopyTag)
+    if (dramTableRead && remainingBytes() >= sizeof(kDirectPeerCopyTag))
     {
-        auto const length = su::deserialize<uint64_t>(is);
-        if (!is.fail() && length <= remainingBytes())
+        auto const tag = su::deserialize<uint64_t>(is);
+        if (tag != kDirectPeerCopyTag)
         {
-            directPeerCopyExport.resize(length);
-            is.read(directPeerCopyExport.data(), static_cast<std::streamsize>(length));
+            warnUnknownTail(tag);
+        }
+        else if (remainingBytes() >= sizeof(uint64_t))
+        {
+            auto const length = su::deserialize<uint64_t>(is);
+            if (length <= remainingBytes())
+            {
+                directPeerCopyExport.resize(length);
+                is.read(directPeerCopyExport.data(), static_cast<std::streamsize>(length));
+            }
         }
     }
     return AgentDesc{std::move(backendAgentDesc), std::move(regions), std::move(bounceHandshake),

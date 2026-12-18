@@ -22,13 +22,15 @@
 #include "tensorrt_llm/executor/cache_transmission/nixl_utils/direct/fdExchange.h"
 
 #include <nvml.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <cerrno>
 #include <cstring>
 #include <exception>
 #include <limits>
-#include <random>
+#include <system_error>
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
@@ -57,16 +59,34 @@ std::string errorName(CUresult result)
         : "CUresult(" + std::to_string(static_cast<int>(result)) + ")";
 }
 
-//! Another thread captures a CUDA graph in global mode: the driver refuses the call, but nothing failed.
-bool isCaptureRefusal(CUresult result)
-{
-    return result == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED || result == CUDA_ERROR_STREAM_CAPTURE_IMPLICIT
-        || result == CUDA_ERROR_STREAM_CAPTURE_WRONG_THREAD;
-}
+//! The error of a region whose POSIX_FD handles do not arrive.
+constexpr char kFetchFailed[] = "fetching POSIX_FD handles from the handle server of the peer failed";
 
 std::int64_t nowNanos()
 {
     return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+
+//! A value of random bytes from the random source of the kernel. Throws std::system_error when the source fails.
+template <typename T>
+T randomValue()
+{
+    T value{};
+    auto* out = reinterpret_cast<std::uint8_t*>(&value);
+    for (std::size_t left = sizeof(T); left > 0;)
+    {
+        ssize_t const received = ::getrandom(out, left, 0);
+        if (received < 0 && errno != EINTR)
+        {
+            throw std::system_error(errno, std::generic_category(), "getrandom");
+        }
+        if (received > 0)
+        {
+            out += received;
+            left -= static_cast<std::size_t>(received);
+        }
+    }
+    return value;
 }
 
 //! Whether [address, address + length) lies in [base, base + size). No sum in the check can overflow.
@@ -101,30 +121,56 @@ private:
     bool mPushed;
 };
 
-//! Whether NVML reports an NVLink path between the GPUs with these PCI bus ids. False when NVML cannot tell.
-bool nvlinkConnected(std::string const& busIdA, std::string const& busIdB)
+//! While it lives, the calling thread can make calls that a CUDA graph capture in global mode on another thread
+//! refuses. Such a refusal also invalidates that capture. The transport makes these calls only on its own streams,
+//! events and memory, which no capture uses.
+class RelaxedCaptureMode
 {
+public:
+    RelaxedCaptureMode() noexcept
+    {
+        (void) cuThreadExchangeStreamCaptureMode(&mMode);
+    }
+
+    ~RelaxedCaptureMode()
+    {
+        (void) cuThreadExchangeStreamCaptureMode(&mMode);
+    }
+
+    RelaxedCaptureMode(RelaxedCaptureMode const&) = delete;
+    RelaxedCaptureMode& operator=(RelaxedCaptureMode const&) = delete;
+
+private:
+    CUstreamCaptureMode mMode{CU_STREAM_CAPTURE_MODE_RELAXED};
+};
+
+//! Why NVML does not show an NVLink path between the GPUs with these PCI bus ids, or an empty string when it shows one.
+std::string nvlinkPathError(std::string const& busIdA, std::string const& busIdB)
+{
+    std::optional<tensorrt_llm::common::NvmlManager> nvml;
     try
     {
-        auto nvml = tensorrt_llm::common::NVMLWrapper::getInstance();
-        if (nvml->nvmlInit() != NVML_SUCCESS)
-        {
-            return false;
-        }
-        nvmlDevice_t deviceA{};
-        nvmlDevice_t deviceB{};
-        nvmlGpuP2PStatus_t status = NVML_P2P_STATUS_UNKNOWN;
-        bool const connected = nvml->nvmlDeviceGetHandleByPciBusId(busIdA.c_str(), &deviceA) == NVML_SUCCESS
-            && nvml->nvmlDeviceGetHandleByPciBusId(busIdB.c_str(), &deviceB) == NVML_SUCCESS
-            && nvml->nvmlDeviceGetP2PStatus(deviceA, deviceB, NVML_P2P_CAPS_INDEX_NVLINK, &status) == NVML_SUCCESS
-            && status == NVML_P2P_STATUS_OK;
-        (void) nvml->nvmlShutdown();
-        return connected;
+        nvml.emplace();
     }
-    catch (std::exception const&)
+    catch (std::exception const& e)
     {
-        return false;
+        return std::string("NVML is not available, so the NVLink path cannot be checked: ") + e.what();
     }
+    auto const& wrapper = nvml->wrapper();
+    nvmlDevice_t deviceA{};
+    nvmlDevice_t deviceB{};
+    nvmlGpuP2PStatus_t status = NVML_P2P_STATUS_UNKNOWN;
+    nvmlReturn_t result = wrapper.nvmlDeviceGetHandleByPciBusId(busIdA.c_str(), &deviceA);
+    result = result == NVML_SUCCESS ? wrapper.nvmlDeviceGetHandleByPciBusId(busIdB.c_str(), &deviceB) : result;
+    result = result == NVML_SUCCESS
+        ? wrapper.nvmlDeviceGetP2PStatus(deviceA, deviceB, NVML_P2P_CAPS_INDEX_NVLINK, &status)
+        : result;
+    std::string const path = "NVLink path from GPU " + busIdA + " to GPU " + busIdB;
+    if (result != NVML_SUCCESS)
+    {
+        return "NVML cannot check the " + path + ": " + wrapper.nvmlErrorString(result);
+    }
+    return status == NVML_P2P_STATUS_OK ? std::string{} : "NVML reports no " + path;
 }
 
 //! The status of one direct write: an event behind the copy on its stream. It keeps no mapping alive. The worker
@@ -155,7 +201,7 @@ public:
 
     //! Take the result of the stream operations of the write: `failedCall` names the one that failed, or is nullptr.
     //! Record `event` on `stream` behind them. Without the event, only a drain of the stream proves that the write is
-    //! over. Call it once, with the context current, before the status is shared.
+    //! over. Call it once, with the context current and in relaxed capture mode, before the status is shared.
     void arm(CUevent event, CUstream stream, char const* failedCall, CUresult failedResult) noexcept
     {
         CUresult const recorded = cuEventRecord(event, stream);
@@ -212,6 +258,12 @@ public:
         return poll() != TransferState::kIN_PROGRESS && mProven;
     }
 
+    //! True after the write failed and nothing proves that the copy stopped.
+    [[nodiscard]] bool isUnquiesced() const override
+    {
+        return poll() == TransferState::kFAILURE && !mProven;
+    }
+
     [[nodiscard]] std::string getLastStatusStr() const override
     {
         std::lock_guard<std::mutex> lock(mMutex);
@@ -230,8 +282,9 @@ private:
         if (mEvent != nullptr)
         {
             ScopedContext scope(mContext.get());
+            RelaxedCaptureMode relaxed;
             result = cuEventQuery(mEvent);
-            if (result == CUDA_ERROR_NOT_READY || isCaptureRefusal(result))
+            if (result == CUDA_ERROR_NOT_READY)
             {
                 return TransferState::kIN_PROGRESS;
             }
@@ -292,6 +345,7 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     }
     std::shared_ptr<CUctx_st> retained(context, [device](CUcontext) { (void) cuDevicePrimaryCtxRelease(device); });
     ScopedContext scope(context);
+    RelaxedCaptureMode relaxed;
     std::array<CUstream, kStreams> streams{};
     for (auto& stream : streams)
     {
@@ -304,8 +358,22 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
     result = result == CUDA_SUCCESS ? createPlanPool(device, &planPool) : result;
     CopyKernel kernel;
     // Here and not at the first launch: the lookup can load the module, which a graph capture refuses.
-    std::string const kernelError = result == CUDA_SUCCESS ? getCopyKernel(device, &kernel) : std::string{};
-    if (result == CUDA_SUCCESS && kernelError.empty())
+    std::string error = result == CUDA_SUCCESS ? getCopyKernel(device, &kernel) : errorName(result);
+    std::unique_ptr<DirectPeerCopy> created;
+    if (error.empty())
+    {
+        try
+        {
+            // The constructor gets a copy of `retained`. Thus the context stays retained for the cleanup below.
+            created.reset(
+                new DirectPeerCopy(config, agentName, deviceId, busId.data(), retained, streams, kernel, planPool));
+        }
+        catch (std::exception const& e)
+        {
+            error = e.what();
+        }
+    }
+    if (created)
     {
         char const* const methods[] = {"auto", "copy_engine", "sm_kernel"};
         TLLM_LOG_INFO(
@@ -314,8 +382,7 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
             agentName.c_str(), deviceId, methods[static_cast<int>(config.copyMethod)],
             static_cast<unsigned long long>(config.copyEngineMinBytes), config.smKernelMaxCtas,
             config.idleUnmapTimeoutS, kernel.kind == CopyKernelKind::kTmaRing ? "tma_ring" : "register");
-        return std::unique_ptr<DirectPeerCopy>(new DirectPeerCopy(
-            config, std::move(agentName), deviceId, busId.data(), std::move(retained), streams, kernel, planPool));
+        return created;
     }
     if (planPool != nullptr)
     {
@@ -328,7 +395,7 @@ std::unique_ptr<DirectPeerCopy> DirectPeerCopy::create(
             (void) cuStreamDestroy(stream);
         }
     }
-    return unavailable(result == CUDA_SUCCESS ? kernelError : errorName(result));
+    return unavailable(error);
 }
 
 DirectPeerCopy::DirectPeerCopy(DirectPeerCopyConfig const& config, std::string agentName, int deviceId,
@@ -338,7 +405,8 @@ DirectPeerCopy::DirectPeerCopy(DirectPeerCopyConfig const& config, std::string a
     , mAgentName{std::move(agentName)}
     , mDeviceId{deviceId}
     , mPciBusId{std::move(pciBusId)}
-    , mExporterId{(static_cast<std::uint64_t>(std::random_device{}()) << 32) | std::random_device{}()}
+    , mExporterId{randomValue<std::uint64_t>()}
+    , mSecret{randomValue<ExportSecret>()}
     , mContext{std::move(context)}
     , mStreams{streams}
     , mCopyKernel{copyKernel}
@@ -352,6 +420,7 @@ DirectPeerCopy::~DirectPeerCopy()
     if (stop())
     {
         ScopedContext scope(mContext.get());
+        RelaxedCaptureMode relaxed;
         for (CUstream stream : mStreams)
         {
             (void) cuStreamDestroy(stream);
@@ -394,7 +463,7 @@ void DirectPeerCopy::onRegisterMemory(RegisterDescs const& descs)
         if (region.exported && region.exported->kind == HandleKind::kPosixFd && !mHandleServer)
         {
             mHandleServer = HandleServer::start(
-                mExporterId, [this](FdRequest const& request) { return exportFds(request); }, reason);
+                mExporterId, mSecret, [this](FdRequest const& request) { return exportFds(request); }, reason);
             if (!mHandleServer)
             {
                 region.exported.reset();
@@ -444,7 +513,7 @@ void DirectPeerCopy::onDeregisterMemory(RegisterDescs const& descs)
 
 std::string DirectPeerCopy::localExport() const
 {
-    PeerExport exported{mExporterId, mPciBusId, {}};
+    PeerExport exported{mExporterId, mPciBusId, mSecret, {}};
     std::shared_lock<std::shared_mutex> lock(mMutex);
     for (auto const& region : mLocal)
     {
@@ -460,7 +529,11 @@ std::optional<ExportedRegion> DirectPeerCopy::probeExport(
     std::uint64_t base, std::uint64_t size, std::string& reason) const
 {
     ScopedContext scope(mContext.get());
+    RelaxedCaptureMode relaxed;
     ExportedRegion region{base, size};
+    // Precondition: each chunk maps its allocation from offset 0. The importer maps bytes [0, chunkSize) of the
+    // allocation, so it then sees the bytes that the chunk shows here. cuMemMap accepts only offset 0, and no driver
+    // call reports the offset of a mapping.
     for (std::uint64_t address = base; address < base + size; ++region.chunkCount)
     {
         CUdeviceptr chunkBase = 0;
@@ -529,6 +602,7 @@ std::vector<int> DirectPeerCopy::exportFds(FdRequest const& request) const
         return fds;
     }
     ScopedContext scope(mContext.get());
+    RelaxedCaptureMode relaxed;
     for (std::uint32_t i = request.first; i < request.first + request.count; ++i)
     {
         CUdeviceptr const chunk = local->exported->chunkBase + std::uint64_t{i} * local->exported->chunkSize;
@@ -736,6 +810,7 @@ DirectPeerCopy::Submission DirectPeerCopy::submitLocked(TransferRequest const& r
     auto status = std::make_unique<DirectStatus>(
         mContext, peer.writeFailed, "DirectPeerCopy(" + mAgentName + "): a direct write to " + request.getRemoteName());
     ScopedContext scope(mContext.get());
+    RelaxedCaptureMode relaxed;
     CUevent event = nullptr;
     if (cuEventCreate(&event, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS)
     {
@@ -839,6 +914,7 @@ bool DirectPeerCopy::stop(std::chrono::milliseconds timeout)
 bool DirectPeerCopy::waitStreamsEmpty(std::chrono::milliseconds timeout) const
 {
     ScopedContext scope(mContext.get());
+    RelaxedCaptureMode relaxed;
     auto const start = Clock::now();
     while (true)
     {
@@ -846,7 +922,7 @@ bool DirectPeerCopy::waitStreamsEmpty(std::chrono::milliseconds timeout) const
         for (CUstream stream : mStreams)
         {
             CUresult const result = cuStreamQuery(stream);
-            if (result != CUDA_SUCCESS && result != CUDA_ERROR_NOT_READY && !isCaptureRefusal(result))
+            if (result != CUDA_SUCCESS && result != CUDA_ERROR_NOT_READY)
             {
                 return false;
             }
@@ -863,57 +939,54 @@ bool DirectPeerCopy::waitStreamsEmpty(std::chrono::milliseconds timeout) const
 void DirectPeerCopy::runWorker()
 {
     (void) cuCtxSetCurrent(mContext.get());
-    // A CUDA graph capture in global mode on another thread refuses the stream synchronizations and the map and unmap
-    // calls of this thread, and the refusal invalidates that capture. These calls use no captured stream, so this
-    // thread allows them.
-    CUstreamCaptureMode captureMode = CU_STREAM_CAPTURE_MODE_RELAXED;
-    (void) cuThreadExchangeStreamCaptureMode(&captureMode);
+    RelaxedCaptureMode relaxed;
     auto nextIdleScan = Clock::now() + kWorkerPeriod;
     while (true)
     {
-        std::optional<ImportJob> job;
-        std::vector<MappedRegion> retired;
-        WorkerExit exit = WorkerExit::kRun;
+        // An exception, for example std::bad_alloc from a log, stops only this pass. A request to exit stays set, so
+        // the next pass exits.
+        try
         {
-            std::unique_lock<std::mutex> lock(mWorkerMutex);
-            mWorkerCv.wait_for(lock, kWorkerPeriod,
-                [this] { return mWorkerExit != WorkerExit::kRun || !mJobs.empty() || !mRetired.empty(); });
-            exit = mWorkerExit;
-            retired.swap(mRetired);
-            if (!mJobs.empty())
+            std::optional<ImportJob> job;
+            std::vector<MappedRegion> retired;
+            WorkerExit exit = WorkerExit::kRun;
             {
-                job = std::move(mJobs.front());
-                mJobs.pop_front();
+                std::unique_lock<std::mutex> lock(mWorkerMutex);
+                mWorkerCv.wait_for(lock, kWorkerPeriod,
+                    [this] { return mWorkerExit != WorkerExit::kRun || !mJobs.empty() || !mRetired.empty(); });
+                exit = mWorkerExit;
+                retired.swap(mRetired);
+                if (!mJobs.empty())
+                {
+                    job = std::move(mJobs.front());
+                    mJobs.pop_front();
+                }
             }
-        }
-        if (exit == WorkerExit::kKeepMappings)
-        {
-            return;
-        }
-        if (!retired.empty())
-        {
-            unmapAfterCopies(retired);
-        }
-        if (exit == WorkerExit::kUnmapAll)
-        {
-            return;
-        }
-        if (job)
-        {
-            try
+            if (exit == WorkerExit::kKeepMappings)
+            {
+                return;
+            }
+            if (!retired.empty())
+            {
+                unmapAfterCopies(retired);
+            }
+            if (exit == WorkerExit::kUnmapAll)
+            {
+                return;
+            }
+            if (job)
             {
                 importPeer(*job);
             }
-            catch (std::exception const& e)
+            if (Clock::now() >= nextIdleScan)
             {
-                TLLM_LOG_ERROR(
-                    "DirectPeerCopy(%s): importing peer %s threw: %s", mAgentName.c_str(), job->peer.c_str(), e.what());
+                unmapIdlePeers();
+                nextIdleScan = Clock::now() + kWorkerPeriod;
             }
         }
-        if (Clock::now() >= nextIdleScan)
+        catch (std::exception const& e)
         {
-            unmapIdlePeers();
-            nextIdleScan = Clock::now() + kWorkerPeriod;
+            TLLM_LOG_ERROR("DirectPeerCopy(%s): a pass of the worker threw: %s", mAgentName.c_str(), e.what());
         }
     }
 }
@@ -925,10 +998,6 @@ void DirectPeerCopy::unmapAfterCopies(std::vector<MappedRegion> const& regions) 
     for (std::size_t i = 0; i < kStreams && result == CUDA_SUCCESS; ++i)
     {
         result = cuStreamSynchronize(mStreams[i]);
-        for (; isCaptureRefusal(result); result = cuStreamSynchronize(mStreams[i]))
-        {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
     }
     if (result != CUDA_SUCCESS)
     {
@@ -956,21 +1025,71 @@ void DirectPeerCopy::importPeer(ImportJob const& job)
     }
     auto const started = Clock::now();
     PeerExport const& exported = *job.exported;
-    bool const posixFd = std::any_of(exported.regions.begin(), exported.regions.end(),
-        [](ExportedRegion const& region) { return region.kind == HandleKind::kPosixFd; });
-    // A POSIX_FD peer runs on this host. Over PCIe, a direct copy gains nothing and risks IOMMU faults.
-    std::string error = posixFd && exported.pciBusId != mPciBusId && !nvlinkConnected(mPciBusId, exported.pciBusId)
-        ? "NVML reports no NVLink path from GPU " + mPciBusId + " to GPU " + exported.pciBusId
-        : "";
-    std::vector<MappedRegion> mapping;
-    std::uint64_t chunks = 0;
-    for (auto const& region : exported.regions)
+
+    //! The regions that the import mapped. No copy used a region that is not published, so the regions that stay
+    //! here are unmapped at once, also when the import throws.
+    struct Mapping
     {
-        if (error.empty())
+        std::vector<MappedRegion> regions;
+
+        ~Mapping()
         {
-            error = mapRegion(job, region, mapping.emplace_back());
-            chunks += region.chunkCount;
+            std::for_each(regions.begin(), regions.end(), unmap);
         }
+    } mapping;
+
+    std::uint64_t chunks = 0;
+    HandleKind mappedKind{};
+    // Why regions are not mapped. Writes to them use bounce or NIXL.
+    std::string error;
+    bool threw = false;
+    try
+    {
+        bool const posixFd = std::any_of(exported.regions.begin(), exported.regions.end(),
+            [](ExportedRegion const& region) { return region.kind == HandleKind::kPosixFd; });
+        // Why the import does not try the POSIX_FD regions, or empty. A POSIX_FD region is on this host. Over PCIe, a
+        // direct copy gains nothing and risks IOMMU faults.
+        std::string posixFdError
+            = posixFd && exported.pciBusId != mPciBusId ? nvlinkPathError(mPciBusId, exported.pciBusId) : std::string{};
+        for (auto const& region : exported.regions)
+        {
+            if (!isCurrent(job))
+            {
+                // stop() or a newer import replaced this import.
+                return;
+            }
+            std::string regionError = region.kind == HandleKind::kPosixFd ? posixFdError : std::string{};
+            if (regionError.empty())
+            {
+                regionError = mapRegion(job, region, mapping.regions.emplace_back());
+                if (!regionError.empty())
+                {
+                    unmap(mapping.regions.back());
+                    mapping.regions.pop_back();
+                }
+                if (regionError == kFetchFailed)
+                {
+                    // A handle server that stalls makes each fetch wait until its deadline. Meanwhile the worker does
+                    // no other work.
+                    posixFdError = "not fetched after a failed fetch from the handle server of the peer";
+                }
+            }
+            if (regionError.empty())
+            {
+                chunks += region.chunkCount;
+                mappedKind = region.kind;
+            }
+            else
+            {
+                error += tensorrt_llm::common::fmtstr("%sregion 0x%llx: %s", error.empty() ? "" : "; ",
+                    static_cast<unsigned long long>(region.base), regionError.c_str());
+            }
+        }
+    }
+    catch (std::exception const& e)
+    {
+        threw = true;
+        error = std::string("the import threw: ") + e.what();
     }
     {
         std::unique_lock<std::shared_mutex> lock(mMutex);
@@ -978,11 +1097,12 @@ void DirectPeerCopy::importPeer(ImportJob const& job)
         if (!mStopped && it != mPeers.end() && it->second.generation == job.generation)
         {
             Peer& peer = it->second;
-            peer.state = error.empty() ? PeerState::kReady : PeerState::kFailed;
-            if (error.empty())
+            bool const ready = !threw && !mapping.regions.empty();
+            peer.state = ready ? PeerState::kReady : PeerState::kFailed;
+            if (ready)
             {
                 // The peer had no mapping while it imported, so `mapping` becomes empty.
-                peer.mapping.swap(mapping);
+                peer.mapping.swap(mapping.regions);
                 peer.lastWriteNs.store(nowNanos(), std::memory_order_relaxed);
                 std::uint64_t bytes = 0;
                 for (auto const& region : peer.mapping)
@@ -991,10 +1111,17 @@ void DirectPeerCopy::importPeer(ImportJob const& job)
                 }
                 TLLM_LOG_INFO(
                     "DirectPeerCopy(%s): peer %s mapped via %s: %zu regions, %llu chunks, %.2f GiB in %.0f ms",
-                    mAgentName.c_str(), job.peer.c_str(), handleKindName(exported.regions.front().kind),
-                    peer.mapping.size(), static_cast<unsigned long long>(chunks),
+                    mAgentName.c_str(), job.peer.c_str(), handleKindName(mappedKind), peer.mapping.size(),
+                    static_cast<unsigned long long>(chunks),
                     static_cast<double>(bytes) / static_cast<double>(1ULL << 30),
                     std::chrono::duration<double, std::milli>(Clock::now() - started).count());
+                if (!error.empty())
+                {
+                    TLLM_LOG_WARNING(
+                        "DirectPeerCopy(%s): some regions of peer %s are not mapped (%s); writes to them use bounce or "
+                        "NIXL until the peer loads a new export",
+                        mAgentName.c_str(), job.peer.c_str(), error.c_str());
+                }
             }
             else
             {
@@ -1005,8 +1132,6 @@ void DirectPeerCopy::importPeer(ImportJob const& job)
             }
         }
     }
-    // No copy used a mapping that was not published.
-    std::for_each(mapping.begin(), mapping.end(), unmap);
 }
 
 std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const& region, MappedRegion& mapped) const
@@ -1039,7 +1164,7 @@ std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const
 
     for (std::uint32_t i = 0; i < region.chunkCount; ++i)
     {
-        if (i % kChunksPerCheck == 0 && !isCurrent(job))
+        if (i > 0 && i % kChunksPerCheck == 0 && !isCurrent(job))
         {
             return "stop() or a newer import replaced it";
         }
@@ -1055,9 +1180,9 @@ std::string DirectPeerCopy::mapRegion(ImportJob const& job, ExportedRegion const
             if (fds.open.empty())
             {
                 FdRequest const request{region.base, region.epoch, i, std::min(kMaxFdsPerFetch, region.chunkCount - i)};
-                if (!fetchFds(job.exported->exporterId, request, fds.open))
+                if (!fetchFds(job.exported->exporterId, job.exported->secret, request, fds.open))
                 {
-                    return "fetching POSIX_FD handles from the handle server of the peer failed";
+                    return kFetchFailed;
                 }
                 std::reverse(fds.open.begin(), fds.open.end());
             }

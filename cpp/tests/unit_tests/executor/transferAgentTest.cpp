@@ -751,6 +751,65 @@ TEST(NixlDirectPeerCopyTest, WritesGoDirectOnceThePeerIsMapped)
     TLLM_CUDA_CHECK(cudaFree(source));
 }
 
+// Only a VRAM-to-VRAM write without a sync message is a candidate for direct peer copy or bounce. Other requests go to
+// NIXL, and bounce does not count them as rejects.
+TEST(NixlDirectPeerCopyTest, RequestsThatNoFastPathTakesAreNotBounceRejects)
+{
+    if (!hasGpu())
+    {
+        GTEST_SKIP() << "no GPU";
+    }
+    TLLM_CUDA_CHECK(cudaSetDevice(0));
+    BaseAgentConfig senderConfig{"fast-path-sender", true, false, true};
+    senderConfig.agentBufferSizeMb = 2;
+    auto sender = std::make_unique<NixlTransferAgent>(senderConfig);
+    if (!sender->isBounceEnabled())
+    {
+        GTEST_SKIP() << "bounce is not built or not available";
+    }
+    auto receiver = std::make_unique<NixlTransferAgent>(BaseAgentConfig{"fast-path-receiver", true, false, true});
+    std::size_t const bytes = 4096;
+    char* deviceSource = nullptr;
+    char* deviceDestination = nullptr;
+    TLLM_CUDA_CHECK(cudaMalloc(&deviceSource, bytes));
+    TLLM_CUDA_CHECK(cudaMalloc(&deviceDestination, bytes));
+    std::vector<char> hostSource(bytes, 1);
+    std::vector<char> hostDestination(bytes, 2);
+    MemoryDescs const vramSource{MemoryType::kVRAM, {MemoryDesc{deviceSource, bytes, 0}}};
+    MemoryDescs const vramDestination{MemoryType::kVRAM, {MemoryDesc{deviceDestination, bytes, 0}}};
+    MemoryDescs const dramSource{MemoryType::kDRAM, {MemoryDesc{hostSource}}};
+    MemoryDescs const dramDestination{MemoryType::kDRAM, {MemoryDesc{hostDestination}}};
+    sender->registerMemory(vramSource);
+    sender->registerMemory(dramSource);
+    receiver->registerMemory(vramDestination);
+    receiver->registerMemory(dramDestination);
+    std::string const peer = "fast-path-receiver";
+    sender->loadRemoteAgent(peer, AgentDesc::deserialize(receiver->getLocalAgentDesc().serialize()));
+
+    std::vector<TransferRequest> const requests{
+        TransferRequest{TransferOp::kREAD, vramSource, vramDestination, peer},
+        TransferRequest{TransferOp::kWRITE, dramSource, dramDestination, peer},
+        TransferRequest{TransferOp::kWRITE, vramSource, vramDestination, peer, SyncMessage{"written"}},
+    };
+    for (auto const& request : requests)
+    {
+        auto status = sender->submitTransferRequests(request);
+        EXPECT_EQ(status->wait(10000), TransferState::kSUCCESS);
+    }
+    EXPECT_EQ(sender->getBounceRejectCount(), 0U);
+    EXPECT_EQ(sender->getBounceSubmitCount(), 0U);
+
+    sender->invalidateRemoteAgent(peer);
+    sender->deregisterMemory(vramSource);
+    sender->deregisterMemory(dramSource);
+    receiver->deregisterMemory(vramDestination);
+    receiver->deregisterMemory(dramDestination);
+    sender->shutdown();
+    receiver->shutdown();
+    TLLM_CUDA_CHECK(cudaFree(deviceSource));
+    TLLM_CUDA_CHECK(cudaFree(deviceDestination));
+}
+
 #endif
 
 // Skip LoopbackAgentTest for mooncake backend for now

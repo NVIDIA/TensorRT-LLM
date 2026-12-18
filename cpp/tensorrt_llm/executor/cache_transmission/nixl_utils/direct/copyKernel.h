@@ -70,8 +70,9 @@ enum class CopyPath
     kCopyEngine,
 };
 
-//! kAUTO uses the copy engine when the average copy is at least `copyEngineMinBytes`, else the SM kernel. An empty
-//! request takes the copy engine with every method, so kAUTO never divides by zero.
+//! kAUTO uses the copy engine when the average copy is at least `copyEngineMinBytes`, or when the SM kernel would copy
+//! more than half of the bytes one at a time (see buildKernelPlan). Else it uses the SM kernel. An empty request takes
+//! the copy engine with every method, so kAUTO never divides by zero.
 [[nodiscard]] CopyPath chooseCopyPath(
     DirectPeerCopyMethod method, std::uint64_t copyEngineMinBytes, CopySegments const& segments);
 
@@ -86,7 +87,9 @@ struct CopyUnit
 //! The units of one request. One kernel launch copies all of them.
 using KernelPlan = std::vector<CopyUnit>;
 
-//! Split every copy into units of at most kCopyKernelMaxUnitBytes.
+//! Split every copy into units of at most kCopyKernelMaxUnitBytes. When the source and the destination of a copy have
+//! the same offset from a 16-byte boundary, the copy becomes a head of less than 16 bytes, a body that the kernel
+//! copies in 16-byte vectors, and a tail of less than 16 bytes. The kernel copies the other copies byte by byte.
 [[nodiscard]] KernelPlan buildKernelPlan(CopySegments const& segments);
 
 //! CTAs for `units` plan units: one per `unitsPerCta` units, at most `maxCtas`, at least 1.
@@ -137,7 +140,8 @@ struct KernelLaunch
 //! `pool` on `uploadStream`, and the kernel waits for it with an event. An upload from pageable memory above 64 KiB
 //! can block the caller until the earlier work on its stream is done. `uploadStream` runs only uploads, so the caller
 //! does not wait for the earlier copies on `stream`. Both kernels copy a unit whose source, destination and size are
-//! 16-byte aligned in 16-byte vectors, and any other unit byte by byte.
+//! 16-byte aligned in 16-byte vectors, and any other unit byte by byte. Call it in relaxed capture mode: a CUDA graph
+//! capture in global mode on another thread refuses the plan allocation and the upload from pageable memory.
 [[nodiscard]] KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, KernelPlan const& plan,
     std::uint32_t maxCtas, CUstream uploadStream, CUstream stream) noexcept;
 

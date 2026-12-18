@@ -33,6 +33,7 @@ struct Header
     char pciBusId[32];
     std::uint32_t regionCount;
     std::uint32_t reserved;
+    ExportSecret secret;
 };
 
 struct Region
@@ -96,6 +97,7 @@ std::string encodeExport(PeerExport const& exported)
     header.exporterId = exported.exporterId;
     exported.pciBusId.copy(header.pciBusId, sizeof(header.pciBusId) - 1);
     header.regionCount = static_cast<std::uint32_t>(exported.regions.size());
+    header.secret = exported.secret;
     std::string out;
     append(out, header);
     for (auto const& region : exported.regions)
@@ -122,6 +124,7 @@ std::optional<PeerExport> decodeExport(std::string_view blob)
     PeerExport exported;
     exported.exporterId = header.exporterId;
     exported.pciBusId.assign(header.pciBusId, ::strnlen(header.pciBusId, sizeof(header.pciBusId)));
+    exported.secret = header.secret;
     exported.regions.resize(header.regionCount);
     for (auto& region : exported.regions)
     {

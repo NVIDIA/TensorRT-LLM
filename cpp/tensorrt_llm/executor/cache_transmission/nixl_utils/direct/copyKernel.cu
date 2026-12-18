@@ -22,7 +22,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <numeric>
 
 namespace tensorrt_llm::executor::kv_cache::direct
 {
@@ -362,28 +361,23 @@ __global__ void __launch_bounds__(kRingThreads) ringCopyKernel(CopyUnit const* _
 #endif
 }
 
-//! Lets the calling thread make calls that another thread's CUDA graph capture in global mode refuses. Such a refusal
-//! also invalidates that capture. The plan allocation and the upload from pageable memory are such calls, but they use
-//! only the streams of the transport, which no capture uses.
-class RelaxedCaptureMode
+//! How the plan splits a copy: `head` bytes, then `body` bytes in 16-byte vectors, then the rest. A copy whose source
+//! and destination differ in their offsets from a 16-byte boundary has no body.
+struct VectorSplit
 {
-public:
-    RelaxedCaptureMode() noexcept
-    {
-        (void) cuThreadExchangeStreamCaptureMode(&mMode);
-    }
-
-    ~RelaxedCaptureMode()
-    {
-        (void) cuThreadExchangeStreamCaptureMode(&mMode);
-    }
-
-    RelaxedCaptureMode(RelaxedCaptureMode const&) = delete;
-    RelaxedCaptureMode& operator=(RelaxedCaptureMode const&) = delete;
-
-private:
-    CUstreamCaptureMode mMode{CU_STREAM_CAPTURE_MODE_RELAXED};
+    std::uint64_t head;
+    std::uint64_t body;
 };
+
+VectorSplit splitForVectors(std::uint64_t src, std::uint64_t dst, std::uint64_t size)
+{
+    if ((src - dst) % kVectorBytes != 0)
+    {
+        return {size, 0};
+    }
+    std::uint64_t const head = std::min(size, (kVectorBytes - src % kVectorBytes) % kVectorBytes);
+    return {head, (size - head) / kVectorBytes * kVectorBytes};
+}
 
 std::string driverErrorName(CUresult result)
 {
@@ -476,20 +470,40 @@ CopyPath chooseCopyPath(DirectPeerCopyMethod method, std::uint64_t copyEngineMin
     {
         return CopyPath::kSmKernel;
     }
-    std::uint64_t const total = std::accumulate(segments.sizes.begin(), segments.sizes.end(), std::uint64_t{0});
+    std::uint64_t total = 0;
+    std::uint64_t bytewise = 0;
+    for (std::size_t i = 0; i < segments.sizes.size(); ++i)
+    {
+        total += segments.sizes[i];
+        bytewise += segments.sizes[i] - splitForVectors(segments.srcs[i], segments.dsts[i], segments.sizes[i]).body;
+    }
+    // The SM kernel copies the bytes outside a body one at a time, far slower than the copy engine.
+    if (bytewise > total / 2)
+    {
+        return CopyPath::kCopyEngine;
+    }
     return total / segments.sizes.size() >= copyEngineMinBytes ? CopyPath::kCopyEngine : CopyPath::kSmKernel;
 }
 
 KernelPlan buildKernelPlan(CopySegments const& segments)
 {
     KernelPlan plan;
+    auto const addUnits = [&plan](std::uint64_t src, std::uint64_t dst, std::uint64_t size)
+    {
+        for (std::uint64_t offset = 0; offset < size; offset += kCopyKernelMaxUnitBytes)
+        {
+            plan.push_back(
+                CopyUnit{src + offset, dst + offset, std::min<std::uint64_t>(kCopyKernelMaxUnitBytes, size - offset)});
+        }
+    };
     for (std::size_t i = 0; i < segments.sizes.size(); ++i)
     {
-        for (std::uint64_t offset = 0; offset < segments.sizes[i]; offset += kCopyKernelMaxUnitBytes)
-        {
-            plan.push_back(CopyUnit{segments.srcs[i] + offset, segments.dsts[i] + offset,
-                std::min<std::uint64_t>(kCopyKernelMaxUnitBytes, segments.sizes[i] - offset)});
-        }
+        std::uint64_t const src = segments.srcs[i];
+        std::uint64_t const dst = segments.dsts[i];
+        auto const [head, body] = splitForVectors(src, dst, segments.sizes[i]);
+        addUnits(src, dst, head);
+        addUnits(src + head, dst + head, body);
+        addUnits(src + head + body, dst + head + body, segments.sizes[i] - head - body);
     }
     return plan;
 }
@@ -548,7 +562,6 @@ KernelLaunch enqueueCopyKernel(CopyKernel const& kernel, CUmemoryPool pool, Kern
     // A request has far fewer than 2^32 units of 32 KiB.
     auto units = static_cast<std::uint32_t>(plan.size());
     std::size_t bytes = plan.size() * sizeof(CopyUnit);
-    RelaxedCaptureMode relaxed;
     CUdeviceptr buffer = 0;
     CUresult result = cuMemAllocFromPoolAsync(&buffer, bytes, pool, uploadStream);
     if (result != CUDA_SUCCESS)
