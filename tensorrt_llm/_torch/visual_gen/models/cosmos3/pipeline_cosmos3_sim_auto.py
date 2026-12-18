@@ -73,6 +73,8 @@ from .pipeline_cosmos3_multiview import (
 from .sim_auto import Cosmos3SimAutoConfig, FixedStepSDESampler, causal_chunks, chunk_initial_noise
 
 SIM_AUTO_MODEL_MODE = "image2video"
+# The Ulysses degrees validated against one GPU are 1 and 2.
+MAX_SIM_AUTO_ULYSSES_SIZE = 2
 SIM_AUTO_REQUEST_DESCRIPTION = (
     "Cameras of the request: model_mode 'image2video', views [{camera_key, caption, control, "
     "vision}] with a control and an initial-frame vision on every camera, optional "
@@ -156,15 +158,21 @@ def check_sim_auto_pipeline_config(pipeline_config) -> None:
     """Refuse, before any model is built, the load options the causal pipeline does not run.
 
     Raises:
-        NotImplementedError: with CFG or Ulysses parallelism, or a ``quant_config`` or
-            ``quant_attention_config`` with ``ignore_steps`` (the chunk loop publishes no
-            denoising step, so excluded steps would still run quantized).
+        NotImplementedError: with CFG parallelism, a Ulysses degree above 2 (the tested
+            degrees are 1 and 2), or a ``quant_config`` or ``quant_attention_config`` with
+            ``ignore_steps`` (the chunk loop publishes no denoising step, so excluded steps
+            would still run quantized).
     """
     vgm = getattr(pipeline_config, "visual_gen_mapping", None)
-    if vgm is not None and (vgm.cfg_size > 1 or vgm.seq_size > 1):
+    if vgm is not None and vgm.cfg_size > 1:
         raise NotImplementedError(
-            "Cosmos3SimAutoPipeline runs on one GPU: set parallel_config cfg_size and "
-            "ulysses_size to 1."
+            "Cosmos3SimAutoPipeline has no unconditional branch to run in parallel: set "
+            "parallel_config cfg_size to 1."
+        )
+    if vgm is not None and vgm.ulysses_size > MAX_SIM_AUTO_ULYSSES_SIZE:
+        raise NotImplementedError(
+            f"Cosmos3SimAutoPipeline supports parallel_config ulysses_size 1 or "
+            f"{MAX_SIM_AUTO_ULYSSES_SIZE}, got {vgm.ulysses_size}."
         )
     for name, config in getattr(pipeline_config, "model_configs", {}).items():
         schedule = TransformerQuantSchedule.from_config(config)

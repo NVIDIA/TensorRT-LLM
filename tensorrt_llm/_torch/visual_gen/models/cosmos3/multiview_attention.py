@@ -687,7 +687,8 @@ def multiview_attention_local_heads(
             sequence-parallel padding.
         k, v: ``[1, S, H_kv / P, D]`` generation keys and values, same layout.
         k_captions, v_captions: ``[1, N_captions, H_kv, D]`` caption keys and values with
-            every head, replicated on all ranks.
+            every head, replicated on all ranks, or ``[1, N_captions, H_kv / P, D]`` with only
+            the rank's block of heads (a causal rollout's memory).
         plan: :func:`build_multiview_attention_plan` of this sample, in global coordinates.
         rank, world_size: the Ulysses rank ``r`` and degree ``P``; the rank holds query heads
             ``[r * H / P, (r + 1) * H / P)`` and key/value heads
@@ -706,18 +707,22 @@ def multiview_attention_local_heads(
             f"generation tokens, got {padded_len}."
         )
     kv_heads = k.shape[2]
-    if k_captions.shape[2] != kv_heads * world_size:
+    if k_captions.shape[2] == kv_heads * world_size:
+        start = rank * kv_heads
+        k_captions = k_captions[:, :, start : start + kv_heads]
+        v_captions = v_captions[:, :, start : start + kv_heads]
+    elif k_captions.shape[2] != kv_heads:
         raise ValueError(
             f"Cosmos3 multiview Ulysses attention: caption K/V must carry all "
-            f"{kv_heads * world_size} key/value heads, got {k_captions.shape[2]}."
+            f"{kv_heads * world_size} key/value heads or the rank's {kv_heads}, got "
+            f"{k_captions.shape[2]}."
         )
-    start = rank * kv_heads
     out = multiview_attention(
         q[:, :num_gen],
         k[:, :num_gen],
         v[:, :num_gen],
-        k_captions[:, :, start : start + kv_heads],
-        v_captions[:, :, start : start + kv_heads],
+        k_captions,
+        v_captions,
         plan,
         attend,
     ).view(1, num_gen, local_heads, head_dim)
