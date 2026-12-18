@@ -148,6 +148,17 @@ class RequestRejectedError(RequestError):
     """The error raised when a request is invalid for this engine; a client error."""
 
 
+def is_request_rejection(error: BaseException) -> bool:
+    """Whether a request failed as a client error, here or on a remote engine.
+
+    A remote (gRPC) engine refuses it with a non-fatal INVALID_ARGUMENT error.
+    """
+    return isinstance(error, RequestRejectedError) or (
+        isinstance(error, RequestError)
+        and not getattr(error, "engine_fatal", False)
+        and getattr(error, "code_name", None) == "ERROR_CODE_INVALID_ARGUMENT")
+
+
 # Machine-readable error code the OpenAI-compatible server attaches to
 # over-length-prompt rejections (mirrors OpenAI's "context_length_exceeded").
 CONTEXT_LENGTH_EXCEEDED_CODE = "context_length_exceeded"

@@ -1092,13 +1092,16 @@ def proxy_decode_raw_frame(
             return pre_out
         return step_rsps
 
-    # The native decoder leaves a frame with error rows to this path.
-    rejected = {sr.client_id for sr in step_rsps if _is_rejection(sr)}
+    # The native decoder leaves a frame with error rows to this path. Keyed by
+    # message too, so a local decode failure of the same request stays one.
+    rejected = {(sr.client_id, sr.error_msg) for sr in step_rsps if _is_rejection(sr)}
     out = finalize_step_responses(step_rsps, results_map=results_map, row_errors=row_errors)
     if not rejected:
         return out
     return [
-        _rejection(rsp) if isinstance(rsp, ErrorResponse) and rsp.client_id in rejected else rsp
+        _rejection(rsp)
+        if isinstance(rsp, ErrorResponse) and (rsp.client_id, rsp.error_msg) in rejected
+        else rsp
         for rsp in out
     ]
 

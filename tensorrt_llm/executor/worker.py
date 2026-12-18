@@ -410,6 +410,8 @@ def _incoming_requests(
                 yield pickle.loads(payload)  # nosec B301
         else:
             yield msg
+        # Hold no request while the next get() blocks.
+        msg = item = payload = None
 
 
 _AWAIT_RESPONSE_STOP_TIMEOUT_S = 60.0
@@ -936,15 +938,23 @@ def worker_main(
                             try:
                                 worker.submit(req)
                             except RequestError as e:
-                                if isinstance(e, RequestRejectedError):
+                                rejected = isinstance(e, RequestRejectedError)
+                                if rejected:
                                     # A client error; the server logs it.
                                     logger.debug(
                                         f"Request {req.id} rejected: {e}")
                                 else:
                                     logger.error(f"submit request failed: {e}")
                                     logger.error(traceback.format_exc())
+                                # A fresh rejection, as e's traceback would keep
+                                # req alive; no local outlives this block.
                                 worker._await_response_helper.temp_error_responses.put(
-                                    ErrorResponse(req.id, e, req.id))
+                                    ErrorResponse(
+                                        req.id,
+                                        RequestRejectedError(str(e))
+                                        if rejected else e, req.id))
+                                # Nor does the loop hold it until the next request.
+                                del req
                         else:
                             raise ValueError(
                                 f"Unknown request type: {type(req)}")

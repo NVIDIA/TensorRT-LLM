@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import gc
+import weakref
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from queue import Queue
@@ -742,24 +744,69 @@ def test_successful_submit_does_not_emit_error(rpc_enabled: bool) -> None:
         assert worker._response_queue is None
 
 
+class _Payload(bytearray):
+    """A pickled request whose release a weak reference can see."""
+
+
+@pytest.mark.parametrize("ingress", ["direct", "batched", "protobuf"])
 @pytest.mark.parametrize("error_type", [RequestError, RequestRejectedError])
 def test_worker_main_logs_a_rejected_submit_at_debug(
-    monkeypatch: pytest.MonkeyPatch, error_type: type[RequestError]
+    monkeypatch: pytest.MonkeyPatch, error_type: type[RequestError], ingress: str
 ) -> None:
-    """worker_main's IPC request loop answers a refused submit with an ErrorResponse."""
+    """worker_main's IPC request loop answers a refused submit with an ErrorResponse.
+
+    Once that response is taken, nothing holds the refused request, in any
+    ingress format, while the worker waits for its next one, which it serves.
+    """
+    import pickle
+
     import tensorrt_llm.executor.worker as worker_mod
+    import tensorrt_llm.executor.zmq_wire.worker_bridge as worker_bridge
+    from tensorrt_llm.executor.ipc import RawServeEngineFrame
     from tensorrt_llm.executor.utils import WorkerCommIpcAddrs
 
+    frames = {}  # each protobuf frame's bytes and the request they decode to
+    held = []  # weak references to what the worker must release
+
+    def wrap(request: GenerationRequest) -> object:
+        if ingress == "batched":
+            payload = _Payload(pickle.dumps(request))
+            if request.id == 17:
+                held.append(weakref.ref(payload))
+            return [payload]
+        if ingress == "protobuf":
+            data = b"frame-%d" % request.id
+            frames[data] = request
+            return RawServeEngineFrame(data)
+        return request
+
+    monkeypatch.setattr(
+        worker_bridge,
+        "worker_decode_raw_frame",
+        lambda data, *args, **kwargs: iter([frames.pop(data)]),
+    )
     requests = Queue()
-    requests.put(_request(17))
-    requests.put(None)
+    for item in (wrap(_request(17)), wrap(_request(18)), None):
+        requests.put(item)
+    del item
     errors = Queue()
+    seen = []
+    submitted = []
 
     class _Queue:
         def __init__(self, *args: object, **kwargs: object) -> None:
             self.hmac_key = b""
 
         def get(self) -> object:
+            if requests.qsize() == 2:  # the worker waits after the refusal
+                # The response thread takes the refused request's response.
+                sent = errors.get_nowait()
+                error = sent.error_msg
+                seen.append((sent.client_id, sent.request_id, type(error), str(error)))
+                seen.append(error.__traceback__ is None)
+                del sent, error
+                gc.collect()
+                seen.append(all(ref() is None for ref in held))
             return requests.get_nowait()
 
         def put(self, item: object) -> None:
@@ -786,7 +833,10 @@ def test_worker_main_logs_a_rejected_submit_at_debug(
             pass
 
         def submit(self, request: GenerationRequest) -> None:
-            raise error_type("request rejected")
+            if request.id == 17:
+                held.append(weakref.ref(request))
+                raise error_type("request rejected")
+            submitted.append(request.id)
 
     comm = SimpleNamespace(barrier=lambda: None, allgather=lambda value: [value])
     monkeypatch.delenv("TLLM_ENGINE_PROTO_MODE", raising=False)
@@ -809,15 +859,13 @@ def test_worker_main_logs_a_rejected_submit_at_debug(
         ready_signal="READY",
     )
 
-    sent = errors.get_nowait()
-    assert (sent.client_id, sent.request_id) == (17, 17)
-    # The exception itself crosses to the proxy, so a rejection keeps its type.
-    assert type(sent.error_msg) is error_type
-    assert str(sent.error_msg) == "request rejected"
-    assert errors.empty()
+    # The exception crosses to the proxy, so a rejection keeps its type; a
+    # rejection is a fresh copy, without the traceback that holds the request.
+    rejected = error_type is RequestRejectedError
+    assert seen == [(17, 17, error_type, "request rejected"), rejected, True]
+    assert errors.empty() and submitted == [18]
     # A client rejection logs at debug only; any other request error keeps
     # its error line and traceback.
-    rejected = error_type is RequestRejectedError
     assert logger.debug.called == rejected
     if rejected:
         logger.debug.assert_called_once_with("Request 17 rejected: request rejected")

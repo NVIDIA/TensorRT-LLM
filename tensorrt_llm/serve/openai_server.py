@@ -51,8 +51,8 @@ from tensorrt_llm.executor.request import (PROFILE_ALREADY_IN_PROGRESS,
                                            PostprocParams)
 from tensorrt_llm.executor.rpc import RPCError
 from tensorrt_llm.executor.utils import (CONTEXT_LENGTH_EXCEEDED_CODE,
-                                         RequestRejectedError,
-                                         is_context_length_exceeded_message)
+                                         is_context_length_exceeded_message,
+                                         is_request_rejection)
 from tensorrt_llm.inputs import prompt_inputs
 from tensorrt_llm.inputs.data import TokensPrompt
 from tensorrt_llm.inputs.media_io import (BaseMediaIO,
@@ -223,7 +223,7 @@ def _log_request_error(e: Exception) -> None:
     A rejected request is a client error, so it logs one line without a
     traceback.
     """
-    if isinstance(e, RequestRejectedError):
+    if is_request_rejection(e):
         logger.warning(f"Request rejected: {sanitize_opaque_state_text(str(e))}")
     else:
         logger.error(sanitize_opaque_state_text(traceback.format_exc()))
@@ -3452,6 +3452,8 @@ class OpenAIServer(_VideoRoutesMixin):
             _record_generator_termination(self.generator)
             signal.raise_signal(signal.SIGINT)
         except ValueError as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
             return self._create_error_response_for_exception(e)
         except Exception as e:
             _log_request_error(e)
@@ -4345,11 +4347,13 @@ class OpenAIServer(_VideoRoutesMixin):
                 return JSONResponse(response.model_dump())
 
         except ValueError as e:
-            return self._create_error_response_for_exception(e)
-        except RequestRejectedError as e:
-            _log_request_error(e)
+            if is_request_rejection(e):
+                _log_request_error(e)
             return self._create_error_response_for_exception(e)
         except Exception as e:
+            if is_request_rejection(e):
+                _log_request_error(e)
+                return self._create_error_response_for_exception(e)
             logger.error("Error in harmony chat completion: %s",
                          sanitize_opaque_state_text(str(e)))
             logger.debug("Error details: %s",
