@@ -215,20 +215,12 @@ l0_b300:
   # K3 single-GPU kernel and wrapper checks.
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_nvfp4__sm_107__tp1/test_kda_graph_replay.py TIMEOUT (5)
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_ctm_gemv/test_k3_ctm_gemv.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_ctx_kv/test_k3_ctx_kv.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_decode_gemv/test_k3_decode_gemv.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_drafter/test_k3_drafter_attn.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_embed/test_k3_embed.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_fused_moe/test_k3_fused_moe.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_head_gemv/test_k3_head_gemv.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_kda_attn/test_k3_kda_attn.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_kda_attn/test_k3_kda_decode_attn.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_kda_attn/test_k3_kda_pools_past_2g.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_kda_verify/test_k3_kda_verify.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_mla/test_k3_mla_attn.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_mla/test_k3_mla_q.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_fused_moe/test_k3_moe_wide.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_modeling_v2_attn_res_fwd.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_modeling_v2_k3_attn_res_fwd.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_modeling_v2_attn_res_rmsnorm_fwd.py
@@ -267,7 +259,6 @@ l0_b300:
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_modeling_v2_k3_rms_norm_gated_token_major.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/activation/test_modeling_v2_k3_situ_and_mul.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_rms_norm_gated/test_k3_rms_norm_gated.py
-  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_situ_and_mul/test_k3_situ_and_mul.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_modeling_v2_attn_res_add_rmsnorm_fwd.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/norm/test_modeling_v2_attn_res_add_rmsnorm_persistent_fwd.py
   - unittest/_torch/modeling_v2/models/kimi_k3_vl/ops/ssm/test_modeling_v2_causal_conv1d_fwd.py
@@ -314,6 +305,16 @@ l0_b300:
       stage: post_merge
       backend: pytorch
   tests:
+  # K3 single-GPU kernel sweeps. The corresponding op tests run pre-merge.
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_ctx_kv/test_k3_ctx_kv.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_kda_attn/test_k3_kda_attn.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_kda_attn/test_k3_kda_decode_attn.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_kda_verify/test_k3_kda_verify.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_mla/test_k3_mla_attn.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_mla/test_k3_mla_q.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_fused_moe/test_k3_moe_wide.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kimi_k3_mxfp4__sm_100__tp16_moetp4ep4/kernels/k3_spec_accept/test_k3_spec_accept.py
+  - unittest/_torch/modeling_v2/models/kimi_k3_vl/kernels/k3_situ_and_mul/test_k3_situ_and_mul.py
   # Kimi K3 routing shape (896 experts, top_k 16). Single-GPU, random weights.
   # Same sm100f routing kernel as the B200 entry; this is the SM103 run.
   # Too heavy for pre_merge, and it does not need the 4-GPU stage.
@@ -348,12 +349,13 @@ l0_b300:
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_decode.py TIMEOUT (120)
   - unittest/_torch/attention/sparse/test_cute_dsl_gvr_topk_tiers.py
   - unittest/_torch/attention/sparse/csa2/test_sm103_qb.py
-  # CSA2 (DeepSeek-V4.1 sparse attention) runs apart from the aggregate above, in three entries:
+  # CSA2 (DeepSeek-V4.1 sparse attention) runs apart from the aggregate above, in five entries:
   # its PrimTS producer and backend files compile many CuTe DSL kernels (about 30 and 20 minutes
   # cold on B200).
-  - unittest/_torch/attention/sparse/csa2 --ignore=unittest/_torch/attention/sparse/csa2/test_backend.py --ignore=unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py --ignore=unittest/_torch/attention/sparse/csa2/test_sm103_qb.py
+  - unittest/_torch/attention/sparse/csa2 --ignore=unittest/_torch/attention/sparse/csa2/test_backend.py --ignore=unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py --ignore=unittest/_torch/attention/sparse/csa2/test_sm103_qb.py --ignore=unittest/_torch/attention/sparse/csa2/test_sm103_candidate_indexer.py
   - unittest/_torch/attention/sparse/csa2/test_backend.py
   - unittest/_torch/attention/sparse/csa2/test_prims_ts_fp8_producer.py
+  - unittest/_torch/attention/sparse/csa2/test_sm103_candidate_indexer.py
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4[moe_tactic=trtllm_gen-mtp_nextn=0-fp8kv=True-attention_dp=False-cuda_graph=True-overlap_scheduler=True-torch_compile=False]
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_mla[unchunked] TIMEOUT (30)
   - accuracy/test_llm_api_pytorch.py::TestDeepSeekV3Lite::test_nvfp4_mla[chunked] TIMEOUT (30)
@@ -379,6 +381,13 @@ l0_b300:
   # MXFP8 MoE weight loading and partial refits on SM103 (CUTLASS and CuTe DSL fused FC12).
   - unittest/_torch/moe/test_moe_weight_loading.py
   - unittest/_torch/moe/impls/test_trtllm_cutedsl_fused_fc12.py
+  # Modeling V2 large boundary and high-footprint cells marked post_merge (the regular cells run in
+  # the pre_merge entries above).
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/activation -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/attention -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/mistral_large4/ops/gemm -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/qwen4_exp/ops -m post_merge TIMEOUT (30)
+  - unittest/_torch/modeling_v2/models/nemotron_shortcut/ops/attention/test_modeling_v2_qsa_paged_kv_store_nvfp4.py -m post_merge TIMEOUT (30)
   # qwen4_exp Qwen3.8-Flash-Next NVFP4 at tp1, post-merge: three drafts over CuTeDSL experts,
   # fp8 KV and a bf16 recurrent state (gsm8k and the pass keys, IndexShare off).
   - accuracy/modeling_v2/qwen4_exp/qwen3_8_flash_next_nvfp4__sm_10x__default/test_accuracy.py::TestModelingV2Qwen38FlashNextNvfp4Sm10xDefault::test_tp1_mtp3_cutedsl_fp8_kv_bf16_state TIMEOUT (60)

@@ -408,6 +408,7 @@ class WanBlock(nn.Module):
             config=model_config,
             layer_idx=_layer_idx,
             reduce_output=(tp_size != 1),
+            enable_gemm_allreduce_fusion=not model_config.parallel.token_sharded_tp,
         )
 
         # VSA gates are shared by the backend-specific fine-stage implementations.
