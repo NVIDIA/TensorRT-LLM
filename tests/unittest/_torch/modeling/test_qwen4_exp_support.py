@@ -639,6 +639,7 @@ def test_conditional_generation_text_forward(ple: bool, monkeypatch) -> None:
         inputs_embeds=embeddings,
         return_context_logits=True,
     )
+    assert torch.isfinite(embedded_logits).all()
     assert torch.allclose(context_logits, embedded_logits, rtol=1.6e-2, atol=1e-5) != ple
 
     def overlay_logits(target: nn.Module, ids: torch.Tensor, rows: torch.Tensor) -> torch.Tensor:
@@ -668,9 +669,11 @@ def test_conditional_generation_text_forward(ple: bool, monkeypatch) -> None:
             atol=1e-5,
         )
         changed_rows = overlay_logits(target, input_ids, embeddings[1:3] * 4)
+        assert torch.isfinite(changed_rows).all()
         assert not torch.allclose(changed_rows, context_logits, rtol=1.6e-2, atol=1e-5)
         # The scheduled placeholder ids reach PLE alone.
         placeholders = overlay_logits(target, placeholder_ids, embeddings[1:3])
+        assert torch.isfinite(placeholders).all()
         assert torch.allclose(placeholders, context_logits, rtol=1.6e-2, atol=1e-5) != ple
     last_logits = model(
         attn_metadata=prepare_metadata(),
